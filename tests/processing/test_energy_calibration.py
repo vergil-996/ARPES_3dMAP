@@ -53,6 +53,27 @@ class EnergyCalibrationTests(unittest.TestCase):
         self.assertEqual(result.reference_index, 0.5)
         self.assertEqual(result.second_index, 2.5)
 
+    def test_independent_zero_line_is_separate_from_spacing_references(self):
+        result = calibrate_energy_axis(
+            [100.0, 102.0, 110.0, 130.0, 200.0],
+            reference_index=1,
+            second_index=4,
+            target_spacing=1.5,
+            zero_index=2.0,
+        )
+
+        np.testing.assert_allclose(result.energy, [-1.0, -0.5, 0.0, 0.5, 1.0])
+        self.assertEqual(result.energy[2], 0.0)
+        self.assertEqual(result.energy[1], -0.5)
+        self.assertEqual(result.energy[4], 1.0)
+        self.assertEqual(result.zero_index, 2.0)
+        self.assertEqual(result.source_spacing, 3.0)
+
+    def test_invalid_or_out_of_bounds_zero_indices_are_rejected(self):
+        for zero in (-0.01, 3, np.nan, np.inf, -np.inf, [0], "invalid", 1 + 0j):
+            with self.subTest(zero=zero), self.assertRaises(ValueError):
+                calibrate_energy_axis([0, 1, 2], 0, 2, 1.0, zero_index=zero)
+
     def test_result_and_energy_coordinates_are_immutable(self):
         result = calibrate_energy_axis([0, 1, 2], 0, 2, 2.0)
 

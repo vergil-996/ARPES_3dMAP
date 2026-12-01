@@ -992,16 +992,7 @@ class VisualEngine:
             title = slice_info.get("title_override", title)
             ext = slice_info.get("extent_override", ext)
 
-            # Matplotlib accepts descending extents, but that makes the lower
-            # or left edge show the larger value.  Normalize both axes while
-            # flipping the corresponding pixels to preserve data mapping.
             ext = [float(value) for value in ext]
-            if ext[0] > ext[1]:
-                img = np.flip(img, axis=1)
-                ext[0], ext[1] = ext[1], ext[0]
-            if ext[2] > ext[3]:
-                img = np.flip(img, axis=0)
-                ext[2], ext[3] = ext[3], ext[2]
 
             # E 轴翻转是画面镜像：像素和 E 轴刻度一起反向，坐标与点的对应关系
             # 不变（像素搬到另一端，刻度跟着搬）。ext 因此按降序交给

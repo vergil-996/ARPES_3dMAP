@@ -255,12 +255,8 @@ def resolve_display(context, state, *, background_locked_range=None, region_data
     }
 
 
-def orient_2d(values, slice_info, extent):
+def orient_2d(values, slice_info):
     image = np.asarray(values).T
     if slice_info.get("display_e_flip") and int(slice_info["axis"]) in (0, 1):
-        image = image[::-1]
-    if extent[0] > extent[1]:
-        image = image[:, ::-1]
-    if extent[2] > extent[3]:
         image = image[::-1]
     return image

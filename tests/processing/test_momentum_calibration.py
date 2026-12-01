@@ -60,6 +60,31 @@ class MomentumCalibrationTests(unittest.TestCase):
         self.assertTrue(np.all(np.diff(result.y) > 0))
         np.testing.assert_allclose(result.y, np.array([-3.0, 0.0, 6.0]) * result.scale)
 
+    def test_independent_fractional_zero_scales_and_translates_both_axes(self):
+        x = np.array([-2.0, 1.0, 5.0])
+        y = np.array([10.0, 4.0, -8.0])
+
+        result = calibrate_momentum_axes(
+            x, y, (0.25, 0.5), (1.5, 1.25), 20.0,
+            zero_point=(0.5, 1.0), unit="Å⁻¹",
+        )
+
+        np.testing.assert_allclose(result.x, (x + 0.5) * result.scale)
+        np.testing.assert_allclose(result.y, (y - 4.0) * result.scale)
+        self.assertEqual(result.zero_point, (0.5, 1.0))
+        np.testing.assert_allclose(np.interp(0.5, np.arange(3), result.x), 0.0, atol=1e-12)
+        np.testing.assert_allclose(np.interp(1.0, np.arange(3), result.y), 0.0, atol=1e-12)
+
+    def test_invalid_zero_points_are_rejected(self):
+        for zero in (
+            (-0.01, 0), (2.01, 0), (0, -0.01), (0, 1.01),
+            (np.nan, 0), (0, np.inf), (0,), (0, 0, 0), "invalid",
+        ):
+            with self.subTest(zero=zero), self.assertRaises(ValueError):
+                calibrate_momentum_axes(
+                    [0, 1, 2], [0, 1], (0, 0), (1, 1), 1.0, zero_point=zero
+                )
+
     def test_result_and_coordinate_arrays_are_immutable(self):
         result = calibrate_momentum_axes([0, 1], [0, 1], (0, 0), (1, 1), 2.0)
 

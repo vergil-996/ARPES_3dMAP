@@ -6,8 +6,8 @@
 与距离后画面立即跟随且观察中心不跳变 → 重置视角 → E 轴翻转一致性 →
 切到 2D 平滑收起 → 快速来回切换后终态正确、无残留高度 → 窄窗口不截断。
 
-默认视角与重置会按数据 E 轴方向摆正：E 降序时自动上下翻转，保证较小的 E
-值落在画面下方。
+默认视角与重置保持原始索引方向：世界 +Z 对应 E 索引增大方向，不根据物理
+坐标的升降序额外翻转；只有用户主动开启 E 轴翻转时才旋转 180°。
 
 全程 QTimer 链驱动，不手动 processEvents（Windows 上会触发
 RPC_E_CANTCALLOUT_ININPUTSYNCCALL 致命错误）。
@@ -138,43 +138,17 @@ def main():
     def panel_pose():
         return page.camera_pose()
 
-    def e_axis_descends():
-        values = np.asarray(window.core.coords["E"], dtype=np.float64).reshape(-1)
-        finite = values[np.isfinite(values)]
-        return (
-            finite.size > 1
-            and bool(np.all(np.diff(finite) <= 0.0))
-            and bool(float(finite[0]) > float(finite[-1]))
-        )
-
     def default_pose_values():
-        """未开 E 轴翻转时的默认姿态；降序数据按相机水平轴翻转 180°。"""
-        if e_axis_descends():
-            return -135.0, -DEFAULT_ELEVATION, 180.0
         return DEFAULT_AZIMUTH, DEFAULT_ELEVATION, DEFAULT_ROLL
 
     def flipped_pose_values():
-        """打开 E 轴翻转后的默认姿态，恰好与未翻转相反。"""
-        if e_axis_descends():
-            return DEFAULT_AZIMUTH, DEFAULT_ELEVATION, DEFAULT_ROLL
         return -135.0, -DEFAULT_ELEVATION, 180.0
 
-    def displayed_e_axis():
-        values = np.asarray(window.core.coords["E"], dtype=np.float64)
-        if window.timeline_bar.switch_flip.isChecked():
-            values = values[::-1]
-        return values
-
-    def e_small_at_bottom():
-        """按相机 up 判断屏幕上方对应 E 轴的哪一端。"""
+    def e_first_index_at_bottom(expected=True):
+        """世界 +Z 是 E 索引增大方向，据此检查第 0 个采样的屏幕位置。"""
         up = np.asarray(window.plotter.camera.up, dtype=np.float64)
         up = up / np.linalg.norm(up)
-        values = displayed_e_axis()
-        if float(up[2]) > 0.0:
-            top, bottom = float(values[-1]), float(values[0])
-        else:
-            top, bottom = float(values[0]), float(values[-1])
-        return top > bottom
+        return (float(up[2]) > 0.0) is expected
 
     def pan_camera(right_amount, up_amount):
         """复刻 vtkInteractorStyleTrackballCamera 的平移：相机与观察中心一起在像平面内平移。
@@ -279,16 +253,13 @@ def main():
         initial = pose()
         expected_azimuth, expected_elevation, expected_roll = default_pose_values()
         check(
-            f"初始读数为默认视角且按 E 轴方向摆正（方位 {initial.azimuth:.1f}° "
+            f"初始读数为固定默认视角（方位 {initial.azimuth:.1f}° "
             f"仰角 {initial.elevation:.1f}° 滚转 {initial.roll:.1f}°）",
             same_angle(initial.azimuth, expected_azimuth)
             and same_angle(initial.elevation, expected_elevation)
             and same_angle(initial.roll, expected_roll),
         )
-        check(
-            f"初始视角 E 轴小值在下（E {'降序' if e_axis_descends() else '升序'}）",
-            e_small_at_bottom(),
-        )
+        check("初始视角保持 E 原始索引方向（第 0 个采样在下）", e_first_index_at_bottom())
         check(
             "初始输入框与相机同步",
             same_angle(panel_pose().azimuth, initial.azimuth)
@@ -527,7 +498,7 @@ def main():
             and same_angle(reset.elevation, expected_elevation)
             and same_angle(reset.roll, expected_roll),
         )
-        check("重置后 E 轴小值在下", e_small_at_bottom())
+        check("重置后保持 E 原始索引方向（第 0 个采样在下）", e_first_index_at_bottom())
         camera = window.plotter.camera
         center = tuple(float(v) for v in camera.focal_point)
         check(
@@ -572,7 +543,7 @@ def main():
             and same_angle(first.roll, expected_roll),
         )
         check("E 轴翻转标记与开关一致", window._camera_e_flip_applied is True)
-        check("E 轴翻转后显示坐标仍保持小值在下", e_small_at_bottom())
+        check("E 轴翻转后原始索引方向反转（第 0 个采样在上）", e_first_index_at_bottom(False))
         window.on_camera_view_reset()
         second = pose()
         check(

@@ -1,4 +1,4 @@
-"""Real-window acceptance for two-point energy-axis calibration.
+"""Real-window acceptance for energy calibration with an independent zero line.
 
 Usage: .venv/Scripts/python.exe scripts/validation/verify_energy_calibration.py [data.npz]
 Defaults to .local/data/WSe2_step.npz and writes .local/outputs/energy-calibration/.
@@ -96,9 +96,9 @@ def _image_array(dialog):
     return np.asarray(np.ma.getdata(dialog.image.get_array()))
 
 
-def _canvas_point(dialog, logical_index):
+def _canvas_point(dialog, logical_index, axes_x=1.045):
     display_x, display_y = dialog._line_transform.transform(
-        (1.045, dialog._physical_energy(logical_index))
+        (axes_x, dialog._physical_energy(logical_index))
     )
     ratio = dialog.canvas.devicePixelRatioF()
     return QPoint(
@@ -108,7 +108,11 @@ def _canvas_point(dialog, logical_index):
 
 
 def _drag_outside_handle(dialog, name, target_index):
-    current = dialog.reference_index if name == "reference" else dialog.second_index
+    current = {
+        "reference": dialog.reference_index,
+        "second": dialog.second_index,
+        "zero": dialog.zero_index,
+    }[name]
     start = _canvas_point(dialog, current)
     end = _canvas_point(dialog, target_index)
     press = QMouseEvent(
@@ -123,6 +127,17 @@ def _drag_outside_handle(dialog, name, target_index):
     QApplication.sendEvent(dialog.canvas, press)
     QApplication.sendEvent(dialog.canvas, move)
     QApplication.sendEvent(dialog.canvas, release)
+    QApplication.processEvents()
+
+
+def _select_zero_line(dialog, target_index):
+    dialog.zero_button.click()
+    QTest.mouseClick(
+        dialog.canvas,
+        Qt.LeftButton,
+        Qt.NoModifier,
+        _canvas_point(dialog, target_index, axes_x=0.5),
+    )
     QApplication.processEvents()
 
 
@@ -396,6 +411,17 @@ def main():
                 "tolerance": tolerance,
             },
         )
+        zero_target = 0.50 * (energy_count - 1)
+        _select_zero_line(dialog, zero_target)
+        record(
+            "E0 通过真实鼠标在翻转后的图内选线且选完自动退出模式",
+            dialog.zero_index is not None
+            and abs(dialog.zero_index - zero_target) <= tolerance
+            and not dialog.zero_button.isChecked()
+            and dialog.zero_line.get_visible(),
+            {"target": zero_target, "selected": dialog.zero_index, "tolerance": tolerance},
+        )
+        state["zero_index"] = float(dialog.zero_index)
         state["reference_index"] = float(dialog.reference_index)
         state["second_index"] = float(dialog.second_index)
         state["target_spacing"] = 0.4
@@ -406,7 +432,7 @@ def main():
         scrollbar = dialog.scroll_area.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
         capture("calibration-measurement-light.png", dialog)
-        executed.append("真实切换 XZ/YZ、垂直翻转并拖动两个图外能量手柄")
+        executed.append("真实切换 XZ/YZ、垂直翻转、拖动 E1/E2 手柄并在图内选择 E0")
         dialog.apply_button.click()
         wait_for(
             "能量定标应用",
@@ -420,6 +446,7 @@ def main():
         dialog = state["dialog"]
         reference = state["reference_index"]
         second = state["second_index"]
+        zero = state["zero_index"]
         target = state["target_spacing"]
         unit = state["unit"]
         record(
@@ -433,7 +460,7 @@ def main():
         original = state["original_core"]
         energy = np.asarray(core.coords["E"], dtype=np.float64)
         expected = (
-            (np.arange(energy.size, dtype=np.float64) - reference)
+            (np.arange(energy.size, dtype=np.float64) - zero)
             * target
             / (second - reference)
         )
@@ -441,12 +468,14 @@ def main():
         uniform = bool(np.allclose(np.diff(energy), np.diff(energy)[0], rtol=1e-11, atol=1e-12))
         record("E 坐标按逻辑索引重新生成且均匀", uniform)
         positions = np.arange(energy.size, dtype=np.float64)
+        e0 = float(np.interp(zero, positions, energy))
         e1 = float(np.interp(reference, positions, energy))
         e2 = float(np.interp(second, positions, energy))
         record(
-            "E1 为零且 E2 等于目标间距",
-            np.isclose(e1, 0.0, atol=1e-11) and np.isclose(e2, target, rtol=1e-11, atol=1e-12),
-            {"E1": e1, "E2": e2, "target_spacing": target},
+            "独立 E0 为零且 E1–E2 等于目标间距",
+            np.isclose(e0, 0.0, atol=1e-11)
+            and np.isclose(e2 - e1, target, rtol=1e-11, atol=1e-12),
+            {"E0": e0, "E1": e1, "E2": e2, "target_spacing": target},
         )
         np.testing.assert_array_equal(core.raw_data, state["original_raw"])
         np.testing.assert_array_equal(core.source_array, state["original_source"])

@@ -7,6 +7,7 @@ from matplotlib.figure import Figure
 from matplotlib.transforms import blended_transform_factory
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -55,6 +56,7 @@ class EnergyCalibrationDialog(QDialog):
         energy_length = self.raw_data.shape[2]
         self._reference_index = float(min(energy_length // 3, energy_length - 1))
         self._second_index = float(min(max((2 * energy_length) // 3, 1), energy_length - 1))
+        self._zero_index = None
         self._dragging_line = None
         self._applied = False
         self._saved = False
@@ -72,7 +74,7 @@ class EnergyCalibrationDialog(QDialog):
         self.title_label.setStyleSheet(theme.card_title_qss())
         root.addWidget(self.title_label)
         self.subtitle_label = QLabel(
-            "在 XZ 或 YZ 切片上拖动两条能量虚线；以 E1 为零点、E1–E2 为目标间距重新生成均匀能量坐标，不改变强度数据。",
+            "在 XZ 或 YZ 切片上拖动 E1、E2 确定目标间距，可选择独立 E0 水平线作为能量零点；按逻辑索引重新生成均匀能量坐标，不改变强度数据。",
             self,
         )
         self.subtitle_label.setWordWrap(True)
@@ -179,6 +181,10 @@ class EnergyCalibrationDialog(QDialog):
     def second_index(self):
         return float(self._second_index)
 
+    @property
+    def zero_index(self):
+        return float(self._zero_index) if self._zero_index is not None else None
+
     def _slice_array(self, plane, normal_index, scan_index):
         if plane == "XZ":
             values = self.raw_data[:, normal_index, :, scan_index]
@@ -201,13 +207,16 @@ class EnergyCalibrationDialog(QDialog):
         self.canvas.setMinimumSize(340, 320)
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.canvas.setFocusPolicy(Qt.ClickFocus)
-        self.canvas.setAccessibleName("能量定标切片与双虚线画布")
+        self.canvas.setAccessibleName("能量定标切片与参考线画布")
         self.axes = self.figure.add_subplot(111)
         normal_index = self._normal_indices[self._plane]
         scan_index = self._bounded_index(scan_index, self.raw_data.shape[3])
         initial_values = self._slice_array(self._plane, normal_index, scan_index)
         self.image = self._create_image(initial_values)
         self._line_transform = blended_transform_factory(self.axes.transAxes, self.axes.transData)
+        self.zero_line, self.zero_handle, self.zero_annotation = self._create_line_artists(
+            "E0", "#54D6FF", "#17191C", "D"
+        )
         self.reference_line, self.reference_handle, self.reference_annotation = self._create_line_artists(
             "E1", "#FFFFFF", "#17191C", "o"
         )
@@ -215,6 +224,7 @@ class EnergyCalibrationDialog(QDialog):
             "E2", "#17191C", "#FFFFFF", "s"
         )
         self._line_artists = {
+            "zero": (self.zero_line, self.zero_handle, self.zero_annotation),
             "reference": (self.reference_line, self.reference_handle, self.reference_annotation),
             "second": (self.second_line, self.second_handle, self.second_annotation),
         }
@@ -348,11 +358,11 @@ class EnergyCalibrationDialog(QDialog):
         self.separator.setStyleSheet(f"color: {theme.BORDER_HEX};")
         layout.addWidget(self.separator)
 
-        self.lines_title_label = QLabel("能量参考线", panel)
+        self.lines_title_label = QLabel("能量参考线与零点", panel)
         self.lines_title_label.setStyleSheet(theme.section_label_qss())
         layout.addWidget(self.lines_title_label)
         self.line_hint_label = QLabel(
-            "拖动图内水平虚线或右侧图外手柄。E1 为参考零点，E2 为第二参考点。",
+            "拖动图内水平虚线或右侧图外手柄调整 E1／E2；未选择 E0 时仍以 E1 为零点。",
             panel,
         )
         self.line_hint_label.setWordWrap(True)
@@ -365,6 +375,32 @@ class EnergyCalibrationDialog(QDialog):
             label.setWordWrap(True)
             label.setStyleSheet(theme.slider_value_qss())
             layout.addWidget(label)
+
+        zero_header = QHBoxLayout()
+        self.zero_title_label = QLabel("能量零点（可选）", panel)
+        self.zero_title_label.setStyleSheet(theme.section_label_qss())
+        zero_header.addWidget(self.zero_title_label)
+        zero_header.addStretch(1)
+        self.zero_button = QPushButton("图上选线", panel)
+        self.zero_button.setAccessibleName("选择能量零点线")
+        self.zero_button.setCheckable(True)
+        self.clear_zero_button = QPushButton("清除", panel)
+        self.clear_zero_button.setAccessibleName("清除能量零点线")
+        self.clear_zero_button.setEnabled(False)
+        zero_header.addWidget(self.zero_button)
+        zero_header.addWidget(self.clear_zero_button)
+        layout.addLayout(zero_header)
+        self.zero_hint_label = QLabel(
+            "点击“图上选线”后在图内单击目标能量位置；E0 生成后也可拖动。", panel
+        )
+        self.zero_hint_label.setWordWrap(True)
+        self.zero_hint_label.setStyleSheet(theme.field_label_qss())
+        layout.addWidget(self.zero_hint_label)
+        self.zero_value_label = QLabel(panel)
+        self.zero_value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.zero_value_label.setWordWrap(True)
+        self.zero_value_label.setStyleSheet(theme.slider_value_qss())
+        layout.addWidget(self.zero_value_label)
 
         self.flip_checkbox = QCheckBox("翻转能量方向（垂直）", panel)
         self.flip_checkbox.setAccessibleName("翻转能量图像方向")
@@ -421,7 +457,7 @@ class EnergyCalibrationDialog(QDialog):
         layout.setSpacing(8)
         self.apply_button = QPushButton("应用定标", area)
         self.apply_button.setAccessibleName("应用能量定标")
-        self.apply_button.setToolTip("以 E1 为零点、E1–E2 为目标间距重新生成均匀能量坐标")
+        self.apply_button.setToolTip("以 E1–E2 为目标间距、可选 E0 为零点重新生成均匀能量坐标")
         self.save_button = QPushButton("保存数据体…", area)
         self.save_button.setAccessibleName("保存能量定标数据体")
         self.save_button.setToolTip("应用成功后，导出包含完整强度与坐标元数据的 .mat 或 .npz")
@@ -437,6 +473,8 @@ class EnergyCalibrationDialog(QDialog):
         self.flip_checkbox.toggled.connect(self._on_flip_changed)
         self.spacing_input.valueChanged.connect(self._on_settings_changed)
         self.unit_edit.textChanged.connect(self._on_settings_changed)
+        self.zero_button.toggled.connect(self._on_zero_mode_toggled)
+        self.clear_zero_button.clicked.connect(self.clear_zero)
         self.apply_button.clicked.connect(self._request_apply)
         self.save_button.clicked.connect(self._request_save)
 
@@ -451,15 +489,18 @@ class EnergyCalibrationDialog(QDialog):
             f"QCheckBox {{ color: {theme.TEXT_2}; background: transparent; }}"
         )
         self.title_label.setStyleSheet(theme.card_title_qss())
-        for label in (self.subtitle_label, self.slice_hint_label, self.line_hint_label):
+        for label in (
+            self.subtitle_label, self.slice_hint_label, self.line_hint_label, self.zero_hint_label
+        ):
             label.setStyleSheet(theme.field_label_qss())
-        for label in (self.slice_title_label, self.lines_title_label):
+        for label in (self.slice_title_label, self.lines_title_label, self.zero_title_label):
             label.setStyleSheet(theme.section_label_qss())
         for label in (
             self.normal_value_label,
             self.scan_value_label,
             self.reference_value_label,
             self.second_value_label,
+            self.zero_value_label,
             self.source_spacing_label,
             self.scale_label,
         ):
@@ -473,8 +514,15 @@ class EnergyCalibrationDialog(QDialog):
             f"QFrame#energyCalibrationActionArea {{ background: {theme.BG_2};"
             f"border-top: 1px solid {theme.BORDER_HEX}; }}"
         )
-        for button in (self.close_button, self.save_button):
+        for button in (
+            self.zero_button, self.clear_zero_button, self.close_button, self.save_button
+        ):
             theme.style_push_button(button, "secondary")
+        self.zero_button.setStyleSheet(
+            self.zero_button.styleSheet()
+            + f"QPushButton:checked {{ background: {theme.ACCENT_SOFT}; color: {theme.ACCENT};"
+            f"border: 1px solid {theme.ACCENT}; }}"
+        )
         theme.style_push_button(self.apply_button, "primary")
         self.spacing_input.setStyleSheet(theme.value_input_qss())
         self.unit_edit.setStyleSheet(theme.value_input_qss())
@@ -485,7 +533,7 @@ class EnergyCalibrationDialog(QDialog):
         self.axes.yaxis.label.set_color(theme.TEXT_2)
         for spine in self.axes.spines.values():
             spine.set_color(theme.BORDER_HEX)
-        for annotation in (self.reference_annotation, self.second_annotation):
+        for annotation in (self.zero_annotation, self.reference_annotation, self.second_annotation):
             annotation.set_color(theme.TEXT_1)
             annotation.set_bbox({
                 "boxstyle": "round,pad=0.2",
@@ -602,12 +650,37 @@ class EnergyCalibrationDialog(QDialog):
     def set_second_index(self, value):
         self._set_line_index("second", value)
 
+    def set_zero_index(self, value):
+        self._set_line_index("zero", value)
+
+    def clear_zero(self):
+        if self._zero_index is None:
+            return
+        self._zero_index = None
+        if self._dragging_line == "zero":
+            self._dragging_line = None
+        self._invalidate_application()
+        self._refresh_reference_lines()
+        self._refresh_measurement()
+
+    def _on_zero_mode_toggled(self, checked):
+        self.canvas.setCursor(QCursor(Qt.CrossCursor if checked else Qt.ArrowCursor))
+        self.zero_hint_label.setText(
+            "正在选择 E0：在图内左键单击目标能量位置，再次点击按钮可取消。"
+            if checked
+            else "点击“图上选线”后在图内单击目标能量位置；E0 生成后也可拖动。"
+        )
+
     def _set_line_index(self, name, value):
         value = float(value)
         if not np.isfinite(value):
             return
         value = min(max(value, 0.0), float(self.raw_data.shape[2] - 1))
-        attribute = "_reference_index" if name == "reference" else "_second_index"
+        attribute = {
+            "reference": "_reference_index",
+            "second": "_second_index",
+            "zero": "_zero_index",
+        }[name]
         if getattr(self, attribute) == value:
             return
         setattr(self, attribute, value)
@@ -630,11 +703,17 @@ class EnergyCalibrationDialog(QDialog):
 
     def _refresh_reference_lines(self):
         for name, logical in (
+            ("zero", self._zero_index),
             ("reference", self._reference_index),
             ("second", self._second_index),
         ):
-            physical = self._physical_energy(logical)
             line, handle, annotation = self._line_artists[name]
+            visible = logical is not None
+            for artist in (line, handle, annotation):
+                artist.set_visible(visible)
+            if not visible:
+                continue
+            physical = self._physical_energy(logical)
             line.set_data([-0.055, 1.065], [physical, physical])
             handle.set_data([1.045], [physical])
             position, vertical_alignment = self._annotation_layout(name, physical)
@@ -647,37 +726,49 @@ class EnergyCalibrationDialog(QDialog):
         self.second_value_label.setText(
             f"E2  逻辑 {self._second_index:.3f} · {self._physical_energy(self._second_index):.6g} {energy_unit}".rstrip()
         )
+        self.clear_zero_button.setEnabled(self._zero_index is not None)
+        if self._zero_index is None:
+            self.zero_value_label.setText("E0  尚未选择（沿用 E1）")
+        else:
+            self.zero_value_label.setText(
+                f"E0  逻辑 {self._zero_index:.3f} · {self._physical_energy(self._zero_index):.6g} {energy_unit}".rstrip()
+            )
         self.canvas.draw_idle()
 
     def _line_at_event(self, event):
-        handle_hits = []
-        for name, logical in (
+        lines = [
             ("reference", self._reference_index),
             ("second", self._second_index),
-        ):
+        ]
+        if self._zero_index is not None:
+            lines.insert(0, ("zero", self._zero_index))
+        handle_hits = []
+        for name, logical in lines:
             handle = self._line_artists[name][1]
             x, y = handle.get_transform().transform((1.045, self._physical_energy(logical)))
             distance = float(np.hypot(event.x - x, event.y - y))
             if distance <= 12.0:
                 handle_hits.append((distance, name))
         if handle_hits:
-            return min(handle_hits)[1]
+            return min(handle_hits, key=lambda item: item[0])[1]
         bounds = self.axes.bbox
         if not bounds.x0 - 35 <= event.x <= bounds.x1 + 55:
             return None
         line_hits = []
-        for name, logical in (
-            ("reference", self._reference_index),
-            ("second", self._second_index),
-        ):
+        for name, logical in lines:
             _x, y = self.axes.transData.transform((0.0, self._physical_energy(logical)))
             distance = abs(float(event.y - y))
             if distance <= 7.0:
                 line_hits.append((distance, name))
-        return min(line_hits)[1] if line_hits else None
+        return min(line_hits, key=lambda item: item[0])[1] if line_hits else None
 
     def _on_canvas_press(self, event):
         if event.button != 1:
+            return
+        if self.zero_button.isChecked():
+            if event.inaxes is self.axes and event.ydata is not None:
+                self.set_zero_index(self._logical_energy(event.ydata))
+                self.zero_button.setChecked(False)
             return
         self._dragging_line = self._line_at_event(event)
         if self._dragging_line is not None:
@@ -707,6 +798,7 @@ class EnergyCalibrationDialog(QDialog):
             self._second_index,
             target,
             unit=self.unit_edit.text().strip(),
+            zero_index=self.zero_index,
         )
 
     def _refresh_measurement(self):

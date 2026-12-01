@@ -80,11 +80,12 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
         )
 
     def drag_energy_line(self, dialog, name, target_index):
-        start = self.canvas_point(
-            dialog,
-            1.045,
-            dialog.reference_index if name == "reference" else dialog.second_index,
-        )
+        current = {
+            "reference": dialog.reference_index,
+            "second": dialog.second_index,
+            "zero": dialog.zero_index,
+        }[name]
+        start = self.canvas_point(dialog, 1.045, current)
         end = self.canvas_point(dialog, 1.045, target_index)
         press = QMouseEvent(
             QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
@@ -99,6 +100,16 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
         QApplication.sendEvent(dialog.canvas, move)
         QApplication.sendEvent(dialog.canvas, release)
         self.app.processEvents()
+
+    def select_zero(self, dialog, logical_index):
+        dialog.zero_button.click()
+        self.assertTrue(dialog.zero_button.isChecked())
+        QTest.mouseClick(
+            dialog.canvas, Qt.LeftButton, pos=self.canvas_point(dialog, 0.5, logical_index)
+        )
+        self.app.processEvents()
+        self.assertFalse(dialog.zero_button.isChecked())
+        self.assertAlmostEqual(dialog.zero_index, logical_index, delta=0.04)
 
     def test_default_xz_slice_shared_sliders_and_no_colorbar(self):
         dialog = self.dialog(normal_index=1, scan_index=1)
@@ -195,6 +206,44 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
         self.assertTrue(dialog.axes.yaxis_inverted())
         self.assertNotEqual(dialog.reference_index, dialog.second_index)
 
+    def test_zero_line_click_drag_clear_and_independent_energy_axis(self):
+        dialog = self.dialog()
+        self.assertIsNone(dialog.zero_index)
+        self.assertFalse(dialog.zero_line.get_visible())
+        reference = dialog.reference_index
+        second = dialog.second_index
+
+        self.select_zero(dialog, 2.25)
+        self.assertTrue(dialog.zero_line.get_visible())
+        self.assertTrue(dialog.zero_handle.get_visible())
+        self.assertTrue(dialog.clear_zero_button.isEnabled())
+        self.assertEqual((dialog.reference_index, dialog.second_index), (reference, second))
+        self.assertIn("E0", dialog.zero_value_label.text())
+
+        dialog.set_reference_index(1.0)
+        dialog.set_second_index(4.0)
+        dialog.spacing_input.setValue(0.3)
+        result = dialog._calibration()
+        expected = (np.arange(self.raw.shape[2], dtype=np.float64) - dialog.zero_index) * 0.1
+        np.testing.assert_allclose(result.energy, expected)
+        self.assertAlmostEqual(np.interp(dialog.zero_index, np.arange(5), result.energy), 0.0)
+
+        dialog.flip_checkbox.setChecked(True)
+        self.app.processEvents()
+        dialog.canvas.draw()
+        self.drag_energy_line(dialog, "zero", 0.5)
+        self.assertAlmostEqual(dialog.zero_index, 0.5, delta=0.04)
+        self.assertTrue(dialog.axes.yaxis_inverted())
+
+        dialog.clear_zero_button.click()
+        self.assertIsNone(dialog.zero_index)
+        self.assertFalse(dialog.zero_line.get_visible())
+        self.assertFalse(dialog.clear_zero_button.isEnabled())
+        fallback = dialog._calibration()
+        np.testing.assert_allclose(
+            fallback.energy, (np.arange(self.raw.shape[2], dtype=np.float64) - 1.0) * 0.1
+        )
+
     def test_fractional_logical_indices_produce_uniform_readonly_axis_and_signal(self):
         dialog = self.dialog()
         applies = []
@@ -253,6 +302,7 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
         changes = (
             ("reference", lambda: dialog.set_reference_index(1.25)),
             ("second", lambda: dialog.set_second_index(3.5)),
+            ("zero", lambda: self.select_zero(dialog, 2.25)),
             ("spacing", lambda: dialog.spacing_input.setValue(2.0)),
             ("unit", lambda: dialog.unit_edit.setText("meV")),
             ("plane", lambda: dialog.plane_combo.setCurrentText("YZ")),

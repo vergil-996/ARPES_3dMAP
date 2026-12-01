@@ -571,7 +571,11 @@ class SourceWorkspaceMixin:
             nonlocal applied
             try:
                 candidate = self.core.copy_with_momentum_calibration(
-                    point_a, point_b, target_distance, unit=unit
+                    point_a,
+                    point_b,
+                    target_distance,
+                    unit=unit,
+                    zero_point=getattr(calibration, "zero_point", None),
                 )
                 if candidate.raw_data.shape != self.core.raw_data.shape:
                     raise ValueError("定标后的数据维度发生变化。")
@@ -612,7 +616,11 @@ class SourceWorkspaceMixin:
             nonlocal applied
             try:
                 candidate = self.core.copy_with_energy_calibration(
-                    reference_index, second_index, target_spacing, unit=unit
+                    reference_index,
+                    second_index,
+                    target_spacing,
+                    unit=unit,
+                    zero_index=getattr(calibration, "zero_index", None),
                 )
                 if candidate.raw_data.shape != self.core.raw_data.shape:
                     raise ValueError("定标后的数据维度发生变化。")
@@ -636,25 +644,28 @@ class SourceWorkspaceMixin:
             axis_dialog.done(axis_dialog.CALIBRATION_APPLIED)
         return applied
 
-    @staticmethod
-    def _momentum_calibration_scale(previous_core, candidate):
+    def _remap_momentum_page_geometry(self, previous_core, candidate):
         import math
 
-        for key in ("X", "Y"):
-            before = previous_core.coords.get(key)
-            after = candidate.coords.get(key)
-            if before is None or after is None:
-                continue
-            for old_value, new_value in zip(before, after):
-                old_value = float(old_value)
-                if old_value == 0.0:
-                    continue
-                scale = float(new_value) / old_value
-                if math.isfinite(scale) and scale > 0.0:
-                    return scale
-        raise ValueError("无法从定标坐标确定比例。")
+        def map_value(axis, value):
+            logical = previous_core.physical_to_logical(axis, float(value), clamp=False)
+            mapped = candidate.logical_to_physical(axis, logical, clamp=False)
+            if not math.isfinite(mapped):
+                raise ValueError("定标后的动量范围包含非有限值。")
+            return mapped
 
-    def _scale_momentum_page_geometry(self, scale):
+        def map_pair(values, axis, low_key, up_key):
+            if values.get(low_key) is not None:
+                values[low_key] = map_value(axis, values[low_key])
+            if values.get(up_key) is not None:
+                values[up_key] = map_value(axis, values[up_key])
+            if (
+                values.get(low_key) is not None
+                and values.get(up_key) is not None
+                and values[low_key] > values[up_key]
+            ):
+                values[low_key], values[up_key] = values[up_key], values[low_key]
+
         undo = []
         for spec in self.left_workspace.page_specs.values():
             params = spec.params
@@ -662,21 +673,17 @@ class SourceWorkspaceMixin:
             if isinstance(interval, dict) and interval.get("axis_key") in ("X", "Y"):
                 undo.append((params, "axis_interval", interval))
                 updated = copy.deepcopy(interval)
-                for key in ("minimum", "maximum", "low", "up"):
-                    if updated.get(key) is not None:
-                        updated[key] = float(updated[key]) * scale
+                axis = interval["axis_key"]
+                map_pair(updated, axis, "minimum", "maximum")
+                map_pair(updated, axis, "low", "up")
                 params["axis_interval"] = updated
 
             domain = params.get("axis_domain")
-            if (
-                isinstance(domain, dict)
-                and self._axis_index_for_interval(spec) in (0, 1)
-            ):
+            axis_index = self._axis_index_for_interval(spec)
+            if isinstance(domain, dict) and axis_index in (0, 1):
                 undo.append((params, "axis_domain", domain))
                 updated = copy.deepcopy(domain)
-                for key in ("minimum", "maximum"):
-                    if updated.get(key) is not None:
-                        updated[key] = float(updated[key]) * scale
+                map_pair(updated, "X" if axis_index == 0 else "Y", "minimum", "maximum")
                 params["axis_domain"] = updated
 
             regions = params.get("crop_regions")
@@ -688,10 +695,13 @@ class SourceWorkspaceMixin:
                 axes = list(region.get("axes") or ())
                 bounds = list(region.get("bounds") or ())
                 for axis_index, key in enumerate(axes):
-                    if key not in ("X", "Y") or 2 * axis_index + 1 >= len(bounds):
+                    bound_index = 2 * axis_index
+                    if key not in ("X", "Y") or bound_index + 1 >= len(bounds):
                         continue
-                    bounds[2 * axis_index] = float(bounds[2 * axis_index]) * scale
-                    bounds[2 * axis_index + 1] = float(bounds[2 * axis_index + 1]) * scale
+                    low = map_value(key, bounds[bound_index])
+                    up = map_value(key, bounds[bound_index + 1])
+                    bounds[bound_index] = min(low, up)
+                    bounds[bound_index + 1] = max(low, up)
                 region["bounds"] = bounds
             params["crop_regions"] = updated_regions
         return undo
@@ -761,13 +771,13 @@ class SourceWorkspaceMixin:
         active = manager.active() if manager is not None else None
         if active is None:
             raise RuntimeError("当前没有可定标的数据源。")
+        previous_core = self.core
         previous_state = self._store_active_session().state
-        scale = self._momentum_calibration_scale(self.core, candidate)
         geometry_undo = []
         try:
             self._invalidate_pending_tasks()
             self._clear_interaction_objects()
-            geometry_undo = self._scale_momentum_page_geometry(scale)
+            geometry_undo = self._remap_momentum_page_geometry(previous_core, candidate)
             self.core = candidate
             self.original_raw_data = candidate.raw_data
             self.base_raw_data = candidate.raw_data

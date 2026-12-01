@@ -10,7 +10,7 @@ def region_layers_2d(fields, data, slice_info, coords):
     """Scalar crop layers preserve the original background's interpolation path."""
     context = dict(fields.get("geometry_context", {}), view="2d", data=data, coords=coords,
                    slice_info=slice_info)
-    axes, domain = geometry(context)
+    _, domain = geometry(context)
     layers = []
     flip = bool(slice_info.get("display_e_flip"))
     for region in fields["regions"]:
@@ -23,10 +23,9 @@ def region_layers_2d(fields, data, slice_info, coords):
         # crop's exact rectangle, changing pixels outside that rectangle.
         masked = np.ma.masked_invalid(values)
         logical = tuple(v + domain[2*i] for i, s in enumerate(slices) for v in (s.start, s.stop-1))
-        raw_extent = tuple(float(coords[key][int(v)]) for key, pair in zip(axes, zip(logical[::2], logical[1::2])) for v in pair)
         # Keep the mask oriented along with the samples (np.asarray loses it).
-        image = orient_2d(masked.data, slice_info, raw_extent)
-        mask = orient_2d(np.ma.getmaskarray(masked), slice_info, raw_extent)
+        image = orient_2d(masked.data, slice_info)
+        mask = orient_2d(np.ma.getmaskarray(masked), slice_info)
         extent = physical_bounds(context, logical)
         if flip and int(slice_info["axis"]) in (0, 1):
             # 主图把 E 轴刻度与像素一起镜像，区域层必须用同一显示方向，

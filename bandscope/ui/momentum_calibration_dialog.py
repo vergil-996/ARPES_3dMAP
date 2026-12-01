@@ -5,7 +5,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QKeySequence
+from PyQt5.QtGui import QCursor, QKeySequence
 from PyQt5.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
@@ -152,6 +152,7 @@ class MomentumCalibrationDialog(QDialog):
         self.energy = self._coordinates("E", self.raw_data.shape[2])
         self.scan = self._coordinates("delay", self.raw_data.shape[3])
         self._points = []
+        self._zero_point = None
         self._applied = False
         self._saved = False
         self._distance_touched = False
@@ -170,7 +171,7 @@ class MomentumCalibrationDialog(QDialog):
         title.setStyleSheet(theme.card_title_qss())
         root.addWidget(title)
         subtitle = QLabel(
-            "在同一 XY 切片上选取两点；切片取区间中心最近采样（不积分），仅统一缩放 Kx、Ky，保留零点、方向、采样比例与强度数据。",
+            "在同一 XY 切片上选取两点确定间距，可选 K0 作为独立零点；切片取区间中心最近采样（不积分），仅统一缩放并按 K0 平移 Kx、Ky，保留方向、采样比例与强度数据。",
             self,
         )
         self.subtitle_label = subtitle
@@ -226,6 +227,7 @@ class MomentumCalibrationDialog(QDialog):
         self._apply_theme()
         self._refresh_slice()
         self._refresh_points()
+        self._refresh_zero()
         theme.changed.connect(self._on_theme_changed)
         self.destroyed.connect(self._disconnect_theme)
 
@@ -277,6 +279,15 @@ class MomentumCalibrationDialog(QDialog):
         ]
         for annotation in self._point_annotations:
             annotation.set_visible(False)
+        self._zero_marker = self.axes.scatter(
+            [], [], s=120, marker="*", facecolors="#54D6FF",
+            edgecolors="#17191C", linewidths=1.0, zorder=23,
+        )
+        self._zero_annotation = self.axes.text(
+            0, 0, "K0", color="#54D6FF", fontsize=10, fontweight="bold", zorder=24
+        )
+        self._zero_marker.set_visible(False)
+        self._zero_annotation.set_visible(False)
         self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
         layout.addWidget(self.canvas)
         return card
@@ -363,6 +374,32 @@ class MomentumCalibrationDialog(QDialog):
             label.setStyleSheet(theme.slider_value_qss())
             layout.addWidget(label)
 
+        zero_header = QHBoxLayout()
+        self.zero_title_label = QLabel("零点（可选）", panel)
+        self.zero_title_label.setStyleSheet(theme.section_label_qss())
+        zero_header.addWidget(self.zero_title_label)
+        zero_header.addStretch(1)
+        self.zero_button = QPushButton("图上选点", panel)
+        self.zero_button.setAccessibleName("选择动量零点")
+        self.zero_button.setCheckable(True)
+        self.clear_zero_button = QPushButton("清除", panel)
+        self.clear_zero_button.setAccessibleName("清除动量零点")
+        self.clear_zero_button.setEnabled(False)
+        zero_header.addWidget(self.zero_button)
+        zero_header.addWidget(self.clear_zero_button)
+        layout.addLayout(zero_header)
+        self.zero_hint_label = QLabel(
+            "点击“图上选点”后在切片中单击 K0；未选择时保留当前坐标零点。", panel
+        )
+        self.zero_hint_label.setWordWrap(True)
+        self.zero_hint_label.setStyleSheet(theme.field_label_qss())
+        layout.addWidget(self.zero_hint_label)
+        self.zero_value_label = QLabel(panel)
+        self.zero_value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.zero_value_label.setWordWrap(True)
+        self.zero_value_label.setStyleSheet(theme.slider_value_qss())
+        layout.addWidget(self.zero_value_label)
+
         measurement_form = QFormLayout()
         measurement_form.setHorizontalSpacing(10)
         measurement_form.setVerticalSpacing(7)
@@ -409,7 +446,7 @@ class MomentumCalibrationDialog(QDialog):
         layout.setSpacing(8)
         self.apply_button = QPushButton("应用定标", area)
         self.apply_button.setAccessibleName("应用两点动量定标")
-        self.apply_button.setToolTip("将两点间距设为实际值，统一缩放 Kx 与 Ky")
+        self.apply_button.setToolTip("将两点间距设为实际值，统一缩放 Kx 与 Ky，并以可选 K0 为零点")
         self.save_button = QPushButton("保存数据体…", area)
         self.save_button.setAccessibleName("保存定标数据体")
         self.save_button.setToolTip("应用成功后，导出包含完整强度与坐标元数据的 .mat 或 .npz")
@@ -425,6 +462,8 @@ class MomentumCalibrationDialog(QDialog):
         self.unit_edit.textChanged.connect(self._on_settings_changed)
         self.undo_button.clicked.connect(self.undo_point)
         self.clear_button.clicked.connect(self.clear_points)
+        self.zero_button.toggled.connect(self._on_zero_mode_toggled)
+        self.clear_zero_button.clicked.connect(self.clear_zero)
         self.apply_button.clicked.connect(self._request_apply)
         self.save_button.clicked.connect(self._request_save)
 
@@ -434,15 +473,16 @@ class MomentumCalibrationDialog(QDialog):
             f"QLabel {{ color: {theme.TEXT_1}; }}"
         )
         self.title_label.setStyleSheet(theme.card_title_qss())
-        for label in (self.subtitle_label, self.point_hint_label):
+        for label in (self.subtitle_label, self.point_hint_label, self.zero_hint_label):
             label.setStyleSheet(theme.field_label_qss())
-        for label in (self.slice_title_label, self.points_title_label):
+        for label in (self.slice_title_label, self.points_title_label, self.zero_title_label):
             label.setStyleSheet(theme.section_label_qss())
         for label in (
             self.energy_value_label,
             self.scan_value_label,
             self.point_a_label,
             self.point_b_label,
+            self.zero_value_label,
             self.source_distance_label,
             self.scale_label,
         ):
@@ -456,8 +496,16 @@ class MomentumCalibrationDialog(QDialog):
             f"QFrame#calibrationActionArea {{ background: {theme.BG_2};"
             f"border-top: 1px solid {theme.BORDER_HEX}; }}"
         )
-        for button in (self.undo_button, self.clear_button, self.close_button, self.save_button):
+        for button in (
+            self.undo_button, self.clear_button, self.zero_button,
+            self.clear_zero_button, self.close_button, self.save_button,
+        ):
             theme.style_push_button(button, "secondary")
+        self.zero_button.setStyleSheet(
+            self.zero_button.styleSheet()
+            + f"QPushButton:checked {{ background: {theme.ACCENT_SOFT}; color: {theme.ACCENT};"
+            f"border: 1px solid {theme.ACCENT}; }}"
+        )
         theme.style_push_button(self.apply_button, "primary")
         self.distance_input.setStyleSheet(theme.value_input_qss())
         self.unit_edit.setStyleSheet(theme.value_input_qss())
@@ -494,6 +542,10 @@ class MomentumCalibrationDialog(QDialog):
     def point_b(self):
         return tuple(self._points[1]) if len(self._points) > 1 else None
 
+    @property
+    def zero_point(self):
+        return tuple(self._zero_point) if self._zero_point is not None else None
+
     def _on_canvas_press(self, event):
         if event.button != 1 or event.inaxes is not self.axes:
             return
@@ -505,6 +557,11 @@ class MomentumCalibrationDialog(QDialog):
         )
         if not self._point_in_bounds(point):
             self._set_status("选点超出数据范围，请在有效 Kx / Ky 坐标内点击。", error=True)
+            return
+        if self.zero_button.isChecked():
+            self._zero_point = point
+            self.zero_button.setChecked(False)
+            self._refresh_zero()
             return
         if len(self._points) < 2:
             self._points.append(point)
@@ -529,18 +586,47 @@ class MomentumCalibrationDialog(QDialog):
         self._points.clear()
         self._refresh_points()
 
-    def _refresh_points(self):
-        self._invalidate_application()
-        self.undo_button.setEnabled(bool(self._points))
-        self.clear_button.setEnabled(bool(self._points))
-        self._refresh_point_labels()
-        if not self._points:
+    def clear_zero(self):
+        if self._zero_point is None:
+            return
+        self._zero_point = None
+        self._refresh_zero()
+
+    def _on_zero_mode_toggled(self, checked):
+        self.canvas.setCursor(QCursor(Qt.CrossCursor if checked else Qt.ArrowCursor))
+        self._refresh_interaction_hint()
+
+    def _refresh_interaction_hint(self):
+        if self.zero_button.isChecked():
+            hint = "正在选择 K0：在 XY 切片上左键单击零点，再次点击按钮可取消。"
+        elif not self._points:
             hint = "左键选择 P1。"
         elif len(self._points) == 1:
             hint = "左键选择 P2；Ctrl+Z 可撤销。"
         else:
             hint = "再次左键点击可替换 P2；Ctrl+Z 撤销，Delete 清除。"
         self.point_hint_label.setText(hint)
+
+    def _refresh_zero(self):
+        self._invalidate_application()
+        self.clear_zero_button.setEnabled(self._zero_point is not None)
+        if self._zero_point is None:
+            self.zero_value_label.setText("K0  尚未选择（保留当前零点）")
+        else:
+            physical = self._physical_point(self._zero_point)
+            self.zero_value_label.setText(
+                f"K0  逻辑 ({self._zero_point[0]:.3f}, {self._zero_point[1]:.3f})\n"
+                f"     Kx {physical[0]:.5g} · Ky {physical[1]:.5g}"
+            )
+        self._refresh_interaction_hint()
+        self._refresh_overlay()
+
+    def _refresh_points(self):
+        self._invalidate_application()
+        self.undo_button.setEnabled(bool(self._points))
+        self.clear_button.setEnabled(bool(self._points))
+        self._refresh_point_labels()
+        self._refresh_interaction_hint()
         self._refresh_measurement(reset_target=len(self._points) == 2)
         self._refresh_overlay()
 
@@ -582,6 +668,15 @@ class MomentumCalibrationDialog(QDialog):
             annotation.set_visible(visible)
             if visible:
                 annotation.set_position((physical[index][0] + 0.015 * self._x_span(), physical[index][1]))
+        zero_visible = self._zero_point is not None
+        self._zero_marker.set_visible(zero_visible)
+        self._zero_annotation.set_visible(zero_visible)
+        if zero_visible:
+            zero = self._physical_point(self._zero_point)
+            self._zero_marker.set_offsets([zero])
+            self._zero_annotation.set_position((zero[0] + 0.015 * self._x_span(), zero[1]))
+        else:
+            self._zero_marker.set_offsets(np.empty((0, 2)))
         self.canvas.draw_idle()
 
     def _x_span(self):
@@ -602,6 +697,7 @@ class MomentumCalibrationDialog(QDialog):
             self.point_b,
             target,
             unit=self.unit_edit.text().strip(),
+            zero_point=self.zero_point,
         )
 
     def _refresh_measurement(self, *, reset_target=False):
@@ -738,7 +834,7 @@ class MomentumCalibrationDialog(QDialog):
         self.axes.set_ylim(float(np.min(y_edges)), float(np.max(y_edges)))
         self._refresh_slice()
         self._refresh_point_labels()
-        self._refresh_overlay()
+        self._refresh_zero()
         self._refresh_measurement()
 
     def set_applied(self, success: bool, message: str = "", core=None):

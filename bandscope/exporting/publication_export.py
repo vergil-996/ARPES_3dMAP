@@ -325,11 +325,8 @@ def _freeze_enhancement(window, snapshot, spec, context, render_context, *, disp
         frozen["layers"] = copy.deepcopy(region_layers_2d(fields, context["data"],
                                                         render_context["slice_info"], context["coords"]))
         info = render_context["slice_info"]
-        idx = int(info["axis"])
-        keys = [("Y", "E"), ("X", "E"), ("X", "Y")][idx]
-        extent = info.get("extent_override") or [float(context["coords"][k][j]) for k in keys for j in (0, -1)]
-        frozen["color"] = orient_2d(frozen["color"], info, extent).copy()
-        frozen["alpha"] = orient_2d(frozen["alpha"], info, extent).copy()
+        frozen["color"] = orient_2d(frozen["color"], info).copy()
+        frozen["alpha"] = orient_2d(frozen["alpha"], info).copy()
     snapshot.payload["enhancement"] = frozen
     snapshot.payload["level_info"] = frozen["background_level_info"]
     if frozen["active"]:
@@ -484,13 +481,6 @@ def _freeze_2d(window, snapshot: PublicationSnapshot, render_context) -> None:
     title = slice_info.get("title_override", title)
     ext = slice_info.get("extent_override", ext)
     ext = [float(value) for value in ext]
-    # 与主视图一致：降序 extent 归一化并同步翻转像素
-    if ext[0] > ext[1]:
-        img = np.flip(img, axis=1)
-        ext[0], ext[1] = ext[1], ext[0]
-    if ext[2] > ext[3]:
-        img = np.flip(img, axis=0)
-        ext[2], ext[3] = ext[3], ext[2]
 
     # 与主视图一致：E 轴翻转是画面镜像，像素与 E 轴刻度一起反向，ext 交给
     # render_2d 的 set_ylim 后自然成为降序刻度。

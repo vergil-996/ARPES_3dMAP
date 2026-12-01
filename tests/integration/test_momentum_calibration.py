@@ -26,6 +26,7 @@ class FakeMomentumCalibrationDialog(QDialog):
         self.core = core
         self.energy_index = energy_index
         self.scan_index = scan_index
+        self.zero_point = None
         self.applied_results = []
         self.applied_cores = []
         self.saved_results = []
@@ -37,6 +38,8 @@ class FakeMomentumCalibrationDialog(QDialog):
             if action[0] == "apply":
                 _, point_a, point_b, distance, unit = action
                 self.apply_requested.emit(point_a, point_b, distance, unit)
+            elif action[0] == "zero":
+                self.zero_point = action[1]
             elif action[0] == "save":
                 self.save_requested.emit()
         return QDialog.Rejected
@@ -213,6 +216,38 @@ class MomentumCalibrationIntegrationTests(unittest.TestCase):
         self.assertEqual(analysis.params["axis_domain"]["maximum"], 8.0)
         self.assertEqual(analysis.params["crop_regions"][0]["bounds"], [-4.0, 4.0, 20.0, 40.0])
         self.assertIn("Kx", w.left_workspace.page_tree.source_meta.text())
+
+    def test_independent_zero_point_shifts_axes_and_remaps_page_geometry(self):
+        analysis = self.add_analysis()
+        analysis.params["axis_interval"] = {
+            "axis_key": "X", "minimum": -2.0, "maximum": 4.0,
+            "low": 0.0, "up": 2.0, "locked": False,
+        }
+        analysis.params["axis_domain"] = {"minimum": -2.0, "maximum": 4.0}
+        analysis.params["crop_regions"] = [{
+            "view": "2d", "operation": "crop", "axes": ("X", "Y"),
+            "bounds": (-2.0, 2.0, 10.0, 20.0),
+        }]
+        original = self.window.core
+
+        self.assertTrue(self.run_calibration([
+            ("zero", (1.0, 0.0)),
+            self.apply_action(),
+        ]))
+
+        np.testing.assert_allclose(self.window.core.coords["X"], [-4.0, 0.0, 4.0, 8.0])
+        np.testing.assert_allclose(self.window.core.coords["Y"], [0.0, 20.0, 60.0])
+        np.testing.assert_array_equal(original.coords["X"], self.x)
+        np.testing.assert_array_equal(original.coords["Y"], self.y)
+        self.assertEqual(analysis.params["axis_interval"], {
+            "axis_key": "X", "minimum": -4.0, "maximum": 8.0,
+            "low": 0.0, "up": 4.0, "locked": False,
+        })
+        self.assertEqual(analysis.params["axis_domain"], {"minimum": -4.0, "maximum": 8.0})
+        self.assertEqual(
+            analysis.params["crop_regions"][0]["bounds"], [-4.0, 4.0, 0.0, 20.0]
+        )
+        np.testing.assert_array_equal(self.window.core.raw_data, self.raw)
 
     def test_repeated_apply_uses_latest_core(self):
         original = self.window.core

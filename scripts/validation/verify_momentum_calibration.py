@@ -1,4 +1,4 @@
-"""Real-window acceptance for two-point Kx/Ky momentum calibration.
+"""Real-window acceptance for two-point Kx/Ky calibration with an independent zero.
 
 Usage: .venv/Scripts/python.exe scripts/validation/verify_momentum_calibration.py [data.npz]
 Defaults to .local/data/WSe2_step.npz and writes .local/outputs/momentum-calibration/.
@@ -352,8 +352,31 @@ def main():
             position = QPointF(x / ratio, (height - y) / ratio).toPoint()
             QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, position)
         app.processEvents()
+        zero_point = (0.50 * (nx - 1), 0.50 * (ny - 1))
+        zero_button = _find_button(dialog, ("zero_button",), "图上选点")
+        zero_button.click()
+        physical_zero = _physical_point(core, zero_point)
+        x, y = axes.transData.transform(physical_zero)
+        ratio = canvas.devicePixelRatioF()
+        height = canvas.get_width_height(physical=True)[1]
+        position = QPointF(x / ratio, (height - y) / ratio).toPoint()
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, position)
+        app.processEvents()
+        state["zero_point"] = tuple(float(value) for value in dialog.zero_point)
+        zero_tolerance = (
+            max(0.02, 2.5 * (nx - 1) / max(axes.bbox.width, 1.0)),
+            max(0.02, 2.5 * (ny - 1) / max(axes.bbox.height, 1.0)),
+        )
+        record(
+            "K0 通过真实鼠标在 XY 图中选点且选完自动退出模式",
+            np.allclose(state["zero_point"], zero_point, rtol=0.0, atol=zero_tolerance)
+            and not zero_button.isChecked()
+            and dialog._zero_marker.get_visible(),
+            {"target": zero_point, "selected": state["zero_point"],
+             "tolerance": zero_tolerance},
+        )
         record("能量切片滑条可调整", slider.value() >= slider.minimum(), slider.value())
-        executed.append("XY 切片选两个逻辑点并输入实际间距与单位")
+        executed.append("XY 切片选两个逻辑点与独立 K0，并输入实际间距与单位")
         state["apply_button"].click()
         wait_for(
             "定标应用",
@@ -374,14 +397,22 @@ def main():
         record("宿主替换为新 core", core is not original)
         source = _source_distance(original, point_a, point_b)
         scale = target / source
-        expected_x = state["original_x"] * scale
-        expected_y = state["original_y"] * scale
+        zero_physical = _physical_point(original, state["zero_point"])
+        expected_x = (state["original_x"] - zero_physical[0]) * scale
+        expected_y = (state["original_y"] - zero_physical[1]) * scale
         np.testing.assert_allclose(core.coords["X"], expected_x, rtol=1e-11, atol=1e-12)
         np.testing.assert_allclose(core.coords["Y"], expected_y, rtol=1e-11, atol=1e-12)
         np.testing.assert_allclose(core.coordinate_candidates["kx"], expected_x, rtol=1e-11, atol=1e-12)
         np.testing.assert_allclose(core.coordinate_candidates["ky"], expected_y, rtol=1e-11, atol=1e-12)
-        record("两点距离统一缩放 Kx/Ky 并更新 candidates", True,
-               {"source_distance": source, "target_distance": target, "scale": scale})
+        positions_x = np.arange(expected_x.size, dtype=np.float64)
+        positions_y = np.arange(expected_y.size, dtype=np.float64)
+        record(
+            "两点距离统一缩放且所选 K0 映射为坐标零点",
+            np.isclose(np.interp(state["zero_point"][0], positions_x, core.coords["X"]), 0.0, atol=1e-11)
+            and np.isclose(np.interp(state["zero_point"][1], positions_y, core.coords["Y"]), 0.0, atol=1e-11),
+            {"source_distance": source, "target_distance": target, "scale": scale,
+             "zero_point": state["zero_point"]},
+        )
         np.testing.assert_array_equal(core.raw_data, state["original_raw"])
         np.testing.assert_array_equal(core.source_array, state["original_source"])
         np.testing.assert_allclose(core.coords["E"], state["original_e"])

@@ -534,34 +534,16 @@ class PluginSession:
 
     @staticmethod
     def _display_orientation(data, x_values, y_values, context, window):
-        """把二维快照对齐到画面方向，数组与坐标一起翻。
-
-        规则与 ``VisualEngine.render_2d_slice`` 完全一致：
-
-        - 落轴的坐标降序时，画面会把像素翻成升序标签；
-        - E 翻转开关生效时（落轴是 X/Y 切片，能量在纵轴），画面再镜像一次。
-
-        翻转之后 ``data[i, j]`` 仍然对应 ``(x[i], y[j])``：插件看到的就是画面
-        上那张图，且方向不靠猜。翻转是复制，不改动画面数组。
-        """
+        """把二维快照对齐到画面方向，仅应用用户主动开启的 E 轴翻转。"""
         slice_info = context.get("slice_info") or {}
         try:
             slice_axis = int(slice_info.get("axis", -1))
         except (TypeError, ValueError):
             slice_axis = -1
-        flip_x = bool(np.asarray(x_values).size > 1 and float(x_values[0]) > float(x_values[-1]))
-        flip_y = bool(np.asarray(y_values).size > 1 and float(y_values[0]) > float(y_values[-1]))
-        if slice_axis in (0, 1) and PluginSession._e_flip(window):
-            flip_y = not flip_y
-        if not flip_x and not flip_y:
+        if slice_axis not in (0, 1) or not PluginSession._e_flip(window):
             return data, x_values, y_values
-        result = np.array(data, dtype=np.float64, copy=True)
-        if flip_x:
-            result = np.flip(result, axis=0)
-            x_values = np.asarray(x_values, dtype=np.float64)[::-1]
-        if flip_y:
-            result = np.flip(result, axis=1)
-            y_values = np.asarray(y_values, dtype=np.float64)[::-1]
+        result = np.flip(np.array(data, dtype=np.float64, copy=True), axis=1)
+        y_values = np.asarray(y_values, dtype=np.float64)[::-1]
         return result, x_values, y_values
 
     @staticmethod
@@ -634,9 +616,8 @@ class PluginSession:
         )
         if x_values is None or y_values is None:
             raise AnalysisUnavailable("坐标与结果维度不一致，无法生成可分析的快照。")
-        # 与画面一致：与 ``VisualEngine.render_2d_slice`` 相同的翻转规则。落轴
-        # 降序时画面会把像素翻成升序标签，E 翻转开关再叠加一次镜像；快照的数组
-        # 与坐标必须一起翻，``data[i, j]`` 才真正对应 ``(x[i], y[j])``。
+        # 与画面一致：默认保留原始索引方向；E 翻转开关生效时，快照数组与
+        # 坐标一起镜像，``data[i, j]`` 仍对应 ``(x[i], y[j])``。
         data, x_values, y_values = self._display_orientation(
             data, x_values, y_values, context, window,
         )

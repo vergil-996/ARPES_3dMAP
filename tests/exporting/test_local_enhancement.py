@@ -94,7 +94,7 @@ class EnhancementPublicationTests(unittest.TestCase):
         render_context = dict(context, slice_info=dict(context["slice_info"], display_e_flip=True))
         _freeze_enhancement(window, snapshot, SimpleNamespace(), context, render_context)
         frozen = snapshot.payload["enhancement"]
-        expected = orient_2d(fields["color"], render_context["slice_info"], (0, 5, 5, 0)).copy()
+        expected = orient_2d(fields["color"], render_context["slice_info"]).copy()
         np.testing.assert_array_equal(frozen["color"], expected)
         fields["color"][:] = 0
         state["regions"][0]["bounds"] = (100, 101, 0, 1)

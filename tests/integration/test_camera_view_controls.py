@@ -357,32 +357,14 @@ class CameraResetTests(unittest.TestCase):
         self.assertAlmostEqual(actual.roll, expected.roll, places=9)
         self.assertAlmostEqual(actual.distance, expected.distance, places=9)
 
-    def _assert_e_axis_small_at_bottom(self, analyzer, e_axis):
-        """世界 +Z 是 E 下标方向；按相机 up 判断屏幕上方对应哪一端。"""
+    def _assert_e_axis_first_index_at_bottom(self, analyzer, *, bottom=True):
+        """世界 +Z 是 E 下标方向；默认相机让第 0 个索引位于画面下方。"""
         up = np.asarray(analyzer.plotter.camera.up, dtype=np.float64)
         up = up / np.linalg.norm(up)
-        values = np.asarray(e_axis, dtype=np.float64)
-        if float(np.dot(up, (0.0, 0.0, 1.0))) > 0.0:
-            top, bottom = float(values[-1]), float(values[0])
-        else:
-            top, bottom = float(values[0]), float(values[-1])
-        self.assertGreater(
-            top,
-            bottom,
-            msg=f"E axis must increase upward, got top={top}, bottom={bottom}",
-        )
+        first_at_bottom = float(np.dot(up, (0.0, 0.0, 1.0))) > 0.0
+        self.assertIs(first_at_bottom, bottom)
 
-    def test_e_axis_descending_helper_requires_monotonic_values(self):
-        self.assertFalse(My3DAnalyzer._axis_values_descend(None))
-        self.assertFalse(My3DAnalyzer._axis_values_descend([]))
-        self.assertFalse(My3DAnalyzer._axis_values_descend([1.0]))
-        self.assertTrue(My3DAnalyzer._axis_values_descend([2.0, 1.0, 0.0]))
-        self.assertTrue(My3DAnalyzer._axis_values_descend([2.0, 2.0, 0.0]))
-        self.assertFalse(My3DAnalyzer._axis_values_descend([0.0, 2.0, 1.0]))
-        self.assertFalse(My3DAnalyzer._axis_values_descend([0.0, 1.0, 2.0]))
-        self.assertFalse(My3DAnalyzer._axis_values_descend([1.0, 1.0, 1.0]))
-
-    def test_reset_keeps_ascending_e_axis_small_at_bottom(self):
+    def test_reset_keeps_ascending_e_axis_index_order(self):
         e_axis = np.linspace(-1.5, 1.5, 200)
         analyzer = self._make_analyzer(flip=False, e_axis=e_axis)
         try:
@@ -391,30 +373,33 @@ class CameraResetTests(unittest.TestCase):
             self.assertAlmostEqual(pose.azimuth, DEFAULT_AZIMUTH, places=6)
             self.assertAlmostEqual(pose.elevation, DEFAULT_ELEVATION, places=6)
             self.assertAlmostEqual(pose.roll, DEFAULT_ROLL, places=6)
-            self._assert_e_axis_small_at_bottom(analyzer, e_axis)
+            self._assert_e_axis_first_index_at_bottom(analyzer)
         finally:
             analyzer.plotter.close()
 
-    def test_reset_flips_descending_e_axis_so_small_is_at_bottom(self):
+    def test_reset_does_not_flip_descending_e_axis(self):
         e_axis = np.linspace(1.5, -1.5, 200)
         analyzer = self._make_analyzer(flip=False, e_axis=e_axis)
         try:
             analyzer.on_camera_view_reset()
             pose = self._pose(analyzer)
-            # 与 E 轴翻转相同的相机语义：方位角 -135°、仰角 -35.264°、滚转 180°。
-            self.assertAlmostEqual(pose.azimuth, -135.0, places=6)
-            self.assertAlmostEqual(pose.elevation, -DEFAULT_ELEVATION, places=6)
-            self.assertAlmostEqual(pose.roll, 180.0, places=6)
-            self._assert_e_axis_small_at_bottom(analyzer, e_axis)
+            self.assertAlmostEqual(pose.azimuth, DEFAULT_AZIMUTH, places=6)
+            self.assertAlmostEqual(pose.elevation, DEFAULT_ELEVATION, places=6)
+            self.assertAlmostEqual(pose.roll, DEFAULT_ROLL, places=6)
+            self._assert_e_axis_first_index_at_bottom(analyzer)
         finally:
             analyzer.plotter.close()
 
-    def test_initial_default_view_also_flips_descending_e_axis(self):
+    def test_initial_default_view_preserves_descending_e_axis_index_order(self):
         e_axis = np.linspace(1.5, -1.5, 200)
         analyzer = self._make_analyzer(flip=False, e_axis=e_axis)
         try:
             analyzer._reset_3d_camera_to_default()
-            self._assert_e_axis_small_at_bottom(analyzer, e_axis)
+            pose = self._pose(analyzer)
+            self.assertAlmostEqual(pose.azimuth, DEFAULT_AZIMUTH, places=6)
+            self.assertAlmostEqual(pose.elevation, DEFAULT_ELEVATION, places=6)
+            self.assertAlmostEqual(pose.roll, DEFAULT_ROLL, places=6)
+            self._assert_e_axis_first_index_at_bottom(analyzer)
             snapshot = analyzer._current_3d_camera_position()
             np.testing.assert_allclose(
                 np.asarray(analyzer._saved_3d_camera_position), snapshot, atol=1e-9
@@ -422,13 +407,16 @@ class CameraResetTests(unittest.TestCase):
         finally:
             analyzer.plotter.close()
 
-    def test_reset_still_puts_small_e_at_bottom_with_flip_enabled(self):
+    def test_reset_applies_only_manual_flip_to_descending_e_axis(self):
         e_axis = np.linspace(1.5, -1.5, 200)
         analyzer = self._make_analyzer(flip=True, e_axis=e_axis)
         try:
             analyzer.on_camera_view_reset()
-            # 翻转开关把显示坐标反成升序；默认视角仍应保持小值在下。
-            self._assert_e_axis_small_at_bottom(analyzer, e_axis[::-1])
+            pose = self._pose(analyzer)
+            self.assertAlmostEqual(pose.azimuth, -135.0, places=6)
+            self.assertAlmostEqual(pose.elevation, -DEFAULT_ELEVATION, places=6)
+            self.assertAlmostEqual(pose.roll, 180.0, places=6)
+            self._assert_e_axis_first_index_at_bottom(analyzer, bottom=False)
             self.assertTrue(analyzer._camera_e_flip_applied)
         finally:
             analyzer.plotter.close()

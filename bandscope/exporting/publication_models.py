@@ -598,7 +598,7 @@ class PublicationSnapshot:
     - 3d: volume, data_bounds, full_shape, spacing, clip_render_bounds,
           include_zero, opacity_mode, show_axes, viewport_aspect,
           level_info, intensity_label, axis_titles
-    - 2d: image（已应用 E 翻转与降序归一化）, extent, title, xlabel,
+    - 2d: image（保留原始索引方向，仅按需应用 E 翻转）, extent, title, xlabel,
           ylabel, level_info, intensity_label
     - path_slice: path_segments{k, rgba}、energy、node_k/node_names、
       标注开关与可选共享色条；始终冻结完整路径而非当前滚动视口。

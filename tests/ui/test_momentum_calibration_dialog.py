@@ -80,6 +80,13 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         np.testing.assert_allclose(dialog.point_a, first, atol=0.005)
         np.testing.assert_allclose(dialog.point_b, second, atol=0.005)
 
+    def select_zero(self, dialog, point):
+        dialog.zero_button.click()
+        self.assertTrue(dialog.zero_button.isChecked())
+        self.click_point(dialog, point)
+        self.assertFalse(dialog.zero_button.isChecked())
+        np.testing.assert_allclose(dialog.zero_point, point, atol=0.005)
+
     def test_slice_uses_canonical_xy_transpose_and_physical_slice_controls(self):
         dialog = self.dialog(energy_index=1, scan_index=1)
         self.assertEqual(dialog.energy_index, 1)
@@ -198,6 +205,35 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         self.assertIsNone(dialog.point_b)
         self.assertEqual(len(dialog._markers.get_offsets()), 0)
 
+    def test_zero_point_uses_one_shot_mouse_selection_and_applies_translation(self):
+        dialog = self.dialog()
+        self.assertIsNone(dialog.zero_point)
+        self.assertFalse(dialog._zero_marker.get_visible())
+
+        self.select_zero(dialog, (1.0, 1.0))
+        self.assertIsNone(dialog.point_a)
+        self.assertTrue(dialog._zero_marker.get_visible())
+        self.assertTrue(dialog.clear_zero_button.isEnabled())
+        self.assertIn("K0", dialog.zero_value_label.text())
+
+        self.click_point(dialog, (0, 0))
+        np.testing.assert_allclose(dialog.point_a, (0.0, 0.0), atol=0.005)
+        np.testing.assert_allclose(dialog.zero_point, (1.0, 1.0), atol=0.005)
+        self.click_point(dialog, (3, 2))
+        dialog.distance_input.setValue(10.0)
+        result = dialog._calibration()
+        zero_physical = dialog._physical_point(dialog.zero_point)
+        expected_scale = 10.0 / result.source_distance
+        np.testing.assert_allclose(dialog.x, self.x)
+        np.testing.assert_allclose(result.x, (self.x - zero_physical[0]) * expected_scale)
+        np.testing.assert_allclose(result.y, (self.y - zero_physical[1]) * expected_scale)
+
+        dialog.clear_zero_button.click()
+        self.assertIsNone(dialog.zero_point)
+        self.assertFalse(dialog._zero_marker.get_visible())
+        self.assertFalse(dialog.clear_zero_button.isEnabled())
+        np.testing.assert_allclose(dialog._calibration().x, self.x * expected_scale)
+
     def test_apply_signal_and_repeated_apply_save_contract(self):
         dialog = self.dialog()
         applies = []
@@ -260,6 +296,7 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         self.select_points(dialog)
         changes = (
             ("point", lambda: self.click_point(dialog, (2, 1))),
+            ("zero", lambda: self.select_zero(dialog, (1, 1))),
             ("distance", lambda: dialog.distance_input.setValue(7.0)),
             ("unit", lambda: dialog.unit_edit.setText("nm⁻¹")),
             ("energy", lambda: dialog.energy_slider.setValue(1)),

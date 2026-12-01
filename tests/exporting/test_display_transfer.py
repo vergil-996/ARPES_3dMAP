@@ -112,6 +112,18 @@ class PublicationDisplayTransferTests(unittest.TestCase):
         )
         self.assertEqual((locked["data_min"], locked["data_max"]), (0.0, 1000.0))
 
+    def test_freeze_2d_preserves_descending_coordinate_and_pixel_order(self):
+        data = np.arange(12, dtype=np.float32).reshape(3, 4)
+        context = context_2d(data, axis=0)
+        context["coords"]["Y"] = np.array([3.0, 2.0, 1.0])
+        context["coords"]["E"] = np.array([4.0, 3.0, 2.0, 1.0])
+        snapshot = _make_2d_snapshot()
+        snapshot.coords = context["coords"]
+        with patch("bandscope.exporting.publication_export._custom_axis_titles", return_value={}):
+            _freeze_2d(SimpleNamespace(), snapshot, context)
+        np.testing.assert_array_equal(snapshot.payload["image"], data.T)
+        self.assertEqual(snapshot.payload["extent"], [3.0, 1.0, 4.0, 1.0])
+
     def test_freeze_2d_ignores_stale_independent_cached_range(self):
         data = np.array([[0.0, 1.0], [2.0, 1000.0]])
         style = new_display_style()

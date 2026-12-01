@@ -1067,36 +1067,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         except Exception:
             pass
 
-    @staticmethod
-    def _axis_values_descend(values):
-        """坐标数组是否从大到小；至少要有两个有限值。"""
-        if values is None:
-            return False
-        try:
-            array = np.asarray(values, dtype=np.float64).reshape(-1)
-        except (TypeError, ValueError):
-            return False
-        finite = array[np.isfinite(array)]
-        return (
-            finite.size > 1
-            and bool(np.all(np.diff(finite) <= 0.0))
-            and bool(float(finite[0]) > float(finite[-1]))
-        )
-
-    def _e_axis_descends_for_view(self):
-        """当前数据的 E 轴是否降序；缺数据时按升序处理。"""
-        core = self.__dict__.get("core")
-        coords = getattr(core, "coords", None) or {}
-        return self._axis_values_descend(coords.get("E"))
-
     def _apply_default_3d_camera_orientation(self):
-        """把相机放到默认等轴方向；E 降序数据再上下翻转，保证小值在下。
-
-        默认姿态来自 ``DEFAULT_AZIMUTH`` / ``DEFAULT_ELEVATION`` /
-        ``DEFAULT_ROLL``。E 轴降序时，世界 +Z 端是最小能量；只换 ``view_up``
-        会同时左右镜像，因此沿用 E 轴翻转的相机语义：绕相机水平轴转 180°，
-        只交换画面上下。
-        """
+        """把相机放到默认等轴方向，保持世界 +Z 的原始索引方向。"""
         plotter = self.__dict__.get("plotter")
         if plotter is None:
             return False
@@ -1122,13 +1094,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         camera.position = position
         camera.up = view_up
         camera.OrthogonalizeViewUp()
-        if self._e_axis_descends_for_view():
-            camera.Elevation(180.0)
-            camera.OrthogonalizeViewUp()
         return True
 
     def _reset_3d_camera_to_default(self):
-        """重置到默认等轴视角并重新取景；E 降序数据保持小值在下。"""
+        """重置到默认等轴视角并重新取景，不根据坐标值重排索引方向。"""
         plotter = self.__dict__.get("plotter")
         if plotter is None:
             return
@@ -1337,7 +1306,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._refresh_camera_view_scene()
 
     def on_camera_view_reset(self):
-        """「重置视角」：默认方向 + 默认滚转，E 降序数据上下翻转后重新取景。"""
+        """「重置视角」：默认方向 + 默认滚转，保留原始索引方向并重新取景。"""
         if not self._camera_view_active():
             return
         self._reset_3d_camera_to_default()
@@ -6943,7 +6912,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._bind_time_interval(self.left_workspace.home_spec(), animate=False)
         self.plotter.set_background(theme.CANVAS_BG)
         self.global_refresh()
-        # 新数据的默认视角同样按 E 轴方向摆正：降序数据的较小能量在画面下方。
+        # 新数据使用固定默认等轴视角，世界 +Z 始终对应 E 索引增大方向。
         # 此刻场景里还没有体积，真正的取景推迟到第一次 3D 渲染之后。
         self._pending_default_camera = True
 

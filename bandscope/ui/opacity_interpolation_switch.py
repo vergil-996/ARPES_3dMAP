@@ -40,7 +40,7 @@ class OpacityInterpolationSwitch(QAbstractButton):
     HEIGHT = 28
     THUMB_WIDTH = 32.0
     THUMB_MARGIN = 3.0
-    DURATION_MS = 240
+    DURATION_MS = 420
 
     def __init__(self, parent=None):
         super().__init__(parent)

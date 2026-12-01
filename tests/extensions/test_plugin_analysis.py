@@ -162,6 +162,30 @@ class AnalysisSessionTests(unittest.TestCase):
         self.assertEqual(snapshot.frame_label, "3 ps")
         self.assertEqual(snapshot.scope_id, "full")
 
+    def test_snapshot_orientation_only_applies_manual_e_flip(self):
+        context = context_stub(coords={
+            "X": np.array([2.0, 1.0, 0.0]),
+            "Y": np.array([40.0, 30.0, 20.0, 10.0]),
+        })
+        original = np.asarray(context["data"])
+        for flip in (False, True):
+            with self.subTest(flip=flip):
+                window = make_window(context=context)
+                window.timeline_bar.switch_flip = SimpleNamespace(
+                    isChecked=lambda: flip
+                )
+                session = self.make_session(window)
+                snapshot = session.capture_analysis_input("demo")
+                np.testing.assert_array_equal(
+                    snapshot.data,
+                    original[:, ::-1] if flip else original,
+                )
+                np.testing.assert_array_equal(snapshot.x, context["coords"]["X"])
+                np.testing.assert_array_equal(
+                    snapshot.y,
+                    context["coords"]["Y"][::-1] if flip else context["coords"]["Y"],
+                )
+
     def test_snapshot_arrays_are_read_only_copies(self):
         window = make_window()
         session = self.make_session(window)

@@ -1,4 +1,4 @@
-"""Two-point energy calibration in logical index coordinates."""
+"""Two-reference energy calibration with an optional independent zero line."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,6 +14,7 @@ class EnergyCalibrationResult:
     scale: float
     reference_index: float
     second_index: float
+    zero_index: float | None = None
     unit: str = ""
 
 
@@ -66,8 +67,9 @@ def calibrate_energy_axis(
     target_spacing,
     *,
     unit="",
+    zero_index=None,
 ):
-    """Regenerate a uniform energy axis from two logical sample positions."""
+    """Regenerate a uniform energy axis from two references and an optional zero."""
     axis = _coordinate_axis(energy)
     reference = _logical_index(reference_index, "reference_index")
     second = _logical_index(second_index, "second_index")
@@ -77,6 +79,9 @@ def calibrate_energy_axis(
             raise ValueError(f"{name} is outside the energy axis.")
     if reference == second:
         raise ValueError("Calibration indices must be distinct.")
+    zero = reference if zero_index is None else _logical_index(zero_index, "zero_index")
+    if not 0.0 <= zero <= axis.size - 1:
+        raise ValueError("zero_index is outside the energy axis.")
 
     target = _target_spacing(target_spacing)
     if unit is None:
@@ -87,7 +92,7 @@ def calibrate_energy_axis(
     source = float(second - reference)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
         scale = target / source
-        calibrated = (np.arange(axis.size, dtype=np.float64) - reference) * target / source
+        calibrated = (np.arange(axis.size, dtype=np.float64) - zero) * target / source
     if not np.isfinite(scale) or scale == 0.0:
         raise ValueError("Calibration scale must be finite and non-zero.")
     if not np.isfinite(calibrated).all():
@@ -101,5 +106,6 @@ def calibrate_energy_axis(
         scale=float(scale),
         reference_index=reference,
         second_index=second,
+        zero_index=zero,
         unit=unit,
     )

@@ -27,6 +27,7 @@ class FakeEnergyCalibrationDialog(QDialog):
         self.plane = plane
         self.normal_index = normal_index
         self.scan_index = scan_index
+        self.zero_index = None
         self.applied_results = []
         self.applied_cores = []
         self.saved_results = []
@@ -37,6 +38,8 @@ class FakeEnergyCalibrationDialog(QDialog):
             if action[0] == "apply":
                 _, reference, second, spacing, unit = action
                 self.apply_requested.emit(reference, second, spacing, unit)
+            elif action[0] == "zero":
+                self.zero_index = action[1]
             elif action[0] == "save":
                 self.save_requested.emit()
         return QDialog.Rejected
@@ -273,6 +276,32 @@ class EnergyCalibrationIntegrationTests(unittest.TestCase):
         self.assertEqual(momentum_page.params["axis_interval"], momentum_interval)
         self.assertEqual(momentum_page.params["axis_domain"], momentum_domain)
 
+    def test_independent_zero_line_shifts_energy_and_remaps_page_geometry(self):
+        analysis = self.add_analysis()
+        self.set_energy_geometry(analysis)
+        original = self.window.core
+
+        self.assertTrue(self.run_calibration([
+            ("zero", 0.0),
+            self.apply_action(),
+        ]))
+
+        np.testing.assert_allclose(self.window.core.coords["E"], [0.0, 0.2, 0.4, 0.6])
+        np.testing.assert_array_equal(original.coords["E"], self.energy)
+        interval = analysis.params["axis_interval"]
+        self.assertEqual(interval["axis_key"], "E")
+        self.assertTrue(interval["locked"])
+        np.testing.assert_allclose(
+            [interval[key] for key in ("minimum", "maximum", "low", "up")],
+            [0.0, 0.6, 0.0, 0.4],
+        )
+        domain = analysis.params["axis_domain"]
+        np.testing.assert_allclose([domain["minimum"], domain["maximum"]], [0.0, 0.6])
+        np.testing.assert_allclose(
+            analysis.params["crop_regions"][0]["bounds"][-2:], [0.0, 0.4]
+        )
+        np.testing.assert_array_equal(self.window.core.raw_data, self.raw)
+
     def test_reversed_calibration_sorts_energy_interval_domain_and_crop_bounds(self):
         analysis = self.add_analysis()
         self.set_energy_geometry(analysis)
@@ -318,7 +347,7 @@ class EnergyCalibrationIntegrationTests(unittest.TestCase):
             analysis.params["crop_regions"][0]["bounds"][-2:], [0.0, 0.4]
         )
 
-    def test_real_dialog_applies_and_closes_axis_dialog(self):
+    def test_real_dialog_applies_independent_zero_and_closes_axis_dialog(self):
         from bandscope.ui.energy_calibration_dialog import EnergyCalibrationDialog
 
         real_path = self.root / "energy-real.npz"
@@ -340,6 +369,7 @@ class EnergyCalibrationIntegrationTests(unittest.TestCase):
         def exercise_energy(dialog):
             dialog.set_reference_index(1.0)
             dialog.set_second_index(3.0)
+            dialog.set_zero_index(0.0)
             dialog.spacing_input.setValue(0.4)
             dialog.unit_edit.setText("meV")
             dialog.apply_button.click()
@@ -352,7 +382,7 @@ class EnergyCalibrationIntegrationTests(unittest.TestCase):
             self.assertTrue(self.window.on_source_assignment_requested())
 
         self.assertIsNot(self.window.core, original)
-        np.testing.assert_allclose(self.window.core.coords["E"], [-0.2, 0.0, 0.2, 0.4])
+        np.testing.assert_allclose(self.window.core.coords["E"], [0.0, 0.2, 0.4, 0.6])
         self.assertEqual(self.window.core.coord_units["E"], "meV")
 
     def test_save_reuses_complete_source_export_and_roundtrips_energy(self):

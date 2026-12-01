@@ -1,4 +1,4 @@
-"""Two-point calibration of momentum axes in logical index coordinates."""
+"""Two-point momentum calibration with an optional independent zero point."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ class MomentumCalibrationResult:
     scale: float
     point_a: tuple
     point_b: tuple
+    zero_point: tuple | None = None
     unit: str = ""
 
 
@@ -53,8 +54,9 @@ def calibrate_momentum_axes(
     target_distance,
     *,
     unit="",
+    zero_point=None,
 ):
-    """Scale both momentum axes uniformly from a two-point physical distance."""
+    """Scale both momentum axes uniformly and optionally move their zero point."""
     x_values = _coordinate_axis(x, "X")
     y_values = _coordinate_axis(y, "Y")
     first = _logical_point(point_a, "point_a")
@@ -75,6 +77,16 @@ def calibrate_momentum_axes(
     if not np.isfinite(target) or target <= 0.0:
         raise ValueError("Target distance must be a finite positive number.")
 
+    zero = None
+    physical_zero = (0.0, 0.0)
+    if zero_point is not None:
+        zero = _logical_point(zero_point, "zero_point")
+        if not 0.0 <= zero[0] <= x_values.size - 1:
+            raise ValueError("zero_point x index is outside the X axis.")
+        if not 0.0 <= zero[1] <= y_values.size - 1:
+            raise ValueError("zero_point y index is outside the Y axis.")
+        physical_zero = _physical_point(zero, x_values, y_values)
+
     physical_a = _physical_point(first, x_values, y_values)
     physical_b = _physical_point(second, x_values, y_values)
     with np.errstate(over="ignore", invalid="ignore"):
@@ -89,8 +101,8 @@ def calibrate_momentum_axes(
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
         scale = target / source
-        calibrated_x = x_values * scale
-        calibrated_y = y_values * scale
+        calibrated_x = (x_values - physical_zero[0]) * scale
+        calibrated_y = (y_values - physical_zero[1]) * scale
     if not np.isfinite(scale) or scale <= 0.0:
         raise ValueError("Calibration scale must be finite and positive.")
     if not np.isfinite(calibrated_x).all() or not np.isfinite(calibrated_y).all():
@@ -106,5 +118,6 @@ def calibrate_momentum_axes(
         scale=float(scale),
         point_a=first,
         point_b=second,
+        zero_point=zero,
         unit=str(unit or ""),
     )

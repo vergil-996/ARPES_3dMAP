@@ -12,7 +12,7 @@ def _fresh_class_state():
 def _make_2d_snapshot(**overrides):
     _fresh_class_state()
     x = np.linspace(-1.0, 1.0, 120)
-    # 冻结态 payload 已由 _freeze_2d 归一化：坐标轴与 extent 均为升序
+    # 冻结态 payload 与 _freeze_2d 一样保留原始索引方向。
     e = np.linspace(-2.0, 2.0, 80)
     X, E = np.meshgrid(x, e, indexing="ij")
     data = np.exp(-(((X - 0.3) ** 2) / 0.05 + ((E + 0.8) ** 2) / 0.2))

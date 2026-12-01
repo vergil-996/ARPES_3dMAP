@@ -229,7 +229,9 @@ class AnalyzerCore(QObject):
         )
         return candidate
 
-    def copy_with_momentum_calibration(self, point_a, point_b, target_distance, unit=""):
+    def copy_with_momentum_calibration(
+        self, point_a, point_b, target_distance, unit="", *, zero_point=None
+    ):
         if self.source_array is None or self.axis_assignment is None:
             raise ValueError("当前数据源没有可定标的原始数组。")
         calibration = calibrate_momentum_axes(
@@ -239,6 +241,7 @@ class AnalyzerCore(QObject):
             point_b,
             target_distance,
             unit=unit,
+            zero_point=zero_point,
         )
         candidate = AnalyzerCore()
         candidate.source_identity = self.source_identity
@@ -269,7 +272,7 @@ class AnalyzerCore(QObject):
         return candidate
 
     def copy_with_energy_calibration(
-        self, reference_index, second_index, target_spacing, unit=""
+        self, reference_index, second_index, target_spacing, unit="", *, zero_index=None
     ):
         if self.source_array is None or self.axis_assignment is None:
             raise ValueError("当前数据源没有可定标的原始数组。")
@@ -279,6 +282,7 @@ class AnalyzerCore(QObject):
             second_index,
             target_spacing,
             unit=unit,
+            zero_index=zero_index,
         )
         candidate = AnalyzerCore()
         candidate.source_identity = self.source_identity

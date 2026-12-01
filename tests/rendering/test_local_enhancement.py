@@ -8,7 +8,7 @@ from matplotlib.figure import Figure
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from bandscope.processing.display_transfer import level_info
-from bandscope.processing.local_enhancement import orient_2d, resolve_display
+from bandscope.processing.local_enhancement import resolve_display
 from bandscope.rendering.local_enhancement import (
     add_region_scalar_bars_3d, display_rgba, draw_region_colorbars_2d,
 )

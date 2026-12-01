@@ -162,8 +162,8 @@ class BlenderBatchTests(unittest.TestCase):
         image = capture_snapshot(self.window)
         self.assertEqual(image.view, "2d")
         np.testing.assert_array_equal(image.coords["E"], energy)
-        np.testing.assert_array_equal(image.payload["image"], data[1].T[::-1])
-        self.assertEqual(image.payload["extent"][2:], [float(energy[-1]), float(energy[0])])
+        np.testing.assert_array_equal(image.payload["image"], data[1].T)
+        self.assertEqual(image.payload["extent"][2:], [float(energy[0]), float(energy[-1])])
 
     def test_top_blender_action_opens_independent_dialog(self):
         self.assertTrue(hasattr(self.window, "btn_tb_blender"))
