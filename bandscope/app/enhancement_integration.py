@@ -22,6 +22,8 @@ from bandscope.processing.local_enhancement import (
     cached_finite_range,
     cumulative_histogram,
     finite_range,
+    outside_samples,
+    owned_slices,
     resolve_display,
 )
 from bandscope.rendering.local_enhancement import (
@@ -678,7 +680,9 @@ class EnhancementInteractionMixin:
                 required.append((values, target_style, False, with_actual,
                                  range_hit and histogram_hit))
 
-        add(source, state.get("background", DEFAULT_STYLE), False)
+        # 背景统计与映射一致：只统计区域外的样本。
+        add(outside_samples(source, owned_slices(context, state)),
+            state.get("background", DEFAULT_STYLE), False)
         for region in matching_regions(context, state.get("regions", [])):
             slices = region_slices(context, region)
             if slices is None:
@@ -924,12 +928,13 @@ class EnhancementInteractionMixin:
             context, spec or self._enhancement_spec(), state, allow_compute=False,
         )
         source = np.asarray(context["data"])
-        values = source
         region = None if state.get("show_all_regions") else self._enhancement_selected()
-        if region is not None:
-            slices = region_slices(context, region)
-            if slices is not None:
-                values = region_data.get(region["region_id"], source[slices])
+        slices = region_slices(context, region) if region is not None else None
+        if slices is not None:
+            values = region_data.get(region["region_id"], source[slices])
+        else:
+            # 背景直方图与背景映射用同一批样本：区域内的样本不参与。
+            values = outside_samples(source, owned_slices(context, state))
         hit, histogram = cached_cumulative_histogram(values)
         page.set_levels_statistics(
             histogram if hit else None, self._display_range_for_target(state),

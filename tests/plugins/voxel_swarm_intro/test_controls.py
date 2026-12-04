@@ -99,7 +99,7 @@ class InteractionTests(PanelTestCase):
         self.assertAlmostEqual(params.swirl, DEFAULT_SWIRL)
         self.assertAlmostEqual(params.spread, DEFAULT_SPREAD)
         self.assertAlmostEqual(params.size, DEFAULT_SIZE)
-        self.assertEqual(panel._sliders["points"][1].text(), "20,000")
+        self.assertEqual(panel._sliders["points"][1].text(), "60,000")
         self.assertEqual(len(self.changes), 1)
 
     def test_replay_button_emits_without_touching_parameters(self):
@@ -126,7 +126,8 @@ class RefreshTests(PanelTestCase):
     def test_out_of_range_state_is_clamped_into_the_slider_range(self):
         params = SwarmParams(points=10 ** 7, duration=99.0)
         panel = self.make_panel(params)
-        self.assertEqual(panel._sliders["points"][0].value(), 60)
+        self.assertEqual(panel._sliders["points"][0].value(), 200)
+        self.assertEqual(panel._sliders["points"][1].text(), "200,000")
         self.assertEqual(panel._sliders["duration"][0].value(), 60)
 
     def test_unknown_slider_name_is_ignored(self):

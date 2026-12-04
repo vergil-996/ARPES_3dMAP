@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""API 4 端到端：真实构建并安装「体素蜂群入场」插件 → 主窗口触发 → 面板重播。
+"""API 5 端到端：真实构建并安装「体素蜂群入场」插件 → 主窗口触发 → 粒子落位即点亮。
 
-插件走真实的构建与安装事务（`build_plugin.py` + `install_package`），宿主会话、
-抽样、协议校验与主窗口的触发入口都走真实代码；只有体渲染会话、叠加层与时钟用
-`tests.support.volume_intro` 里的替身，所以不需要 OpenGL。
+插件走真实的构建与安装事务（build_plugin.py + install_package），宿主会话、抽样、
+协议校验、到达场、逐体素揭示与主窗口的触发入口都走真实代码；体渲染会话是真实的
+VolumeRenderSession（离屏，不绘制像素），叠加层与时钟用 tests.support.volume_intro
+里的替身，所以不需要 OpenGL。
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import unittest
@@ -16,44 +18,44 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
+import pyvista as pv
 
-from bandscope.app.refactored_app import My3DAnalyzer
+from bandscope.app.refactored_app import My3DAnalyzer, _hold_plotter_render
 from bandscope.app.source_workspace import SourceWorkspaceMixin
 from bandscope.core.source_session import ENTRY_MAT, ENTRY_NPZ
-from bandscope.extensions.plugin_host import INTRO_SAMPLE_SEED, PluginSession
+from bandscope.extensions.plugin_host import (
+    INTRO_REVEAL_WIDTH,
+    INTRO_SAMPLE_SEED,
+    PluginSession,
+)
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
     intro_world_positions,
+    reveal_factor,
     sample_intro_targets,
+    vtk_flat_indices,
 )
+from bandscope.rendering.render_core import VolumeRenderSession
 from bandscope.rendering.volume_intro import intro_rgba
-from plugins.voxel_swarm_intro.swarm import DEFAULT_DURATION, DEFAULT_POINTS
+from plugins.voxel_swarm_intro.swarm import (
+    DEFAULT_DURATION,
+    DEFAULT_POINTS,
+    LANDING_SPAN,
+    REVEAL_START,
+)
 from scripts.release.build_plugin import build as build_package
 from tests.support.plugins import INTRO_HOST_VERSION, install_synthetic
 from tests.support.volume_intro import (
-    LEVEL_INFO,
+    LEVELS,
     FakeClock,
     FakeOverlay,
-    FakeVolumeSession,
+    RecordingReveal,
+    make_volume_session,
     make_window,
     synthetic_volume,
 )
 
 PLUGIN_ID = "voxel_swarm_intro"
-
-
-class _RecordingOverlay(FakeOverlay):
-    """除了记录帧数，还留下最后一帧的位置与颜色，供契约核对。"""
-
-    def __init__(self):
-        super().__init__()
-        self.last_positions = None
-        self.last_rgba = None
-
-    def show(self, positions, rgba, *, opacity=1.0, size=1.0, shape="cube", render=True):
-        super().show(positions, rgba, opacity=opacity, size=size, shape=shape, render=render)
-        self.last_positions = np.array(positions, dtype=np.float32, copy=True)
-        self.last_rgba = np.array(rgba, dtype=np.float32, copy=True)
 
 
 class SwarmIntroFlowTests(unittest.TestCase):
@@ -81,14 +83,27 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.assertTrue(record.ready, record.load_error)
         self.plugin = record.instance
 
-        self.volume_session = FakeVolumeSession(synthetic_volume())
+        self.volume_session, self.plotter = make_volume_session()
+        self.addCleanup(self.plotter.close)
         self.window = make_window(self.volume_session)
         self.clock = FakeClock()
-        self.overlay = _RecordingOverlay()
+        self.overlay = FakeOverlay()
         self.session = PluginSession(
             self.window, manager=self.manager, intro_overlay=self.overlay
         )
         self.addCleanup(self.session.shutdown)
+
+        RecordingReveal.log = []
+        RecordingReveal.created = []
+        self.addCleanup(setattr, RecordingReveal, "log", None)
+        self.addCleanup(setattr, RecordingReveal, "created", None)
+        reveal_patcher = mock.patch(
+            "bandscope.rendering.render_core.VolumeReveal", RecordingReveal
+        )
+        reveal_patcher.start()
+        self.addCleanup(reveal_patcher.stop)
+        self.reveal_log = RecordingReveal.log
+
         patcher = mock.patch(
             "bandscope.extensions.plugin_host.time.perf_counter", self.clock
         )
@@ -108,32 +123,56 @@ class SwarmIntroFlowTests(unittest.TestCase):
         if timer is not None:
             timer.stop()
 
+    def tick(self, seconds=0.0):
+        if seconds:
+            self.clock.advance(seconds)
+        self.session._tick_volume_intro()
+
+    def advance_to(self, progress):
+        """把时钟拨到指定进度并跑一帧；进度 1 多给一点余量，保证这一帧收尾。"""
+        run = self.session._intro
+        self.assertIsNotNone(run, "入场没有在播放")
+        elapsed = self.clock.now - run.started_at
+        target = run.duration * float(progress)
+        self.tick(max(0.0, target - elapsed) + (1e-6 if progress >= 1.0 else 0.0))
+
     def make_panel(self):
         panel = self.plugin.create_panel(self.session.host_for(PLUGIN_ID))
         self.addCleanup(panel.deleteLater)
         return panel
 
     def expected_targets(self, count):
+        """宿主会抽出的目标体素：场景坐标、显示位置与 C 序平铺下标。"""
         flat, weights = sample_intro_targets(
             self.volume_session.level_data,
             self.volume_session.level_info,
             count=count,
             seed=INTRO_SAMPLE_SEED,
         )
+        origin, spacing = self.volume_session.world_frame()
         positions = intro_world_positions(
-            flat,
-            self.volume_session.shape,
-            origin=self.volume_session.world_frame()[0],
-            spacing=self.volume_session.world_frame()[1],
+            flat, self.volume_session.shape, origin=origin, spacing=spacing
         )
-        return positions, weights
+        return positions, weights, flat
+
+    def scalars(self):
+        return self.volume_session.volume.mapper.GetInput().GetPointData().GetScalars()
+
+    def half_diagonal(self):
+        origin, spacing = self.volume_session.world_frame()
+        del origin
+        extent = (np.asarray(self.volume_session.shape) - 1) * np.asarray(spacing)
+        return 0.5 * float(np.linalg.norm(extent))
 
     # -- 主窗口触发 -----------------------------------------------------
     def test_loading_new_data_plays_the_swarm_exactly_once(self):
         self.load_new_data()
         self.assertTrue(self.session.intro_active)
         self.assertEqual(len(self.overlay.frames), 1)
-        self.assertFalse(self.volume_session.volume.visible)
+        # 真实体素不再被隐藏：逐体素揭示接管不透明度。
+        self.assertTrue(self.volume_session.volume.GetVisibility())
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 2)
+        self.assertTrue(self.session.intro_reveal_stats()["bound"])
         # 标志已被取走：同一次加载之后的普通刷新不会重播。
         self.analyzer._maybe_start_volume_intro()
         self.assertEqual(len(self.overlay.frames), 1)
@@ -142,7 +181,8 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.analyzer._maybe_start_volume_intro()
         self.assertFalse(self.session.intro_active)
         self.assertEqual(self.overlay.frames, [])
-        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
+        self.assertTrue(self.volume_session.volume.GetVisibility())
 
     def test_missing_session_or_failing_begin_never_breaks_rendering(self):
         self.analyzer.plugin_session = None
@@ -157,88 +197,134 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.analyzer.__dict__["_pending_volume_intro"] = True
         self.analyzer._maybe_start_volume_intro()
         self.assertEqual(self.overlay.frames, [])
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
 
     # -- 契约 -----------------------------------------------------------
     def test_particles_land_exactly_on_the_sampled_voxels(self):
         self.load_new_data()
-        expected, weights = self.expected_targets(DEFAULT_POINTS)
-        # 进度 1 的那一帧叠加层已经淡到看不见，宿主不再画它；落位契约直接向插件要。
-        frame = self.plugin.volume_intro_frame(self.session._intro.source, 1.0)
+        expected, weights, _flat = self.expected_targets(DEFAULT_POINTS)
+        run = self.session._intro
+        # 进度 1 的那一帧粒子已经全部淡出，宿主不再画它；落位契约直接向插件要。
+        frame = self.plugin.volume_intro_frame(run.source, 1.0)
         np.testing.assert_allclose(frame.positions, expected, atol=1e-4)
         np.testing.assert_allclose(frame.scalars, weights, atol=1e-6)
+        level_info = self.volume_session.level_info
         np.testing.assert_allclose(
-            intro_rgba(frame.scalars, "magma", LEVEL_INFO),
-            intro_rgba(weights, "magma", LEVEL_INFO),
+            intro_rgba(frame.scalars, "magma", level_info),
+            intro_rgba(weights, "magma", level_info),
             atol=1e-5,
         )
         self.assertAlmostEqual(frame.opacity, 1.0)
         self.assertAlmostEqual(frame.size, 1.0)
         self.assertEqual(frame.shape, "cube")
+        self.assertEqual(frame.landing.shape, (expected.shape[0],))
+        self.assertGreaterEqual(float(frame.landing.min()), REVEAL_START)
+        self.assertLessEqual(float(frame.landing.max()), REVEAL_START + LANDING_SPAN)
+        self.assertAlmostEqual(run.duration, DEFAULT_DURATION)
 
-    def test_handoff_cross_fades_into_the_real_volume(self):
+    def test_each_particle_lights_the_voxel_it_lands_on(self):
         self.load_new_data()
-        expected, _weights = self.expected_targets(DEFAULT_POINTS)
-        volume = self.volume_session.volume
-        base = volume.GetProperty().GetScalarOpacityUnitDistance()
-        half_diagonal = 0.5 * float(
-            np.linalg.norm(np.asarray(self.volume_session.shape) - 1)
-        )
+        run = self.session._intro
+        reveal = RecordingReveal.created[-1]
+        _positions, _weights, flat = self.expected_targets(DEFAULT_POINTS)
+        target_index = vtk_flat_indices(flat, self.volume_session.shape)
+        baseline = reveal.record["baseline"][target_index]
+        # 目标体素按显示亮度抽样，基线不透明度都在可见阈值之上：全部参与揭示。
+        self.assertTrue(np.all(baseline > 0.02))
+        for progress in (0.6, 0.7, 0.8, 0.9):
+            self.advance_to(progress)
+            logged, alpha = self.reveal_log[-1]
+            points = self.plugin.volume_intro_frame(run.source, logged)
+            lit = alpha[target_index] / baseline
+            np.testing.assert_allclose(
+                lit,
+                reveal_factor(logged, points.landing, INTRO_REVEAL_WIDTH),
+                rtol=1e-4,
+                atol=1e-5,
+            )
+            # 粒子与体素在同一段时间里交接：落位之后「粒子剩余亮度 + 体素点亮程度」
+            # 恒等于整层不透明度。
+            particle = self.session._intro_point_alpha(run, points, logged)
+            settled = points.landing <= logged
+            self.assertTrue(bool(settled.any()))
+            np.testing.assert_allclose(
+                lit[settled] + particle[settled] / run.landing_alpha[settled],
+                points.opacity,
+                atol=1e-3,
+            )
 
-        self.clock.advance(DEFAULT_DURATION * 0.8)
-        self.session._tick_volume_intro()
-        frame = self.overlay.frames[-1]
-        self.assertEqual(frame["count"], expected.shape[0])
-        # 交接中段：叠加层半淡、真实体素半显，粒子已经基本落位。
-        self.assertGreater(frame["opacity"], 0.0)
-        self.assertLess(frame["opacity"], 1.0)
-        self.assertTrue(volume.visible)
-        self.assertGreater(volume.GetProperty().GetScalarOpacityUnitDistance(), base)
-        self.assertTrue(self.session.intro_active)
-        drift = float(
-            np.mean(np.linalg.norm(self.overlay.last_positions - expected, axis=1))
-        )
-        self.assertLess(drift, 0.25 * half_diagonal)
+    def test_reveal_keeps_up_with_the_particle_fade(self):
+        self.load_new_data()
+        run = self.session._intro
+        landing = np.asarray(self.plugin.volume_intro_frame(run.source, 0.0).landing)
+        samples = []
+        for progress in np.linspace(0.58, 0.97, 12):
+            self.advance_to(float(progress))
+            self.assertTrue(self.session.intro_active)
+            faded = float(np.mean(landing + INTRO_REVEAL_WIDTH <= progress))
+            revealed = self.session.intro_reveal_stats()["revealed_fraction"]
+            samples.append((faded, revealed))
+        self.assertEqual([s[0] for s in samples], sorted(s[0] for s in samples))
+        self.assertEqual([s[1] for s in samples], sorted(s[1] for s in samples))
+        # 揭示与粒子淡出同步：差值不超过 10 个百分点（真实窗口验收用同一个阈值）。
+        for faded, revealed in samples:
+            self.assertLessEqual(abs(faded - revealed), 0.10)
+        self.assertGreater(samples[-1][1], 0.9)
 
-        # 进度 1：入场结束，叠加层清理，真实体素的不透明度回到基准。
-        self.clock.advance(DEFAULT_DURATION * 0.2)
-        self.session._tick_volume_intro()
+    def test_progress_one_reveals_every_visible_voxel_and_keeps_the_data(self):
+        digest = hashlib.sha1(
+            np.ascontiguousarray(self.volume_session.level_data).tobytes()
+        ).hexdigest()
+        self.load_new_data()
+        reveal = RecordingReveal.created[-1]
+        self.advance_to(1.0)
         self.assertFalse(self.session.intro_active)
+        progress, alpha = self.reveal_log[-1]
+        self.assertEqual(progress, 1.0)
+        order = reveal.record["order"]
+        np.testing.assert_allclose(
+            alpha[order], reveal.record["baseline"][order], rtol=1e-6, atol=1e-6
+        )
         self.assertEqual(self.overlay.cleared, 1)
-        self.assertTrue(volume.visible)
-        self.assertEqual(volume.GetProperty().GetScalarOpacityUnitDistance(), base)
+        self.assertFalse(self.overlay.active)
+        # 揭示通道摘掉后回到单分量渲染。
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
+        prop = self.volume_session.volume.GetProperty()
+        self.assertEqual(prop.GetIndependentComponents(), 1)
+        self.assertGreater(prop.GetScalarOpacity().GetSize(), 2)
+        self.assertIsNone(self.volume_session._reveal)
+        # 原始强度逐位不变。
+        self.assertEqual(
+            hashlib.sha1(
+                np.ascontiguousarray(self.volume_session.level_data).tobytes()
+            ).hexdigest(),
+            digest,
+        )
 
     def test_swarm_starts_outside_the_volume_and_converges(self):
         self.load_new_data()
-        expected, _weights = self.expected_targets(DEFAULT_POINTS)
+        expected, _weights, _flat = self.expected_targets(DEFAULT_POINTS)
+        run = self.session._intro
 
-        def drift():
+        def drift(progress):
             """每个粒子离自己目标体素的平均距离。"""
-            return float(
-                np.mean(np.linalg.norm(self.overlay.last_positions - expected, axis=1))
-            )
+            frame = self.plugin.volume_intro_frame(run.source, progress)
+            return float(np.mean(np.linalg.norm(frame.positions - expected, axis=1)))
 
-        start = drift()
-        self.clock.advance(DEFAULT_DURATION * 0.5)
-        self.session._tick_volume_intro()
-        middle = drift()
-        self.clock.advance(DEFAULT_DURATION * 0.47)
-        self.session._tick_volume_intro()
-        late = drift()
+        start = drift(0.0)
+        middle = drift(0.5)
+        late = drift(0.97)
         # 粒子从数据体外出发：开场离目标的距离超过数据体的半对角线。
-        half_diagonal = 0.5 * float(
-            np.linalg.norm((np.asarray(self.volume_session.shape) - 1) * np.asarray([1.0, 1.0, 1.0]))
-        )
-        self.assertGreater(start, half_diagonal)
-        # 中段收拢、末段基本落位：离目标的距离单调下降。
+        self.assertGreater(start, self.half_diagonal())
+        # 中段收拢、末段落位：离目标的距离单调下降，进度 1 精确落位。
         self.assertGreater(start, middle)
         self.assertGreater(middle, late)
-        self.assertLess(late, 0.05 * half_diagonal)
-        self.assertTrue(self.session.intro_active)
-        # 进度 1：入场结束，宿主清掉叠加层。
-        self.clock.advance(DEFAULT_DURATION * 0.03)
-        self.session._tick_volume_intro()
-        self.assertFalse(self.session.intro_active)
-        self.assertEqual(self.overlay.cleared, 1)
+        self.assertLess(late, 0.05 * self.half_diagonal())
+        self.assertEqual(drift(1.0), 0.0)
+        # 第一帧画的就是插件给的全部粒子。
+        first = self.plugin.volume_intro_frame(run.source, 0.0)
+        np.testing.assert_allclose(self.overlay.last_positions, first.positions, atol=1e-4)
+        self.assertEqual(self.overlay.last_positions.shape[0], run.source.point_count)
 
     # -- 面板 -----------------------------------------------------------
     def test_replay_button_plays_the_swarm_again(self):
@@ -249,7 +335,7 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.session._intro_timer.stop()
         self.assertTrue(self.session.intro_active)
         self.assertEqual(len(self.overlay.frames), 2)
-        self.assertFalse(self.volume_session.volume.visible)
+        self.assertTrue(self.session.intro_reveal_stats()["bound"])
 
     def test_switch_off_stops_automatic_playback(self):
         panel = self.make_panel()
@@ -258,7 +344,7 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.load_new_data()
         self.assertFalse(self.session.intro_active)
         self.assertEqual(self.overlay.frames, [])
-        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
         # 关掉之后仍然可以手动重播。
         panel.switch_enabled.setChecked(True)
         panel.btn_replay.click()
@@ -270,7 +356,7 @@ class SwarmIntroFlowTests(unittest.TestCase):
         panel._sliders["points"][0].setValue(5)  # 刻度 0.001 → 5000 个粒子
         self.assertEqual(self.plugin.volume_intro_point_count(), 5000)
         self.load_new_data()
-        expected, _weights = self.expected_targets(5000)
+        expected, _weights, _flat = self.expected_targets(5000)
         self.assertEqual(self.overlay.frames[0]["count"], expected.shape[0])
         self.assertEqual(expected.shape[0], 5000)
 
@@ -360,6 +446,110 @@ class SourceTriggerTests(unittest.TestCase):
         # 事务已回滚：旧数据还在，入场标志不能留给它。
         self.assertFalse(workspace._pending_volume_intro)
         self.assertIn("abort", workspace.calls)
+
+
+class PlotterRenderHoldTests(unittest.TestCase):
+    """加载路径的渲染抑制：新体数据接进管线到入场启动结束之间不出图。
+
+    这段窗口里标量条、相机复位等辅助步骤会顺手 render 一次，而入场揭示通道挂上之前
+    体素全部可见，于是入场第一帧之前会闪一下完整数据体。只统计「宿主有没有请求
+    出图」，不绘制像素。
+    """
+
+    class _Stub:
+        def __init__(self):
+            self.calls = 0
+
+        def render(self, *args, **kwargs):
+            self.calls += 1
+            return "drawn"
+
+    def test_hold_suppresses_render_and_restores_the_class_method(self):
+        plotter = self._Stub()
+        with _hold_plotter_render(plotter):
+            self.assertIsNone(plotter.render())
+            self.assertEqual(plotter.calls, 0)
+        self.assertNotIn("render", plotter.__dict__)
+        self.assertEqual(plotter.render(), "drawn")
+        self.assertEqual(plotter.calls, 1)
+
+    def test_hold_restores_an_existing_instance_override(self):
+        plotter = self._Stub()
+
+        def _override(*args, **kwargs):
+            return "override"
+
+        plotter.render = _override
+        with _hold_plotter_render(plotter):
+            self.assertIsNone(plotter.render())
+        self.assertIs(plotter.render, _override)
+        self.assertEqual(plotter.render(), "override")
+        self.assertEqual(plotter.calls, 0)
+
+    def test_hold_restores_render_after_an_exception(self):
+        plotter = self._Stub()
+        with self.assertRaises(RuntimeError):
+            with _hold_plotter_render(plotter):
+                raise RuntimeError("boom")
+        self.assertNotIn("render", plotter.__dict__)
+        plotter.render()
+        self.assertEqual(plotter.calls, 1)
+
+    def test_hold_without_a_plotter_changes_nothing(self):
+        with _hold_plotter_render(None):
+            pass
+
+    def test_hold_leaves_stubs_without_instance_dict_alone(self):
+        class _Slotted:
+            __slots__ = ("calls",)
+
+            def __init__(self):
+                self.calls = 0
+
+            def render(self):
+                self.calls += 1
+
+        plotter = _Slotted()
+        with _hold_plotter_render(plotter):
+            plotter.render()
+        self.assertEqual(plotter.calls, 1)
+
+    def test_hold_covers_the_scalar_bar_and_camera_reset(self):
+        plotter = pv.Plotter(off_screen=True, window_size=(64, 64))
+        self.addCleanup(plotter.close)
+        # 真实窗口里 plotter 已经显示过：标量条从这以后会自己出图。这里只翻状态、
+        # 不绘制像素。
+        plotter._on_first_render_request()
+        self.assertFalse(plotter._first_time)
+        calls = []
+
+        def _counting(*args, **kwargs):
+            calls.append(1)
+            return None
+
+        plotter.render = _counting
+
+        session = VolumeRenderSession(plotter)
+        with _hold_plotter_render(plotter):
+            session.render(
+                synthetic_volume(), LEVELS, "linear", show_axes=False, render=False
+            )
+            plotter.reset_camera()
+        self.assertEqual(calls, [], "窗口内不应请求出图")
+
+        # 同样的步骤不在窗口里就会出图：这两处确实是闪屏来源。
+        before = len(calls)
+        session.render(
+            synthetic_volume(shape=(16, 16, 20)),
+            LEVELS,
+            "linear",
+            show_axes=False,
+            render=False,
+        )
+        self.assertGreaterEqual(len(calls) - before, 1, "标量条在窗口外会出图")
+        before = len(calls)
+        plotter.reset_camera()
+        self.assertGreaterEqual(len(calls) - before, 1, "相机复位在窗口外会出图")
 
 
 if __name__ == "__main__":

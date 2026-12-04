@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""入场叠加层协议与宿主抽样：校验、几何、默认钩子、抽样与场景坐标换算。"""
+"""入场叠加层协议与宿主抽样：校验、几何、默认钩子、抽样、场景坐标与逐体素到达场。"""
 import unittest
 from unittest import mock
 
@@ -22,9 +22,15 @@ from bandscope.extensions.compat import (
 )
 from bandscope.extensions.volume_intro import (
     DEFAULT_INTRO_FLOOR,
+    ArrivalField,
+    RevealCursor,
+    build_arrival_field,
     display_positions,
     intro_world_positions,
+    reveal_factor,
     sample_intro_targets,
+    smoothstep01,
+    vtk_flat_indices,
 )
 
 LEVEL_INFO = {
@@ -35,10 +41,14 @@ LEVEL_INFO = {
     "colormap_end": 1.0,
 }
 
+WIDTH = 0.06
+DISTANCE_TERM = 0.05
+
 
 def valid_points(count=4):
     return VolumeIntroPoints(
         positions=np.arange(count * 3, dtype=np.float64).reshape(count, 3),
+        landing=np.linspace(0.55, 0.89, count),
         scalars=np.linspace(0.0, 1.0, count),
         opacity=0.8,
         size=1.0,
@@ -50,8 +60,10 @@ class ValidationTests(unittest.TestCase):
     def test_valid_points_are_frozen_as_float32(self):
         validated = validate_volume_intro_points(valid_points())
         self.assertEqual(validated.positions.dtype, np.float32)
+        self.assertEqual(validated.landing.dtype, np.float32)
         self.assertEqual(validated.scalars.dtype, np.float32)
         self.assertFalse(validated.positions.flags.writeable)
+        self.assertFalse(validated.landing.flags.writeable)
         self.assertFalse(validated.scalars.flags.writeable)
         self.assertAlmostEqual(validated.opacity, 0.8)
         self.assertEqual(validated.shape, INTRO_SHAPE_CUBE)
@@ -59,6 +71,7 @@ class ValidationTests(unittest.TestCase):
     def test_values_are_clamped_instead_of_rejected(self):
         points = VolumeIntroPoints(
             positions=np.zeros((3, 3)),
+            landing=np.array([-0.5, 0.5, 3.0]),
             scalars=np.array([-1.0, 0.5, 4.0]),
             opacity=7.0,
             size=0.0,
@@ -66,15 +79,17 @@ class ValidationTests(unittest.TestCase):
         )
         validated = validate_volume_intro_points(points)
         np.testing.assert_allclose(validated.scalars, [0.0, 0.5, 1.0])
+        np.testing.assert_allclose(validated.landing, [0.0, 0.5, 1.0])
         self.assertEqual(validated.opacity, 1.0)
         self.assertGreater(validated.size, 0.0)
         self.assertEqual(validated.shape, INTRO_SHAPE_POINT)
 
     def test_scalars_are_optional(self):
         validated = validate_volume_intro_points(
-            VolumeIntroPoints(positions=np.zeros((2, 3)))
+            VolumeIntroPoints(positions=np.zeros((2, 3)), landing=np.zeros(2))
         )
         self.assertIsNone(validated.scalars)
+        self.assertEqual(validated.landing.shape, (2,))
 
     def test_wrong_type_is_rejected(self):
         for value in (None, {"positions": np.zeros((2, 3))}, np.zeros((2, 3))):
@@ -86,11 +101,15 @@ class ValidationTests(unittest.TestCase):
         for positions in (np.zeros(3), np.zeros((4, 2)), np.zeros((2, 3, 1))):
             with self.subTest(shape=np.asarray(positions).shape):
                 with self.assertRaises(VolumeIntroError):
-                    validate_volume_intro_points(VolumeIntroPoints(positions=positions))
+                    validate_volume_intro_points(
+                        VolumeIntroPoints(positions=positions, landing=np.zeros(1))
+                    )
 
     def test_empty_and_oversized_sets_are_rejected(self):
         with self.assertRaises(VolumeIntroError):
-            validate_volume_intro_points(VolumeIntroPoints(positions=np.zeros((0, 3))))
+            validate_volume_intro_points(
+                VolumeIntroPoints(positions=np.zeros((0, 3)), landing=np.zeros(0))
+            )
         with self.assertRaises(VolumeIntroError):
             validate_volume_intro_points(valid_points(5), max_points=4)
 
@@ -98,19 +117,29 @@ class ValidationTests(unittest.TestCase):
         positions = np.zeros((3, 3))
         positions[1, 2] = np.nan
         with self.assertRaises(VolumeIntroError):
-            validate_volume_intro_points(VolumeIntroPoints(positions=positions))
+            validate_volume_intro_points(
+                VolumeIntroPoints(positions=positions, landing=np.zeros(3))
+            )
         positions[1, 2] = np.inf
         with self.assertRaises(VolumeIntroError):
-            validate_volume_intro_points(VolumeIntroPoints(positions=positions))
+            validate_volume_intro_points(
+                VolumeIntroPoints(positions=positions, landing=np.zeros(3))
+            )
 
     def test_scalar_problems_are_rejected(self):
         with self.assertRaises(VolumeIntroError):
             validate_volume_intro_points(
-                VolumeIntroPoints(positions=np.zeros((3, 3)), scalars=np.zeros(2))
+                VolumeIntroPoints(
+                    positions=np.zeros((3, 3)), landing=np.zeros(3), scalars=np.zeros(2)
+                )
             )
         with self.assertRaises(VolumeIntroError):
             validate_volume_intro_points(
-                VolumeIntroPoints(positions=np.zeros((3, 3)), scalars=np.array([0.0, np.nan, 1.0]))
+                VolumeIntroPoints(
+                    positions=np.zeros((3, 3)),
+                    landing=np.zeros(3),
+                    scalars=np.array([0.0, np.nan, 1.0]),
+                )
             )
 
     def test_invalid_scalars_are_rejected(self):
@@ -118,14 +147,67 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(opacity=opacity, size=size):
                 with self.assertRaises(VolumeIntroError):
                     validate_volume_intro_points(
-                        VolumeIntroPoints(positions=np.zeros((2, 3)), opacity=opacity, size=size)
+                        VolumeIntroPoints(
+                            positions=np.zeros((2, 3)),
+                            landing=np.zeros(2),
+                            opacity=opacity,
+                            size=size,
+                        )
                     )
 
     def test_unknown_shape_is_rejected(self):
         with self.assertRaises(VolumeIntroError):
             validate_volume_intro_points(
-                VolumeIntroPoints(positions=np.zeros((2, 3)), shape="pyramid")
+                VolumeIntroPoints(
+                    positions=np.zeros((2, 3)), landing=np.zeros(2), shape="pyramid"
+                )
             )
+
+
+class LandingValidationTests(unittest.TestCase):
+    """落位进度 landing 从 API 5 起必填：没有它宿主无法把粒子落位与体素点亮对齐。"""
+
+    def test_landing_is_a_required_field(self):
+        # 按 API 4 写的插件会在构造点集时直接失败，宿主把它当「帧生成失败」收尾。
+        with self.assertRaises(TypeError):
+            VolumeIntroPoints(positions=np.zeros((2, 3)))
+        # 字段顺序固定在 positions 之后。
+        points = VolumeIntroPoints(np.zeros((2, 3)), np.zeros(2))
+        self.assertEqual(points.landing.shape, (2,))
+
+    def test_a_missing_landing_is_refused_as_a_protocol_error(self):
+        points = valid_points()
+        object.__setattr__(points, "landing", None)
+        with self.assertRaises(VolumeIntroError) as caught:
+            validate_volume_intro_points(points)
+        self.assertIn("landing", str(caught.exception))
+
+    def test_length_must_match_the_point_count(self):
+        for landing in (np.zeros(3), np.zeros(5), np.zeros(0)):
+            with self.subTest(length=landing.size):
+                with self.assertRaises(VolumeIntroError) as caught:
+                    validate_volume_intro_points(
+                        VolumeIntroPoints(positions=np.zeros((4, 3)), landing=landing)
+                    )
+                self.assertIn("落位进度长度", str(caught.exception))
+
+    def test_non_finite_landing_is_rejected(self):
+        for bad in (np.nan, np.inf, -np.inf):
+            with self.subTest(value=bad):
+                landing = np.array([0.5, bad, 0.7])
+                with self.assertRaises(VolumeIntroError):
+                    validate_volume_intro_points(
+                        VolumeIntroPoints(positions=np.zeros((3, 3)), landing=landing)
+                    )
+
+    def test_non_numeric_landing_is_rejected(self):
+        with self.assertRaises(VolumeIntroError):
+            validate_volume_intro_points(
+                VolumeIntroPoints(positions=np.zeros((2, 3)), landing=["a", "b"])
+            )
+
+    def test_point_limit_is_two_hundred_thousand(self):
+        self.assertEqual(MAX_INTRO_POINTS, 200000)
 
 
 class GeometryTests(unittest.TestCase):
@@ -166,25 +248,38 @@ class DefaultHookTests(unittest.TestCase):
 
 
 class CompatibilityTests(unittest.TestCase):
-    def test_api_four_and_the_capability_are_supported(self):
-        self.assertIn(4, SUPPORTED_API_VERSIONS)
+    def test_api_five_and_the_capability_are_supported(self):
+        self.assertIn(5, SUPPORTED_API_VERSIONS)
         self.assertIn("volume_intro_overlay", SUPPORTED_CAPABILITIES)
+        verdict = evaluate_compatibility(
+            name="体素蜂群入场",
+            requires_app=">=1.25.0,<2.0.0",
+            api_version=5,
+            capabilities=("volume_intro_overlay",),
+            app_version="1.25.0",
+        )
+        self.assertTrue(verdict.ok, verdict.reason)
+
+    def test_api_four_is_refused_with_a_reason(self):
+        # 已发布的 1.1.0 插件声明 API 4：点集没有落位进度，宿主统一拒绝。
+        self.assertNotIn(4, SUPPORTED_API_VERSIONS)
         verdict = evaluate_compatibility(
             name="体素蜂群入场",
             requires_app=">=1.24.0,<2.0.0",
             api_version=4,
             capabilities=("volume_intro_overlay",),
-            app_version="1.24.0",
+            app_version="1.25.0",
         )
-        self.assertTrue(verdict.ok, verdict.reason)
+        self.assertFalse(verdict.ok)
+        self.assertIn("4", verdict.reason)
 
     def test_unknown_capability_is_still_refused(self):
         verdict = evaluate_compatibility(
             name="x",
-            requires_app=">=1.24.0",
-            api_version=4,
+            requires_app=">=1.25.0",
+            api_version=5,
             capabilities=("volume_intro_overlay", "time_travel"),
-            app_version="1.24.0",
+            app_version="1.25.0",
         )
         self.assertFalse(verdict.ok)
         self.assertEqual(verdict.missing_capabilities, ("time_travel",))
@@ -303,6 +398,182 @@ class WorldPositionTests(unittest.TestCase):
             intro_world_positions(np.array([0]), (2, 2), origin=(0, 0, 0), spacing=(1, 1, 1))
         with self.assertRaises(ValueError):
             intro_world_positions(np.array([0]), (0, 2, 2), origin=(0, 0, 0), spacing=(1, 1, 1))
+
+
+class VtkOrderTests(unittest.TestCase):
+    def test_c_order_index_becomes_the_vtk_point_index(self):
+        shape = (3, 4, 5)
+        indices = np.arange(int(np.prod(shape)), dtype=np.int64)
+        converted = vtk_flat_indices(indices, shape)
+        coords = np.unravel_index(indices, shape)  # (ix, iy, iz)
+        expected = np.ravel_multi_index(coords, shape, order="F")
+        np.testing.assert_array_equal(converted, expected)
+        # VTK 点序下标按 F 序展开，落在与 C 序下标同一个体素上。
+        world = np.stack(np.unravel_index(converted, shape, order="F"), axis=1)
+        np.testing.assert_allclose(
+            intro_world_positions(indices, shape, origin=(0, 0, 0), spacing=(1, 1, 1)),
+            world.astype(np.float64),
+        )
+
+    def test_empty_and_invalid_input(self):
+        self.assertEqual(vtk_flat_indices(np.zeros(0, dtype=np.int64), (2, 2, 2)).size, 0)
+        with self.assertRaises(ValueError):
+            vtk_flat_indices(np.array([0]), (2, 2))
+        with self.assertRaises(ValueError):
+            vtk_flat_indices(np.array([0]), (0, 2, 2))
+
+
+class RevealWindowTests(unittest.TestCase):
+    def test_smoothstep_is_flat_at_both_ends(self):
+        np.testing.assert_allclose(smoothstep01([-1.0, 0.0, 1.0, 2.0]), [0.0, 0.0, 1.0, 1.0])
+        self.assertAlmostEqual(float(smoothstep01(0.5)), 0.5, places=12)
+        samples = [float(smoothstep01(index / 20)) for index in range(21)]
+        self.assertEqual(samples, sorted(samples))
+        self.assertLessEqual(max(b - a for a, b in zip(samples, samples[1:])), 0.08)
+
+    def test_reveal_factor_rises_over_the_window(self):
+        arrival = np.array([0.5])
+        self.assertEqual(float(reveal_factor(0.49, arrival, WIDTH)[0]), 0.0)
+        self.assertEqual(float(reveal_factor(0.5, arrival, WIDTH)[0]), 0.0)
+        self.assertAlmostEqual(
+            float(reveal_factor(0.5 + WIDTH / 2, arrival, WIDTH)[0]), 0.5, places=9
+        )
+        self.assertEqual(float(reveal_factor(0.5 + WIDTH, arrival, WIDTH)[0]), 1.0)
+        self.assertEqual(float(reveal_factor(1.0, arrival, WIDTH)[0]), 1.0)
+
+
+class RevealCursorTests(unittest.TestCase):
+    """滑动窗口：每帧返回到达时间落在 (上一帧淡入带起点, 本帧进度] 的体素。"""
+
+    def test_window_covers_fading_and_just_finished_voxels(self):
+        cursor = RevealCursor(np.array([0.2, 0.5, 0.8]))
+        # 第一帧：所有已到达的体素都要写。
+        self.assertEqual(cursor.advance(0.5, WIDTH), (0, 2))
+        self.assertEqual(cursor.position, 1)
+        # 第二帧：0.2 已经淡入结束（不再重写），0.5 还在窗口里。
+        self.assertEqual(cursor.advance(0.6, WIDTH), (1, 2))
+        self.assertEqual(cursor.position, 2)
+        # 第三帧：只剩 0.8。
+        self.assertEqual(cursor.advance(0.9, WIDTH), (2, 3))
+        self.assertEqual(cursor.position, 3)
+        self.assertEqual(cursor.advance(1.0, WIDTH), (3, 3))
+
+    def test_position_matches_the_arrival_field(self):
+        rng = np.random.default_rng(3)
+        arrival = np.sort(rng.random(500).astype(np.float32))
+        field = ArrivalField(np.arange(arrival.size, dtype=np.int64), arrival)
+        cursor = RevealCursor(arrival)
+        for progress in np.linspace(0.0, 1.0, 51):
+            cursor.advance(float(progress), WIDTH)
+            self.assertEqual(
+                cursor.position / arrival.size, field.revealed(float(progress), WIDTH)
+            )
+
+    def test_window_never_runs_backwards(self):
+        cursor = RevealCursor(np.array([0.2, 0.5, 0.8]))
+        cursor.advance(0.6, WIDTH)
+        start, stop = cursor.advance(0.3, WIDTH)
+        self.assertGreaterEqual(start, 1)
+        self.assertGreaterEqual(stop, start)
+
+
+class ArrivalFieldTests(unittest.TestCase):
+    SHAPE = (4, 3, 5)
+    ORIGIN = (0.0, 0.0, 0.0)
+    SPACING = (1.0, 1.0, 1.0)
+    TARGETS = np.array([[0.0, 0.0, 0.0], [3.0, 2.0, 4.0]], dtype=np.float32)
+    LANDING = np.array([0.5, 0.8], dtype=np.float32)
+
+    def _alpha(self):
+        rng = np.random.default_rng(0)
+        alpha = rng.random(int(np.prod(self.SHAPE))).astype(np.float32)
+        alpha[::7] = 0.0
+        return alpha
+
+    def _field(self, alpha=None, **kwargs):
+        alpha = self._alpha() if alpha is None else alpha
+        field = build_arrival_field(
+            alpha,
+            self.SHAPE,
+            origin=self.ORIGIN,
+            spacing=self.SPACING,
+            targets=self.TARGETS,
+            landing=self.LANDING,
+            width=WIDTH,
+            distance_term=DISTANCE_TERM,
+            **kwargs,
+        )
+        return field, alpha
+
+    def _expected(self, alpha, visible_threshold=0.02):
+        visible = np.flatnonzero(alpha > visible_threshold)
+        coords = np.unravel_index(visible, self.SHAPE, order="F")
+        world = np.stack(coords, axis=1).astype(np.float64)
+        delta = world[:, None, :] - self.TARGETS[None, :, :].astype(np.float64)
+        distance = np.linalg.norm(delta, axis=2)
+        nearest = np.argmin(distance, axis=1)
+        closest = distance[np.arange(visible.size), nearest]
+        arrival = self.LANDING[nearest] + DISTANCE_TERM * closest / max(float(closest.max()), 1e-6)
+        return visible, np.clip(arrival, 0.0, 1.0 - WIDTH)
+
+    def test_only_visible_voxels_take_part_and_arrival_is_sorted(self):
+        field, alpha = self._field()
+        visible, expected = self._expected(alpha)
+        self.assertEqual(len(field), visible.size)
+        np.testing.assert_array_equal(field.order, visible[np.argsort(expected, kind="stable")])
+        np.testing.assert_allclose(field.arrival, np.sort(expected), rtol=0, atol=1e-6)
+        self.assertTrue(np.all(np.diff(field.arrival) >= 0))
+        self.assertTrue(np.all(field.arrival <= 1.0 - WIDTH + 1e-6))
+
+    def test_a_voxel_on_a_target_arrives_when_its_particle_lands(self):
+        alpha = np.full(int(np.prod(self.SHAPE)), 0.5, dtype=np.float32)
+        field, _ = self._field(alpha)
+        lookup = dict(zip(field.order.tolist(), field.arrival.tolist()))
+        first = 0 + self.SHAPE[0] * (0 + self.SHAPE[1] * 0)
+        second = 3 + self.SHAPE[0] * (2 + self.SHAPE[1] * 4)
+        self.assertAlmostEqual(lookup[first], 0.5, places=6)
+        self.assertAlmostEqual(lookup[second], 0.8, places=6)
+        # 其余体素按离最近粒子的距离略微延后。
+        self.assertGreater(field.arrival.max(), 0.8)
+        self.assertLessEqual(field.arrival.max(), 1.0 - WIDTH + 1e-6)
+
+    def test_revealed_counts_fully_lit_voxels(self):
+        field, _ = self._field()
+        for progress in (0.0, 0.5, 0.7, 0.9, 1.0):
+            expected = float(np.mean(field.arrival <= progress - WIDTH))
+            self.assertAlmostEqual(field.revealed(progress, WIDTH), expected, places=9)
+        self.assertEqual(field.revealed(1.0, WIDTH), 1.0)
+
+    def test_nothing_visible_means_nothing_to_reveal(self):
+        field, _ = self._field(np.zeros(int(np.prod(self.SHAPE)), dtype=np.float32))
+        self.assertEqual(len(field), 0)
+        self.assertEqual(field.revealed(1.0, WIDTH), 0.0)
+
+    def test_inconsistent_input_is_refused(self):
+        alpha = self._alpha()
+        with self.assertRaises(ValueError):
+            build_arrival_field(
+                alpha, (2, 2, 2), origin=self.ORIGIN, spacing=self.SPACING,
+                targets=self.TARGETS, landing=self.LANDING, width=WIDTH,
+            )
+        with self.assertRaises(ValueError):
+            build_arrival_field(
+                alpha, self.SHAPE, origin=self.ORIGIN, spacing=self.SPACING,
+                targets=self.TARGETS[:1], landing=self.LANDING, width=WIDTH,
+            )
+
+    def test_visible_cap_keeps_the_darkest_voxels_for_the_end(self):
+        alpha = self._alpha()
+        with mock.patch("bandscope.extensions.volume_intro.MAX_REVEAL_VISIBLE", 10):
+            field, _ = self._field(alpha)
+        visible = np.flatnonzero(alpha > 0.02)
+        self.assertEqual(len(field), visible.size)
+        # 参与查询的 10 个按到达时间排在前面，其余统一在时间线末段淡入。
+        self.assertTrue(np.all(field.arrival[:10] <= 1.0 - WIDTH + 1e-6))
+        np.testing.assert_allclose(field.arrival[10:], 1.0 - WIDTH, rtol=0, atol=1e-6)
+        self.assertTrue(np.all(np.diff(field.arrival) >= 0))
+        brightest = visible[np.argsort(alpha[visible], kind="stable")][-10:]
+        self.assertEqual(set(brightest.tolist()), set(field.order[:10].tolist()))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from vtkmodules.util.numpy_support import numpy_to_vtk
 
 import bandscope.ui.theme as theme
 from bandscope.core.display_style import resolved_render_quality
+from bandscope.extensions.volume_intro import RevealCursor, reveal_factor
 from bandscope.processing import display_transfer
 from bandscope.rendering.color_mapping import LeveledColormap
 
@@ -152,6 +153,11 @@ class VolumeAlphaChannel:
     def enabled(self):
         return self.engine is not None
 
+    @property
+    def energy_count(self) -> int:
+        """缓冲对应的能量轴长度（能量索引是慢轴）。"""
+        return int(self.buffer.shape[0]) // self._plane
+
     def attach(self):
         """让 mapper 使用二分量网格，并关闭 IndependentComponents。"""
         self.volume.mapper.dataset = self.grid_alpha
@@ -224,6 +230,250 @@ class VolumeAlphaChannel:
         self.volume.mapper.Modified()
         self.applied = (state_prefix, values)
 
+
+class VolumeReveal:
+    """逐体素揭示：按到达时间把基线不透明度逐段写进体渲染的第二分量。
+
+    揭示期间画面始终由同一个体渲染 actor、同一套颜色传递函数绘制，变化的只有
+    第二分量里的 alpha：``alpha = alpha_base × smoothstep((p − arrival) / width)``。
+    入场开始时第二分量全部写 0（真实体素完全不可见），每帧只改写本帧进入淡入带
+    的体素，结束时恢复基线并把通道还原成入场前的样子。
+
+    通道是揭示自己新建的 :class:`VolumeAlphaChannel`，不借用体渲染会话的通道：
+    入场期间会话照常重绘（改色阶、开关平带插件）只会写它自己的缓冲，不会把还没
+    点亮的体素一次性写亮。
+    """
+
+    def __init__(self, session, *, width: float):
+        self.session = session
+        self.width = float(width)
+        self._volume = session.volume
+        self._grid = session.grid
+        self._channel = None
+        self._order = None
+        self._arrival = None
+        self._base = None
+        self._full = None
+        self._cursor = None
+        self._progress = 0.0
+        self._style_key = None
+        self._active = False
+        #: 进度是否已经到 1（完整基线已经写回第二分量）。
+        self._complete = False
+
+    # ------------------------------------------------------------------ 生命周期
+    def begin(self) -> np.ndarray:
+        """挂上二分量通道、第二分量清零，返回基线不透明度（VTK 点序的平铺数组）。"""
+        session = self.session
+        self._channel = VolumeAlphaChannel(
+            session.volume, session.grid, session.host_buffer, session.finite_flat
+        )
+        self._channel.attach()
+        self._write_baseline()
+        baseline = self._channel.buffer[:, 1].copy()
+        # 完整基线留一份：进度 1 时整条写回，最后一帧就等于正常画面（见 advance）。
+        self._full = baseline
+        self._channel.buffer[:, 1] = 0.0
+        self._touch()
+        self._assert_wiring()
+        self._style_key = self._session_key()
+        self._active = True
+        session._reveal = self
+        return baseline
+
+    def bind(self, order, arrival, baseline) -> None:
+        """绑定到达场：排序后的体素下标、到达时间，以及这些体素的基线不透明度。"""
+        self._order = np.ascontiguousarray(np.asarray(order, dtype=np.int64).reshape(-1))
+        self._arrival = np.ascontiguousarray(
+            np.asarray(arrival, dtype=np.float32).reshape(-1)
+        )
+        base = np.asarray(baseline, dtype=np.float32).reshape(-1)
+        self._full = np.ascontiguousarray(base)
+        self._base = np.ascontiguousarray(base[self._order])
+        self._cursor = RevealCursor(self._arrival)
+
+    def advance(self, progress: float) -> None:
+        """把进度推进到 ``progress``：只改写本帧进入淡入带的体素。"""
+        if not self._active or self._cursor is None:
+            return
+        value = float(min(1.0, max(self._progress, float(progress))))
+        start, stop = self._cursor.advance(value, self.width)
+        if stop > start:
+            factor = reveal_factor(value, self._arrival[start:stop], self.width)
+            self._channel.buffer[self._order[start:stop], 1] = self._base[start:stop] * factor
+            self._touch()
+        self._progress = value
+        if value >= 1.0 and not self._complete:
+            # 进度 1：把完整基线写回第二分量。参与揭示的体素此时已经等于基线，但
+            # 基线不透明度低于可见阈值、没参与揭示的体素一直是 0；不写回的话，
+            # 最后一帧会比正常画面少一层由这些低不透明度体素累积出来的薄雾。
+            self._complete = True
+            if self._full is not None and self._full.size == self._channel.buffer.shape[0]:
+                self._channel.buffer[:, 1] = self._full
+                self._touch()
+            else:
+                self._write_baseline()
+
+    def finish(self) -> None:
+        """恢复基线并把通道还原成入场前的样子；场景已重建时什么都不做。"""
+        session = self.session
+        try:
+            if not self._active:
+                return
+            if session.volume is self._volume and session.grid is self._grid:
+                self._channel.detach()
+                if session.display_channel is not None:
+                    session.display_channel.attach()
+                    self._volume.GetProperty().SetScalarOpacity(identity_opacity_function())
+                else:
+                    if session.alpha_channel is not None:
+                        session.alpha_channel.attach()
+                    session.restore_style()
+                # 体渲染 mapper 只在输入比上次构建新时才重传体素纹理；会话自己的通道
+                # 比揭示通道旧，不显式标记就会一直画揭示通道留在显卡上的那一帧。
+                restored = session.display_channel or session.alpha_channel
+                if restored is not None:
+                    restored.vtk_array.Modified()
+                    restored.grid_alpha.Modified()
+                else:
+                    self._grid.Modified()
+                self._volume.mapper.Modified()
+        finally:
+            self._active = False
+            if getattr(session, "_reveal", None) is self:
+                session._reveal = None
+            self._channel = None
+            self._order = None
+            self._arrival = None
+            self._base = None
+            self._full = None
+            self._cursor = None
+
+    # ------------------------------------------------------------------ 状态
+    @property
+    def active(self) -> bool:
+        return bool(self._active)
+
+    @property
+    def visible_count(self) -> int:
+        """参与揭示的体素数（基线不透明度高于可见阈值的体素）。"""
+        return 0 if self._order is None else int(self._order.size)
+
+    @property
+    def revealed_fraction(self) -> float:
+        """已完全点亮的体素比例。"""
+        if self._order is None or self._order.size == 0:
+            return 0.0
+        return float(self._cursor.position) / float(self._order.size)
+
+    def alpha(self) -> np.ndarray:
+        """当前第二分量（逐体素不透明度）的副本；测试与验收用它核对揭示。"""
+        if self._channel is None:
+            return np.zeros(0, dtype=np.float32)
+        return np.array(self._channel.buffer[:, 1], dtype=np.float32, copy=True)
+
+    # ------------------------------------------------------------------ 内部
+    def _write_baseline(self) -> None:
+        """按体渲染会话当前的状态，把基线（颜色分量 + 不透明度）写进揭示通道。"""
+        session = self.session
+        channel = self._channel
+        source = session.display_channel
+        if source is None:
+            source = session.alpha_channel
+        if source is not None:
+            # 局部增强或平带插件路径：基线取会话通道里已经算好的结果，揭示只做乘法。
+            np.copyto(channel.buffer, source.buffer)
+        else:
+            # applied 缓存必须清掉：上一次基线可能来自会话通道（带倍率），现在
+            # 会话已经没有通道了，沿用缓存会把旧倍率留在揭示里。
+            channel.applied = None
+            channel.apply(
+                np.ones(channel.energy_count, dtype=np.float32),
+                session.opac_mode,
+                session.level_info,
+                ("volume-reveal",),
+            )
+        self._touch()
+
+    def _write_current(self) -> None:
+        """按当前进度重写全部参与揭示的体素；会话换基线之后用。"""
+        buffer = self._channel.buffer
+        buffer[:, 1] = 0.0
+        if self._order is not None and self._order.size:
+            factor = reveal_factor(self._progress, self._arrival, self.width)
+            buffer[self._order, 1] = self._base * factor.astype(np.float32)
+        self._touch()
+
+    def _assert_wiring(self) -> None:
+        """守住二分量接线：会话重绘会按自己的路径重设不透明度传递函数。"""
+        prop = self._volume.GetProperty()
+        prop.SetIndependentComponents(False)
+        prop.SetScalarOpacity(identity_opacity_function())
+        self._volume.mapper.dataset = self._channel.grid_alpha
+        self._volume.mapper.Modified()
+
+    def _touch(self) -> None:
+        self._channel.vtk_array.Modified()
+        self._volume.mapper.Modified()
+
+    def _session_key(self) -> str:
+        """会话里会影响基线的状态；变了就要按新基线重写当前揭示。"""
+        session = self.session
+        level = session.level_info or {}
+        numbers = tuple(
+            sorted(
+                (str(key), float(value))
+                for key, value in level.items()
+                if isinstance(value, (int, float, np.number))
+            )
+        )
+        multiplier = session.opacity_multiplier
+        return repr(
+            (
+                str(session.opac_mode),
+                numbers,
+                None if multiplier is None else tuple(float(value) for value in multiplier),
+                id(session.alpha_channel),
+                id(session.display_channel),
+                getattr(session, "_display_signature", None),
+            )
+        )
+
+    def after_render(self) -> None:
+        """体渲染会话重绘之后调用：守住接线；会话状态变了就按新基线重写。"""
+        session = self.session
+        if (
+            not self._active
+            or session.volume is not self._volume
+            or session.grid is not self._grid
+        ):
+            return
+        key = self._session_key()
+        if key != self._style_key:
+            self._style_key = key
+            self._refresh_baseline()
+        self._assert_wiring()
+
+    def _refresh_baseline(self) -> None:
+        """会话状态变了：按新基线重写当前揭示。
+
+        到达场不变（它只取决于粒子落位），只把已绑定体素的基线换成新的；绑定
+        之后才变得可见的体素仍然不可见，结束时随通道一起恢复。
+        """
+        if self._channel is None:
+            return
+        self._write_baseline()
+        self._full = self._channel.buffer[:, 1].copy()
+        if self._order is None:
+            self._channel.buffer[:, 1] = 0.0
+            self._touch()
+            return
+        self._base = np.ascontiguousarray(self._channel.buffer[self._order, 1])
+        if self._complete:
+            # 进度已经到 1：完整基线就是最终画面，不再按到达场重写。
+            self._touch()
+            return
+        self._write_current()
 
 def configure_volume_quality(volume, plotter, quality="exact", quality_config=None, *, publication=False):
     config = resolved_render_quality(quality_config)
@@ -1054,13 +1304,16 @@ class VisualEngine:
             ax._arpes_preview_background = None
             ax._arpes_preview_background_signature = None
             display_cmap = VisualEngine._leveled_cmap(cmap, level_info)
+            # 正式图与预览图用同一种取样：最近邻、不重采样。屏幕像素与数据像素一一
+            # 对应，像素边缘保持硬边；样条平滑会把每个像素的边界抹开并带来轻微过冲，
+            # 不能当成分辨率提升。
             if can_update:
                 image.set_data(img)
                 image.set_cmap(display_cmap)
                 image.set_clim(level_info["black_value"], level_info["white_value"])
                 image.set_extent(ext)
-                image.set_interpolation("spline16")
-                image.set_resample(True)
+                image.set_interpolation("nearest")
+                image.set_resample(False)
                 VisualEngine._update_2d_colorbar(ax, image, level_info)
             else:
                 VisualEngine.clear_2d_colorbar(ax)
@@ -1071,7 +1324,8 @@ class VisualEngine:
                     aspect='auto',
                     origin='lower',
                     extent=ext,
-                    interpolation='spline16',
+                    interpolation='nearest',
+                    resample=False,
                     vmin=level_info["black_value"],
                     vmax=level_info["white_value"],
                 )
@@ -1144,6 +1398,11 @@ class VolumeRenderSession:
         self.display_channel = None
         self.finite_flat = None
         self._alpha_state = None
+        #: 最近一次 render 的不透明度模式与样式参数；揭示结束时要按它们还原样式。
+        self.opac_mode = "linear"
+        self._last_style = None
+        #: 正在进行的逐体素揭示（入场叠加层）；没有时为 None。
+        self._reveal = None
         self.rebuild_count = 0
         self.data_update_count = 0
         self.render_count = 0
@@ -1207,6 +1466,7 @@ class VolumeRenderSession:
         self.display_channel = None
         self.finite_flat = None
         self._alpha_state = None
+        self._reveal = None
         if render:
             self.plotter.render()
 
@@ -1327,6 +1587,13 @@ class VolumeRenderSession:
         source = np.asarray(data, dtype=np.float32)
         if source.ndim != 3:
             raise ValueError("Persistent volume rendering requires a 3D array.")
+        self.opac_mode = str(opac_mode)
+        self._last_style = (
+            tuple(float(value) for value in levels_params),
+            str(opac_mode),
+            str(cmap),
+            bool(include_zero),
+        )
 
         saved_camera = None
         try:
@@ -1471,6 +1738,8 @@ class VolumeRenderSession:
                 self.plotter.camera_position = saved_camera
             except Exception:
                 pass
+        if self._reveal is not None:
+            self._reveal.after_render()
         if render:
             self.plotter.render()
         self.render_count += 1
@@ -1637,6 +1906,19 @@ class VolumeRenderSession:
         prop.SetScalarOpacity(opacity_function)
         VisualEngine._apply_3d_colorbar_ticks(self.plotter, self.level_info)
         self._style_signature = signature
+
+    def restore_style(self) -> None:
+        """按最近一次 render 的样式参数重算颜色与不透明度传递函数。
+
+        逐体素揭示结束、通道摘掉之后调用：二分量期间体属性上挂的是恒等不透明度
+        映射，摘掉通道后必须换回「强度 → 不透明度」折线，否则单分量数据会被按
+        错误的定义域查表。
+        """
+        if self._last_style is None or self.volume is None:
+            return
+        levels_params, opac_mode, cmap, include_zero = self._last_style
+        self._style_signature = None
+        self._update_style(levels_params, opac_mode, cmap, include_zero=include_zero)
 
     def _opacity_values(self, opac_mode, level_info):
         # Initial construction only: nonlinear styles subsequently upload their

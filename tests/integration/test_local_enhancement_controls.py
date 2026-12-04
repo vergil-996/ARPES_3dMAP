@@ -233,7 +233,7 @@ class RegionControlTests(unittest.TestCase):
                          dict(levels=(0., 50., 100.), opacity_mode="线性"))
         self.assertEqual(state["background"], styled((6., 54., 96.), "幂函数"))
 
-    def test_deletion_restores_next_regions_controls_and_keeps_background_mapping(self):
+    def test_deletion_restores_next_regions_controls_and_rejoins_background_samples(self):
         host = self.host
         state = host._enhancement_state()
         host._select_enhancement_target("2")
@@ -244,7 +244,8 @@ class RegionControlTests(unittest.TestCase):
         host.page_render._opacity_mode = "sigmoid"
         host._commit_enhancement_controls()
         background = copy.deepcopy(state["background"])
-        self.assertEqual(host._enhancement_display(host.current_render_context)["background_level_info"]["data_min"], 0)
+        # 两个区域都在时背景只统计区域外的样本；删掉区域 1 后它的样本重新并入背景。
+        self.assertEqual(host._enhancement_display(host.current_render_context)["background_level_info"]["data_min"], 24)
         host._delete_enhancement_region("1")
         self.assertEqual(state["selected_id"], "2")
         self.assertEqual(host.page_render.s_low.value(), 18)

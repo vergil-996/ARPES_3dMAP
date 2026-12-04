@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""磁力体素蜂群的数学部分：粒子从哪里出发、怎样被吸向目标体素。
+"""磁力体素蜂群的数学部分：粒子从哪里出发、怎样被吸向目标体素、何时落位。
 
 只依赖 NumPy 与协议里的数据类，不导入 Qt / VTK。所有随机量在 :func:build_swarm
 里一次算好，:func:swarm_frame 是 `(状态, 进度)` 的纯函数：同一进度重复调用得到
@@ -7,19 +7,20 @@
 
 运动模型（`u` 是每个粒子自己的进度，0 = 刚出发，1 = 落位）：
 
+* **落位时刻**：每个粒子有自己的落位进度 `L_i`，落在 `[REVEAL_START, REVEAL_START +
+  LANDING_SPAN]` 里，大致均匀并且空间上连贯（相邻体素一起落位）。宿主按 `L_i`
+  在粒子落位的位置逐体素点亮真实体素，粒子落位后淡出。
 * **磁力**：离目标的距离按 `(1 - u) ^ magnet` 衰减。`magnet > 1` 时先快后慢：
   粒子一出发就被吸走大半路程，越靠近目标越慢。
 * **落位前的速度**：距离里保留 `LANDING_TAIL` 比例的线性项。纯磁力曲线在最后
-  一段几乎不动，保留一点速度，汇聚在交接给真实体素之前一直看得见。
+  一段几乎不动，保留一点速度，汇聚在落位之前一直看得见。
 * **旋进**：偏移矢量绕各自的轴转过 `2π · swirl · (1 - u) ^ 1.3`，落位时归零，
   于是粒子是螺旋着收拢而不是直线撞上去。
-* **出发延迟**：每个粒子有各自的延迟，蜂群先悬停再陆续被吸走，但都在进度 1 处
-  落位。
+* **出发延迟**：每个粒子有各自的延迟，蜂群先悬停再陆续被吸走，但都在自己的
+  `L_i` 落位。
 * **抖动**：悬停与飞行途中带一点蜂群式抖动，随落位衰减到零。
 
-进度到 1 时位置严格等于宿主给的目标体素、颜色等于目标体素的显示位置。宿主在
-时间线末段的交接窗口里让真实体素连续淡入、叠加层按互补曲线同步淡出，进度到 1
-时入场结束。
+进度到 1 时位置严格等于宿主给的目标体素、颜色等于目标体素的显示位置。
 """
 from __future__ import annotations
 
@@ -41,9 +42,9 @@ DEFAULT_DURATION = 2.2
 MIN_DURATION = 0.8
 MAX_DURATION = 6.0
 
-DEFAULT_POINTS = 20000
+DEFAULT_POINTS = 60000
 MIN_POINTS = 2000
-MAX_POINTS = 60000
+MAX_POINTS = 200000
 
 DEFAULT_MAGNET = 2.4
 MIN_MAGNET = 1.0
@@ -67,7 +68,7 @@ DEFAULT_SEED = 7
 MAX_DELAY = 0.45
 
 #: 落位前保留的线性速度占比：纯磁力曲线在最后一段几乎不动，保留一点速度，
-#: 汇聚在交接给真实体素之前一直看得见。
+#: 汇聚在落位之前一直看得见。
 LANDING_TAIL = 0.25
 
 #: 飞行中的粒子比落位后亮多少：远处的粒子在暗背景上也要看得见。
@@ -83,6 +84,15 @@ BUZZ_CYCLES = 3.0
 #: 整层不透明度在开头这段时间内从起始值升到 1（占整个进度的比例）。
 FADE_IN_SPAN = 0.1
 FADE_IN_START = 0.4
+
+#: 落位进度的窗口：粒子在 `[REVEAL_START, REVEAL_START + LANDING_SPAN]` 里陆续落位。
+#: 窗口结束得足够早，宿主才有时间在进度 1 之前把最后一批体素点亮。
+REVEAL_START = 0.55
+LANDING_SPAN = 0.34
+
+#: 落位顺序的空间连贯度：低频随机场的粗网格每轴格数。格数越少，相邻体素越可能
+#: 一起落位；太大则落位顺序接近随机，体素会一块亮一块暗。
+LANDING_GRID = 8
 
 
 def _finite(value, fallback: float) -> float:
@@ -157,7 +167,7 @@ class SwarmParams:
 
 @dataclass(frozen=True)
 class SwarmState:
-    """一次入场播放的全部粒子常量；由 :func:build_swarm 生成。"""
+    """一次入场播放的全部粒子常量；由 build_swarm 生成。"""
 
     source_token: str
     targets: np.ndarray
@@ -165,6 +175,10 @@ class SwarmState:
     offsets: np.ndarray
     axes: np.ndarray
     delays: np.ndarray
+    #: 每个粒子自己的落位进度（0~1），与 `targets` 一一对应。
+    landing: np.ndarray
+    #: 飞行时长 `landing - delays`，预先算好，帧循环里不再做除法。
+    spans: np.ndarray
     buzz_dirs: np.ndarray
     buzz_phase: np.ndarray
     radius: float
@@ -179,11 +193,52 @@ def _random_unit_vectors(rng, count: int) -> np.ndarray:
 
 
 def _rotate_about_axes(vectors: np.ndarray, axes: np.ndarray, angles: np.ndarray) -> np.ndarray:
-    """罗德里格斯旋转：每个矢量绕自己的单位轴转过对应角度。"""
-    cos = np.cos(angles)[:, None]
-    sin = np.sin(angles)[:, None]
-    parallel = axes * np.sum(axes * vectors, axis=1, keepdims=True)
-    return vectors * cos + np.cross(axes, vectors) * sin + parallel * (1.0 - cos)
+    """罗德里格斯旋转：每个矢量绕自己的单位轴转过对应角度。
+
+    叉积按分量展开写：`np.cross` 对 `(N, 3)` 数组的通用实现比这三行慢得多，
+    20 万粒子时它一度是每帧最贵的一步。
+    """
+    cos = np.cos(angles)
+    sin = np.sin(angles)
+    dot = axes[:, 0] * vectors[:, 0] + axes[:, 1] * vectors[:, 1] + axes[:, 2] * vectors[:, 2]
+    out = np.empty_like(vectors)
+    out[:, 0] = axes[:, 1] * vectors[:, 2] - axes[:, 2] * vectors[:, 1]
+    out[:, 1] = axes[:, 2] * vectors[:, 0] - axes[:, 0] * vectors[:, 2]
+    out[:, 2] = axes[:, 0] * vectors[:, 1] - axes[:, 1] * vectors[:, 0]
+    out *= sin[:, None]
+    out += vectors * cos[:, None]
+    out += axes * ((np.float32(1.0) - cos) * dot)[:, None]
+    return out
+
+
+def _landing_progress(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.ndarray:
+    """每个粒子的落位进度：在揭示窗口里大致均匀，并且空间上连贯。
+
+    落位顺序取自一张低频随机场（粗网格随机数做三线性插值）：相邻体素的落位时间
+    接近，真实体素是一片一片点亮的；再按名次把落位时间拉成均匀分布，避免集中到
+    后段——那样揭示会跑在落位前面。
+    """
+    count = int(targets.shape[0])
+    origin = np.asarray(source.origin, dtype=np.float64)
+    extent = np.maximum(np.asarray(source.extent, dtype=np.float64), 1e-6)
+    unit = np.clip((np.asarray(targets, dtype=np.float64) - origin) / extent, 0.0, 1.0)
+    cells = int(LANDING_GRID)
+    grid = rng.random((cells, cells, cells))
+    position = unit * (cells - 1)
+    lower = np.minimum(np.floor(position).astype(np.int64), cells - 2)
+    fraction = position - lower
+    field = np.zeros(count, dtype=np.float64)
+    for dx in (0, 1):
+        weight_x = fraction[:, 0] if dx else 1.0 - fraction[:, 0]
+        for dy in (0, 1):
+            weight_y = fraction[:, 1] if dy else 1.0 - fraction[:, 1]
+            for dz in (0, 1):
+                weight_z = fraction[:, 2] if dz else 1.0 - fraction[:, 2]
+                corner = grid[lower[:, 0] + dx, lower[:, 1] + dy, lower[:, 2] + dz]
+                field += weight_x * weight_y * weight_z * corner
+    rank = np.empty(count, dtype=np.float64)
+    rank[np.argsort(field, kind="stable")] = np.linspace(0.0, 1.0, count)
+    return np.ascontiguousarray(REVEAL_START + LANDING_SPAN * rank, dtype=np.float32)
 
 
 def build_swarm(source: VolumeIntroSource, params: SwarmParams) -> SwarmState:
@@ -207,13 +262,17 @@ def build_swarm(source: VolumeIntroSource, params: SwarmParams) -> SwarmState:
     offsets = _random_unit_vectors(rng, count) * (
         radius * (0.7 + 0.6 * rng.random(count))
     ).astype(np.float32)[:, None]
+    delays = np.ascontiguousarray(MAX_DELAY * rng.random(count), dtype=np.float32)
+    landing = _landing_progress(rng, source, targets)
     return SwarmState(
         source_token=str(source.source_token),
         targets=targets,
         weights=weights,
         offsets=np.ascontiguousarray(offsets, dtype=np.float32),
         axes=_random_unit_vectors(rng, count),
-        delays=np.ascontiguousarray(MAX_DELAY * rng.random(count), dtype=np.float32),
+        delays=delays,
+        landing=landing,
+        spans=np.ascontiguousarray(np.maximum(landing - delays, 1e-6), dtype=np.float32),
         buzz_dirs=_random_unit_vectors(rng, count),
         buzz_phase=np.ascontiguousarray(rng.random(count), dtype=np.float32),
         radius=float(radius),
@@ -224,22 +283,20 @@ def build_swarm(source: VolumeIntroSource, params: SwarmParams) -> SwarmState:
 def swarm_frame(state: SwarmState, progress: float) -> VolumeIntroPoints:
     """进度 `progress`（0~1）对应的一帧点集。"""
     params = state.params
-    p = float(np.clip(_finite(progress, 0.0), 0.0, 1.0))
-    span = np.maximum(1.0 - state.delays, 1e-6)
-    local = np.clip((p - state.delays) / span, 0.0, 1.0).astype(np.float32)
+    p = np.float32(np.clip(_finite(progress, 0.0), 0.0, 1.0))
+    local = np.clip((p - state.delays) / state.spans, np.float32(0.0), np.float32(1.0))
+    inv = np.float32(1.0) - local
     remaining = (
-        np.float32(1.0 - LANDING_TAIL) * np.power(1.0 - local, np.float32(params.magnet))
-        + np.float32(LANDING_TAIL) * (1.0 - local)
+        np.float32(1.0 - LANDING_TAIL) * np.power(inv, np.float32(params.magnet))
+        + np.float32(LANDING_TAIL) * inv
     )
-    angle = (
-        np.float32(2.0 * np.pi * params.swirl) * np.power(1.0 - local, np.float32(1.3))
-    )
+    angle = np.float32(2.0 * np.pi * params.swirl) * np.power(inv, np.float32(1.3))
     offset = _rotate_about_axes(state.offsets, state.axes, angle)
     buzz = (
         np.float32(BUZZ_AMPLITUDE * state.radius)
-        * (1.0 - local)
+        * inv
         * np.sin(
-            np.float32(2.0 * np.pi * BUZZ_CYCLES * p)
+            np.float32(2.0 * np.pi * BUZZ_CYCLES * float(p))
             + np.float32(2.0 * np.pi) * state.buzz_phase
         )
     )
@@ -251,9 +308,10 @@ def swarm_frame(state: SwarmState, progress: float) -> VolumeIntroPoints:
     scalars = np.clip(state.weights + np.float32(FLIGHT_GLOW) * remaining, 0.0, 1.0)
     mean_remaining = float(np.mean(remaining)) if remaining.size else 0.0
     size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_remaining)
-    opacity = FADE_IN_START + (1.0 - FADE_IN_START) * min(1.0, p / FADE_IN_SPAN)
+    opacity = FADE_IN_START + (1.0 - FADE_IN_START) * min(1.0, float(p) / FADE_IN_SPAN)
     return VolumeIntroPoints(
         positions=np.ascontiguousarray(positions, dtype=np.float32),
+        landing=state.landing,
         scalars=np.ascontiguousarray(scalars, dtype=np.float32),
         opacity=float(opacity),
         size=float(size),
@@ -269,6 +327,8 @@ __all__ = [
     "DEFAULT_SIZE",
     "DEFAULT_SPREAD",
     "DEFAULT_SWIRL",
+    "LANDING_GRID",
+    "LANDING_SPAN",
     "MAX_DURATION",
     "MAX_MAGNET",
     "MAX_POINTS",
@@ -281,6 +341,7 @@ __all__ = [
     "MIN_SIZE",
     "MIN_SPREAD",
     "MIN_SWIRL",
+    "REVEAL_START",
     "SCHEMA_VERSION",
     "SwarmParams",
     "SwarmState",

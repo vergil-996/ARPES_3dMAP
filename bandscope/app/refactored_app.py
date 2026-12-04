@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import os
 import re
@@ -112,6 +113,46 @@ from bandscope.ui.timeline_bar import TimelineBar
 from bandscope.ui.toast import ToastManager
 from bandscope.app_metadata import APP_NAME, APP_VERSION
 from bandscope.updates.update_controller import UpdateController
+
+
+#: ``_hold_plotter_render`` 用它区分「实例上原本没有 render 覆盖」。
+_RENDER_ATTRIBUTE_MISSING = object()
+
+
+def _skip_plotter_render(*_args, **_kwargs):
+    """按住渲染期间的空实现：什么都不画。"""
+    return None
+
+
+@contextlib.contextmanager
+def _hold_plotter_render(plotter):
+    """``with`` 块内把 ``plotter.render`` 按成空操作，退出时原样还原。
+
+    PyVista 的辅助步骤（标量条、相机复位、actor 增删）都经由 ``plotter.render`` 出图，
+    按住它就等于这一段不再画任何像素；相机、包围盒与裁剪范围的计算不受影响。
+    只换实例属性：还原时把实例属性删掉，类上的原方法自然恢复；实例上本来就有覆盖
+    （测试替身、验收脚本的取证包装）时原样放回。
+    """
+    if plotter is None:
+        yield
+        return
+    try:
+        original = plotter.__dict__.get("render", _RENDER_ATTRIBUTE_MISSING)
+        plotter.render = _skip_plotter_render
+    except Exception:
+        # 拿不到实例字典或不允许赋值（例如带 __slots__ 的替身）：照常渲染，不拦住宿主。
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            if original is _RENDER_ATTRIBUTE_MISSING:
+                plotter.__dict__.pop("render", None)
+            else:
+                plotter.render = original
+        except Exception:
+            pass
 
 
 class QuickCloseMessageBox(QMessageBox):
@@ -8710,30 +8751,41 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self._restore_3d_camera_position()
             self._apply_pending_e_flip_camera()
             self._reset_volume_actor_transform()
-            self.volume_session.render(
-                volume_data,
-                levels,
-                opac_mode=mapping_mode,
-                clip_ranges=render_clip,
-                show_axes=self.timeline_bar.switch_axes.isChecked(),
-                core_coords=render_context.get("coords", self.core.coords),
-                cmap=current_cmap,
-                quality=quality.value,
-                quality_config=self.render_quality,
-                data_bounds=render_context.get("data_bounds"),
-                full_shape=render_context.get("full_shape"),
-                include_zero=bool(render_context.get("include_zero", False)),
-                opacity_multiplier=opacity_multiplier,
-                axis_titles=self._three_d_axis_titles(spec),
-                display_fields=active_display_fields,
-                display_token=self.__dict__.get("_enhancement_display_token"),
-                render=False,
+            # 有待播入场时，从新体数据接进管线到入场启动结束之间不出图：标量条、相机
+            # 复位、入场启动开头对旧入场的收尾都会顺手 render 一次，而揭示通道挂上之前
+            # 体素全部可见，于是入场第一帧之前会闪一下完整数据体。入场第一帧与揭示通道
+            # 都在 begin_volume_intro 里落定，退出这一段后本轮末尾的渲染照常出图；入场不
+            # 播放时同样由它画出完整数据体。
+            hold_render = (
+                self.__dict__.get("plotter")
+                if self.__dict__.get("_pending_volume_intro", False)
+                else None
             )
-            if self.__dict__.pop("_pending_default_camera", False):
-                # 新数据第一次出现体积后再取景：此时包围盒已就绪，默认视角才正确。
-                self._reset_3d_camera_to_default()
-            # 取景落定之后再播放入场：粒子出发的散开范围比数据体大，不能参与取景。
-            self._maybe_start_volume_intro()
+            with _hold_plotter_render(hold_render):
+                self.volume_session.render(
+                    volume_data,
+                    levels,
+                    opac_mode=mapping_mode,
+                    clip_ranges=render_clip,
+                    show_axes=self.timeline_bar.switch_axes.isChecked(),
+                    core_coords=render_context.get("coords", self.core.coords),
+                    cmap=current_cmap,
+                    quality=quality.value,
+                    quality_config=self.render_quality,
+                    data_bounds=render_context.get("data_bounds"),
+                    full_shape=render_context.get("full_shape"),
+                    include_zero=bool(render_context.get("include_zero", False)),
+                    opacity_multiplier=opacity_multiplier,
+                    axis_titles=self._three_d_axis_titles(spec),
+                    display_fields=active_display_fields,
+                    display_token=self.__dict__.get("_enhancement_display_token"),
+                    render=False,
+                )
+                if self.__dict__.pop("_pending_default_camera", False):
+                    # 新数据第一次出现体积后再取景：此时包围盒已就绪，默认视角才正确。
+                    self._reset_3d_camera_to_default()
+                # 取景落定之后再播放入场：粒子出发的散开范围比数据体大，不能参与取景。
+                self._maybe_start_volume_intro()
             self._capture_3d_camera_position()
             self._rendered_rotation_angle = float(self.rotation_angle)
             if (self.__dict__.get("_box_interacting", False)

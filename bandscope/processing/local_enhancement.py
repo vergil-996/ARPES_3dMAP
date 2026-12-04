@@ -20,8 +20,11 @@ from bandscope.processing.gpu_display import array_key
 
 _RANGE_CACHE = {}
 _HISTOGRAM_CACHE = {}
+_OUTSIDE_CACHE = {}
 _RANGE_CACHE_LOCK = threading.RLock()
 _RANGE_CACHE_LIMIT = 24
+# 区域外样本是完整结果的一份副本（3D 体数据可达数十 MB），只留最近几份。
+_OUTSIDE_CACHE_LIMIT = 4
 
 
 def _range_key(data, style, include_zero):
@@ -128,6 +131,51 @@ def clear_range_cache():
     with _RANGE_CACHE_LOCK:
         _RANGE_CACHE.clear()
         _HISTOGRAM_CACHE.clear()
+        _OUTSIDE_CACHE.clear()
+
+
+def owned_slices(context, state):
+    """已启用且落在当前样本域内的区域切片；背景统计与直方图据此剔除样本。"""
+    result = []
+    for region in matching_regions(context, state.get("regions", [])):
+        if not region.get("enabled", True):
+            continue
+        slices = region_slices(context, region)
+        if slices is not None:
+            result.append(slices)
+    return result
+
+
+def outside_samples(source, owned):
+    """区域外样本的一份稳定副本；没有区域拥有样本时返回来源本身。
+
+    范围与直方图缓存按“拥有缓冲 + 偏移”命中，而区域外的样本每次都要重新拼出来。
+    这里按来源缓冲与区域几何缓存副本，来源缓冲被回收时条目随之失效；区域覆盖了
+    全部样本时没有背景可统计，沿用完整结果。
+    """
+    values = np.asarray(source)
+    if not owned:
+        return values
+    key, base = array_key(values)
+    cache_key = (key, tuple(owned))
+    with _RANGE_CACHE_LOCK:
+        entry = _OUTSIDE_CACHE.get(cache_key)
+        if entry is not None and entry[0]() is not None:
+            return entry[1]
+    mask = np.zeros(values.shape, dtype=bool)
+    for slices in owned:
+        mask[slices] = True
+    outside = values[~mask]
+    if outside.size == 0:
+        return values
+    with _RANGE_CACHE_LOCK:
+        _OUTSIDE_CACHE[cache_key] = (weakref.ref(base), outside)
+        if len(_OUTSIDE_CACHE) > _OUTSIDE_CACHE_LIMIT:
+            for stale in [k for k, item in _OUTSIDE_CACHE.items() if item[0]() is None]:
+                _OUTSIDE_CACHE.pop(stale, None)
+            while len(_OUTSIDE_CACHE) > _OUTSIDE_CACHE_LIMIT:
+                _OUTSIDE_CACHE.pop(next(iter(_OUTSIDE_CACHE)))
+    return outside
 
 
 def _rebased_alpha(alpha, source_distance, target_distance):
@@ -138,7 +186,7 @@ def _rebased_alpha(alpha, source_distance, target_distance):
 
 def resolve_display(context, state, *, background_locked_range=None, region_data=None,
                     previous=None, update=("color", "alpha")):
-    """Statistics use original samples; later enabled regions own overlaps."""
+    """Statistics use original samples outside every enabled region; later regions own overlaps."""
     regions = matching_regions(context, state.get("regions", []))
     background_style = state.get("background", DEFAULT_STYLE)
     update = frozenset(update)
@@ -204,8 +252,11 @@ def resolve_display(context, state, *, background_locked_range=None, region_data
         if status in {"ready", "constant"}:
             owners[slices] = len(resolved)
     target_distance = unified_distance if any_independent else legacy_distance
+    # 背景归一化只看区域外的样本：区域内的极值不参与背景的 min/max。
+    owned = [region["slices"] for region in resolved
+             if region["status"] in {"ready", "constant"}]
     bg_range = background_locked_range or finite_range(
-        source, background_style,
+        outside_samples(source, owned), background_style,
         include_zero=background_include_zero and not is_independent(background_style),
     )
     bg_info = level_info(

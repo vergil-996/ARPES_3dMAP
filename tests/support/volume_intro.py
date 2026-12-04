@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""入场叠加层的测试替身：体渲染会话、叠加层、交互器与时钟。
+"""入场叠加层的测试支撑：真实体渲染会话、叠加层替身、交互器与时钟。
 
-这些替身让宿主会话与端到端流程在**没有 OpenGL** 的环境里也能跑真实代码路径：
-抽样、协议校验、帧循环、可见性切换与收尾都由真实实现完成，只有 VTK 绘制被替换。
+体渲染会话用真实的 :class:`VolumeRenderSession`（离屏 plotter，只建场景、不绘制
+像素）：抽样、协议校验、帧循环、逐体素揭示与收尾都走生产实现，只有 OpenGL 绘制
+与叠加层被替换，所以不需要显卡，也不依赖本机实验文件。
 """
 from __future__ import annotations
 
@@ -10,8 +11,11 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pyvista as pv
 
-#: 与体渲染一致的显示映射：强度 0~1 直接映射到色带两端。
+from bandscope.rendering.render_core import VolumeRenderSession, VolumeReveal
+
+#: 与体渲染一致的显示映射：强度 0~1 直接映射到色带两端（纯函数测试用）。
 LEVEL_INFO = {
     "black_value": 0.0,
     "white_value": 1.0,
@@ -22,6 +26,9 @@ LEVEL_INFO = {
     "data_max": 1.0,
 }
 
+#: 体渲染会话的默认色阶参数（黑 0% / 灰 50% / 白 100%）。
+LEVELS = (0, 50, 100)
+
 
 def synthetic_volume(shape=(24, 24, 30)) -> np.ndarray:
     """带一条亮柱的合成体数据：既有背景也有明显高于背景的能带。"""
@@ -31,57 +38,60 @@ def synthetic_volume(shape=(24, 24, 30)) -> np.ndarray:
     return data
 
 
-class FakeVolumeProperty:
-    """体属性替身：只记录单位距离（入场交接用它当淡入杠杆）。"""
-
-    def __init__(self, unit_distance=1.0):
-        self.unit_distance = float(unit_distance)
-
-    def GetScalarOpacityUnitDistance(self):
-        return float(self.unit_distance)
-
-    def SetScalarOpacityUnitDistance(self, value):
-        self.unit_distance = float(value)
-
-
-class FakeVolume:
-    """记录可见性与单位距离的体渲染 actor。"""
-
-    def __init__(self, unit_distance=1.0):
-        self.visible = True
-        self.property = FakeVolumeProperty(unit_distance)
-
-    def SetVisibility(self, value):
-        self.visible = bool(value)
-
-    def GetVisibility(self):
-        return bool(self.visible)
-
-    def GetProperty(self):
-        return self.property
+def make_volume_session(
+    data=None,
+    *,
+    shape=(24, 24, 30),
+    levels=LEVELS,
+    opac_mode="linear",
+    **kwargs,
+):
+    """建一个真实的体渲染会话；返回 ``(会话, plotter)``，用完要 ``plotter.close()``。"""
+    plotter = pv.Plotter(off_screen=True, window_size=(64, 64))
+    session = VolumeRenderSession(plotter)
+    try:
+        session.render(
+            synthetic_volume(shape) if data is None else data,
+            levels,
+            opac_mode,
+            show_axes=False,
+            render=False,
+            **kwargs,
+        )
+    except Exception:
+        plotter.close()
+        raise
+    return session, plotter
 
 
-class FakeVolumeSession:
-    """宿主会话真正读取的那部分体渲染会话。"""
+class RecordingReveal(VolumeReveal):
+    """记下绑定时的到达场与每次推进后的逐体素不透明度，供揭示断言使用。
 
-    def __init__(self, data, *, origin=(0.0, 0.0, 0.0), spacing=(1.0, 1.0, 1.0)):
-        self.level_data = np.asarray(data, dtype=np.float32)
-        self.shape = self.level_data.shape
-        self.level_info = dict(LEVEL_INFO)
-        self.rebuild_count = 0
-        self.data_update_count = 0
-        self.volume = FakeVolume()
-        self.active = True
-        self._origin = tuple(float(value) for value in origin)
-        self._spacing = tuple(float(value) for value in spacing)
+    把 `bandscope.rendering.render_core.VolumeReveal` 换成它，宿主的入场路径不变。
+    """
 
-    def world_frame(self):
-        return self._origin, self._spacing
+    #: 设为 list 时记录每次 advance 的 (进度, 不透明度副本)。
+    log = None
+    #: 本次用例建出来的全部揭示通道。
+    created = None
 
-    def domain(self):
-        full = tuple(int(size) for size in self.shape)
-        bounds = tuple(value for axis in range(3) for value in (0, full[axis] - 1))
-        return full, bounds
+    def __init__(self, session, *, width):
+        super().__init__(session, width=width)
+        self.record = {}
+        if type(self).created is not None:
+            type(self).created.append(self)
+
+    def bind(self, order, arrival, baseline):
+        self.record["baseline"] = np.array(baseline, dtype=np.float32, copy=True)
+        self.record["order"] = np.array(order, dtype=np.int64, copy=True)
+        self.record["arrival"] = np.array(arrival, dtype=np.float32, copy=True)
+        super().bind(order, arrival, baseline)
+
+    def advance(self, progress):
+        super().advance(progress)
+        log = type(self).log
+        if log is not None and self.active:
+            log.append((float(progress), self.alpha()))
 
 
 class FakeOverlay:
@@ -91,22 +101,42 @@ class FakeOverlay:
         self.delay = float(delay)
         self.frames = []
         self.cleared = 0
+        self.active = False
+        self.last_positions = None
+        self.last_rgba = None
 
-    def show(self, positions, rgba, *, opacity=1.0, size=1.0, shape="cube", render=True):
+    def show(
+        self,
+        positions,
+        rgba,
+        *,
+        opacity=1.0,
+        size=1.0,
+        shape="cube",
+        render=True,
+        total=None,
+    ):
         if self.delay:
             time.sleep(self.delay)
+        points = np.asarray(positions, dtype=np.float32)
+        colors = np.asarray(rgba, dtype=np.float32)
         self.frames.append(
             {
-                "count": int(np.asarray(positions).shape[0]),
-                "rgba": int(np.asarray(rgba).shape[0]),
+                "count": int(points.shape[0]),
+                "rgba": int(colors.shape[0]),
                 "opacity": float(opacity),
                 "size": float(size),
                 "shape": str(shape),
+                "total": None if total is None else int(total),
             }
         )
+        self.last_positions = np.array(points, copy=True)
+        self.last_rgba = np.array(colors, copy=True)
+        self.active = True
 
     def clear(self, *, render=False):
         self.cleared += 1
+        self.active = False
 
 
 class FakeIren:
@@ -177,13 +207,13 @@ def make_window(volume_session, *, view_3d=True):
 
 
 __all__ = [
+    "LEVELS",
     "LEVEL_INFO",
     "FakeClock",
     "FakeIren",
     "FakeOverlay",
-    "FakeVolume",
-    "FakeVolumeProperty",
-    "FakeVolumeSession",
+    "RecordingReveal",
+    "make_volume_session",
     "make_window",
     "synthetic_volume",
 ]

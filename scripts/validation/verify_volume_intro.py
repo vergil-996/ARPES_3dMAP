@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
-"""体素蜂群入场插件（API 4）的真实窗口验收。
+"""体素蜂群入场插件（API 5）的真实窗口验收。
 
 覆盖：
 
 1. 加载真实 NPZ 后，主窗口在第一次三维渲染之后自动播放入场叠加层；
-2. 播放期间真实体素隐藏、叠加层 actor 在场景里；交接窗口里真实体素连续淡入、
-   叠加层同步淡出；结束后 actor 移除、体素的不透明度回到基准；
-3. 整段入场前后原始强度数组逐位不变；
-4. 面板参数（时长、粒子数）经协议声明影响宿主抽样与帧循环；
-5. 重播可以对当前数据体再播一次；
-6. 三维视图里一交互就立即跳过动画。
+2. 播放期间真实体素由逐体素揭示通道接管（二分量、不隐藏体积 actor）：每帧记录
+   已点亮体素比例、在场粒子数与每帧耗时；揭示与粒子淡出同步（差值 ≤ 10 个百分点）；
+3. 揭示窗口内画面亮度单调收敛到终值，没有单帧突变（单步 ≤ 0.30 × 终值）；
+4. 结束后揭示通道摘掉、不透明度回到基准：接线恢复，重新渲染后画面逐像素一致；
+5. 整段入场前后原始强度数组逐位不变；
+6. 面板参数（时长、粒子数）经协议声明影响宿主抽样与帧循环；入场期间每帧耗时
+   不超过预算（6 万粒子 60 ms，20 万粒子 80 ms）。自动入场与重播要截图，截图会
+   挤占动画时间，所以耗时在两个不截图的专用阶段（perf60、perf200）里量；
+7. 重播可以对当前数据体再播一次；
+8. 三维视图里一交互就立即跳过动画；
+9. 自动入场第一帧之前不出现完整数据体：新体数据接进管线到入场启动结束之间宿主
+   不出图，入场开始前的帧缓冲也不是完整画面。
 
 输出 .local/outputs/volume-intro/：三维帧缓冲与窗口截图、report.json。
 
@@ -20,7 +26,7 @@
 
 说明：插件清单声明的最低宿主版本高于当前 APP_VERSION 时，本脚本把宿主扩展管理器
 按声明版本加载，并在报告里记下 host_version_pinned；宿主版本已满足声明时不做替换，
-报告里记为 false。
+报告里记为 false。自动截图与数值断言不等于维护者人工视觉复核。
 """
 from __future__ import annotations
 
@@ -63,6 +69,7 @@ from bandscope.extensions.plugin_manager import (  # noqa: E402
 )
 from bandscope.extensions.trust import SOURCE_LOCAL  # noqa: E402
 from bandscope.rendering.volume_intro import OVERLAY_NAME  # noqa: E402
+from plugins.voxel_swarm_intro.swarm import REVEAL_START  # noqa: E402
 from scripts.release.build_plugin import build as build_package  # noqa: E402
 from tests.support.plugins import INTRO_HOST_VERSION  # noqa: E402
 
@@ -73,8 +80,33 @@ MANIFEST_PATH = REPO_ROOT / "plugins" / PLUGIN_ID / "plugin.json"
 
 #: 轮询间隔与各阶段超时（毫秒）。
 POLL_MS = 40
-STAGE_TIMEOUT_S = 120.0
-TOTAL_TIMEOUT_MS = 300000
+STAGE_TIMEOUT_S = 240.0
+TOTAL_TIMEOUT_MS = 900000
+
+#: 揭示验收阈值（计划里的真实窗口验收项）。
+SYNC_TOLERANCE = 0.10
+STEP_TOLERANCE = 0.30
+MONOTONE_TOLERANCE = 0.02
+CONVERGE_TOLERANCE = 0.05
+RERENDER_WAIT_S = 0.8
+#: 入场开始前的帧缓冲与入场结束后完整画面的平均亮度差：低于它说明闪过完整数据体。
+PRE_INTRO_LUMINANCE_TOLERANCE = 0.05
+
+#: 自动入场与重播的截图进度点：覆盖飞行段与整个揭示窗口。
+CAPTURE_TARGETS = (
+    ("early", 0.10),
+    ("flight", 0.35),
+    ("reveal_a", 0.57),
+    ("reveal_b", 0.63),
+    ("reveal_c", 0.69),
+    ("reveal_d", 0.75),
+    ("reveal_e", 0.81),
+    ("reveal_f", 0.87),
+    ("reveal_g", 0.93),
+    ("reveal_h", 0.98),
+)
+#: 这些截图同时保存整个窗口（其余只存三维帧缓冲）。
+WINDOW_SHOTS = ("early", "reveal_d", "final")
 
 RESULTS = []
 
@@ -82,6 +114,16 @@ RESULTS = []
 def record(item, ok, detail=""):
     RESULTS.append({"item": item, "ok": bool(ok), "detail": str(detail)})
     print("[" + ("PASS" if ok else "FAIL") + "] " + item + "  " + str(detail), flush=True)
+
+
+def info(text):
+    """只打印、不计入判定：截图干扰下的耗时这类仅供参考的数字。"""
+    print("[info] " + str(text), flush=True)
+
+
+def frame_budget_ms(points):
+    """入场期间每帧耗时上限：6 万粒子 60 ms，20 万粒子 80 ms。"""
+    return 80.0 if int(points) > 60000 else 60.0
 
 
 def manifest_payload():
@@ -163,29 +205,114 @@ def volume_visible(window):
         return None
 
 
-def volume_unit_distance(window):
-    """真实体素的单位距离：入场交接用它当淡入杠杆，结束后必须回到基准。"""
-    volume = getattr(getattr(window, "volume_session", None), "volume", None)
+def volume_wiring(window):
+    """体渲染的接线：标量分量数、独立分量开关、不透明度折线点数与是否有揭示通道。"""
+    session = getattr(window, "volume_session", None)
+    volume = getattr(session, "volume", None)
     if volume is None:
         return None
+    info = {
+        "components": None,
+        "independent": None,
+        "opacity_points": None,
+        "reveal": bool(getattr(session, "_reveal", None) is not None),
+    }
     try:
-        return float(volume.GetProperty().GetScalarOpacityUnitDistance())
+        scalars = volume.mapper.GetInput().GetPointData().GetScalars()
+        info["components"] = int(scalars.GetNumberOfComponents())
     except Exception:
-        return None
+        pass
+    try:
+        prop = volume.GetProperty()
+        info["independent"] = int(prop.GetIndependentComponents())
+        info["opacity_points"] = int(prop.GetScalarOpacity().GetSize())
+    except Exception:
+        pass
+    return info
+
+
+def wiring_matches(before, after):
+    """结束后的接线与入场开始前一致，并且揭示通道已经摘掉。
+
+    真实会话自己就可能带着二分量通道（显示通道），所以基准取入场开始前记下的接线，
+    而不是假定单分量。
+    """
+    if before is None or after is None:
+        return False
+    keys = ("components", "independent", "opacity_points")
+    return (
+        all(before.get(key) == after.get(key) for key in keys)
+        and after.get("reveal") is False
+    )
+
+
+def wiring_is_revealing(info):
+    """二分量揭示通道正在接管体渲染。"""
+    return bool(
+        info is not None
+        and info.get("components") == 2
+        and info.get("independent") == 0
+        and info.get("reveal") is True
+    )
+
+
+def read_pixels(path):
+    from matplotlib import image as mp_image
+
+    return np.asarray(mp_image.imread(str(path)), dtype=np.float64)
 
 
 def mean_luminance(path):
     """截图的平均亮度（0~1）；读不出来就返回 None。"""
     try:
-        from matplotlib import image as mp_image
-
-        pixels = np.asarray(mp_image.imread(str(path)), dtype=np.float64)
+        pixels = read_pixels(path)
     except Exception:
         return None
     if pixels.ndim < 2:
         return None
     rgb = pixels[..., :3] if pixels.shape[-1] >= 3 else pixels
     return float(rgb.mean())
+
+
+def framebuffer_luminance(plotter):
+    """当前帧缓冲的平均亮度（0~1）；只读现有画面，自己不触发渲染。
+
+    关掉 vtkWindowToImageFilter 的 ShouldRenderWindow：读的是已经画好的那一帧。
+    取证本身不能再画一次，否则就会把完整数据体画到屏幕上。
+    """
+    try:
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        from vtkmodules.vtkRenderingCore import vtkWindowToImageFilter
+    except Exception:
+        try:
+            from vtk.util.numpy_support import vtk_to_numpy
+            from vtk import vtkWindowToImageFilter
+        except Exception:
+            return None
+    try:
+        capture = vtkWindowToImageFilter()
+        capture.SetInput(plotter.ren_win)
+        capture.SetInputBufferTypeToRGB()
+        # 关掉重渲染的方法名随 VTK 版本而变；两个都没有就放弃取证，不给可能触发
+        # 渲染的读数。
+        if hasattr(capture, "SetShouldRerender"):
+            capture.SetShouldRerender(False)
+        elif hasattr(capture, "SetShouldRenderWindow"):
+            capture.SetShouldRenderWindow(False)
+        else:
+            return None
+        capture.ReadFrontBufferOn()
+        capture.Modified()
+        capture.Update()
+        image = capture.GetOutput()
+        dims = image.GetDimensions()
+        scalars = image.GetPointData().GetScalars()
+        if scalars is None or dims[0] <= 0 or dims[1] <= 0:
+            return None
+        pixels = vtk_to_numpy(scalars).reshape(dims[1], dims[0], -1)[..., :3]
+        return float(pixels.mean()) / 255.0
+    except Exception:
+        return None
 
 
 def data_checksum(window):
@@ -196,20 +323,11 @@ def data_checksum(window):
     return hashlib.sha1(array.tobytes()).hexdigest()
 
 
-def render_ready(window):
-    context = getattr(window, "current_render_context", None)
-    return bool(
-        context is not None
-        and context.get("view") == "3d"
-        and getattr(window, "_render_exact_ready", False)
-    )
-
-
 def invoke_interaction(window):
     """在真实交互器上触发 StartInteractionEvent，等价于用户开始拖动视角。
 
-    PyVista 的 ``iren`` 是包装对象，触发事件要落到它包着的 VTK 交互器上；
-    返回 ``(是否触发成功, 实际走的路径)``。
+    PyVista 的 iren 是包装对象，触发事件要落到它包着的 VTK 交互器上；
+    返回 (是否触发成功, 实际走的路径)。
     """
     iren = getattr(getattr(window, "plotter", None), "iren", None)
     if iren is None:
@@ -250,77 +368,101 @@ class Context:
         self.frames = []
         self.captures = {}
         self.checksum_before = ""
-        self.unit_distance_before = None
         self.auto_seen_active = False
         self.auto_checked = False
         self.replay_requested = False
         self.replay_seen_active = False
         self.replay_begin = 0
         self.replay_time = 0.0
+        self.rerender_requested = False
+        self.rerender_time = 0.0
         self.cancel_requested = False
         self.cancel_fired = False
         self.cancel_time = 0.0
         self.cancel_fired_at = 0.0
         self.exit_code = 0
+        #: 当前这次入场逐帧样本；每次开始播放时清空。
+        self.samples = []
+        #: 每次入场结束后的逐帧样本，按前缀归档。
+        self.runs = {}
+        #: 叠加层最近一次画出的粒子数（由 show 的包装记录）。
+        self.last_alive = 0
+        #: 本次入场开始前的体渲染接线（结束后的接线与它比较）与一次性准备耗时。
+        self.wiring_before = None
+        self.preroll_ms = 0.0
+        #: 加载路径的取证窗口：新体数据接进管线之后、入场启动结束之前。
+        self.load_window_open = False
+        #: 窗口内、揭示通道挂上之前发生的渲染次数（自动入场的闪屏取证）。
+        self.pre_intro_renders = 0
+        #: 自动入场开始前帧缓冲的平均亮度（只读现有画面）。
+        self.begin_luminance = None
+        #: 性能测量阶段的状态，按点数归档。
+        self.perf = {}
         self.__dict__.update(kwargs)
 
     # -- 截图与取证 ---------------------------------------------------
-    def capture(self, name, fraction):
+    def capture(self, name, fraction, *, window_shot=True):
         scene = self.args.output_dir / (name + "_scene.png")
-        window_shot = self.args.output_dir / (name + "_window.png")
+        window_path = self.args.output_dir / (name + "_window.png")
         info = overlay_info(self.window.plotter)
-        visible = volume_visible(self.window)
-        distance = volume_unit_distance(self.window)
+        wiring = volume_wiring(self.window)
         try:
             self.window.plotter.screenshot(str(scene))
         except Exception as exc:
             record("三维截图 " + name, False, str(exc))
-        try:
-            self.window.grab().save(str(window_shot))
-        except Exception:
-            pass
+        if window_shot:
+            try:
+                self.window.grab().save(str(window_path))
+            except Exception:
+                pass
         entry = {
             "name": name,
             "fraction": round(float(fraction), 3),
             "overlay": info,
-            "volume_visible": visible,
-            "volume_unit_distance": distance,
+            "volume_visible": volume_visible(self.window),
+            "wiring": wiring,
             "luminance": mean_luminance(scene),
             "scene": str(scene),
-            "window": str(window_shot),
+            "window": str(window_path) if window_shot else "",
         }
         self.frames.append(entry)
         self.captures[name] = entry
         return entry
 
     def capture_at(self, prefix, elapsed, targets):
+        """每次轮询最多补一张：进度已过目标点的那一张，按顺序取最早的一张。"""
         fraction = min(1.0, elapsed / max(self.duration, 1e-3))
         for name, target in targets:
-            if name not in self.captures and fraction >= target:
-                self.capture(name, fraction)
+            key = prefix + "_" + name
+            if key in self.captures:
+                continue
+            if fraction >= target:
+                self.capture(key, fraction, window_shot=name in WINDOW_SHOTS)
+            return
 
-    def verify_end_state(self, label):
-        info = overlay_info(self.window.plotter)
+    def verify_end_state(self, prefix, label):
+        overlay = overlay_info(self.window.plotter)
         visible = volume_visible(self.window)
-        distance = volume_unit_distance(self.window)
-        base = self.unit_distance_before
-        record(label + "结束后叠加层已移除", info is None, json.dumps(info, ensure_ascii=False))
-        record(label + "结束后真实体素可见", visible is True, str(visible))
-        restored = (
-            base is not None
-            and distance is not None
-            and abs(distance - base) <= 1e-9 * max(1.0, abs(base))
-        )
+        wiring = volume_wiring(self.window)
         record(
-            label + "结束后真实体素不透明度回到基准",
-            restored,
-            str(base) + " -> " + str(distance),
+            label + "结束后叠加层已移除",
+            overlay is None,
+            json.dumps(overlay, ensure_ascii=False),
         )
-        self.capture(label + "_final", 1.0)
+        record(label + "结束后真实体素可见", visible is True, str(visible))
+        record(
+            label + "结束后不透明度回到基准（接线与入场前一致，揭示通道已摘掉）",
+            wiring_matches(self.wiring_before, wiring),
+            "入场前 "
+            + json.dumps(self.wiring_before, ensure_ascii=False)
+            + "；结束后 "
+            + json.dumps(wiring, ensure_ascii=False),
+        )
+        self.capture(prefix + "_final", 1.0, window_shot=True)
 
     # -- 阶段调度 -----------------------------------------------------
     def next_stage(self):
-        order = ["load", "auto", "replay", "cancel", "report"]
+        order = ["load", "auto", "rerender", "replay", "perf60", "perf200", "cancel", "report"]
         try:
             index = order.index(self.stage)
         except ValueError:
@@ -355,50 +497,74 @@ class Context:
             self.app.exit(code)
 
 
-def handoff_samples(ctx, prefix):
-    """按时间顺序取出本次入场在交接窗口里的截图记录。"""
-    return [
-        ctx.captures[name]
-        for name in ctx.captures
-        if name.startswith(prefix + "_handoff")
-    ]
-
-
-def check_handoff(ctx, label, prefix):
-    """交接窗口：单位距离单调下降、叠加层单调淡出、画面亮度没有单步突变。"""
-    samples = handoff_samples(ctx, prefix)
-    record(label + "交接窗口有截图", len(samples) >= 2, str(len(samples)) + " 张")
-    if len(samples) < 2:
+def check_reveal(ctx, label, prefix):
+    """逐帧样本与截图：同步、耗时、亮度收敛与单帧突变。"""
+    samples = ctx.runs.get(prefix, [])
+    record(label + "逐帧记录了揭示进度", len(samples) >= 10, str(len(samples)) + " 帧")
+    if not samples:
         return
-    distances = [
-        item["volume_unit_distance"]
+    total = int(samples[0]["total"])
+    window = [
+        item
         for item in samples
-        if item["volume_visible"] and item["volume_unit_distance"] is not None
+        if item["progress"] >= REVEAL_START and item["revealed"] is not None
     ]
-    record(
-        label + "交接期间真实体素逐渐显现",
-        len(distances) >= 2 and all(b < a for a, b in zip(distances, distances[1:])),
-        "单位距离 " + " -> ".join(format(value, ".4g") for value in distances),
-    )
-    opacities = [
-        item["overlay"]["opacity"]
-        for item in samples
-        if item["overlay"] and item["overlay"]["opacity"] is not None
-    ]
-    record(
-        label + "交接期间叠加层逐渐淡出",
-        len(opacities) >= 2 and all(b < a for a, b in zip(opacities, opacities[1:])),
-        "不透明度 " + " -> ".join(format(value, ".4g") for value in opacities),
-    )
-    final = ctx.captures.get(label + "_final")
-    means = [item["luminance"] for item in samples + ([final] if final else [])]
-    means = [value for value in means if value is not None]
-    if len(means) >= 2 and means[-1] > 0.0:
-        step = max(abs(b - a) for a, b in zip(means, means[1:])) / means[-1]
+    record(label + "揭示窗口内有逐帧样本", len(window) >= 5, str(len(window)) + " 帧")
+    if window:
+        differences = [
+            abs((1.0 - item["alive"] / max(total, 1)) - item["revealed"]) for item in window
+        ]
         record(
-            label + "交接期间画面亮度没有突变",
-            step <= 0.30,
-            "最大单步 " + format(step, ".3f") + " × 最终亮度",
+            label + "揭示与粒子淡出同步（差值 ≤ 10 个百分点）",
+            max(differences) <= SYNC_TOLERANCE,
+            "最大差值 " + format(max(differences), ".3f"),
+        )
+        record(
+            label + "进度 1 之前可见体素基本点亮",
+            window[-1]["revealed"] >= 0.9,
+            "末帧已点亮 " + format(window[-1]["revealed"], ".3f"),
+        )
+        record(
+            label + "粒子落位之前没有体素被点亮",
+            all(item["revealed"] == 0.0 for item in samples if item["progress"] < REVEAL_START),
+            "",
+        )
+    frame_ms = [item["frame_ms"] for item in samples if item["frame_ms"] is not None]
+    if frame_ms:
+        # 这一段要截图，截图会挤占动画时间：耗时只作参考，判定在 perf60 / perf200。
+        info(
+            label
+            + "每帧耗时（受截图干扰，仅供参考）：最大 "
+            + format(max(frame_ms), ".1f")
+            + " ms，中位 "
+            + format(float(np.median(frame_ms)), ".1f")
+            + " ms；一次性准备 "
+            + format(ctx.preroll_ms, ".1f")
+            + " ms"
+        )
+    series = [
+        (entry["fraction"], entry["luminance"])
+        for entry in ctx.frames
+        if entry["name"].startswith(prefix + "_") and entry["luminance"] is not None
+    ]
+    if len(series) >= 3 and series[-1][1] > 0.0:
+        final = series[-1][1]
+        steps = [abs(b[1] - a[1]) / final for a, b in zip(series, series[1:])]
+        record(
+            label + "画面亮度没有单帧突变（单步 ≤ 0.30 × 终值）",
+            max(steps) <= STEP_TOLERANCE,
+            "最大单步 " + format(max(steps), ".3f") + " × 终值",
+        )
+        window_series = [value for fraction, value in series if fraction >= REVEAL_START]
+        monotone = all(
+            b >= a - MONOTONE_TOLERANCE * final
+            for a, b in zip(window_series, window_series[1:])
+        )
+        converged = bool(window_series) and abs(window_series[-1] - final) <= CONVERGE_TOLERANCE * final
+        record(
+            label + "揭示窗口内亮度单调收敛到终值",
+            monotone and converged,
+            " -> ".join(format(value, ".4f") for value in window_series + [final]),
         )
 
 
@@ -418,24 +584,17 @@ def stage_auto(ctx):
     if session.intro_active:
         ctx.auto_seen_active = True
         elapsed = time.perf_counter() - ctx.begin_time
-        ctx.capture_at(
-            "auto",
-            elapsed,
-            (
-                ("auto_early", 0.12),
-                ("auto_mid", 0.5),
-                ("auto_handoff_a", 0.72),
-                ("auto_handoff_b", 0.80),
-                ("auto_handoff_c", 0.88),
-                ("auto_handoff_d", 0.95),
-            ),
-        )
+        ctx.capture_at("auto", elapsed, CAPTURE_TARGETS)
         if not ctx.auto_checked:
             ctx.auto_checked = True
             info = overlay_info(ctx.window.plotter)
-            visible = volume_visible(ctx.window)
+            wiring = volume_wiring(ctx.window)
             record("自动入场期间叠加层在场景里", info is not None, json.dumps(info, ensure_ascii=False))
-            record("交接开始前真实体素隐藏", visible is False, str(visible))
+            record(
+                "入场期间真实体素由揭示通道接管",
+                wiring_is_revealing(wiring),
+                json.dumps(wiring, ensure_ascii=False),
+            )
             # 触发来源：数据源层置的入场标志已被主窗口取走；仍在说明不是加载数据触发的。
             armed = bool(ctx.window.__dict__.get("_pending_volume_intro", False))
             record(
@@ -451,23 +610,71 @@ def stage_auto(ctx):
             record("自动入场真正开始播放", False, "宿主发起了入场，但没有进入播放状态")
             return True
         return False
-    ctx.verify_end_state("自动入场")
-    check_handoff(ctx, "自动入场", "auto")
+    ctx.runs["auto"] = ctx.samples
+    ctx.verify_end_state("auto", "自动入场")
+    check_reveal(ctx, "自动入场", "auto")
+    record(
+        "自动入场第一帧之前没有渲染出完整数据体",
+        ctx.pre_intro_renders == 0,
+        "入场前渲染 " + str(ctx.pre_intro_renders) + " 次",
+    )
+    final_luminance = ctx.captures.get("auto_final", {}).get("luminance")
+    if ctx.begin_luminance is not None and final_luminance is not None:
+        record(
+            "入场开始前帧缓冲不是完整数据体",
+            abs(ctx.begin_luminance - final_luminance) > PRE_INTRO_LUMINANCE_TOLERANCE,
+            "入场前 " + format(ctx.begin_luminance, ".4f")
+            + "，完整画面 " + format(final_luminance, ".4f"),
+        )
     ctx.checksum_before = data_checksum(ctx.window)
     return True
 
 
+def stage_rerender(ctx):
+    """入场结束后做一次普通刷新：画面应与入场刚结束时逐像素一致。"""
+    if not ctx.rerender_requested:
+        ctx.rerender_requested = True
+        ctx.rerender_time = time.perf_counter()
+        from bandscope.rendering.refresh_pipeline import RefreshCause, RenderQuality
+
+        ctx.window.request_refresh(
+            RefreshCause.TRANSFER_FUNCTION, RenderQuality.EXACT, immediate=True
+        )
+        return False
+    if time.perf_counter() - ctx.rerender_time < RERENDER_WAIT_S:
+        return False
+    after = ctx.capture("auto_rerender", 1.0, window_shot=False)
+    before = ctx.captures["auto_final"]
+    try:
+        first = read_pixels(before["scene"])
+        second = read_pixels(after["scene"])
+        difference = float(np.abs(first - second).max()) if first.shape == second.shape else None
+        identical = difference is not None and difference <= 1.0 / 255.0
+    except Exception as exc:
+        identical, difference = False, str(exc)
+    record(
+        "普通刷新后画面与入场结束时一致",
+        identical,
+        "最大像素差 " + str(difference),
+    )
+    return True
+
+
 def stage_replay(ctx):
-    """把面板参数调成长时长、更多粒子，再重播一次。"""
+    """把面板参数调成长时长、20 万粒子，再重播一次。"""
     session = ctx.session
     if not ctx.replay_requested:
         ctx.replay_requested = True
-        ctx.plugin.restore_state({"duration": 4.0, "points": 40000, "spread": 1.9})
+        ctx.plugin.restore_state({"duration": 4.0, "points": 200000, "spread": 1.9})
         ctx.duration = float(ctx.plugin.volume_intro_duration())
         ctx.replay_begin = ctx.begin_calls
         ctx.replay_time = time.perf_counter()
         started = session.replay_volume_intro()
-        record("按面板参数重播", bool(started), "声明时长 " + str(ctx.duration) + " 秒")
+        record(
+            "按面板参数重播",
+            bool(started),
+            "声明时长 " + str(ctx.duration) + " 秒，" + str(ctx.plugin.volume_intro_point_count()) + " 粒子",
+        )
         return not started
     if ctx.begin_calls <= ctx.replay_begin:
         record("重播发起了一次新的入场", False, "宿主没有开始新的入场")
@@ -475,26 +682,81 @@ def stage_replay(ctx):
     if session.intro_active:
         ctx.replay_seen_active = True
         elapsed = time.perf_counter() - ctx.replay_time
-        ctx.capture_at(
-            "replay",
-            elapsed,
-            (
-                ("replay_early", 0.15),
-                ("replay_mid", 0.5),
-                ("replay_handoff_a", 0.72),
-                ("replay_handoff_b", 0.80),
-                ("replay_handoff_c", 0.88),
-                ("replay_handoff_d", 0.95),
-            ),
-        )
+        ctx.capture_at("replay", elapsed, CAPTURE_TARGETS)
         return False
     if not ctx.replay_seen_active:
         if time.perf_counter() - ctx.replay_time > ctx.duration + 2.0:
             record("重播真正开始播放", False, "宿主开始了重播，但没有进入播放状态")
             return True
         return False
-    ctx.verify_end_state("重播")
-    check_handoff(ctx, "重播", "replay")
+    ctx.runs["replay"] = ctx.samples
+    ctx.verify_end_state("replay", "重播")
+    check_reveal(ctx, "重播", "replay")
+    return True
+
+
+def check_frame_budget(ctx, label, prefix, points):
+    """不截图的专用阶段：动画帧的每帧耗时是否在预算内。"""
+    samples = ctx.runs.get(prefix, [])
+    frame_ms = [item["frame_ms"] for item in samples if item["frame_ms"] is not None]
+    record(label + "逐帧记录了耗时", len(frame_ms) >= 10, str(len(frame_ms)) + " 帧")
+    if not frame_ms:
+        return
+    budget = frame_budget_ms(points)
+    info(label + "一次性准备（到达场 + 首帧）" + format(ctx.preroll_ms, ".1f") + " ms")
+    record(
+        label + "入场期间每帧 ≤ " + format(budget, ".0f") + " ms",
+        max(frame_ms) <= budget,
+        "最大 "
+        + format(max(frame_ms), ".1f")
+        + " ms，中位 "
+        + format(float(np.median(frame_ms)), ".1f")
+        + " ms（"
+        + str(points)
+        + " 粒子，"
+        + str(len(frame_ms))
+        + " 帧，不含一次性准备）",
+    )
+
+
+def stage_perf(ctx, points, duration):
+    """按给定粒子数重播一次，全程不截图，只记录每帧耗时。"""
+    key = "perf" + str(points)
+    label = "性能测量（" + str(points) + " 粒子）"
+    state = ctx.perf.setdefault(
+        key, {"requested": False, "begin": 0, "time": 0.0, "seen": False}
+    )
+    session = ctx.session
+    if not state["requested"]:
+        state["requested"] = True
+        ctx.plugin.restore_state({"duration": duration, "points": points, "spread": 1.9})
+        ctx.duration = float(ctx.plugin.volume_intro_duration())
+        state["begin"] = ctx.begin_calls
+        state["time"] = time.perf_counter()
+        started = session.replay_volume_intro()
+        record(
+            label + "开始播放",
+            bool(started),
+            "声明时长 "
+            + str(ctx.duration)
+            + " 秒，"
+            + str(ctx.plugin.volume_intro_point_count())
+            + " 粒子",
+        )
+        return not started
+    if ctx.begin_calls <= state["begin"]:
+        record(label + "开始播放", False, "宿主没有开始新的入场")
+        return True
+    if session.intro_active:
+        state["seen"] = True
+        return False
+    if not state["seen"]:
+        if time.perf_counter() - state["time"] > ctx.duration + 2.0:
+            record(label + "真正开始播放", False, "宿主开始了重播，但没有进入播放状态")
+            return True
+        return False
+    ctx.runs[key] = ctx.samples
+    check_frame_budget(ctx, label, key, points)
     return True
 
 
@@ -523,7 +785,8 @@ def stage_cancel(ctx):
         return False
     elapsed = time.perf_counter() - ctx.cancel_fired_at
     record("交互后立即跳过动画", elapsed < 1.0, "用时 " + format(elapsed, ".3f") + " 秒")
-    ctx.verify_end_state("交互取消")
+    ctx.runs["cancel"] = ctx.samples
+    ctx.verify_end_state("cancel", "交互取消")
     return True
 
 
@@ -540,7 +803,10 @@ def stage_report(ctx):
 STAGES = {
     "load": stage_load,
     "auto": stage_auto,
+    "rerender": stage_rerender,
     "replay": stage_replay,
+    "perf60": lambda ctx: stage_perf(ctx, 60000, 2.2),
+    "perf200": lambda ctx: stage_perf(ctx, 200000, 4.0),
     "cancel": stage_cancel,
     "report": stage_report,
 }
@@ -559,15 +825,106 @@ def write_report(ctx):
         ),
         "plugin": PLUGIN_ID,
         "plugin_manifest": manifest_payload(),
+        "thresholds": {
+            "sync_tolerance": SYNC_TOLERANCE,
+            "step_tolerance": STEP_TOLERANCE,
+            "monotone_tolerance": MONOTONE_TOLERANCE,
+            "converge_tolerance": CONVERGE_TOLERANCE,
+            "frame_budget_ms": {"60000": 60.0, "200000": 80.0},
+            "perf_points": [60000, 200000],
+        },
+        "runs": ctx.runs,
         "frames": ctx.frames,
         "items": RESULTS,
         "passed": sum(1 for item in RESULTS if item["ok"]),
         "failed": sum(1 for item in RESULTS if not item["ok"]),
         "exit_code": ctx.exit_code,
+        "manual_review": "自动截图与数值断言不等于维护者人工视觉复核。",
     }
     path = ctx.args.output_dir / "report.json"
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print("[info] 报告 " + str(path), flush=True)
+
+
+def install_hooks(ctx, session):
+    """逐帧记录揭示进度、在场粒子数与每帧耗时；不改变宿主行为。"""
+    from bandscope.rendering.volume_intro import VolumeIntroOverlay
+
+    original_show = VolumeIntroOverlay.show
+
+    def _show(self, positions, rgba, **kwargs):
+        ctx.last_alive = int(np.asarray(positions).shape[0])
+        return original_show(self, positions, rgba, **kwargs)
+
+    VolumeIntroOverlay.show = _show
+
+    original_tick = session._tick_volume_intro
+
+    def _tick(*args, **kwargs):
+        run = session._intro
+        original_tick(*args, **kwargs)
+        if run is None or session._intro is not run:
+            return
+        stats = session.intro_reveal_stats() or {}
+        frame_ms = run.frame_ms[-1] if run.frame_ms else None
+        # 预演帧（绑定到达场并画第一帧）时动画时钟还没开始走。
+        preroll = run.started_at is None
+        if preroll:
+            progress = 0.0
+        else:
+            progress = min(1.0, max(0.0, (time.perf_counter() - run.started_at) / run.duration))
+        ctx.samples.append(
+            {
+                "progress": round(float(progress), 4),
+                "revealed": stats.get("revealed_fraction"),
+                "alive": int(ctx.last_alive),
+                "total": int(run.source.point_count),
+                "frame_ms": None if frame_ms is None else round(float(frame_ms), 2),
+                "preroll": bool(preroll),
+                "visible_voxels": stats.get("visible_voxels"),
+                "landing_gain": stats.get("landing_gain"),
+            }
+        )
+        ctx.last_alive = 0
+
+    session._tick_volume_intro = _tick
+
+    # 自动入场的闪屏取证：新体数据接进管线之后、入场启动结束之前，宿主不得出图。
+    window = ctx.window
+    volume_session = getattr(window, "volume_session", None)
+    plotter = getattr(window, "plotter", None)
+    if volume_session is not None and plotter is not None:
+        original_volume_render = volume_session.render
+
+        def _volume_render(*args, **kwargs):
+            ctx.load_window_open = bool(
+                window.__dict__.get("_pending_volume_intro", False)
+            )
+            return original_volume_render(*args, **kwargs)
+
+        volume_session.render = _volume_render
+
+        original_maybe_start = window._maybe_start_volume_intro
+
+        def _maybe_start(*args, **kwargs):
+            try:
+                return original_maybe_start(*args, **kwargs)
+            finally:
+                ctx.load_window_open = False
+
+        window._maybe_start_volume_intro = _maybe_start
+
+        original_plot_render = plotter.render
+
+        def _plot_render(*args, **kwargs):
+            if (
+                ctx.load_window_open
+                and getattr(volume_session, "_reveal", None) is None
+            ):
+                ctx.pre_intro_renders += 1
+            return original_plot_render(*args, **kwargs)
+
+        plotter.render = _plot_render
 
 
 def main() -> int:
@@ -641,17 +998,31 @@ def main() -> int:
 
     ctx.plugin = plugin_record.instance
     ctx.duration = float(ctx.plugin.volume_intro_duration())
-    record("插件声明点数与时长", True, str(ctx.plugin.volume_intro_point_count()) + " 点 / " + str(ctx.duration) + " 秒")
+    record(
+        "插件声明点数与时长",
+        True,
+        str(ctx.plugin.volume_intro_point_count()) + " 点 / " + str(ctx.duration) + " 秒",
+    )
+
+    install_hooks(ctx, session)
 
     original_begin = session.begin_volume_intro
 
     def _begin(plugin_id=""):
         ctx.begin_calls += 1
         ctx.begin_time = time.perf_counter()
-        if ctx.unit_distance_before is None:
-            # 淡入开始前记下真实体素的单位距离，结束后要核对它回到基准。
-            ctx.unit_distance_before = volume_unit_distance(window)
-        return original_begin(plugin_id)
+        ctx.samples = []
+        ctx.last_alive = 0
+        ctx.wiring_before = volume_wiring(ctx.window)
+        ctx.preroll_ms = 0.0
+        if ctx.begin_calls == 1:
+            # 入场开始前屏幕上是什么：只读现有帧缓冲，不触发渲染。
+            ctx.begin_luminance = framebuffer_luminance(ctx.window.plotter)
+        started = original_begin(plugin_id)
+        run = session._intro
+        if started and run is not None:
+            ctx.preroll_ms = float(getattr(run, "preroll_ms", 0.0))
+        return started
 
     session.begin_volume_intro = _begin
 

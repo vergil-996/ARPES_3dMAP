@@ -1,18 +1,24 @@
 # -*- coding: utf-8 -*-
-"""体数据入场叠加层的纯数值部分：目标体素抽样与场景坐标换算。
+"""体数据入场叠加层的纯数值部分：目标体素抽样、场景坐标换算与逐体素到达场。
 
-只依赖 NumPy，不导入 Qt / VTK：宿主会话、插件测试与没有图形环境的验收都可以
-直接调用。
+只依赖 NumPy 与 SciPy，不导入 Qt / VTK：宿主会话、插件测试与没有图形环境的验收
+都可以直接调用。
 
 抽样按**显示亮度**加权：粒子优先落在色带亮端的体素上，汇聚后的点云才看得出
 能带结构，纯背景不占用粒子。同一份数据、同一个种子得到同一组目标，所以「重播」
 与第一次播放完全一致。
+
+到达场把「粒子落位」翻译成「体素何时点亮」：每个可见体素的到达时间取最近粒子
+的落位进度，再按距离略微延后。宿主按到达时间排序体素并维护一个指针，每帧只
+改写本帧进入淡入带的那一段，不做全数组差分。
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Tuple
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 #: 抽样前最多考虑的候选体素数；更大的数据体按固定步长均匀取候选，内存与耗时都有界。
 MAX_INTRO_CANDIDATES = 4_000_000
@@ -22,6 +28,20 @@ DEFAULT_INTRO_FLOOR = 0.12
 
 #: 抽样概率里显示位置的幂次：越大越偏向亮带，弱信号越不容易被抽到。
 DEFAULT_INTRO_SHARPNESS = 1.6
+
+#: 基线不透明度高于这个值的体素才参与逐体素揭示；其余的本来就看不出来。
+DEFAULT_REVEAL_VISIBLE_THRESHOLD = 0.02
+
+#: 到达时间随「离最近粒子的距离」最多延后多少（占时间线的比例）。
+DEFAULT_REVEAL_DISTANCE_TERM = 0.05
+
+#: 参与到达场查询的体素上限。超过时只给最亮的上限个体素定到达时间，其余（本来
+#: 就很暗）统一在时间线末段淡入；不设上限时大数据的坐标与查询结果会按体素规模
+#: 增长，一次性占用数百 MB。
+MAX_REVEAL_VISIBLE = 4_000_000
+
+#: 到达场分块查询的块大小（体素）：世界坐标与查询结果只按块分配，内存有界。
+REVEAL_QUERY_CHUNK = 1_000_000
 
 
 def display_positions(values, level_info) -> np.ndarray:
@@ -128,11 +148,207 @@ def intro_world_positions(flat_indices, shape, *, origin, spacing) -> np.ndarray
     return np.ascontiguousarray(world, dtype=np.float32)
 
 
+def vtk_flat_indices(flat_indices, shape) -> np.ndarray:
+    """C 序平铺下标（`[x, y, E]`）→ VTK 点序（x 最快）的平铺下标。
+
+    抽样结果按 C 序给出，而体渲染的二分量缓冲按 Fortran 序展开；两者换算错了会
+    让粒子点亮别的位置的体素，所以单独放一个函数并配上测试。
+    """
+    sizes = tuple(int(size) for size in shape)
+    if len(sizes) != 3 or min(sizes) <= 0:
+        raise ValueError("体数据形状必须是三个正整数。")
+    indices = np.asarray(flat_indices, dtype=np.int64).reshape(-1)
+    if indices.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    nx, ny, nz = sizes
+    iz = indices % nz
+    iy = (indices // nz) % ny
+    ix = indices // (ny * nz)
+    return np.ascontiguousarray(ix + nx * (iy + ny * iz), dtype=np.int64)
+
+
+def _threshold(value: float, arrival: np.ndarray) -> np.ndarray:
+    """把查找阈值换成到达数组的 dtype。
+
+    拿 Python float 去比 float32 数组时，NumPy 会先把整条数组转成 float64 再比：
+    112 万体素一次约 2.5 ms，而指针每帧要查三次。换成同 dtype 的标量后是微秒级。
+    """
+    return np.asarray(value, dtype=arrival.dtype)
+
+
+def smoothstep01(values) -> np.ndarray:
+    """`smoothstep`：两端斜率为零，区间外钳到 0 / 1。
+
+    float32 输入按 float32 算：帧循环里每帧都要对几十万个体素求值，省掉转 float64
+    的拷贝与两倍大的临时数组（25 万体素约 5 ms → 1.2 ms）。
+    """
+    t = np.asarray(values)
+    if t.dtype == np.float32:
+        t = np.clip(t, np.float32(0.0), np.float32(1.0))
+        return t * t * (np.float32(3.0) - np.float32(2.0) * t)
+    t = np.clip(np.asarray(t, dtype=np.float64), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def reveal_factor(progress, arrival, width) -> np.ndarray:
+    """体素在进度 `progress` 时的点亮程度：到达后用 `width` 的时间淡入到 1。"""
+    span = max(float(width), 1e-6)
+    times = np.asarray(arrival)
+    if times.dtype == np.float32:
+        return smoothstep01((np.float32(progress) - times) * np.float32(1.0 / span))
+    return smoothstep01((float(progress) - np.asarray(arrival, dtype=np.float64)) / span)
+
+
+@dataclass(frozen=True)
+class ArrivalField:
+    """可见体素按到达时间升序排列的下标与到达时间。
+
+    `order` 指向基线不透明度数组的平铺下标（VTK 点序），`arrival` 与 `order`
+    一一对应且已升序。宿主按到达时间维护一个指针，每帧只改写本帧进入淡入带的
+    体素。
+    """
+
+    order: np.ndarray
+    arrival: np.ndarray
+
+    def __len__(self) -> int:
+        return int(self.order.size)
+
+    def revealed(self, progress: float, width: float) -> float:
+        """进度 `progress` 时已完全点亮的体素比例。"""
+        if self.order.size == 0:
+            return 0.0
+        edge = float(progress) - float(width)
+        done = int(np.searchsorted(self.arrival, _threshold(edge, self.arrival), side="right"))
+        return float(done) / float(self.order.size)
+
+
+class RevealCursor:
+    """按到达时间推进的滑动窗口：每帧只返回本帧需要改写的体素区间。
+
+    体素的点亮程度只在 `(arrival, arrival + width)` 这段时间里变化。窗口
+    `(上一帧的淡入带起点, 本帧进度]` 里的体素每帧都要重写：刚进入淡入带的按
+    smoothstep 上升，刚离开的写成基线。指针只推进到「淡入已经结束」的体素数，
+    所以每帧的写入量与帧间隔成正比，与体素总数无关。
+    """
+
+    def __init__(self, arrival):
+        self._arrival = np.ascontiguousarray(np.asarray(arrival, dtype=np.float32).reshape(-1))
+        self._position = 0
+        self._edge = None
+
+    @property
+    def position(self) -> int:
+        """淡入已经结束的体素数（到达时间不晚于上一帧淡入带起点）。"""
+        return int(self._position)
+
+    def advance(self, progress: float, width: float) -> Tuple[int, int]:
+        """进度 `progress` 这一帧要改写的区间 `[start, stop)`（下标指向排序后的到达数组）。"""
+        value = float(progress)
+        edge = value - float(width)
+        start = (
+            0
+            if self._edge is None
+            else int(
+                np.searchsorted(self._arrival, _threshold(self._edge, self._arrival), side="right")
+            )
+        )
+        stop = int(np.searchsorted(self._arrival, _threshold(value, self._arrival), side="right"))
+        if stop < start:
+            stop = start
+        self._edge = edge
+        self._position = int(
+            np.searchsorted(self._arrival, _threshold(edge, self._arrival), side="right")
+        )
+        return start, stop
+
+
+def build_arrival_field(
+    alpha_base,
+    shape,
+    *,
+    origin,
+    spacing,
+    targets,
+    landing,
+    width: float,
+    visible_threshold: float = DEFAULT_REVEAL_VISIBLE_THRESHOLD,
+    distance_term: float = DEFAULT_REVEAL_DISTANCE_TERM,
+) -> ArrivalField:
+    """按粒子落位进度给每个可见体素定到达时间。
+
+    `arrival(v) = landing[离 v 最近的粒子] + distance_term × d / d_max`，上限
+    `1 - width`：体素在最近粒子落位之后才开始淡入，并在进度 1 之前完全点亮。
+    落位进度在空间上连贯时，到达场也跟着平滑，相邻体素一起亮，不会出现暗斑。
+
+    `alpha_base` 是 VTK 点序的基线不透明度；`targets` / `landing` 是宿主抽样的
+    目标体素世界坐标与每粒子落位进度（0~1），两者一一对应。
+    """
+    base = np.asarray(alpha_base, dtype=np.float32).reshape(-1)
+    sizes = tuple(int(size) for size in shape)
+    if len(sizes) != 3 or min(sizes) <= 0 or base.size != sizes[0] * sizes[1] * sizes[2]:
+        raise ValueError("基线不透明度长度与体数据形状不一致。")
+    points = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
+    times = np.asarray(landing, dtype=np.float64).reshape(-1)
+    if points.shape[0] == 0 or points.shape[0] != times.size:
+        raise ValueError("目标体素与落位进度数量不一致。")
+    visible = np.flatnonzero(base > float(visible_threshold))
+    if visible.size == 0:
+        return ArrivalField(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32))
+    late = None
+    if visible.size > MAX_REVEAL_VISIBLE:
+        keep = np.argpartition(base[visible], -MAX_REVEAL_VISIBLE)[-MAX_REVEAL_VISIBLE:]
+        overflow = np.ones(visible.size, dtype=bool)
+        overflow[keep] = False
+        late = visible[overflow]
+        visible = visible[keep]
+    scale = np.asarray(spacing, dtype=np.float64)
+    offset = np.asarray(origin, dtype=np.float64)
+    tree = cKDTree(points)
+    distance = np.empty(visible.size, dtype=np.float32)
+    nearest = np.empty(visible.size, dtype=np.int64)
+    for start in range(0, visible.size, REVEAL_QUERY_CHUNK):
+        stop = min(visible.size, start + REVEAL_QUERY_CHUNK)
+        ix, iy, iz = np.unravel_index(visible[start:stop], sizes, order="F")
+        coords = np.empty((stop - start, 3), dtype=np.float64)
+        coords[:, 0] = ix * scale[0] + offset[0]
+        coords[:, 1] = iy * scale[1] + offset[1]
+        coords[:, 2] = iz * scale[2] + offset[2]
+        found, index = tree.query(coords, k=1, workers=-1)
+        distance[start:stop] = found
+        nearest[start:stop] = index
+    span = max(float(distance.max()), 1e-6)
+    limit = max(0.0, 1.0 - float(width))
+    arrival = times[nearest] + float(distance_term) * distance.astype(np.float64) / span
+    np.clip(arrival, 0.0, limit, out=arrival)
+    arrival = arrival.astype(np.float32)
+    order = np.argsort(arrival, kind="stable")
+    visible = visible[order]
+    arrival = arrival[order]
+    if late is not None and late.size:
+        # 超出上限的暗体素统一在末段淡入；limit 不小于任何已算出的到达时间，拼接后仍升序。
+        visible = np.concatenate((visible, late))
+        arrival = np.concatenate((arrival, np.full(late.size, limit, dtype=np.float32)))
+    return ArrivalField(
+        np.ascontiguousarray(visible, dtype=np.int64),
+        np.ascontiguousarray(arrival, dtype=np.float32),
+    )
+
+
 __all__ = [
     "DEFAULT_INTRO_FLOOR",
     "DEFAULT_INTRO_SHARPNESS",
+    "DEFAULT_REVEAL_DISTANCE_TERM",
+    "DEFAULT_REVEAL_VISIBLE_THRESHOLD",
     "MAX_INTRO_CANDIDATES",
+    "MAX_REVEAL_VISIBLE",
+    "ArrivalField",
+    "RevealCursor",
+    "build_arrival_field",
     "display_positions",
     "intro_world_positions",
+    "reveal_factor",
     "sample_intro_targets",
+    "smoothstep01",
+    "vtk_flat_indices",
 ]

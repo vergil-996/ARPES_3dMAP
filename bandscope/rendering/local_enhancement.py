@@ -36,8 +36,12 @@ def region_layers_2d(fields, data, slice_info, coords):
     return layers
 
 
-def draw_region_layers_2d(ax, layers, cmap, existing=()):
-    """Draw region crop layers, reusing existing images when the count matches."""
+def draw_region_layers_2d(ax, layers, cmap, existing=(), *, interpolation="nearest", resample=False):
+    """Draw region crop layers, reusing existing images when the count matches.
+
+    取样方式由调用方给出：主视图与正式图一样用最近邻保持硬边，出版导出沿用
+    样条平滑。
+    """
     from bandscope.rendering.render_core import VisualEngine
 
     images = []
@@ -50,13 +54,15 @@ def draw_region_layers_2d(ax, layers, cmap, existing=()):
             target.set_cmap(display_cmap)
             target.set_clim(info["black_value"], info["white_value"])
             target.set_extent(layer["extent"])
+            target.set_interpolation(interpolation)
+            target.set_resample(resample)
             target.set_zorder(2 + i)
             images.append(target)
         else:
             images.append(ax.imshow(layer["image"], cmap=display_cmap,
                                     vmin=info["black_value"], vmax=info["white_value"],
-                                    origin="lower", extent=layer["extent"], interpolation="spline16",
-                                    resample=True, aspect=ax.get_aspect(), zorder=2+i))
+                                    origin="lower", extent=layer["extent"], interpolation=interpolation,
+                                    resample=resample, aspect=ax.get_aspect(), zorder=2+i))
     for extra in list(existing)[len(layers):]:
         if extra.axes is not None:
             extra.remove()

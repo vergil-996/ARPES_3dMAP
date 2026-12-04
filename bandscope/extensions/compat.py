@@ -41,7 +41,7 @@ CAPABILITY_INTEGRATION_ACTION = "integration_action"
 CAPABILITY_DERIVED_RESULT = "derived_result"
 #: 能力标识：插件在插件管理里提供设置界面，默认值由宿主按插件 ID 保存。
 CAPABILITY_PLUGIN_SETTINGS = "plugin_settings"
-#: 能力标识：插件可以提交三维入场叠加层的点集，由宿主校验并渲染（API 4）。
+#: 能力标识：插件可以提交三维入场叠加层的点集与每粒子落位进度，由宿主校验并渲染（API 5）。
 CAPABILITY_VOLUME_INTRO_OVERLAY = "volume_intro_overlay"
 
 #: 分析插件（API 2）必须同时声明这三项能力，缺一不可。
@@ -59,13 +59,18 @@ DERIVED_CAPABILITIES = (
     CAPABILITY_PLUGIN_SETTINGS,
 )
 
-#: 入场叠加层插件（API 4）声明这一项能力：插件只交回纯数据点集，宿主负责
-#: 目标体素抽样、结果校验、渲染、时钟以及和真实体素的衔接。
+#: 入场叠加层插件（API 5）声明这一项能力：插件交回纯数据点集与每粒子落位
+#: 进度，宿主负责目标体素抽样、结果校验、渲染、时钟，以及按落位进度逐体素
+#: 点亮真实体素。
 INTRO_CAPABILITIES = (CAPABILITY_VOLUME_INTRO_OVERLAY,)
 
 #: 宿主声明支持的插件接口版本集合。插件清单里的 ``api_version`` 必须是其中
 #: 之一才会被加载；新增接口版本时在这里追加，而不是让旧判断“近似通过”。
-SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 4})
+#:
+#: 4 已移出：入场叠加层从 API 5 起要求每粒子落位进度（``VolumeIntroPoints.landing``），
+#: 宿主按它逐体素点亮真实体素。API 4 的点集没有这个字段，继续接受只会让宿主对着
+#: 缺少落位信息的点集播放，因此声明 4 的插件由统一的兼容判定直接拒绝并说明原因。
+SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 5})
 
 #: 宿主声明支持的能力集合。插件声明的能力必须全部在这里。
 SUPPORTED_CAPABILITIES = frozenset(

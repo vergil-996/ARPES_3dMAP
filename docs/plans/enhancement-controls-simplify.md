@@ -2,6 +2,32 @@
 
 日期：2026-10-16　状态：已实施；v1.14.3 / v1.14.5 / v1.15.0 增量发布；自动化与真实窗口脚本通过，仍有人工视觉及发行包验收
 
+## 背景归一化排除增强区域（2026-12-04）
+
+用户要求背景归一化不再计入增强区域内的样本。此前的规则是「背景始终使用当前完整科学结果的显示范围」
+（见 [裁剪显示一致](../archive/local-enhancement/crop-parity.md)），本次改为按区域外样本统计；归档记录保留当时结论，不再是现行规则。
+
+- 规则：背景的 min/max 只统计已启用、且落在当前样本域内的区域之外的有限样本。区域仍各用自己的范围，
+  后添加的区域继续覆盖重叠处。区域覆盖全部样本时没有背景可统计，沿用完整结果。全局锁定仍然优先：
+  锁定时背景保持锁定范围，添加区域不解除锁定；删除区域照旧解除全局锁定，删除后它的样本重新并入背景。
+- 色阶面板的背景直方图与后台统计任务改用同一批区域外样本，面板与映射保持一致。
+- 实现：`bandscope/processing/local_enhancement.py` 新增 `owned_slices` / `outside_samples`
+  （按来源缓冲与区域几何缓存区域外副本，随来源缓冲回收失效，最多保留 4 份），`resolve_display` 的背景范围改用
+  区域外样本；`bandscope/app/enhancement_integration.py` 的统计请求与色阶统计同步改用同一批样本。
+  2D/3D 主视图与出版图消费同一份 `fields`，无需分别改动。
+- 测试与验收脚本：`tests/processing/test_local_enhancement.py`、`tests/rendering/test_local_enhancement.py`、
+  `tests/integration/test_local_enhancement_controls.py` 改到新规则，新增三项（区域内极值不撑开背景、锁定范围优先、
+  区域全覆盖回退）；`scripts/validation/verify_enhancement_crop_parity.py`、
+  `scripts/validation/verify_enhancement_projection.py` 的背景范围断言同步更新。
+- 已验证（仓库 `.venv` Python 3.12.10）：受影响模块 35 + 94 项通过；全量
+  `python -m unittest discover -s tests -t . -v` **2635 项通过**，退出码 0；编译与 `git diff --check` 通过。
+  合成数据核对：区域内的强点不再撑开背景范围，锁定范围优先，禁用区域与删除后样本并回背景。
+- 未执行：真实窗口验收（`verify_enhancement_crop_parity.py`、`verify_enhancement_projection.py` 等脚本已改到新规则但未运行）、
+  维护者人工视觉复核、发行包与安装器验收。
+- 已知限制：Blender 工程保存的是强度与显示样式，不保存增强区域（`blender_project.py` 重建条目时 `enhancement` 为 `None`），
+  重新载入后背景按完整数据重算；区域内有极值时会与屏幕的背景范围不一致。导出时的体素颜色与不透明度取自冻结的增强通道，
+  与屏幕一致；出版图同样使用冻结的背景色阶。
+
 ## 当前修复（2026-10-17）：色阶与强度映射跟随调整对象
 
 用户反馈二次调整误把黑白灰场滑条与强度映射全局化。当前约定：选中某区域时只调整该区域，

@@ -3,6 +3,7 @@ import unittest
 
 import numpy as np
 
+from bandscope.core.local_enhancement import DEFAULT_STYLE
 from bandscope.processing.local_enhancement import resolve_display
 from bandscope.rendering.render_core import VisualEngine, opacity_ramp_points
 from bandscope.rendering.local_enhancement import display_rgba
@@ -15,11 +16,12 @@ class LocalEnhancementMathTests(unittest.TestCase):
         original = context["data"].copy()
         fields = resolve_display(context, state)
         self.assertEqual([r["data_range"] for r in fields["regions"]], [(0, 11), (12, 23)])
-        self.assertEqual((fields["background_level_info"]["data_min"], fields["background_level_info"]["data_max"]), (0, 35))
+        # 背景只统计区域外的样本：两个区域占掉前四行，剩下 24..35。
+        self.assertEqual((fields["background_level_info"]["data_min"], fields["background_level_info"]["data_max"]), (24, 35))
         self.assertAlmostEqual(float(fields["color"][0, 0]), 0)
         self.assertAlmostEqual(float(fields["color"][1, 5]), 1)
-        bg_info = VisualEngine._level_info(original, state["background"]["levels"])
-        expected = VisualEngine._leveled_cmap("magma", bg_info)(original / 35, bytes=True)
+        bg_info = VisualEngine._level_info(original[4:], state["background"]["levels"])
+        expected = VisualEngine._leveled_cmap("magma", bg_info)((original - 24) / 11, bytes=True)
         actual = display_rgba(fields["color"], fields["alpha"], "magma")
         np.testing.assert_array_equal(actual[4:], expected[4:])
         np.testing.assert_array_equal(context["data"], original)
@@ -76,6 +78,7 @@ class LocalEnhancementMathTests(unittest.TestCase):
         state["regions"][0]["enabled"] = False
         fields = resolve_display(context, state)
         self.assertEqual(fields["background_level_info"]["data_min"], 0)
+        self.assertEqual(fields["background_level_info"]["data_max"], 35)
         self.assertEqual(fields["regions"][0]["status"], "disabled")
 
     def test_auto_tracks_frame_but_locked_range_is_fixed(self):
@@ -121,3 +124,27 @@ class LocalEnhancementMathTests(unittest.TestCase):
         fields = resolve_display(context, state)
         self.assertEqual(fields["regions"][0]["status"], "empty")
         self.assertEqual(fields["background_level_info"]["data_min"], 0)
+
+    def test_background_range_excludes_samples_inside_regions(self):
+        context, state = context_2d(), state_2d()
+        context["data"][1, 2] = 500.0
+        fields = resolve_display(context, state)
+        self.assertEqual((fields["background_level_info"]["data_min"], fields["background_level_info"]["data_max"]), (24, 35))
+        self.assertEqual(fields["regions"][0]["data_range"], (0, 500))
+        # 统计缓存按缓冲身份命中：换一份新数组再改，避免命中上一步的副本。
+        context["data"] = context["data"].copy()
+        context["data"][4, 0] = -100.0
+        fields = resolve_display(context, state)
+        self.assertEqual((fields["background_level_info"]["data_min"], fields["background_level_info"]["data_max"]), (-100, 35))
+
+    def test_locked_background_range_wins_over_excluded_samples(self):
+        context, state = context_2d(), state_2d()
+        fields = resolve_display(context, state, background_locked_range=(0, 11))
+        self.assertEqual(fields["background_range"], (0, 11))
+
+    def test_region_covering_every_sample_falls_back_to_full_range(self):
+        context = context_3d()
+        state = {"regions": [region(1, (0, 5, 0, 4, 0, 3), view="3d", axes=("X", "Y", "E"))],
+                 "background": copy.deepcopy(DEFAULT_STYLE), "revision": 0, "common": False}
+        fields = resolve_display(context, state)
+        self.assertEqual(fields["background_range"], (0.0, 119.0))

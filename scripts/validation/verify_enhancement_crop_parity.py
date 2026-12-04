@@ -95,7 +95,7 @@ def main():
                       expected_style["levels"] == (12., 68., 87.)
                       and expected_style["opacity"]["points"] == [[0.0, 0.0], [0.35, 0.85], [1.0, 0.6]])
                 check("adding 3D region keeps background lock", VisualEngine.locked_data_range() == progress["background_lock"])
-                check("adding 3D region keeps original background range", fields["background_level_info"] == progress["background_info"])
+                check("adding 3D region keeps locked background range", fields["background_level_info"] == progress["background_info"])
                 check("adding 3D region retains volume actor", window.volume_session.volume is progress["before_actor"])
                 prop = window.volume_session.volume.GetProperty()
                 rgb = [0., 0., 0.]
@@ -115,6 +115,12 @@ def main():
                 screenshot("3d_enhanced")
                 # 锁定是全局开关：直接解除即可同时释放背景与全部区域的锁定。
                 window.page_render.btn_lock.setChecked(False)
+                from bandscope.core.local_enhancement import region_slices
+                unlocked = window._enhancement_display(context)
+                masked = np.array(context["data"], dtype=float, copy=True)
+                masked[region_slices(context, window._enhancement_selected())] = np.nan
+                check("unlocked 3D background excludes region samples",
+                      unlocked["background_level_info"] == VisualEngine._level_info(masked, window._get_display_levels()))
                 selection = CropSelection("3d", ("X", "Y", "E"), physical_bounds(context, bounds3d))
                 window.btn_tb_crop.setChecked(True)
                 window.crop_controller.set_selection(selection)
@@ -157,8 +163,15 @@ def main():
             elif step == 6:
                 context = window.current_render_context
                 fields = window._enhancement_display(context)
-                check("adding 2D region preserves full background range", fields["background_level_info"] == progress["2d_background_info"])
-                check("adding 2D region preserves background pixels exactly", np.array_equal(pixels()[progress["patch"]], progress["before_pixels"]))
+                from bandscope.core.local_enhancement import region_slices
+                masked = np.array(context["data"], dtype=float, copy=True)
+                masked[region_slices(context, window._enhancement_selected())] = np.nan
+                expected_info = VisualEngine._level_info(masked, window._get_display_levels())
+                check("adding 2D region excludes region samples from background range",
+                      fields["background_level_info"] == expected_info)
+                check("2D background pixels follow the excluded range",
+                      np.array_equal(pixels()[progress["patch"]], progress["before_pixels"])
+                      == (expected_info == progress["2d_background_info"]))
                 check("2D uses scalar crop layer", len(window.ax_2d._arpes_enhancement_images) == 1)
                 region = window._enhancement_selected()
                 crop = apply_selection(context, CropSelection("2d", ("X", "E"), physical_bounds(context, region["bounds"])))

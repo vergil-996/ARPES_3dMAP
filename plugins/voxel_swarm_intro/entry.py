@@ -53,7 +53,7 @@ class VoxelSwarmIntroPlugin(Plugin):
         return panel
 
     # ------------------------------------------------------------------
-    # 协议：入场叠加层（API 4）
+    # 协议：入场叠加层（API 5）
     # ------------------------------------------------------------------
     def volume_intro_point_count(self) -> int:
         params = self._params.clamped()

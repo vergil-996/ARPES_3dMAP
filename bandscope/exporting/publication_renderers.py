@@ -997,7 +997,7 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
         aspect="auto",
         origin="lower",
         extent=ext,
-        interpolation="spline16",   # 继承当前正式显示的插值选择
+        interpolation="spline16",   # 出版导出沿用样条平滑；主视图已改为最近邻硬边
         vmin=float(level_info["black_value"]),
         vmax=float(level_info["white_value"]),
     )
@@ -1006,7 +1006,9 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
         # 截图只保留增强后的着色通道。区域轮廓、编号/图例与区域色带都是
         # 主视图的交互提示，不能进入出版图片。
         from bandscope.rendering.local_enhancement import draw_region_layers_2d
-        draw_region_layers_2d(ax, enhancement["layers"], snapshot.cmap_name)
+        # 叠加层与导出底图保持同一种取样（主视图的最近邻不带到导出里）。
+        draw_region_layers_2d(ax, enhancement["layers"], snapshot.cmap_name,
+                              interpolation="spline16", resample=True)
     ax.set_xlim(ext[0], ext[1])
     ax.set_ylim(ext[2], ext[3])
 

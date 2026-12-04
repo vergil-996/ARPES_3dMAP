@@ -61,10 +61,17 @@ class Display2DTests(unittest.TestCase):
                                      context["coords"], display_fields=fields)
         images = list(ax._arpes_enhancement_images)
         self.assertEqual(len(images), 2)
+        # 叠加层与正式底图同一种取样：最近邻、不重采样，像素边缘保持硬边。
+        for image in images:
+            self.assertEqual(image.get_interpolation(), "nearest")
+            self.assertFalse(image.get_resample())
         VisualEngine.render_2d_slice(ax, canvas, context["data"], info, (0, 50, 100),
                                      context["coords"], display_fields=fields)
         self.assertIs(ax._arpes_enhancement_images[0], images[0])
         self.assertIs(ax._arpes_enhancement_images[1], images[1])
+        for image in ax._arpes_enhancement_images:
+            self.assertEqual(image.get_interpolation(), "nearest")
+            self.assertFalse(image.get_resample())
 
     def test_region_colorbars_are_reused_and_rebuilt_by_count(self):
         regions = [dict(region_id="1", name="R1", label="R1", status="ready",
@@ -109,8 +116,10 @@ class Display2DTests(unittest.TestCase):
         self.assertEqual(plotter.calls[0][0]["position_y"], 0.08)
         self.assertEqual(plotter.calls[1][0]["position_y"], 0.38)
 
-    def test_background_pixels_stay_identical_when_adding_and_removing_region(self):
+    def test_background_pixels_follow_outside_range_and_restore_when_removing_region(self):
         data = np.random.default_rng(17).uniform(2, 99, (36, 36)).astype(np.float32)
+        # 区域里放一个远高于背景的强点：它不应再撑开背景的归一化范围。
+        data[15, 15] = 500.0
         context = context_2d(data)
         style = dict(levels=(13, 66, 88), opacity_mode="sigmoid")
         roi = region(1, (12, 20, 12, 20), style=style)
@@ -122,10 +131,21 @@ class Display2DTests(unittest.TestCase):
         before = np.array(canvas.buffer_rgba(), copy=True)
         x, y = ax.transData.transform((5, 5))
         patch = (slice(before.shape[0]-int(y)-20, before.shape[0]-int(y)+20), slice(int(x)-20, int(x)+20))
+        # 参照画面：不加区域，只把背景锁定到区域外样本的范围。
+        masked = data.copy()
+        masked[12:21, 12:21] = np.nan
+        outside = VisualEngine._level_info(masked, style["levels"])
+        self.assertNotEqual(outside, VisualEngine._level_info(data, style["levels"]))
+        VisualEngine._locked_data_range = (outside["data_min"], outside["data_max"])
+        VisualEngine.render_2d_slice(ax, canvas, data, context["slice_info"], style["levels"], context["coords"])
+        canvas.draw()
+        expected = np.array(canvas.buffer_rgba(), copy=True)
+        VisualEngine.unlock_data_range()
         fields = resolve_display(context, dict(regions=[roi], background=style))
+        self.assertEqual(fields["background_level_info"], outside)
         VisualEngine.render_2d_slice(ax, canvas, data, context["slice_info"], style["levels"], context["coords"], display_fields=fields)
         canvas.draw()
-        np.testing.assert_array_equal(np.array(canvas.buffer_rgba())[patch], before[patch])
+        np.testing.assert_array_equal(np.array(canvas.buffer_rgba())[patch], expected[patch])
         VisualEngine.render_2d_slice(ax, canvas, data, context["slice_info"], style["levels"], context["coords"])
         canvas.draw()
         np.testing.assert_array_equal(np.array(canvas.buffer_rgba()), before)

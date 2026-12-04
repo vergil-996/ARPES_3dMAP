@@ -8,9 +8,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from bandscope.extensions.api import Plugin, VolumeIntroSource
+from bandscope.extensions.api import (
+    Plugin,
+    VolumeIntroSource,
+    validate_volume_intro_points,
+)
 from plugins.voxel_swarm_intro.entry import VoxelSwarmIntroPlugin
-from plugins.voxel_swarm_intro.swarm import DEFAULT_DURATION, DEFAULT_POINTS, SwarmParams
+from plugins.voxel_swarm_intro.swarm import (
+    DEFAULT_DURATION,
+    DEFAULT_POINTS,
+    MAX_POINTS,
+    SwarmParams,
+)
 
 
 class FakeHost:
@@ -69,6 +78,11 @@ class DeclarationTests(EntryTestCase):
         self.assertEqual(plugin.volume_intro_point_count(), 30000)
         self.assertAlmostEqual(plugin.volume_intro_duration(), 3.5)
 
+    def test_declared_point_count_is_capped_by_the_plugin_limit(self):
+        plugin = VoxelSwarmIntroPlugin()
+        plugin.restore_state({"points": 10 ** 7})
+        self.assertEqual(plugin.volume_intro_point_count(), MAX_POINTS)
+
 
 class FrameTests(EntryTestCase):
     def test_frames_need_a_prepared_swarm(self):
@@ -80,6 +94,18 @@ class FrameTests(EntryTestCase):
         frame = plugin.volume_intro_frame(source, 0.5)
         self.assertIsNotNone(frame)
         self.assertEqual(frame.positions.shape, source.targets.shape)
+
+    def test_frames_carry_a_stable_landing_schedule(self):
+        plugin = VoxelSwarmIntroPlugin()
+        source = make_source()
+        plugin.on_volume_intro_started(source)
+        first = plugin.volume_intro_frame(source, 0.0)
+        self.assertEqual(first.landing.shape, (source.point_count,))
+        for progress in (0.3, 0.7, 1.0):
+            frame = plugin.volume_intro_frame(source, progress)
+            np.testing.assert_array_equal(frame.landing, first.landing)
+            validated = validate_volume_intro_points(frame)
+            self.assertEqual(validated.landing.shape, (source.point_count,))
 
     def test_frame_for_another_source_is_refused(self):
         plugin = VoxelSwarmIntroPlugin()

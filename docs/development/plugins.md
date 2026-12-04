@@ -9,7 +9,7 @@ from bandscope.extensions.api import (
     Plugin, PluginContext, PluginHost,        # API 1：上下文、刷新、提示
     PluginHostV2, AnalysisInput2D, AnalysisCurve1D,  # API 2：分析任务
     PluginHostV3, DerivedInput2D, DerivedWaterfallResult, IntegrationAction,  # API 3：派生结果
-    PluginHostV4, VolumeIntroSource, VolumeIntroPoints,  # API 4：体数据入场叠加层
+    PluginHostV5, VolumeIntroSource, VolumeIntroPoints,  # API 5：体数据入场叠加层
 )
 from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwitch
 ```
@@ -20,7 +20,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 
 ## 版本与兼容声明
 
-- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 4}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。
+- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 5}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。4 已移出：入场点集从 API 5 起必须带每粒子落位进度，声明 4 的插件由同一套判定直接拒绝。
 - `requires_app` 是裸版本（如 `1.12.2`）时按精确版本匹配，旧清单原样解释、不自动放宽；带运算符时按 [PEP 440 范围](https://packaging.pypa.io/en/stable/specifiers.html)解析，例如 `>=1.9.0,<2.0.0`。范围写法只有 1.12.2 起的主程序能解析：更早的主程序仍按精确匹配比较，看到范围声明会直接判为不兼容，因此放宽范围要配合新版主程序发布。
 - `capabilities` 里每一项都必须由宿主支持，缺一不可：
 
@@ -33,7 +33,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 | `integration_action` | 向视图右键的「处理分析」子菜单注册动作（API 3） |
 | `derived_result` | 基于宿主冻结的空间来源与逐页时间区间做派生计算（API 3） |
 | `plugin_settings` | 在插件管理里提供设置界面与默认值（API 3） |
-| `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层（API 4） |
+| `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层，粒子落位即点亮真实体素（API 5） |
 
 安装、启动加载、构建脚本、官方目录筛选与主程序升级评估共用同一套判定函数（`bandscope.extensions.compat`），同一份声明到哪儿都是同一个结论和同一句原因。构建脚本会在打包前用当前宿主核对一遍：不通过就不出包。
 
@@ -116,14 +116,14 @@ class Plugin(Plugin):
 - `host.defaults()` / `host.set_defaults(values)` 读写按插件 ID 保存的「新建默认值」，与逐页参数分离，保存立即对之后新建的页面生效；`host.current_derived_page()` / `host.update_current_derived_page(params)` 供插件查询与更新当前派生页。
 - 插件不直接创建页面、不绘图、不导出：结果页由宿主登记，绘图、裁剪、出版与数值导出都由宿主按自己的路径产生。
 
-### 体数据入场叠加层（API 4）
+### 体数据入场叠加层（API 5）
 
-最小能力范围固定为「宿主在体数据就绪后发起一次入场 → 插件按进度交回纯数据点集 → 宿主校验、绘制并与真实体素衔接」：
+最小能力范围固定为「宿主在体数据就绪后发起一次入场 → 插件按进度交回纯数据点集与每粒子落位进度 → 宿主校验、绘制，并在粒子落位的位置逐体素点亮真实体素」：
 
 ```python
 class Plugin(Plugin):
-    def volume_intro_point_count(self) -> int:      # 0 表示不参与；宿主按 256~60000 裁剪
-        return 20000
+    def volume_intro_point_count(self) -> int:      # 0 表示不参与；宿主按 256~200000 裁剪
+        return 60000
 
     def volume_intro_duration(self) -> float:       # 秒；宿主按 0.2~10 裁剪
         return 2.2
@@ -132,7 +132,8 @@ class Plugin(Plugin):
         ...                                          # 准备粒子常量；失败只让这次不播放
 
     def volume_intro_frame(self, source, progress):  # 纯函数：同一进度得到同一帧
-        return VolumeIntroPoints(positions=..., scalars=..., opacity=1.0, size=1.0, shape="cube")
+        return VolumeIntroPoints(positions=..., landing=..., scalars=...,
+                                 opacity=1.0, size=1.0, shape="cube")
 
     def on_volume_intro_finished(self, source, *, completed: bool) -> None:
         ...                                          # completed 为假表示被跳过、取消或出错
@@ -143,13 +144,17 @@ started = host.replay_volume_intro()                 # 对当前三维视图里�
 
 约定：
 
-- 入场由宿主发起（加载新数据后的第一次三维渲染），插件不能自行开始；面板里的「重播」通过 `PluginHostV4.replay_volume_intro()` 请求宿主。返回 False 只表示这次没有开始播放：不是三维视图、没有可渲染的体数据、插件未声明该能力，或第一帧就失败。
+- 入场由宿主发起（加载新数据后的第一次三维渲染），插件不能自行开始；面板里的「重播」通过 `PluginHostV5.replay_volume_intro()` 请求宿主。返回 False 只表示这次没有开始播放：不是三维视图、没有可渲染的体数据、插件未声明该能力、揭示通道挂不上，或第一帧就失败。
 - `VolumeIntroSource` 给出数据体几何（`shape` / `spacing` / `origin` / `extent` / `center` / `half_diagonal`）、页面标识，以及宿主抽样出的只读 `targets`（场景世界坐标）与 `weights`（显示位置 0~1）。插件拿不到整块强度数组，也不必自己换算场景坐标。
 - `targets` 与 `weights` 是宿主为本次入场独占准备的只读缓冲区，插件改不动；把 `weights` 原样作为 `scalars` 交回时，粒子落在目标体素上的颜色与体渲染一致。
-- `VolumeIntroPoints` 只含数据：位置 `(N, 3)`、与点数等长的显示位置标量、整层不透明度、相对体素边长的尺寸倍数与形状（`cube` / `point`）。宿主先校验再渲染：形状不对、含非有限值、点数超过 `max_points` 都会抛 `VolumeIntroError`，本次入场随即结束。
-- 插件不碰 VTK、不读主窗口私有字段、不改原始强度：真实体素的显隐、配色、淡入淡出与叠加层 actor 的生命周期都在宿主。
-- 入场期间宿主隐藏真实体素；交接窗口（时间线末段约 32%，夹在 0.35–1.2 秒之间，极短时长下最多占时间线的 0.9）内真实体素不透明度按 smoothstep 从 0 连续升到 1，叠加层按互补曲线同步淡出，进度到 1 时入场结束；立方体连续 3 帧绘制超过 50 ms 时宿主自动降级为点精灵（交接期间不计数）。
-- 取消条件：三维视图里开始交互、离开三维视图、换数据或面板重置、场景重建或数据更新、会话关闭。取消与出错都会调用一次 `on_volume_intro_finished(..., completed=False)`。
+- `VolumeIntroPoints` 只含数据：位置 `(N, 3)`、与点数等长的**落位进度 `landing`**（0~1）、与点数等长的显示位置标量、整层不透明度、相对体素边长的尺寸倍数与形状（`cube` / `point`）。宿主先校验再渲染：形状不对、含非有限值、点数超过 `max_points`、`landing` 缺失或长度不符都会让本次入场结束（`VolumeIntroError`）。
+- **`landing` 从 API 5 起必填**：它是该粒子在时间线的哪个进度精确到达自己的目标体素。同一粒子在一次入场里的落位进度必须保持不变；第 0 帧的点数必须等于 `source.point_count` 且顺序与 `targets` 一一对应——宿主用第 0 帧的 `landing` 给每个可见体素定到达时间（最近粒子的落位进度，再按距离略微延后）。第 0 帧在动画时钟开始之前先取一次（绑定到达场并画出第一帧），时钟从第一帧画完之后才开始走；之后每帧按进度调用一次。
+- 入场期间真实体素始终由同一个体渲染器绘制：宿主把二分量 alpha 通道挂到体渲染上，第二分量从 0 开始，按到达时间逐体素写入「基线不透明度 × smoothstep((进度 − 到达时间) / 0.06)」，每帧只改写本帧进入淡入带的体素。粒子在自己的落位进度之后用同样的宽度淡出，于是粒子落位与体素点亮是同一段过渡；进度到 1 时全部可见体素完全点亮，并把完整基线写回第二分量（基线不透明度低于可见阈值、没参与揭示的体素也恢复），所以最后一帧就等于正常画面；随后通道摘掉、恢复入场前的接线并补渲染一帧。
+- 与平带插件的 alpha 通道、局部增强共存：基线取体渲染会话当前的结果，揭示只做乘法；入场期间会话重绘（改色阶、开关平带插件）会按新基线重写当前揭示。
+- 粒子落位时的不透明度由宿主按目标体素的等效不透明度校准（增益上限 8 倍），蜂群落位后的总亮度与真实数据体一致；整层不透明度恒为 1，淡出由逐点 alpha 完成。点精灵的像素大小按相机换算成体素在屏幕上的大小。
+- 形状按本次入场的粒子总数判定：超过 6 万粒子直接用点精灵，粒子落位淡出、在场数变少时不会中途换形状；立方体连续 3 帧绘制超过 50 ms 时宿主自动降级为点精灵。
+- 取消条件：三维视图里开始交互、离开三维视图、换数据或面板重置、场景重建或数据更新、会话关闭。取消与出错都会调用一次 `on_volume_intro_finished(..., completed=False)`，并把揭示通道摘掉、体素不透明度恢复到基准。
+- 体数据超过 4800 万体素或揭示通道挂不上时本次入场不播放（插件仍会收到一次 `on_volume_intro_finished(..., completed=False)`）。
 - 叠加层只存在于主三维视图，不参与相机取景，也不进入出版图与数值导出。
 
 ## 构建和验证
@@ -158,7 +163,7 @@ started = host.replay_volume_intro()                 # 对当前三维视图里�
 python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 python scripts/release/build_plugin.py integral_demo --output-dir release
 python scripts/release/build_plugin.py edc_waterfall --output-dir release
-# 入场插件声明 >=1.24.0,<2.0.0；宿主版本低于声明时，构建会按同一套兼容判定拦下
+# 入场插件声明 >=1.25.0,<2.0.0；宿主版本低于声明时，构建会按同一套兼容判定拦下
 python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release
 python -m unittest discover -s tests/extensions -t . -v
 python -m unittest discover -s tests/plugins -t . -v

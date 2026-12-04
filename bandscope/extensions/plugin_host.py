@@ -44,7 +44,7 @@ from bandscope.extensions.api import (
     PluginContext,
     PluginHostV2,
     PluginHostV3,
-    PluginHostV4,
+    PluginHostV5,
     VolumeIntroError,
     VolumeIntroSource,
     align_multiplier_to_voxels,
@@ -55,8 +55,12 @@ from bandscope.extensions.api import (
 from bandscope.extensions.derived_host import DerivedPageController
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
+    build_arrival_field,
     intro_world_positions,
+    reveal_factor,
     sample_intro_targets,
+    smoothstep01,
+    vtk_flat_indices,
 )
 from bandscope.core.axis_units import resolve_axis_unit
 
@@ -70,7 +74,7 @@ EFFECT_CAUSE_LABEL = "plugin"
 ANALYSIS_PARAMS_KEY = "plugin_analysis"
 
 
-class _HostBridge(PluginHostV4):
+class _HostBridge(PluginHostV5):
     """交给插件的宿主句柄；只暴露协议允许的动作。
 
     每个插件拿到的句柄绑定自己的 ``plugin_id``：分析任务的排队与限制是按插件
@@ -161,17 +165,25 @@ class _AnalysisGateway(QObject):
 #: 入场帧循环的间隔（毫秒）。进度按真实流逝时间算，帧率波动不会改变总时长。
 INTRO_FRAME_INTERVAL_MS = 16
 
-#: 交接窗口：时间线末段用来让真实体素淡入、叠加层同步淡出的这一段。
-#: 窗口按比例取，并夹在最短 / 最长时长之间；极短时长下最多占时间线的 0.9。
-INTRO_HANDOFF_FRACTION = 0.32
-INTRO_HANDOFF_MIN_SECONDS = 0.35
-INTRO_HANDOFF_MAX_SECONDS = 1.2
-INTRO_HANDOFF_MAX_SHARE = 0.9
+#: 逐体素揭示：每个体素从到达起，用这么长的时间线比例淡入到基线不透明度；
+#: 粒子落位后也用同样的宽度淡出，粒子与体素因此在同一段时间里交接。
+INTRO_REVEAL_WIDTH = 0.06
 
-#: 淡入因子低于这个值时直接隐藏真实体素：再淡也看不出来，还省一次体渲染。
-INTRO_FADE_EPSILON = 0.004
+#: 到达时间随「离最近粒子的距离」最多延后多少（时间线比例）。
+INTRO_REVEAL_DISTANCE_TERM = 0.05
 
-#: 叠加层不透明度低于这个值时不再绘制：看不见的帧不必画。
+#: 基线不透明度高于这个值的体素才参与揭示；其余的本来就看不出来。
+INTRO_REVEAL_VISIBLE_THRESHOLD = 0.02
+
+#: 粒子在落位前这段时间里，把不透明度从飞行亮度降到「目标体素的等效不透明度」。
+INTRO_SETTLE_SPAN = 0.12
+
+#: 落位亮度校准的上限。粒子落位时的不透明度 = 目标体素的等效不透明度 × 增益；
+#: 增益取「全体可见体素的等效不透明度之和 ÷ 粒子目标体素之和」，让蜂群落位后的
+#: 总亮度与真实数据体一致：既不比它亮，也不会暗下去再亮回来。
+INTRO_LANDING_GAIN_MAX = 8.0
+
+#: 叠加层里单点 alpha 低于这个值就不再画：看不见的粒子不必进显卡。
 INTRO_OVERLAY_EPSILON = 0.001
 
 #: 连续这么多帧画得比这个时间慢，就把立方体降级成点精灵（秒）。
@@ -181,26 +193,39 @@ INTRO_SLOW_FRAME_LIMIT = 3
 #: 宿主抽样目标体素的固定种子：同一份数据每次播放的目标完全一致。
 INTRO_SAMPLE_SEED = 20240607
 
+#: 每帧耗时只保留最近这么多帧（验收脚本读它判断性能）。
+INTRO_FRAME_LOG_LIMIT = 600
 
-def _intro_handoff_start(duration: float) -> float:
-    """交接窗口在时间线上的起点（进度）：窗口长度按秒夹在区间内。"""
-    seconds = max(float(duration), 1e-6)
-    window = min(
-        INTRO_HANDOFF_MAX_SECONDS,
-        max(INTRO_HANDOFF_MIN_SECONDS, INTRO_HANDOFF_FRACTION * seconds),
-        INTRO_HANDOFF_MAX_SHARE * seconds,
+#: 超过这个体素数的体数据不播放入场：揭示通道按体素规模再占 8 字节/体素
+#: （强度 + 不透明度），外加一份完整基线 4 字节/体素。
+INTRO_REVEAL_MAX_VOXELS = 48_000_000
+
+
+def _intro_particle_fade(progress: float, landing) -> np.ndarray:
+    """粒子落位后的淡出系数：落位时刻为 1，经过 INTRO_REVEAL_WIDTH 后为 0。"""
+    return 1.0 - reveal_factor(progress, landing, INTRO_REVEAL_WIDTH)
+
+
+def _intro_landing_settle(progress: float, landing) -> np.ndarray:
+    """粒子靠近落位时的「落位程度」：落位前 INTRO_SETTLE_SPAN 起从 0 升到 1。"""
+    times = np.asarray(landing)
+    return smoothstep01(
+        (np.float32(progress) - (times - np.float32(INTRO_SETTLE_SPAN)))
+        / np.float32(INTRO_SETTLE_SPAN)
     )
-    return 1.0 - window / seconds
 
 
-def _intro_handoff_factor(progress: float, start: float) -> float:
-    """交接窗口内的淡入因子（0 = 真实体素还藏着，1 = 完全接管）。
+def _intro_equivalent_opacity(alpha, thickness: float, unit_distance: float) -> np.ndarray:
+    """体素沿视线方向的等效不透明度。
 
-    smoothstep：两端都是零斜率，开始与结束都不会出现单帧台阶。
+    体渲染按单位距离累积不透明度：一个边长 ``thickness``、基线不透明度 ``alpha``
+    的体素，对一条穿过它的视线贡献 ``1 - (1 - alpha) ** (thickness / unit_distance)``。
+    粒子落位后要接成同一个体素，所以用它当粒子落位时的不透明度。
     """
-    span = max(1.0 - float(start), 1e-6)
-    t = min(1.0, max(0.0, (float(progress) - float(start)) / span))
-    return t * t * (3.0 - 2.0 * t)
+    values = np.clip(np.asarray(alpha, dtype=np.float64), 0.0, 1.0)
+    if not np.isfinite(unit_distance) or unit_distance <= 0.0 or thickness <= 0.0:
+        return values
+    return 1.0 - np.power(1.0 - values, float(thickness) / float(unit_distance))
 
 
 @dataclass
@@ -211,17 +236,28 @@ class _IntroRun:
     instance: object
     source: VolumeIntroSource
     duration: float
-    started_at: float
+    #: 动画时钟的起点；预演帧（绑定到达场并画出第一帧）画完之后才赋值。
+    started_at: Optional[float]
     scene_token: tuple
-    handoff_start: float = 1.0
     observer_tag: Optional[object] = None
     slow_frames: int = 0
     force_points: bool = False
-    #: 淡入前真实体素的单位距离（基准），以及宿主最后一次写进去的值。
-    fade_base: Optional[float] = None
-    fade_applied: Optional[float] = None
-    #: 拿不到体属性时退回二值显现，只提示一次。
-    fade_fallback_logged: bool = False
+    #: 逐体素揭示通道；本次入场不播放时为 None。
+    reveal: Optional[object] = None
+    #: 基线不透明度（VTK 点序）；绑定到达场之后就交给揭示通道，这里释放。
+    baseline: Optional[np.ndarray] = None
+    #: 宿主抽样的目标体素在 VTK 点序下的平铺下标（取目标体素的基线不透明度用）。
+    target_voxel_index: Optional[np.ndarray] = None
+    #: 到达场是否已经绑定（第 0 帧拿到落位进度之后）。
+    reveal_bound: bool = False
+    #: 每个粒子落位时的不透明度（亮度校准之后）与校准增益。
+    landing_alpha: Optional[np.ndarray] = None
+    landing_gain: float = 1.0
+    #: 动画帧的每帧耗时（毫秒）；预演帧的耗时记在 preroll_ms。
+    frame_ms: Optional[List[float]] = None
+    #: 一次性准备（挂通道、绑定到达场、画预演帧）的耗时（毫秒），不计入每帧耗时。
+    preroll_ms: float = 0.0
+
 
 
 class PluginSession:
@@ -1084,7 +1120,7 @@ class PluginSession:
         return getattr(self.window, "page_render", None)
 
     # ------------------------------------------------------------------
-    # 能力 6：体数据入场叠加层（API 4）
+    # 能力 6：体数据入场叠加层（API 5）
     # ------------------------------------------------------------------
     @staticmethod
     def is_intro_plugin(record) -> bool:
@@ -1193,26 +1229,59 @@ class PluginSession:
         except Exception as exc:
             self._failed[record.plugin_id] = f"入场准备失败：{type(exc).__name__}: {exc}"
             return False
+        # 揭示通道在插件准备好之后才挂：挂上就是「真实体素全部不可见」，必须只在
+        # 真的要播放时发生；之后任何一步失败都会走收尾把它还原。
+        started = self._begin_intro_reveal(volume_session)
+        if started is None:
+            # 插件已经准备好了粒子：告诉它这次没有播放，让它把状态释放掉。
+            try:
+                record.instance.on_volume_intro_finished(source, completed=False)
+            except Exception as exc:
+                self._failed[record.plugin_id] = (
+                    f"入场收尾失败：{type(exc).__name__}: {exc}"
+                )
+            return False
+        reveal, baseline = started
         run = _IntroRun(
             plugin_id=record.plugin_id,
             instance=record.instance,
             source=source,
             duration=duration,
-            started_at=time.perf_counter(),
+            started_at=None,
             scene_token=self._intro_scene_token(volume_session),
-            handoff_start=_intro_handoff_start(duration),
+            reveal=reveal,
+            baseline=baseline,
+            target_voxel_index=vtk_flat_indices(flat, values.shape),
         )
         self._intro = run
-        self._set_volume_visible(False)
-        self._install_intro_observer(run)
-        self._start_intro_timer()
-        # 立刻画第一帧：否则这一轮渲染会先出现一帧既没有体素、也没有粒子的空场景。
-        try:
-            self._tick_volume_intro()
-        except Exception as exc:
-            print(f"Volume intro first frame failed: {exc}")
-        # 第一帧就失败（插件抛错、点集无效、画不出来）时入场已经收尾：如实报告没有在播放。
-        return self._intro is not None
+        # 预演帧：先向插件要第 0 帧，绑定到达场（KD 树）与落位亮度，再画出第一帧。
+        # 这些都是一次性准备，必须在动画时钟开始走之前做完：放进第一帧里，画面会先
+        # 停几百毫秒，再跳到被这段时间吃掉的进度之后。
+        setup_started = time.perf_counter()
+        first = self._intro_first_points(run)
+        if first is not None:
+            try:
+                self._bind_intro_reveal(run, first)
+            except Exception as exc:
+                self._failed[record.plugin_id] = (
+                    f"入场逐体素揭示失败：{type(exc).__name__}: {exc}"
+                )
+                self._finish_volume_intro(completed=False)
+                first = None
+        if first is not None:
+            self._install_intro_observer(run)
+            self._start_intro_timer()
+            # 立刻画第一帧：否则这一轮渲染会先出现一帧既没有体素、也没有粒子的空场景。
+            try:
+                self._tick_volume_intro(first)
+            except Exception as exc:
+                print(f"Volume intro first frame failed: {exc}")
+        # 预演帧就失败（插件抛错、点集无效、画不出来）时入场已经收尾：如实报告没有在播放。
+        if self._intro is not run:
+            return False
+        run.preroll_ms = (time.perf_counter() - setup_started) * 1000.0
+        run.started_at = time.perf_counter()
+        return True
 
     def cancel_volume_intro(self) -> None:
         """立即结束入场（如果正在播放），并恢复真实体素的可见性。"""
@@ -1251,6 +1320,162 @@ class PluginSession:
             return None
         return self._intro_overlay
 
+    def _intro_first_points(self, run):
+        """向插件要第 0 帧点集并校验；拿不到时收尾本次入场并返回 None。"""
+        try:
+            points = run.instance.volume_intro_frame(run.source, 0.0)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"入场帧生成失败：{type(exc).__name__}: {exc}"
+            self._finish_volume_intro(completed=False)
+            return None
+        if points is None:
+            self._finish_volume_intro(completed=False)
+            return None
+        try:
+            return validate_volume_intro_points(points, max_points=run.source.max_points)
+        except VolumeIntroError as exc:
+            self._failed[run.plugin_id] = f"入场点集无效：{exc}"
+            self._finish_volume_intro(completed=False)
+            return None
+
+    def _begin_intro_reveal(self, volume_session):
+        """挂上逐体素揭示通道（第二分量全部写 0），返回 ``(通道, 基线不透明度)``。
+
+        拿不到通道（体数据太大、VTK 接线失败）时返回 None，本次入场不播放：API 5
+        的入场只有「粒子落位即点亮」这一种衔接，没有整层切换可以退回。
+        """
+        data = getattr(volume_session, "level_data", None)
+        size = int(np.asarray(data).size) if data is not None else 0
+        if size <= 0 or size > INTRO_REVEAL_MAX_VOXELS:
+            print("Volume intro skipped: the volume is too large for the per-voxel reveal")
+            return None
+        reveal = None
+        try:
+            from bandscope.rendering.render_core import VolumeReveal
+
+            reveal = VolumeReveal(volume_session, width=INTRO_REVEAL_WIDTH)
+            baseline = reveal.begin()
+        except Exception as exc:
+            print(f"Volume intro reveal unavailable: {exc}")
+            if reveal is not None:
+                try:
+                    reveal.finish()
+                except Exception:
+                    pass
+            return None
+        return reveal, baseline
+
+    def _advance_intro_reveal(self, run, points, progress: float) -> bool:
+        """把揭示推进到当前进度；第 0 帧先用插件给的落位进度绑定到达场。"""
+        reveal = run.reveal
+        if reveal is None:
+            return True
+        try:
+            if not run.reveal_bound:
+                self._bind_intro_reveal(run, points)
+            reveal.advance(progress)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"入场逐体素揭示失败：{type(exc).__name__}: {exc}"
+            return False
+        return True
+
+    def _bind_intro_reveal(self, run, points) -> None:
+        """用第 0 帧的落位进度给每个可见体素定到达时间，并校准粒子落位亮度。"""
+        source = run.source
+        count = int(np.asarray(points.positions).shape[0])
+        if count != source.point_count:
+            raise VolumeIntroError(
+                f"入场第 0 帧有 {count} 个点，与目标体素数 {source.point_count} 不一致。"
+            )
+        baseline = run.baseline
+        if baseline is None:
+            raise VolumeIntroError("入场揭示通道没有给出基线不透明度。")
+        field = build_arrival_field(
+            baseline,
+            source.shape,
+            origin=source.origin,
+            spacing=source.spacing,
+            targets=source.targets,
+            landing=points.landing,
+            width=INTRO_REVEAL_WIDTH,
+            visible_threshold=INTRO_REVEAL_VISIBLE_THRESHOLD,
+            distance_term=INTRO_REVEAL_DISTANCE_TERM,
+        )
+        run.reveal.bind(field.order, field.arrival, baseline)
+        run.landing_alpha, run.landing_gain = self._intro_landing_alpha(run, baseline, field)
+        run.baseline = None
+        run.reveal_bound = True
+
+    def _intro_landing_alpha(self, run, baseline, field):
+        """每个粒子落位时的不透明度：按目标体素的基线不透明度换算，再整体校准。"""
+        volume = getattr(getattr(self.window, "volume_session", None), "volume", None)
+        unit = 0.0
+        try:
+            unit = float(volume.GetProperty().GetScalarOpacityUnitDistance())
+        except Exception:
+            unit = 0.0
+        thickness = float(np.mean(np.asarray(run.source.spacing, dtype=np.float64)))
+        targets = _intro_equivalent_opacity(baseline[run.target_voxel_index], thickness, unit)
+        visible = _intro_equivalent_opacity(baseline[field.order], thickness, unit)
+        gain = 1.0
+        total_targets = float(targets.sum())
+        total_visible = float(visible.sum())
+        if total_targets > 0.0 and total_visible > total_targets:
+            gain = min(INTRO_LANDING_GAIN_MAX, total_visible / total_targets)
+        return np.clip(gain * targets, 0.0, 1.0).astype(np.float32), float(gain)
+
+    def _intro_point_alpha(self, run, points, progress: float) -> np.ndarray:
+        """每个粒子的不透明度：飞行亮度 → 落位时降到体素的等效不透明度 → 落位后淡出。"""
+        # 落位进度按 float32 算（插件给的就是 float32）：逐点 alpha 每帧都要对全部
+        # 粒子求值，转 float64 会多出一次拷贝和两倍大的临时数组。
+        landing = np.asarray(points.landing, dtype=np.float32)
+        fade = _intro_particle_fade(progress, landing)
+        settle = _intro_landing_settle(progress, landing)
+        base = run.landing_alpha
+        if base is None or int(base.size) != int(landing.size):
+            base = np.ones(landing.size, dtype=np.float32)
+        alpha = np.float32(points.opacity) * fade * (np.float32(1.0) - settle + settle * base)
+        return np.ascontiguousarray(alpha, dtype=np.float32)
+
+    def _finish_intro_reveal(self, run) -> None:
+        """摘掉揭示通道：恢复基线不透明度与入场前的渲染接线。"""
+        reveal = run.reveal
+        run.reveal = None
+        run.baseline = None
+        if reveal is None:
+            return
+        try:
+            reveal.finish()
+        except Exception as exc:
+            print(f"Volume intro reveal restore failed: {exc}")
+        # 摘掉通道之后补渲染一帧：否则屏幕上会一直留着揭示通道的最后一帧，直到下一次
+        # 刷新才换回正常画面。
+        render = getattr(getattr(self.window, "plotter", None), "render", None)
+        if callable(render):
+            try:
+                render()
+            except Exception as exc:
+                print(f"Volume intro reveal repaint failed: {exc}")
+
+    def intro_reveal_stats(self) -> Optional[dict]:
+        """当前入场的逐体素揭示状态（验收脚本读取）；没有在播放时返回 None。"""
+        run = self._intro
+        if run is None or run.reveal is None:
+            return None
+        reveal = run.reveal
+        frame_ms = run.frame_ms or []
+        return {
+            "bound": bool(run.reveal_bound),
+            "visible_voxels": int(reveal.visible_count),
+            "revealed_fraction": float(reveal.revealed_fraction),
+            "landing_gain": float(run.landing_gain),
+            "frames": len(frame_ms),
+            "frame_ms_max": float(max(frame_ms)) if frame_ms else 0.0,
+            "frame_ms_median": float(np.median(frame_ms)) if frame_ms else 0.0,
+            "preroll_ms": float(run.preroll_ms),
+            "force_points": bool(run.force_points),
+        }
+
     def _start_intro_timer(self) -> None:
         timer = self._intro_timer
         if timer is None:
@@ -1265,8 +1490,12 @@ class PluginSession:
         if timer is not None:
             timer.stop()
 
-    def _tick_volume_intro(self) -> None:
-        """一帧：按真实流逝时间算进度，向插件要点集，校验后画进场景。"""
+    def _tick_volume_intro(self, points=None) -> None:
+        """一帧：按真实流逝时间算进度，向插件要点集，校验后点亮体素并画粒子。
+
+        ``points`` 是入场开始时已经校验过的第 0 帧点集：宿主先用它绑定到达场，再
+        画预演帧。预演帧不计入每帧耗时，动画时钟从它画完之后才开始走。
+        """
         run = self._intro
         if run is None:
             self._stop_intro_timer()
@@ -1279,38 +1508,46 @@ class PluginSession:
         ):
             self._finish_volume_intro(completed=False)
             return
-        now = time.perf_counter()
-        progress = min(1.0, max(0.0, (now - run.started_at) / run.duration))
-        try:
-            points = run.instance.volume_intro_frame(run.source, progress)
-        except Exception as exc:
-            self._failed[run.plugin_id] = f"入场帧生成失败：{type(exc).__name__}: {exc}"
-            self._finish_volume_intro(completed=False)
-            return
+        started = time.perf_counter()
+        preroll = run.started_at is None
+        if preroll:
+            progress = 0.0
+        else:
+            progress = min(1.0, max(0.0, (started - run.started_at) / run.duration))
         if points is None:
+            try:
+                points = run.instance.volume_intro_frame(run.source, progress)
+            except Exception as exc:
+                self._failed[run.plugin_id] = f"入场帧生成失败：{type(exc).__name__}: {exc}"
+                self._finish_volume_intro(completed=False)
+                return
+            if points is None:
+                self._finish_volume_intro(completed=False)
+                return
+            try:
+                points = validate_volume_intro_points(points, max_points=run.source.max_points)
+            except VolumeIntroError as exc:
+                self._failed[run.plugin_id] = f"入场点集无效：{exc}"
+                self._finish_volume_intro(completed=False)
+                return
+        # 粒子落位即点亮：先按落位进度推进真实体素，再画还看得见的粒子。
+        if not self._advance_intro_reveal(run, points, progress):
             self._finish_volume_intro(completed=False)
             return
-        try:
-            points = validate_volume_intro_points(points, max_points=run.source.max_points)
-        except VolumeIntroError as exc:
-            self._failed[run.plugin_id] = f"入场点集无效：{exc}"
+        if not self._draw_intro_points(run, points, progress):
             self._finish_volume_intro(completed=False)
             return
-        # 交接：真实体素从 0 连续淡入，叠加层按互补曲线同步淡出，没有单帧跳变。
-        factor = _intro_handoff_factor(progress, run.handoff_start)
-        self._set_volume_fade(run, factor)
-        scale = 1.0 - factor
-        if scale > INTRO_OVERLAY_EPSILON and not self._draw_intro_points(
-            run, points, opacity_scale=scale, count_slow_frames=factor <= 0.0
-        ):
-            self._finish_volume_intro(completed=False)
-            return
+        if not preroll:
+            if run.frame_ms is None:
+                run.frame_ms = []
+            run.frame_ms.append((time.perf_counter() - started) * 1000.0)
+            if len(run.frame_ms) > INTRO_FRAME_LOG_LIMIT:
+                del run.frame_ms[: -INTRO_FRAME_LOG_LIMIT]
         if progress >= 1.0:
             self._finish_volume_intro(completed=True)
 
-    def _draw_intro_points(
-        self, run, points, *, opacity_scale: float, count_slow_frames: bool = True
-    ) -> bool:
+    def _draw_intro_points(self, run, points, progress: float) -> bool:
+        """把这一帧还看得见的粒子画进场景；粒子全部淡出后撤掉叠加层。"""
         overlay = self._intro_overlay
         volume_session = getattr(self.window, "volume_session", None)
         level_info = getattr(volume_session, "level_info", None)
@@ -1319,31 +1556,46 @@ class PluginSession:
         count = int(np.asarray(points.positions).shape[0])
         scalars = points.scalars if points.scalars is not None else np.ones(count, dtype=np.float32)
         try:
-            from bandscope.rendering.volume_intro import intro_rgba
+            from bandscope.rendering.volume_intro import MAX_CUBE_POINTS, intro_rgba
 
             rgba = intro_rgba(scalars, self._intro_colormap(), level_info)
+            rgba[:, 3] *= self._intro_point_alpha(run, points, progress)
         except Exception as exc:
             self._failed[run.plugin_id] = f"入场配色失败：{type(exc).__name__}: {exc}"
             return False
+        alive = rgba[:, 3] > INTRO_OVERLAY_EPSILON
+        if not bool(alive.any()):
+            # 粒子全部落位并淡出：叠加层不再参与画面，只剩同一个体渲染器。
+            if getattr(overlay, "active", True):
+                try:
+                    overlay.clear(render=True)
+                except Exception as exc:
+                    self._failed[run.plugin_id] = f"入场绘制失败：{exc}"
+                    return False
+            return True
         shape = "point" if run.force_points else points.shape
         started = time.perf_counter()
         try:
             overlay.show(
-                points.positions,
-                rgba,
-                opacity=float(points.opacity) * float(opacity_scale),
+                points.positions[alive],
+                rgba[alive],
+                opacity=1.0,
                 size=float(points.size),
                 shape=shape,
                 render=True,
+                total=int(run.source.point_count),
             )
         except Exception as exc:
             self._failed[run.plugin_id] = f"入场绘制失败：{type(exc).__name__}: {exc}"
             return False
         elapsed = time.perf_counter() - started
-        if shape != "point" and count_slow_frames:
-            # 立方体画不动了就降级成点精灵：后半段流畅比形状更重要。
-            # 交接期间多了一次体渲染，帧变慢是预期的，不在这里计数：
-            # 换形状本身就是一次可见跳变。
+        if (
+            shape != "point"
+            and int(run.source.point_count) <= MAX_CUBE_POINTS
+            and run.started_at is not None
+        ):
+            # 立方体画不动了就降级成点精灵：后半段流畅比形状更重要。预演帧要建网格，
+            # 那一次不算慢帧；粒子数超过立方体上限时本来就走点精灵，不参与计数。
             run.slow_frames = run.slow_frames + 1 if elapsed > INTRO_SLOW_FRAME_SECONDS else 0
             if run.slow_frames >= INTRO_SLOW_FRAME_LIMIT:
                 run.force_points = True
@@ -1365,70 +1617,6 @@ class PluginSession:
             return
         try:
             volume.SetVisibility(bool(visible))
-        except Exception:
-            pass
-
-    def _set_volume_fade(self, run, factor: float) -> None:
-        """真实体素的淡入因子：0 = 藏着，1 = 完全接管。
-
-        用体属性的单位距离当杠杆：`base / factor` 让每个采样点的有效不透明度
-        连续变化，对「折线不透明度」与「体素 alpha 通道」两条渲染路径都成立，
-        而且只改一个浮点数，不重传体素纹理。取不到体属性、或基准不是正的有限
-        值时退回交接中点的二值显现。
-        """
-        volume_session = getattr(self.window, "volume_session", None)
-        volume = getattr(volume_session, "volume", None)
-        if volume is None:
-            return
-        factor = float(min(1.0, max(0.0, factor)))
-        try:
-            prop = volume.GetProperty()
-            current = float(prop.GetScalarOpacityUnitDistance())
-        except Exception:
-            prop = None
-            current = 0.0
-        if prop is None or not np.isfinite(current) or current <= 0.0:
-            if not run.fade_fallback_logged:
-                print("Volume intro fade unavailable: falling back to a binary reveal")
-                run.fade_fallback_logged = True
-            self._set_volume_visible(factor >= 0.5)
-            return
-        if (
-            run.fade_base is None
-            or run.fade_applied is None
-            or abs(current - run.fade_applied) > 1e-9 * max(1.0, abs(current))
-        ):
-            # 第一次取值，或体渲染会话自己改了单位距离（重算样式、局部增强）：
-            # 认当前值当新的基准，不拿旧基准覆盖它。
-            run.fade_base = current
-        try:
-            if factor <= INTRO_FADE_EPSILON:
-                volume.SetVisibility(False)
-                return
-            applied = run.fade_base / factor
-            prop.SetScalarOpacityUnitDistance(applied)
-            run.fade_applied = applied
-            volume.SetVisibility(True)
-        except Exception:
-            self._set_volume_visible(True)
-
-    def _restore_volume_fade(self, run) -> None:
-        """把真实体素的单位距离恢复成淡入前的基准。
-
-        体渲染会话中途自己改过（重算样式、场景重建换了 actor）就不覆盖：那时
-        当前值已经是它的值，宿主没有资格替它决定。
-        """
-        if run.fade_base is None or run.fade_applied is None:
-            return
-        volume_session = getattr(self.window, "volume_session", None)
-        volume = getattr(volume_session, "volume", None)
-        if volume is None:
-            return
-        try:
-            prop = volume.GetProperty()
-            current = float(prop.GetScalarOpacityUnitDistance())
-            if abs(current - run.fade_applied) <= 1e-9 * max(1.0, abs(current)):
-                prop.SetScalarOpacityUnitDistance(run.fade_base)
         except Exception:
             pass
 
@@ -1471,9 +1659,10 @@ class PluginSession:
         self._intro = None
         self._stop_intro_timer()
         self._remove_intro_observer(run)
-        self._restore_volume_fade(run)
+        self._finish_intro_reveal(run)
         overlay = self._intro_overlay
-        if overlay is not None:
+        # 粒子全部淡出的那一帧已经撤掉叠加层：不要再清一次、多画一帧。
+        if overlay is not None and getattr(overlay, "active", True):
             try:
                 overlay.clear(render=True)
             except Exception:

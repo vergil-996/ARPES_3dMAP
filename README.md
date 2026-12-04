@@ -1,12 +1,36 @@
 # BandScope
 
-BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工作台，提供 `npz` / `mat` 数据加载、多数据源工作区、全局 ROI 数据域、3D 体渲染、2D 切片、折线路径 E–k 切片、交互裁剪、去噪、积分分析、DOS 分析、EDC 曲线、EDC 瀑布图、二阶导锐化、曲线比较、截图与结果导出、多页面 Blender 工程导出／回读与原位显示更新，以及可独立安装的官方扩展等能力。当前源码版本为 **v1.24.1**。
+BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工作台，提供 `npz` / `mat` 数据加载、多数据源工作区、全局 ROI 数据域、3D 体渲染、2D 切片、折线路径 E–k 切片、交互裁剪、去噪、积分分析、DOS 分析、EDC 曲线、EDC 瀑布图、二阶导锐化、曲线比较、截图与结果导出、多页面 Blender 工程导出／回读与原位显示更新，以及可独立安装的官方扩展等能力。当前源码版本为 **v1.25.1**。
 
 > 本项目 GUI 基于 [ChinaIceF/PyQt-SiliconUI](https://github.com/ChinaIceF/PyQt-SiliconUI) 开源项目修改而来。
 
 ---
 
 ## 界面概览
+
+### v1.25.1 更新
+
+本版把「体素蜂群入场」的收尾再改一次：不再有「粒子汇聚完 → 真实体素整体淡入」这种渲染方式切换，改为粒子落位即点亮——每个粒子落到自己的目标体素时，宿主就在那个位置把真实体素逐个点亮，粒子随即淡出，全程由同一个体渲染器绘制。入场接口升到 `api_version` 5，官方扩展 `voxel_swarm_intro` 升到 1.2.0（粒子数默认 6 万、上限 20 万）。声明 `api_version` 4 的旧版插件（随 v1.24.0 发布的 1.0.0，以及只在本地构建过、没有随 v1.24.1 发布的 1.1.0）在 1.25.1 上会被兼容判定拒绝，需要一并换成 1.2.0。另外修掉了人工复核发现的加载闪屏（打开数据时不再先闪一下完整数据体再开始入场动画），并把局部增强的背景归一化改为排除增强区域。
+
+- **逐体素揭示（宿主）**：入场开始时把二分量 alpha 通道挂到体渲染上，第二分量从 0 起，按到达时间逐体素写入「基线不透明度 × smoothstep((进度 − 到达时间) / 0.06)」；到达时间取最近粒子的落位进度再按距离略微延后；每帧只改写本帧进入淡入带的体素。进度到 1 时全部可见体素完全点亮，并把完整基线写回第二分量，所以最后一帧就等于正常画面；随后摘掉通道、恢复入场前的接线并补渲染一帧。原始强度数组不动，入场前后逐位一致。
+- **粒子与体素同步**：粒子在自己的落位进度之后用同样的宽度淡出；落位后的不透明度按目标体素的等效不透明度校准（增益上限 8 倍），蜂群亮度与真实数据体一致；点精灵的像素大小按相机换算成体素在屏幕上的大小。
+- **入场开头不再卡顿**：一次性准备（挂通道、到达场、落位亮度）放在动画时钟开始之前，先向插件取第 0 帧并画出第一帧，时钟从第一帧画完之后才开始走。
+- **协议升到 API 5**：`VolumeIntroPoints` 的 `landing`（每粒子落位进度）必填，缺失或长度不符本次入场即结束；宿主支持集合变为 `{1, 2, 3, 5}`。
+- **官方扩展 `voxel_swarm_intro` 1.2.0**：粒子错开落位（落位进度分布在时间线 0.55–0.89）；粒子数默认 6 万、上限 20 万；形状按本次入场的粒子总数判定，超过 6 万直接用点精灵，粒子落位淡出、在场数变少时不会中途换形状；`requires_app` 为 `">=1.25.0,<2.0.0"`。
+- **取消与恢复**：在三维视图里交互、离开三维视图、换数据或面板重置、场景重建或数据更新、会话关闭都会立即结束动画，摘掉揭示通道并把体素不透明度恢复到基准；体数据超过 4800 万体素或揭示通道挂不上时本次入场不播放。
+- **其余不变**：入场叠加层只存在于主三维视图，不参与相机取景，不进入出版图与数值导出；与平带插件的 alpha 通道、局部增强共存时基线取体渲染会话当前的结果，揭示只做乘法。
+- **局部增强背景归一化排除增强区域**：背景色阶的 min/max 只统计已启用且落在当前样本域内的增强区域之外的有限样本；区域仍各用自己的范围，后添加的区域继续覆盖重叠处；区域覆盖全部样本时沿用完整数据结果。色阶面板的背景直方图与后台统计改用同一批区域外样本，面板与映射保持一致。Blender 工程不保存增强区域，重载后背景按完整数据重算（区域内存在极值时会与屏幕范围不一致）；导出与出版图仍取冻结的增强通道，与屏幕一致。
+
+验证（Windows、仓库 `.venv`）：
+
+- 定向回归：宿主揭示与叠加层（`tests.rendering.test_volume_reveal`、`test_volume_intro_overlay`）、宿主入场三套（`tests.extensions.test_volume_intro_session`、`test_volume_intro`、`tests.integration.test_volume_intro_flow`）与插件三套（`test_swarm`、`test_entry`、`test_controls`）共 194 项通过（集成套件新增渲染抑制 6 项）；局部增强三套（`tests.processing.test_local_enhancement`、`tests.rendering.test_local_enhancement`、`tests.integration.test_local_enhancement_controls`）共 75 项通过。
+- 全量 `python -m unittest discover -s tests -t .`：**2635 项通过**（2026-12-04，253.263 秒，单进程，日志 `.local/logs/full_regression_1.25.1.txt`）。
+- CI 依赖复跑（`.local/ci-venv`，Python 3.12.10、numpy 2.5.5、scipy 1.18.1、matplotlib 3.11.2、vtk 9.7.2、PyQt5 5.15.11）：**2635 项通过**（254.755 秒，5 项跳过，日志 `.local/logs/ci-deps-full-1.25.1.txt`）。首次复跑发现 PyVista 0.49 下叠加层测试读取 mapper 输入的方式失效（渲染本身正常）；测试改读 `mapper.dataset` 后通过。
+- 真实窗口（`.local/data/WSe2_step.npz`）：`scripts/validation/verify_volume_intro.py` 43 项全部通过、退出码 0，`host_version_pinned: false`。自动入场 60000 粒子 / 2.2 秒；揭示与粒子淡出同步最大差值 0.084（判定 ≤ 0.10）；落位前没有体素被点亮，进度 1 之前可见体素已全部点亮；画面亮度最大单步 0.109 × 终值（判定 ≤ 0.30）；普通刷新后画面与入场结束时最大像素差 0.0；按面板参数重播（4.0 秒、200000 粒子）同步差值 0.081、最大单步 0.140 × 终值；交互取消 0.040 秒；入场前后 `level_data` sha1 一致（`10c36b5053a9`）；入场第一帧之前没有渲染出完整数据体（窗口内渲染 0 次，入场开始前帧缓冲亮度 0.9830、完整画面 0.8464）。报告与截图在 `.local/outputs/volume-intro-reveal-1.25.0/`。
+- 亮度不是严格单调：自动入场在揭示窗口内先升到 0.8565，再回落到终值 0.8464（峰值高出终值 0.0101，约 1.2%）；重播峰值 0.8528、终值 0.8464（约 0.8%）。脚本按「相邻样本回落不超过终值的 2%、末样本与终值相差不超过 5%」判为通过；人工复核时留意这一小段回落是否可见。
+- 性能（不截图的专用阶段）：60000 粒子 51 帧最大 58.3 ms、中位 41.7 ms（判定 ≤ 60 ms）；200000 粒子 106 帧最大 57.2 ms、中位 33.8 ms（判定 ≤ 80 ms）；一次性准备 377.6–396.2 ms 记在 `preroll_ms`，不计入帧预算。
+- `check_release_version.py v1.25.1` 与默认宿主版本的 `build_plugin.py voxel_swarm_intro`（产物 `BandScope-voxel_swarm_intro-1.2.0.bsplugin`）通过。
+- 未执行：维护者人工视觉复核（全程没有「换渲染方式」的时刻、落位亮度校准后的观感、亮度峰值回落那一小段、6 万与 20 万粒子下的观感）；局部增强背景归一化的真实窗口脚本（`verify_enhancement_crop_parity.py`、`verify_enhancement_projection.py` 已改到新规则但未运行）；冻结安装包与安装器的人工安装验收（以 CI 产物为准）。
 
 ### v1.24.1 更新
 
@@ -22,7 +46,7 @@ BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工
 - 定向回归：宿主入场三套（`tests.extensions.test_volume_intro_session`、`test_volume_intro`、`tests.integration.test_volume_intro_flow`）与插件三套（`test_swarm`、`test_entry`、`test_controls`）共 132 项通过；插件套件 `tests/plugins/voxel_swarm_intro/` 43 项通过。
 - 全量 `python -m unittest discover -s tests -t .`：**2569 项通过**（2026-12-04，236.157 秒，单进程，日志 `.local/logs/full_regression_1.24.1.txt`）。
 - `check_release_version.py v1.24.1` 与默认宿主版本的 `build_plugin.py voxel_swarm_intro`（产物 `BandScope-voxel_swarm_intro-1.1.0.bsplugin`）通过。
-- 未执行：真实窗口验收（`scripts/validation/verify_volume_intro.py .local/data/WSe2_step.npz`，脚本已扩展为记录交接窗口的单位距离、叠加层不透明度与画面亮度）——单位距离当淡入杠杆的实际观感、二分量／局部增强路径下的表现，以及粒子运动观感都需要维护者在真实窗口里确认。
+- 未执行：真实窗口验收（`scripts/validation/verify_volume_intro.py .local/data/WSe2_step.npz`，脚本已扩展为记录交接窗口的单位距离、叠加层不透明度与画面亮度）——单位距离当淡入杠杆的实际观感、二分量／局部增强路径下的表现，以及粒子运动观感都需要维护者在真实窗口里确认。本版未发布（没有 v1.24.1 标签），其交叉淡入已被 v1.25.1 的逐体素揭示替换，该项验收不再执行。
 
 ### v1.24.0 更新
 

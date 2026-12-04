@@ -1,13 +1,13 @@
 {
   "id": "voxel_swarm_intro",
   "name": "体素蜂群入场",
-  "version": "1.1.0",
-  "api_version": 4,
-  "requires_app": ">=1.24.0,<2.0.0",
+  "version": "1.2.0",
+  "api_version": 5,
+  "requires_app": ">=1.25.0,<2.0.0",
   "entry_point": "entry:VoxelSwarmIntroPlugin",
   "capabilities": [
     "volume_intro_overlay"
   ],
-  "description": "数据加载完成后，三维视图里先出现一群散开的体素粒子，像被磁力吸住一样汇聚到按显示亮度抽样的体素上，再淡入真实数据体。只叠加显示层，不改动原始强度、颜色映射、色条或导出数值。",
+  "description": "数据加载完成后，三维视图里先出现一群散开的体素粒子，像被磁力吸住一样汇聚到按显示亮度抽样的体素上；每个粒子落位时，宿主就在它落位的位置逐体素点亮真实数据体，粒子随即淡出。只叠加显示层，不改动原始强度、颜色映射、色条或导出数值。",
   "author": "BandScope"
 }

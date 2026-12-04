@@ -145,7 +145,8 @@ class Render2DFastPathTests(unittest.TestCase):
             np.asarray(axes._arpes_image.get_array()),
             original_artist_data,
         )
-        self.assertEqual(axes._arpes_image.get_interpolation(), "spline16")
+        self.assertEqual(axes._arpes_image.get_interpolation(), "nearest")
+        self.assertFalse(axes._arpes_image.get_resample())
         self.assertFalse(np.array_equal(np.asarray(canvas.buffer_rgba()), original_frame))
         canvas.blit.assert_called_once()
         canvas.draw_idle.assert_not_called()
@@ -185,7 +186,7 @@ class Render2DFastPathTests(unittest.TestCase):
         self.assertIsNot(axes._arpes_preview_background, old_background)
         self.assertIn(overlay, [call.args[0] for call in axes.draw_artist.call_args_list])
 
-    def test_exact_after_preview_restores_full_resolution_and_spline(self):
+    def test_exact_after_preview_restores_full_resolution_and_nearest(self):
         figure = Figure(figsize=(4, 3))
         canvas = FigureCanvasAgg(figure)
         axes = figure.add_subplot(111)
@@ -221,7 +222,8 @@ class Render2DFastPathTests(unittest.TestCase):
         )
 
         self.assertEqual(np.asarray(axes._arpes_image.get_array()).shape, data.T.shape)
-        self.assertEqual(axes._arpes_image.get_interpolation(), "spline16")
+        self.assertEqual(axes._arpes_image.get_interpolation(), "nearest")
+        self.assertFalse(axes._arpes_image.get_resample())
         np.testing.assert_allclose(np.asarray(axes._arpes_image.get_array()), 3.0)
 
     def test_preview_blits_with_background_only_display_fields(self):
@@ -324,6 +326,45 @@ class Render2DFastPathTests(unittest.TestCase):
         canvas.blit.assert_not_called()
         self.assertEqual(axes._arpes_enhancement_images, [])
         np.testing.assert_array_equal(np.asarray(axes._arpes_image.get_array()), updated.T)
+
+    def test_exact_frame_keeps_hard_pixel_edges(self):
+        """正式图按最近邻取样：数据像素之间的阶跃边不出现过渡像素。"""
+        figure = Figure(figsize=(6, 4), dpi=100)
+        canvas = FigureCanvasAgg(figure)
+        axes = figure.add_subplot(111)
+        size = 64
+        data = np.zeros((size, size), dtype=np.float32)
+        data[: size // 2, :] = 1.0  # 转置后是画面里的一条竖直阶跃边
+        coords = {
+            "X": np.linspace(-1.0, 1.0, size),
+            "Y": np.linspace(-1.0, 1.0, size),
+            "E": np.linspace(-0.5, 0.5, 4),
+        }
+
+        VisualEngine.render_2d_slice(
+            axes,
+            canvas,
+            data,
+            {"axis": 2, "mode": "slice", "index": 0},
+            (0, 50, 100),
+            coords,
+        )
+        canvas.draw()
+
+        frame = np.asarray(canvas.buffer_rgba())
+        # 最外两列是图像外框与画布底色的抗锯齿，不属于数据像素之间的边界。
+        x0 = int(np.ceil(axes.bbox.x0)) + 2
+        x1 = int(np.floor(axes.bbox.x1)) - 2
+        row = frame[frame.shape[0] // 2, x0:x1, :3].astype(int)
+        left = np.median(row[: len(row) // 4], axis=0)
+        right = np.median(row[-len(row) // 4:], axis=0)
+        self.assertFalse(np.allclose(left, right))
+        blended = [
+            pixel
+            for pixel in row
+            if not np.allclose(pixel, left) and not np.allclose(pixel, right)
+        ]
+        self.assertEqual(blended, [])
 
 
 if __name__ == "__main__":

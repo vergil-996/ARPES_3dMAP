@@ -106,7 +106,8 @@ def main():
                 mask = np.ones(context["data"].shape, dtype=bool)
                 mask[region_slices(context, fields["regions"][0])] = False
                 info = fields["background_level_info"]
-                check("deleted projection restores full-source background normalization", finite_range(context["data"]) == (info["data_min"], info["data_max"]))
+                check("remaining projection excludes its samples from background normalization",
+                      finite_range(context["data"][mask]) == (info["data_min"], info["data_max"]))
                 window._delete_enhancement_region(window._enhancement_selected()["region_id"])
             elif step == 6:
                 check("last projected deletion leaves background and show-all entries", window.page_render.region_combo.count() == 2)

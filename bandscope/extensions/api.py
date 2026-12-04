@@ -11,7 +11,8 @@
 4. **状态与刷新**：宿主按页面保存插件参数，插件请求刷新，宿主处理节流与导出
    快照。
 5. **入场叠加层**：体数据就绪时宿主抽样目标体素交给插件，插件按进度交回纯
-   数据点集，宿主校验后渲染，并在结束时淡入真实体素。
+   数据点集与每粒子落位进度，宿主校验后渲染，并在粒子落位时逐体素点亮真实
+   体素。
 
 插件不得访问 ``My3DAnalyzer`` 的私有字段、不直接操作 VTK，也不改写强度数组：
 渲染、色条、导出数值都由宿主按自己的路径产生。
@@ -442,7 +443,7 @@ class Plugin(abc.ABC):
     def release(self) -> None:
         """页面关闭或插件卸载时释放资源。"""
 
-    # -- API 4：体数据入场叠加层（默认不参与） ---------------------------
+    # -- API 5：体数据入场叠加层（默认不参与） ---------------------------
     def volume_intro_point_count(self) -> int:
         """希望宿主抽样多少个目标体素；0 表示不参与入场效果。
 
@@ -1166,12 +1167,13 @@ class PluginHostV3(PluginHostV2):
 
 
 # ---------------------------------------------------------------------------
-# 体数据入场叠加层（API 4）
+# 体数据入场叠加层（API 5）
 # ---------------------------------------------------------------------------
 
 #: 宿主愿意渲染的点数区间；插件声明的点数按这个区间裁剪。
+#: 上限按「入场期间每帧 ≤ 80 ms」定在 20 万：超过 6 万的粒子走点精灵。
 MIN_INTRO_POINTS = 256
-MAX_INTRO_POINTS = 60000
+MAX_INTRO_POINTS = 200000
 DEFAULT_INTRO_POINTS = 24000
 
 #: 入场动画时长（秒）的允许区间；插件声明的时长按这个区间裁剪。
@@ -1247,12 +1249,21 @@ class VolumeIntroSource:
 class VolumeIntroPoints:
     """插件交回的一帧叠加点集（纯数据，宿主负责渲染）。
 
-    ``positions`` 是场景世界坐标，形状 ``(N, 3)``；``scalars`` 是与点数等长的
-    显示位置（0~1），宿主按当前色带取色；``opacity`` 是整层不透明度；``size``
-    是相对体素边长的倍数；``shape`` 取 :data:`INTRO_SHAPES` 之一。
+    ``positions`` 是场景世界坐标，形状 ``(N, 3)``；``landing`` 是与点数等长的
+    **落位进度**（0~1）：该粒子在时间线的哪个进度精确到达自己的目标体素。宿主
+    按它决定粒子落位后何时淡出，以及目标体素周围的真实体素何时点亮；``scalars``
+    是与点数等长的显示位置（0~1），宿主按当前色带取色；``opacity`` 是整层不透明度；
+    ``size`` 是相对体素边长的倍数；``shape`` 取 :data:`INTRO_SHAPES` 之一。
+
+    ``landing`` 从 API 5 起是必填字段：没有它宿主无法把「粒子落位」与「体素点亮」
+    对齐，只能退回整层切换，所以缺字段的点集一律按 :class:`VolumeIntroError` 拒绝。
+    同一粒子在一次入场里的落位进度必须保持不变；第 0 帧的点数必须等于
+    :attr:`VolumeIntroSource.point_count`，且顺序与 ``targets`` 一一对应——宿主用
+    第 0 帧的 ``landing`` 给每个目标体素定到达时间。
     """
 
     positions: np.ndarray
+    landing: np.ndarray
     scalars: Optional[np.ndarray] = None
     opacity: float = 1.0
     size: float = 1.0
@@ -1308,6 +1319,21 @@ def validate_volume_intro_points(
             raise VolumeIntroError("入场标量含非有限值。")
         scalars = np.clip(scalars, 0.0, 1.0)
 
+    landing_raw = getattr(points, "landing", None)
+    if landing_raw is None:
+        raise VolumeIntroError("入场点集缺少落位进度 landing（API 5 起必填）。")
+    try:
+        landing = np.asarray(landing_raw, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise VolumeIntroError(f"入场落位进度不是数值数组：{exc}") from exc
+    if landing.size != count:
+        raise VolumeIntroError(
+            f"入场落位进度长度 {landing.size} 与点数 {count} 不一致。"
+        )
+    if not np.all(np.isfinite(landing)):
+        raise VolumeIntroError("入场落位进度含非有限值。")
+    landing = np.clip(landing, 0.0, 1.0)
+
     opacity = _finite_intro_float(points.opacity)
     if opacity is None:
         raise VolumeIntroError("入场不透明度必须是有限数值。")
@@ -1321,6 +1347,7 @@ def validate_volume_intro_points(
         )
     return VolumeIntroPoints(
         positions=read_only_array(positions, dtype=np.float32),
+        landing=read_only_array(landing, dtype=np.float32),
         scalars=None if scalars is None else read_only_array(scalars, dtype=np.float32),
         opacity=float(min(1.0, max(0.0, opacity))),
         size=float(min(MAX_INTRO_SIZE, max(MIN_INTRO_SIZE, size))),
@@ -1344,3 +1371,13 @@ class PluginHostV4(PluginHostV3):
         当前不是三维视图、没有可渲染的体数据，或本插件没有声明入场能力时返回
         False；返回 True 只表示宿主已开始播放，结果由宿主通知插件。
         """
+
+
+class PluginHostV5(PluginHostV4):
+    """API 5 宿主：入场叠加层要求每粒子落位进度。
+
+    与 v4 的差别只在入场点集的契约：:class:`VolumeIntroPoints` 必须带 ``landing``，
+    宿主据此在粒子落位时逐体素点亮真实体素；宿主接口本身没有新增方法。
+    """
+
+    api_version = 5
