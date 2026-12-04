@@ -124,7 +124,7 @@ def main():
         check("动态数据加载后时间轴分组可见", not group.isHidden())
         check(f"动态数据加载后分组回到自然高度（{settled}px）", settled > 0)
         check("动态数据加载后底条保持单行高度", bar.height() == bar.HEIGHT)
-        check_slice_dos_entry(window, False, "普通动态 3D 主页")
+        check_slice_dos_entry(window, True, "普通动态 3D 主页")
         control = bar.time_interval_control
         check("时间轴使用双端区间控件", control.title_label.text() == "时间延迟")
         check("动态数据初始为合拢单帧", window.time_interval.locked and window.time_interval.length == 0.0)

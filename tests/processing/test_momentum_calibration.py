@@ -3,7 +3,7 @@ from dataclasses import FrozenInstanceError
 
 import numpy as np
 
-from bandscope.processing.momentum_calibration import calibrate_momentum_axes
+from bandscope.processing.momentum_calibration import calibrate_momentum_axes, set_momentum_zero
 
 
 class MomentumCalibrationTests(unittest.TestCase):
@@ -59,6 +59,25 @@ class MomentumCalibrationTests(unittest.TestCase):
         self.assertTrue(np.all(np.diff(result.x) > 0))
         self.assertTrue(np.all(np.diff(result.y) > 0))
         np.testing.assert_allclose(result.y, np.array([-3.0, 0.0, 6.0]) * result.scale)
+
+    def test_set_zero_only_translates_axes_and_preserves_nonuniform_spacing(self):
+        x = np.array([-4.0, -1.0, 3.0, 9.0])
+        y = np.array([8.0, 3.0, -4.0])
+        original_x = x.copy()
+        original_y = y.copy()
+
+        shifted_x, shifted_y = set_momentum_zero(x, y, (0.5, 0.5))
+
+        np.testing.assert_allclose(shifted_x, x + 2.5)
+        np.testing.assert_allclose(shifted_y, y - 5.5)
+        np.testing.assert_array_equal(np.diff(shifted_x), np.diff(x))
+        np.testing.assert_array_equal(np.diff(shifted_y), np.diff(y))
+        np.testing.assert_array_equal(x, original_x)
+        np.testing.assert_array_equal(y, original_y)
+        self.assertFalse(shifted_x.flags.writeable)
+        self.assertFalse(shifted_y.flags.writeable)
+        np.testing.assert_allclose(np.interp(0.5, np.arange(4), shifted_x), 0.0)
+        np.testing.assert_allclose(np.interp(0.5, np.arange(3), shifted_y), 0.0)
 
     def test_independent_fractional_zero_scales_and_translates_both_axes(self):
         x = np.array([-2.0, 1.0, 5.0])

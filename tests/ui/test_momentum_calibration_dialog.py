@@ -234,6 +234,28 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         self.assertFalse(dialog.clear_zero_button.isEnabled())
         np.testing.assert_allclose(dialog._calibration().x, self.x * expected_scale)
 
+    def test_zero_only_signal_does_not_require_distance_points_or_target(self):
+        dialog = self.dialog()
+        zero_applies = []
+        calibration_applies = []
+        dialog.zero_apply_requested.connect(lambda point: zero_applies.append(point))
+        dialog.apply_requested.connect(lambda *args: calibration_applies.append(args))
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
+        self.select_zero(dialog, (1.0, 1.5))
+        self.assertTrue(dialog.apply_zero_button.isEnabled())
+        self.assertIsNone(dialog.point_a)
+        self.assertIsNone(dialog.point_b)
+        dialog.apply_zero_button.click()
+
+        self.assertEqual(len(zero_applies), 1)
+        np.testing.assert_allclose(zero_applies[0], (1.0, 1.5), atol=0.005)
+        self.assertEqual(calibration_applies, [])
+        self.assertIn("保留当前定标比例", dialog.status_label.text())
+
+        dialog.clear_zero_button.click()
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
     def test_apply_signal_and_repeated_apply_save_contract(self):
         dialog = self.dialog()
         applies = []
@@ -360,11 +382,13 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         self.assertAlmostEqual(float(dialog.scale_label.text().removesuffix(" ×")), 2.0)
         self.assertFalse(dialog.save_button.isEnabled())
 
-    def test_fixed_action_area_keeps_both_buttons_visible_at_supported_sizes(self):
+    def test_fixed_action_area_keeps_all_buttons_visible_at_supported_sizes(self):
         dialog = self.dialog()
         self.assertIs(dialog.apply_button.parentWidget(), dialog.action_area)
+        self.assertIs(dialog.apply_zero_button.parentWidget(), dialog.action_area)
         self.assertIs(dialog.save_button.parentWidget(), dialog.action_area)
         self.assertNotEqual(dialog.apply_button.parentWidget(), dialog.controls)
+        self.assertNotEqual(dialog.apply_zero_button.parentWidget(), dialog.controls)
         for width, height in ((920, 720), (640, 600)):
             with self.subTest(size=(width, height)):
                 dialog.resize(width, height)
@@ -372,7 +396,7 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
                 scrollbar = dialog.scroll_area.verticalScrollBar()
                 scrollbar.setValue(scrollbar.maximum())
                 self.app.processEvents()
-                for button in (dialog.apply_button, dialog.save_button):
+                for button in (dialog.apply_button, dialog.apply_zero_button, dialog.save_button):
                     self.assertTrue(button.isVisible())
                     self.assertGreater(button.visibleRegion().boundingRect().width(), 0)
                     origin = button.mapTo(dialog, QPoint(0, 0))

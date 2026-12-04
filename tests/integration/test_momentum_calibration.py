@@ -16,6 +16,7 @@ from tests.support.view_recipe import control_window
 
 class FakeMomentumCalibrationDialog(QDialog):
     apply_requested = pyqtSignal(tuple, tuple, float, str)
+    zero_apply_requested = pyqtSignal(tuple)
     save_requested = pyqtSignal()
 
     actions = []
@@ -40,6 +41,8 @@ class FakeMomentumCalibrationDialog(QDialog):
                 self.apply_requested.emit(point_a, point_b, distance, unit)
             elif action[0] == "zero":
                 self.zero_point = action[1]
+            elif action[0] == "apply_zero":
+                self.zero_apply_requested.emit(self.zero_point)
             elif action[0] == "save":
                 self.save_requested.emit()
         return QDialog.Rejected
@@ -247,6 +250,86 @@ class MomentumCalibrationIntegrationTests(unittest.TestCase):
         self.assertEqual(
             analysis.params["crop_regions"][0]["bounds"], [-4.0, 4.0, 0.0, 20.0]
         )
+        np.testing.assert_array_equal(self.window.core.raw_data, self.raw)
+
+    def test_zero_only_after_calibration_preserves_scale_spacing_units_and_geometry(self):
+        self.assertTrue(self.run_calibration([self.apply_action()]))
+        calibrated = self.window.core
+        previous_diffs = {
+            axis: np.diff(calibrated.coords[axis]).copy() for axis in ("X", "Y")
+        }
+        analysis = self.add_analysis()
+        analysis.params["axis_interval"] = {
+            "axis_key": "X", "minimum": -4.0, "maximum": 8.0,
+            "low": 0.0, "up": 4.0, "locked": False,
+        }
+        analysis.params["axis_domain"] = {"minimum": -4.0, "maximum": 8.0}
+        analysis.params["crop_regions"] = [{
+            "view": "2d", "operation": "crop", "axes": ("X", "Y"),
+            "bounds": (-4.0, 4.0, 20.0, 40.0),
+        }]
+
+        self.assertTrue(self.run_calibration([
+            ("zero", (0.5, 0.5)),
+            ("apply_zero",),
+        ]))
+
+        current = self.window.core
+        np.testing.assert_allclose(current.coords["X"], [-2.0, 2.0, 6.0, 10.0])
+        np.testing.assert_allclose(current.coords["Y"], [-10.0, 10.0, 50.0])
+        for axis in ("X", "Y"):
+            np.testing.assert_array_equal(np.diff(current.coords[axis]), previous_diffs[axis])
+            np.testing.assert_array_equal(calibrated.coords[axis], {
+                "X": self.x * 2.0, "Y": self.y * 2.0,
+            }[axis])
+            self.assertEqual(current.coord_units[axis], "Å⁻¹")
+        np.testing.assert_allclose(
+            [analysis.params["axis_interval"][key] for key in ("minimum", "maximum", "low", "up")],
+            [-2.0, 10.0, 2.0, 6.0],
+        )
+        self.assertEqual(analysis.params["axis_domain"], {"minimum": -2.0, "maximum": 10.0})
+        self.assertEqual(
+            analysis.params["crop_regions"][0]["bounds"], [-2.0, 6.0, -10.0, 10.0]
+        )
+        self.assertIn("比例保持不变", FakeMomentumCalibrationDialog.instances[-1].applied_results[-1][1])
+        np.testing.assert_array_equal(current.raw_data, self.raw)
+
+    def test_real_dialog_applies_calibration_then_zero_only(self):
+        from bandscope.ui.momentum_calibration_dialog import MomentumCalibrationDialog
+
+        def exercise_axis(dialog):
+            dialog.calibration_requested.emit()
+            return dialog.result()
+
+        def exercise_momentum(dialog):
+            dialog._points = [(0.0, 0.0), (1.0, 0.0)]
+            dialog._refresh_points()
+            dialog.distance_input.setValue(4.0)
+            dialog.unit_edit.setText("Å⁻¹")
+            dialog.apply_button.click()
+            self.assertTrue(dialog.save_button.isEnabled())
+            np.testing.assert_allclose(dialog.core.coords["X"], self.x * 2.0)
+            dialog.clear_points()
+            dialog.distance_input.setValue(99.0)
+            dialog.unit_edit.setText("不应生效")
+
+            dialog._zero_point = (0.5, 0.5)
+            dialog._refresh_zero()
+            dialog.apply_zero_button.click()
+            self.assertTrue(dialog.save_button.isEnabled())
+            return QDialog.Rejected
+
+        original = self.window.core
+        with patch.object(AxisAssignmentDialog, "exec_", exercise_axis), patch.object(
+            MomentumCalibrationDialog, "exec_", exercise_momentum
+        ):
+            self.assertTrue(self.window.on_source_assignment_requested())
+
+        self.assertIsNot(self.window.core, original)
+        np.testing.assert_allclose(self.window.core.coords["X"], [-2.0, 2.0, 6.0, 10.0])
+        np.testing.assert_allclose(self.window.core.coords["Y"], [-10.0, 10.0, 50.0])
+        self.assertEqual(self.window.core.coord_units["X"], "Å⁻¹")
+        self.assertEqual(self.window.core.coord_units["Y"], "Å⁻¹")
         np.testing.assert_array_equal(self.window.core.raw_data, self.raw)
 
     def test_repeated_apply_uses_latest_core(self):

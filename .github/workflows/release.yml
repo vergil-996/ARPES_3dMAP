@@ -88,6 +88,11 @@ jobs:
         shell: pwsh
         run: python scripts/release/build_plugin.py edc_waterfall --output-dir release
 
+      # 体素蜂群入场（API 4）：清单声明 requires_app >=1.24.0，只有本版宿主能加载。
+      - name: Build voxel swarm intro extension
+        shell: pwsh
+        run: python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release
+
       # 正式发布要求签名密钥与宿主内置公钥匹配；缺 Secret 或对不上就在这里失败，
       # 而不是先发一个客户端必然拒收的包。
       - name: Check the plugin signing key

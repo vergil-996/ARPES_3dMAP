@@ -10,6 +10,8 @@
    与应用。三维 alpha 由宿主生成，插件不分配三维数组。
 4. **状态与刷新**：宿主按页面保存插件参数，插件请求刷新，宿主处理节流与导出
    快照。
+5. **入场叠加层**：体数据就绪时宿主抽样目标体素交给插件，插件按进度交回纯
+   数据点集，宿主校验后渲染，并在结束时淡入真实体素。
 
 插件不得访问 ``My3DAnalyzer`` 的私有字段、不直接操作 VTK，也不改写强度数组：
 渲染、色条、导出数值都由宿主按自己的路径产生。
@@ -37,7 +39,9 @@ from bandscope.extensions.compat import (  # noqa: F401
     CAPABILITY_OPACITY_MULTIPLIER,
     CAPABILITY_PLUGIN_SETTINGS,
     CAPABILITY_RESULT_CURVE_1D,
+    CAPABILITY_VOLUME_INTRO_OVERLAY,
     DERIVED_CAPABILITIES,
+    INTRO_CAPABILITIES,
     SUPPORTED_API_VERSIONS,
     SUPPORTED_CAPABILITIES,
     evaluate_compatibility,
@@ -437,6 +441,39 @@ class Plugin(abc.ABC):
 
     def release(self) -> None:
         """页面关闭或插件卸载时释放资源。"""
+
+    # -- API 4：体数据入场叠加层（默认不参与） ---------------------------
+    def volume_intro_point_count(self) -> int:
+        """希望宿主抽样多少个目标体素；0 表示不参与入场效果。
+
+        宿主按 :data:`MIN_INTRO_POINTS` ~ :data:`MAX_INTRO_POINTS` 裁剪。
+        """
+        return 0
+
+    def volume_intro_duration(self) -> float:
+        """入场动画时长（秒）；宿主按允许区间裁剪。"""
+        return 0.0
+
+    def on_volume_intro_started(self, source: "VolumeIntroSource") -> None:
+        """体数据就绪、宿主即将开始播放时调用一次。
+
+        在这里按 ``source`` 准备自己的粒子状态；宿主随后按进度调用
+        :meth:`volume_intro_frame`。
+        """
+
+    def volume_intro_frame(self, source: "VolumeIntroSource", progress: float):
+        """按进度交回一帧点集；返回 None 表示立即结束本次入场。
+
+        ``progress`` 由宿主时钟给出，取值 0~1（0 = 刚出现，1 = 播放结束）。
+        实现应当是 ``(source, progress)`` 的纯函数：同一进度重复调用得到同一
+        帧，这样没有 Qt / VTK 的环境也能单独验收。
+        """
+        return None
+
+    def on_volume_intro_finished(
+        self, source: "VolumeIntroSource", *, completed: bool
+    ) -> None:
+        """本次入场结束时调用一次；``completed`` 为假表示被跳过、取消或出错。"""
 
 
 @dataclass
@@ -1125,4 +1162,185 @@ class PluginHostV3(PluginHostV2):
         """把参数应用到当前派生页：先验证计算结果，通过后再提交。
 
         失败时保留上次成功结果与原有参数，原因由宿主展示；返回是否提交成功。
+        """
+
+
+# ---------------------------------------------------------------------------
+# 体数据入场叠加层（API 4）
+# ---------------------------------------------------------------------------
+
+#: 宿主愿意渲染的点数区间；插件声明的点数按这个区间裁剪。
+MIN_INTRO_POINTS = 256
+MAX_INTRO_POINTS = 60000
+DEFAULT_INTRO_POINTS = 24000
+
+#: 入场动画时长（秒）的允许区间；插件声明的时长按这个区间裁剪。
+MIN_INTRO_DURATION = 0.2
+MAX_INTRO_DURATION = 10.0
+
+#: 叠加层的绘制形状：立方体（体素感）与点精灵（点数很大时的降级）。
+INTRO_SHAPE_CUBE = "cube"
+INTRO_SHAPE_POINT = "point"
+INTRO_SHAPES = (INTRO_SHAPE_CUBE, INTRO_SHAPE_POINT)
+
+#: ``size`` 的允许区间：相对体素边长的倍数。
+MIN_INTRO_SIZE = 0.05
+MAX_INTRO_SIZE = 8.0
+
+
+class VolumeIntroError(PluginError):
+    """插件交回的入场点集不符合契约。"""
+
+
+@dataclass(frozen=True)
+class VolumeIntroSource:
+    """一次「体数据就绪」的只读描述：几何 + 宿主抽样出的目标体素。
+
+    插件据此决定粒子从哪里出发、怎样运动；它拿不到整块强度数组，也不需要自己
+    换算场景坐标——``targets`` 已经是宿主场景里的世界坐标。
+
+    ``targets`` 与 ``weights`` 是宿主为本次入场独占准备的只读缓冲区：插件改不动
+    它们，也不必复制一份。``weights`` 是**显示位置**（0 = 色带暗端，1 = 亮端），
+    插件把它原样交回 :class:`VolumeIntroPoints` 的 ``scalars`` 时，粒子落在目标
+    体素上的颜色与体渲染一致。
+    """
+
+    plugin_id: str
+    source_token: str
+    page_id: str = ""
+    page_title: str = ""
+    full_shape: Tuple[int, int, int] = (0, 0, 0)
+    data_bounds: Tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+    shape: Tuple[int, int, int] = (0, 0, 0)
+    spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    targets: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.float32)
+    )
+    weights: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float32)
+    )
+    max_points: int = MAX_INTRO_POINTS
+
+    @property
+    def point_count(self) -> int:
+        return int(np.asarray(self.targets).shape[0])
+
+    @property
+    def extent(self) -> np.ndarray:
+        """数据体在场景里的边长（各轴两端体素中心之间的距离）。"""
+        counts = np.asarray(self.shape, dtype=np.float64)
+        return np.maximum(counts - 1.0, 0.0) * np.asarray(self.spacing, dtype=np.float64)
+
+    @property
+    def center(self) -> np.ndarray:
+        """数据体在场景里的中心。"""
+        return np.asarray(self.origin, dtype=np.float64) + 0.5 * self.extent
+
+    @property
+    def half_diagonal(self) -> float:
+        """数据体包围盒的半对角线长度；粒子出发的散开范围以它为基准。"""
+        return float(0.5 * np.linalg.norm(self.extent))
+
+
+@dataclass(frozen=True)
+class VolumeIntroPoints:
+    """插件交回的一帧叠加点集（纯数据，宿主负责渲染）。
+
+    ``positions`` 是场景世界坐标，形状 ``(N, 3)``；``scalars`` 是与点数等长的
+    显示位置（0~1），宿主按当前色带取色；``opacity`` 是整层不透明度；``size``
+    是相对体素边长的倍数；``shape`` 取 :data:`INTRO_SHAPES` 之一。
+    """
+
+    positions: np.ndarray
+    scalars: Optional[np.ndarray] = None
+    opacity: float = 1.0
+    size: float = 1.0
+    shape: str = INTRO_SHAPE_CUBE
+
+
+def _finite_intro_float(value) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def validate_volume_intro_points(
+    points, *, max_points: int = MAX_INTRO_POINTS
+) -> VolumeIntroPoints:
+    """校验并冻结插件交回的一帧；不合格时抛 :class:`VolumeIntroError`。
+
+    与分析曲线、派生结果同一套做法：宿主先验证再渲染，插件的异常输入只会让本次
+    入场结束，不会把非法数据送进 VTK。
+    """
+    if not isinstance(points, VolumeIntroPoints):
+        raise VolumeIntroError(
+            f"入场点集必须是 VolumeIntroPoints，收到 {type(points).__name__}。"
+        )
+    try:
+        positions = np.asarray(points.positions, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise VolumeIntroError(f"入场点集不是数值数组：{exc}") from exc
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise VolumeIntroError(f"入场点集形状 {positions.shape} 必须是 (N, 3)。")
+    count = int(positions.shape[0])
+    limit = int(max_points)
+    if count == 0:
+        raise VolumeIntroError("入场点集为空：至少需要一个点。")
+    if count > limit:
+        raise VolumeIntroError(f"入场点集有 {count} 个点，超过宿主上限 {limit}。")
+    if not np.all(np.isfinite(positions)):
+        raise VolumeIntroError("入场点集含非有限坐标。")
+
+    scalars = None
+    if points.scalars is not None:
+        try:
+            scalars = np.asarray(points.scalars, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise VolumeIntroError(f"入场标量不是数值数组：{exc}") from exc
+        if scalars.size != count:
+            raise VolumeIntroError(
+                f"入场标量长度 {scalars.size} 与点数 {count} 不一致。"
+            )
+        if not np.all(np.isfinite(scalars)):
+            raise VolumeIntroError("入场标量含非有限值。")
+        scalars = np.clip(scalars, 0.0, 1.0)
+
+    opacity = _finite_intro_float(points.opacity)
+    if opacity is None:
+        raise VolumeIntroError("入场不透明度必须是有限数值。")
+    size = _finite_intro_float(points.size)
+    if size is None:
+        raise VolumeIntroError("入场尺寸必须是有限数值。")
+    shape = str(points.shape or INTRO_SHAPE_CUBE)
+    if shape not in INTRO_SHAPES:
+        raise VolumeIntroError(
+            f"入场形状 {shape!r} 不受支持，可用：{'、'.join(INTRO_SHAPES)}。"
+        )
+    return VolumeIntroPoints(
+        positions=read_only_array(positions, dtype=np.float32),
+        scalars=None if scalars is None else read_only_array(scalars, dtype=np.float32),
+        opacity=float(min(1.0, max(0.0, opacity))),
+        size=float(min(MAX_INTRO_SIZE, max(MIN_INTRO_SIZE, size))),
+        shape=shape,
+    )
+
+
+class PluginHostV4(PluginHostV3):
+    """API 4 宿主：在 v3 之上增加体数据入场叠加层的重播入口。
+
+    入场由宿主在体数据就绪时主动发起（加载新数据后的第一次三维渲染），插件不能
+    自行开始；插件面板里的「重播」按钮通过这里请求宿主再播一次。
+    """
+
+    api_version = 4
+
+    @abc.abstractmethod
+    def replay_volume_intro(self) -> bool:
+        """对当前三维视图里的体数据重新播放一次入场叠加层。
+
+        当前不是三维视图、没有可渲染的体数据，或本插件没有声明入场能力时返回
+        False；返回 True 只表示宿主已开始播放，结果由宿主通知插件。
         """

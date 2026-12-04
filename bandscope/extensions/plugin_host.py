@@ -17,17 +17,24 @@
 """
 from __future__ import annotations
 
+import time
 import uuid
 import copy
+from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional
 
 import numpy as np
-from PyQt5.QtCore import QObject, pyqtSlot
+from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 
 from bandscope.extensions.analysis_host import AnalysisTaskRunner
 from bandscope.extensions.api import (
     ANALYSIS_ARRAY_ORDER,
     ANALYSIS_CAPABILITIES,
+    INTRO_CAPABILITIES,
+    MAX_INTRO_DURATION,
+    MAX_INTRO_POINTS,
+    MIN_INTRO_DURATION,
+    MIN_INTRO_POINTS,
     SOURCE_FILE,
     AnalysisInput2D,
     AnalysisResultError,
@@ -37,12 +44,21 @@ from bandscope.extensions.api import (
     PluginContext,
     PluginHostV2,
     PluginHostV3,
+    PluginHostV4,
+    VolumeIntroError,
+    VolumeIntroPoints,
+    VolumeIntroSource,
     align_multiplier_to_voxels,
     read_only_array,
     validate_analysis_curve,
+    validate_volume_intro_points,
 )
 from bandscope.extensions.derived_host import DerivedPageController
 from bandscope.extensions.plugin_manager import PluginManager
+from bandscope.extensions.volume_intro import (
+    intro_world_positions,
+    sample_intro_targets,
+)
 from bandscope.core.axis_units import resolve_axis_unit
 
 #: 每页插件参数在 ``spec.params`` 里的键。
@@ -55,14 +71,14 @@ EFFECT_CAUSE_LABEL = "plugin"
 ANALYSIS_PARAMS_KEY = "plugin_analysis"
 
 
-class _HostBridge(PluginHostV3):
+class _HostBridge(PluginHostV4):
     """交给插件的宿主句柄；只暴露协议允许的动作。
 
     每个插件拿到的句柄绑定自己的 ``plugin_id``：分析任务的排队与限制是按插件
     计的，句柄必须知道它在替谁提交。
     """
 
-    api_version = 3
+    api_version = 4
 
     def __init__(self, session: "PluginSession", plugin_id: str = ""):
         self._session = session
@@ -103,6 +119,10 @@ class _HostBridge(PluginHostV3):
     def update_current_derived_page(self, params) -> bool:
         return self._session.update_current_derived_page(self._plugin_id, params)
 
+    # -- v4 -------------------------------------------------------------
+    def replay_volume_intro(self) -> bool:
+        return self._session.replay_volume_intro(self._plugin_id)
+
 
 def _region_operation(region) -> str:
     """裁剪/擦除记录的操作类型；页面参数里存的是 ``CropSelection.to_dict()``。"""
@@ -139,12 +159,57 @@ class _AnalysisGateway(QObject):
         self._session.on_analysis_busy(plugin_id, reason)
 
 
+#: 入场帧循环的间隔（毫秒）。进度按真实流逝时间算，帧率波动不会改变总时长。
+INTRO_FRAME_INTERVAL_MS = 16
+
+#: 进度超过这个值后真实体素重新可见：粒子已经基本落位，再藏着体素会显得突兀。
+INTRO_REVEAL_PROGRESS = 0.88
+
+#: 播放结束后叠加层淡出、真实体素完全接管的时长（秒）。
+INTRO_SETTLE_SECONDS = 0.25
+
+#: 连续这么多帧画得比这个时间慢，就把立方体降级成点精灵（秒）。
+INTRO_SLOW_FRAME_SECONDS = 0.05
+INTRO_SLOW_FRAME_LIMIT = 3
+
+#: 宿主抽样目标体素的固定种子：同一份数据每次播放的目标完全一致。
+INTRO_SAMPLE_SEED = 20240607
+
+
+@dataclass
+class _IntroRun:
+    """一次入场播放的运行状态；只存在于宿主，插件拿不到。"""
+
+    plugin_id: str
+    instance: object
+    source: VolumeIntroSource
+    duration: float
+    started_at: float
+    scene_token: tuple
+    phase: str = "converge"
+    settle_started_at: float = 0.0
+    observer_tag: Optional[object] = None
+    last_points: Optional[VolumeIntroPoints] = None
+    slow_frames: int = 0
+    force_points: bool = False
+
+
 class PluginSession:
     """一个主窗口对应一个会话。"""
 
-    def __init__(self, window, *, manager: Optional[PluginManager] = None):
+    def __init__(
+        self,
+        window,
+        *,
+        manager: Optional[PluginManager] = None,
+        intro_overlay=None,
+    ):
         self.window = window
         self.manager = manager or PluginManager()
+        #: 入场叠加层；测试可以注入替身，默认在第一次播放时按当前 plotter 创建。
+        self._intro_overlay = intro_overlay
+        self._intro: Optional[_IntroRun] = None
+        self._intro_timer: Optional[QTimer] = None
         self.host = _HostBridge(self)
         self._hosts: Dict[str, _HostBridge] = {"": self.host}
         self._context = PluginContext()
@@ -172,6 +237,7 @@ class PluginSession:
 
     def shutdown(self) -> None:
         """实例释放只由 PluginManager 的统一入口执行，恰好一次。"""
+        self.cancel_volume_intro()
         self._cards.clear()
         self._analysis_cards.clear()
         self._settings_panels.clear()
@@ -299,6 +365,9 @@ class PluginSession:
 
     def notify_context(self, context: PluginContext) -> None:
         """把上下文交给每个插件；单个插件出错不影响其它插件与渲染。"""
+        if self._intro is not None and getattr(context, "view", "") != "3d":
+            # 离开三维视图：叠加层没有落点，立即结束并恢复体素可见性。
+            self.cancel_volume_intro()
         for record in self.manager.ready_plugins():
             try:
                 record.instance.on_context_changed(context)
@@ -490,6 +559,7 @@ class PluginSession:
 
     def reset_panel_state(self) -> None:
         """只重置插件面板参数，不取消已提交的分析、不作废派生缓存。"""
+        self.cancel_volume_intro()
         for record in self.manager.plugins():
             if record.instance is None:
                 continue
@@ -500,6 +570,8 @@ class PluginSession:
 
     def reset_for_new_data(self) -> None:
         """加载新的数据文件：清空与旧数据绑定的峰位，并作废进行中的分析。"""
+        # 旧数据上的入场动画不能带到新数据上。
+        self.cancel_volume_intro()
         # 先取消：正在跑的任务会在检查点退出，晚到的结果也会被数据代次核对丢弃。
         self._analysis_runner.cancel_all()
         # 派生结果按冻结来源重算，新数据下旧来源与缓存一律作废。
@@ -980,6 +1052,343 @@ class PluginSession:
 
     def _analysis_page(self):
         return getattr(self.window, "page_render", None)
+
+    # ------------------------------------------------------------------
+    # 能力 6：体数据入场叠加层（API 4）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def is_intro_plugin(record) -> bool:
+        """是否声明了入场叠加层能力。"""
+        manifest = getattr(record, "manifest", None)
+        capabilities = set(getattr(manifest, "capabilities", ()) or ())
+        return set(INTRO_CAPABILITIES).issubset(capabilities)
+
+    @property
+    def intro_active(self) -> bool:
+        """入场动画是否正在播放。"""
+        return self._intro is not None
+
+    def _intro_record(self, plugin_id: str = ""):
+        """本次入场的插件：指定了 ID 就必须是它，否则取第一个声明该能力的。"""
+        if plugin_id:
+            record = self.manager.record(str(plugin_id))
+            if record is not None and record.ready and self.is_intro_plugin(record):
+                return record
+            return None
+        for record in self.manager.ready_plugins():
+            if self.is_intro_plugin(record):
+                return record
+        return None
+
+    def _intro_page_spec(self):
+        try:
+            workspace = self.window.left_workspace
+            return workspace.current_spec() or workspace.home_spec()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _intro_scene_token(volume_session) -> tuple:
+        """场景指纹：体数据被重建或换帧后，入场必须结束，而不是继续对着旧目标画。"""
+        return (
+            int(getattr(volume_session, "rebuild_count", 0) or 0),
+            int(getattr(volume_session, "data_update_count", 0) or 0),
+        )
+
+    def begin_volume_intro(self, plugin_id: str = "") -> bool:
+        """体数据就绪后启动入场叠加层；返回是否真的开始播放。
+
+        几何、强度与显示映射都取自当前三维渲染会话，调用方只需要在体数据已经渲染
+        进场景之后调用（主窗口放在新数据第一次三维渲染之后）。任何一步失败都只让
+        这次入场不播放，不影响渲染。
+        """
+        self.cancel_volume_intro()
+        record = self._intro_record(plugin_id)
+        if record is None:
+            return False
+        volume_session = getattr(self.window, "volume_session", None)
+        if volume_session is None or not getattr(volume_session, "active", False):
+            return False
+        world_frame = getattr(volume_session, "world_frame", None)
+        domain = getattr(volume_session, "domain", None)
+        data = getattr(volume_session, "level_data", None)
+        level_info = getattr(volume_session, "level_info", None)
+        if world_frame is None or domain is None or data is None or not level_info:
+            return False
+        values = np.asarray(data)
+        if values.ndim != 3 or values.size == 0:
+            return False
+        try:
+            count = int(record.instance.volume_intro_point_count())
+            duration = float(record.instance.volume_intro_duration())
+        except Exception as exc:
+            self._failed[record.plugin_id] = f"入场参数读取失败：{type(exc).__name__}: {exc}"
+            return False
+        if count <= 0 or duration <= 0.0:
+            return False
+        count = max(MIN_INTRO_POINTS, min(MAX_INTRO_POINTS, count))
+        duration = max(MIN_INTRO_DURATION, min(MAX_INTRO_DURATION, duration))
+        origin, spacing = world_frame()
+        full_shape, data_bounds = domain()
+        try:
+            flat, weights = sample_intro_targets(
+                values, level_info, count=count, seed=INTRO_SAMPLE_SEED
+            )
+        except Exception as exc:
+            self._failed[record.plugin_id] = f"入场目标抽样失败：{type(exc).__name__}: {exc}"
+            return False
+        if flat.size == 0:
+            return False
+        targets = intro_world_positions(flat, values.shape, origin=origin, spacing=spacing)
+        spec = self._intro_page_spec()
+        source = VolumeIntroSource(
+            plugin_id=record.plugin_id,
+            source_token=uuid.uuid4().hex,
+            page_id=str(getattr(spec, "page_id", "") or ""),
+            page_title=str(getattr(spec, "title", "") or ""),
+            full_shape=tuple(int(size) for size in full_shape),
+            data_bounds=tuple(int(value) for value in data_bounds),
+            shape=tuple(int(size) for size in values.shape),
+            spacing=tuple(float(value) for value in spacing),
+            origin=tuple(float(value) for value in origin),
+            targets=read_only_array(targets, dtype=np.float32),
+            weights=read_only_array(weights, dtype=np.float32),
+            max_points=MAX_INTRO_POINTS,
+        )
+        overlay = self._ensure_intro_overlay(spacing)
+        if overlay is None:
+            return False
+        try:
+            record.instance.on_volume_intro_started(source)
+        except Exception as exc:
+            self._failed[record.plugin_id] = f"入场准备失败：{type(exc).__name__}: {exc}"
+            return False
+        run = _IntroRun(
+            plugin_id=record.plugin_id,
+            instance=record.instance,
+            source=source,
+            duration=duration,
+            started_at=time.perf_counter(),
+            scene_token=self._intro_scene_token(volume_session),
+        )
+        self._intro = run
+        self._set_volume_visible(False)
+        self._install_intro_observer(run)
+        self._start_intro_timer()
+        # 立刻画第一帧：否则这一轮渲染会先出现一帧既没有体素、也没有粒子的空场景。
+        try:
+            self._tick_volume_intro()
+        except Exception as exc:
+            print(f"Volume intro first frame failed: {exc}")
+        # 第一帧就失败（插件抛错、点集无效、画不出来）时入场已经收尾：如实报告没有在播放。
+        return self._intro is not None
+
+    def cancel_volume_intro(self) -> None:
+        """立即结束入场（如果正在播放），并恢复真实体素的可见性。"""
+        if self._intro is not None:
+            self._finish_volume_intro(completed=False)
+
+    def replay_volume_intro(self, plugin_id: str = "") -> bool:
+        """对当前三维视图里的体数据重新播放一次入场叠加层。"""
+        window = self.window
+        stack = getattr(window, "left_display_stack", None)
+        plotter = getattr(window, "plotter", None)
+        if stack is not None and plotter is not None:
+            try:
+                if stack.currentWidget() is not plotter:
+                    return False
+            except Exception:
+                pass
+        elif self._context.view != "3d":
+            return False
+        return self.begin_volume_intro(plugin_id)
+
+    def _ensure_intro_overlay(self, spacing):
+        if self._intro_overlay is not None:
+            return self._intro_overlay
+        plotter = getattr(self.window, "plotter", None)
+        if plotter is None:
+            return None
+        try:
+            from bandscope.rendering.volume_intro import VolumeIntroOverlay
+
+            sizes = [float(value) for value in spacing if float(value) > 0.0]
+            base = float(np.median(sizes)) if sizes else 1.0
+            self._intro_overlay = VolumeIntroOverlay(plotter, base_size=base)
+        except Exception as exc:
+            print(f"Volume intro overlay unavailable: {exc}")
+            return None
+        return self._intro_overlay
+
+    def _start_intro_timer(self) -> None:
+        timer = self._intro_timer
+        if timer is None:
+            timer = QTimer()
+            timer.setInterval(INTRO_FRAME_INTERVAL_MS)
+            timer.timeout.connect(self._tick_volume_intro)
+            self._intro_timer = timer
+        timer.start()
+
+    def _stop_intro_timer(self) -> None:
+        timer = self._intro_timer
+        if timer is not None:
+            timer.stop()
+
+    def _tick_volume_intro(self) -> None:
+        """一帧：按真实流逝时间算进度，向插件要点集，校验后画进场景。"""
+        run = self._intro
+        if run is None:
+            self._stop_intro_timer()
+            return
+        volume_session = getattr(self.window, "volume_session", None)
+        if (
+            volume_session is None
+            or not getattr(volume_session, "active", False)
+            or self._intro_scene_token(volume_session) != run.scene_token
+        ):
+            self._finish_volume_intro(completed=False)
+            return
+        now = time.perf_counter()
+        if run.phase == "settle":
+            self._set_volume_visible(True)
+            fade = 1.0 - (now - run.settle_started_at) / INTRO_SETTLE_SECONDS
+            if fade <= 0.0 or run.last_points is None:
+                self._finish_volume_intro(completed=True)
+                return
+            self._draw_intro_points(run, run.last_points, opacity_scale=fade)
+            return
+        progress = min(1.0, max(0.0, (now - run.started_at) / run.duration))
+        try:
+            points = run.instance.volume_intro_frame(run.source, progress)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"入场帧生成失败：{type(exc).__name__}: {exc}"
+            self._finish_volume_intro(completed=False)
+            return
+        if points is None:
+            self._finish_volume_intro(completed=False)
+            return
+        try:
+            points = validate_volume_intro_points(points, max_points=run.source.max_points)
+        except VolumeIntroError as exc:
+            self._failed[run.plugin_id] = f"入场点集无效：{exc}"
+            self._finish_volume_intro(completed=False)
+            return
+        run.last_points = points
+        self._set_volume_visible(progress >= INTRO_REVEAL_PROGRESS)
+        if not self._draw_intro_points(run, points, opacity_scale=1.0):
+            self._finish_volume_intro(completed=False)
+            return
+        if progress >= 1.0:
+            run.phase = "settle"
+            run.settle_started_at = now
+
+    def _draw_intro_points(self, run, points, *, opacity_scale: float) -> bool:
+        overlay = self._intro_overlay
+        volume_session = getattr(self.window, "volume_session", None)
+        level_info = getattr(volume_session, "level_info", None)
+        if overlay is None or not level_info:
+            return False
+        count = int(np.asarray(points.positions).shape[0])
+        scalars = points.scalars if points.scalars is not None else np.ones(count, dtype=np.float32)
+        try:
+            from bandscope.rendering.volume_intro import intro_rgba
+
+            rgba = intro_rgba(scalars, self._intro_colormap(), level_info)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"入场配色失败：{type(exc).__name__}: {exc}"
+            return False
+        shape = "point" if run.force_points else points.shape
+        started = time.perf_counter()
+        try:
+            overlay.show(
+                points.positions,
+                rgba,
+                opacity=float(points.opacity) * float(opacity_scale),
+                size=float(points.size),
+                shape=shape,
+                render=True,
+            )
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"入场绘制失败：{type(exc).__name__}: {exc}"
+            return False
+        elapsed = time.perf_counter() - started
+        if shape != "point":
+            # 立方体画不动了就降级成点精灵：后半段流畅比形状更重要。
+            run.slow_frames = run.slow_frames + 1 if elapsed > INTRO_SLOW_FRAME_SECONDS else 0
+            if run.slow_frames >= INTRO_SLOW_FRAME_LIMIT:
+                run.force_points = True
+        return True
+
+    def _intro_colormap(self):
+        getter = getattr(getattr(self.window, "page_render", None), "get_selected_cmap", None)
+        if getter is None:
+            return "magma"
+        try:
+            return getter() or "magma"
+        except Exception:
+            return "magma"
+
+    def _set_volume_visible(self, visible: bool) -> None:
+        volume_session = getattr(self.window, "volume_session", None)
+        volume = getattr(volume_session, "volume", None)
+        if volume is None:
+            return
+        try:
+            volume.SetVisibility(bool(visible))
+        except Exception:
+            pass
+
+    def _install_intro_observer(self, run) -> None:
+        """用户在三维视图里一交互就跳过入场：视角操作不该被动画挡住。"""
+        iren = getattr(getattr(self.window, "plotter", None), "iren", None)
+        if iren is None:
+            return
+        try:
+            run.observer_tag = iren.add_observer(
+                "StartInteractionEvent", self._on_intro_interaction
+            )
+        except Exception:
+            run.observer_tag = None
+
+    def _remove_intro_observer(self, run) -> None:
+        if run.observer_tag is None:
+            return
+        iren = getattr(getattr(self.window, "plotter", None), "iren", None)
+        if iren is None:
+            return
+        for name in ("remove_observer", "RemoveObserver"):
+            remover = getattr(iren, name, None)
+            if remover is None:
+                continue
+            try:
+                remover(run.observer_tag)
+                break
+            except Exception:
+                continue
+
+    def _on_intro_interaction(self, *_args) -> None:
+        self.cancel_volume_intro()
+
+    def _finish_volume_intro(self, *, completed: bool) -> None:
+        """收尾：停表、撤监听、清叠加层、恢复体素可见性，并通知插件一次。"""
+        run = self._intro
+        if run is None:
+            return
+        self._intro = None
+        self._stop_intro_timer()
+        self._remove_intro_observer(run)
+        overlay = self._intro_overlay
+        if overlay is not None:
+            try:
+                overlay.clear(render=True)
+            except Exception:
+                pass
+        self._set_volume_visible(True)
+        try:
+            run.instance.on_volume_intro_finished(run.source, completed=completed)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"入场收尾失败：{type(exc).__name__}: {exc}"
+
 
     # ------------------------------------------------------------------
     # 刷新

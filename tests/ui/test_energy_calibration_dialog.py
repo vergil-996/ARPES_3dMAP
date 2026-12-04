@@ -244,6 +244,29 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
             fallback.energy, (np.arange(self.raw.shape[2], dtype=np.float64) - 1.0) * 0.1
         )
 
+    def test_zero_only_signal_ignores_spacing_references_and_target(self):
+        dialog = self.dialog()
+        zero_applies = []
+        calibration_applies = []
+        dialog.zero_apply_requested.connect(lambda index: zero_applies.append(index))
+        dialog.apply_requested.connect(lambda *args: calibration_applies.append(args))
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+        dialog.set_second_index(dialog.reference_index)
+        dialog.spacing_input.setValue(7.0)
+
+        self.select_zero(dialog, 2.25)
+        self.assertTrue(dialog.apply_zero_button.isEnabled())
+        dialog.apply_zero_button.click()
+
+        self.assertEqual(len(zero_applies), 1)
+        self.assertAlmostEqual(zero_applies[0], 2.25, delta=0.04)
+        self.assertEqual(calibration_applies, [])
+        self.assertEqual(dialog.reference_index, dialog.second_index)
+        self.assertIn("保留当前定标比例", dialog.status_label.text())
+
+        dialog.clear_zero_button.click()
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
     def test_fractional_logical_indices_produce_uniform_readonly_axis_and_signal(self):
         dialog = self.dialog()
         applies = []
@@ -345,6 +368,7 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
         previous = theme.current_theme()
         dialog = self.dialog()
         self.assertIs(dialog.apply_button.parentWidget(), dialog.action_area)
+        self.assertIs(dialog.apply_zero_button.parentWidget(), dialog.action_area)
         self.assertIs(dialog.save_button.parentWidget(), dialog.action_area)
         try:
             for name in ("dark", "light"):
@@ -370,7 +394,7 @@ class EnergyCalibrationDialogTests(unittest.TestCase):
                     )
             dialog.resize(680, 620)
             self.app.processEvents()
-            for button in (dialog.apply_button, dialog.save_button):
+            for button in (dialog.apply_button, dialog.apply_zero_button, dialog.save_button):
                 origin = button.mapTo(dialog, QPoint(0, 0))
                 self.assertGreaterEqual(origin.x(), 0)
                 self.assertGreaterEqual(origin.y(), 0)

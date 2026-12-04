@@ -6,6 +6,7 @@ from unittest import mock
 
 import numpy as np
 from matplotlib.figure import Figure
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 from bandscope.app.path_slice_integration import PathSliceController
@@ -357,6 +358,22 @@ class PathSliceRotationCoexistenceTests(unittest.TestCase):
             artist.axes is self.window.ax_2d
             for artist in self.controller._draft_artists
         ))
+
+    def test_time_slider_refresh_preserves_cross_cursor_until_selection_exits(self):
+        window = self.window
+        self.controller.button.click()
+        self.assertEqual(window.canvas_2d.cursor().shape(), Qt.CrossCursor)
+
+        window.timeline_bar.slider_time.setValue(1)
+        window._render_active_page(RenderQuality.EXACT, RefreshCause.DATA_SOURCE)
+
+        self.assertEqual(self.controller.active_source_id, self.source.page_id)
+        self.assertTrue(self.controller.button.isChecked())
+        self.assertEqual(window.canvas_2d.cursor().shape(), Qt.CrossCursor)
+
+        self.controller.button.click()
+
+        self.assertEqual(window.canvas_2d.cursor().shape(), Qt.ArrowCursor)
 
     def test_rotation_preserves_path_nodes_and_crop_conflict_protection(self):
         window = self.window

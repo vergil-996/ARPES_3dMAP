@@ -588,6 +588,31 @@ def main():
             base, list(spec.params.get("crop_regions") or ()), rotation_angle=float(angle),
         )
 
+    def expected_box_union_sum(spec, angle=ANGLE):
+        """按页面当前全部交互盒框的并集，对每个扫描帧独立求和。"""
+        from bandscope.core.crop_model import capture_selection_geometry, selection_grid_mask
+
+        context = window.current_render_context
+        coords = context["coords"]
+        shape = tuple(int(np.asarray(coords[key]).size) for key in ("X", "Y", "E"))
+        mask = np.zeros(shape, dtype=bool)
+        captured = []
+        for _selection_id, selection in window.crop_controller.selections_for_page(spec.page_id):
+            if selection is None or selection.view != "3d":
+                continue
+            frozen = capture_selection_geometry(context, selection, rotation_angle=angle)
+            captured.append(frozen.to_dict())
+            mask |= selection_grid_mask(frozen, coords, shape, rotation_angle=angle)
+        bounds = _context_bounds(context)
+        local = mask[tuple(
+            slice(bounds[2 * axis], bounds[2 * axis + 1] + 1) for axis in range(3)
+        )]
+        expected = []
+        for t_index in range(int(window.core.raw_data.shape[3])):
+            data = np.asarray(reference_spatial(spec, t_index, angle)["data"])
+            expected.append(float(np.nansum(data[local], dtype=np.float64)))
+        return np.asarray(expected, dtype=np.float64), captured
+
     def create_axis_slice(parent_id, plane):
         activate(parent_id, "3d")
         close_selection_tools()
@@ -836,25 +861,30 @@ def main():
 
         attempted.add("slice_dos")
         activate(crop_spec.page_id, "3d")
-        parent_sum = float(np.sum(window.current_render_context["data"], dtype=np.float64))
         open_selection("crop")
         close_selection_tools(keep_selection=True)
+        # 3D 主页的切片积分按当前页全部交互盒框的并集逐帧求和；本页的盒框是
+        # EDC 步骤留下的内缩盒，期望值按该盒掩膜独立复算，不再等于整页求和。
+        expected_slice, captured_boxes = expected_box_union_sum(crop_spec)
         before = set(window.left_workspace.page_specs)
         click(window.canvas_tool_overlay.slice_dos_button, "切片内强度积分")
         slice_spec = wait_new_page(before, "slice_dos", "1d", "30° 裁剪来源切片内强度积分", 300)
         pages["slice_dos"] = slice_spec.page_id
         register_page("30° 裁剪来源切片积分", slice_spec, crop_spec.page_id, expected_angle=ANGLE)
         actual_slice = np.asarray(window.current_render_context["y_data"], dtype=np.float64)
-        record("切片积分覆盖全部扫描帧且首帧等于父页求和", (
+        frozen_boxes = (slice_spec.params.get("slice_source") or {}).get("selection_regions") or ()
+        record("切片积分覆盖全部扫描帧且逐帧等于当前盒框并集求和", (
             actual_slice.shape == (window.core.raw_data.shape[3],)
-            and np.isclose(actual_slice[0], parent_sum, rtol=2e-5, atol=2e-5)
+            and len(frozen_boxes) == len(captured_boxes)
+            and np.allclose(actual_slice, expected_slice, rtol=2e-5, atol=2e-5)
         ), {
             "frames": int(actual_slice.size),
-            "actual_first": float(actual_slice[0]),
-            "expected_first": parent_sum,
+            "boxes": len(captured_boxes),
+            "actual": [float(value) for value in actual_slice],
+            "expected": [float(value) for value in expected_slice],
         })
         capture("04-rotated-crop-slice-integral.png")
-        executed.append("30° 裁剪页通过框选次级按钮创建逐扫描帧切片内强度积分")
+        executed.append("30° 裁剪页通过框选次级按钮按当前盒框并集创建逐扫描帧切片内强度积分")
         required["slice_dos"] = True
 
         attempted.add("axis_slices")

@@ -13,8 +13,8 @@ from bandscope.core.axis_assignment import (
     numeric_coordinate_candidates,
     validate_assignment,
 )
-from bandscope.processing.energy_calibration import calibrate_energy_axis
-from bandscope.processing.momentum_calibration import calibrate_momentum_axes
+from bandscope.processing.energy_calibration import calibrate_energy_axis, set_energy_zero
+from bandscope.processing.momentum_calibration import calibrate_momentum_axes, set_momentum_zero
 
 
 class AnalyzerCore(QObject):
@@ -243,23 +243,36 @@ class AnalyzerCore(QObject):
             unit=unit,
             zero_point=zero_point,
         )
+        return self._copy_with_momentum_axes(
+            calibration.x,
+            calibration.y,
+            {"X": calibration.unit or None, "Y": calibration.unit or None},
+        )
+
+    def copy_with_momentum_zero(self, zero_point):
+        if self.source_array is None or self.axis_assignment is None:
+            raise ValueError("当前数据源没有可定标的原始数组。")
+        x, y = set_momentum_zero(self.coords["X"], self.coords["Y"], zero_point)
+        return self._copy_with_momentum_axes(x, y, self.coord_units)
+
+    def _copy_with_momentum_axes(self, x, y, units):
         candidate = AnalyzerCore()
         candidate.source_identity = self.source_identity
         updated = self.axis_assignment.clone()
         updated.manual = True
         updated.coord_keys["X"] = "kx"
         updated.coord_keys["Y"] = "ky"
-        updated.coord_units["X"] = calibration.unit or None
-        updated.coord_units["Y"] = calibration.unit or None
+        for role in ("X", "Y"):
+            updated.coord_units[role] = units.get(role) or None
         candidates = dict(self.coordinate_candidates)
-        candidates["kx"] = calibration.x
-        candidates["ky"] = calibration.y
+        candidates["kx"] = x
+        candidates["ky"] = y
         candidate_units = {
             role: dict(values)
             for role, values in self.coordinate_candidate_units.items()
         }
         for role, key in (("X", "kx"), ("Y", "ky")):
-            candidate_units.setdefault(role, {})[key] = calibration.unit or None
+            candidate_units.setdefault(role, {})[key] = units.get(role) or None
         candidate._apply_assignment(
             self.source_array,
             updated,
@@ -284,19 +297,28 @@ class AnalyzerCore(QObject):
             unit=unit,
             zero_index=zero_index,
         )
+        return self._copy_with_energy_axis(calibration.energy, calibration.unit or None)
+
+    def copy_with_energy_zero(self, zero_index):
+        if self.source_array is None or self.axis_assignment is None:
+            raise ValueError("当前数据源没有可定标的原始数组。")
+        energy = set_energy_zero(self.coords["E"], zero_index)
+        return self._copy_with_energy_axis(energy, self.coord_units.get("E"))
+
+    def _copy_with_energy_axis(self, energy, unit):
         candidate = AnalyzerCore()
         candidate.source_identity = self.source_identity
         updated = self.axis_assignment.clone()
         updated.manual = True
         updated.coord_keys["E"] = "E"
-        updated.coord_units["E"] = calibration.unit or None
+        updated.coord_units["E"] = unit
         candidates = dict(self.coordinate_candidates)
-        candidates["E"] = calibration.energy
+        candidates["E"] = energy
         candidate_units = {
             role: dict(values)
             for role, values in self.coordinate_candidate_units.items()
         }
-        candidate_units.setdefault("E", {})["E"] = calibration.unit or None
+        candidate_units.setdefault("E", {})["E"] = unit
         candidate._apply_assignment(
             self.source_array,
             updated,

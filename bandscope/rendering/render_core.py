@@ -1158,6 +1158,30 @@ class VolumeRenderSession:
     def active(self):
         return self.volume is not None and self.grid is not None
 
+    def world_frame(self):
+        """紧凑体素索引 → 场景坐标的换算：``(origin, spacing)``；未渲染时为 None。
+
+        掩膜路径把 ROI 起点写进 ``grid.origin``，非掩膜路径用非零 extent 表示同一个
+        起点；两条路径的世界坐标都是 ``origin + 索引 * spacing``。入场叠加层的
+        粒子必须落在同一套坐标上才能与体素重合。
+        """
+        grid = self.grid
+        if grid is None:
+            return None
+        spacing = tuple(float(value) for value in grid.spacing)
+        origin = tuple(
+            float(grid.origin[axis]) + int(grid.extent[2 * axis]) * spacing[axis]
+            for axis in range(3)
+        )
+        return origin, spacing
+
+    def domain(self):
+        """当前渲染的数据域：``(完整形状, data_bounds)``；未渲染时为 None。"""
+        if self._domain_signature is None:
+            return None
+        full_shape, bounds = self._domain_signature
+        return tuple(int(size) for size in full_shape), tuple(int(v) for v in bounds)
+
     def clear(self, *, render=False):
         try:
             self.plotter.remove_actor("main_vol", render=False)

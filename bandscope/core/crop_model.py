@@ -680,6 +680,37 @@ def apply_crop_regions(context, regions, *, rotation_angle=None):
     return result
 
 
+def selections_union_mask(context, selections, *, rotation_angle=None):
+    """Union of spatial selections on the current exact rotation grid.
+
+    Each selection contributes its own geometry, so overlapping boxes count
+    once instead of being intersected the way a replayed crop chain is.
+    Selections that do not match the context view or its plot axes add nothing.
+    """
+    context = prepare_context(context)
+    if context is None or context.get("view") not in {"3d", "2d"}:
+        return None
+    parsed = [
+        selection if isinstance(selection, CropSelection) else CropSelection.from_dict(selection)
+        for selection in selections
+    ]
+    fallback = next(
+        (selection.rotation_angle for selection in parsed if selection.rotation_angle is not None),
+        0.0,
+    )
+    angle = _current_rotation_angle(context, rotation_angle, fallback)
+    mask = np.zeros(np.asarray(context["data"]).shape, dtype=bool)
+    for selection in parsed:
+        if selection.view != context["view"]:
+            continue
+        if selection.view == "2d" and tuple(
+            context["plot_axes"][prefix + "_key"] for prefix in ("x", "y")
+        ) != tuple(selection.axes):
+            continue
+        mask |= _context_selection_mask(context, selection, angle)
+    return mask
+
+
 def export_cropped_context(context):
     """Numeric arrays only: never leak uncropped backing arrays into exports."""
     if context.get("crop_empty"):

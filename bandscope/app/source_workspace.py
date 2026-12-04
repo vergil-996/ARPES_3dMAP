@@ -107,6 +107,8 @@ class SourceWorkspaceMixin:
         self._source_switching = False
         #: 新数据首次 3D 渲染后再重置视角：加载途中还没有体积，reset_camera 会取错景。
         self._pending_default_camera = False
+        #: 新数据首次 3D 渲染后播放入场叠加层（插件能力）；由主窗口在渲染后取走。
+        self._pending_volume_intro = False
         #: 记录切源触发了几次页面激活 / 刷新，供验收脚本核对"只一次"。
         self._source_activation_count = 0
 
@@ -587,7 +589,24 @@ class SourceWorkspaceMixin:
             calibration.set_applied(True, "Kx / Ky 定标已应用。", core=self.core)
             return True
 
+        def zero_apply_requested(zero_point):
+            nonlocal applied
+            try:
+                candidate = self.core.copy_with_momentum_zero(zero_point)
+                if candidate.raw_data.shape != self.core.raw_data.shape:
+                    raise ValueError("零点标定后的数据维度发生变化。")
+                self._install_momentum_calibration(candidate)
+            except Exception as exc:  # Qt 槽不得让异常逃逸
+                calibration.set_applied(False, str(exc))
+                return False
+            applied = True
+            calibration.set_applied(
+                True, "Kx / Ky 零点已应用，原有定标比例保持不变。", core=self.core
+            )
+            return True
+
         calibration.apply_requested.connect(apply_requested)
+        calibration.zero_apply_requested.connect(zero_apply_requested)
         calibration.save_requested.connect(
             lambda: self._save_momentum_calibration(calibration)
         )
@@ -632,7 +651,24 @@ class SourceWorkspaceMixin:
             calibration.set_applied(True, "能量定标已应用。", core=self.core)
             return True
 
+        def zero_apply_requested(zero_index):
+            nonlocal applied
+            try:
+                candidate = self.core.copy_with_energy_zero(zero_index)
+                if candidate.raw_data.shape != self.core.raw_data.shape:
+                    raise ValueError("零点标定后的数据维度发生变化。")
+                self._install_energy_calibration(candidate)
+            except Exception as exc:  # Qt 槽不得让异常逃逸
+                calibration.set_applied(False, str(exc))
+                return False
+            applied = True
+            calibration.set_applied(
+                True, "能量零点已应用，原有定标比例保持不变。", core=self.core
+            )
+            return True
+
         calibration.apply_requested.connect(apply_requested)
+        calibration.zero_apply_requested.connect(zero_apply_requested)
         calibration.save_requested.connect(
             lambda: self._save_momentum_calibration(calibration)
         )
@@ -955,6 +991,8 @@ class SourceWorkspaceMixin:
         previous_id = self._begin_source_transaction()
         try:
             self._prepare_new_source_state(core, info, target_path)
+            # 只有真正加载文件才播放入场效果；轴重设与复现恢复不算“新数据”。
+            self._pending_volume_intro = True
             self._commit_source_transaction(
                 previous_id,
                 entry_kind=entry_kind,
@@ -963,6 +1001,8 @@ class SourceWorkspaceMixin:
                 reset_camera=True,
             )
         except Exception:
+            # 提交失败：入场标志不能留给旧数据，否则下一次三维渲染会对着旧数据播放。
+            self._pending_volume_intro = False
             self._abort_source_transaction(previous_id)
             raise
         return True
@@ -1158,6 +1198,7 @@ class SourceWorkspaceMixin:
         """最后一份数据关闭后回到未加载界面。"""
         self._source_pending_id = None
         self._pending_default_camera = False
+        self._pending_volume_intro = False
         self._reset_working_state()
         workspace = self.left_workspace
         if workspace.page_specs:

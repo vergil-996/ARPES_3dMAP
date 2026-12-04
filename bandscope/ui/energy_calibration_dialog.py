@@ -33,6 +33,7 @@ from bandscope.ui.momentum_calibration_dialog import CalibrationSliceSlider
 
 class EnergyCalibrationDialog(QDialog):
     apply_requested = pyqtSignal(float, float, float, str)
+    zero_apply_requested = pyqtSignal(float)
     save_requested = pyqtSignal()
 
     def __init__(self, core, *, plane="XZ", normal_index=0, scan_index=0, parent=None):
@@ -391,7 +392,7 @@ class EnergyCalibrationDialog(QDialog):
         zero_header.addWidget(self.clear_zero_button)
         layout.addLayout(zero_header)
         self.zero_hint_label = QLabel(
-            "点击“图上选线”后在图内单击目标能量位置；E0 生成后也可拖动。", panel
+            "点击“图上选线”后单击目标能量位置；「仅应用零点」只平移坐标，不改变当前定标比例。", panel
         )
         self.zero_hint_label.setWordWrap(True)
         self.zero_hint_label.setStyleSheet(theme.field_label_qss())
@@ -458,11 +459,16 @@ class EnergyCalibrationDialog(QDialog):
         self.apply_button = QPushButton("应用定标", area)
         self.apply_button.setAccessibleName("应用能量定标")
         self.apply_button.setToolTip("以 E1–E2 为目标间距、可选 E0 为零点重新生成均匀能量坐标")
+        self.apply_zero_button = QPushButton("仅应用零点", area)
+        self.apply_zero_button.setAccessibleName("仅应用能量零点")
+        self.apply_zero_button.setToolTip("只平移当前能量轴使 E0 为零，保留当前比例、采样间距与单位")
+        self.apply_zero_button.setEnabled(False)
         self.save_button = QPushButton("保存数据体…", area)
         self.save_button.setAccessibleName("保存能量定标数据体")
         self.save_button.setToolTip("应用成功后，导出包含完整强度与坐标元数据的 .mat 或 .npz")
         self.save_button.setEnabled(False)
         layout.addWidget(self.apply_button)
+        layout.addWidget(self.apply_zero_button)
         layout.addWidget(self.save_button)
         return area
 
@@ -476,6 +482,7 @@ class EnergyCalibrationDialog(QDialog):
         self.zero_button.toggled.connect(self._on_zero_mode_toggled)
         self.clear_zero_button.clicked.connect(self.clear_zero)
         self.apply_button.clicked.connect(self._request_apply)
+        self.apply_zero_button.clicked.connect(self._request_zero_apply)
         self.save_button.clicked.connect(self._request_save)
 
     def _apply_theme(self):
@@ -515,7 +522,8 @@ class EnergyCalibrationDialog(QDialog):
             f"border-top: 1px solid {theme.BORDER_HEX}; }}"
         )
         for button in (
-            self.zero_button, self.clear_zero_button, self.close_button, self.save_button
+            self.zero_button, self.clear_zero_button, self.apply_zero_button,
+            self.close_button, self.save_button,
         ):
             theme.style_push_button(button, "secondary")
         self.zero_button.setStyleSheet(
@@ -668,7 +676,7 @@ class EnergyCalibrationDialog(QDialog):
         self.zero_hint_label.setText(
             "正在选择 E0：在图内左键单击目标能量位置，再次点击按钮可取消。"
             if checked
-            else "点击“图上选线”后在图内单击目标能量位置；E0 生成后也可拖动。"
+            else "点击“图上选线”后单击目标能量位置；「仅应用零点」只平移坐标，不改变当前定标比例。"
         )
 
     def _set_line_index(self, name, value):
@@ -727,6 +735,7 @@ class EnergyCalibrationDialog(QDialog):
             f"E2  逻辑 {self._second_index:.3f} · {self._physical_energy(self._second_index):.6g} {energy_unit}".rstrip()
         )
         self.clear_zero_button.setEnabled(self._zero_index is not None)
+        self.apply_zero_button.setEnabled(self._zero_index is not None)
         if self._zero_index is None:
             self.zero_value_label.setText("E0  尚未选择（沿用 E1）")
         else:
@@ -825,7 +834,7 @@ class EnergyCalibrationDialog(QDialog):
         self._saved = False
         self.save_button.setEnabled(False)
         if was_applied:
-            self._set_status("设置已更改，请重新应用定标后再保存。")
+            self._set_status("设置已更改，请重新应用定标或零点后再保存。")
 
     def _request_apply(self):
         try:
@@ -841,6 +850,21 @@ class EnergyCalibrationDialog(QDialog):
             float(result.target_spacing),
             str(result.unit),
         )
+
+    def _request_zero_apply(self):
+        if self.zero_index is None:
+            self._set_status("请先选择 E0 零点线。", error=True)
+            return
+        from bandscope.processing.energy_calibration import set_energy_zero
+
+        try:
+            set_energy_zero(self.energy, self.zero_index)
+        except (TypeError, ValueError) as exc:
+            self._set_status(str(exc), error=True)
+            return
+        self._invalidate_application()
+        self._set_status("正在仅应用零点，保留当前定标比例…")
+        self.zero_apply_requested.emit(float(self.zero_index))
 
     def _request_save(self):
         if self.save_button.isEnabled():

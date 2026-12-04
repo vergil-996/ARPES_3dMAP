@@ -1,10 +1,10 @@
 ; BandScope per-user installer.
 ; Build examples:
-;   ISCC.exe /DAppVersion=1.23.3 /DBuildFlavor=CPU BandScope.iss
-;   ISCC.exe /DAppVersion=1.23.3 /DBuildFlavor=NVIDIA BandScope.iss
+;   ISCC.exe /DAppVersion=1.24.0 /DBuildFlavor=CPU BandScope.iss
+;   ISCC.exe /DAppVersion=1.24.0 /DBuildFlavor=NVIDIA BandScope.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.23.3"
+  #define AppVersion "1.24.0"
 #endif
 
 #ifndef BuildFlavor

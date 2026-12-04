@@ -68,7 +68,8 @@ from bandscope.app.blender_recipe_integration import BlenderRecipeMixin
 from bandscope.app.view_recipe_integration import ViewRecipeMixin
 from bandscope.core.crop_model import (
     CropSelection, apply_crop_regions, capture_selection_geometry,
-    export_cropped_context, selection_grid_mask, waterfall_offsets,
+    export_cropped_context, selection_grid_mask, selections_union_mask,
+    waterfall_offsets,
 )
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.axis_interval import AxisInterval, AxisSpace, nearest_index
@@ -2094,6 +2095,22 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             )
             return context, None
         return context, multiplier
+
+    def _maybe_start_volume_intro(self):
+        """新数据首次三维渲染后启动入场叠加层；这是插件能力，失败不影响渲染。
+
+        标志由数据源层在真正加载文件时置位，这里取走即清：同一次加载只播放一次，
+        后续的普通刷新不会重播。
+        """
+        if not self.__dict__.pop("_pending_volume_intro", False):
+            return
+        session = self._plugin_session()
+        if session is None:
+            return
+        try:
+            session.begin_volume_intro()
+        except Exception as exc:
+            print(f"Volume intro unavailable: {exc}")
 
     def bind_all_events(self):
         self.crop_controller.apply_requested.connect(self.on_cut)
@@ -5260,6 +5277,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             )
 
         source_page = source.get("source_page")
+        boxes = source.get("selection_regions") or ()
         if isinstance(source_page, dict):
             regions = source_page.get("params", {}).get("crop_regions") or ()
             has_erasure = any(region.get("operation") == "erase" for region in regions)
@@ -5274,10 +5292,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 )
                 if context is None or context.get("crop_empty"):
                     intensities.append(np.nan)
-                elif has_erasure:
-                    intensities.append(np.nansum(context["data"], dtype=np.float64))
                 else:
-                    intensities.append(np.sum(context["data"], dtype=np.float64))
+                    intensities.append(
+                        self._slice_dos_frame_sum(context, boxes, has_erasure=has_erasure)
+                    )
             return np.asarray(intensities)
 
         # Rebuild the frozen spatial source for each delay, then replay the
@@ -5307,12 +5325,24 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             context = apply_crop_regions(context, regions)
             if context.get("crop_empty"):
                 intensities.append(np.nan)
-            elif has_erasure:
-                # Erased samples are NaNs and contribute no intensity.
-                intensities.append(np.nansum(context["data"], dtype=np.float64))
             else:
-                intensities.append(np.sum(context["data"], dtype=np.float64))
+                # Erased samples are NaNs and contribute no intensity.
+                intensities.append(
+                    self._slice_dos_frame_sum(context, boxes, has_erasure=has_erasure)
+                )
         return np.asarray(intensities)
+
+    @staticmethod
+    def _slice_dos_frame_sum(context, boxes, *, has_erasure=False):
+        """一帧的积分强度；有盒框时只累加各盒框的并集，重叠处只算一次。"""
+        if boxes:
+            mask = selections_union_mask(context, boxes)
+            if mask is None or not np.any(mask):
+                return np.nan
+            data = np.asarray(context["data"])[mask]
+        else:
+            data = context["data"]
+        return np.nansum(data, dtype=np.float64) if has_erasure else np.sum(data, dtype=np.float64)
 
     def _build_axis_source_spec_from_params(self, params, *, page_id="axis_source", title="axis_source"):
         axis_index = int(params.get("axis_index", -1))
@@ -7326,7 +7356,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._seed_control_state_for_spec(spec)
         return spec
 
-    def _build_slice_dos_spec(self):
+    def _build_slice_dos_spec(self, *, use_selections=False):
         current = self.left_workspace.current_spec()
         if current is None or current.page_kind == "control_panel":
             current = self._current_visual_spec()
@@ -7379,7 +7409,15 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                         base, regions,
                         rotation_angle=float(base.get("rotation_angle", self.rotation_angle) or 0.0),
                     )
-                if context.get("view") == "2d" or regions:
+                volume_boxes = bool(
+                    use_selections and current.page_kind == "home"
+                    and context is not None and context.get("view") == "3d"
+                )
+                boxes = self._live_selection_regions(current, context) if volume_boxes else []
+                if volume_boxes:
+                    # 先在当前页上验证几何，避免建页后才在逐帧计算里报错。
+                    selections_union_mask(context, boxes)
+                if context.get("view") == "2d" or regions or volume_boxes:
                     if context.get("crop_empty"):
                         self._show_message("无法积分", "当前裁剪范围内没有有效数据。", QMessageBox.Warning)
                         return None
@@ -7402,19 +7440,22 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                             "x_low": 0, "x_up": len(base["coords"][axes[0]]) - 1,
                             "y_low": 0, "y_up": len(base["coords"][axes[1]]) - 1,
                         }
+                    slice_source = {
+                        "context": template,
+                        "crop_regions": regions,
+                        "source_page": self._freeze_derived_source(
+                            current, regions=regions
+                        ),
+                    }
+                    if volume_boxes:
+                        slice_source["selection_regions"] = boxes
                     spec = AnalysisPageSpec(
                         page_id=self._make_page_id(),
                         title=f"切片内强度积分 - {current.title}",
                         page_kind="slice_dos", source_module="data_process",
                         source_page_id=current.page_id,
                         data_scope_id=current.data_scope_id,
-                        params={"slice_source": {
-                            "context": template,
-                            "crop_regions": regions,
-                            "source_page": self._freeze_derived_source(
-                                current, regions=regions
-                            ),
-                        }},
+                        params={"slice_source": slice_source},
                     )
                     self._seed_control_state_for_spec(spec)
                     return spec
@@ -7442,6 +7483,29 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._seed_control_state_for_spec(spec)
         return spec
 
+    def _live_selection_regions(self, spec, context):
+        """把页面上的全部交互盒框冻结成并集积分的纳入范围。"""
+        controller = self.__dict__.get("crop_controller")
+        if controller is None or context is None:
+            return []
+        controller.commit_edits()
+        angle = float(context.get(
+            "rotation_angle", self._rotation_angle_for_spec(spec)
+        ) or 0.0)
+        regions = []
+        for _selection_id, selection in controller.selections_for_page(spec.page_id):
+            if selection is None or selection.view != "3d":
+                continue
+            # 盒框在积分里一律按纳入范围处理，与当前裁剪/裁空模式无关。
+            inclusion = CropSelection(
+                selection.view, selection.axes, selection.bounds, selection.e_flip,
+                "crop", selection.rotation_angle, selection.logical_bounds,
+            )
+            regions.append(capture_selection_geometry(
+                context, inclusion, rotation_angle=angle
+            ).to_dict())
+        return regions
+
     def _create_slice_dos_result_from_selections(self):
         current = self.left_workspace.current_spec()
         if current is None or current.page_kind == "control_panel":
@@ -7460,7 +7524,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 QMessageBox.Warning,
             )
             return None
-        spec = self._build_slice_dos_spec()
+        try:
+            spec = self._build_slice_dos_spec(use_selections=True)
+        except ValueError as exc:
+            self._show_message("无法积分", str(exc), QMessageBox.Warning)
+            return None
         if spec is None:
             return None
         spec.title = self._make_unique_page_title(spec.title)
@@ -8019,16 +8087,6 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return -1
         return None
 
-    def _integration_home_has_clip_range(self, spec):
-        clip_ranges = (getattr(spec, "params", {}) or {}).get("clip_ranges")
-        if clip_ranges is None:
-            return False
-        try:
-            values = np.asarray(clip_ranges, dtype=float)
-        except (TypeError, ValueError):
-            return False
-        return values.size == 6 and bool(np.all(np.isfinite(values)))
-
     def _integration_action_available(self, action_key, spec):
         if spec is None:
             return False
@@ -8041,16 +8099,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 return False
             if integral_kind:
                 return axis_index is not None
-            if kind != "home":
-                return False
-            return (
-                self._integration_home_slice_axis(spec) in (0, 1, 2)
-                or self._integration_home_has_clip_range(spec)
-                or any(
-                    isinstance(region, dict) and region.get("view") == "3d"
-                    for region in (getattr(spec, "params", {}) or {}).get("crop_regions") or ()
-                )
-            )
+            # 3D 主页上的交互盒框本身就是积分范围：只要来源带扫描轴就可用，
+            # 具体范围在建页时按当前页的全部盒框冻结。
+            return kind == "home"
         if action_key == "builtin:energy_dos":
             return kind == "home" or (integral_kind and axis_index in (0, 1))
         if action_key == "builtin:second_derivative":
@@ -8681,6 +8732,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             if self.__dict__.pop("_pending_default_camera", False):
                 # 新数据第一次出现体积后再取景：此时包围盒已就绪，默认视角才正确。
                 self._reset_3d_camera_to_default()
+            # 取景落定之后再播放入场：粒子出发的散开范围比数据体大，不能参与取景。
+            self._maybe_start_volume_intro()
             self._capture_3d_camera_position()
             self._rendered_rotation_angle = float(self.rotation_angle)
             if (self.__dict__.get("_box_interacting", False)

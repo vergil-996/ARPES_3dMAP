@@ -60,6 +60,23 @@ def _target_spacing(value):
     return target
 
 
+def set_energy_zero(energy, zero_index):
+    """Translate an existing energy axis without changing scale or spacing."""
+    axis = _coordinate_axis(energy)
+    zero = _logical_index(zero_index, "zero_index")
+    if not 0.0 <= zero <= axis.size - 1:
+        raise ValueError("zero_index is outside the energy axis.")
+    physical_zero = float(np.interp(
+        zero, np.arange(axis.size, dtype=np.float64), axis
+    ))
+    with np.errstate(over="ignore", invalid="ignore"):
+        shifted = axis - physical_zero
+    if not np.isfinite(shifted).all():
+        raise ValueError("Zero-shifted energy coordinates must be finite.")
+    shifted.setflags(write=False)
+    return shifted
+
+
 def calibrate_energy_axis(
     energy,
     reference_index,

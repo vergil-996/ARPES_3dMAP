@@ -139,6 +139,7 @@ class CalibrationSliceSlider(DualRangeSlider):
 
 class MomentumCalibrationDialog(QDialog):
     apply_requested = pyqtSignal(tuple, tuple, float, str)
+    zero_apply_requested = pyqtSignal(tuple)
     save_requested = pyqtSignal()
 
     def __init__(self, core, *, energy_index=0, scan_index=0, parent=None):
@@ -389,7 +390,7 @@ class MomentumCalibrationDialog(QDialog):
         zero_header.addWidget(self.clear_zero_button)
         layout.addLayout(zero_header)
         self.zero_hint_label = QLabel(
-            "点击“图上选点”后在切片中单击 K0；未选择时保留当前坐标零点。", panel
+            "点击“图上选点”后在切片中单击 K0；「仅应用零点」只平移坐标，不改变当前定标比例。", panel
         )
         self.zero_hint_label.setWordWrap(True)
         self.zero_hint_label.setStyleSheet(theme.field_label_qss())
@@ -447,11 +448,16 @@ class MomentumCalibrationDialog(QDialog):
         self.apply_button = QPushButton("应用定标", area)
         self.apply_button.setAccessibleName("应用两点动量定标")
         self.apply_button.setToolTip("将两点间距设为实际值，统一缩放 Kx 与 Ky，并以可选 K0 为零点")
+        self.apply_zero_button = QPushButton("仅应用零点", area)
+        self.apply_zero_button.setAccessibleName("仅应用动量零点")
+        self.apply_zero_button.setToolTip("只平移 Kx、Ky 使 K0 为零，保留当前比例、采样间距与单位")
+        self.apply_zero_button.setEnabled(False)
         self.save_button = QPushButton("保存数据体…", area)
         self.save_button.setAccessibleName("保存定标数据体")
         self.save_button.setToolTip("应用成功后，导出包含完整强度与坐标元数据的 .mat 或 .npz")
         self.save_button.setEnabled(False)
         layout.addWidget(self.apply_button)
+        layout.addWidget(self.apply_zero_button)
         layout.addWidget(self.save_button)
         return area
 
@@ -465,6 +471,7 @@ class MomentumCalibrationDialog(QDialog):
         self.zero_button.toggled.connect(self._on_zero_mode_toggled)
         self.clear_zero_button.clicked.connect(self.clear_zero)
         self.apply_button.clicked.connect(self._request_apply)
+        self.apply_zero_button.clicked.connect(self._request_zero_apply)
         self.save_button.clicked.connect(self._request_save)
 
     def _apply_theme(self):
@@ -498,7 +505,7 @@ class MomentumCalibrationDialog(QDialog):
         )
         for button in (
             self.undo_button, self.clear_button, self.zero_button,
-            self.clear_zero_button, self.close_button, self.save_button,
+            self.clear_zero_button, self.apply_zero_button, self.close_button, self.save_button,
         ):
             theme.style_push_button(button, "secondary")
         self.zero_button.setStyleSheet(
@@ -610,6 +617,7 @@ class MomentumCalibrationDialog(QDialog):
     def _refresh_zero(self):
         self._invalidate_application()
         self.clear_zero_button.setEnabled(self._zero_point is not None)
+        self.apply_zero_button.setEnabled(self._zero_point is not None)
         if self._zero_point is None:
             self.zero_value_label.setText("K0  尚未选择（保留当前零点）")
         else:
@@ -779,7 +787,7 @@ class MomentumCalibrationDialog(QDialog):
         self._saved = False
         self.save_button.setEnabled(False)
         if was_applied:
-            self._set_status("设置已更改，请重新应用定标后再保存。")
+            self._set_status("设置已更改，请重新应用定标或零点后再保存。")
 
     def _request_apply(self):
         try:
@@ -795,6 +803,21 @@ class MomentumCalibrationDialog(QDialog):
             float(result.target_distance),
             str(result.unit),
         )
+
+    def _request_zero_apply(self):
+        if self.zero_point is None:
+            self._set_status("请先在 XY 切片上选择 K0。", error=True)
+            return
+        from bandscope.processing.momentum_calibration import set_momentum_zero
+
+        try:
+            set_momentum_zero(self.x, self.y, self.zero_point)
+        except (TypeError, ValueError) as exc:
+            self._set_status(str(exc), error=True)
+            return
+        self._invalidate_application()
+        self._set_status("正在仅应用零点，保留当前定标比例…")
+        self.zero_apply_requested.emit(tuple(float(value) for value in self.zero_point))
 
     def _request_save(self):
         if self.save_button.isEnabled():

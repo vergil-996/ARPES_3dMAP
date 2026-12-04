@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PyQt5.QtWidgets import QApplication, QPushButton
+from scipy.ndimage import rotate as scipy_rotate
 
 from bandscope.app.refactored_app import My3DAnalyzer
 from bandscope.core.analyzer_core import AnalyzerCore
@@ -32,6 +33,13 @@ COORDS = {
 
 def clone_coords():
     return {key: np.array(values, copy=True) for key, values in COORDS.items()}
+
+
+def rotate_frame(frame, angle):
+    return scipy_rotate(
+        np.asarray(frame, dtype=np.float32), float(angle), axes=(0, 1),
+        reshape=False, order=1, mode="constant", cval=0.0, prefilter=True,
+    )
 
 
 def time_interval():
@@ -284,11 +292,11 @@ class SelectionToolButtonStateTests(unittest.TestCase):
         self.assertFalse(self.edc_button.isEnabled())
         self.assertFalse(self.slice_button.isEnabled())
 
-    def test_slice_dos_requires_a_dynamic_legal_source(self):
+    def test_slice_dos_is_enabled_for_any_home_page_with_a_scan_axis(self):
         self.spec = page_spec("home", "主页", "home")
         self.analyzer._update_export_button_states()
         self.assertTrue(self.edc_button.isEnabled())
-        self.assertFalse(self.slice_button.isEnabled())
+        self.assertTrue(self.slice_button.isEnabled())
 
         self.spec = page_spec(
             "xy",
@@ -302,6 +310,166 @@ class SelectionToolButtonStateTests(unittest.TestCase):
         self.analyzer._update_export_button_states()
         self.assertFalse(self.slice_button.isEnabled())
         self.assertTrue(self.edc_button.isEnabled())
+
+    def test_slice_dos_needs_more_than_one_scan_frame(self):
+        self.analyzer.core.raw_data = RAW[..., :1]
+        self.analyzer._update_export_button_states()
+        self.assertFalse(self.slice_button.isEnabled())
+        self.assertTrue(self.edc_button.isEnabled())
+
+
+class VolumeSelectionSliceDosWindowTests(unittest.TestCase):
+    """3D 主页：框选次级按钮按当前页全部交互盒框的并集逐帧积分。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _load(self, folder, seed=21):
+        path = Path(folder) / "synthetic.npz"
+        data = synthetic_npz(path, seed=seed)
+        window = control_window()
+        self.addCleanup(window.close)
+        self.assertTrue(window.load_data(str(path)))
+        identity = window.core.source_identity
+        if identity is not None and identity.future is not None:
+            identity.future.result(timeout=30)
+        return window, data
+
+    @staticmethod
+    def _box(window, region):
+        coords = window.core.coords
+        bounds = []
+        for axis, key in enumerate(("X", "Y", "E")):
+            values = (
+                float(coords[key][region[2 * axis]]),
+                float(coords[key][region[2 * axis + 1]]),
+            )
+            bounds.extend((min(values), max(values)))
+        return CropSelection("3d", ("X", "Y", "E"), tuple(bounds))
+
+    def _replace_boxes(self, window, regions):
+        controller = window.crop_controller
+        page_id = window.left_workspace.current_spec().page_id
+        for selection_id, _selection in list(controller.selections_for_page(page_id)):
+            controller.remove_selection(selection_id)
+        for region in regions:
+            selection_id = controller.add_selection()
+            self.assertIsNotNone(selection_id)
+            controller.update_selection(selection_id, self._box(window, region))
+
+    def _create(self, window, regions):
+        home = window.left_workspace.current_spec()
+        self.assertEqual(home.page_kind, "home")
+        # 用宿主自己的激活入口绑定当前页上下文；不打开框选模式，避免无头环境
+        # 创建真实 VTK 交互盒。
+        context = window._compute_render_context(home)
+        self.assertEqual(context.get("view"), "3d")
+        window._activate_crop_context(home, context)
+        self.assertEqual(window.crop_controller.page_id, home.page_id)
+        self._replace_boxes(window, regions)
+        window._update_export_button_states()
+        self.assertTrue(window.canvas_tool_overlay.slice_dos_button.isEnabled())
+        window.canvas_tool_overlay.slice_dos_button.click()
+        created = window.left_workspace.current_spec()
+        self.assertEqual(created.page_kind, "slice_dos")
+        self.assertEqual(created.source_page_id, home.page_id)
+        return created
+
+    @staticmethod
+    def _union_mask(shape, regions):
+        mask = np.zeros(shape, dtype=bool)
+        for region in regions:
+            mask[
+                region[0]:region[1] + 1,
+                region[2]:region[3] + 1,
+                region[4]:region[5] + 1,
+            ] = True
+        return mask
+
+    def _assert_curve(self, window, created, data, regions):
+        mask = self._union_mask(data.shape[:3], regions)
+        np.testing.assert_allclose(
+            window._compute_slice_dos_for_spec(created, data, window.core.coords),
+            data[mask].sum(axis=0, dtype=np.float64),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+    def test_two_disjoint_boxes_integrate_their_union_per_delay(self):
+        with TemporaryDirectory() as tmp:
+            window, data = self._load(tmp)
+            regions = [(0, 2, 0, 2, 0, 7), (3, 5, 3, 6, 1, 4)]
+            created = self._create(window, regions)
+            boxes = created.params["slice_source"]["selection_regions"]
+            self.assertEqual(len(boxes), 2)
+            for region, box in zip(regions, boxes):
+                self.assertEqual(tuple(box["logical_bounds"]), region)
+                self.assertEqual(box["operation"], "crop")
+            self._assert_curve(window, created, data, regions)
+
+    def test_overlapping_boxes_are_counted_once(self):
+        with TemporaryDirectory() as tmp:
+            window, data = self._load(tmp, seed=33)
+            regions = [(0, 3, 0, 3, 0, 7), (2, 5, 2, 5, 0, 7)]
+            created = self._create(window, regions)
+            self._assert_curve(window, created, data, regions)
+            actual = window._compute_slice_dos_for_spec(
+                created, data, window.core.coords
+            )
+            both = sum(
+                data[
+                    region[0]:region[1] + 1,
+                    region[2]:region[3] + 1,
+                    region[4]:region[5] + 1,
+                    :,
+                ].sum(axis=(0, 1, 2), dtype=np.float64)
+                for region in regions
+            )
+            self.assertFalse(np.allclose(actual, both, rtol=1e-6, atol=1e-6))
+
+    def test_single_box_limits_the_integral_to_that_box(self):
+        with TemporaryDirectory() as tmp:
+            window, data = self._load(tmp, seed=44)
+            regions = [(1, 3, 2, 4, 0, 5)]
+            created = self._create(window, regions)
+            self.assertEqual(len(created.params["slice_source"]["selection_regions"]), 1)
+            self._assert_curve(window, created, data, regions)
+
+    def test_rotated_boxes_integrate_on_the_creation_grid(self):
+        with TemporaryDirectory() as tmp:
+            window, data = self._load(tmp, seed=66)
+            window.rotation_angle = 30.0
+            regions = [(1, 3, 2, 4, 0, 5), (3, 5, 0, 1, 2, 6)]
+            created = self._create(window, regions)
+            boxes = created.params["slice_source"]["selection_regions"]
+            self.assertEqual(len(boxes), 2)
+            for region, box in zip(regions, boxes):
+                self.assertAlmostEqual(float(box["rotation_angle"]), 30.0)
+                self.assertEqual(tuple(box["logical_bounds"]), region)
+            mask = self._union_mask(data.shape[:3], regions)
+            expected = [
+                float(rotate_frame(data[..., frame], 30.0)[mask].sum(dtype=np.float64))
+                for frame in range(data.shape[3])
+            ]
+            np.testing.assert_allclose(
+                window._compute_slice_dos_for_spec(created, data, window.core.coords),
+                np.asarray(expected),
+                rtol=1e-5,
+                atol=1e-4,
+            )
+
+    def test_without_boxes_the_whole_volume_is_integrated(self):
+        with TemporaryDirectory() as tmp:
+            window, data = self._load(tmp, seed=55)
+            created = self._create(window, [])
+            self.assertEqual(created.params["slice_source"]["selection_regions"], [])
+            np.testing.assert_allclose(
+                window._compute_slice_dos_for_spec(created, data, window.core.coords),
+                data.sum(axis=(0, 1, 2), dtype=np.float64),
+                rtol=1e-6,
+                atol=1e-6,
+            )
 
 
 if __name__ == "__main__":

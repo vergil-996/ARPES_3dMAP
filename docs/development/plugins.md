@@ -9,6 +9,7 @@ from bandscope.extensions.api import (
     Plugin, PluginContext, PluginHost,        # API 1：上下文、刷新、提示
     PluginHostV2, AnalysisInput2D, AnalysisCurve1D,  # API 2：分析任务
     PluginHostV3, DerivedInput2D, DerivedWaterfallResult, IntegrationAction,  # API 3：派生结果
+    PluginHostV4, VolumeIntroSource, VolumeIntroPoints,  # API 4：体数据入场叠加层
 )
 from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwitch
 ```
@@ -19,7 +20,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 
 ## 版本与兼容声明
 
-- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。
+- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 4}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。
 - `requires_app` 是裸版本（如 `1.12.2`）时按精确版本匹配，旧清单原样解释、不自动放宽；带运算符时按 [PEP 440 范围](https://packaging.pypa.io/en/stable/specifiers.html)解析，例如 `>=1.9.0,<2.0.0`。范围写法只有 1.12.2 起的主程序能解析：更早的主程序仍按精确匹配比较，看到范围声明会直接判为不兼容，因此放宽范围要配合新版主程序发布。
 - `capabilities` 里每一项都必须由宿主支持，缺一不可：
 
@@ -32,6 +33,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 | `integration_action` | 向视图右键的「处理分析」子菜单注册动作（API 3） |
 | `derived_result` | 基于宿主冻结的空间来源与逐页时间区间做派生计算（API 3） |
 | `plugin_settings` | 在插件管理里提供设置界面与默认值（API 3） |
+| `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层（API 4） |
 
 安装、启动加载、构建脚本、官方目录筛选与主程序升级评估共用同一套判定函数（`bandscope.extensions.compat`），同一份声明到哪儿都是同一个结论和同一句原因。构建脚本会在打包前用当前宿主核对一遍：不通过就不出包。
 
@@ -114,12 +116,50 @@ class Plugin(Plugin):
 - `host.defaults()` / `host.set_defaults(values)` 读写按插件 ID 保存的「新建默认值」，与逐页参数分离，保存立即对之后新建的页面生效；`host.current_derived_page()` / `host.update_current_derived_page(params)` 供插件查询与更新当前派生页。
 - 插件不直接创建页面、不绘图、不导出：结果页由宿主登记，绘图、裁剪、出版与数值导出都由宿主按自己的路径产生。
 
+### 体数据入场叠加层（API 4）
+
+最小能力范围固定为「宿主在体数据就绪后发起一次入场 → 插件按进度交回纯数据点集 → 宿主校验、绘制并与真实体素衔接」：
+
+```python
+class Plugin(Plugin):
+    def volume_intro_point_count(self) -> int:      # 0 表示不参与；宿主按 256~60000 裁剪
+        return 20000
+
+    def volume_intro_duration(self) -> float:       # 秒；宿主按 0.2~10 裁剪
+        return 2.2
+
+    def on_volume_intro_started(self, source: VolumeIntroSource) -> None:
+        ...                                          # 准备粒子常量；失败只让这次不播放
+
+    def volume_intro_frame(self, source, progress):  # 纯函数：同一进度得到同一帧
+        return VolumeIntroPoints(positions=..., scalars=..., opacity=1.0, size=1.0, shape="cube")
+
+    def on_volume_intro_finished(self, source, *, completed: bool) -> None:
+        ...                                          # completed 为假表示被跳过、取消或出错
+
+# 面板里：
+started = host.replay_volume_intro()                 # 对当前三维视图里的数据体再播一次
+```
+
+约定：
+
+- 入场由宿主发起（加载新数据后的第一次三维渲染），插件不能自行开始；面板里的「重播」通过 `PluginHostV4.replay_volume_intro()` 请求宿主。返回 False 只表示这次没有开始播放：不是三维视图、没有可渲染的体数据、插件未声明该能力，或第一帧就失败。
+- `VolumeIntroSource` 给出数据体几何（`shape` / `spacing` / `origin` / `extent` / `center` / `half_diagonal`）、页面标识，以及宿主抽样出的只读 `targets`（场景世界坐标）与 `weights`（显示位置 0~1）。插件拿不到整块强度数组，也不必自己换算场景坐标。
+- `targets` 与 `weights` 是宿主为本次入场独占准备的只读缓冲区，插件改不动；把 `weights` 原样作为 `scalars` 交回时，粒子落在目标体素上的颜色与体渲染一致。
+- `VolumeIntroPoints` 只含数据：位置 `(N, 3)`、与点数等长的显示位置标量、整层不透明度、相对体素边长的尺寸倍数与形状（`cube` / `point`）。宿主先校验再渲染：形状不对、含非有限值、点数超过 `max_points` 都会抛 `VolumeIntroError`，本次入场随即结束。
+- 插件不碰 VTK、不读主窗口私有字段、不改原始强度：真实体素的显隐、配色、淡入淡出与叠加层 actor 的生命周期都在宿主。
+- 入场期间宿主隐藏真实体素，进度 ≥ 0.88 时重新可见，结束后在 0.25 秒内淡出叠加层；立方体连续 3 帧绘制超过 50 ms 时宿主自动降级为点精灵。
+- 取消条件：三维视图里开始交互、离开三维视图、换数据或面板重置、场景重建或数据更新、会话关闭。取消与出错都会调用一次 `on_volume_intro_finished(..., completed=False)`。
+- 叠加层只存在于主三维视图，不参与相机取景，也不进入出版图与数值导出。
+
 ## 构建和验证
 
 ```powershell
 python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 python scripts/release/build_plugin.py integral_demo --output-dir release
 python scripts/release/build_plugin.py edc_waterfall --output-dir release
+# 入场插件声明 >=1.24.0,<2.0.0；宿主版本低于声明时，构建会按同一套兼容判定拦下
+python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release
 python -m unittest discover -s tests/extensions -t . -v
 python -m unittest discover -s tests/plugins -t . -v
 python -m unittest tests.integration.test_integration_context_menu tests.integration.test_plugin_derived_flow tests.integration.test_plugin_analysis_flow -v

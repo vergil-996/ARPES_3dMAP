@@ -21,6 +21,10 @@ from bandscope.extensions.trust import SOURCE_LOCAL
 PLUGIN_ID = "flat_band_opacity"
 SECOND_PLUGIN_ID = "band_beta"
 
+#: 第一个包含体数据入场叠加层能力（API 4）的宿主版本；入场插件的
+#: ``requires_app`` 以它为下限，所以构建、安装与加载都要用这个版本号。
+INTRO_HOST_VERSION = "1.24.0"
+
 #: 最小合法插件入口：能导入、能实例化、不创建面板。
 DEFAULT_ENTRY_SOURCE = (
     "from plugin_api import Plugin\n"

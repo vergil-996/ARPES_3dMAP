@@ -46,6 +46,26 @@ def _physical_point(point, x, y):
     )
 
 
+def set_momentum_zero(x, y, zero_point):
+    """Translate existing momentum axes without changing scale or spacing."""
+    x_values = _coordinate_axis(x, "X")
+    y_values = _coordinate_axis(y, "Y")
+    zero = _logical_point(zero_point, "zero_point")
+    if not 0.0 <= zero[0] <= x_values.size - 1:
+        raise ValueError("zero_point x index is outside the X axis.")
+    if not 0.0 <= zero[1] <= y_values.size - 1:
+        raise ValueError("zero_point y index is outside the Y axis.")
+    physical_zero = _physical_point(zero, x_values, y_values)
+    with np.errstate(over="ignore", invalid="ignore"):
+        shifted_x = x_values - physical_zero[0]
+        shifted_y = y_values - physical_zero[1]
+    if not np.isfinite(shifted_x).all() or not np.isfinite(shifted_y).all():
+        raise ValueError("Zero-shifted coordinates must be finite.")
+    shifted_x.setflags(write=False)
+    shifted_y.setflags(write=False)
+    return shifted_x, shifted_y
+
+
 def calibrate_momentum_axes(
     x,
     y,

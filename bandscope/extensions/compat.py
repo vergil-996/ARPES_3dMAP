@@ -41,6 +41,8 @@ CAPABILITY_INTEGRATION_ACTION = "integration_action"
 CAPABILITY_DERIVED_RESULT = "derived_result"
 #: 能力标识：插件在插件管理里提供设置界面，默认值由宿主按插件 ID 保存。
 CAPABILITY_PLUGIN_SETTINGS = "plugin_settings"
+#: 能力标识：插件可以提交三维入场叠加层的点集，由宿主校验并渲染（API 4）。
+CAPABILITY_VOLUME_INTRO_OVERLAY = "volume_intro_overlay"
 
 #: 分析插件（API 2）必须同时声明这三项能力，缺一不可。
 ANALYSIS_CAPABILITIES = (
@@ -57,9 +59,13 @@ DERIVED_CAPABILITIES = (
     CAPABILITY_PLUGIN_SETTINGS,
 )
 
+#: 入场叠加层插件（API 4）声明这一项能力：插件只交回纯数据点集，宿主负责
+#: 目标体素抽样、结果校验、渲染、时钟以及和真实体素的衔接。
+INTRO_CAPABILITIES = (CAPABILITY_VOLUME_INTRO_OVERLAY,)
+
 #: 宿主声明支持的插件接口版本集合。插件清单里的 ``api_version`` 必须是其中
 #: 之一才会被加载；新增接口版本时在这里追加，而不是让旧判断“近似通过”。
-SUPPORTED_API_VERSIONS = frozenset({1, 2, 3})
+SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 4})
 
 #: 宿主声明支持的能力集合。插件声明的能力必须全部在这里。
 SUPPORTED_CAPABILITIES = frozenset(
@@ -67,6 +73,7 @@ SUPPORTED_CAPABILITIES = frozenset(
         CAPABILITY_OPACITY_MULTIPLIER,
         *ANALYSIS_CAPABILITIES,
         *DERIVED_CAPABILITIES,
+        *INTRO_CAPABILITIES,
     }
 )
 

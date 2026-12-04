@@ -1,9 +1,10 @@
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
 from bandscope.core.crop_model import (CropSelection, apply_crop_regions, apply_selection,
-                        export_cropped_context, selection_for_context)
+                        export_cropped_context, selection_for_context, selections_union_mask)
 
 
 class CropModelTests(unittest.TestCase):
@@ -111,6 +112,85 @@ class CropModelTests(unittest.TestCase):
                 self.select("2d", bounds)
         result = apply_selection(self.context, self.select("3d", (20, 30, 0, 1, 0, 1)))
         self.assertTrue(result["crop_empty"])
+
+
+class SelectionUnionMaskTests(unittest.TestCase):
+    """多盒框按并集生效：重叠只算一次，每个盒框保留自己的创建角度。"""
+
+    def setUp(self):
+        self.coords = {"X": np.arange(6.), "Y": np.arange(7.), "E": np.arange(8.)}
+        self.volume = np.arange(6 * 7 * 8, dtype=float).reshape(6, 7, 8)
+        self.context = {"view": "3d", "data": self.volume, "coords": self.coords}
+
+    def box(self, bounds, *, view="3d", axes=None, **changes):
+        axes = axes or (("X", "Y", "E") if view == "3d" else ("X", "E"))
+        return replace(CropSelection(view, axes, tuple(bounds)), **changes)
+
+    def test_disjoint_boxes_union_into_one_mask(self):
+        mask = selections_union_mask(self.context, [self.box((0, 1, 0, 1, 0, 1)), self.box((4, 5, 5, 6, 6, 7))])
+        expected = np.zeros(self.volume.shape, dtype=bool)
+        expected[0:2, 0:2, 0:2] = True
+        expected[4:6, 5:7, 6:8] = True
+        self.assertEqual(mask.dtype, np.dtype(bool))
+        np.testing.assert_array_equal(mask, expected)
+
+    def test_overlapping_boxes_count_each_voxel_once(self):
+        first, second = self.box((0, 3, 0, 3, 0, 3)), self.box((2, 5, 2, 5, 2, 5))
+        mask = selections_union_mask(self.context, [first, second])
+        expected = np.zeros(self.volume.shape, dtype=bool)
+        expected[0:4, 0:4, 0:4] = True
+        expected[2:6, 2:6, 2:6] = True
+        np.testing.assert_array_equal(mask, expected)
+        self.assertEqual(int(mask.sum()), 120)
+        # 顺序重放会变成交集，这正是需要并集掩膜的原因。
+        self.assertEqual(apply_crop_regions(self.context, [first, second])["data"].shape, (2, 2, 2))
+
+    def test_saved_dicts_and_erase_boxes_are_included_without_touching_context(self):
+        box = self.box((0, 1, 0, 1, 0, 1))
+        for selections in ([box.to_dict(), box.to_dict()], [self.box((0, 1, 0, 1, 0, 1), operation="erase")]):
+            self.assertEqual(int(selections_union_mask(self.context, selections).sum()), 8)
+        self.assertEqual(set(self.context), {"view", "data", "coords"})
+
+    def test_selections_for_other_views_or_axes_contribute_nothing(self):
+        self.assertFalse(selections_union_mask(self.context, []).any())
+        self.assertFalse(selections_union_mask(self.context, [self.box((0, 1, 0, 1), view="2d")]).any())
+        slice_context = {"view": "2d", "data": self.volume[:, 2, :], "slice_info": {"axis": 1, "index": 2},
+                        "coords": self.coords}
+        mask = selections_union_mask(slice_context, [
+            self.box((1, 4, 3, 6), view="2d"),
+            self.box((1, 4, 3, 6), view="2d", axes=("Y", "E")),
+            self.box((0, 1, 0, 1, 0, 1)),
+        ])
+        expected = np.zeros((6, 8), dtype=bool)
+        expected[1:5, 3:7] = True
+        np.testing.assert_array_equal(mask, expected)
+
+    def test_mask_stays_on_a_cropped_volume_grid(self):
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        mask = selections_union_mask(cropped, [self.box((2, 3, 2, 3, 3, 4))])
+        expected = np.zeros(cropped["data"].shape, dtype=bool)
+        expected[1:3, 0:2, 0:2] = True
+        np.testing.assert_array_equal(mask, expected)
+        self.assertEqual(float(np.where(mask, cropped["data"], 0.0).sum()),
+                         float(self.volume[2:4, 2:4, 3:5].sum()))
+
+    def test_each_box_keeps_its_own_creation_angle(self):
+        created = self.box((1, 4, 2, 5, 3, 7), rotation_angle=30.0)
+        aligned = selections_union_mask(self.context, [created], rotation_angle=30.0)
+        turned = selections_union_mask(self.context, [created], rotation_angle=0.0)
+        self.assertEqual(int(aligned.sum()), 80)
+        self.assertTrue(turned.any())
+        self.assertFalse(np.array_equal(turned, aligned))
+        upright = self.box((0, 1, 0, 1, 0, 1))
+        union = selections_union_mask(self.context, [created, upright], rotation_angle=0.0)
+        self.assertTrue(union[0:2, 0:2, 0:2].all())
+        np.testing.assert_array_equal(
+            union, turned | selections_union_mask(self.context, [upright], rotation_angle=0.0))
+
+    def test_curve_contexts_have_no_spatial_mask(self):
+        curve = {"view": "1d", "x_data": np.arange(6.), "y_data": np.arange(6.), "xlabel": "Energy (eV)"}
+        self.assertIsNone(selections_union_mask(curve, []))
+        self.assertIsNone(selections_union_mask(None, []))
 
 
 if __name__ == "__main__":

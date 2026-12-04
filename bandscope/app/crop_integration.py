@@ -169,9 +169,13 @@ class CropInteractionMixin:
     def _update_crop_cursor(self):
         controller = self.crop_controller
         active = controller.enabled and controller.selection is not None
+        path_controller = self.__dict__.get("path_slice_controller")
+        path_active = path_controller is not None and path_controller.active_source_id is not None
         for widget in (self.canvas_2d, self.plotter, self.plotter.interactor):
             if active:
                 widget.setCursor(controller.cursor)
+            elif path_active and widget is self.canvas_2d:
+                widget.setCursor(Qt.CrossCursor)
             else:
                 widget.unsetCursor()
 

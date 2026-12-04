@@ -3,7 +3,7 @@ from dataclasses import FrozenInstanceError
 
 import numpy as np
 
-from bandscope.processing.energy_calibration import calibrate_energy_axis
+from bandscope.processing.energy_calibration import calibrate_energy_axis, set_energy_zero
 
 
 class EnergyCalibrationTests(unittest.TestCase):
@@ -52,6 +52,18 @@ class EnergyCalibrationTests(unittest.TestCase):
         self.assertEqual(result.source_spacing, 2.0)
         self.assertEqual(result.reference_index, 0.5)
         self.assertEqual(result.second_index, 2.5)
+
+    def test_set_zero_only_translates_axis_without_uniformizing_spacing(self):
+        energy = np.array([100.0, 102.0, 110.0, 130.0, 200.0])
+        original = energy.copy()
+
+        shifted = set_energy_zero(energy, 1.5)
+
+        np.testing.assert_allclose(shifted, [-6.0, -4.0, 4.0, 24.0, 94.0])
+        np.testing.assert_array_equal(np.diff(shifted), np.diff(energy))
+        np.testing.assert_array_equal(energy, original)
+        self.assertFalse(shifted.flags.writeable)
+        self.assertEqual(np.interp(1.5, np.arange(5), shifted), 0.0)
 
     def test_independent_zero_line_is_separate_from_spacing_references(self):
         result = calibrate_energy_axis(
