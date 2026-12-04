@@ -4,7 +4,8 @@
 覆盖：
 
 1. 加载真实 NPZ 后，主窗口在第一次三维渲染之后自动播放入场叠加层；
-2. 播放期间真实体素隐藏、叠加层 actor 在场景里；结束后 actor 移除、体素恢复；
+2. 播放期间真实体素隐藏、叠加层 actor 在场景里；交接窗口里真实体素连续淡入、
+   叠加层同步淡出；结束后 actor 移除、体素的不透明度回到基准；
 3. 整段入场前后原始强度数组逐位不变；
 4. 面板参数（时长、粒子数）经协议声明影响宿主抽样与帧循环；
 5. 重播可以对当前数据体再播一次；
@@ -162,6 +163,31 @@ def volume_visible(window):
         return None
 
 
+def volume_unit_distance(window):
+    """真实体素的单位距离：入场交接用它当淡入杠杆，结束后必须回到基准。"""
+    volume = getattr(getattr(window, "volume_session", None), "volume", None)
+    if volume is None:
+        return None
+    try:
+        return float(volume.GetProperty().GetScalarOpacityUnitDistance())
+    except Exception:
+        return None
+
+
+def mean_luminance(path):
+    """截图的平均亮度（0~1）；读不出来就返回 None。"""
+    try:
+        from matplotlib import image as mp_image
+
+        pixels = np.asarray(mp_image.imread(str(path)), dtype=np.float64)
+    except Exception:
+        return None
+    if pixels.ndim < 2:
+        return None
+    rgb = pixels[..., :3] if pixels.shape[-1] >= 3 else pixels
+    return float(rgb.mean())
+
+
 def data_checksum(window):
     data = getattr(getattr(window, "volume_session", None), "level_data", None)
     if data is None:
@@ -224,6 +250,7 @@ class Context:
         self.frames = []
         self.captures = {}
         self.checksum_before = ""
+        self.unit_distance_before = None
         self.auto_seen_active = False
         self.auto_checked = False
         self.replay_requested = False
@@ -243,6 +270,7 @@ class Context:
         window_shot = self.args.output_dir / (name + "_window.png")
         info = overlay_info(self.window.plotter)
         visible = volume_visible(self.window)
+        distance = volume_unit_distance(self.window)
         try:
             self.window.plotter.screenshot(str(scene))
         except Exception as exc:
@@ -256,6 +284,8 @@ class Context:
             "fraction": round(float(fraction), 3),
             "overlay": info,
             "volume_visible": visible,
+            "volume_unit_distance": distance,
+            "luminance": mean_luminance(scene),
             "scene": str(scene),
             "window": str(window_shot),
         }
@@ -272,8 +302,20 @@ class Context:
     def verify_end_state(self, label):
         info = overlay_info(self.window.plotter)
         visible = volume_visible(self.window)
+        distance = volume_unit_distance(self.window)
+        base = self.unit_distance_before
         record(label + "结束后叠加层已移除", info is None, json.dumps(info, ensure_ascii=False))
         record(label + "结束后真实体素可见", visible is True, str(visible))
+        restored = (
+            base is not None
+            and distance is not None
+            and abs(distance - base) <= 1e-9 * max(1.0, abs(base))
+        )
+        record(
+            label + "结束后真实体素不透明度回到基准",
+            restored,
+            str(base) + " -> " + str(distance),
+        )
         self.capture(label + "_final", 1.0)
 
     # -- 阶段调度 -----------------------------------------------------
@@ -313,6 +355,53 @@ class Context:
             self.app.exit(code)
 
 
+def handoff_samples(ctx, prefix):
+    """按时间顺序取出本次入场在交接窗口里的截图记录。"""
+    return [
+        ctx.captures[name]
+        for name in ctx.captures
+        if name.startswith(prefix + "_handoff")
+    ]
+
+
+def check_handoff(ctx, label, prefix):
+    """交接窗口：单位距离单调下降、叠加层单调淡出、画面亮度没有单步突变。"""
+    samples = handoff_samples(ctx, prefix)
+    record(label + "交接窗口有截图", len(samples) >= 2, str(len(samples)) + " 张")
+    if len(samples) < 2:
+        return
+    distances = [
+        item["volume_unit_distance"]
+        for item in samples
+        if item["volume_visible"] and item["volume_unit_distance"] is not None
+    ]
+    record(
+        label + "交接期间真实体素逐渐显现",
+        len(distances) >= 2 and all(b < a for a, b in zip(distances, distances[1:])),
+        "单位距离 " + " -> ".join(format(value, ".4g") for value in distances),
+    )
+    opacities = [
+        item["overlay"]["opacity"]
+        for item in samples
+        if item["overlay"] and item["overlay"]["opacity"] is not None
+    ]
+    record(
+        label + "交接期间叠加层逐渐淡出",
+        len(opacities) >= 2 and all(b < a for a, b in zip(opacities, opacities[1:])),
+        "不透明度 " + " -> ".join(format(value, ".4g") for value in opacities),
+    )
+    final = ctx.captures.get(label + "_final")
+    means = [item["luminance"] for item in samples + ([final] if final else [])]
+    means = [value for value in means if value is not None]
+    if len(means) >= 2 and means[-1] > 0.0:
+        step = max(abs(b - a) for a, b in zip(means, means[1:])) / means[-1]
+        record(
+            label + "交接期间画面亮度没有突变",
+            step <= 0.30,
+            "最大单步 " + format(step, ".3f") + " × 最终亮度",
+        )
+
+
 def stage_load(ctx):
     ctx.window.load_data(str(ctx.args.data))
     return True
@@ -332,14 +421,21 @@ def stage_auto(ctx):
         ctx.capture_at(
             "auto",
             elapsed,
-            (("auto_early", 0.12), ("auto_mid", 0.5), ("auto_late", 0.9)),
+            (
+                ("auto_early", 0.12),
+                ("auto_mid", 0.5),
+                ("auto_handoff_a", 0.72),
+                ("auto_handoff_b", 0.80),
+                ("auto_handoff_c", 0.88),
+                ("auto_handoff_d", 0.95),
+            ),
         )
         if not ctx.auto_checked:
             ctx.auto_checked = True
             info = overlay_info(ctx.window.plotter)
             visible = volume_visible(ctx.window)
             record("自动入场期间叠加层在场景里", info is not None, json.dumps(info, ensure_ascii=False))
-            record("自动入场期间真实体素隐藏", visible is False, str(visible))
+            record("交接开始前真实体素隐藏", visible is False, str(visible))
             # 触发来源：数据源层置的入场标志已被主窗口取走；仍在说明不是加载数据触发的。
             armed = bool(ctx.window.__dict__.get("_pending_volume_intro", False))
             record(
@@ -356,6 +452,7 @@ def stage_auto(ctx):
             return True
         return False
     ctx.verify_end_state("自动入场")
+    check_handoff(ctx, "自动入场", "auto")
     ctx.checksum_before = data_checksum(ctx.window)
     return True
 
@@ -381,7 +478,14 @@ def stage_replay(ctx):
         ctx.capture_at(
             "replay",
             elapsed,
-            (("replay_early", 0.15), ("replay_mid", 0.5), ("replay_late", 0.92)),
+            (
+                ("replay_early", 0.15),
+                ("replay_mid", 0.5),
+                ("replay_handoff_a", 0.72),
+                ("replay_handoff_b", 0.80),
+                ("replay_handoff_c", 0.88),
+                ("replay_handoff_d", 0.95),
+            ),
         )
         return False
     if not ctx.replay_seen_active:
@@ -390,6 +494,7 @@ def stage_replay(ctx):
             return True
         return False
     ctx.verify_end_state("重播")
+    check_handoff(ctx, "重播", "replay")
     return True
 
 
@@ -543,6 +648,9 @@ def main() -> int:
     def _begin(plugin_id=""):
         ctx.begin_calls += 1
         ctx.begin_time = time.perf_counter()
+        if ctx.unit_distance_before is None:
+            # 淡入开始前记下真实体素的单位距离，结束后要核对它回到基准。
+            ctx.unit_distance_before = volume_unit_distance(window)
         return original_begin(plugin_id)
 
     session.begin_volume_intro = _begin

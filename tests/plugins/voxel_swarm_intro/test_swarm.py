@@ -53,6 +53,23 @@ class LandingTests(unittest.TestCase):
         # 起点至少离目标一个数据体半径量级，不能已经贴在体素上。
         self.assertGreater(mean_distance(frame, source), 0.5 * source.half_diagonal)
 
+    def test_landing_tail_keeps_the_approach_moving_until_landing(self):
+        source = make_source()
+        state = build_swarm(source, SwarmParams())
+        progress = 0.95
+        frame = swarm_frame(state, progress)
+        distance = np.linalg.norm(frame.positions - state.targets, axis=1)
+        local = np.clip(
+            (progress - state.delays) / np.maximum(1.0 - state.delays, 1e-6), 0.0, 1.0
+        )
+        pure_magnet = np.linalg.norm(state.offsets, axis=1) * np.power(
+            1.0 - local, state.params.magnet
+        )
+        # 纯磁力曲线到这里几乎停住；保留的线性速度让粒子还在往目标靠。
+        self.assertGreater(float(np.mean(distance)), 2.0 * float(np.mean(pure_magnet)))
+        # 进度 1 仍然精确落位。
+        np.testing.assert_array_equal(swarm_frame(state, 1.0).positions, source.targets)
+
     def test_distance_shrinks_monotonically(self):
         source = make_source()
         state = build_swarm(source, SwarmParams())

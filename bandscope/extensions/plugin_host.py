@@ -46,7 +46,6 @@ from bandscope.extensions.api import (
     PluginHostV3,
     PluginHostV4,
     VolumeIntroError,
-    VolumeIntroPoints,
     VolumeIntroSource,
     align_multiplier_to_voxels,
     read_only_array,
@@ -162,11 +161,18 @@ class _AnalysisGateway(QObject):
 #: 入场帧循环的间隔（毫秒）。进度按真实流逝时间算，帧率波动不会改变总时长。
 INTRO_FRAME_INTERVAL_MS = 16
 
-#: 进度超过这个值后真实体素重新可见：粒子已经基本落位，再藏着体素会显得突兀。
-INTRO_REVEAL_PROGRESS = 0.88
+#: 交接窗口：时间线末段用来让真实体素淡入、叠加层同步淡出的这一段。
+#: 窗口按比例取，并夹在最短 / 最长时长之间；极短时长下最多占时间线的 0.9。
+INTRO_HANDOFF_FRACTION = 0.32
+INTRO_HANDOFF_MIN_SECONDS = 0.35
+INTRO_HANDOFF_MAX_SECONDS = 1.2
+INTRO_HANDOFF_MAX_SHARE = 0.9
 
-#: 播放结束后叠加层淡出、真实体素完全接管的时长（秒）。
-INTRO_SETTLE_SECONDS = 0.25
+#: 淡入因子低于这个值时直接隐藏真实体素：再淡也看不出来，还省一次体渲染。
+INTRO_FADE_EPSILON = 0.004
+
+#: 叠加层不透明度低于这个值时不再绘制：看不见的帧不必画。
+INTRO_OVERLAY_EPSILON = 0.001
 
 #: 连续这么多帧画得比这个时间慢，就把立方体降级成点精灵（秒）。
 INTRO_SLOW_FRAME_SECONDS = 0.05
@@ -174,6 +180,27 @@ INTRO_SLOW_FRAME_LIMIT = 3
 
 #: 宿主抽样目标体素的固定种子：同一份数据每次播放的目标完全一致。
 INTRO_SAMPLE_SEED = 20240607
+
+
+def _intro_handoff_start(duration: float) -> float:
+    """交接窗口在时间线上的起点（进度）：窗口长度按秒夹在区间内。"""
+    seconds = max(float(duration), 1e-6)
+    window = min(
+        INTRO_HANDOFF_MAX_SECONDS,
+        max(INTRO_HANDOFF_MIN_SECONDS, INTRO_HANDOFF_FRACTION * seconds),
+        INTRO_HANDOFF_MAX_SHARE * seconds,
+    )
+    return 1.0 - window / seconds
+
+
+def _intro_handoff_factor(progress: float, start: float) -> float:
+    """交接窗口内的淡入因子（0 = 真实体素还藏着，1 = 完全接管）。
+
+    smoothstep：两端都是零斜率，开始与结束都不会出现单帧台阶。
+    """
+    span = max(1.0 - float(start), 1e-6)
+    t = min(1.0, max(0.0, (float(progress) - float(start)) / span))
+    return t * t * (3.0 - 2.0 * t)
 
 
 @dataclass
@@ -186,12 +213,15 @@ class _IntroRun:
     duration: float
     started_at: float
     scene_token: tuple
-    phase: str = "converge"
-    settle_started_at: float = 0.0
+    handoff_start: float = 1.0
     observer_tag: Optional[object] = None
-    last_points: Optional[VolumeIntroPoints] = None
     slow_frames: int = 0
     force_points: bool = False
+    #: 淡入前真实体素的单位距离（基准），以及宿主最后一次写进去的值。
+    fade_base: Optional[float] = None
+    fade_applied: Optional[float] = None
+    #: 拿不到体属性时退回二值显现，只提示一次。
+    fade_fallback_logged: bool = False
 
 
 class PluginSession:
@@ -1170,6 +1200,7 @@ class PluginSession:
             duration=duration,
             started_at=time.perf_counter(),
             scene_token=self._intro_scene_token(volume_session),
+            handoff_start=_intro_handoff_start(duration),
         )
         self._intro = run
         self._set_volume_visible(False)
@@ -1249,14 +1280,6 @@ class PluginSession:
             self._finish_volume_intro(completed=False)
             return
         now = time.perf_counter()
-        if run.phase == "settle":
-            self._set_volume_visible(True)
-            fade = 1.0 - (now - run.settle_started_at) / INTRO_SETTLE_SECONDS
-            if fade <= 0.0 or run.last_points is None:
-                self._finish_volume_intro(completed=True)
-                return
-            self._draw_intro_points(run, run.last_points, opacity_scale=fade)
-            return
         progress = min(1.0, max(0.0, (now - run.started_at) / run.duration))
         try:
             points = run.instance.volume_intro_frame(run.source, progress)
@@ -1273,16 +1296,21 @@ class PluginSession:
             self._failed[run.plugin_id] = f"入场点集无效：{exc}"
             self._finish_volume_intro(completed=False)
             return
-        run.last_points = points
-        self._set_volume_visible(progress >= INTRO_REVEAL_PROGRESS)
-        if not self._draw_intro_points(run, points, opacity_scale=1.0):
+        # 交接：真实体素从 0 连续淡入，叠加层按互补曲线同步淡出，没有单帧跳变。
+        factor = _intro_handoff_factor(progress, run.handoff_start)
+        self._set_volume_fade(run, factor)
+        scale = 1.0 - factor
+        if scale > INTRO_OVERLAY_EPSILON and not self._draw_intro_points(
+            run, points, opacity_scale=scale, count_slow_frames=factor <= 0.0
+        ):
             self._finish_volume_intro(completed=False)
             return
         if progress >= 1.0:
-            run.phase = "settle"
-            run.settle_started_at = now
+            self._finish_volume_intro(completed=True)
 
-    def _draw_intro_points(self, run, points, *, opacity_scale: float) -> bool:
+    def _draw_intro_points(
+        self, run, points, *, opacity_scale: float, count_slow_frames: bool = True
+    ) -> bool:
         overlay = self._intro_overlay
         volume_session = getattr(self.window, "volume_session", None)
         level_info = getattr(volume_session, "level_info", None)
@@ -1312,8 +1340,10 @@ class PluginSession:
             self._failed[run.plugin_id] = f"入场绘制失败：{type(exc).__name__}: {exc}"
             return False
         elapsed = time.perf_counter() - started
-        if shape != "point":
+        if shape != "point" and count_slow_frames:
             # 立方体画不动了就降级成点精灵：后半段流畅比形状更重要。
+            # 交接期间多了一次体渲染，帧变慢是预期的，不在这里计数：
+            # 换形状本身就是一次可见跳变。
             run.slow_frames = run.slow_frames + 1 if elapsed > INTRO_SLOW_FRAME_SECONDS else 0
             if run.slow_frames >= INTRO_SLOW_FRAME_LIMIT:
                 run.force_points = True
@@ -1335,6 +1365,70 @@ class PluginSession:
             return
         try:
             volume.SetVisibility(bool(visible))
+        except Exception:
+            pass
+
+    def _set_volume_fade(self, run, factor: float) -> None:
+        """真实体素的淡入因子：0 = 藏着，1 = 完全接管。
+
+        用体属性的单位距离当杠杆：`base / factor` 让每个采样点的有效不透明度
+        连续变化，对「折线不透明度」与「体素 alpha 通道」两条渲染路径都成立，
+        而且只改一个浮点数，不重传体素纹理。取不到体属性、或基准不是正的有限
+        值时退回交接中点的二值显现。
+        """
+        volume_session = getattr(self.window, "volume_session", None)
+        volume = getattr(volume_session, "volume", None)
+        if volume is None:
+            return
+        factor = float(min(1.0, max(0.0, factor)))
+        try:
+            prop = volume.GetProperty()
+            current = float(prop.GetScalarOpacityUnitDistance())
+        except Exception:
+            prop = None
+            current = 0.0
+        if prop is None or not np.isfinite(current) or current <= 0.0:
+            if not run.fade_fallback_logged:
+                print("Volume intro fade unavailable: falling back to a binary reveal")
+                run.fade_fallback_logged = True
+            self._set_volume_visible(factor >= 0.5)
+            return
+        if (
+            run.fade_base is None
+            or run.fade_applied is None
+            or abs(current - run.fade_applied) > 1e-9 * max(1.0, abs(current))
+        ):
+            # 第一次取值，或体渲染会话自己改了单位距离（重算样式、局部增强）：
+            # 认当前值当新的基准，不拿旧基准覆盖它。
+            run.fade_base = current
+        try:
+            if factor <= INTRO_FADE_EPSILON:
+                volume.SetVisibility(False)
+                return
+            applied = run.fade_base / factor
+            prop.SetScalarOpacityUnitDistance(applied)
+            run.fade_applied = applied
+            volume.SetVisibility(True)
+        except Exception:
+            self._set_volume_visible(True)
+
+    def _restore_volume_fade(self, run) -> None:
+        """把真实体素的单位距离恢复成淡入前的基准。
+
+        体渲染会话中途自己改过（重算样式、场景重建换了 actor）就不覆盖：那时
+        当前值已经是它的值，宿主没有资格替它决定。
+        """
+        if run.fade_base is None or run.fade_applied is None:
+            return
+        volume_session = getattr(self.window, "volume_session", None)
+        volume = getattr(volume_session, "volume", None)
+        if volume is None:
+            return
+        try:
+            prop = volume.GetProperty()
+            current = float(prop.GetScalarOpacityUnitDistance())
+            if abs(current - run.fade_applied) <= 1e-9 * max(1.0, abs(current)):
+                prop.SetScalarOpacityUnitDistance(run.fade_base)
         except Exception:
             pass
 
@@ -1370,13 +1464,14 @@ class PluginSession:
         self.cancel_volume_intro()
 
     def _finish_volume_intro(self, *, completed: bool) -> None:
-        """收尾：停表、撤监听、清叠加层、恢复体素可见性，并通知插件一次。"""
+        """收尾：停表、撤监听、恢复体素不透明度、清叠加层、恢复可见性，并通知插件一次。"""
         run = self._intro
         if run is None:
             return
         self._intro = None
         self._stop_intro_timer()
         self._remove_intro_observer(run)
+        self._restore_volume_fade(run)
         overlay = self._intro_overlay
         if overlay is not None:
             try:

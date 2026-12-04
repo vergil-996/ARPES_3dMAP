@@ -3,7 +3,7 @@
 
 插件走真实的安装与加载事务（合成包 + `install_package` + `PluginManager`），
 体渲染会话、叠加层与时钟用 `tests.support.volume_intro` 里的替身：抽样、协议
-校验、可见性切换、淡出与收尾都走真实实现，只有 VTK 绘制被替换，不需要 OpenGL。
+校验、交接淡入与收尾都走真实实现，只有 VTK 绘制被替换，不需要 OpenGL。
 """
 from __future__ import annotations
 
@@ -26,12 +26,16 @@ from bandscope.extensions.api import (
     PluginContext,
 )
 from bandscope.extensions.plugin_host import (
-    INTRO_REVEAL_PROGRESS,
+    INTRO_FADE_EPSILON,
+    INTRO_HANDOFF_MAX_SECONDS,
+    INTRO_HANDOFF_MAX_SHARE,
+    INTRO_HANDOFF_MIN_SECONDS,
     INTRO_SAMPLE_SEED,
-    INTRO_SETTLE_SECONDS,
     INTRO_SLOW_FRAME_LIMIT,
     INTRO_SLOW_FRAME_SECONDS,
     PluginSession,
+    _intro_handoff_factor,
+    _intro_handoff_start,
 )
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
@@ -158,6 +162,21 @@ class _SlowOverlay(FakeOverlay):
         self._clock.advance(self._cost)
 
 
+class _HandoffSlowOverlay(FakeOverlay):
+    """只有交接期间（真实体素已经显现）才画得慢的叠加层。"""
+
+    def __init__(self, clock, volume, cost):
+        super().__init__()
+        self._clock = clock
+        self._volume = volume
+        self._cost = float(cost)
+
+    def show(self, positions, rgba, **kwargs):
+        super().show(positions, rgba, **kwargs)
+        if self._volume.visible:
+            self._clock.advance(self._cost)
+
+
 class IntroSessionTestCase(unittest.TestCase):
     """装一个合成入场插件，并用替身搭出宿主会话。"""
 
@@ -244,9 +263,8 @@ class IntroSessionTestCase(unittest.TestCase):
         self.session._tick_volume_intro()
 
     def finish(self):
-        """把时钟推过总时长与淡出时长，让入场完整结束。"""
+        """把时钟推过总时长，让入场完整结束。"""
         self.tick(MAX_INTRO_DURATION + 1.0)
-        self.tick(INTRO_SETTLE_SECONDS + 0.05)
 
 
 class BeginTests(IntroSessionTestCase):
@@ -388,15 +406,9 @@ class FrameLoopTests(IntroSessionTestCase):
         self.tick(0.5)
         self.tick(1.0)
         np.testing.assert_allclose(self.plugin.progress, [0.0, 0.25, 0.5, 1.0])
-        self.assertEqual(len(self.overlay.frames), 4)
-
-    def test_volume_stays_hidden_until_the_particles_have_landed(self):
-        self.assertTrue(self.begin())
-        self.tick(2.0 * (INTRO_REVEAL_PROGRESS - 0.03))
-        self.assertFalse(self.volume_session.volume.visible)
-        self.tick(2.0 * 0.05)
-        self.assertTrue(self.volume_session.volume.visible)
-        self.assertTrue(self.session.intro_active)
+        # 进度 1 的那一帧叠加层已经淡到看不见：不再绘制，入场随即结束。
+        self.assertEqual(len(self.overlay.frames), 3)
+        self.assertFalse(self.session.intro_active)
 
     def test_frames_carry_the_plugin_shape_size_and_opacity(self):
         self.assertTrue(self.begin())
@@ -409,24 +421,6 @@ class FrameLoopTests(IntroSessionTestCase):
         self.assertAlmostEqual(frame["size"], 1.0)
         self.assertEqual(frame["shape"], "cube")
 
-    def test_full_run_fades_the_overlay_and_finishes_once(self):
-        self.assertTrue(self.begin())
-        self.tick(2.0)  # 进度到 1：进入淡出，真实体素已经接管
-        self.assertTrue(self.session.intro_active)
-        self.assertTrue(self.volume_session.volume.visible)
-        self.tick(INTRO_SETTLE_SECONDS * 0.5)
-        fade = self.overlay.frames[-1]
-        self.assertLess(fade["opacity"], 0.9)
-        self.assertGreater(fade["opacity"], 0.0)
-        self.assertTrue(self.session.intro_active)
-        self.tick(INTRO_SETTLE_SECONDS)  # 淡出结束
-        self.assertFalse(self.session.intro_active)
-        self.assertEqual(len(self.plugin.started), 1)
-        self.assertEqual(self.plugin.finished, [True])
-        self.assertTrue(self.volume_session.volume.visible)
-        self.assertEqual(self.overlay.cleared, 1)
-        self.assertEqual(self.window.plotter.iren.observers, {})
-
     def test_tick_after_the_end_is_harmless(self):
         self.assertTrue(self.begin())
         self.finish()
@@ -434,6 +428,215 @@ class FrameLoopTests(IntroSessionTestCase):
         self.tick(0.5)
         self.assertEqual(len(self.overlay.frames), frames)
         self.assertEqual(self.plugin.finished, [True])
+
+
+class _TimelineMixin:
+    """按进度驱动假时钟：``begin_run`` 记下开始时刻，``advance_to`` 拨到指定进度。"""
+
+    #: 合成插件声明的时长（秒）。
+    DURATION = 2.0
+
+    def setUp(self):
+        super().setUp()
+        self.start = _intro_handoff_start(self.DURATION)
+        self._started_at = None
+
+    def begin_run(self):
+        self._started_at = self.clock.now
+        self.assertTrue(self.begin())
+
+    def advance_to(self, progress):
+        elapsed = self.clock.now - self._started_at
+        self.tick(max(0.0, self.DURATION * float(progress) - elapsed))
+
+    def unit_distance(self):
+        return self.volume_session.volume.GetProperty().GetScalarOpacityUnitDistance()
+
+    def enter_handoff(self):
+        """跑到交接窗口里：真实体素已经显现，但还没接管完。"""
+        self.begin_run()
+        self.advance_to(self.start + (1.0 - self.start) * 0.375)
+        self.assertTrue(self.session.intro_active)
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertGreater(self.unit_distance(), 1.0)
+
+
+class HandoffWindowTests(unittest.TestCase):
+    """交接窗口的纯函数：按比例取，并夹在秒数区间与时间线占比之间。"""
+
+    def test_window_is_a_share_of_the_timeline(self):
+        # 2.2 秒：比例窗口 0.704 秒落在 0.35–1.2 秒之间。
+        self.assertAlmostEqual(_intro_handoff_start(2.2), 1.0 - 0.32, places=6)
+
+    def test_window_is_clamped_to_seconds(self):
+        # 1 秒：比例窗口 0.32 秒抬到下限 0.35 秒。
+        self.assertAlmostEqual(
+            _intro_handoff_start(1.0), 1.0 - INTRO_HANDOFF_MIN_SECONDS, places=6
+        )
+        # 6 秒：比例窗口 1.92 秒压到上限 1.2 秒。
+        self.assertAlmostEqual(
+            _intro_handoff_start(6.0), 1.0 - INTRO_HANDOFF_MAX_SECONDS / 6.0, places=6
+        )
+
+    def test_window_never_takes_the_whole_timeline(self):
+        # 0.2 秒：窗口最多占时间线的 0.9，留一点纯汇聚。
+        self.assertAlmostEqual(
+            _intro_handoff_start(0.2), 1.0 - INTRO_HANDOFF_MAX_SHARE, places=6
+        )
+
+    def test_factor_is_a_monotonic_smoothstep(self):
+        start = _intro_handoff_start(2.0)
+        self.assertEqual(_intro_handoff_factor(0.0, start), 0.0)
+        self.assertEqual(_intro_handoff_factor(start, start), 0.0)
+        self.assertEqual(_intro_handoff_factor(1.0, start), 1.0)
+        samples = [
+            _intro_handoff_factor(start + (1.0 - start) * index / 40, start)
+            for index in range(41)
+        ]
+        self.assertEqual(samples, sorted(samples))
+        self.assertLessEqual(max(b - a for a, b in zip(samples, samples[1:])), 0.1)
+
+
+class HandoffTests(_TimelineMixin, IntroSessionTestCase):
+    """交接：真实体素连续淡入、叠加层同步淡出，进度到 1 时入场结束。"""
+
+    def test_volume_stays_hidden_and_untouched_before_the_handoff(self):
+        self.begin_run()
+        self.advance_to(self.start - 0.02)
+        self.assertTrue(self.session.intro_active)
+        self.assertFalse(self.volume_session.volume.visible)
+        self.assertEqual(self.unit_distance(), 1.0)
+        # 交接开始前，叠加层完全按插件给的不透明度画。
+        self.assertAlmostEqual(self.overlay.frames[-1]["opacity"], 0.9)
+
+    def test_handoff_cross_fades_the_volume_and_the_overlay(self):
+        self.begin_run()
+        self.advance_to(self.start - 0.01)
+        samples = []
+        steps = 40
+        for index in range(1, steps):
+            self.advance_to(self.start + (1.0 - self.start) * index / steps)
+            self.assertTrue(self.session.intro_active)
+            if not self.volume_session.volume.visible:
+                # 淡入因子还太小：体素继续藏着，单位距离不许动。
+                self.assertEqual(self.unit_distance(), 1.0)
+                continue
+            samples.append(
+                (1.0 / self.unit_distance(), self.overlay.frames[-1]["opacity"])
+            )
+        self.assertGreaterEqual(len(samples), steps - 3)
+        for (previous_factor, previous_opacity), (factor, opacity) in zip(samples, samples[1:]):
+            # 真实体素越来越实，叠加层越来越淡，而且每一步都很小。
+            self.assertGreater(factor, previous_factor)
+            self.assertLess(opacity, previous_opacity)
+            self.assertLessEqual(factor - previous_factor, 0.1)
+        self.assertTrue(all(INTRO_FADE_EPSILON < factor <= 1.0 for factor, _ in samples))
+        self.assertTrue(all(0.0 < opacity < 0.9 for _, opacity in samples))
+
+    def test_intro_finishes_at_progress_one_with_the_volume_restored(self):
+        self.begin_run()
+        self.advance_to(0.8)
+        self.assertTrue(self.session.intro_active)
+        self.assertGreater(self.unit_distance(), 1.0)
+        frames = len(self.overlay.frames)
+        self.advance_to(1.0)
+        self.assertFalse(self.session.intro_active)
+        self.assertEqual(len(self.plugin.started), 1)
+        self.assertEqual(self.plugin.finished, [True])
+        self.assertEqual(self.overlay.cleared, 1)
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.unit_distance(), 1.0)
+        self.assertEqual(self.window.plotter.iren.observers, {})
+        # 最后一帧叠加层已经淡到看不见：不再绘制。
+        self.assertEqual(len(self.overlay.frames), frames)
+
+    def test_interaction_during_the_handoff_restores_the_volume(self):
+        self.enter_handoff()
+        _event, callback = next(iter(self.window.plotter.iren.observers.values()))
+        callback()
+        self.assertFalse(self.session.intro_active)
+        self.assertEqual(self.plugin.finished, [False])
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.unit_distance(), 1.0)
+
+    def test_scene_rebuild_during_the_handoff_restores_the_volume(self):
+        self.enter_handoff()
+        self.volume_session.rebuild_count += 1
+        self.tick()
+        self.assertFalse(self.session.intro_active)
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.unit_distance(), 1.0)
+
+    def test_shutdown_during_the_handoff_restores_the_volume(self):
+        self.enter_handoff()
+        self.session.shutdown()
+        self._closed = True
+        self.assertFalse(self.session.intro_active)
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.unit_distance(), 1.0)
+
+    def test_session_changing_the_unit_distance_mid_intro_is_respected(self):
+        self.begin_run()
+        self.advance_to(0.8)
+        # 体渲染会话自己改了单位距离（重算样式、局部增强）：宿主认它当新基准。
+        self.volume_session.volume.GetProperty().SetScalarOpacityUnitDistance(2.0)
+        self.advance_to(0.9)
+        factor = _intro_handoff_factor(0.9, self.start)
+        self.assertAlmostEqual(self.unit_distance(), 2.0 / factor, places=9)
+        self.advance_to(1.0)
+        self.assertFalse(self.session.intro_active)
+        self.assertEqual(self.unit_distance(), 2.0)
+
+
+class HandoffFallbackTests(_TimelineMixin, IntroSessionTestCase):
+    """拿不到体属性时退回交接中点的二值显现，而不是崩掉。"""
+
+    class _BareVolume:
+        """没有体属性的体渲染 actor。"""
+
+        def __init__(self):
+            self.visible = True
+
+        def SetVisibility(self, value):
+            self.visible = bool(value)
+
+    def setUp(self):
+        super().setUp()
+        self.volume_session.volume = self._BareVolume()
+        self.begin_run()
+
+    def test_volume_appears_at_the_middle_of_the_handoff(self):
+        self.advance_to(self.start + (1.0 - self.start) * 0.4)
+        self.assertFalse(self.volume_session.volume.visible)
+        self.advance_to(self.start + (1.0 - self.start) * 0.6)
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertTrue(self.session.intro_active)
+        self.advance_to(1.0)
+        self.assertFalse(self.session.intro_active)
+        self.assertTrue(self.volume_session.volume.visible)
+        self.assertEqual(self.plugin.finished, [True])
+
+
+class HandoffSlowMachineTests(_TimelineMixin, IntroSessionTestCase):
+    """交接期间帧变慢不触发立方体 → 点精灵降级：换形状本身就是一次跳变。"""
+
+    def make_overlay(self):
+        return _HandoffSlowOverlay(
+            self.clock, self.volume_session.volume, INTRO_SLOW_FRAME_SECONDS * 2
+        )
+
+    def test_slow_frames_during_the_handoff_keep_the_cube_shape(self):
+        self.begin_run()
+        self.advance_to(self.start - 0.02)
+        ticks = 0
+        while self.session.intro_active and ticks < 20:
+            self.tick()
+            ticks += 1
+            if (self.clock.now - self._started_at) / self.DURATION >= 0.9:
+                break
+        shapes = [frame["shape"] for frame in self.overlay.frames]
+        self.assertEqual(set(shapes), {"cube"})
+        self.assertGreaterEqual(ticks, INTRO_SLOW_FRAME_LIMIT)
 
 
 class ImmediateFailureTests(IntroSessionTestCase):

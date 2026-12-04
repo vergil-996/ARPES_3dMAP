@@ -7,16 +7,19 @@
 
 运动模型（`u` 是每个粒子自己的进度，0 = 刚出发，1 = 落位）：
 
-* **磁力**：离目标的距离按 `(1 - u) ^ magnet` 衰减。`magnet > 1` 时先慢后快，
-  靠近目标时几乎是被“吸”过去。
+* **磁力**：离目标的距离按 `(1 - u) ^ magnet` 衰减。`magnet > 1` 时先快后慢：
+  粒子一出发就被吸走大半路程，越靠近目标越慢。
+* **落位前的速度**：距离里保留 `LANDING_TAIL` 比例的线性项。纯磁力曲线在最后
+  一段几乎不动，保留一点速度，汇聚在交接给真实体素之前一直看得见。
 * **旋进**：偏移矢量绕各自的轴转过 `2π · swirl · (1 - u) ^ 1.3`，落位时归零，
   于是粒子是螺旋着收拢而不是直线撞上去。
 * **出发延迟**：每个粒子有各自的延迟，蜂群先悬停再陆续被吸走，但都在进度 1 处
   落位。
 * **抖动**：悬停与飞行途中带一点蜂群式抖动，随落位衰减到零。
 
-进度到 1 时位置严格等于宿主给的目标体素、颜色等于目标体素的显示位置，所以宿主
-在结束时淡入真实体素不会跳变。
+进度到 1 时位置严格等于宿主给的目标体素、颜色等于目标体素的显示位置。宿主在
+时间线末段的交接窗口里让真实体素连续淡入、叠加层按互补曲线同步淡出，进度到 1
+时入场结束。
 """
 from __future__ import annotations
 
@@ -62,6 +65,10 @@ DEFAULT_SEED = 7
 
 #: 出发延迟的上限（占整个进度的比例）；延迟只影响何时出发，不影响落位时刻。
 MAX_DELAY = 0.45
+
+#: 落位前保留的线性速度占比：纯磁力曲线在最后一段几乎不动，保留一点速度，
+#: 汇聚在交接给真实体素之前一直看得见。
+LANDING_TAIL = 0.25
 
 #: 飞行中的粒子比落位后亮多少：远处的粒子在暗背景上也要看得见。
 FLIGHT_GLOW = 0.35
@@ -220,7 +227,10 @@ def swarm_frame(state: SwarmState, progress: float) -> VolumeIntroPoints:
     p = float(np.clip(_finite(progress, 0.0), 0.0, 1.0))
     span = np.maximum(1.0 - state.delays, 1e-6)
     local = np.clip((p - state.delays) / span, 0.0, 1.0).astype(np.float32)
-    remaining = np.power(1.0 - local, np.float32(params.magnet))
+    remaining = (
+        np.float32(1.0 - LANDING_TAIL) * np.power(1.0 - local, np.float32(params.magnet))
+        + np.float32(LANDING_TAIL) * (1.0 - local)
+    )
     angle = (
         np.float32(2.0 * np.pi * params.swirl) * np.power(1.0 - local, np.float32(1.3))
     )

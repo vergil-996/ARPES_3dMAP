@@ -31,14 +31,34 @@ def synthetic_volume(shape=(24, 24, 30)) -> np.ndarray:
     return data
 
 
-class FakeVolume:
-    """只记录可见性的体渲染 actor。"""
+class FakeVolumeProperty:
+    """体属性替身：只记录单位距离（入场交接用它当淡入杠杆）。"""
 
-    def __init__(self):
+    def __init__(self, unit_distance=1.0):
+        self.unit_distance = float(unit_distance)
+
+    def GetScalarOpacityUnitDistance(self):
+        return float(self.unit_distance)
+
+    def SetScalarOpacityUnitDistance(self, value):
+        self.unit_distance = float(value)
+
+
+class FakeVolume:
+    """记录可见性与单位距离的体渲染 actor。"""
+
+    def __init__(self, unit_distance=1.0):
         self.visible = True
+        self.property = FakeVolumeProperty(unit_distance)
 
     def SetVisibility(self, value):
         self.visible = bool(value)
+
+    def GetVisibility(self):
+        return bool(self.visible)
+
+    def GetProperty(self):
+        return self.property
 
 
 class FakeVolumeSession:
@@ -162,6 +182,7 @@ __all__ = [
     "FakeIren",
     "FakeOverlay",
     "FakeVolume",
+    "FakeVolumeProperty",
     "FakeVolumeSession",
     "make_window",
     "synthetic_volume",

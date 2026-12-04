@@ -162,21 +162,50 @@ class SwarmIntroFlowTests(unittest.TestCase):
     def test_particles_land_exactly_on_the_sampled_voxels(self):
         self.load_new_data()
         expected, weights = self.expected_targets(DEFAULT_POINTS)
-        self.clock.advance(DEFAULT_DURATION)
-        self.session._tick_volume_intro()
-        # 进度 1：粒子严格落在宿主抽样的目标体素上，颜色与体渲染同一条色带。
-        np.testing.assert_allclose(self.overlay.last_positions, expected, atol=1e-4)
+        # 进度 1 的那一帧叠加层已经淡到看不见，宿主不再画它；落位契约直接向插件要。
+        frame = self.plugin.volume_intro_frame(self.session._intro.source, 1.0)
+        np.testing.assert_allclose(frame.positions, expected, atol=1e-4)
+        np.testing.assert_allclose(frame.scalars, weights, atol=1e-6)
         np.testing.assert_allclose(
-            self.overlay.last_rgba, intro_rgba(weights, "magma", LEVEL_INFO), atol=1e-5
+            intro_rgba(frame.scalars, "magma", LEVEL_INFO),
+            intro_rgba(weights, "magma", LEVEL_INFO),
+            atol=1e-5,
         )
+        self.assertAlmostEqual(frame.opacity, 1.0)
+        self.assertAlmostEqual(frame.size, 1.0)
+        self.assertEqual(frame.shape, "cube")
+
+    def test_handoff_cross_fades_into_the_real_volume(self):
+        self.load_new_data()
+        expected, _weights = self.expected_targets(DEFAULT_POINTS)
+        volume = self.volume_session.volume
+        base = volume.GetProperty().GetScalarOpacityUnitDistance()
+        half_diagonal = 0.5 * float(
+            np.linalg.norm(np.asarray(self.volume_session.shape) - 1)
+        )
+
+        self.clock.advance(DEFAULT_DURATION * 0.8)
+        self.session._tick_volume_intro()
         frame = self.overlay.frames[-1]
         self.assertEqual(frame["count"], expected.shape[0])
-        self.assertAlmostEqual(frame["opacity"], 1.0)
-        self.assertAlmostEqual(frame["size"], 1.0)
-        self.assertEqual(frame["shape"], "cube")
-        # 真实体素已经重新可见，接下来由宿主淡出粒子。
-        self.assertTrue(self.volume_session.volume.visible)
+        # 交接中段：叠加层半淡、真实体素半显，粒子已经基本落位。
+        self.assertGreater(frame["opacity"], 0.0)
+        self.assertLess(frame["opacity"], 1.0)
+        self.assertTrue(volume.visible)
+        self.assertGreater(volume.GetProperty().GetScalarOpacityUnitDistance(), base)
         self.assertTrue(self.session.intro_active)
+        drift = float(
+            np.mean(np.linalg.norm(self.overlay.last_positions - expected, axis=1))
+        )
+        self.assertLess(drift, 0.25 * half_diagonal)
+
+        # 进度 1：入场结束，叠加层清理，真实体素的不透明度回到基准。
+        self.clock.advance(DEFAULT_DURATION * 0.2)
+        self.session._tick_volume_intro()
+        self.assertFalse(self.session.intro_active)
+        self.assertEqual(self.overlay.cleared, 1)
+        self.assertTrue(volume.visible)
+        self.assertEqual(volume.GetProperty().GetScalarOpacityUnitDistance(), base)
 
     def test_swarm_starts_outside_the_volume_and_converges(self):
         self.load_new_data()
@@ -192,18 +221,24 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.clock.advance(DEFAULT_DURATION * 0.5)
         self.session._tick_volume_intro()
         middle = drift()
-        self.clock.advance(DEFAULT_DURATION * 0.5)
+        self.clock.advance(DEFAULT_DURATION * 0.47)
         self.session._tick_volume_intro()
-        end = drift()
+        late = drift()
         # 粒子从数据体外出发：开场离目标的距离超过数据体的半对角线。
         half_diagonal = 0.5 * float(
             np.linalg.norm((np.asarray(self.volume_session.shape) - 1) * np.asarray([1.0, 1.0, 1.0]))
         )
         self.assertGreater(start, half_diagonal)
-        # 中段收拢、终点落位：离目标的距离单调下降到零。
+        # 中段收拢、末段基本落位：离目标的距离单调下降。
         self.assertGreater(start, middle)
-        self.assertGreater(middle, end)
-        self.assertLess(end, 1e-3)
+        self.assertGreater(middle, late)
+        self.assertLess(late, 0.05 * half_diagonal)
+        self.assertTrue(self.session.intro_active)
+        # 进度 1：入场结束，宿主清掉叠加层。
+        self.clock.advance(DEFAULT_DURATION * 0.03)
+        self.session._tick_volume_intro()
+        self.assertFalse(self.session.intro_active)
+        self.assertEqual(self.overlay.cleared, 1)
 
     # -- 面板 -----------------------------------------------------------
     def test_replay_button_plays_the_swarm_again(self):
