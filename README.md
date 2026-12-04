@@ -22,7 +22,8 @@ BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工
 验证（Windows、仓库 `.venv`）：
 
 - 定向回归：`tests.extensions.test_volume_intro`、`test_volume_intro_session`、`test_compat`、`test_plugin_session`、`test_volume_intro_flow` 共 132 项与插件套件 `tests/plugins/voxel_swarm_intro/` 42 项全部通过；定标零点 49 项处理／窗口与 28 项 core／集成测试、切片内强度积分并集的合成数值回归同样通过。
-- 全量 `python -m unittest discover -s tests -t .`：**2556 项通过**（2026-12-04，236.982 秒，单进程，日志 `.local/logs/release-1.24.0-full.log`）；`compileall` 与 `git diff --check` 通过。
+- 全量 `python -m unittest discover -s tests -t .`：**2556 项通过**（2026-12-04，237.223 秒，单进程，日志 `.local/logs/release-1.24.0-full.log`）；`compileall` 与 `git diff --check` 通过。
+- CI 依赖复跑：按 `requirements.txt` 另建独立环境（Python 3.12、numpy 2.5.5、scipy 1.18.1、matplotlib 3.11.2、vtk 9.7.2、PyQt5 5.15.11）再跑全量，**2556 项通过**（248.966 秒，5 项跳过），日志 `.local/logs/ci-deps-full-2.log`。首次 `v1.24.0` 标签曾因动量定标对话框测试沿用固定数据坐标容差、在 matplotlib 3.11 下差 1 像素失败；现按当前布局把半像素换算成逻辑坐标，布局或字体度量变化不再造成假失败。
 - 真实窗口（`.local/data/WSe2_step.npz`）：`scripts/validation/verify_volume_intro.py` 17 项全部通过、退出码 0，`host_version_pinned: false`。自动入场 20000 个立方体粒子（160000 顶点 / 120000 面片），期间真实体素隐藏、结束后叠加层移除且体素恢复；按面板参数重播 40000 粒子、4 秒；真实交互器上触发交互后 0.041 秒结束；入场前后 `level_data` 的 sha1 一致（`10c36b5053a9`）。报告与截图在 `.local/outputs/volume-intro/`。
 - `check_release_version.py v1.24.0`、`scripts/validation/verify_plugin_release_flow.py` 与 `build_plugin.py flat_band_opacity`／`edc_waterfall`／`voxel_swarm_intro` 通过。
 - 未执行：维护者人工视觉复核（粒子观感、时长与科研出图质量；定标窗口新增按钮的布局与手感）、仅零点的 NPZ／MAT 实窗保存回读、冻结安装包与安装器的人工安装验收（以 CI 产物为准）。

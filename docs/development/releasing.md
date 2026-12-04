@@ -13,7 +13,7 @@ python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 
 版本号示例应与 `bandscope/app_metadata.py` 一致。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
 
-本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。
+本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（见 `tests/ui/test_momentum_calibration_dialog.py` 的 `click_tolerance`），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
 
 ## 插件签名密钥
 

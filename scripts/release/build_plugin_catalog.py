@@ -39,6 +39,7 @@ from bandscope.extensions.catalog import (  # noqa: E402
 from bandscope.extensions.compat import SUPPORTED_API_VERSIONS  # noqa: E402
 from bandscope.extensions.plugin_manager import inspect_archive  # noqa: E402
 from bandscope.extensions.trust import (  # noqa: E402
+    PURPOSE_CATALOG,
     PURPOSE_PLUGIN,
     TRUSTED_PLUGIN_KEYS,
     TrustError,

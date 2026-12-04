@@ -74,18 +74,46 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         QTest.mouseClick(dialog.canvas, Qt.LeftButton, pos=position)
         self.app.processEvents()
 
+    def click_tolerance(self, dialog, point):
+        """整数像素点击的量化误差，按当前布局换算成逻辑坐标。
+
+        新增一行按钮或 matplotlib 字体度量变化都会轻微移动 axes，固定的
+        atol 会随之误报；这里按「半个像素 + 2e-3」逐轴换算，选点真错位
+        （量级在 0.1 以上）仍然会被抓住。
+        """
+        physical = (
+            self.core.logical_to_physical("X", point[0], clamp=False),
+            self.core.logical_to_physical("Y", point[1], clamp=False),
+        )
+        display = dialog.axes.transData.transform(physical)
+        shifted = dialog.axes.transData.inverted().transform(
+            (display[0] + 1.0, display[1] + 1.0)
+        )
+        per_pixel = np.array(
+            [
+                abs(self.core.physical_to_logical("X", shifted[0], clamp=True) - point[0]),
+                abs(self.core.physical_to_logical("Y", shifted[1], clamp=True) - point[1]),
+            ]
+        )
+        return np.maximum(0.005, per_pixel * 0.5 + 0.002)
+
+    def assert_click(self, dialog, actual, expected):
+        # assert_allclose 只接受标量 atol（失败信息里按 :g 格式化），取两轴较大值。
+        tolerance = float(np.max(self.click_tolerance(dialog, expected)))
+        np.testing.assert_allclose(actual, expected, atol=tolerance)
+
     def select_points(self, dialog, first=(0, 0), second=(3, 2)):
         self.click_point(dialog, first)
         self.click_point(dialog, second)
-        np.testing.assert_allclose(dialog.point_a, first, atol=0.005)
-        np.testing.assert_allclose(dialog.point_b, second, atol=0.005)
+        self.assert_click(dialog, dialog.point_a, first)
+        self.assert_click(dialog, dialog.point_b, second)
 
     def select_zero(self, dialog, point):
         dialog.zero_button.click()
         self.assertTrue(dialog.zero_button.isChecked())
         self.click_point(dialog, point)
         self.assertFalse(dialog.zero_button.isChecked())
-        np.testing.assert_allclose(dialog.zero_point, point, atol=0.005)
+        self.assert_click(dialog, dialog.zero_point, point)
 
     def test_slice_uses_canonical_xy_transpose_and_physical_slice_controls(self):
         dialog = self.dialog(energy_index=1, scan_index=1)
@@ -104,13 +132,13 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         np.testing.assert_array_equal(
             dialog.image.get_array(), self.raw[:, :, 0, 1].T
         )
-        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_a, (1.0, 2.0))
         dialog.scan_slider.setValue(0)
         self.app.processEvents()
         np.testing.assert_array_equal(
             dialog.image.get_array(), self.raw[:, :, 0, 0].T
         )
-        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_a, (1.0, 2.0))
         self.assertIn("-0.2 eV", dialog.energy_value_label.text())
         self.assertIn("-1 fs", dialog.scan_value_label.text())
 
@@ -177,21 +205,21 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
     def test_real_mouse_selection_replaces_p2_and_undo_clear_redraw(self):
         dialog = self.dialog()
         self.click_point(dialog, (1, 2))
-        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_a, (1.0, 2.0))
         self.assertIsNone(dialog.point_b)
         self.click_point(dialog, (3, 0))
-        np.testing.assert_allclose(dialog.point_b, (3.0, 0.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_b, (3.0, 0.0))
         self.assertEqual(len(dialog._selection_line.get_xdata()), 2)
         self.assertEqual(len(dialog._markers.get_offsets()), 2)
 
         self.click_point(dialog, (2, 1))
-        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=0.005)
-        np.testing.assert_allclose(dialog.point_b, (2.0, 1.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_a, (1.0, 2.0))
+        self.assert_click(dialog, dialog.point_b, (2.0, 1.0))
         self.assertIn("P2", dialog.point_b_label.text())
         self.assertNotIn("尚未选择", dialog.point_b_label.text())
 
         dialog.undo_button.click()
-        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_a, (1.0, 2.0))
         self.assertIsNone(dialog.point_b)
         self.assertEqual(len(dialog._selection_line.get_xdata()), 0)
         dialog.undo_button.click()
@@ -217,8 +245,8 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         self.assertIn("K0", dialog.zero_value_label.text())
 
         self.click_point(dialog, (0, 0))
-        np.testing.assert_allclose(dialog.point_a, (0.0, 0.0), atol=0.005)
-        np.testing.assert_allclose(dialog.zero_point, (1.0, 1.0), atol=0.005)
+        self.assert_click(dialog, dialog.point_a, (0.0, 0.0))
+        self.assert_click(dialog, dialog.zero_point, (1.0, 1.0))
         self.click_point(dialog, (3, 2))
         dialog.distance_input.setValue(10.0)
         result = dialog._calibration()
@@ -249,7 +277,7 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         dialog.apply_zero_button.click()
 
         self.assertEqual(len(zero_applies), 1)
-        np.testing.assert_allclose(zero_applies[0], (1.0, 1.5), atol=0.005)
+        self.assert_click(dialog, zero_applies[0], (1.0, 1.5))
         self.assertEqual(calibration_applies, [])
         self.assertIn("保留当前定标比例", dialog.status_label.text())
 
@@ -293,8 +321,8 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         point_a, point_b, target, unit = applies[0]
         self.assertEqual(point_a, dialog.point_a)
         self.assertEqual(point_b, dialog.point_b)
-        np.testing.assert_allclose(point_a, (0.0, 0.0), atol=0.005)
-        np.testing.assert_allclose(point_b, (3.0, 2.0), atol=0.005)
+        self.assert_click(dialog, point_a, (0.0, 0.0))
+        self.assert_click(dialog, point_b, (3.0, 2.0))
         self.assertEqual((target, unit), (12.5, "1/Å"))
         self.assertFalse(dialog.save_button.isEnabled())
         dialog.set_applied(False, "应用未成功")
