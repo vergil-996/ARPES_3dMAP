@@ -22,6 +22,7 @@
 - 已验证（仓库 `.venv` Python 3.12.10）：受影响模块 35 + 94 项通过；全量
   `python -m unittest discover -s tests -t . -v` **2635 项通过**，退出码 0；编译与 `git diff --check` 通过。
   合成数据核对：区域内的强点不再撑开背景范围，锁定范围优先，禁用区域与删除后样本并回背景。
+  已随 v1.25.1 发布 GitHub 与 MatElab（2026-12-04），见 [v1.25.1 发布记录](../archive/releases/v1.25.1.md)。
 - 未执行：真实窗口验收（`verify_enhancement_crop_parity.py`、`verify_enhancement_projection.py` 等脚本已改到新规则但未运行）、
   维护者人工视觉复核、发行包与安装器验收。
 - 已知限制：Blender 工程保存的是强度与显示样式，不保存增强区域（`blender_project.py` 重建条目时 `enhancement` 为 `None`），

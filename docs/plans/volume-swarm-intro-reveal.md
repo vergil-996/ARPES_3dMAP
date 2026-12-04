@@ -1,7 +1,7 @@
 # 体素蜂群入场：粒子落位即点亮（逐体素揭示）
 
 - 日期：2026-12-04
-- 状态：已实施。协议、宿主揭示通道、时间线与叠加层、插件、自动化测试、文档与版本号（宿主 1.25.1、插件 1.2.0）已完成；人工复核发现的加载闪屏已修复；WSe₂ 真实窗口验收 43 项通过、帧预算达标；维护者人工视觉复核与 v1.25.1 发布待办。
+- 状态：已实施。协议、宿主揭示通道、时间线与叠加层、插件、自动化测试、文档与版本号（宿主 1.25.1、插件 1.2.0）已完成；人工复核发现的加载闪屏已修复；WSe₂ 真实窗口验收 43 项通过、帧预算达标；已随 v1.25.1 发布 GitHub 与 MatElab；维护者人工视觉复核待办。
 - 维护者决定（2026-12-04 问卷回答）：协议升到 `api_version` 5（`landing` 必填，不做可选扩展）；插件粒子数默认 6 万、上限 20 万。
 
 ## 目标
@@ -118,12 +118,12 @@
 | 集成 `tests/integration/test_volume_intro_flow.py`（进度 1 全部可见体素完全揭示、粒子与体素同步、结束后原始强度 sha1 不变、加载路径的渲染抑制） | 22 项通过 |
 | 插件 `tests/plugins/voxel_swarm_intro/`（错开落位、落位进度单调、每帧耗时上限） | 51 项通过 |
 | 定向合计 | 194 项通过 |
-| 全量回归 `python -m unittest discover -s tests -t . -v` | 2631 项通过、0 失败（2026-12-04，249.163 秒，单进程，日志 `.local/logs/full_regression_1.25.0.txt`） |
+| 全量回归 `python -m unittest discover -s tests -t . -v` | 2635 项通过、0 失败（2026-12-04，253.263 秒，单进程，日志 `.local/logs/full_regression_1.25.1.txt`；含并入本版的背景归一化改动） |
 | 真实窗口验收 `scripts/validation/verify_volume_intro.py`（WSe₂） | 43 项全部通过、退出码 0、`host_version_pinned: false`（含加载闪屏两条新判定） |
 | 帧预算 | 6 万粒子最大 58.3 ms / 中位 41.7 ms（≤ 60 ms）；20 万粒子最大 57.2 ms / 中位 33.8 ms（≤ 80 ms）；一次性准备 377.6–396.2 ms 记 `preroll_ms`，不计入帧预算 |
-| 版本与打包 | `check_release_version.py v1.25.0` 通过；`build_plugin.py voxel_swarm_intro` 生成 `BandScope-voxel_swarm_intro-1.2.0.bsplugin` |
+| 版本与打包 | `check_release_version.py v1.25.1` 通过；`build_plugin.py voxel_swarm_intro` 生成 `BandScope-voxel_swarm_intro-1.2.0.bsplugin` |
 | 维护者人工视觉复核 | **未执行** |
-| 发布 | **未执行** |
+| 发布 | 已随 v1.25.1 发布 GitHub 与 MatElab（2026-12-04），见 [发布记录](../archive/releases/v1.25.1.md) |
 
 真实窗口细节（`.local/data/WSe2_step.npz`）：
 
@@ -161,7 +161,7 @@
 ## 未执行与待办
 
 - 维护者人工视觉复核：全程没有「换渲染方式」的时刻、落位亮度校准后的观感、亮度峰值回落那一小段是否可见、6 万与 20 万粒子下的观感。
-- 发布：标签推送、CI 与 MatElab 发布按 `docs/development/releasing.md` 另行等待维护者确认；本计划不做发布。
+- 发布：已随 v1.25.1 完成（标签 `v1.25.1`、CI run 47351667249、GitHub Release 与 MatElab 记录 `bandscope-release-1.25.1`），见 [发布记录](../archive/releases/v1.25.1.md)。
 - 声明 `api_version` 4 的旧版 `voxel_swarm_intro` 在 1.25.1 上会被兼容判定拒绝：随 v1.24.0 发布的 1.0.0，以及只在本地构建过、没有随 v1.24.1 发布的 1.1.0；需要与 1.25.1 一起换成 1.2.0。
 - 掩码通路未验证、未采用。
 - 与 NaN 掩码网格、裁剪平面、色带锁定、局部增强同时使用的真实窗口验证未做。
@@ -173,7 +173,7 @@
 - 不采用「粒子云渲染成第二个体」的方案。
 - 不改按显示亮度加权的目标体素抽样规则。
 - 不改入场开头的平滑。
-- 不做发布（标签、CI、MatElab 另行等待维护者确认）。
+- 不做发布（原计划）；v1.25.1 发布已由维护者确认并执行。
 
 ## 风险与未验证
 
@@ -202,5 +202,5 @@
 ## 下一步
 
 1. 维护者做人工视觉复核（真实数据，6 万与 20 万粒子）。
-2. 确认后按发布流程处理 v1.25.0（`APP_VERSION` 已到 1.25.0，插件清单 1.2.0）。
-3. 验收与发布收尾后把本计划与材料归档到 `docs/archive/`。
+2. 已按发布流程发布 v1.25.1（`APP_VERSION` 1.25.1，插件清单 1.2.0）。
+3. 人工视觉复核完成后把本计划与材料归档到 `docs/archive/`。
