@@ -127,6 +127,7 @@ class AxisIntervalController(QObject):
             (self._widgets.get("interval_widget"), "endpointPreview", self._on_range_endpoint),
             (self._widgets.get("interval_widget"), "endpointCommitted", self._on_range_endpoint_committed),
             (self._widgets.get("interval_widget"), "centerPreview", self._on_range_center),
+            (self._widgets.get("interval_widget"), "centerCommitted", self._on_range_center_committed),
             (self._widgets.get("interval_widget"), "interactionFinished", self._finish_preview),
             (self._widgets.get("interval_widget"), "lockRequested", self.set_locked),
         )
@@ -375,6 +376,11 @@ class AxisIntervalController(QObject):
             self._apply(lambda interval: self._translate_fourth_axis(interval, value, docking))
             return
         self._apply(lambda interval: interval.set_center(value))
+
+    def _on_range_center_committed(self, value):
+        # 输入的中心按物理坐标精确平移并保持长度，与端点浮框提交一致，
+        # 不套用第四轴拖动停靠。
+        self._commit_value(lambda interval, number: interval.set_center(number), value)
 
     def _fourth_axis_docking(self):
         if self._space is None or self._space.key != "delay":

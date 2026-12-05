@@ -9,15 +9,20 @@
 3. 揭示窗口内画面亮度单调收敛到终值，没有单帧突变（单步 ≤ 0.30 × 终值）；
 4. 结束后揭示通道摘掉、不透明度回到基准：接线恢复，重新渲染后画面逐像素一致；
 5. 整段入场前后原始强度数组逐位不变；
-6. 面板参数（时长、粒子数）经协议声明影响宿主抽样与帧循环；入场期间每帧耗时
-   不超过预算（6 万粒子 60 ms，20 万粒子 80 ms）。自动入场与重播要截图，截图会
-   挤占动画时间，所以耗时在两个不截图的专用阶段（perf60、perf200）里量；
-7. 重播可以对当前数据体再播一次；
-8. 三维视图里一交互就立即跳过动画；
-9. 自动入场第一帧之前不出现完整数据体：新体数据接进管线到入场启动结束之间宿主
-   不出图，入场开始前的帧缓冲也不是完整画面。
+6. 插件管理「已安装」列表里本插件条目末尾的「设置」入口：参数面板包含总开关、六个
+   滑块与「恢复默认」，三维视图「外观」页的卡片只剩「重播入场效果」；对话框里的改动
+   立即对下一次入场生效，「保存为新建默认值」写入本机设置，关闭对话框时未保存的改动
+   丢弃，重新打开时显示已保存的值；面板完整落在对话框视口内，右侧数值不被裁切；
+7. 设置入口里保存的参数（时长、粒子数）经协议声明影响宿主抽样与帧循环；入场期间
+   每帧耗时不超过预算（6 万粒子 60 ms，20 万粒子 80 ms）。自动入场与重播要截图，
+   截图会挤占动画时间，所以耗时在两个不截图的专用阶段（perf60、perf200）里量；
+8. 重播可以对当前数据体再播一次（真实点击外观页卡片的「重播入场效果」）；
+9. 三维视图里一交互就立即跳过动画；
+10. 自动入场第一帧之前不出现完整数据体：新体数据接进管线到入场启动结束之间宿主
+    不出图，入场开始前的帧缓冲也不是完整画面。
 
-输出 .local/outputs/volume-intro/：三维帧缓冲与窗口截图、report.json。
+输出 .local/outputs/volume-intro/：三维帧缓冲与窗口截图、设置对话框与插件管理页截图、
+report.json。
 
 用法::
 
@@ -107,6 +112,11 @@ CAPTURE_TARGETS = (
 )
 #: 这些截图同时保存整个窗口（其余只存三维帧缓冲）。
 WINDOW_SHOTS = ("early", "reveal_d", "final")
+
+#: 重播阶段使用的参数：在设置入口阶段经对话框设置并保存为默认值。
+REPLAY_DURATION = 4.0
+REPLAY_POINTS = 200000
+REPLAY_SPREAD = 1.9
 
 RESULTS = []
 
@@ -398,6 +408,8 @@ class Context:
         self.begin_luminance = None
         #: 性能测量阶段的状态，按点数归档。
         self.perf = {}
+        #: 设置入口阶段：第一步关掉对话框后，等事件循环销毁面板再回来核对。
+        self.settings_done = False
         self.__dict__.update(kwargs)
 
     # -- 截图与取证 ---------------------------------------------------
@@ -462,7 +474,17 @@ class Context:
 
     # -- 阶段调度 -----------------------------------------------------
     def next_stage(self):
-        order = ["load", "auto", "rerender", "replay", "perf60", "perf200", "cancel", "report"]
+        order = [
+            "load",
+            "auto",
+            "rerender",
+            "settings",
+            "replay",
+            "perf60",
+            "perf200",
+            "cancel",
+            "report",
+        ]
         try:
             index = order.index(self.stage)
         except ValueError:
@@ -660,20 +682,190 @@ def stage_rerender(ctx):
     return True
 
 
+def plugin_manager_entry(ctx):
+    """打开「设置 → 应用管理 → 插件管理」，返回（插件管理面板, 本插件条目末尾的设置入口）。"""
+    from bandscope.extensions.plugin_dialog import SETTINGS_COLUMN
+
+    plugin_panel = ctx.window.open_plugin_manager()
+    ctx.app.processEvents()
+    if plugin_panel is None:
+        return None, None
+    row = plugin_panel._row_for_plugin(PLUGIN_ID)
+    entry = plugin_panel.table.cellWidget(row, SETTINGS_COLUMN) if row >= 0 else None
+    return plugin_panel, entry
+
+
+def card_replay_button(ctx):
+    """外观页卡片里的「重播入场效果」按钮；经宿主挂出的卡片找，不碰插件私有字段。"""
+    from PyQt5.QtWidgets import QPushButton
+
+    card = ctx.session._cards.get(PLUGIN_ID)
+    if card is None:
+        return None
+    for button in card.findChildren(QPushButton):
+        if button.text() == "重播入场效果":
+            return button
+    return None
+
+
+def stage_settings(ctx):
+    """插件管理条目末尾的「设置」入口：参数面板、即时生效、保存默认值与关闭丢弃。"""
+    from PyQt5.QtWidgets import QScrollArea
+
+    from bandscope.extensions.ui import SyncedSlider, SyncedSwitch
+
+    if ctx.settings_done:
+        # 第二步：事件循环已经处理完面板销毁，未保存的改动应当已经丢弃。
+        plugin_panel, entry = plugin_manager_entry(ctx)
+        declared = (
+            ctx.plugin.volume_intro_point_count() == REPLAY_POINTS
+            and abs(ctx.plugin.volume_intro_duration() - REPLAY_DURATION) < 1e-6
+        )
+        record(
+            "关闭对话框后未保存的改动已丢弃",
+            declared,
+            "声明 "
+            + str(ctx.plugin.volume_intro_point_count())
+            + " 粒子 / "
+            + str(ctx.plugin.volume_intro_duration())
+            + " 秒",
+        )
+        dialog = None
+        panel = None
+        if entry is not None:
+            entry.click()
+            ctx.app.processEvents()
+            dialog = plugin_panel._settings_dialogs.get(PLUGIN_ID)
+            panel = dialog.panel() if dialog is not None else None
+        shown = bool(
+            panel is not None
+            and panel._sliders["points"][0].value() == int(round(REPLAY_POINTS * 0.001))
+            and panel._sliders["duration"][0].value() == int(round(REPLAY_DURATION * 10))
+            and panel._sliders["spread"][0].value() == int(round(REPLAY_SPREAD * 10))
+        )
+        record("重新打开设置对话框显示已保存的默认值", shown, "")
+        if dialog is not None:
+            dialog.close()
+        if ctx.window.settings_dialog is not None:
+            ctx.window.settings_dialog.close()
+        ctx.app.processEvents()
+        return True
+
+    plugin_panel, entry = plugin_manager_entry(ctx)
+    record(
+        "插件管理条目末尾提供本插件的设置入口",
+        entry is not None and entry.isEnabled(),
+        "" if entry is not None else "没有找到入口按钮",
+    )
+    if entry is None:
+        return True
+    entry.click()
+    ctx.app.processEvents()
+    dialog = plugin_panel._settings_dialogs.get(PLUGIN_ID)
+    panel = dialog.panel() if dialog is not None else None
+    record(
+        "设置入口弹出本插件的设置对话框",
+        dialog is not None and dialog.isVisible() and PLUGIN_ID in dialog.windowTitle(),
+        "" if dialog is None else dialog.windowTitle(),
+    )
+    if panel is None:
+        return True
+    sliders = sorted(getattr(panel, "_sliders", {}) or {})
+    record(
+        "设置面板包含总开关、六个滑块与恢复默认",
+        sliders == ["duration", "magnet", "points", "size", "spread", "swirl"]
+        and hasattr(panel, "switch_enabled")
+        and hasattr(panel, "btn_reset"),
+        "滑块 " + ", ".join(sliders),
+    )
+    record("设置面板不含重播入口", not hasattr(panel, "btn_replay"), "")
+    card = ctx.session._cards.get(PLUGIN_ID)
+    card_sliders = len(card.findChildren(SyncedSlider)) if card is not None else -1
+    card_switches = len(card.findChildren(SyncedSwitch)) if card is not None else -1
+    record(
+        "外观页卡片只剩重播入口",
+        card_replay_button(ctx) is not None and card_sliders == 0 and card_switches == 0,
+        "滑块 " + str(card_sliders) + " 个，开关 " + str(card_switches) + " 个",
+    )
+
+    panel._sliders["duration"][0].setValue(int(round(REPLAY_DURATION * 10)))
+    panel._sliders["points"][0].setValue(int(round(REPLAY_POINTS * 0.001)))
+    panel._sliders["spread"][0].setValue(int(round(REPLAY_SPREAD * 10)))
+    record(
+        "对话框里的改动立即对下一次入场生效",
+        ctx.plugin.volume_intro_point_count() == REPLAY_POINTS
+        and abs(ctx.plugin.volume_intro_duration() - REPLAY_DURATION) < 1e-6,
+        "声明 "
+        + str(ctx.plugin.volume_intro_point_count())
+        + " 粒子 / "
+        + str(ctx.plugin.volume_intro_duration())
+        + " 秒",
+    )
+    dialog.btn_save.click()
+    ctx.app.processEvents()
+    saved = ctx.session.derived_defaults(PLUGIN_ID)
+    record(
+        "「保存为新建默认值」写入本机设置",
+        saved.get("points") == REPLAY_POINTS
+        and abs(float(saved.get("duration", 0.0)) - REPLAY_DURATION) < 1e-6
+        and abs(float(saved.get("spread", 0.0)) - REPLAY_SPREAD) < 1e-6,
+        json.dumps(saved, ensure_ascii=False, sort_keys=True),
+    )
+    # 面板比滚动区视口宽时右侧会被视口裁掉，只剩一条细横向滚动条能拖过去：靠尺寸断言发现。
+    scroll = dialog.findChild(QScrollArea)
+    viewport_width = scroll.viewport().width() if scroll is not None else -1
+    overflow = []
+    if panel.width() > viewport_width:
+        overflow.append("面板 %d > 视口 %d" % (panel.width(), viewport_width))
+    for name, (_slider, value_label, _spec) in panel._sliders.items():
+        if value_label.geometry().right() >= viewport_width:
+            overflow.append(name + " 数值被裁")
+    record(
+        "设置面板完整落在对话框视口内（不横向裁切）",
+        not overflow,
+        "；".join(overflow) if overflow else "面板 %d / 视口 %d" % (panel.width(), viewport_width),
+    )
+    try:
+        dialog.grab().save(str(ctx.args.output_dir / "settings_dialog.png"))
+        ctx.window.settings_dialog.grab().save(str(ctx.args.output_dir / "plugin_manager.png"))
+    except Exception as exc:
+        info("设置入口截图失败：" + str(exc))
+    # 再改一次但不保存：关闭对话框后应当回到已保存的值。
+    panel._sliders["points"][0].setValue(60)
+    record(
+        "未保存的改动同样立即生效",
+        ctx.plugin.volume_intro_point_count() == 60000,
+        "声明 " + str(ctx.plugin.volume_intro_point_count()) + " 粒子",
+    )
+    dialog.close()
+    ctx.app.processEvents()
+    ctx.settings_done = True
+    return False
+
+
 def stage_replay(ctx):
-    """把面板参数调成长时长、20 万粒子，再重播一次。"""
+    """用设置入口里保存的参数（长时长、20 万粒子），点外观页卡片再播一次。"""
     session = ctx.session
     if not ctx.replay_requested:
         ctx.replay_requested = True
-        ctx.plugin.restore_state({"duration": 4.0, "points": 200000, "spread": 1.9})
         ctx.duration = float(ctx.plugin.volume_intro_duration())
+        record(
+            "重播使用设置入口里保存的参数",
+            ctx.plugin.volume_intro_point_count() == REPLAY_POINTS
+            and abs(ctx.duration - REPLAY_DURATION) < 1e-6,
+            "声明时长 " + str(ctx.duration) + " 秒，" + str(ctx.plugin.volume_intro_point_count()) + " 粒子",
+        )
         ctx.replay_begin = ctx.begin_calls
         ctx.replay_time = time.perf_counter()
-        started = session.replay_volume_intro()
+        button = card_replay_button(ctx)
+        started = False
+        if button is not None:
+            button.click()
+            started = bool(session.intro_active)
         record(
-            "按面板参数重播",
-            bool(started),
-            "声明时长 " + str(ctx.duration) + " 秒，" + str(ctx.plugin.volume_intro_point_count()) + " 粒子",
+            "点击外观页卡片的「重播入场效果」",
+            started,
+            "" if button is not None else "没有找到按钮",
         )
         return not started
     if ctx.begin_calls <= ctx.replay_begin:
@@ -729,7 +921,7 @@ def stage_perf(ctx, points, duration):
     session = ctx.session
     if not state["requested"]:
         state["requested"] = True
-        ctx.plugin.restore_state({"duration": duration, "points": points, "spread": 1.9})
+        ctx.plugin.restore_settings({"duration": duration, "points": points, "spread": 1.9})
         ctx.duration = float(ctx.plugin.volume_intro_duration())
         state["begin"] = ctx.begin_calls
         state["time"] = time.perf_counter()
@@ -765,7 +957,7 @@ def stage_cancel(ctx):
     session = ctx.session
     if not ctx.cancel_requested:
         ctx.cancel_requested = True
-        ctx.plugin.restore_state({"duration": 6.0, "points": 20000})
+        ctx.plugin.restore_settings({"duration": 6.0, "points": 20000})
         ctx.duration = float(ctx.plugin.volume_intro_duration())
         ctx.cancel_time = time.perf_counter()
         started = session.replay_volume_intro()
@@ -804,6 +996,7 @@ STAGES = {
     "load": stage_load,
     "auto": stage_auto,
     "rerender": stage_rerender,
+    "settings": stage_settings,
     "replay": stage_replay,
     "perf60": lambda ctx: stage_perf(ctx, 60000, 2.2),
     "perf200": lambda ctx: stage_perf(ctx, 200000, 4.0),

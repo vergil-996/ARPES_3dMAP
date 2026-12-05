@@ -161,6 +161,32 @@ class TimeIntervalControlTests(unittest.TestCase):
         self.assertFalse(self.bar.timeline_group.isHidden())
         self.assertTrue(self.bar.slider_time.isEnabled())
 
+    def test_center_popup_moves_the_physical_interval_centre(self):
+        self.control.range_slider.lock_badge.click()
+        self.control.input_length.setValue(230.0)
+        self.control.input_length.editingFinished.emit()
+        slider = self.control.range_slider
+        popup = slider.coordinate_popup
+        slider._show_popup("center")
+        self.assertTrue(popup.isVisible())
+        self.assertAlmostEqual(
+            popup.value_edit.value(), self.analyzer.time_interval.center, delta=1e-3
+        )
+
+        popup.value_edit.setValue(-100.0)
+        popup.value_edit.editingFinished.emit()
+
+        interval = self.analyzer.time_interval
+        self.assertAlmostEqual(interval.center, -100.0)
+        self.assertAlmostEqual(interval.length, 230.0)
+        self.assertEqual(
+            self.analyzer._time_indices_for_spec(self.spec),
+            interval.to_indices(self.analyzer.time_space.coords),
+        )
+        self.assertEqual(
+            self.analyzer._time_indices_for_spec(self.spec), (0, 2)
+        )
+
     def test_each_page_restores_its_own_frame(self):
         first = self.spec
         second = self.analyzer._test_pages["other"]

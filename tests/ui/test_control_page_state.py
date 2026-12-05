@@ -151,7 +151,7 @@ class ControlPageStateTests(unittest.TestCase):
 
     def test_waterfall_step_controls_moved_out_of_the_shared_page(self):
         # 瀑布图步长已随插件迁移：空白控制页不再保留步长控件与状态，
-        # 相关编辑与默认值由「插件管理 → 插件设置」里的插件面板负责。
+        # 相关编辑与默认值由插件管理条目后的「设置」入口里的插件面板负责。
         blank = BlankControlPage()
         self.assertFalse(hasattr(blank, "waterfall_step_box"))
         self.assertNotIn("waterfall", blank.export_state())

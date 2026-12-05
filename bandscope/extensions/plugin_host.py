@@ -1004,7 +1004,7 @@ class PluginSession:
         self.notify(message, level="info" if ok else "warning")
         return ok
 
-    # -- 插件设置（插件管理 → 插件设置） ---------------------------------
+    # -- 插件设置（插件管理条目后的设置入口） ---------------------------
     def settings_plugin_ids(self) -> List[str]:
         """提供设置界面的已加载插件（按能力判定，不识别具体插件 ID）。"""
         return [
@@ -1061,7 +1061,7 @@ class PluginSession:
             self._failed[key] = f"恢复设置失败：{type(exc).__name__}: {exc}"
 
     def apply_settings_to_current_page(self, plugin_id: str):
-        """「应用当前瀑布图」：把插件当前设置提交到当前派生页（先验证后提交）。
+        """「应用到当前结果页」：把插件当前设置提交到当前派生页（先验证后提交）。
 
         返回 ``(是否提交, 可展示的消息)``；其他页面保留各自参数。
         """

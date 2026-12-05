@@ -16,7 +16,7 @@
 
 - `SettingsDialog` 默认尺寸为 1040×680。「应用管理」左侧二级项直接内嵌 `PluginManagerPanel` 与 `UpdateSettingsPanel`，选中「插件管理」或「更新设置」即显示对应面板；分类页不再有「打开…」按钮，也不存在独立的 `PluginManagerDialog` 或 `UpdateSettingsDialog`。
 - 主窗口 `window.open_plugin_manager()` 复用 `window.settings_dialog`，调用 `select_page('plugins')` 并返回 `PluginManagerPanel`；`SettingsDialog.select_page('updates')` 选中并显示 `UpdateSettingsPanel`。`settings.plugins`／`settings.updates` 是内嵌面板，`panel.window()` 是所属 `SettingsDialog`，不是独立功能窗口。
-- 插件管理保留「已安装」「官方插件」「插件设置」三页签及原有安装、启用／停用、卸载和设置操作。关闭内嵌功能时关闭 `window.settings_dialog`，不得调用 `panel.close()`；`SettingsDialog` 的关闭、隐藏与 Escape／`reject()` 统一清理插件资源并丢弃未保存的更新草稿，重开仍复用同一面板。主窗口关闭时清空设置窗口引用并 `deleteLater()`，避免内嵌原生子控件延迟析构造成退出竞争。
+- 插件管理保留「已安装」「官方插件」「插件设置」三页签及原有安装、启用／停用、卸载和设置操作。（后续变更：2026-12-05 起「插件设置」页签改为每个插件条目后的「设置」入口，点击后弹出该插件的独立设置对话框，见 [插件参数设置条目级入口](../plans/plugin-settings-entry.md)。）关闭内嵌功能时关闭 `window.settings_dialog`，不得调用 `panel.close()`；`SettingsDialog` 的关闭、隐藏与 Escape／`reject()` 统一清理插件资源并丢弃未保存的更新草稿，重开仍复用同一面板。主窗口关闭时清空设置窗口引用并 `deleteLater()`，避免内嵌原生子控件延迟析构造成退出竞争。
 - 更新设置「保存」后留在当前页，「取消」恢复已保存值；「检查更新」先保存再启动手动检查，主设置窗口不关闭。检查或下载期间禁止编辑；MatElab 登录等必要弹窗仍保留。
 
 ## 验证

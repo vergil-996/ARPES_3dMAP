@@ -84,10 +84,13 @@ assert dialog.isVisible() and dialog.isEnabled()
 assert not dialog.isWindow()
 assert dialog.window() is settings
 assert dialog not in QApplication.topLevelWidgets()
-assert dialog.tabs.count() == 3
+assert dialog.tabs.count() == 2
 assert [dialog.tabs.tabText(index) for index in range(dialog.tabs.count())] == [
-    "已安装", "官方插件", "插件设置"
+    "已安装", "官方插件"
 ]
+# 每个插件条目末尾提供设置入口；插件设置不再单独占一个页签。
+assert dialog.table.columnCount() == 4
+assert dialog.table.horizontalHeaderItem(3).text() == "设置"
 assert dialog.btn_install.text() == "安装插件…"
 assert window.open_plugin_manager() is dialog
 assert window.open_plugin_manager() is dialog

@@ -7,7 +7,7 @@
 2. 空间来源固定，时间区间由瀑布页独立持有并可重算；
 3. 自动步长与最近邻采样可用独立复算对上；
 4. **E 翻转开／关**分别验证屏幕、出版图和数值导出在相同 E 坐标下对应一致；
-5. 「插件设置」的保存默认值 / 应用当前页两个操作可用（默认值影响新建页）。
+5. 条目后「设置」入口弹出的对话框里，保存默认值 / 应用到当前结果页两个操作可用（默认值影响新建页）。
 
 输出 `.local/outputs/derived-waterfall/`：屏幕与出版图 PNG、检查报告与数值证据。
 
@@ -418,7 +418,7 @@ def main() -> int:
         ok, message = window.plugin_session._derived.apply_params_to_current_page(
             "edc_waterfall", {"k_step_mode": "auto", "k_step": float(args.step)}
         )
-        record("应用当前瀑布图", ok, message)
+        record("应用到当前结果页", ok, message)
 
         def wait_apply():
             wait_for(
@@ -462,8 +462,10 @@ def main() -> int:
         check_settings_dialog()
 
     def check_settings_dialog():
-        """真实窗口里走一遍「插件管理 → 插件设置」：面板、两个按钮与默认值生效。"""
+        """真实窗口里走一遍条目后的设置入口：对话框、两个按钮与默认值生效。"""
         from PyQt5.QtWidgets import QComboBox, QDoubleSpinBox
+
+        from bandscope.extensions.plugin_dialog import SETTINGS_COLUMN
 
         manager = window.open_plugin_manager()
         if manager is None:
@@ -475,14 +477,27 @@ def main() -> int:
             "插件管理内嵌于主设置窗口",
             settings is not None and settings.isVisible() and manager.window() is settings,
         )
-        manager.tabs.setCurrentIndex(manager._settings_tab_index)
-        sections = dict(manager._settings_sections)
-        record("设置页列出已加载插件", "edc_waterfall" in sections, "、".join(sections))
-        section = sections.get("edc_waterfall")
-        if section is None:
+        row = manager._row_for_plugin("edc_waterfall")
+        entry = manager.table.cellWidget(row, SETTINGS_COLUMN) if row >= 0 else None
+        record(
+            "已安装列表为该插件提供设置入口",
+            entry is not None and entry.isEnabled(),
+            "" if entry is not None else "没有入口",
+        )
+        if entry is None:
             finish()
             return
-        panel = section["panel"]
+        entry.click()
+        dialog = manager._settings_dialogs.get("edc_waterfall")
+        record(
+            "点击入口弹出该插件的设置对话框",
+            dialog is not None and dialog.isVisible(),
+            "" if dialog is not None else "没有对话框",
+        )
+        if dialog is None:
+            finish()
+            return
+        panel = dialog.panel()
         for combo in panel.findChildren(QComboBox):
             index = combo.findData("manual")
             if index >= 0:
@@ -491,7 +506,7 @@ def main() -> int:
         target_step = float(args.step) / 2.0
         if box is not None:
             box.setValue(target_step)
-        section["save"].click()
+        dialog.btn_save.click()
         saved = window.plugin_session.derived_defaults("edc_waterfall")
         record(
             "保存为新建默认值写入本机设置",
@@ -499,10 +514,35 @@ def main() -> int:
             json.dumps(saved, ensure_ascii=False),
         )
 
+        def grab_dark_dialogs():
+            """深色主题下的对话框各抓一张：已打开的，以及按当前主题重新打开的。"""
+            from PyQt5.QtTest import QTest
+
+            window._set_theme("dark")
+            QTest.qWait(150)
+            # 管理页里有一个「可用」的设置入口：切主题后它是否跟着变。
+            settings.grab().save(str(args.output_dir / "settings_dialog_dark.png"))
+            dialog.grab().save(str(args.output_dir / "plugin_settings_dialog_dark.png"))
+            dialog.close()
+            row = manager._row_for_plugin("edc_waterfall")
+            entry = manager.table.cellWidget(row, SETTINGS_COLUMN) if row >= 0 else None
+            if entry is not None:
+                entry.click()
+                fresh = manager._settings_dialogs.get("edc_waterfall")
+                QTest.qWait(400)
+                if fresh is not None:
+                    fresh.grab().save(
+                        str(args.output_dir / "plugin_settings_dialog_dark_fresh.png")
+                    )
+                    fresh.close()
+            window._set_theme("light")
+            QTest.qWait(150)
+
         def after_layout():
             # 等事件循环把新面板布局完成后再抓图，否则抓到的是空容器。
             settings.grab().save(str(args.output_dir / "settings_dialog.png"))
-            # 新页立即使用保存后的默认值；「应用当前瀑布图」把它提交给当前页。
+            dialog.grab().save(str(args.output_dir / "plugin_settings_dialog.png"))
+            # 新页立即使用保存后的默认值；「应用到当前结果页」把它提交给当前页。
             window.timeline_bar.switch_flip.setChecked(False)
             previous = window.left_workspace.current_spec()
             source_page_id = previous.source_page_id
@@ -526,12 +566,13 @@ def main() -> int:
                     settings.close()
                     finish()
                     return
-                manager.on_settings_apply("edc_waterfall")
+                dialog.btn_apply.click()
                 record(
-                    "应用当前瀑布图提交到当前页",
+                    "应用到当前结果页提交到当前页",
                     abs(float((created.params.get("derived_params") or {}).get("k_step", 0.0)) - target_step) < 1e-9,
                     "",
                 )
+                grab_dark_dialogs()
                 settings.close()
                 finish()
 

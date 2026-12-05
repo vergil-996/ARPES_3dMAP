@@ -19,8 +19,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
 
 from bandscope.app.qt_bootstrap import configure_qt_plugin_path
+from bandscope.extensions.api import PluginRecord
 from bandscope.extensions import plugin_dialog as plugin_dialog_module
-from bandscope.extensions.plugin_dialog import PluginManagerPanel, status_text
+from bandscope.extensions.plugin_dialog import SETTINGS_COLUMN, PluginManagerPanel, status_text
 from bandscope.extensions.plugin_manager import InstallSource, PluginManager
 from bandscope.extensions.trust import SOURCE_LOCAL
 from tests.support.plugins import (
@@ -418,6 +419,242 @@ class PluginDialogSelectionTests(unittest.TestCase):
         self.assertFalse(panel._closing)
         self.assertEqual(panel.table.rowCount(), 2)
         session.shutdown.assert_not_called()
+
+
+class _SettingsSession:
+    """行尾设置入口需要的最小会话：面板由替身提供，不碰真实插件实例。"""
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.defaults = {}
+        self.released = []
+        self.panels = {}
+        self.errors = lambda: {}
+
+    def restore_plugin_settings(self, plugin_id):
+        pass
+
+    def create_settings_panel(self, plugin_id):
+        panel = QWidget()
+        self.panels[plugin_id] = panel
+        return panel
+
+    def release_settings_panel(self, plugin_id):
+        self.released.append(plugin_id)
+        self.panels.pop(plugin_id, None)
+
+    def plugin_settings_state(self, plugin_id):
+        return {}
+
+    def save_derived_defaults(self, plugin_id, values):
+        self.defaults[plugin_id] = dict(values)
+
+    def apply_settings_to_current_page(self, plugin_id):
+        return (True, "已应用到当前结果页；其他页面保留各自参数。")
+
+
+class _EntryManager:
+    """只提供条目渲染需要的查询接口；用于只读与无法确认的记录。"""
+
+    def __init__(self, *records, registry_error=""):
+        self._records = {record.plugin_id: record for record in records}
+        self.root = "C:/tmp/extensions"
+        self.registry_error = registry_error
+        self.cleanup_deferred = False
+
+    def plugins(self):
+        return [self._records[key] for key in sorted(self._records)]
+
+    def record(self, plugin_id):
+        return self._records.get(str(plugin_id))
+
+    def incompatible(self):
+        return []
+
+
+def _entry_record(**overrides):
+    record = PluginRecord(
+        plugin_id=SECOND_PLUGIN_ID,
+        manifest=SimpleNamespace(name="设置插件", capabilities=("plugin_settings",)),
+        version="1.0.0",
+    )
+    for key, value in overrides.items():
+        setattr(record, key, value)
+    return record
+
+
+class PluginSettingsEntryTests(unittest.TestCase):
+    """行尾设置入口：只有声明能力的插件才有；未加载时禁用并说明原因。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._root = tempfile.TemporaryDirectory()
+        self.addCleanup(self._root.cleanup)
+        self.root = Path(self._root.name) / "extensions"
+
+    def _manager(self, *, startup=True):
+        manager = PluginManager(root=self.root)
+        self.addCleanup(manager.shutdown)
+        if startup:
+            manager.startup()
+        else:
+            manager.scan()
+        return manager
+
+    def _panel(self, manager):
+        session = _SettingsSession(manager)
+        panel = PluginManagerPanel(_WindowStub(), session)
+        self.addCleanup(panel.deleteLater)
+        self.addCleanup(panel.shutdown)
+        return panel, session
+
+    def _entry(self, panel, plugin_id):
+        row = next(
+            index
+            for index, record in enumerate(panel.manager.plugins())
+            if record.plugin_id == plugin_id
+        )
+        return panel.table.cellWidget(row, SETTINGS_COLUMN)
+
+    def test_manager_keeps_only_installed_and_catalog_tabs(self):
+        install_fake(self.root, PLUGIN_ID)
+        panel, _session = self._panel(self._manager())
+
+        self.assertEqual(
+            [panel.tabs.tabText(index) for index in range(panel.tabs.count())],
+            ["已安装", "官方插件"],
+        )
+        self.assertEqual(panel.table.columnCount(), 4)
+        self.assertEqual(panel.table.horizontalHeaderItem(SETTINGS_COLUMN).text(), "设置")
+
+    def test_entry_appears_only_for_plugins_declaring_settings(self):
+        install_fake(self.root, PLUGIN_ID)
+        install_fake(self.root, SECOND_PLUGIN_ID, capabilities=["plugin_settings"])
+        panel, _session = self._panel(self._manager())
+
+        self.assertIsNone(self._entry(panel, PLUGIN_ID))
+        button = self._entry(panel, SECOND_PLUGIN_ID)
+        self.assertIsNotNone(button)
+        self.assertEqual(button.text(), "设置")
+        self.assertEqual(button.property("pluginId"), SECOND_PLUGIN_ID)
+        self.assertTrue(button.isEnabled())
+        self.assertEqual(button.toolTip(), "")
+
+    def test_disabled_plugin_shows_a_disabled_entry_with_the_reason(self):
+        manifest = manifest_payload(SECOND_PLUGIN_ID, capabilities=["plugin_settings"])
+        digest, path = stage_plugin_content(self.root, SECOND_PLUGIN_ID, manifest=manifest)
+        write_v2_registry(
+            self.root,
+            {SECOND_PLUGIN_ID: v2_entry(manifest, digest=digest, path=path, enabled=False)},
+        )
+        panel, _session = self._panel(self._manager(startup=False))
+
+        button = self._entry(panel, SECOND_PLUGIN_ID)
+        self.assertIsNotNone(button)
+        self.assertFalse(button.isEnabled())
+        self.assertIn("已停用", button.toolTip())
+
+    def test_pending_uninstall_disables_the_entry(self):
+        install_fake(self.root, SECOND_PLUGIN_ID, capabilities=["plugin_settings"])
+        manager = self._manager()
+        manager.note_removal(SECOND_PLUGIN_ID)
+        panel, _session = self._panel(manager)
+        panel.refresh()
+
+        button = self._entry(panel, SECOND_PLUGIN_ID)
+        self.assertFalse(button.isEnabled())
+        self.assertIn("已登记卸载", button.toolTip())
+
+    def test_failed_load_disables_the_entry_with_the_reason(self):
+        manifest = manifest_payload(SECOND_PLUGIN_ID, capabilities=["plugin_settings"])
+        digest, path = stage_plugin_content(self.root, SECOND_PLUGIN_ID, manifest=manifest)
+        write_v2_registry(
+            self.root,
+            {
+                SECOND_PLUGIN_ID: v2_entry(
+                    manifest,
+                    digest=digest,
+                    path=path,
+                    failed={
+                        "version": manifest["version"],
+                        "digest": "f" * 64,
+                        "phase": "load",
+                        "message": "boom",
+                        "at": "2026-10-01T00:00:00+00:00",
+                    },
+                )
+            },
+        )
+        panel, _session = self._panel(self._manager(startup=False))
+
+        button = self._entry(panel, SECOND_PLUGIN_ID)
+        self.assertIsNotNone(button)
+        self.assertFalse(button.isEnabled())
+        self.assertIn("未加载", button.toolTip())
+
+    def test_read_only_and_unconfirmed_records_disable_the_entry(self):
+        readonly_panel, _session = self._panel(
+            _EntryManager(
+                _entry_record(running=True, instance=object()), registry_error="登记表不是 JSON"
+            )
+        )
+        button = self._entry(readonly_panel, SECOND_PLUGIN_ID)
+        self.assertFalse(button.isEnabled())
+        self.assertIn("只读", button.toolTip())
+
+        unconfirmed_panel, _session = self._panel(
+            _EntryManager(_entry_record(unconfirmed_reason="记录不是 JSON 对象"))
+        )
+        button = self._entry(unconfirmed_panel, SECOND_PLUGIN_ID)
+        self.assertFalse(button.isEnabled())
+        self.assertIn("条目无法确认", button.toolTip())
+
+    def test_entry_states_cover_pending_restart_and_loaded_plugins(self):
+        waiting_panel, _session = self._panel(_EntryManager(_entry_record()))
+        button = self._entry(waiting_panel, SECOND_PLUGIN_ID)
+        self.assertFalse(button.isEnabled())
+        self.assertIn("重启", button.toolTip())
+
+        loaded_panel, _session = self._panel(
+            _EntryManager(_entry_record(running=True, instance=object()))
+        )
+        self.assertTrue(self._entry(loaded_panel, SECOND_PLUGIN_ID).isEnabled())
+
+        hidden_panel, _session = self._panel(
+            _EntryManager(
+                _entry_record(
+                    manifest=SimpleNamespace(name="无设置", capabilities=("opacity_multiplier",))
+                )
+            )
+        )
+        self.assertIsNone(self._entry(hidden_panel, SECOND_PLUGIN_ID))
+
+    def test_clicking_the_entry_opens_that_plugin_dialog(self):
+        install_fake(self.root, PLUGIN_ID)
+        install_fake(self.root, SECOND_PLUGIN_ID, capabilities=["plugin_settings"])
+        panel, session = self._panel(self._manager())
+
+        self._entry(panel, SECOND_PLUGIN_ID).click()
+
+        self.assertIn(SECOND_PLUGIN_ID, panel._settings_dialogs)
+        dialog = panel._settings_dialogs[SECOND_PLUGIN_ID]
+        self.assertEqual(dialog.plugin_id, SECOND_PLUGIN_ID)
+        self.assertIs(dialog.panel(), session.panels[SECOND_PLUGIN_ID])
+        self.assertEqual(panel.selected_record().plugin_id, SECOND_PLUGIN_ID)
+
+    def test_refresh_replaces_the_row_buttons(self):
+        install_fake(self.root, SECOND_PLUGIN_ID, capabilities=["plugin_settings"])
+        panel, _session = self._panel(self._manager())
+        first = self._entry(panel, SECOND_PLUGIN_ID)
+
+        panel.refresh()
+
+        second = self._entry(panel, SECOND_PLUGIN_ID)
+        self.assertIsNot(second, first)
+        self.assertEqual(second.property("pluginId"), SECOND_PLUGIN_ID)
 
 
 class StatusTextTests(unittest.TestCase):

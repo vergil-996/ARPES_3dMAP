@@ -20,6 +20,7 @@ from bandscope.core.axis_interval import (
     AxisSpace,
     FourthAxisDragSettings,
 )
+from bandscope.ui.axis_interval_bar import AxisIntervalControl
 from bandscope.ui.axis_interval_controller import (
     AxisIntervalController,
     IntervalEditMode,
@@ -370,6 +371,63 @@ class AxisIntervalControllerTests(unittest.TestCase):
         before = len(h.changed)
         old_slider.setValue(500)
         self.assertEqual(len(h.changed), before)
+
+
+class CenterCommitTests(unittest.TestCase):
+    """区间条中心浮框提交：精确物理平移、保持长度、一次落定。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _bind(self, coords, interval):
+        control = AxisIntervalControl()
+        self.addCleanup(control.range_slider.coordinate_popup.close)
+        self.addCleanup(control.close)
+        controller = AxisIntervalController()
+        changed, committed, locks = [], [], []
+        controller.intervalChanged.connect(lambda: changed.append(True))
+        controller.intervalCommitted.connect(lambda: committed.append(True))
+        controller.lockChanged.connect(locks.append)
+        controller.attach(interval_widget=control, box_length=control.input_length)
+        space = AxisSpace("delay", np.asarray(coords, dtype=float))
+        controller.bind(space, interval)
+        controller.set_mode(IntervalEditMode.FULL)
+        return control, controller, changed, committed, locks
+
+    def test_center_commit_translates_keeps_length_and_commits_once(self):
+        coords = np.array([0.0, 10.0, 30.0, 70.0, 140.0])
+        interval = AxisInterval.from_indices(coords, 1, 3, locked=True)
+        control, controller, changed, committed, locks = self._bind(coords, interval)
+
+        control.centerCommitted.emit(100.0)
+
+        # 输入的中心按物理值精确平移；同一条延迟轴上的拖动预览会按帧停靠
+        # （结果会是 30–140），提交路径不能套用那套规则。
+        self.assertAlmostEqual(controller.interval.center, 100.0)
+        self.assertAlmostEqual(
+            (controller.interval.low, controller.interval.up), (70.0, 130.0)
+        )
+        self.assertTrue(controller.interval.locked)
+        self.assertEqual(changed, [])
+        self.assertEqual(committed, [True])
+        self.assertEqual(locks, [])
+
+    def test_center_commit_stops_at_the_axis_edge_with_the_same_length(self):
+        coords = np.array([0.0, 10.0, 30.0, 70.0, 140.0])
+        interval = AxisInterval.from_indices(coords, 1, 3, locked=True)
+        control, controller, changed, committed, locks = self._bind(coords, interval)
+
+        control.centerCommitted.emit(1000.0)
+
+        self.assertAlmostEqual(
+            (controller.interval.low, controller.interval.up), (80.0, 140.0)
+        )
+        self.assertAlmostEqual(controller.interval.length, 60.0)
+        self.assertTrue(controller.interval.locked)
+        self.assertEqual(changed, [])
+        self.assertEqual(committed, [True])
+        self.assertEqual(locks, [])
 
 
 class FourthAxisControllerTests(unittest.TestCase):

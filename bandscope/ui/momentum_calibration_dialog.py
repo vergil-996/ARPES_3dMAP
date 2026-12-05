@@ -56,6 +56,7 @@ class CalibrationSliceSlider(DualRangeSlider):
         self.endpointPreview.connect(self._change_endpoint)
         self.endpointCommitted.connect(self._change_endpoint)
         self.centerPreview.connect(self._change_center)
+        self.centerCommitted.connect(self._change_center)
         self.lockRequested.connect(self._change_lock)
 
     def rebind(

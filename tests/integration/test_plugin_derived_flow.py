@@ -381,7 +381,7 @@ class PluginDerivedFlowTests(unittest.TestCase):
 
         self.workspace.activate_page(first.page_id)
         before_second = dict(second.params[DERIVED_PARAMS_KEY])
-        # 「应用当前瀑布图」走插件当前设置（手动 0.3）：只有当前页发生变化。
+        # 「应用到当前结果页」走插件当前设置（手动 0.3）：只有当前页发生变化。
         record = self.manager.record("edc_waterfall")
         record.instance.restore_settings({"k_step_mode": "manual", "k_step": 0.3})
         ok, message = self.session.apply_settings_to_current_page("edc_waterfall")

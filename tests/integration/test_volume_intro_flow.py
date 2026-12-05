@@ -19,6 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pyvista as pv
+from PyQt5.QtCore import QEvent
 
 from bandscope.app.refactored_app import My3DAnalyzer, _hold_plotter_render
 from bandscope.app.source_workspace import SourceWorkspaceMixin
@@ -58,6 +59,19 @@ from tests.support.volume_intro import (
 PLUGIN_ID = "voxel_swarm_intro"
 
 
+class _MemorySettings:
+    """替身窗口用的内存设置：默认值读写不落到用户注册表。"""
+
+    def __init__(self):
+        self._values = {}
+
+    def value(self, key, default="", type=None):  # noqa: A002 - 与 QSettings.value 同名
+        return self._values.get(key, default)
+
+    def setValue(self, key, value):
+        self._values[key] = value
+
+
 class SwarmIntroFlowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -86,6 +100,7 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.volume_session, self.plotter = make_volume_session()
         self.addCleanup(self.plotter.close)
         self.window = make_window(self.volume_session)
+        self.window.settings = _MemorySettings()
         self.clock = FakeClock()
         self.overlay = FakeOverlay()
         self.session = PluginSession(
@@ -137,9 +152,28 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.tick(max(0.0, target - elapsed) + (1e-6 if progress >= 1.0 else 0.0))
 
     def make_panel(self):
+        """三维视图「外观」页的卡片：只有重播入口。"""
         panel = self.plugin.create_panel(self.session.host_for(PLUGIN_ID))
         self.addCleanup(panel.deleteLater)
         return panel
+
+    def make_settings_panel(self):
+        """插件管理「设置」入口里的参数面板。"""
+        panel = self.plugin.create_settings_panel(self.session.host_for(PLUGIN_ID))
+        self.addCleanup(panel.deleteLater)
+        return panel
+
+    def close_settings_panel(self, panel):
+        """宿主关闭设置对话框：释放面板并交给事件循环销毁。
+
+        ``processEvents()`` 不处理延迟删除事件，这里显式送一次，等价于真实事件循环
+        在下一轮把面板删掉。
+        """
+        self.session.release_settings_panel(PLUGIN_ID)
+        panel.setParent(None)
+        panel.deleteLater()
+        self.app.processEvents()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def expected_targets(self, count):
         """宿主会抽出的目标体素：场景坐标、显示位置与 C 序平铺下标。"""
@@ -326,7 +360,7 @@ class SwarmIntroFlowTests(unittest.TestCase):
         np.testing.assert_allclose(self.overlay.last_positions, first.positions, atol=1e-4)
         self.assertEqual(self.overlay.last_positions.shape[0], run.source.point_count)
 
-    # -- 面板 -----------------------------------------------------------
+    # -- 面板与设置入口 -------------------------------------------------
     def test_replay_button_plays_the_swarm_again(self):
         panel = self.make_panel()
         self.load_new_data()
@@ -338,23 +372,71 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.assertTrue(self.session.intro_reveal_stats()["bound"])
 
     def test_switch_off_stops_automatic_playback(self):
-        panel = self.make_panel()
+        panel = self.make_settings_panel()
         panel.switch_enabled.setChecked(False)
         self.assertEqual(self.plugin.volume_intro_point_count(), 0)
         self.load_new_data()
         self.assertFalse(self.session.intro_active)
         self.assertEqual(self.overlay.frames, [])
         self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
-        # 关掉之后仍然可以手动重播。
+        # 关掉之后在设置里重新打开，仍然可以用外观页卡片手动重播。
         panel.switch_enabled.setChecked(True)
-        panel.btn_replay.click()
+        self.make_panel().btn_replay.click()
         self.session._intro_timer.stop()
         self.assertTrue(self.session.intro_active)
 
     def test_slider_point_count_reaches_the_host_sampler(self):
-        panel = self.make_panel()
+        panel = self.make_settings_panel()
         panel._sliders["points"][0].setValue(5)  # 刻度 0.001 → 5000 个粒子
         self.assertEqual(self.plugin.volume_intro_point_count(), 5000)
+        self.load_new_data()
+        expected, _weights, _flat = self.expected_targets(5000)
+        self.assertEqual(self.overlay.frames[0]["count"], expected.shape[0])
+        self.assertEqual(expected.shape[0], 5000)
+
+    def test_settings_entry_exposes_every_parameter(self):
+        self.assertIn(PLUGIN_ID, self.session.settings_plugin_ids())
+        self.session.restore_plugin_settings(PLUGIN_ID)
+        panel = self.session.create_settings_panel(PLUGIN_ID)
+        self.addCleanup(panel.deleteLater)
+        self.assertIsNotNone(panel)
+        self.assertEqual(
+            sorted(panel._sliders),
+            ["duration", "magnet", "points", "size", "spread", "swirl"],
+        )
+        self.assertTrue(hasattr(panel, "switch_enabled"))
+        self.assertTrue(hasattr(panel, "btn_reset"))
+        self.assertFalse(hasattr(panel, "btn_replay"))
+        # 外观页卡片只剩重播入口。
+        card = self.make_panel()
+        self.assertTrue(hasattr(card, "btn_replay"))
+        self.assertFalse(hasattr(card, "switch_enabled"))
+        self.assertFalse(hasattr(card, "_sliders"))
+
+    def test_settings_entry_saves_defaults_and_discards_unsaved_edits(self):
+        self.session.restore_plugin_settings(PLUGIN_ID)
+        panel = self.session.create_settings_panel(PLUGIN_ID)
+        panel._sliders["points"][0].setValue(5)
+        panel._sliders["duration"][0].setValue(35)
+        # 对话框里的改动立即对下一次入场生效。
+        self.assertEqual(self.plugin.volume_intro_point_count(), 5000)
+        state = self.session.plugin_settings_state(PLUGIN_ID)
+        self.assertEqual(state["points"], 5000)
+        self.assertAlmostEqual(state["duration"], 3.5)
+        self.session.save_derived_defaults(PLUGIN_ID, state)
+        self.assertEqual(self.session.derived_defaults(PLUGIN_ID)["points"], 5000)
+        # 再改一次但不保存：关闭对话框后回到已保存的值。
+        panel._sliders["points"][0].setValue(20)
+        self.assertEqual(self.plugin.volume_intro_point_count(), 20000)
+        self.close_settings_panel(panel)
+        self.assertEqual(self.plugin.volume_intro_point_count(), 5000)
+        self.assertAlmostEqual(self.plugin.volume_intro_duration(), 3.5)
+
+    def test_saved_defaults_drive_the_next_intro(self):
+        self.session.save_derived_defaults(PLUGIN_ID, {"points": 5000, "duration": 3.0})
+        self.make_panel()  # 卡片挂载时载入已保存的默认值
+        self.assertEqual(self.plugin.volume_intro_point_count(), 5000)
+        self.assertAlmostEqual(self.plugin.volume_intro_duration(), 3.0)
         self.load_new_data()
         expected, _weights, _flat = self.expected_targets(5000)
         self.assertEqual(self.overlay.frames[0]["count"], expected.shape[0])
@@ -363,6 +445,7 @@ class SwarmIntroFlowTests(unittest.TestCase):
     def test_replay_button_reports_when_there_is_no_3d_view(self):
         panel = self.make_panel()
         window = make_window(self.volume_session, view_3d=False)
+        window.settings = _MemorySettings()
         session = PluginSession(window, manager=self.manager, intro_overlay=self.overlay)
         self.addCleanup(session.shutdown)
         panel.deleteLater()

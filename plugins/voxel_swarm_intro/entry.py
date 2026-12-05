@@ -4,11 +4,20 @@
 职责边界：
 
 * 持有 :class:swarm.SwarmParams（总开关、时长、粒子数、磁力、旋进、散开范围、
-  粒子尺寸），面板只是它的一层视图。
+  粒子尺寸）。参数只在设置面板里编辑，面板只是它的一层视图。
 * 实现协议里的入场钩子：声明点数与时长、按宿主给的目标体素准备粒子状态、按进度
   交回纯数据点集。
 * **不碰渲染、不碰 VTK、不改强度数组**：点集交给宿主校验和绘制，真实体素的显隐
   与淡入也由宿主负责。
+
+参数归属：
+
+* 参数是**插件级设置**，唯一入口是插件管理里本插件条目末尾的「设置」（声明
+  plugin_settings 能力）。宿主打开对话框前先用保存的默认值复位，这里由
+  restore_settings 接收；「保存为新建默认值」经 export_settings 取走当前参数。
+* 关闭对话框时宿主释放面板：未保存的改动在这里丢弃，参数回到已保存的默认值。
+* 参数不再随页面保存：export_state 不再产出页面参数，restore_state 忽略旧页面与
+  复现文件里保存的值。
 """
 from __future__ import annotations
 
@@ -30,13 +39,15 @@ LEVEL_WARNING = "warning"
 
 
 class VoxelSwarmIntroPlugin(Plugin):
-    """插件主体。宿主为每个页面各建一个实例。"""
+    """插件主体。参数是插件级设置；外观页卡片只提供重播入口。"""
 
     def __init__(self):
         self._host = None
         self._params = SwarmParams()
         self._panel: Optional[QWidget] = None
+        self._settings_panel: Optional[QWidget] = None
         self._swarm: Optional[SwarmState] = None
+        self._defaults_loaded = False
 
     # ------------------------------------------------------------------
     # 协议：面板
@@ -46,11 +57,40 @@ class VoxelSwarmIntroPlugin(Plugin):
         from .controls import SwarmPanel
 
         self._host = host
-        panel = SwarmPanel(self._params)
-        panel.changed.connect(self._on_panel_changed)
+        self._load_saved_defaults_once()
+        panel = SwarmPanel()
         panel.replay_requested.connect(self._on_replay_requested)
         self._panel = panel
         return panel
+
+    def create_settings_panel(self, host):
+        """参数面板；宿主挂进插件管理里本插件的设置对话框并负责释放。"""
+        # 延迟导入：与外观页卡片一样，只有真正要建面板时才导入控件类。
+        from .settings_panel import SwarmSettingsPanel
+
+        self._host = host
+        self._load_saved_defaults_once()
+        panel = SwarmSettingsPanel(self._params)
+        panel.changed.connect(self._on_params_changed)
+        # 面板销毁就是对话框关闭：只对当前这块面板生效，旧面板的销毁不能覆盖新面板的改动。
+        panel.destroyed.connect(
+            lambda *_args, closed=panel: self._on_settings_panel_destroyed(closed)
+        )
+        self._settings_panel = panel
+        return panel
+
+    # ------------------------------------------------------------------
+    # 协议：设置（plugin_settings）
+    # ------------------------------------------------------------------
+    def export_settings(self) -> Dict[str, Any]:
+        """当前参数；宿主「保存为新建默认值」时取走。"""
+        return self._params.to_state()
+
+    def restore_settings(self, state: Mapping[str, Any]) -> None:
+        """按宿主保存的默认值复位参数；没有保存过就回到出厂默认。"""
+        payload = dict(state or {})
+        self._warn_newer_schema(payload)
+        self._apply_params(SwarmParams.from_state(payload))
 
     # ------------------------------------------------------------------
     # 协议：入场叠加层（API 5）
@@ -92,24 +132,12 @@ class VoxelSwarmIntroPlugin(Plugin):
     # 协议：状态
     # ------------------------------------------------------------------
     def export_state(self) -> Dict[str, Any]:
-        return self._params.to_state()
+        """参数不再随页面保存：统一由插件管理里的设置入口维护。"""
+        return {}
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
-        """恢复参数快照；容忍缺失、多余与类型不对的字段。"""
-        if not state:
-            return
-        try:
-            schema = int(state.get("schema", SCHEMA_VERSION))
-        except (TypeError, ValueError):
-            schema = SCHEMA_VERSION
-        if schema > SCHEMA_VERSION:
-            self._notify(
-                "页面保存的参数来自更新的插件版本，已按当前版本尽力恢复。",
-                LEVEL_WARNING,
-            )
-        self._params = SwarmParams.from_state(state)
-        self._swarm = None
-        self._refresh_panel()
+        """旧页面与复现文件里保存的参数不再生效；容忍并忽略。"""
+        return None
 
     def reset_for_new_data(self) -> None:
         """换数据时只清掉绑定旧数据的粒子状态；参数与数据无关，保持不变。"""
@@ -118,18 +146,87 @@ class VoxelSwarmIntroPlugin(Plugin):
     def release(self) -> None:
         self._swarm = None
         self._panel = None
+        self._settings_panel = None
         self._host = None
 
     # ------------------------------------------------------------------
     # 内部
     # ------------------------------------------------------------------
-    def _on_panel_changed(self) -> None:
-        # 参数变了：下一次入场按新参数重新准备粒子，正在播放的不受影响。
+    def _load_saved_defaults_once(self) -> None:
+        """第一次拿到宿主句柄时载入「保存为新建默认值」的参数。"""
+        if self._defaults_loaded:
+            return
+        self._defaults_loaded = True
+        saved = self._saved_defaults()
+        if saved:
+            self._params = SwarmParams.from_state(saved)
+
+    def _saved_defaults(self) -> Dict[str, Any]:
+        host = self._host
+        if host is None:
+            return {}
+        try:
+            return dict(host.defaults() or {})
+        except Exception:
+            return {}
+
+    def _apply_params(self, params: SwarmParams) -> None:
+        """换成新参数；确实变了才丢掉已准备的粒子，并同步仍然开着的设置面板。"""
+        previous = self._params.to_state()
+        self._params = params
+        if params.to_state() != previous:
+            # 参数变了：下一次入场按新参数重新准备粒子。
+            self._swarm = None
+        panel = self._live_settings_panel()
+        if panel is not None:
+            panel.set_params(params)
+
+    def _warn_newer_schema(self, payload: Mapping[str, Any]) -> None:
+        try:
+            schema = int(payload.get("schema", SCHEMA_VERSION))
+        except (TypeError, ValueError):
+            schema = SCHEMA_VERSION
+        if schema > SCHEMA_VERSION:
+            self._notify(
+                "保存的设置来自更新的插件版本，已按当前版本尽力恢复。",
+                LEVEL_WARNING,
+            )
+
+    def _live_settings_panel(self):
+        panel = self._settings_panel
+        if panel is None:
+            return None
+        try:
+            panel.isVisible()
+        except RuntimeError:
+            # 面板所属的窗口已经销毁：丢开引用即可。
+            self._settings_panel = None
+            return None
+        return panel
+
+    def _on_params_changed(self) -> None:
+        # 参数变了：下一次入场按新参数重新准备粒子。
         self._swarm = None
+
+    def _on_settings_panel_destroyed(self, panel) -> None:
+        """设置对话框关闭：未保存的改动丢弃，参数回到已保存的默认值。"""
+        if self._settings_panel is not panel:
+            return
+        self._settings_panel = None
+        try:
+            self._apply_params(SwarmParams.from_state(self._saved_defaults()))
+        except Exception:
+            pass
 
     def _on_replay_requested(self) -> None:
         host = self._host
         if host is None:
+            return
+        if not self._params.clamped().enabled:
+            self._notify(
+                "入场效果已在插件设置里关闭；到插件管理里本插件的「设置」重新开启后才能重播。",
+                LEVEL_INFO,
+            )
             return
         try:
             started = bool(host.replay_volume_intro())
@@ -141,15 +238,6 @@ class VoxelSwarmIntroPlugin(Plugin):
                 "入场效果没有启动：请确认当前是三维视图，且数据体已经加载。", LEVEL_INFO
             )
 
-    def _refresh_panel(self) -> None:
-        panel = self._panel
-        if panel is None:
-            return
-        try:
-            panel.refresh_from_state()
-        except Exception:
-            pass
-
     def _notify(self, message: str, level: str = LEVEL_INFO) -> None:
         host = self._host
         if host is None:
@@ -160,7 +248,7 @@ class VoxelSwarmIntroPlugin(Plugin):
             pass
 
 
-#: 清单 `entry_point` 指向的名字；保留一个显式别名便于阅读。
+#: 清单 entry_point 指向的名字；保留一个显式别名便于阅读。
 PluginClass = VoxelSwarmIntroPlugin
 
 __all__ = ["VoxelSwarmIntroPlugin", "PluginClass", CAPABILITY_VOLUME_INTRO_OVERLAY]

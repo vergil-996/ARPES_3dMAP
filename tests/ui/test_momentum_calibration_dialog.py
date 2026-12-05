@@ -12,7 +12,10 @@ from PyQt5.QtWidgets import QApplication
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.ui import theme
 from bandscope.ui.axis_interval_bar import DualRangeSlider
-from bandscope.ui.momentum_calibration_dialog import MomentumCalibrationDialog
+from bandscope.ui.momentum_calibration_dialog import (
+    CalibrationSliceSlider,
+    MomentumCalibrationDialog,
+)
 
 
 class MomentumCalibrationDialogTests(unittest.TestCase):
@@ -201,6 +204,41 @@ class MomentumCalibrationDialogTests(unittest.TestCase):
         self.assertTrue(slider.interval.locked)
         self.assertEqual(slider.interval.length, 0.0)
         np.testing.assert_array_equal(dialog.image.get_array(), self.raw[:, :, 0, 0].T)
+
+    def test_center_popup_commits_centre_and_keeps_length(self):
+        slider = CalibrationSliceSlider("E", np.linspace(-1.0, 1.0, 11), index=5)
+        self.addCleanup(slider.coordinate_popup.close)
+        self.addCleanup(slider.close)
+        slider.show()
+        self.app.processEvents()
+        slider.lock_badge.click()
+        self.app.processEvents()
+        self.assertFalse(slider.interval.locked)
+
+        slider.interval.set_low(-0.5)
+        slider.interval.set_up(0.5)
+        slider.sync(slider.space, slider.interval)
+        self.assertTrue(slider._has_center_handle())
+        changes = []
+        values = []
+        slider.intervalChanged.connect(lambda: changes.append(True))
+        slider.valueChanged.connect(values.append)
+
+        slider._show_popup("center")
+        popup = slider.coordinate_popup
+        self.assertTrue(popup.isVisible())
+        self.assertAlmostEqual(popup.value_edit.value(), slider.interval.center, delta=1e-3)
+        self.assertIn("中心", popup.value_edit.accessibleName())
+
+        popup.value_edit.setValue(0.2)
+        popup.value_edit.editingFinished.emit()
+
+        self.assertAlmostEqual(slider.interval.center, 0.2)
+        self.assertAlmostEqual(slider.interval.length, 1.0)
+        self.assertAlmostEqual((slider.interval.low, slider.interval.up), (-0.3, 0.7))
+        self.assertEqual(changes, [True])
+        self.assertEqual(values, [6])
+        self.assertFalse(popup.isVisible())
 
     def test_real_mouse_selection_replaces_p2_and_undo_clear_redraw(self):
         dialog = self.dialog()

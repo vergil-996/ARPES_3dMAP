@@ -646,7 +646,7 @@ class DerivedPageController:
         self.window.commit_derived_page_params(
             spec, params=dict(params or {}), title=validated.title or str(spec.title)
         )
-        return True, "已应用到当前瀑布图；其他页面保留各自参数。"
+        return True, "已应用到当前结果页；其他页面保留各自参数。"
 
 
 def _show_error_message(window, title: str, message: str) -> None:

@@ -60,11 +60,14 @@ class SettingsWindowTests(unittest.TestCase):
         self.assertFalse(plugins.isWindow())
         self.assertIs(plugins.window(), dialog)
         self.assertNotIn(plugins, QApplication.topLevelWidgets())
-        self.assertEqual(plugins.tabs.count(), 3)
+        self.assertEqual(plugins.tabs.count(), 2)
         self.assertEqual(
             [plugins.tabs.tabText(index) for index in range(plugins.tabs.count())],
-            ["已安装", "官方插件", "插件设置"],
+            ["已安装", "官方插件"],
         )
+        # 每个插件条目末尾提供设置入口；插件设置不再单独占一个页签。
+        self.assertEqual(plugins.table.columnCount(), 4)
+        self.assertEqual(plugins.table.horizontalHeaderItem(3).text(), "设置")
         self.assertTrue(plugins.btn_install.isVisible())
         self.assertIs(window.open_plugin_manager(), plugins)
         self.assertIs(window.open_plugin_manager(), plugins)

@@ -83,25 +83,42 @@ class CoordinatePopup(QFrame):
         interval = slider._interval
         if space is None or interval is None:
             return
-        value = interval.low if endpoint == "low" else interval.up
+        center = endpoint == "center"
+        value = interval.center if center else (
+            interval.low if endpoint == "low" else interval.up
+        )
         unit = "" if space.describes_index else space.unit
+        minimum, maximum = space.minimum, space.maximum
+        if center:
+            # 整体平移保持长度，可编辑范围收窄到中心实际可达的区间。
+            half = interval.length / 2.0
+            minimum, maximum = minimum + half, maximum - half
+            if minimum > maximum:
+                minimum = maximum
         self.value_edit.blockSignals(True)
         self.value_edit.setDecimals(space.decimals)
-        self.value_edit.setRange(space.minimum, space.maximum)
+        self.value_edit.setRange(minimum, maximum)
         self.value_edit.setSingleStep(space.step)
         self.value_edit.setSuffix(f" {unit}" if unit else "")
         self.value_edit.setValue(value)
         self.value_edit.blockSignals(False)
-        color = (theme.RANGE_HANDLE_DARK_FILL if endpoint == "low"
-                 else theme.RANGE_HANDLE_LIGHT_FILL)
-        border = (theme.RANGE_HANDLE_DARK_BORDER if endpoint == "low"
-                  else theme.RANGE_HANDLE_LIGHT_BORDER)
+        if center:
+            # 与 _draw_center_handle 一致：标记按主题取反色。
+            light = theme.current_theme() == "light"
+            color = (theme.RANGE_HANDLE_LIGHT_FILL if light
+                     else theme.RANGE_HANDLE_DARK_FILL)
+            border = (theme.RANGE_HANDLE_DARK_FILL if light
+                      else theme.RANGE_HANDLE_LIGHT_FILL)
+        else:
+            color = (theme.RANGE_HANDLE_DARK_FILL if endpoint == "low"
+                     else theme.RANGE_HANDLE_LIGHT_FILL)
+            border = (theme.RANGE_HANDLE_DARK_BORDER if endpoint == "low"
+                      else theme.RANGE_HANDLE_LIGHT_BORDER)
         self.endpoint_marker.setStyleSheet(
             f"background: {color}; border: 1px solid {border}; border-radius: 3px;"
         )
-        self.value_edit.setAccessibleName(
-            f"{space.display_label} {'下限' if endpoint == 'low' else '上限'}"
-        )
+        role = "中心" if center else ("下限" if endpoint == "low" else "上限")
+        self.value_edit.setAccessibleName(f"{space.display_label} {role}")
         self.adjustSize()
         anchor = QPoint(global_center) - QPoint(self.width() // 2, self.height() + 12)
         screen = QApplication.screenAt(global_center) or QApplication.primaryScreen()
@@ -224,6 +241,7 @@ class DualRangeSlider(QWidget):
     endpointPreview = pyqtSignal(str, float)
     endpointCommitted = pyqtSignal(str, float)
     centerPreview = pyqtSignal(float)
+    centerCommitted = pyqtSignal(float)
     interactionFinished = pyqtSignal()
     lockRequested = pyqtSignal(bool)
 
@@ -249,7 +267,7 @@ class DualRangeSlider(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setMouseTracking(True)
         self.setCursor(Qt.ArrowCursor)
-        self.setToolTip("拖动黑白端点调整区间；拖动中点下方圆点整体平移")
+        self.setToolTip("拖动黑白端点调整区间；拖动中点下方圆点整体平移；悬停端点或圆点可编辑坐标")
         self.lock_badge = LockBadge(self)
         self.lock_badge.clicked.connect(lambda: self.lockRequested.emit(False))
         self.lock_badge.hide()
@@ -359,13 +377,15 @@ class DualRangeSlider(QWidget):
         target = self._target_at(event.pos())
         if target is None:
             return
-        if target == "center" or self._interval.locked:
+        # 浮框目标在按下时确定并在整个拖动中保持，避免中途从下限跳成中心。
+        if target == "center":
+            self._drag_mode = "center"
+            self._popup_endpoint = "center"
+            self._show_popup("center")
+        elif self._interval.locked:
             self._drag_mode = "center"
             self._popup_endpoint = "low"
-            if self._interval.locked:
-                self._show_popup("low")
-            else:
-                self.coordinate_popup.hide()
+            self._show_popup("low")
         else:
             self._drag_mode = target
             self._popup_endpoint = target
@@ -381,10 +401,10 @@ class DualRangeSlider(QWidget):
             value = self._value_for(event.pos().x())
             if self._drag_mode == "center":
                 self.centerPreview.emit(self._drag_center + value - self._drag_origin)
-                # 合拢/锁定后拖的是整体平移，浮框也要跟着手柄走。以前这条
-                # 分支只发预览，浮框停在按下时的位置和坐标，看起来像“跟不上”。
-                if self._interval.locked:
-                    self._show_popup("low")
+                # 整体平移时浮框要跟着手柄走：按下时确定的目标（圆点是中心，
+                # 合拢合并手柄与锁定端点是下限）每次按模型重锚，而不是跟光标。
+                if self._popup_endpoint == "center" or self._interval.locked:
+                    self._show_popup(self._popup_endpoint)
             else:
                 self.endpointPreview.emit(self._drag_mode, value)
                 self._show_popup(self._drag_mode)
@@ -394,9 +414,12 @@ class DualRangeSlider(QWidget):
         if target != self._hovered:
             self._hovered = target
             self.setCursor(Qt.PointingHandCursor if target is not None else Qt.ArrowCursor)
-            if target in ("low", "up") or (target == "center" and self._interval.locked):
+            if target in ("low", "up"):
                 self._popup_endpoint = "low" if self._interval.locked else target
                 self._show_popup(self._popup_endpoint)
+            elif target == "center":
+                self._popup_endpoint = "center"
+                self._show_popup("center")
             else:
                 self.coordinate_popup.schedule_hide()
         self.update()
@@ -429,12 +452,22 @@ class DualRangeSlider(QWidget):
     def _show_popup(self, endpoint):
         if self._space is None or self._interval is None:
             return
+        if endpoint == "center" and not self._has_center_handle():
+            # 圆点只在区间分离时存在；合拢后没有可编辑的中心。
+            self.coordinate_popup.schedule_hide()
+            return
         self._popup_endpoint = endpoint
-        x = self.handle_center("low" if self._interval.locked else endpoint)
+        if endpoint == "center":
+            x = self.center_handle_center().x()
+        else:
+            x = self.handle_center("low" if self._interval.locked else endpoint)
         global_center = self.mapToGlobal(QPoint(int(x), 4))
         self.coordinate_popup.present(self, endpoint, global_center)
 
     def _commit_popup(self, value):
+        if self._popup_endpoint == "center":
+            self.centerCommitted.emit(float(value))
+            return
         self.endpointCommitted.emit(self._popup_endpoint, float(value))
 
     def paintEvent(self, _event):
@@ -514,6 +547,7 @@ class AxisIntervalControl(QWidget):
     endpointPreview = pyqtSignal(str, float)
     endpointCommitted = pyqtSignal(str, float)
     centerPreview = pyqtSignal(float)
+    centerCommitted = pyqtSignal(float)
     interactionFinished = pyqtSignal()
     lockRequested = pyqtSignal(bool)
 
@@ -538,6 +572,7 @@ class AxisIntervalControl(QWidget):
         self.range_slider.endpointPreview.connect(self.endpointPreview)
         self.range_slider.endpointCommitted.connect(self.endpointCommitted)
         self.range_slider.centerPreview.connect(self.centerPreview)
+        self.range_slider.centerCommitted.connect(self.centerCommitted)
         self.range_slider.interactionFinished.connect(self.interactionFinished)
         self.range_slider.lockRequested.connect(self.lockRequested)
 

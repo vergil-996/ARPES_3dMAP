@@ -68,6 +68,15 @@ class DualIntervalMouseTests(unittest.TestCase):
         QApplication.sendEvent(self.slider, move)
         QApplication.sendEvent(self.slider, release)
 
+    def _hover(self, point):
+        move = QMouseEvent(QEvent.MouseMove, point, Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+        QApplication.sendEvent(self.slider, move)
+
+    def _popup_offset_from_center_handle(self):
+        popup = self.slider.coordinate_popup
+        anchor = self.slider.mapToGlobal(self._point("center")).x()
+        return abs(popup.pos().x() + popup.width() // 2 - anchor)
+
     def _bind_fourth_axis(self, coords, settings=None, interval=None):
         self.space = AxisSpace("delay", np.asarray(coords, dtype=float))
         self.controller.set_fourth_axis_drag(settings)
@@ -238,6 +247,136 @@ class DualIntervalMouseTests(unittest.TestCase):
         QTest.keyClick(popup.value_edit, Qt.Key_Escape)
         self.assertAlmostEqual(self.controller.interval.low, before)
         self.assertFalse(popup.isVisible())
+
+    def test_hovering_center_handle_shows_editable_center_popup(self):
+        slider = self.slider
+        popup = slider.coordinate_popup
+        self._hover(self._point("center"))
+
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(slider._popup_endpoint, "center")
+        self.assertAlmostEqual(
+            popup.value_edit.value(), self.controller.interval.center, delta=1e-3
+        )
+        self.assertIn("中心", popup.value_edit.accessibleName())
+        self.assertLessEqual(self._popup_offset_from_center_handle(), 2)
+
+    def test_center_popup_follows_the_handle_while_dragging(self):
+        slider = self.slider
+        popup = slider.coordinate_popup
+        before = self.controller.interval.center
+        start = self._point("center")
+        self._drag(start, QPoint(start.x() + 60, start.y()))
+
+        interval = self.controller.interval
+        self.assertGreater(interval.center, before)
+        self.assertAlmostEqual(interval.length, 1.0)
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(slider._popup_endpoint, "center")
+        self.assertAlmostEqual(popup.value_edit.value(), interval.center, delta=1e-3)
+        self.assertLessEqual(self._popup_offset_from_center_handle(), 2)
+        self.assertEqual(len(self.commits), 1)
+
+    def test_center_popup_commits_center_and_keeps_length(self):
+        slider = self.slider
+        popup = slider.coordinate_popup
+        slider._show_popup("center")
+        self.assertTrue(popup.isVisible())
+
+        popup.value_edit.setValue(0.3)
+        popup.value_edit.editingFinished.emit()
+
+        interval = self.controller.interval
+        self.assertAlmostEqual(interval.center, 0.3)
+        self.assertAlmostEqual(interval.length, 1.0)
+        self.assertAlmostEqual((interval.low, interval.up), (-0.2, 0.8))
+        self.assertFalse(interval.locked)
+        self.assertEqual(len(self.commits), 1)
+        self.assertFalse(popup.isVisible())
+
+    def test_center_popup_escape_leaves_the_model_unchanged(self):
+        slider = self.slider
+        popup = slider.coordinate_popup
+        slider._show_popup("center")
+        before = self.controller.interval.as_dict()
+
+        popup.value_edit.setValue(0.4)
+        QTest.keyClick(popup.value_edit, Qt.Key_Escape)
+
+        self.assertEqual(self.controller.interval.as_dict(), before)
+        self.assertEqual(self.commits, [])
+        self.assertFalse(popup.isVisible())
+
+    def test_center_popup_range_and_edge_clamp_keep_length(self):
+        slider = self.slider
+        popup = slider.coordinate_popup
+        slider._show_popup("center")
+        self.assertAlmostEqual(popup.value_edit.minimum(), -0.5)
+        self.assertAlmostEqual(popup.value_edit.maximum(), 0.5)
+
+        popup.value_edit.setValue(0.9)
+        popup.value_edit.editingFinished.emit()
+
+        interval = self.controller.interval
+        self.assertAlmostEqual(interval.center, 0.5)
+        self.assertAlmostEqual(interval.length, 1.0)
+        self.assertAlmostEqual((interval.low, interval.up), (0.0, 1.0))
+
+    def test_locked_separated_center_handle_shows_center_instead_of_low(self):
+        self.controller.set_locked(True)
+        self.controller.sync_widgets()
+        slider = self.slider
+        popup = slider.coordinate_popup
+
+        self._hover(self._point("center"))
+
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(slider._popup_endpoint, "center")
+        self.assertAlmostEqual(
+            popup.value_edit.value(), self.controller.interval.center, delta=1e-3
+        )
+        self.assertNotAlmostEqual(
+            popup.value_edit.value(), self.controller.interval.low, delta=0.1
+        )
+
+    def test_locked_endpoint_drag_keeps_the_low_popup(self):
+        self.controller.set_locked(True)
+        self.controller.sync_widgets()
+        slider = self.slider
+        popup = slider.coordinate_popup
+        start = self._point("up")
+
+        self._drag(start, QPoint(start.x() + 60, start.y()))
+
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(slider._popup_endpoint, "low")
+        self.assertAlmostEqual(
+            popup.value_edit.value(), self.controller.interval.low, delta=1e-3
+        )
+
+    def test_endpoint_hover_still_commits_through_endpoint_signal(self):
+        slider = self.slider
+        popup = slider.coordinate_popup
+        endpoints = []
+        centers = []
+        slider.endpointCommitted.connect(
+            lambda endpoint, value: endpoints.append((endpoint, value))
+        )
+        slider.centerCommitted.connect(centers.append)
+
+        self._hover(self._point("up"))
+
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(slider._popup_endpoint, "up")
+        self.assertAlmostEqual(
+            popup.value_edit.value(), self.controller.interval.up, delta=1e-3
+        )
+        popup.value_edit.setValue(0.2)
+        popup.value_edit.editingFinished.emit()
+
+        self.assertEqual(endpoints, [("up", 0.2)])
+        self.assertEqual(centers, [])
+        self.assertAlmostEqual(self.controller.interval.up, 0.2)
 
     def test_length_input_is_visible_in_the_layout(self):
         QApplication.processEvents()

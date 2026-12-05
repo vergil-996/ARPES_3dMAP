@@ -425,13 +425,13 @@ class Plugin(abc.ABC):
     def create_settings_panel(self, host):
         """创建插件设置界面（``QWidget``）；返回 None 表示不提供设置。
 
-        面板在「插件管理 → 插件设置」里挂载，用宿主句柄读写默认值；控件生命周期
-        由宿主管理，插件不得缓存控件实例。
+        面板挂在插件管理里该插件条目后的「设置」入口弹出的对话框中，用宿主句柄
+        读写默认值；控件生命周期由宿主管理，插件不得缓存控件实例。
         """
         return None
 
     def export_settings(self) -> Mapping[str, Any]:
-        """当前设置状态；「保存为新建默认值」与「应用到当前页」都用它。"""
+        """当前设置状态；「保存为新建默认值」与「应用到当前结果页」都用它。"""
         return {}
 
     def restore_settings(self, state: Mapping[str, Any]) -> None:
@@ -781,8 +781,8 @@ class PluginHostV2(PluginHost):
 # 4. **宿主建页展示**：宿主校验结果后建 ``plugin_derived`` 结果页，负责绘图、
 #    裁剪、出版与数值导出；插件不建页、不写文件、不碰主窗口。
 # 5. **设置与默认值**：插件提供设置界面（:meth:`Plugin.create_settings_panel`），
-#    宿主按插件 ID 把默认值存进 QSettings，与逐页参数分离；「应用当前页」先
-#    验证计算结果再提交页面状态，失败时保留上次成功结果。
+#    宿主按插件 ID 把默认值存进 QSettings，与逐页参数分离；「应用到当前结果页」
+#    先验证计算结果再提交页面状态，失败时保留上次成功结果。
 
 #: 派生结果中的曲线偏移步长默认值，与旧瀑布图行为一致。
 DEFAULT_WATERFALL_OFFSET_STEP = 1.2

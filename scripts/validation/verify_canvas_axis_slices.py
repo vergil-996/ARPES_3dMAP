@@ -26,7 +26,7 @@ from bandscope.app.qt_bootstrap import configure_qt_high_dpi, configure_qt_plugi
 configure_qt_high_dpi()
 configure_qt_plugin_path()
 
-from PyQt5.QtCore import QEvent, QPointF, QSettings, Qt
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
@@ -385,6 +385,46 @@ def main():
         capture("xy-light-popup.png")
         slider.coordinate_popup.grab().save(str(args.output_dir / "coordinate-popup.png"))
         slider.coordinate_popup.hide()
+
+        # 分离区间的中点圆点：浮框显示中心坐标，拖动时跟随手柄。拖回起点
+        # 再松手，区间回到原位，后面的步骤不受影响。
+        slider._show_popup("center")
+        center_popup = slider.coordinate_popup
+        record(
+            "中点圆点浮框显示中心",
+            center_popup.isVisible()
+            and abs(center_popup.value_edit.value() - window.axis_interval.center) < 1e-3,
+            f"{center_popup.value_edit.value():g}",
+        )
+        center_popup.grab().save(str(args.output_dir / "center-coordinate-popup.png"))
+        center_handle = slider.center_handle_center()
+        center_start = QPoint(int(center_handle.x()), int(center_handle.y()))
+        center_right = QPoint(center_start.x() + 24, center_start.y())
+        QApplication.sendEvent(slider, QMouseEvent(
+            QEvent.MouseButtonPress, center_start, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+        ))
+        QApplication.sendEvent(slider, QMouseEvent(
+            QEvent.MouseMove, center_right, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+        ))
+        QApplication.processEvents()
+        center_anchor = slider.mapToGlobal(
+            QPoint(int(slider.center_handle_center().x()), 4)
+        ).x()
+        record(
+            "中点圆点浮框跟随拖动",
+            center_popup.isVisible()
+            and abs(center_popup.value_edit.value() - window.axis_interval.center) < 1e-3
+            and abs(center_popup.pos().x() + center_popup.width() // 2 - center_anchor) <= 2,
+            f"{center_popup.value_edit.value():g}",
+        )
+        QApplication.sendEvent(slider, QMouseEvent(
+            QEvent.MouseMove, center_start, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+        ))
+        QApplication.sendEvent(slider, QMouseEvent(
+            QEvent.MouseButtonRelease, center_start, Qt.LeftButton, Qt.NoButton, Qt.NoModifier
+        ))
+        center_popup.hide()
+        wait_for(lambda: window._render_exact_ready, "中点拖动后精确刷新")
 
         window.timeline_bar.interval_control.input_length.setValue(0.0)
         window.timeline_bar.interval_control.input_length.editingFinished.emit()

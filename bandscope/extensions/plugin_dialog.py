@@ -8,6 +8,9 @@
 面板只调用 ``PluginManager`` 的公开方法；包校验、兼容性判断、路径解析和登记表
 事务都在下层完成，这里不做任何路径拼接。选中项按插件 id 定位，列表刷新重排不会
 让操作落到别的插件上。
+
+每个插件条目末尾提供设置入口：声明 ``plugin_settings`` 能力的插件由插件作者放入
+自己的设置面板，点击后弹出该插件的独立设置对话框。
 """
 from __future__ import annotations
 
@@ -19,14 +22,12 @@ from PyQt5.QtCore import QModelIndex, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -52,7 +53,12 @@ from bandscope.extensions.catalog import (
 )
 
 import bandscope.ui.theme as theme
-from bandscope.extensions.api import PluginCompatibilityError, PluginError
+from bandscope.extensions.api import (
+    CAPABILITY_PLUGIN_SETTINGS,
+    DERIVED_CAPABILITIES,
+    PluginCompatibilityError,
+    PluginError,
+)
 from bandscope.extensions.plugin_manager import (
     PLUGIN_SUFFIX,
     InstallSource,
@@ -60,6 +66,7 @@ from bandscope.extensions.plugin_manager import (
     PluginManager,
     inspect_archive,
 )
+from bandscope.extensions.plugin_settings_dialog import PluginSettingsDialog
 from bandscope.extensions.trust import (
     SOURCE_LOCAL,
     SOURCE_OFFICIAL,
@@ -69,12 +76,16 @@ from bandscope.extensions.trust import (
 
 PACKAGE_FILTER = f"BandScope 插件包 (*{PLUGIN_SUFFIX})"
 
-#: 列表里每列的含义与宽度。
+#: 列表里每列的含义与宽度；「状态」列随面板宽度伸缩，其余列固定宽度。
 COLUMNS = (
     ("名称", 200),
     ("版本", 80),
     ("状态", 300),
+    ("设置", 96),
 )
+#: 状态列与设置入口列的索引：设置入口在每一行末尾，状态列仍排在第三列。
+STATUS_COLUMN = 2
+SETTINGS_COLUMN = 3
 
 #: 官方插件页的列。
 CATALOG_COLUMNS = (
@@ -183,8 +194,7 @@ class PluginManagerPanel(QWidget):
         self._catalog_rows = []
         self._catalog_requested = False
         self._catalog_tab_index = 1
-        self._settings_tab_index = 2
-        self._settings_sections = {}
+        self._settings_dialogs = {}
         self._catalog_thread = None
         self._download_thread = None
         self._download_dir = None
@@ -215,7 +225,6 @@ class PluginManagerPanel(QWidget):
         )
         self.tabs.addTab(self._build_installed_tab(), "已安装")
         self._catalog_tab_index = self.tabs.addTab(self._build_catalog_tab(), "官方插件")
-        self._settings_tab_index = self.tabs.addTab(self._build_settings_tab(), "插件设置")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -272,10 +281,14 @@ class PluginManagerPanel(QWidget):
         # 按钮就一直停在打开面板时的「未选中」灰色状态。
         self.table.itemSelectionChanged.connect(self._update_buttons)
         header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
         for index, (_, width) in enumerate(COLUMNS):
+            if index == STATUS_COLUMN:
+                # 状态文案最长：这一列随面板宽度伸缩，行尾的设置入口保持固定宽度。
+                header.setSectionResizeMode(index, QHeaderView.Stretch)
+                continue
             header.setSectionResizeMode(index, QHeaderView.Fixed)
             self.table.setColumnWidth(index, width)
-        header.setStretchLastSection(True)
         layout.addWidget(self.table, 1)
 
         self.details = QLabel("")
@@ -355,93 +368,101 @@ class PluginManagerPanel(QWidget):
         return button
 
     # ------------------------------------------------------------------ 插件设置
-    def _build_settings_tab(self):
-        """插件设置页（可滚动）：按能力列出设置面板与两个通用操作。
-
-        面板由插件提供（``create_settings_panel``），宿主只负责挂载与显隐；
-        「保存为新建默认值」与「应用当前瀑布图」都由这里发起，不识别具体插件。
-        """
-        page = QWidget(self)
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 8, 0, 8)
-        layout.setSpacing(10)
-
-        self.settings_status = QLabel("")
-        self.settings_status.setWordWrap(True)
-        self.settings_status.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
-        layout.addWidget(self.settings_status)
-
-        self.settings_scroll = QScrollArea(self)
-        self.settings_scroll.setWidgetResizable(True)
-        self.settings_scroll.setFrameShape(QFrame.NoFrame)
-        # 滚动区的视口默认用系统浅色底：不显式上底色，深色卡片上会出现一块白。
-        self.settings_scroll.setStyleSheet(
-            f"QScrollArea {{ background: transparent; border: none; }}"
-            f"QScrollArea > QWidget > QWidget {{ background-color: {theme.BG_1}; }}"
-        )
-        self.settings_container = QWidget(self.settings_scroll)
-        self.settings_container.setStyleSheet(f"background-color: {theme.BG_1};")
-        self.settings_layout = QVBoxLayout(self.settings_container)
-        self.settings_layout.setContentsMargins(8, 8, 8, 8)
-        self.settings_layout.setSpacing(12)
-        self.settings_scroll.setWidget(self.settings_container)
-        layout.addWidget(self.settings_scroll, 1)
-        return page
-
-    def _clear_settings_tab(self):
-        """清空设置页并释放面板引用；面板控件随本页销毁。"""
-        for plugin_id in list(self._settings_sections):
-            try:
-                self.session.release_settings_panel(plugin_id)
-            except Exception:
-                pass
-        self._settings_sections = {}
-        layout = getattr(self, "settings_layout", None)
-        if layout is None:
-            return
-        while layout.count():
-            item = layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
-
-    def refresh_settings_tab(self):
-        """重建插件设置页：插件集合与默认值都可能在别处变化。"""
-        if getattr(self, "settings_layout", None) is None:
-            return
-        self._clear_settings_tab()
+    def _settings_manifest(self, record):
+        """插件声明的清单：已加载的用会话内清单，否则只读磁盘清单（不导入代码）。"""
+        manifest = getattr(record, "manifest", None)
+        if manifest is not None:
+            return manifest
+        reader = getattr(self.manager, "installed_manifest", None)
+        if not callable(reader):
+            return None
         try:
-            plugin_ids = list(self.session.settings_plugin_ids())
-        except Exception as exc:
-            plugin_ids = []
-            self.settings_status.setText(f"读取插件设置失败：{type(exc).__name__}: {exc}")
-        if not plugin_ids:
-            hint = QLabel(
-                "当前没有提供设置界面的插件。安装并加载声明了 plugin_settings 能力的插件后，"
-                "这里会列出它自己的设置。"
-            )
-            hint.setWordWrap(True)
-            hint.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
-            self.settings_layout.addWidget(hint)
-        else:
-            for plugin_id in plugin_ids:
-                section = self._build_settings_section(plugin_id)
-                if section is not None:
-                    self.settings_layout.addWidget(section)
-        self.settings_layout.addStretch(1)
-        if plugin_ids:
-            self.settings_status.setText(
-                "「保存为新建默认值」写进本机设置，对之后新建的结果页立即生效；"
-                "「应用当前瀑布图」只更新当前打开的派生结果页，其他页面保留各自参数。"
-                "安装与启停仍然重启后生效。"
-            )
+            return reader(record)
+        except Exception:
+            return None
 
-    def _build_settings_section(self, plugin_id):
+    def _settings_entry_state(self, record):
+        """行尾设置入口的 ``(是否显示, 是否可用, 禁用原因)``。
+
+        只有声明了 ``plugin_settings`` 能力的插件才有入口——插件作者选择是否把
+        参数设置放进来。未加载的插件显示但禁用并说明原因：宿主不为未加载的插件
+        导入代码，安装、启停与卸载仍然重启后生效。
+        """
+        manifest = self._settings_manifest(record)
+        if manifest is None:
+            return (False, False, "")
+        capabilities = set(getattr(manifest, "capabilities", ()) or ())
+        if CAPABILITY_PLUGIN_SETTINGS not in capabilities:
+            return (False, False, "")
+        if self.manager.registry_error:
+            return (True, False, "插件登记表异常，当前只读。")
+        if record.unconfirmed_reason:
+            return (True, False, f"条目无法确认（只读）：{record.unconfirmed_reason}")
+        if record.pending_removal:
+            return (True, False, "已登记卸载，重启后移除。")
+        if getattr(record, "ready", False):
+            return (True, True, "")
+        if not record.enabled:
+            return (True, False, "已停用，重启后生效。")
+        if record.load_error:
+            return (True, False, f"未加载：{record.load_error}")
+        return (True, False, "重启加载完成后可用。")
+
+    def _clear_settings_buttons(self):
+        """摘掉旧的行内设置按钮，交给 Qt 释放，避免刷新后残留上一轮的控件。"""
+        for row in range(self.table.rowCount()):
+            if self.table.cellWidget(row, SETTINGS_COLUMN) is None:
+                continue
+            self.table.setCellWidget(row, SETTINGS_COLUMN, None)
+
+    def _install_settings_button(self, row, record):
+        """在行尾放设置入口；插件没有声明设置能力时这一行不放按钮。"""
+        visible, enabled, reason = self._settings_entry_state(record)
+        if not visible:
+            return
+        plugin_id = str(record.plugin_id)
+        button = self._button(
+            "设置",
+            "secondary",
+            lambda _checked=False, pid=plugin_id: self.open_plugin_settings(pid),
+        )
+        button.setProperty("pluginId", plugin_id)
+        button.setEnabled(bool(enabled))
+        if reason:
+            button.setToolTip(reason)
+        self.table.setCellWidget(row, SETTINGS_COLUMN, button)
+
+    def _row_for_plugin(self, plugin_id):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == plugin_id:
+                return row
+        return -1
+
+    def open_plugin_settings(self, plugin_id):
+        """打开该插件的设置对话框；同一插件同时只开一个，面板不可用时不弹窗。"""
+        plugin_id = str(plugin_id)
+        existing = self._settings_dialogs.get(plugin_id)
+        if existing is not None:
+            try:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+            except RuntimeError:
+                self._settings_dialogs.pop(plugin_id, None)
+        row = self._row_for_plugin(plugin_id)
+        if row >= 0:
+            self.table.selectRow(row)
         record = self.manager.record(plugin_id)
+        manifest = self._settings_manifest(record) if record is not None else None
         title = plugin_id
-        if record is not None and record.manifest is not None:
-            title = str(record.manifest.name or plugin_id)
+        derived = False
+        if manifest is not None:
+            title = str(getattr(manifest, "name", "") or plugin_id)
+            derived = set(DERIVED_CAPABILITIES).issubset(
+                set(getattr(manifest, "capabilities", ()) or ())
+            )
         try:
             # 先按保存的默认值复位插件内部状态，面板按它构建。
             self.session.restore_plugin_settings(plugin_id)
@@ -450,79 +471,34 @@ class PluginManagerPanel(QWidget):
             panel = None
         if panel is None:
             # 创建失败的原因已经记在会话诊断里（见 session.errors()）。
+            reason = self._session_errors().get(plugin_id) or "该插件没有提供设置界面。"
+            self._report("无法打开插件设置", reason)
             return None
-
-        frame = QFrame(self.settings_container)
-        frame.setObjectName("SettingsCard")
-        frame.setStyleSheet(
-            f"QFrame#SettingsCard {{ background-color: {theme.BG_3};"
-            f" border: 1px solid {theme.BORDER_HEX}; border-radius: 6px; }}"
-            "QFrame#SettingsCard QLabel, QFrame#SettingsCard QWidget { background: transparent; }"
+        dialog = PluginSettingsDialog(
+            self, self.session, plugin_id, panel=panel, title=title, derived=derived
         )
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        self._settings_dialogs[plugin_id] = dialog
+        dialog.show()
+        return dialog
 
-        heading = QLabel(f"{title}（{plugin_id}）", frame)
-        heading.setStyleSheet(f"color: {theme.TEXT_1}; font-size: 13px; font-weight: 600;")
-        layout.addWidget(heading)
-        layout.addWidget(panel)
+    def _forget_settings_dialog(self, plugin_id):
+        self._settings_dialogs.pop(str(plugin_id), None)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        btn_save = self._button(
-            "保存为新建默认值", "primary", lambda _checked=False: self.on_settings_save(plugin_id)
-        )
-        btn_apply = self._button(
-            "应用当前瀑布图", "secondary", lambda _checked=False: self.on_settings_apply(plugin_id)
-        )
-        row.addWidget(btn_save)
-        row.addWidget(btn_apply)
-        row.addStretch(1)
-        layout.addLayout(row)
-
-        status = QLabel("", frame)
-        status.setWordWrap(True)
-        status.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
-        layout.addWidget(status)
-        self._settings_sections[plugin_id] = {
-            "panel": panel,
-            "status": status,
-            "save": btn_save,
-            "apply": btn_apply,
-        }
-        return frame
-
-    def _settings_section(self, plugin_id):
-        return self._settings_sections.get(str(plugin_id))
-
-    def on_settings_save(self, plugin_id):
-        """「保存为新建默认值」：插件当前设置 → 宿主 QSettings（按插件 ID）。"""
-        state = self.session.plugin_settings_state(plugin_id)
-        self.session.save_derived_defaults(plugin_id, state)
-        text = "已保存为新建默认值；之后新建的结果页立即使用它。已打开的页面保留各自参数。"
-        self._set_section_status(plugin_id, text)
-        self._report("已保存", text, warning=False)
-
-    def on_settings_apply(self, plugin_id):
-        """「应用当前瀑布图」：先用当前设置算一遍，通过后才提交到当前页。"""
-        ok, message = self.session.apply_settings_to_current_page(plugin_id)
-        self._set_section_status(plugin_id, message)
-        self._report("已应用" if ok else "未应用", message, warning=not ok)
-
-    def _set_section_status(self, plugin_id, text):
-        section = self._settings_section(plugin_id)
-        if section is None:
-            return
-        label = section.get("status")
-        if label is not None:
-            label.setText(str(text))
+    def _close_settings_dialogs(self):
+        """关闭全部插件设置对话框并释放面板；可重复调用。"""
+        for plugin_id, dialog in list(self._settings_dialogs.items()):
+            self._settings_dialogs.pop(plugin_id, None)
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass
 
     # ------------------------------------------------------------------ 数据
     def refresh(self, *, select=None):
         previous = self._selected_plugin_id()
         records = self.manager.plugins()
         self.table.blockSignals(True)
+        self._clear_settings_buttons()
         self.table.setRowCount(len(records))
         for row, record in enumerate(records):
             name_item = QTableWidgetItem(
@@ -542,6 +518,7 @@ class PluginManagerPanel(QWidget):
             elif record.pending_removal or record.restore_pending or record.failed_candidate:
                 status.setForeground(QColor(theme.WARNING))
             self.table.setItem(row, 2, status)
+            self._install_settings_button(row, record)
         target = select if select is not None else previous
         if target is not None:
             for row, record in enumerate(records):
@@ -891,10 +868,7 @@ class PluginManagerPanel(QWidget):
         self._render_catalog()
 
     def _on_tab_changed(self, index):
-        """打开官方页时后台取一次目录；打开设置页时按当前插件重建面板。"""
-        if index == self._settings_tab_index:
-            self.refresh_settings_tab()
-            return
+        """打开官方页时后台取一次目录。"""
         if index != self._catalog_tab_index or self._catalog_requested:
             return
         self._catalog_requested = True
@@ -1228,17 +1202,14 @@ class PluginManagerPanel(QWidget):
         if download_dir is not None:
             shutil.rmtree(download_dir, ignore_errors=True)
         self._catalog_requested = False
-        self._clear_settings_tab()
+        self._close_settings_dialogs()
         self.btn_catalog_refresh.setEnabled(True)
 
     # ------------------------------------------------------------------ 事件
     def showEvent(self, event):
         self._closing = False
         self.refresh()
-        index = self.tabs.currentIndex()
-        if index == self._settings_tab_index:
-            self.refresh_settings_tab()
-        elif index == self._catalog_tab_index and not self._catalog_requested:
+        if self.tabs.currentIndex() == self._catalog_tab_index and not self._catalog_requested:
             self._catalog_requested = True
             self._start_catalog_fetch()
         super().showEvent(event)

@@ -26,8 +26,9 @@ OUT_DIR = REPO_ROOT / ".local" / "outputs" / "plugin_management"
 failures = []
 
 
-def check(label, condition):
-    print(f"[{'PASS' if condition else 'FAIL'}] {label}", flush=True)
+def check(label, condition, detail=""):
+    suffix = f"（{detail}）" if detail else ""
+    print(f"[{'PASS' if condition else 'FAIL'}] {label}{suffix}", flush=True)
     if not condition:
         failures.append(label)
 
@@ -128,7 +129,7 @@ def main() -> int:
         "设置窗口的分类及详情页",
         [[nav.topLevelItem(i).child(j).text(0) for j in range(nav.topLevelItem(i).childCount())]
          for i in range(nav.topLevelItemCount())]
-        == [["计算后端", "3D渲染质量"], ["去噪参数"], ["插件管理", "更新设置"]],
+        == [["计算后端", "3D渲染质量"], ["插件管理", "更新设置"]],
     )
     check("插件管理页可用", plugin_panel.isEnabled())
     check("插件管理页提示正确", plugin_panel.toolTip() == "安装、卸载及启用/停用插件")
@@ -175,7 +176,7 @@ def main() -> int:
     check("底部状态栏显示就绪", "就绪" in window.status_state.text())
 
     # 未加载数据即可通过导航打开；开启裁剪后也能进入。
-    nav.setCurrentItem(nav.topLevelItem(2).child(0))
+    nav.setCurrentItem(nav.topLevelItem(1).child(0))
     app.processEvents()
     check("选择导航直接显示内嵌插件管理", plugin_panel.isVisible() and settings.isVisible())
     check("插件管理内嵌于设置窗口", plugin_panel.window() is settings)
@@ -186,23 +187,53 @@ def main() -> int:
         window.open_plugin_manager() is plugin_panel and window.settings_dialog is settings,
     )
     check(
-        "插件管理包含已安装、官方插件和插件设置三页签",
-        plugin_panel.tabs.count() == 3
+        "插件管理包含已安装与官方插件两个页签",
+        plugin_panel.tabs.count() == 2
         and [plugin_panel.tabs.tabText(i) for i in range(plugin_panel.tabs.count())]
-        == ["已安装", "官方插件", "插件设置"],
+        == ["已安装", "官方插件"],
+    )
+    check(
+        "已安装列表末尾提供设置入口列",
+        plugin_panel.table.columnCount() == 4
+        and plugin_panel.table.horizontalHeaderItem(3).text() == "设置",
+    )
+    check(
+        "未声明设置能力的插件没有设置入口",
+        plugin_panel.table.cellWidget(0, 3) is None,
     )
     check("列表显示已安装插件", plugin_panel.table.rowCount() == 1)
     check("状态列显示运行中", "运行中" in plugin_panel.table.item(0, 2).text())
     check("安装按钮文案", plugin_panel.btn_install.text() == "安装插件…")
-    settings.grab().save(str(OUT_DIR / "manager_window.png"))
 
-    nav.setCurrentItem(nav.topLevelItem(1).child(0))
-    check("去噪参数直接显示在设置中", settings.denoise.isVisible())
-    settings.grab().save(str(OUT_DIR / "denoise_settings.png"))
+    # 运行中再装一个声明 plugin_settings 的插件：只登记候选、不加载，
+    # 条目后的设置入口应显示但禁用，并说明原因。
+    from bandscope.extensions.plugin_dialog import SETTINGS_COLUMN
+
+    edc_archive = build_plugin_package("edc_waterfall", _SANDBOX_PATH / "dist", app_metadata.APP_VERSION)
+    session.manager.install(
+        edc_archive,
+        source=InstallSource(kind=SOURCE_LOCAL, accepted_unverified=True),
+    )
+    plugin_panel.refresh()
+    app.processEvents()
+    edc_row = plugin_panel._row_for_plugin("edc_waterfall")
+    edc_entry = plugin_panel.table.cellWidget(edc_row, SETTINGS_COLUMN) if edc_row >= 0 else None
+    check("未加载的插件条目提供设置入口", edc_entry is not None)
+    check(
+        "未加载的插件设置入口禁用并说明原因",
+        edc_entry is not None and not edc_entry.isEnabled() and edc_entry.toolTip() == "重启加载完成后可用。",
+        "" if edc_entry is None else edc_entry.toolTip(),
+    )
+    flat_row = plugin_panel._row_for_plugin("flat_band_opacity")
+    check(
+        "未声明设置能力的插件仍没有入口",
+        flat_row >= 0 and plugin_panel.table.cellWidget(flat_row, SETTINGS_COLUMN) is None,
+    )
+    settings.grab().save(str(OUT_DIR / "manager_window.png"))
 
     from PyQt5.QtTest import QTest
 
-    nav.setCurrentItem(nav.topLevelItem(2).child(1))
+    nav.setCurrentItem(nav.topLevelItem(1).child(1))
     app.processEvents()
     update_panel = settings.updates
     check("选择导航直接显示更新配置", update_panel.isVisible())
@@ -225,6 +256,18 @@ def main() -> int:
     app.processEvents()
 
     settings.resize(646, 400)
+    app.processEvents()
+    # 布局有最小尺寸：请求的 646×400 会被抬到下限，第一次 resize 可能停在 sizeHint，
+    # 再缩一次才落到最小尺寸。最小宽度取决于内容（插件管理页的「安装位置」路径不换行），
+    # 每次运行的临时目录名长度不同，实测在 716–730 之间浮动；高度下限 475。
+    settings.resize(600, 360)
+    app.processEvents()
+    narrow_min = settings.minimumSizeHint()
+    check(
+        f"设置窗口已缩到布局最小尺寸（请求 646×400，实际 {settings.width()}×{settings.height()}）",
+        abs(settings.width() - narrow_min.width()) <= 1
+        and abs(settings.height() - narrow_min.height()) <= 1,
+    )
     for palette in ("dark", "light"):
         nav.setCurrentItem(nav.topLevelItem(0).child(1))
         window._set_theme(palette)
