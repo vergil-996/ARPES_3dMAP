@@ -35,6 +35,10 @@ DEFAULT_REVEAL_VISIBLE_THRESHOLD = 0.02
 #: 到达时间随「离最近粒子的距离」最多延后多少（占时间线的比例）。
 DEFAULT_REVEAL_DISTANCE_TERM = 0.05
 
+#: 带掩码揭示时，低于可见阈值的体素在时间线末段这么大的窗口里均匀淡入。
+#: 统一放在上限会让最后一帧一次写入几百万个体素（吸回时实测那一帧超过帧预算）。
+DIM_ARRIVAL_SPAN = 0.3
+
 #: 参与到达场查询的体素上限。超过时只给最亮的上限个体素定到达时间，其余（本来
 #: 就很暗）统一在时间线末段淡入；不设上限时大数据的坐标与查询结果会按体素规模
 #: 增长，一次性占用数百 MB。
@@ -75,11 +79,16 @@ def sample_intro_targets(
     seed: int = 0,
     floor: float = DEFAULT_INTRO_FLOOR,
     sharpness: float = DEFAULT_INTRO_SHARPNESS,
+    restrict=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """按显示亮度加权抽 `count` 个体素（无放回）。
 
     返回 `(flat_indices, weights)`：`flat_indices` 是按 C 顺序（`[x, y, E]`）
     展开的体素下标，`weights` 是对应的显示位置。没有任何有限体素时返回空数组。
+
+    `restrict` 把候选限制在一部分体素里：布尔掩码（与 `data` 同形，或与平铺长度
+    相同）或 C 序平铺下标数组。过渡用它只在「被去掉」或「新出现」的体素里抽样；
+    为 None 时行为与不传完全一致。
     """
     values = np.asarray(data)
     if values.ndim != 3:
@@ -90,8 +99,23 @@ def sample_intro_targets(
     flat = values.reshape(-1)
     if flat.size == 0:
         return _empty_targets()
-    step = max(1, int(np.ceil(flat.size / MAX_INTRO_CANDIDATES)))
-    candidates = np.arange(0, flat.size, step, dtype=np.int64)
+    if restrict is None:
+        step = max(1, int(np.ceil(flat.size / MAX_INTRO_CANDIDATES)))
+        candidates = np.arange(0, flat.size, step, dtype=np.int64)
+    else:
+        mask = np.asarray(restrict)
+        if mask.dtype == bool:
+            if mask.size != flat.size:
+                raise ValueError("抽样范围掩码与体数据大小不一致。")
+            candidates = np.flatnonzero(mask.reshape(-1)).astype(np.int64)
+        else:
+            candidates = np.asarray(mask, dtype=np.int64).reshape(-1)
+            candidates = candidates[(candidates >= 0) & (candidates < flat.size)]
+        if candidates.size > MAX_INTRO_CANDIDATES:
+            step = int(np.ceil(candidates.size / MAX_INTRO_CANDIDATES))
+            candidates = candidates[::step]
+        if candidates.size == 0:
+            return _empty_targets()
     samples = np.asarray(flat[candidates], dtype=np.float64)
     finite = np.isfinite(samples)
     if not finite.any():
@@ -146,6 +170,21 @@ def intro_world_positions(flat_indices, shape, *, origin, spacing) -> np.ndarray
     coords = np.stack((ix, iy, iz), axis=1).astype(np.float64)
     world = coords * np.asarray(spacing, dtype=np.float64) + np.asarray(origin, dtype=np.float64)
     return np.ascontiguousarray(world, dtype=np.float32)
+
+
+def shifted_origin(origin, start, spacing) -> Tuple[float, float, float]:
+    """把当前渲染网格的世界原点换算成参考网格的原点。
+
+    参考网格的紧凑下标 0 比当前渲染网格的紧凑下标 0 在完整网格里靠后 ``start``（各轴
+    偏移），世界坐标是 ``origin + (索引 - start) * spacing``；把 ``start`` 折进原点后
+    就能直接用 :func:`intro_world_positions` 按参考网格自己的形状换算。退场时参考网格
+    是被去掉体素所在的来源页，当前渲染网格是新页。
+    """
+    offset = (
+        np.asarray(origin, dtype=np.float64)
+        - np.asarray(start, dtype=np.float64) * np.asarray(spacing, dtype=np.float64)
+    )
+    return tuple(float(value) for value in offset)
 
 
 def vtk_flat_indices(flat_indices, shape) -> np.ndarray:
@@ -274,6 +313,7 @@ def build_arrival_field(
     width: float,
     visible_threshold: float = DEFAULT_REVEAL_VISIBLE_THRESHOLD,
     distance_term: float = DEFAULT_REVEAL_DISTANCE_TERM,
+    restrict=None,
 ) -> ArrivalField:
     """按粒子落位进度给每个可见体素定到达时间。
 
@@ -283,6 +323,11 @@ def build_arrival_field(
 
     `alpha_base` 是 VTK 点序的基线不透明度；`targets` / `landing` 是宿主抽样的
     目标体素世界坐标与每粒子落位进度（0~1），两者一一对应。
+
+    `restrict` 给出 VTK 点序的平铺下标（或同长度的布尔掩码）时，到达场只覆盖这些
+    体素（吸回：只有新出现的体素参与点亮）：其中基线高于可见阈值的按「最近粒子落位
+    进度 + 距离项」到达，其余在时间线末段窗口里均匀淡入（上限仍为 `1 - width`，全部
+    在进度 1 之前完成，没有末帧跳变）。为 None 时行为与不传完全一致。
     """
     base = np.asarray(alpha_base, dtype=np.float32).reshape(-1)
     sizes = tuple(int(size) for size in shape)
@@ -292,8 +337,23 @@ def build_arrival_field(
     times = np.asarray(landing, dtype=np.float64).reshape(-1)
     if points.shape[0] == 0 or points.shape[0] != times.size:
         raise ValueError("目标体素与落位进度数量不一致。")
-    visible = np.flatnonzero(base > float(visible_threshold))
-    if visible.size == 0:
+    limit = max(0.0, 1.0 - float(width))
+    dim = None
+    if restrict is None:
+        visible = np.flatnonzero(base > float(visible_threshold))
+    else:
+        restricted = np.asarray(restrict)
+        if restricted.dtype == bool:
+            # 布尔掩码按 VTK 点序给出（与基线不透明度同一套展开）。
+            restricted = np.flatnonzero(restricted.reshape(-1))
+        restricted = np.asarray(restricted, dtype=np.int64).reshape(-1)
+        restricted = np.unique(restricted[(restricted >= 0) & (restricted < base.size)])
+        if restricted.size == 0:
+            return ArrivalField(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32))
+        above = base[restricted] > float(visible_threshold)
+        visible = restricted[above]
+        dim = restricted[~above]
+    if visible.size == 0 and (dim is None or dim.size == 0):
         return ArrivalField(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32))
     late = None
     if visible.size > MAX_REVEAL_VISIBLE:
@@ -302,29 +362,44 @@ def build_arrival_field(
         overflow[keep] = False
         late = visible[overflow]
         visible = visible[keep]
-    scale = np.asarray(spacing, dtype=np.float64)
-    offset = np.asarray(origin, dtype=np.float64)
-    tree = cKDTree(points)
-    distance = np.empty(visible.size, dtype=np.float32)
-    nearest = np.empty(visible.size, dtype=np.int64)
-    for start in range(0, visible.size, REVEAL_QUERY_CHUNK):
-        stop = min(visible.size, start + REVEAL_QUERY_CHUNK)
-        ix, iy, iz = np.unravel_index(visible[start:stop], sizes, order="F")
-        coords = np.empty((stop - start, 3), dtype=np.float64)
-        coords[:, 0] = ix * scale[0] + offset[0]
-        coords[:, 1] = iy * scale[1] + offset[1]
-        coords[:, 2] = iz * scale[2] + offset[2]
-        found, index = tree.query(coords, k=1, workers=-1)
-        distance[start:stop] = found
-        nearest[start:stop] = index
-    span = max(float(distance.max()), 1e-6)
-    limit = max(0.0, 1.0 - float(width))
-    arrival = times[nearest] + float(distance_term) * distance.astype(np.float64) / span
-    np.clip(arrival, 0.0, limit, out=arrival)
-    arrival = arrival.astype(np.float32)
-    order = np.argsort(arrival, kind="stable")
-    visible = visible[order]
-    arrival = arrival[order]
+    if visible.size:
+        scale = np.asarray(spacing, dtype=np.float64)
+        offset = np.asarray(origin, dtype=np.float64)
+        tree = cKDTree(points)
+        distance = np.empty(visible.size, dtype=np.float32)
+        nearest = np.empty(visible.size, dtype=np.int64)
+        for start in range(0, visible.size, REVEAL_QUERY_CHUNK):
+            stop = min(visible.size, start + REVEAL_QUERY_CHUNK)
+            ix, iy, iz = np.unravel_index(visible[start:stop], sizes, order="F")
+            coords = np.empty((stop - start, 3), dtype=np.float64)
+            coords[:, 0] = ix * scale[0] + offset[0]
+            coords[:, 1] = iy * scale[1] + offset[1]
+            coords[:, 2] = iz * scale[2] + offset[2]
+            found, index = tree.query(coords, k=1, workers=-1)
+            distance[start:stop] = found
+            nearest[start:stop] = index
+        span = max(float(distance.max()), 1e-6)
+        arrival = times[nearest] + float(distance_term) * distance.astype(np.float64) / span
+        np.clip(arrival, 0.0, limit, out=arrival)
+        arrival = arrival.astype(np.float32)
+        order = np.argsort(arrival, kind="stable")
+        visible = visible[order]
+        arrival = arrival[order]
+    else:
+        visible = np.zeros(0, dtype=np.int64)
+        arrival = np.zeros(0, dtype=np.float32)
+    if dim is not None and dim.size:
+        # 低于可见阈值的体素在末段窗口里均匀淡入：全部在进度 1 之前完成，没有末帧跳变，
+        # 也不会像统一放在上限那样让最后一帧一次写入几百万个体素。
+        rank = np.linspace(0.0, 1.0, dim.size, dtype=np.float64)
+        dim_arrival = np.clip(
+            limit - DIM_ARRIVAL_SPAN * (1.0 - rank), 0.0, limit
+        ).astype(np.float32)
+        visible = np.concatenate((visible, dim))
+        arrival = np.concatenate((arrival, dim_arrival))
+        order = np.argsort(arrival, kind="stable")
+        visible = visible[order]
+        arrival = arrival[order]
     if late is not None and late.size:
         # 超出上限的暗体素统一在末段淡入；limit 不小于任何已算出的到达时间，拼接后仍升序。
         visible = np.concatenate((visible, late))
@@ -340,6 +415,7 @@ __all__ = [
     "DEFAULT_INTRO_SHARPNESS",
     "DEFAULT_REVEAL_DISTANCE_TERM",
     "DEFAULT_REVEAL_VISIBLE_THRESHOLD",
+    "DIM_ARRIVAL_SPAN",
     "MAX_INTRO_CANDIDATES",
     "MAX_REVEAL_VISIBLE",
     "ArrivalField",
@@ -349,6 +425,7 @@ __all__ = [
     "intro_world_positions",
     "reveal_factor",
     "sample_intro_targets",
+    "shifted_origin",
     "smoothstep01",
     "vtk_flat_indices",
 ]

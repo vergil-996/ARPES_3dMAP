@@ -2651,6 +2651,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def on_time_slider_changed(self, value):
         if self._syncing_controls or self.core.raw_data is None:
             return
+        # 待播过渡绑定的是旧帧的来源数据：换帧时丢掉。
+        self._pending_volume_transition = None
         self._persist_time_interval_state()
         self.request_refresh(RefreshCause.DATA_SOURCE, interactive=True)
 
@@ -6653,9 +6655,73 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         # 的区间覆盖这一页。
         self._bind_axis_interval(spec)
         self._bind_time_interval(spec)
+        self._arm_enter_transition(spec)
         self._request_scope_denoise_if_needed(spec)
         self.global_refresh()
         self._update_screenshot_tooltip()
+
+    def _is_crop_derivative_of(self, previous, spec) -> bool:
+        """上一页是否是本页的裁剪 / 裁空派生页；吸回只在这一种回退上播。"""
+        if previous is None or spec is None:
+            return False
+        if getattr(previous, "source_page_id", None) != getattr(spec, "page_id", None):
+            return False
+        params = getattr(previous, "params", None) or {}
+        return bool(
+            params.get("crop_regions")
+            or params.get("clip_ranges")
+            or params.get("precise_logical_bounds")
+        )
+
+    def _arm_enter_transition(self, spec) -> None:
+        """切回未裁剪的来源页时落待播载荷：新出现的体素稍后被吸回并点亮。
+
+        裁剪 / 裁空在 ``add_page`` 之前就为新页落下了退场载荷；激活这一页时不能把它清掉，
+        否则退场永远不会播放。
+        """
+        pending = self.__dict__.get("_pending_volume_transition")
+        if (
+            pending is not None
+            and spec is not None
+            and str(pending.get("page_id", "")) == str(getattr(spec, "page_id", ""))
+        ):
+            return
+        self._pending_volume_transition = None
+        previous = self.__dict__.get("_last_3d_spec")
+        if spec is None or not self._is_crop_derivative_of(previous, spec):
+            return
+        try:
+            previous_context = self._compute_render_context(previous)
+        except Exception:
+            previous_context = None
+        if not isinstance(previous_context, dict) or previous_context.get("view") != "3d":
+            return
+        self._pending_volume_transition = {
+            "kind": "enter",
+            "page_id": spec.page_id,
+            "other": {
+                "data": previous_context["data"],
+                "full_shape": previous_context.get("full_shape"),
+                "data_bounds": previous_context.get("data_bounds"),
+            },
+        }
+
+    def _maybe_start_volume_transition(self, render_context, spec) -> None:
+        """新页三维渲染完成后播放一次体数据过渡（插件能力）；失败不影响渲染。"""
+        payload = self.__dict__.pop("_pending_volume_transition", None)
+        if not payload:
+            return
+        if spec is None or str(getattr(spec, "page_id", "")) != str(payload.get("page_id", "")):
+            return
+        if not isinstance(render_context, dict) or render_context.get("view") != "3d":
+            return
+        session = self._plugin_session()
+        if session is None:
+            return
+        try:
+            session.begin_volume_transition(str(payload.get("kind", "")), payload.get("other"))
+        except Exception as exc:
+            print(f"Volume transition unavailable: {exc}")
 
     def _sync_controls_from_page(self, spec):
         self._restore_page_ui_state(spec)
@@ -6710,6 +6776,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.rotation_angle = round(angle, 2)
         self._clear_axis_prefix_cache()
         if self.core.raw_data is not None:
+            # 旋转预览会给体积 actor 设朝向，粒子不跟着变换：先结束正在播的过渡。
+            session = self._plugin_session()
+            if session is not None:
+                session.cancel_volume_transition()
             # Actor rotation is cheap enough to follow each wheel step and does
             # not need to wait for the throttled numerical-preview timer.
             self._apply_rotation_actor_preview(self.rotation_angle)
@@ -8758,7 +8828,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             # 播放时同样由它画出完整数据体。
             hold_render = (
                 self.__dict__.get("plotter")
-                if self.__dict__.get("_pending_volume_intro", False)
+                if (
+                    self.__dict__.get("_pending_volume_intro", False)
+                    or self.__dict__.get("_pending_volume_transition")
+                )
                 else None
             )
             with _hold_plotter_render(hold_render):
@@ -8786,7 +8859,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                     self._reset_3d_camera_to_default()
                 # 取景落定之后再播放入场：粒子出发的散开范围比数据体大，不能参与取景。
                 self._maybe_start_volume_intro()
+                # 过渡同样等新页的体数据与取景落定之后再播。
+                self._maybe_start_volume_transition(render_context, spec)
             self._capture_3d_camera_position()
+            self._last_3d_spec = spec
             self._rendered_rotation_angle = float(self.rotation_angle)
             if (self.__dict__.get("_box_interacting", False)
                     or self.__dict__.get("_orig_volume_opacity") is not None):
@@ -8880,6 +8956,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def on_result_page_closed(self, page_id):
         # 单页 / 分支删除的公共清理；源级关闭也复用同一套按页清理。
+        payload = self.__dict__.get("_pending_volume_transition")
+        if payload is not None and str(payload.get("page_id", "")) == str(page_id):
+            self._pending_volume_transition = None
+        last = self.__dict__.get("_last_3d_spec")
+        if last is not None and str(getattr(last, "page_id", "")) == str(page_id):
+            self._last_3d_spec = None
         path_controller = self._path_slices()
         if path_controller is not None:
             path_controller.on_page_closed(page_id)

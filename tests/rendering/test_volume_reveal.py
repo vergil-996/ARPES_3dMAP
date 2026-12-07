@@ -290,5 +290,87 @@ class CoexistenceTests(RevealTestCase):
         )
 
 
+class MaskedRevealTests(RevealTestCase):
+    """带掩码揭示（吸回）：只有隐藏子集从 0 点亮，其余体素全程保持基线。"""
+
+    def _subset(self, count=20):
+        baseline = self.expected_baseline()
+        hidden = np.flatnonzero(baseline > 0.02)[:count]
+        return baseline, hidden
+
+    def _masked(self, hidden):
+        reveal = VolumeReveal(self.session, width=WIDTH)
+        baseline = reveal.begin(hidden=hidden)
+        order = np.asarray(hidden, dtype=np.int64)
+        arrival = np.linspace(0.2, 0.8, order.size).astype(np.float32)
+        reveal.bind(order, arrival, baseline)
+        return reveal, baseline, order, arrival
+
+    def test_begin_hides_only_the_subset(self):
+        baseline, hidden = self._subset()
+        reveal = VolumeReveal(self.session, width=WIDTH)
+        returned = reveal.begin(hidden=hidden)
+        np.testing.assert_allclose(returned, baseline, rtol=1e-6, atol=1e-6)
+        alpha = reveal.alpha()
+        np.testing.assert_allclose(alpha[hidden], 0.0, rtol=0, atol=0)
+        keep = np.ones(alpha.size, dtype=bool)
+        keep[hidden] = False
+        np.testing.assert_allclose(alpha[keep], baseline[keep], rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(self.mapper_scalars()[:, 0], self.flat_intensity())
+        reveal.finish()
+
+    def test_advance_only_writes_the_subset_and_progress_one_restores_all(self):
+        baseline, hidden = self._subset()
+        reveal, _baseline, order, _arrival = self._masked(hidden)
+        keep = np.ones(baseline.size, dtype=bool)
+        keep[order] = False
+        reveal.advance(0.5)
+        alpha = reveal.alpha()
+        np.testing.assert_allclose(alpha[keep], baseline[keep], rtol=1e-6, atol=1e-6)
+        self.assertTrue(np.any(alpha[order] > 0.0))
+        self.assertTrue(np.any(alpha[order] < baseline[order]))
+        reveal.advance(1.0)
+        np.testing.assert_allclose(reveal.alpha(), baseline, rtol=1e-6, atol=1e-7)
+
+    def test_hidden_indices_are_normalized(self):
+        baseline, hidden = self._subset(5)
+        first = int(hidden[0])
+        reveal = VolumeReveal(self.session, width=WIDTH)
+        reveal.begin(hidden=np.array([first, first, -5, baseline.size + 10], dtype=np.int64))
+        alpha = reveal.alpha()
+        self.assertEqual(float(alpha[first]), 0.0)
+        keep = np.ones(alpha.size, dtype=bool)
+        keep[first] = False
+        np.testing.assert_allclose(alpha[keep], baseline[keep], rtol=1e-6, atol=1e-6)
+        reveal.finish()
+
+    def test_session_rerender_keeps_the_subset_dark(self):
+        _baseline, hidden = self._subset()
+        reveal, _b, order, _arrival = self._masked(hidden)
+        reveal.advance(0.0)
+        multiplier = np.full(SHAPE[2], 0.25, dtype=np.float64)
+        self.session.render(
+            self.data, LEVELS, "linear", show_axes=False, render=False,
+            opacity_multiplier=multiplier,
+        )
+        refreshed = self.expected_baseline(multiplier)
+        alpha = reveal.alpha()
+        keep = np.ones(alpha.size, dtype=bool)
+        keep[order] = False
+        np.testing.assert_allclose(alpha[keep], refreshed[keep], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(alpha[order], 0.0, rtol=0, atol=1e-7)
+
+    def test_finish_restores_the_wiring(self):
+        _baseline, hidden = self._subset(10)
+        reveal, _b, _order, _arrival = self._masked(hidden)
+        reveal.advance(0.6)
+        reveal.finish()
+        self.assertFalse(reveal.active)
+        self.assertIsNone(self.session._reveal)
+        scalars = self.mapper_scalars()
+        self.assertEqual(scalars.ndim, 1)
+        np.testing.assert_array_equal(scalars, self.flat_intensity())
+        self.assertEqual(self.session.volume.GetProperty().GetIndependentComponents(), 1)
+
 if __name__ == "__main__":
     unittest.main()

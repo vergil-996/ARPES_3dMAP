@@ -19,19 +19,31 @@
 8. 重播可以对当前数据体再播一次（真实点击外观页卡片的「重播入场效果」）；
 9. 三维视图里一交互就立即跳过动画；
 10. 自动入场第一帧之前不出现完整数据体：新体数据接进管线到入场启动结束之间宿主
-    不出图，入场开始前的帧缓冲也不是完整画面。
+    不出图，入场开始前的帧缓冲也不是完整画面；
+11. 第 0 帧没有信号时切到非零体素最多的那一帧，并在这一帧上重放「加载路径」的入场
+    （重放待播标志 + 数据源刷新），逐像素核对入场开始前的帧缓冲不是完整数据体；
+12. 入场与 NaN 掩码网格、裁剪平面、色带锁定、局部增强分别同时使用，以及四项同时使用：
+    每种状态下入场都能播放、揭示通道接管、结束后接线与画面回到正常渲染；
+13. 每种状态下的入场前后原始强度逐位不变。
 
 输出 .local/outputs/volume-intro/：三维帧缓冲与窗口截图、设置对话框与插件管理页截图、
 report.json。
 
 用法::
 
-    .venv/Scripts/python.exe scripts/validation/verify_volume_intro.py .local/data/WSe2_step.npz
-    .venv/Scripts/python.exe scripts/validation/verify_volume_intro.py .local/data/WSe2_step.npz --output-dir DIR
+    .venv/Scripts/python.exe scripts/validation/verify_volume_intro.py <npz>
+    .venv/Scripts/python.exe scripts/validation/verify_volume_intro.py <npz> --output-dir DIR
 
 说明：插件清单声明的最低宿主版本高于当前 APP_VERSION 时，本脚本把宿主扩展管理器
 按声明版本加载，并在报告里记下 host_version_pinned；宿主版本已满足声明时不做替换，
 报告里记为 false。自动截图与数值断言不等于维护者人工视觉复核。
+
+数据说明（2026-12-06）：本次验收用 .local/data/WSe2_20.npz（sample 150×150×200×80，
+Fortran 序，kx/ky 0–1500、E −2–2、time 0–18）。它与计划里写的 WSe2_step.npz
+（150×150×200×25）不是同一份：80 帧里只有 34 帧有稀疏信号，第 0 帧全 0。脚本因此
+在加载后自动切到非零体素最多的帧，并把该帧与逐帧统计写进 report.json；依赖画面内容
+的判定（揭示同步、亮度收敛、入场前闪屏）都在这一帧上做，自动入场（第 0 帧）只判定
+与数据无关的项。
 """
 from __future__ import annotations
 
@@ -86,7 +98,7 @@ MANIFEST_PATH = REPO_ROOT / "plugins" / PLUGIN_ID / "plugin.json"
 #: 轮询间隔与各阶段超时（毫秒）。
 POLL_MS = 40
 STAGE_TIMEOUT_S = 240.0
-TOTAL_TIMEOUT_MS = 900000
+TOTAL_TIMEOUT_MS = 1800000
 
 #: 揭示验收阈值（计划里的真实窗口验收项）。
 SYNC_TOLERANCE = 0.10
@@ -94,8 +106,8 @@ STEP_TOLERANCE = 0.30
 MONOTONE_TOLERANCE = 0.02
 CONVERGE_TOLERANCE = 0.05
 RERENDER_WAIT_S = 0.8
-#: 入场开始前的帧缓冲与入场结束后完整画面的平均亮度差：低于它说明闪过完整数据体。
-PRE_INTRO_LUMINANCE_TOLERANCE = 0.05
+#: 入场开始前的帧缓冲与入场结束后完整画面的差异像素占比：低于它说明闪过完整数据体。
+PRE_INTRO_PIXEL_TOLERANCE = 0.001
 
 #: 自动入场与重播的截图进度点：覆盖飞行段与整个揭示窗口。
 CAPTURE_TARGETS = (
@@ -117,6 +129,30 @@ WINDOW_SHOTS = ("early", "reveal_d", "final")
 REPLAY_DURATION = 4.0
 REPLAY_POINTS = 200000
 REPLAY_SPREAD = 1.9
+
+#: 组合验收（NaN 掩码 / 裁剪平面 / 色带锁定 / 局部增强）用的参数与截图进度点。
+COMBO_PARAMS = {
+    "enabled": True,
+    "duration": 2.2,
+    "points": 60000,
+    "magnet": 2.4,
+    "swirl": 0.6,
+    "spread": 1.7,
+    "size": 1.0,
+}
+COMBO_TARGETS = (
+    ("early", 0.10),
+    ("flight", 0.35),
+    ("reveal_a", 0.57),
+    ("reveal_c", 0.69),
+    ("reveal_e", 0.81),
+    ("reveal_g", 0.93),
+    ("reveal_h", 0.98),
+)
+#: 换帧或改状态之后等渲染落定：静默时间、最短等待与上限（秒）。
+SETTLE_QUIET_S = 0.8
+SETTLE_MIN_S = 1.2
+SETTLE_TIMEOUT_S = 45.0
 
 RESULTS = []
 
@@ -284,8 +320,8 @@ def mean_luminance(path):
     return float(rgb.mean())
 
 
-def framebuffer_luminance(plotter):
-    """当前帧缓冲的平均亮度（0~1）；只读现有画面，自己不触发渲染。
+def framebuffer_pixels(plotter):
+    """当前帧缓冲的 RGB 像素（0~1）；只读现有画面，自己不触发渲染。
 
     关掉 vtkWindowToImageFilter 的 ShouldRenderWindow：读的是已经画好的那一帧。
     取证本身不能再画一次，否则就会把完整数据体画到屏幕上。
@@ -320,9 +356,15 @@ def framebuffer_luminance(plotter):
         if scalars is None or dims[0] <= 0 or dims[1] <= 0:
             return None
         pixels = vtk_to_numpy(scalars).reshape(dims[1], dims[0], -1)[..., :3]
-        return float(pixels.mean()) / 255.0
+        return np.asarray(pixels, dtype=np.float64) / 255.0
     except Exception:
         return None
+
+
+def framebuffer_luminance(plotter):
+    """当前帧缓冲的平均亮度（0~1）；读不到像素时返回 None。"""
+    pixels = framebuffer_pixels(plotter)
+    return None if pixels is None else float(pixels.mean())
 
 
 def data_checksum(window):
@@ -410,6 +452,21 @@ class Context:
         self.perf = {}
         #: 设置入口阶段：第一步关掉对话框后，等事件循环销毁面板再回来核对。
         self.settings_done = False
+        #: 第 0 帧没有信号时选中的帧，以及每帧的非零体素数。
+        self.signal_frame = None
+        self.signal_counts = ()
+        self.frame_state = {}
+        #: 组合验收每一步的状态，按阶段名归档。
+        self.combos = {}
+        #: 自动入场所在帧是否没有信号；没有时依赖画面内容的判定只记录、不判定。
+        self.auto_frame_empty = False
+        #: 每次入场开始前的帧缓冲像素（逐像素核对闪屏）与本次入场前的强度校验值。
+        self.begin_pixels = None
+        self.run_checksum = ""
+        #: 组合状态用到的备份：NaN 区块、裁剪范围、增强区域 id。
+        self.nan_backup = None
+        self.clip_bounds = None
+        self.enhance_region_id = None
         self.__dict__.update(kwargs)
 
     # -- 截图与取证 ---------------------------------------------------
@@ -478,8 +535,15 @@ class Context:
             "load",
             "auto",
             "rerender",
+            "frame",
+            "auto_signal",
             "settings",
             "replay",
+            "combo_nan",
+            "combo_clip",
+            "combo_lock",
+            "combo_enhance",
+            "combo_all",
             "perf60",
             "perf200",
             "cancel",
@@ -609,9 +673,9 @@ def stage_auto(ctx):
         ctx.capture_at("auto", elapsed, CAPTURE_TARGETS)
         if not ctx.auto_checked:
             ctx.auto_checked = True
-            info = overlay_info(ctx.window.plotter)
+            overlay = overlay_info(ctx.window.plotter)
             wiring = volume_wiring(ctx.window)
-            record("自动入场期间叠加层在场景里", info is not None, json.dumps(info, ensure_ascii=False))
+            record("自动入场期间叠加层在场景里", overlay is not None, json.dumps(overlay, ensure_ascii=False))
             record(
                 "入场期间真实体素由揭示通道接管",
                 wiring_is_revealing(wiring),
@@ -634,20 +698,21 @@ def stage_auto(ctx):
         return False
     ctx.runs["auto"] = ctx.samples
     ctx.verify_end_state("auto", "自动入场")
-    check_reveal(ctx, "自动入场", "auto")
     record(
         "自动入场第一帧之前没有渲染出完整数据体",
         ctx.pre_intro_renders == 0,
         "入场前渲染 " + str(ctx.pre_intro_renders) + " 次",
     )
-    final_luminance = ctx.captures.get("auto_final", {}).get("luminance")
-    if ctx.begin_luminance is not None and final_luminance is not None:
-        record(
-            "入场开始前帧缓冲不是完整数据体",
-            abs(ctx.begin_luminance - final_luminance) > PRE_INTRO_LUMINANCE_TOLERANCE,
-            "入场前 " + format(ctx.begin_luminance, ".4f")
-            + "，完整画面 " + format(final_luminance, ".4f"),
+    nonzero, peak = frame_signal(ctx.window)
+    ctx.auto_frame_empty = nonzero == 0
+    if ctx.auto_frame_empty:
+        info(
+            "自动入场所在帧没有信号（非零体素 0）：揭示同步、亮度收敛与入场前闪屏只记录、不判定；"
+            "这些项改在「有信号帧的加载路径入场」阶段判定"
         )
+    else:
+        check_reveal(ctx, "自动入场", "auto")
+        check_pre_intro_pixels(ctx, "自动入场", "auto")
     ctx.checksum_before = data_checksum(ctx.window)
     return True
 
@@ -681,6 +746,423 @@ def stage_rerender(ctx):
     )
     return True
 
+
+def refresh_cause(name):
+    """按名字取刷新原因枚举（延迟导入，避免脚本导入阶段就拉起渲染管线）。"""
+    from bandscope.rendering.refresh_pipeline import RefreshCause
+
+    return getattr(RefreshCause, name)
+
+
+def request_exact(ctx, cause):
+    """触发一次精确刷新。"""
+    from bandscope.rendering.refresh_pipeline import RenderQuality
+
+    ctx.window.request_refresh(cause, RenderQuality.EXACT, immediate=True)
+
+
+def render_settled(ctx, state):
+    """改状态或换帧之后等渲染落定：就绪、计数不再变化并静默一小段时间。"""
+    window = ctx.window
+    session = getattr(window, "volume_session", None)
+    now = time.perf_counter()
+    state.setdefault("since", now)
+    state.setdefault("changed", now)
+    if now - state["since"] > SETTLE_TIMEOUT_S:
+        state["timeout"] = True
+        return True
+    if not getattr(window, "_render_exact_ready", True):
+        state["changed"] = now
+        return False
+    token = (
+        int(getattr(session, "rebuild_count", 0) or 0),
+        int(getattr(session, "data_update_count", 0) or 0),
+        int(getattr(session, "render_count", 0) or 0),
+    )
+    if token != state.get("token"):
+        state["token"] = token
+        state["changed"] = now
+        return False
+    return (now - state["changed"]) >= SETTLE_QUIET_S and (now - state["since"]) >= SETTLE_MIN_S
+
+
+def frame_signal(window):
+    """当前渲染帧的非零体素数与最大值；没有数据时返回 (0, 0.0)。"""
+    data = getattr(getattr(window, "volume_session", None), "level_data", None)
+    if data is None:
+        return 0, 0.0
+    array = np.asarray(data)
+    if array.size == 0:
+        return 0, 0.0
+    finite = array[np.isfinite(array)]
+    if finite.size == 0:
+        return 0, 0.0
+    return int(np.count_nonzero(finite)), float(finite.max())
+
+
+def check_pre_intro_pixels(ctx, label, prefix):
+    """入场开始前的帧缓冲与入场结束后的完整画面逐像素不同：没有闪过完整数据体。"""
+    pre = ctx.begin_pixels
+    final = ctx.captures.get(prefix + "_final", {}).get("scene")
+    if pre is None or not final:
+        record(label + "入场开始前帧缓冲不是完整数据体（逐像素）", False, "读不到入场前的帧缓冲")
+        return
+    try:
+        after = read_pixels(final)[..., :3]
+    except Exception as exc:
+        record(label + "入场开始前帧缓冲不是完整数据体（逐像素）", False, str(exc))
+        return
+    if pre.shape != after.shape:
+        record(
+            label + "入场开始前帧缓冲不是完整数据体（逐像素）",
+            False,
+            "帧缓冲 %s 与截图 %s 尺寸不一致" % (pre.shape, after.shape),
+        )
+        return
+    changed = float((np.abs(pre - after).max(axis=-1) > 1.0 / 255.0).mean())
+    record(
+        label + "入场开始前帧缓冲不是完整数据体（逐像素）",
+        changed > PRE_INTRO_PIXEL_TOLERANCE,
+        "差异像素占比 "
+        + format(changed, ".4f")
+        + "；入场前平均亮度 "
+        + format(float(pre.mean()), ".4f")
+        + "，完整画面 "
+        + format(float(after.mean()), ".4f"),
+    )
+
+
+def compare_scenes(ctx, first_name, second_name):
+    """两张三维截图是否逐像素一致；返回 (是否一致, 说明)。"""
+    first = ctx.captures.get(first_name, {}).get("scene")
+    second = ctx.captures.get(second_name, {}).get("scene")
+    if not first or not second:
+        return False, "缺少截图"
+    try:
+        a = read_pixels(first)
+        b = read_pixels(second)
+        difference = float(np.abs(a - b).max()) if a.shape == b.shape else None
+    except Exception as exc:
+        return False, str(exc)
+    return (difference is not None and difference <= 1.0 / 255.0), "最大像素差 " + str(difference)
+
+
+def stage_frame(ctx):
+    """第 0 帧没有信号时切到非零体素最多的那一帧；之后的阶段都在这一帧上做。"""
+    window = ctx.window
+    state = ctx.frame_state
+    if ctx.signal_frame is None:
+        raw = np.asarray(window.original_raw_data)
+        counts = [int(np.count_nonzero(raw[..., index])) for index in range(raw.shape[3])]
+        best = int(np.argmax(counts))
+        ctx.signal_frame = best
+        ctx.signal_counts = tuple(counts)
+        record(
+            "数据帧信号统计",
+            counts[best] > 0,
+            "共 %d 帧，有信号 %d 帧；最密帧 %d（非零体素 %d），第 0 帧非零体素 %d"
+            % (
+                len(counts),
+                sum(1 for value in counts if value),
+                best,
+                counts[best],
+                counts[0],
+            ),
+        )
+        if counts[best] <= 0:
+            return True
+        window.timeline_bar.slider_time.setValue(best)
+        window.flush_time_slider_refresh()
+        state.clear()
+        return False
+    if not render_settled(ctx, state):
+        return False
+    nonzero, peak = frame_signal(window)
+    record(
+        "已切到有信号的帧",
+        nonzero > 0 and not state.get("timeout"),
+        "帧 %d，非零体素 %d，最大值 %.3f%s"
+        % (ctx.signal_frame, nonzero, peak, "；等待渲染落定超时" if state.get("timeout") else ""),
+    )
+    return True
+
+
+def stage_auto_signal(ctx):
+    """在有信号的帧上再走一次「加载路径」的入场：重放待播标志并触发数据源刷新。"""
+    session = ctx.session
+    state = ctx.combos.setdefault(
+        "auto_signal", {"phase": "arm", "begin": 0, "time": 0.0, "seen": False}
+    )
+    if state["phase"] == "arm":
+        state["phase"] = "wait"
+        state["begin"] = ctx.begin_calls
+        state["time"] = time.perf_counter()
+        state["pre_renders"] = ctx.pre_intro_renders
+        ctx.window._pending_volume_intro = True
+        request_exact(ctx, refresh_cause("DATA_SOURCE"))
+        return False
+    if state["phase"] == "wait":
+        if ctx.begin_calls <= state["begin"]:
+            if time.perf_counter() - state["time"] > 60.0:
+                record("有信号帧的加载路径入场被宿主发起", False, "60 秒内没有发起入场")
+                return True
+            return False
+        state["phase"] = "play"
+        ctx.duration = float(ctx.plugin.volume_intro_duration())
+        return False
+    if session.intro_active:
+        state["seen"] = True
+        ctx.capture_at("auto_signal", time.perf_counter() - ctx.begin_time, COMBO_TARGETS)
+        return False
+    if not state["seen"]:
+        if time.perf_counter() - ctx.begin_time > ctx.duration + 2.0:
+            record("有信号帧的加载路径入场真正开始播放", False, "宿主发起了入场，但没有进入播放状态")
+            return True
+        return False
+    ctx.runs["auto_signal"] = ctx.samples
+    ctx.verify_end_state("auto_signal", "有信号帧的加载路径入场")
+    check_reveal(ctx, "有信号帧的加载路径入场", "auto_signal")
+    check_pre_intro_pixels(ctx, "有信号帧的加载路径入场", "auto_signal")
+    record(
+        "有信号帧的加载路径入场第一帧之前没有渲染出完整数据体",
+        ctx.pre_intro_renders == state["pre_renders"],
+        "入场前渲染 " + str(ctx.pre_intro_renders - state["pre_renders"]) + " 次",
+    )
+    return True
+
+
+def setup_nan(ctx):
+    """在来源数据里挖一块 NaN：让体渲染走掩膜路径（finite_flat 与掩膜 mapper）。"""
+    window = ctx.window
+    array = window.original_raw_data
+    if not array.flags.writeable:
+        array = np.array(array, dtype=array.dtype, copy=True)
+        window.original_raw_data = array
+    shape = array.shape[:3]
+    sl = tuple(slice(size // 3, size // 3 + max(size // 6, 1)) for size in shape)
+    block = array[sl + (slice(None),)]
+    ctx.nan_backup = (sl, np.array(block, copy=True))
+    block[...] = np.nan
+    request_exact(ctx, refresh_cause("DATA_SOURCE"))
+    return "NaN 区块 %s" % (sl,)
+
+
+def evidence_nan(ctx):
+    session = ctx.window.volume_session
+    data = np.asarray(session.level_data)
+    nan_count = int(np.isnan(data).sum())
+    ok = bool(session.has_mask) and nan_count > 0 and session.finite_flat is not None
+    return ok, "has_mask=%s，NaN 体素 %d，finite_flat=%s" % (
+        session.has_mask,
+        nan_count,
+        session.finite_flat is not None,
+    )
+
+
+def teardown_nan(ctx):
+    if ctx.nan_backup is None:
+        return
+    sl, values = ctx.nan_backup
+    ctx.window.original_raw_data[sl + (slice(None),)] = values
+    ctx.nan_backup = None
+    request_exact(ctx, refresh_cause("DATA_SOURCE"))
+
+
+def setup_clip(ctx):
+    """给主页设裁剪范围：体渲染挂上裁剪平面。"""
+    window = ctx.window
+    spec = window.left_workspace.current_spec()
+    shape = window.original_raw_data.shape[:3]
+    bounds = [
+        shape[0] // 4,
+        shape[0] - 1 - shape[0] // 4,
+        shape[1] // 4,
+        shape[1] - 1 - shape[1] // 4,
+        shape[2] // 4,
+        shape[2] - 1 - shape[2] // 4,
+    ]
+    ctx.clip_bounds = list(bounds)
+    window.clip_ranges = list(bounds)
+    spec.params["clip_ranges"] = list(bounds)
+    request_exact(ctx, refresh_cause("GEOMETRY"))
+    return "clip_ranges=%s" % (bounds,)
+
+
+def evidence_clip(ctx):
+    session = ctx.window.volume_session
+    signature = getattr(session, "_clip_signature", None)
+    try:
+        planes = int(session.volume.mapper.GetClippingPlanes().GetNumberOfItems())
+    except Exception:
+        planes = -1
+    ok = signature is not None and planes > 0
+    return ok, "clip 签名 %s，裁剪平面 %d 个" % (signature, planes)
+
+
+def teardown_clip(ctx):
+    window = ctx.window
+    spec = window.left_workspace.current_spec()
+    ctx.clip_bounds = None
+    window.clip_ranges = None
+    spec.params["clip_ranges"] = None
+    request_exact(ctx, refresh_cause("GEOMETRY"))
+
+
+def setup_lock(ctx):
+    """点下「显示对象」行的锁形按钮：色带按当前数据范围锁定。"""
+    from bandscope.rendering.render_core import VisualEngine
+
+    button = ctx.window.page_render.btn_lock
+    if not button.isChecked():
+        button.click()
+    request_exact(ctx, refresh_cause("TRANSFER_FUNCTION"))
+    return "锁定范围 %s" % (VisualEngine.locked_data_range(),)
+
+
+def evidence_lock(ctx):
+    from bandscope.rendering.render_core import VisualEngine
+
+    locked = VisualEngine.locked_data_range()
+    return locked is not None, "locked_data_range=%s" % (locked,)
+
+
+def teardown_lock(ctx):
+    button = ctx.window.page_render.btn_lock
+    if button.isChecked():
+        button.click()
+    request_exact(ctx, refresh_cause("TRANSFER_FUNCTION"))
+
+
+def setup_enhance(ctx):
+    """添加一个局部增强区域：体渲染走显示通道（display_channel）。"""
+    window = ctx.window
+    window._add_enhancement_region()
+    state = window._enhancement_state()
+    regions = list(state.get("regions", ())) if state else []
+    ctx.enhance_region_id = regions[-1]["region_id"] if regions else None
+    request_exact(ctx, refresh_cause("DISPLAY_MAPPING"))
+    return "增强区域 %s" % (ctx.enhance_region_id,)
+
+
+def evidence_enhance(ctx):
+    session = ctx.window.volume_session
+    state = ctx.window._enhancement_state()
+    regions = list(state.get("regions", ())) if state else []
+    ok = bool(regions) and session.display_channel is not None
+    return ok, "区域 %d 个，display_channel=%s" % (len(regions), session.display_channel is not None)
+
+
+def teardown_enhance(ctx):
+    window = ctx.window
+    if ctx.enhance_region_id:
+        window._delete_enhancement_region(ctx.enhance_region_id)
+        ctx.enhance_region_id = None
+    request_exact(ctx, refresh_cause("DISPLAY_MAPPING"))
+
+
+def setup_all(ctx):
+    """四种状态同时打开：NaN 掩码、裁剪平面、局部增强，最后锁定色带。"""
+    return "；".join([setup_nan(ctx), setup_clip(ctx), setup_enhance(ctx), setup_lock(ctx)])
+
+
+def evidence_all(ctx):
+    results = [
+        evidence_nan(ctx),
+        evidence_clip(ctx),
+        evidence_enhance(ctx),
+        evidence_lock(ctx),
+    ]
+    return all(ok for ok, _ in results), "；".join(detail for _, detail in results)
+
+
+def teardown_all(ctx):
+    """按相反顺序撤销：先解锁，再删增强区域（删除本身也会解除全局锁定），再去裁剪与 NaN。"""
+    teardown_lock(ctx)
+    teardown_enhance(ctx)
+    teardown_clip(ctx)
+    teardown_nan(ctx)
+
+
+def stage_combo(ctx, key, label, setup, evidence, teardown):
+    """一种状态下重播入场：准备状态 → 记录状态证据 → 播放 → 收尾核对 → 撤销状态。"""
+    session = ctx.session
+    state = ctx.combos.setdefault(key, {"phase": "setup"})
+    if state["phase"] == "setup":
+        try:
+            state["detail"] = setup(ctx)
+        except Exception:
+            record(label + "状态准备", False, traceback.format_exc())
+            state["phase"] = "done"
+            state["after"] = {}
+            return False
+        state["phase"] = "settle"
+        state["settle"] = {}
+        return False
+    if state["phase"] == "settle":
+        if not render_settled(ctx, state["settle"]):
+            return False
+        ok, detail = evidence(ctx)
+        record(label + "状态确实生效", ok, str(state.get("detail", "")) + "；" + detail)
+        ctx.plugin.restore_settings(COMBO_PARAMS)
+        ctx.duration = float(ctx.plugin.volume_intro_duration())
+        state["begin"] = ctx.begin_calls
+        state["time"] = time.perf_counter()
+        started = session.replay_volume_intro()
+        record(
+            label + "入场开始播放",
+            bool(started),
+            "声明 %d 粒子 / %.1f 秒" % (ctx.plugin.volume_intro_point_count(), ctx.duration),
+        )
+        state["phase"] = "play" if started else "teardown"
+        state["seen"] = False
+        return False
+    if state["phase"] == "play":
+        if ctx.begin_calls <= state["begin"]:
+            record(label + "入场开始播放", False, "宿主没有开始新的入场")
+            state["phase"] = "teardown"
+            return False
+        if session.intro_active:
+            state["seen"] = True
+            ctx.capture_at(key, time.perf_counter() - ctx.begin_time, COMBO_TARGETS)
+            return False
+        if not state["seen"]:
+            if time.perf_counter() - state["time"] > ctx.duration + 4.0:
+                record(label + "入场真正开始播放", False, "宿主开始了入场，但没有进入播放状态")
+                state["phase"] = "teardown"
+                return False
+            return False
+        ctx.runs[key] = ctx.samples
+        ctx.verify_end_state(key, label)
+        check_reveal(ctx, label, key)
+        after = data_checksum(ctx.window)
+        record(
+            label + "入场前后原始强度逐位不变",
+            bool(ctx.run_checksum) and after == ctx.run_checksum,
+            "sha1 " + str(ctx.run_checksum)[:12] + " -> " + str(after)[:12],
+        )
+        request_exact(ctx, refresh_cause("TRANSFER_FUNCTION"))
+        state["phase"] = "rerender"
+        state["rerender"] = {}
+        return False
+    if state["phase"] == "rerender":
+        if not render_settled(ctx, state["rerender"]):
+            return False
+        ctx.capture(key + "_rerender", 1.0, window_shot=False)
+        identical, detail = compare_scenes(ctx, key + "_final", key + "_rerender")
+        record(label + "结束后普通刷新与入场结束画面逐像素一致", identical, detail)
+        state["phase"] = "teardown"
+        return False
+    if state["phase"] == "teardown":
+        try:
+            teardown(ctx)
+        except Exception:
+            record(label + "状态撤销", False, traceback.format_exc())
+        state["phase"] = "done"
+        state["after"] = {}
+        return False
+    if not render_settled(ctx, state["after"]):
+        return False
+    return True
 
 def plugin_manager_entry(ctx):
     """打开「设置 → 应用管理 → 插件管理」，返回（插件管理面板, 本插件条目末尾的设置入口）。"""
@@ -772,9 +1254,12 @@ def stage_settings(ctx):
         return True
     sliders = sorted(getattr(panel, "_sliders", {}) or {})
     record(
-        "设置面板包含总开关、六个滑块与恢复默认",
-        sliders == ["duration", "magnet", "points", "size", "spread", "swirl"]
+        "设置面板包含两个开关、七个滑块与恢复默认",
+        sliders == [
+            "duration", "exit_duration", "magnet", "points", "size", "spread", "swirl"
+        ]
         and hasattr(panel, "switch_enabled")
+        and hasattr(panel, "switch_exit")
         and hasattr(panel, "btn_reset"),
         "滑块 " + ", ".join(sliders),
     )
@@ -985,9 +1470,9 @@ def stage_cancel(ctx):
 def stage_report(ctx):
     after = data_checksum(ctx.window)
     record(
-        "入场前后原始强度逐位不变",
-        bool(ctx.checksum_before) and after == ctx.checksum_before,
-        "sha1 " + str(ctx.checksum_before)[:12] + " -> " + str(after)[:12],
+        "最后一次入场前后原始强度逐位不变",
+        bool(ctx.run_checksum) and after == ctx.run_checksum,
+        "sha1 " + str(ctx.run_checksum)[:12] + " -> " + str(after)[:12],
     )
     return True
 
@@ -996,8 +1481,25 @@ STAGES = {
     "load": stage_load,
     "auto": stage_auto,
     "rerender": stage_rerender,
+    "frame": stage_frame,
+    "auto_signal": stage_auto_signal,
     "settings": stage_settings,
     "replay": stage_replay,
+    "combo_nan": lambda ctx: stage_combo(
+        ctx, "combo_nan", "NaN 掩码网格", setup_nan, evidence_nan, teardown_nan
+    ),
+    "combo_clip": lambda ctx: stage_combo(
+        ctx, "combo_clip", "裁剪平面", setup_clip, evidence_clip, teardown_clip
+    ),
+    "combo_lock": lambda ctx: stage_combo(
+        ctx, "combo_lock", "色带锁定", setup_lock, evidence_lock, teardown_lock
+    ),
+    "combo_enhance": lambda ctx: stage_combo(
+        ctx, "combo_enhance", "局部增强", setup_enhance, evidence_enhance, teardown_enhance
+    ),
+    "combo_all": lambda ctx: stage_combo(
+        ctx, "combo_all", "四项同时", setup_all, evidence_all, teardown_all
+    ),
     "perf60": lambda ctx: stage_perf(ctx, 60000, 2.2),
     "perf200": lambda ctx: stage_perf(ctx, 200000, 4.0),
     "cancel": stage_cancel,
@@ -1018,6 +1520,16 @@ def write_report(ctx):
         ),
         "plugin": PLUGIN_ID,
         "plugin_manifest": manifest_payload(),
+        "data_facts": {
+            "file": str(ctx.args.data),
+            "note": "计划里的 WSe2_step.npz（150×150×200×25）与本次实际使用的数据不是同一份；"
+            "脚本在第 0 帧没有信号时切到非零体素最多的帧。",
+            "signal_frame": ctx.signal_frame,
+            "signal_frames": int(sum(1 for value in ctx.signal_counts if value)),
+            "total_frames": len(ctx.signal_counts),
+            "signal_counts": list(ctx.signal_counts),
+            "auto_frame_empty": bool(ctx.auto_frame_empty),
+        },
         "thresholds": {
             "sync_tolerance": SYNC_TOLERANCE,
             "step_tolerance": STEP_TOLERANCE,
@@ -1208,9 +1720,10 @@ def main() -> int:
         ctx.last_alive = 0
         ctx.wiring_before = volume_wiring(ctx.window)
         ctx.preroll_ms = 0.0
-        if ctx.begin_calls == 1:
-            # 入场开始前屏幕上是什么：只读现有帧缓冲，不触发渲染。
-            ctx.begin_luminance = framebuffer_luminance(ctx.window.plotter)
+        # 入场开始前屏幕上是什么：只读现有帧缓冲，不触发渲染。
+        ctx.begin_pixels = framebuffer_pixels(ctx.window.plotter)
+        ctx.begin_luminance = framebuffer_luminance(ctx.window.plotter)
+        ctx.run_checksum = data_checksum(ctx.window)
         started = original_begin(plugin_id)
         run = session._intro
         if started and run is not None:

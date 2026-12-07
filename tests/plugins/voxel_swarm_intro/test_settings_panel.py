@@ -19,6 +19,7 @@ from plugins.voxel_swarm_intro.settings_panel import (
 )
 from plugins.voxel_swarm_intro.swarm import (
     DEFAULT_DURATION,
+    DEFAULT_EXIT_DURATION,
     DEFAULT_MAGNET,
     DEFAULT_POINTS,
     DEFAULT_SIZE,
@@ -97,6 +98,47 @@ class InitialStateTests(PanelTestCase):
         panel = self.make_panel()
         self.assertFalse(hasattr(panel, "btn_replay"))
 
+    def test_minimum_width_fits_the_host_scroll_area(self):
+        # 宿主把面板放进 QScrollArea，滚动区的宽度提示被 Qt 截到 36 倍字体高度；
+        # 面板最小宽度超出它（再扣掉纵向滚动条）时右侧数值会被裁掉。
+        panel = self.make_panel()
+        cap = 36 * panel.fontMetrics().height()
+        self.assertLessEqual(panel.minimumSizeHint().width() + 24, cap)
+
+
+class ExitControlTests(PanelTestCase):
+    def test_exit_controls_reflect_the_parameters(self):
+        panel = self.make_panel(SwarmParams(exit_enabled=False, exit_duration=1.2))
+        self.assertFalse(panel.switch_exit.isChecked())
+        self.assertEqual(panel._sliders["exit_duration"][1].text(), "1.2")
+        self.assertEqual(self.changes, [])
+
+    def test_exit_switch_updates_the_parameter(self):
+        params = SwarmParams()
+        panel = self.make_panel(params)
+        self.assertIn("散出视野外", panel.lbl_message.text())
+        panel.switch_exit.setChecked(False)
+        self.assertFalse(params.exit_enabled)
+        self.assertNotIn("散出视野外", panel.lbl_message.text())
+        self.assertEqual(len(self.changes), 1)
+
+    def test_exit_slider_writes_its_parameter(self):
+        params = SwarmParams()
+        panel = self.make_panel(params)
+        panel._sliders["exit_duration"][0].setValue(12)
+        self.assertAlmostEqual(params.exit_duration, 1.2)
+        self.assertEqual(len(self.changes), 1)
+
+    def test_external_state_syncs_the_exit_switch_without_emitting(self):
+        params = SwarmParams()
+        panel = self.make_panel(params)
+        params.exit_enabled = False
+        params.exit_duration = 0.9
+        panel.refresh_from_state()
+        self.assertFalse(panel.switch_exit.isChecked())
+        self.assertEqual(panel._sliders["exit_duration"][1].text(), "0.9")
+        self.assertEqual(self.changes, [])
+
 
 class InteractionTests(PanelTestCase):
     def test_slider_updates_the_parameter_and_emits(self):
@@ -131,7 +173,10 @@ class InteractionTests(PanelTestCase):
         self.assertEqual(len(self.changes), 1)
 
     def test_reset_restores_defaults_and_emits_once(self):
-        params = SwarmParams(points=50000, duration=5.0, magnet=1.0, swirl=1.5, spread=3.0, size=2.0)
+        params = SwarmParams(
+            points=50000, duration=5.0, magnet=1.0, swirl=1.5, spread=3.0, size=2.0,
+            exit_enabled=False, exit_duration=1.4,
+        )
         panel = self.make_panel(params)
         panel.btn_reset.click()
         self.assertEqual(params.points, DEFAULT_POINTS)
@@ -140,6 +185,8 @@ class InteractionTests(PanelTestCase):
         self.assertAlmostEqual(params.swirl, DEFAULT_SWIRL)
         self.assertAlmostEqual(params.spread, DEFAULT_SPREAD)
         self.assertAlmostEqual(params.size, DEFAULT_SIZE)
+        self.assertTrue(params.exit_enabled)
+        self.assertAlmostEqual(params.exit_duration, DEFAULT_EXIT_DURATION)
         self.assertEqual(panel._sliders["points"][1].text(), "60,000")
         self.assertEqual(len(self.changes), 1)
 

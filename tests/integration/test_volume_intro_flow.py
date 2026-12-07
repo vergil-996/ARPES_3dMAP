@@ -402,9 +402,10 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.assertIsNotNone(panel)
         self.assertEqual(
             sorted(panel._sliders),
-            ["duration", "magnet", "points", "size", "spread", "swirl"],
+            ["duration", "exit_duration", "magnet", "points", "size", "spread", "swirl"],
         )
         self.assertTrue(hasattr(panel, "switch_enabled"))
+        self.assertTrue(hasattr(panel, "switch_exit"))
         self.assertTrue(hasattr(panel, "btn_reset"))
         self.assertFalse(hasattr(panel, "btn_replay"))
         # 外观页卡片只剩重播入口。

@@ -34,6 +34,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 | `derived_result` | 基于宿主冻结的空间来源与逐页时间区间做派生计算（API 3） |
 | `plugin_settings` | 在插件管理里该插件条目后的「设置」入口提供设置界面与默认值（API 3） |
 | `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层，粒子落位即点亮真实体素（API 5） |
+| `volume_transition_overlay` | 裁剪 / 裁空之后播放退场、切回来源页时播放吸回：被去掉或新出现的体素以蜂群形式过渡（API 5） |
 
 安装、启动加载、构建脚本、官方目录筛选与主程序升级评估共用同一套判定函数（`bandscope.extensions.compat`），同一份声明到哪儿都是同一个结论和同一句原因。构建脚本会在打包前用当前宿主核对一遍：不通过就不出包。
 
@@ -160,13 +161,35 @@ started = host.replay_volume_intro()                 # 对当前三维视图里�
 - 体数据超过 4800 万体素或揭示通道挂不上时本次入场不播放（插件仍会收到一次 `on_volume_intro_finished(..., completed=False)`）。
 - 叠加层只存在于主三维视图，不参与相机取景，也不进入出版图与数值导出。
 
+### 体数据过渡叠加层（API 5）
+
+宿主在新页的三维视图首帧渲染之后发起一次过渡：退场（`"exit"`，被去掉的体素散出视野外）与吸回（`"enter"`，新出现的体素被吸回并逐体素点亮）。插件实现五个钩子（默认不参与）：
+
+```python
+class Plugin(Plugin):
+    def volume_transition_point_count(self, kind) -> int: ...   # 0 表示不参与该方向
+    def volume_transition_duration(self, kind) -> float: ...
+    def on_volume_transition_started(self, source) -> None: ...
+    def volume_transition_frame(self, source, progress): ...     # 返回 None 立即结束
+    def on_volume_transition_finished(self, source, *, completed) -> None: ...
+```
+
+约定：
+
+- 宿主用当前渲染上下文与「另一侧」的最小上下文算出缺失体素掩码（`bandscope.core.crop_model.missing_samples_mask`），只在这些体素里按显示亮度抽样；掩码算不出来（两侧完整形状不同、紧凑数组放不进完整网格）或没有可抽样的体素时这次过渡不播放。
+- `source.kind` 给出方向；`shape` / `origin` 描述目标体素所在的那套网格（退场时是来源页的网格），插件据此决定散开范围。
+- 点集与入场同一套校验：`landing` 必填（退场不使用，填 0 即可），`alpha` 可选——给出时宿主按逐点不透明度乘进颜色。
+- 退场只画粒子，不挂揭示通道；吸回挂带掩码的揭示通道：只有新出现的体素从 0 点亮，其余体素全程保持基线，进度 1 时写回完整基线并摘掉通道。
+- 取消条件与入场相同（交互、离开三维视图、换数据、面板重置、场景变化、旋转预览、会话关闭）；取消与出错都会调用一次 `on_volume_transition_finished(..., completed=False)`。
+- 过渡由宿主在裁剪 / 裁空与页面激活时发起，插件不能自行开始，也没有重播入口。
+
 ## 构建和验证
 
 ```powershell
 python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 python scripts/release/build_plugin.py integral_demo --output-dir release
 python scripts/release/build_plugin.py edc_waterfall --output-dir release
-# 入场插件声明 >=1.25.0,<2.0.0；宿主版本低于声明时，构建会按同一套兼容判定拦下
+# 蜂群插件声明 >=1.26.0,<2.0.0；宿主版本低于声明时，构建会按同一套兼容判定拦下
 python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release
 python -m unittest discover -s tests/extensions -t . -v
 python -m unittest discover -s tests/plugins -t . -v

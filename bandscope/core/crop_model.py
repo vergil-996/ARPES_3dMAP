@@ -711,6 +711,71 @@ def selections_union_mask(context, selections, *, rotation_angle=None):
     return mask
 
 
+def _minimal_full_shape(context, data) -> tuple:
+    """最小上下文里的完整形状：没有 ``full_shape`` 就取 ``data`` 自己的形状。"""
+    shape = context.get("full_shape")
+    if shape is None:
+        return tuple(int(size) for size in np.asarray(data).shape[:3])
+    return tuple(int(size) for size in tuple(shape)[:3])
+
+
+def minimal_spatial_bounds(context, data=None) -> tuple:
+    """最小上下文里的紧凑边界（含缺省）：没有 ``data_bounds`` 就取整块。
+
+    与 :func:`spatial_bounds` 的差别是容忍 ``full_shape`` / ``data_bounds`` 显式为
+    ``None``——待播载荷按最小上下文保存，来源页本来就没有这两项。
+    """
+    values = np.asarray(context["data"] if data is None else data)
+    sizes = _minimal_full_shape(context, values)
+    bounds = context.get("data_bounds")
+    if bounds is None:
+        return tuple(value for size in sizes for value in (0, size - 1))
+    parsed = tuple(int(value) for value in tuple(bounds))
+    if len(parsed) != 6:
+        raise ValueError("data_bounds 必须是六元组。")
+    return parsed
+
+
+def missing_samples_mask(full_context, reduced_context):
+    """完整一侧网格上「在 full 里有限、在 reduced 里不存在」的体素掩码。
+
+    两侧都按最小上下文取用：``data``（三维数组）、``full_shape``（三元组，缺省时取
+    ``data`` 自己的形状）与 ``data_bounds``（六元组，缺省时取整块）。reduced 的存在性
+    = ``finite(reduced.data)`` 映射回 full 的紧凑网格；两侧完整形状不同、reduced 的
+    紧凑数组放不进 full 的网格、或缺项时返回 None——调用方据此跳过动画，绝不画错位置。
+
+    过渡动画用它回答两个方向同一个问题：退场时「被去掉的体素在哪」（full = 来源页，
+    reduced = 新页），吸回时「新出现的体素在哪」（full = 新页，reduced = 上一页）。
+    """
+    if full_context is None or reduced_context is None:
+        return None
+    try:
+        full = np.asarray(full_context["data"])
+        reduced = np.asarray(reduced_context["data"])
+    except Exception:
+        return None
+    if full.ndim != 3 or reduced.ndim != 3 or full.size == 0 or reduced.size == 0:
+        return None
+    try:
+        full_shape = _minimal_full_shape(full_context, full)
+        reduced_shape = _minimal_full_shape(reduced_context, reduced)
+        full_bounds = minimal_spatial_bounds(full_context, full)
+        reduced_bounds = minimal_spatial_bounds(reduced_context, reduced)
+    except Exception:
+        return None
+    if full_shape != reduced_shape:
+        return None
+    start = [int(reduced_bounds[2 * axis]) - int(full_bounds[2 * axis]) for axis in range(3)]
+    stop = [int(reduced_bounds[2 * axis + 1]) - int(full_bounds[2 * axis]) + 1 for axis in range(3)]
+    if any(start[axis] < 0 or stop[axis] > full.shape[axis] for axis in range(3)):
+        return None
+    if tuple(stop[axis] - start[axis] for axis in range(3)) != reduced.shape:
+        return None
+    present = np.zeros(full.shape, dtype=bool)
+    present[start[0]:stop[0], start[1]:stop[1], start[2]:stop[2]] = np.isfinite(reduced)
+    return np.isfinite(full) & ~present
+
+
 def export_cropped_context(context):
     """Numeric arrays only: never leak uncropped backing arrays into exports."""
     if context.get("crop_empty"):

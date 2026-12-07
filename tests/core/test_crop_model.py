@@ -4,7 +4,8 @@ from dataclasses import replace
 import numpy as np
 
 from bandscope.core.crop_model import (CropSelection, apply_crop_regions, apply_selection,
-                        export_cropped_context, selection_for_context, selections_union_mask)
+                        export_cropped_context, missing_samples_mask, selection_for_context,
+                        selections_union_mask)
 
 
 class CropModelTests(unittest.TestCase):
@@ -192,6 +193,82 @@ class SelectionUnionMaskTests(unittest.TestCase):
         self.assertIsNone(selections_union_mask(curve, []))
         self.assertIsNone(selections_union_mask(None, []))
 
+
+class MissingSamplesMaskTests(unittest.TestCase):
+    """过渡用的缺失体素掩码：full 里有限、reduced 里不存在的体素。"""
+
+    def setUp(self):
+        self.coords = {"X": np.arange(6.), "Y": np.arange(7.), "E": np.arange(8.)}
+        self.volume = np.arange(6 * 7 * 8, dtype=float).reshape(6, 7, 8)
+        self.context = {"view": "3d", "data": self.volume, "coords": self.coords,
+                        "full_shape": (6, 7, 8)}
+
+    def box(self, bounds, **changes):
+        return replace(CropSelection("3d", ("X", "Y", "E"), tuple(bounds)), **changes)
+
+    def test_crop_marks_everything_outside_the_kept_box(self):
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        mask = missing_samples_mask(self.context, cropped)
+        expected = np.ones(self.volume.shape, dtype=bool)
+        expected[1:5, 2:6, 3:8] = False
+        np.testing.assert_array_equal(mask, expected)
+        self.assertEqual(int(mask.sum()), int(self.volume.size - cropped["data"].size))
+
+    def test_erase_marks_only_the_erased_samples(self):
+        erased = apply_selection(self.context, self.box((2, 3, 2, 3, 2, 3), operation="erase"))
+        mask = missing_samples_mask(self.context, erased)
+        expected = np.zeros(self.volume.shape, dtype=bool)
+        expected[2:4, 2:4, 2:4] = True
+        np.testing.assert_array_equal(mask, expected)
+        self.assertEqual(int(mask.sum()), 8)
+
+    def test_the_same_pair_answers_both_directions(self):
+        # 退场（full = 来源页，reduced = 新页）与吸回（full = 新页，reduced = 上一页）
+        # 在「整页 ↔ 裁剪页」这一对上问的是同一批体素，掩码落在完整一侧的网格上。
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        removed = np.ones(self.volume.shape, dtype=bool)
+        removed[1:5, 2:6, 3:8] = False
+        np.testing.assert_array_equal(missing_samples_mask(self.context, cropped), removed)
+
+    def test_compact_source_page_maps_by_relative_bounds(self):
+        # 来源页本身已经是裁剪页：它的紧凑网格从 (1, 4, 2, 5, 3, 7) 开始，新页再在里面裁一次。
+        source = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        reduced = apply_selection(source, self.box((2, 3, 3, 4, 4, 5)))
+        mask = missing_samples_mask(source, reduced)
+        expected = np.ones(source["data"].shape, dtype=bool)
+        expected[1:3, 1:3, 1:3] = False
+        np.testing.assert_array_equal(mask, expected)
+
+    def test_non_finite_full_samples_are_never_marked(self):
+        volume = self.volume.copy()
+        volume[0, 0, 0] = np.nan
+        full = dict(self.context, data=volume)
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        mask = missing_samples_mask(full, cropped)
+        self.assertFalse(bool(mask[0, 0, 0]))
+        self.assertTrue(bool(mask[0, 1, 0]))
+
+    def test_explicit_none_keys_are_treated_as_defaults(self):
+        # 待播载荷按最小上下文保存：来源页本来就没有 full_shape / data_bounds，键在值为 None。
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        minimal = {"data": self.volume, "full_shape": None, "data_bounds": None}
+        mask = missing_samples_mask(minimal, cropped)
+        expected = np.ones(self.volume.shape, dtype=bool)
+        expected[1:5, 2:6, 3:8] = False
+        np.testing.assert_array_equal(mask, expected)
+
+    def test_mismatched_or_missing_contexts_return_none(self):
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        other = dict(self.context, full_shape=(5, 7, 8), data=self.volume[:5])
+        self.assertIsNone(missing_samples_mask(self.context, other))
+        self.assertIsNone(missing_samples_mask(self.context, {"view": "3d"}))
+        self.assertIsNone(missing_samples_mask(None, cropped))
+        self.assertIsNone(
+            missing_samples_mask(self.context, dict(cropped, data=cropped["data"][:2]))
+        )
+        self.assertIsNone(
+            missing_samples_mask(self.context, dict(cropped, data=cropped["data"][:, :2]))
+        )
 
 if __name__ == "__main__":
     unittest.main()

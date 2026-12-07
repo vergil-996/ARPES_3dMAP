@@ -569,6 +569,17 @@ class CropInteractionMixin:
             params["home_slice_info"] = {
                 "axis": axis_index, "index": index, "mode": "integral", "range": (index, index),
             }
+        if selection.view == "3d" and cropped.get("view") == "3d" and context.get("view") == "3d":
+            # 退场：被去掉的体素所在的来源页交给宿主，新页首帧渲染之后播放。
+            self._pending_volume_transition = {
+                "kind": "exit",
+                "page_id": spec.page_id,
+                "other": {
+                    "data": context["data"],
+                    "full_shape": context.get("full_shape"),
+                    "data_bounds": context.get("data_bounds"),
+                },
+            }
         controller.popup.hide()
         self.left_workspace.add_page(spec)
         if volume_roi:

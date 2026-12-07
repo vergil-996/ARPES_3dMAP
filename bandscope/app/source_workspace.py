@@ -109,6 +109,10 @@ class SourceWorkspaceMixin:
         self._pending_default_camera = False
         #: 新数据首次 3D 渲染后播放入场叠加层（插件能力）；由主窗口在渲染后取走。
         self._pending_volume_intro = False
+        #: 新页三维渲染完成后播放的体数据过渡（退场 / 吸回）；由主窗口在渲染后取走。
+        self._pending_volume_transition = None
+        #: 上一次三维渲染的页面规格；用于判断「切回来源页」时是否吸回。
+        self._last_3d_spec = None
         #: 记录切源触发了几次页面激活 / 刷新，供验收脚本核对"只一次"。
         self._source_activation_count = 0
 
@@ -1009,6 +1013,9 @@ class SourceWorkspaceMixin:
 
     def _prepare_new_source_state(self, core, info, target_path):
         """把一个新源初始化成"刚加载数据"的独立状态（旧源已摘出）。"""
+        # 待播过渡与「上一页」都属于旧源：换源时一并清掉。
+        self._pending_volume_transition = None
+        self._last_3d_spec = None
         self.core = core
         home = self._build_home_page()
         self.left_workspace.replace_pages([home], home.page_id, home.page_id)
@@ -1199,6 +1206,8 @@ class SourceWorkspaceMixin:
         self._source_pending_id = None
         self._pending_default_camera = False
         self._pending_volume_intro = False
+        self._pending_volume_transition = None
+        self._last_3d_spec = None
         self._reset_working_state()
         workspace = self.left_workspace
         if workspace.page_specs:

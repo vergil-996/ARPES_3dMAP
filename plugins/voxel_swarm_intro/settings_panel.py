@@ -22,18 +22,21 @@ from bandscope.extensions.ui import ActionButton, SyncedSlider, SyncedSwitch, th
 
 from .swarm import (
     DEFAULT_DURATION,
+    DEFAULT_EXIT_DURATION,
     DEFAULT_MAGNET,
     DEFAULT_POINTS,
     DEFAULT_SIZE,
     DEFAULT_SPREAD,
     DEFAULT_SWIRL,
     MAX_DURATION,
+    MAX_EXIT_DURATION,
     MAX_MAGNET,
     MAX_POINTS,
     MAX_SIZE,
     MAX_SPREAD,
     MAX_SWIRL,
     MIN_DURATION,
+    MIN_EXIT_DURATION,
     MIN_MAGNET,
     MIN_POINTS,
     MIN_SIZE,
@@ -43,7 +46,10 @@ from .swarm import (
 )
 
 #: 滑块的最小宽度：对话框里滑块铺满可用宽度，比外观页卡片里的窄滑块好调。
-SLIDER_MIN_WIDTH = 240
+#: 宿主把面板放进 QScrollArea，而滚动区的宽度提示会被 Qt 截到 36 倍字体高度
+#: （实测视口 474 px）：两列滑块的最小宽度必须落在那个上限以内，否则面板比视口宽，
+#: 右侧数值会被裁掉、只剩一条横向滚动条能拖过去。
+SLIDER_MIN_WIDTH = 180
 
 #: 六个滑块排成两列三行：面板高度压到宿主对话框滚动区的初始高度以内，不滚动就能看全。
 GRID_COLUMNS = 2
@@ -116,6 +122,10 @@ _SLIDER_SPECS = (
         "size", "粒子尺寸", "粒子相对体素边长的倍数。", 10.0,
         MIN_SIZE, MAX_SIZE, DEFAULT_SIZE,
     ),
+    _SliderSpec(
+        "exit_duration", "退场时长", "裁剪 / 裁空之后，被去掉的体素散出视野外所用的时长。", 10.0,
+        MIN_EXIT_DURATION, MAX_EXIT_DURATION, DEFAULT_EXIT_DURATION,
+    ),
 )
 
 
@@ -135,6 +145,7 @@ class SwarmSettingsPanel(QWidget):
         layout.setSpacing(8)
         layout.addLayout(self._build_switch_row())
         layout.addLayout(self._build_slider_grid())
+        layout.addLayout(self._build_exit_switch_row())
         layout.addLayout(self._build_button_row())
 
         self.lbl_message = QLabel("", self)
@@ -182,6 +193,23 @@ class SwarmSettingsPanel(QWidget):
         row.addStretch()
         return row
 
+    def _build_exit_switch_row(self):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        self.switch_exit = SyncedSwitch(self)
+        self.switch_exit.setFixedSize(self.switch_exit.sizeHint())
+        self.switch_exit.setToolTip(
+            "裁剪 / 裁空之后，被去掉的体素以蜂群形式散出视野外；关闭后直接显示结果。"
+        )
+        self.switch_exit.toggled.connect(self._on_exit_enabled_changed)
+        label = QLabel("裁剪 / 裁空退场", self)
+        label.setStyleSheet(theme.field_label_qss())
+        row.addWidget(self.switch_exit)
+        row.addWidget(label)
+        row.addStretch()
+        return row
+
     def _build_slider_row(self, spec: _SliderSpec):
         block = QVBoxLayout()
         block.setContentsMargins(0, 0, 0, 0)
@@ -218,7 +246,9 @@ class SwarmSettingsPanel(QWidget):
         self.btn_reset = ActionButton(self)
         self.btn_reset.setFixedHeight(30)
         self.btn_reset.setText("恢复默认")
-        self.btn_reset.setToolTip("把时长、粒子数、磁力、旋进、散开范围与尺寸恢复为默认值。")
+        self.btn_reset.setToolTip(
+            "把时长、粒子数、磁力、旋进、散开范围、尺寸与退场开关、退场时长恢复为默认值。"
+        )
         theme.style_push_button(self.btn_reset, "secondary")
         self.btn_reset.clicked.connect(self._on_reset)
         row.addWidget(self.btn_reset)
@@ -245,6 +275,9 @@ class SwarmSettingsPanel(QWidget):
             blocker = QSignalBlocker(self.switch_enabled)
             self.switch_enabled.setChecked(bool(params.enabled))
             del blocker
+            exit_blocker = QSignalBlocker(self.switch_exit)
+            self.switch_exit.setChecked(bool(params.exit_enabled))
+            del exit_blocker
             for name, (slider, value_label, spec) in self._sliders.items():
                 value = float(getattr(params, name))
                 slider_blocker = QSignalBlocker(slider)
@@ -263,6 +296,10 @@ class SwarmSettingsPanel(QWidget):
             )
         else:
             self.lbl_message.setText("已关闭：加载新数据时直接显示数据体。")
+        if self.params.exit_enabled:
+            self.lbl_message.setText(
+                self.lbl_message.text() + "裁剪 / 裁空后被去掉的体素会散出视野外。"
+            )
 
     # ------------------------------------------------------------------ 槽
     def _on_enabled_changed(self, checked: bool) -> None:
@@ -270,6 +307,16 @@ class SwarmSettingsPanel(QWidget):
             return
         try:
             self.params.enabled = bool(checked)
+            self._update_message()
+        except Exception:
+            return
+        self.changed.emit()
+
+    def _on_exit_enabled_changed(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        try:
+            self.params.exit_enabled = bool(checked)
             self._update_message()
         except Exception:
             return
@@ -291,6 +338,7 @@ class SwarmSettingsPanel(QWidget):
         try:
             for spec in _SLIDER_SPECS:
                 setattr(self.params, spec.name, int(spec.default) if spec.integer else float(spec.default))
+            self.params.exit_enabled = True
             self.refresh_from_state()
         except Exception:
             return

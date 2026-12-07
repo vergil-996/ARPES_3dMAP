@@ -21,9 +21,9 @@ from bandscope.extensions.trust import SOURCE_LOCAL
 PLUGIN_ID = "flat_band_opacity"
 SECOND_PLUGIN_ID = "band_beta"
 
-#: 第一个包含逐体素揭示入场（API 5）的宿主版本；入场插件的
+#: 第一个包含逐体素揭示入场与体数据过渡（API 5）的宿主版本；蜂群插件的
 #: ``requires_app`` 以它为下限，所以构建、安装与加载都要用这个版本号。
-INTRO_HOST_VERSION = "1.25.0"
+INTRO_HOST_VERSION = "1.26.0"
 
 #: 最小合法插件入口：能导入、能实例化、不创建面板。
 DEFAULT_ENTRY_SOURCE = (

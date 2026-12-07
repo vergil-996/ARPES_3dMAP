@@ -36,7 +36,7 @@ from bandscope.extensions.api import (
 )
 
 #: 参数 schema 版本；随页面状态保存，恢复时据此判断是否需要迁移。
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DEFAULT_DURATION = 2.2
 MIN_DURATION = 0.8
@@ -63,6 +63,20 @@ MIN_SIZE = 0.4
 MAX_SIZE = 2.5
 
 DEFAULT_SEED = 7
+
+#: 退场时长的默认值与允许区间（秒）；宿主时长下限 0.2 秒。
+DEFAULT_EXIT_DURATION = 0.6
+MIN_EXIT_DURATION = 0.3
+MAX_EXIT_DURATION = 1.5
+
+#: 退场时每个粒子出发延迟的上限（占整个进度的比例）：先在原位停一会儿再被吹走。
+MAX_EXIT_DELAY = 0.35
+
+#: 退场粒子从这个进度开始淡出，到进度 1 时完全不可见。
+EXIT_FADE_START = 0.6
+
+#: 退场粒子用的随机种子偏移：与入场用同一组参数时，两次的随机布局不同。
+EXIT_SEED_OFFSET = 101
 
 #: 出发延迟的上限（占整个进度的比例）；延迟只影响何时出发，不影响落位时刻。
 MAX_DELAY = 0.45
@@ -118,6 +132,9 @@ class SwarmParams:
     swirl: float = DEFAULT_SWIRL
     spread: float = DEFAULT_SPREAD
     size: float = DEFAULT_SIZE
+    #: 裁剪 / 裁空之后被去掉的体素是否以蜂群形式退场。
+    exit_enabled: bool = True
+    exit_duration: float = DEFAULT_EXIT_DURATION
     seed: int = DEFAULT_SEED
     schema: int = SCHEMA_VERSION
 
@@ -131,6 +148,10 @@ class SwarmParams:
             swirl=_clamp(self.swirl, MIN_SWIRL, MAX_SWIRL, DEFAULT_SWIRL),
             spread=_clamp(self.spread, MIN_SPREAD, MAX_SPREAD, DEFAULT_SPREAD),
             size=_clamp(self.size, MIN_SIZE, MAX_SIZE, DEFAULT_SIZE),
+            exit_enabled=bool(self.exit_enabled),
+            exit_duration=_clamp(
+                self.exit_duration, MIN_EXIT_DURATION, MAX_EXIT_DURATION, DEFAULT_EXIT_DURATION
+            ),
             seed=int(_finite(self.seed, DEFAULT_SEED)),
             schema=SCHEMA_VERSION,
         )
@@ -146,6 +167,8 @@ class SwarmParams:
             "swirl": params.swirl,
             "spread": params.spread,
             "size": params.size,
+            "exit_enabled": params.exit_enabled,
+            "exit_duration": params.exit_duration,
             "seed": params.seed,
         }
 
@@ -161,6 +184,8 @@ class SwarmParams:
             swirl=payload.get("swirl", DEFAULT_SWIRL),
             spread=payload.get("spread", DEFAULT_SPREAD),
             size=payload.get("size", DEFAULT_SIZE),
+            exit_enabled=bool(payload.get("exit_enabled", True)),
+            exit_duration=payload.get("exit_duration", DEFAULT_EXIT_DURATION),
             seed=payload.get("seed", DEFAULT_SEED),
         ).clamped()
 
@@ -319,14 +344,128 @@ def swarm_frame(state: SwarmState, progress: float) -> VolumeIntroPoints:
     )
 
 
+def _smoothstep01(value: float) -> float:
+    """标量 smoothstep：两端斜率为零，区间外钳到 0 / 1。"""
+    t = min(1.0, max(0.0, float(value)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+@dataclass(frozen=True)
+class ExitState:
+    """一次退场播放的全部粒子常量；由 build_exit 生成。"""
+
+    source_token: str
+    targets: np.ndarray
+    weights: np.ndarray
+    offsets: np.ndarray
+    axes: np.ndarray
+    delays: np.ndarray
+    #: 飞行时长 `1 - delays`，预先算好，帧循环里不再做除法。
+    spans: np.ndarray
+    buzz_dirs: np.ndarray
+    buzz_phase: np.ndarray
+    radius: float
+    params: SwarmParams
+
+
+def build_exit(source: VolumeIntroSource, params: SwarmParams) -> ExitState:
+    """按宿主给的目标体素（被去掉的体素）准备退场粒子。
+
+    随机种子来自参数：同一份数据、同一组参数，每次退场完全一致。
+    """
+    params = params.clamped()
+    targets = np.ascontiguousarray(np.asarray(source.targets, dtype=np.float32))
+    weights = np.ascontiguousarray(
+        np.asarray(source.weights, dtype=np.float32).reshape(-1)
+    )
+    count = int(targets.shape[0])
+    if count == 0 or targets.ndim != 2 or targets.shape[1] != 3:
+        raise ValueError("宿主没有给出可用的目标体素。")
+    if weights.size != count:
+        raise ValueError("目标体素与显示位置数量不一致。")
+    rng = np.random.default_rng(int(params.seed) + EXIT_SEED_OFFSET)
+    radius = max(float(source.half_diagonal), 1e-6) * float(params.spread)
+    offsets = _random_unit_vectors(rng, count) * (
+        radius * (0.7 + 0.6 * rng.random(count))
+    ).astype(np.float32)[:, None]
+    delays = np.ascontiguousarray(MAX_EXIT_DELAY * rng.random(count), dtype=np.float32)
+    return ExitState(
+        source_token=str(source.source_token),
+        targets=targets,
+        weights=weights,
+        offsets=np.ascontiguousarray(offsets, dtype=np.float32),
+        axes=_random_unit_vectors(rng, count),
+        delays=delays,
+        spans=np.ascontiguousarray(np.maximum(1.0 - delays, 1e-6), dtype=np.float32),
+        buzz_dirs=_random_unit_vectors(rng, count),
+        buzz_phase=np.ascontiguousarray(rng.random(count), dtype=np.float32),
+        radius=float(radius),
+        params=params,
+    )
+
+
+def exit_frame(state: ExitState, progress: float) -> VolumeIntroPoints:
+    """进度 `progress`（0~1）对应的一帧退场点集。
+
+    进度 0 时粒子严格落在目标体素上（与被去掉的体素重合）；随后按各自的出发延迟
+    被吹散：离目标的距离按 `1 - (1 - u) ^ magnet` 增长（先快后慢，像被吹走），偏移
+    矢量绕各自的轴旋进，抖动随飞行增长；逐点不透明度在出发前为 1，末段淡出到 0。
+    `landing` 填 0：退场没有落位语义，宿主不使用它（校验仍要求这个字段）。
+    """
+    params = state.params
+    p = np.float32(np.clip(_finite(progress, 0.0), 0.0, 1.0))
+    local = np.clip((p - state.delays) / state.spans, np.float32(0.0), np.float32(1.0))
+    inv = np.float32(1.0) - local
+    distance = np.float32(1.0) - np.power(inv, np.float32(params.magnet))
+    angle = np.float32(2.0 * np.pi * params.swirl) * (
+        np.float32(1.0) - np.power(inv, np.float32(1.3))
+    )
+    offset = _rotate_about_axes(state.offsets, state.axes, angle)
+    buzz = (
+        np.float32(BUZZ_AMPLITUDE * state.radius)
+        * local
+        * np.sin(
+            np.float32(2.0 * np.pi * BUZZ_CYCLES * float(p))
+            + np.float32(2.0 * np.pi) * state.buzz_phase
+        )
+    )
+    positions = (
+        state.targets
+        + offset * distance[:, None]
+        + state.buzz_dirs * buzz[:, None]
+    )
+    scalars = np.clip(state.weights + np.float32(FLIGHT_GLOW) * distance, 0.0, 1.0)
+    mean_distance = float(np.mean(distance)) if distance.size else 0.0
+    size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_distance)
+    fade = _smoothstep01((float(p) - EXIT_FADE_START) / max(1.0 - EXIT_FADE_START, 1e-6))
+    alpha = np.full(state.targets.shape[0], np.float32(1.0 - fade), dtype=np.float32)
+    return VolumeIntroPoints(
+        positions=np.ascontiguousarray(positions, dtype=np.float32),
+        landing=np.zeros(state.targets.shape[0], dtype=np.float32),
+        scalars=np.ascontiguousarray(scalars, dtype=np.float32),
+        opacity=1.0,
+        size=float(size),
+        shape=INTRO_SHAPE_CUBE,
+        alpha=alpha,
+    )
+
 __all__ = [
     "DEFAULT_DURATION",
+    "DEFAULT_EXIT_DURATION",
     "DEFAULT_MAGNET",
     "DEFAULT_POINTS",
     "DEFAULT_SEED",
     "DEFAULT_SIZE",
     "DEFAULT_SPREAD",
     "DEFAULT_SWIRL",
+    "EXIT_FADE_START",
+    "EXIT_SEED_OFFSET",
+    "ExitState",
+    "MAX_EXIT_DELAY",
+    "MAX_EXIT_DURATION",
+    "MIN_EXIT_DURATION",
+    "build_exit",
+    "exit_frame",
     "LANDING_GRID",
     "LANDING_SPAN",
     "MAX_DURATION",

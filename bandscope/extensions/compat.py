@@ -43,6 +43,15 @@ CAPABILITY_DERIVED_RESULT = "derived_result"
 CAPABILITY_PLUGIN_SETTINGS = "plugin_settings"
 #: 能力标识：插件可以提交三维入场叠加层的点集与每粒子落位进度，由宿主校验并渲染（API 5）。
 CAPABILITY_VOLUME_INTRO_OVERLAY = "volume_intro_overlay"
+#: 能力标识：插件可以提交体数据过渡叠加层的点集，由宿主校验并渲染（API 5）。
+CAPABILITY_VOLUME_TRANSITION_OVERLAY = "volume_transition_overlay"
+
+#: 过渡方向：被去掉的体素散出视野外（退场）。
+TRANSITION_KIND_EXIT = "exit"
+#: 过渡方向：新出现的体素被吸回并逐体素点亮（吸回）。
+TRANSITION_KIND_ENTER = "enter"
+#: 宿主支持的过渡方向。
+TRANSITION_KINDS = (TRANSITION_KIND_EXIT, TRANSITION_KIND_ENTER)
 
 #: 分析插件（API 2）必须同时声明这三项能力，缺一不可。
 ANALYSIS_CAPABILITIES = (
@@ -64,6 +73,10 @@ DERIVED_CAPABILITIES = (
 #: 点亮真实体素。
 INTRO_CAPABILITIES = (CAPABILITY_VOLUME_INTRO_OVERLAY,)
 
+#: 过渡叠加层插件（API 5）声明这一项能力：插件交回纯数据点集，宿主负责被去掉或
+#: 新出现体素的抽样、结果校验、渲染、时钟，以及吸回时按落位进度逐体素点亮真实体素。
+TRANSITION_CAPABILITIES = (CAPABILITY_VOLUME_TRANSITION_OVERLAY,)
+
 #: 宿主声明支持的插件接口版本集合。插件清单里的 ``api_version`` 必须是其中
 #: 之一才会被加载；新增接口版本时在这里追加，而不是让旧判断“近似通过”。
 #:
@@ -79,6 +92,7 @@ SUPPORTED_CAPABILITIES = frozenset(
         *ANALYSIS_CAPABILITIES,
         *DERIVED_CAPABILITIES,
         *INTRO_CAPABILITIES,
+        *TRANSITION_CAPABILITIES,
     }
 )
 

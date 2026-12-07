@@ -41,10 +41,15 @@ from bandscope.extensions.compat import (  # noqa: F401
     CAPABILITY_PLUGIN_SETTINGS,
     CAPABILITY_RESULT_CURVE_1D,
     CAPABILITY_VOLUME_INTRO_OVERLAY,
+    CAPABILITY_VOLUME_TRANSITION_OVERLAY,
     DERIVED_CAPABILITIES,
     INTRO_CAPABILITIES,
     SUPPORTED_API_VERSIONS,
     SUPPORTED_CAPABILITIES,
+    TRANSITION_CAPABILITIES,
+    TRANSITION_KIND_ENTER,
+    TRANSITION_KIND_EXIT,
+    TRANSITION_KINDS,
     evaluate_compatibility,
     parse_requires_app,
 )
@@ -475,6 +480,42 @@ class Plugin(abc.ABC):
         self, source: "VolumeIntroSource", *, completed: bool
     ) -> None:
         """本次入场结束时调用一次；``completed`` 为假表示被跳过、取消或出错。"""
+
+    # -- API 5：体数据过渡叠加层（默认不参与） -------------------------
+    def volume_transition_point_count(self, kind: str) -> int:
+        """希望宿主为 ``kind`` 方向抽样多少个目标体素；0 表示不参与该方向。
+
+        ``kind`` 取 :data:`TRANSITION_KINDS` 之一；宿主按
+        :data:`MIN_INTRO_POINTS` ~ :data:`MAX_INTRO_POINTS` 裁剪。
+        """
+        return 0
+
+    def volume_transition_duration(self, kind: str) -> float:
+        """``kind`` 方向的过渡动画时长（秒）；宿主按允许区间裁剪。"""
+        return 0.0
+
+    def on_volume_transition_started(self, source: "VolumeIntroSource") -> None:
+        """宿主即将播放一次过渡时调用一次；在这里按 ``source`` 准备粒子状态。
+
+        ``source.kind`` 给出方向：``"exit"`` 的目标是即将离开画面的体素，``"enter"``
+        的目标是即将被点亮的新体素。宿主随后按进度调用
+        :meth:`volume_transition_frame`。
+        """
+
+    def volume_transition_frame(self, source: "VolumeIntroSource", progress: float):
+        """按进度交回一帧点集；返回 None 表示立即结束本次过渡。
+
+        ``progress`` 由宿主时钟给出，取值 0~1；实现应当是 ``(source, progress)`` 的
+        纯函数。``"exit"`` 方向宿主不使用 ``landing``，但该字段仍必填（校验要求）；
+        ``"enter"`` 方向的 ``landing`` 与入场同义。``alpha`` 可选：给出时宿主按逐点
+        不透明度乘进颜色。
+        """
+        return None
+
+    def on_volume_transition_finished(
+        self, source: "VolumeIntroSource", *, completed: bool
+    ) -> None:
+        """本次过渡结束时调用一次；``completed`` 为假表示被跳过、取消或出错。"""
 
 
 @dataclass
@@ -1205,6 +1246,10 @@ class VolumeIntroSource:
     它们，也不必复制一份。``weights`` 是**显示位置**（0 = 色带暗端，1 = 亮端），
     插件把它原样交回 :class:`VolumeIntroPoints` 的 ``scalars`` 时，粒子落在目标
     体素上的颜色与体渲染一致。
+
+    ``kind`` 区分用途：``"intro"``（默认，入场）、``"exit"``（退场）与 ``"enter"``
+    （吸回）。过渡时 ``shape`` / ``origin`` 描述**目标体素所在的那套网格**，插件据此
+    决定散开范围；``"exit"`` 的粒子最终飞出视野外，不落在任何体素上。
     """
 
     plugin_id: str
@@ -1223,6 +1268,8 @@ class VolumeIntroSource:
         default_factory=lambda: np.zeros(0, dtype=np.float32)
     )
     max_points: int = MAX_INTRO_POINTS
+    #: 用途：``"intro"``（入场，默认）、``"exit"``（退场）或 ``"enter"``（吸回）。
+    kind: str = "intro"
 
     @property
     def point_count(self) -> int:
@@ -1260,6 +1307,9 @@ class VolumeIntroPoints:
     同一粒子在一次入场里的落位进度必须保持不变；第 0 帧的点数必须等于
     :attr:`VolumeIntroSource.point_count`，且顺序与 ``targets`` 一一对应——宿主用
     第 0 帧的 ``landing`` 给每个目标体素定到达时间。
+
+    ``alpha`` 是可选的逐点不透明度（与点数等长，0~1）：给出时宿主把它乘进这一帧
+    的颜色；不给时按整层 ``opacity`` 处理。入场路径不使用它。
     """
 
     positions: np.ndarray
@@ -1268,6 +1318,7 @@ class VolumeIntroPoints:
     opacity: float = 1.0
     size: float = 1.0
     shape: str = INTRO_SHAPE_CUBE
+    alpha: Optional[np.ndarray] = None
 
 
 def _finite_intro_float(value) -> Optional[float]:
@@ -1334,6 +1385,20 @@ def validate_volume_intro_points(
         raise VolumeIntroError("入场落位进度含非有限值。")
     landing = np.clip(landing, 0.0, 1.0)
 
+    alpha = None
+    if getattr(points, "alpha", None) is not None:
+        try:
+            alpha = np.asarray(points.alpha, dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise VolumeIntroError(f"入场逐点不透明度不是数值数组：{exc}") from exc
+        if alpha.size != count:
+            raise VolumeIntroError(
+                f"入场逐点不透明度长度 {alpha.size} 与点数 {count} 不一致。"
+            )
+        if not np.all(np.isfinite(alpha)):
+            raise VolumeIntroError("入场逐点不透明度含非有限值。")
+        alpha = np.clip(alpha, 0.0, 1.0)
+
     opacity = _finite_intro_float(points.opacity)
     if opacity is None:
         raise VolumeIntroError("入场不透明度必须是有限数值。")
@@ -1349,6 +1414,7 @@ def validate_volume_intro_points(
         positions=read_only_array(positions, dtype=np.float32),
         landing=read_only_array(landing, dtype=np.float32),
         scalars=None if scalars is None else read_only_array(scalars, dtype=np.float32),
+        alpha=None if alpha is None else read_only_array(alpha, dtype=np.float32),
         opacity=float(min(1.0, max(0.0, opacity))),
         size=float(min(MAX_INTRO_SIZE, max(MIN_INTRO_SIZE, size))),
         shape=shape,

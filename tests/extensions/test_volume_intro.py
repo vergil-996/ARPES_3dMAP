@@ -22,6 +22,7 @@ from bandscope.extensions.compat import (
 )
 from bandscope.extensions.volume_intro import (
     DEFAULT_INTRO_FLOOR,
+    DIM_ARRIVAL_SPAN,
     ArrivalField,
     RevealCursor,
     build_arrival_field,
@@ -29,6 +30,7 @@ from bandscope.extensions.volume_intro import (
     intro_world_positions,
     reveal_factor,
     sample_intro_targets,
+    shifted_origin,
     smoothstep01,
     vtk_flat_indices,
 )
@@ -245,6 +247,13 @@ class DefaultHookTests(unittest.TestCase):
         # 生命周期钩子默认什么都不做，旧插件不会因为它们被迫实现新方法。
         self.assertIsNone(plugin.on_volume_intro_started(None))
         self.assertIsNone(plugin.on_volume_intro_finished(None, completed=True))
+        # 过渡钩子同样默认不参与。
+        for kind in ("exit", "enter"):
+            self.assertEqual(plugin.volume_transition_point_count(kind), 0)
+            self.assertEqual(plugin.volume_transition_duration(kind), 0.0)
+        self.assertIsNone(plugin.on_volume_transition_started(None))
+        self.assertIsNone(plugin.volume_transition_frame(None, 0.5))
+        self.assertIsNone(plugin.on_volume_transition_finished(None, completed=True))
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -256,6 +265,18 @@ class CompatibilityTests(unittest.TestCase):
             requires_app=">=1.25.0,<2.0.0",
             api_version=5,
             capabilities=("volume_intro_overlay",),
+            app_version="1.25.0",
+        )
+        self.assertTrue(verdict.ok, verdict.reason)
+
+    def test_transition_capability_is_additive(self):
+        # 新增能力名本身不会让只声明入场能力的旧插件包被拒。
+        self.assertIn("volume_transition_overlay", SUPPORTED_CAPABILITIES)
+        verdict = evaluate_compatibility(
+            name="体素蜂群过渡",
+            requires_app=">=1.25.0,<2.0.0",
+            api_version=5,
+            capabilities=("volume_intro_overlay", "volume_transition_overlay"),
             app_version="1.25.0",
         )
         self.assertTrue(verdict.ok, verdict.reason)
@@ -575,6 +596,177 @@ class ArrivalFieldTests(unittest.TestCase):
         brightest = visible[np.argsort(alpha[visible], kind="stable")][-10:]
         self.assertEqual(set(brightest.tolist()), set(field.order[:10].tolist()))
 
+
+class AlphaValidationTests(unittest.TestCase):
+    """逐点不透明度 alpha：可选；给出时必须与点数等长、有限。"""
+
+    def test_alpha_is_optional(self):
+        self.assertIsNone(validate_volume_intro_points(valid_points()).alpha)
+
+    def test_alpha_is_clamped_and_read_only(self):
+        points = valid_points(3)
+        object.__setattr__(points, "alpha", np.array([-1.0, 0.5, 4.0]))
+        validated = validate_volume_intro_points(points)
+        np.testing.assert_allclose(validated.alpha, [0.0, 0.5, 1.0])
+        self.assertEqual(validated.alpha.dtype, np.float32)
+        self.assertFalse(validated.alpha.flags.writeable)
+
+    def test_alpha_problems_are_rejected(self):
+        for bad in (np.zeros(3), np.array([0.0, np.nan, 1.0, 0.5]), ["a", "b", "c", "d"]):
+            with self.subTest(value=type(bad).__name__):
+                points = valid_points(4)
+                object.__setattr__(points, "alpha", bad)
+                with self.assertRaises(VolumeIntroError):
+                    validate_volume_intro_points(points)
+
+
+class RestrictedSamplerTests(unittest.TestCase):
+    """restrict：只在被去掉 / 新出现的体素里抽样；不传时行为不变。"""
+
+    def setUp(self):
+        self.data = np.random.default_rng(5).random((8, 8, 8)).astype(np.float32)
+
+    def test_mask_restricts_every_sample(self):
+        mask = np.zeros(self.data.shape, dtype=bool)
+        mask[1:6, 2:7, 1:6] = True
+        indices, weights = sample_intro_targets(
+            self.data, LEVEL_INFO, count=40, seed=2, restrict=mask
+        )
+        flat = self.data.reshape(-1)
+        self.assertEqual(indices.size, 40)
+        self.assertTrue(np.all(mask.reshape(-1)[indices]))
+        np.testing.assert_allclose(weights, display_positions(flat[indices], LEVEL_INFO))
+
+    def test_flat_index_array_restricts_every_sample(self):
+        allowed = np.array([3, 17, 42, 100, 255, 400, 511], dtype=np.int64)
+        indices, _weights = sample_intro_targets(
+            self.data, LEVEL_INFO, count=5, seed=1, restrict=allowed
+        )
+        self.assertTrue(np.all(np.isin(indices, allowed)))
+
+    def test_restrict_caps_the_pool_and_keeps_determinism(self):
+        mask = np.zeros(self.data.shape, dtype=bool)
+        mask[0, 0, :3] = True
+        first = sample_intro_targets(self.data, LEVEL_INFO, count=50, seed=4, restrict=mask)[0]
+        again = sample_intro_targets(self.data, LEVEL_INFO, count=50, seed=4, restrict=mask)[0]
+        np.testing.assert_array_equal(first, again)
+        self.assertEqual(first.size, 3)
+
+    def test_empty_restrict_yields_nothing(self):
+        mask = np.zeros(self.data.shape, dtype=bool)
+        indices, weights = sample_intro_targets(self.data, LEVEL_INFO, count=10, restrict=mask)
+        self.assertEqual(indices.size, 0)
+        self.assertEqual(weights.size, 0)
+
+    def test_wrong_mask_size_is_refused(self):
+        with self.assertRaises(ValueError):
+            sample_intro_targets(
+                self.data, LEVEL_INFO, count=5, restrict=np.zeros(10, dtype=bool)
+            )
+
+    def test_without_restrict_the_result_is_unchanged(self):
+        explicit = sample_intro_targets(self.data, LEVEL_INFO, count=100, seed=9, restrict=None)
+        implicit = sample_intro_targets(self.data, LEVEL_INFO, count=100, seed=9)
+        np.testing.assert_array_equal(explicit[0], implicit[0])
+        np.testing.assert_allclose(explicit[1], implicit[1])
+
+
+class ShiftedOriginTests(unittest.TestCase):
+    """原点平移换算：参考网格的世界坐标等于当前原点减去偏移。"""
+
+    def test_reference_origin_is_the_render_origin_minus_the_offset(self):
+        origin = shifted_origin((10.0, 20.0, 30.0), (2, 3, 4), (1.5, 2.0, 0.5))
+        np.testing.assert_allclose(origin, [7.0, 14.0, 28.0])
+
+    def test_world_positions_match_the_reference_grid(self):
+        start = (2, 3, 4)
+        spacing = (1.5, 2.0, 0.5)
+        origin_new = (10.0, 20.0, 30.0)
+        shape = (4, 4, 4)
+        indices = np.array([0, 1, 7, 59], dtype=np.int64)
+        world = intro_world_positions(
+            indices, shape, origin=shifted_origin(origin_new, start, spacing), spacing=spacing
+        )
+        coords = np.stack(np.unravel_index(indices, shape), axis=1).astype(np.float64)
+        expected = origin_new + (coords - np.asarray(start, dtype=np.float64)) * np.asarray(spacing)
+        np.testing.assert_allclose(world, expected, rtol=1e-6, atol=1e-6)
+
+
+class RestrictedArrivalFieldTests(unittest.TestCase):
+    """restrict：到达场只覆盖给定体素；暗的取上限，在进度 1 之前全部淡入。"""
+
+    SHAPE = (4, 3, 5)
+    TARGETS = np.array([[0.0, 0.0, 0.0], [3.0, 2.0, 4.0]], dtype=np.float32)
+    LANDING = np.array([0.5, 0.8], dtype=np.float32)
+
+    def _field(self, alpha, restrict):
+        return build_arrival_field(
+            alpha,
+            self.SHAPE,
+            origin=(0.0, 0.0, 0.0),
+            spacing=(1.0, 1.0, 1.0),
+            targets=self.TARGETS,
+            landing=self.LANDING,
+            width=WIDTH,
+            distance_term=DISTANCE_TERM,
+            restrict=restrict,
+        )
+
+    def test_field_covers_exactly_the_restricted_voxels(self):
+        alpha = np.full(int(np.prod(self.SHAPE)), 0.5, dtype=np.float32)
+        restrict = np.array([0, 5, 11, 40, 59], dtype=np.int64)
+        field = self._field(alpha, restrict)
+        self.assertEqual(len(field), restrict.size)
+        self.assertEqual(set(field.order.tolist()), set(restrict.tolist()))
+        self.assertTrue(np.all(np.diff(field.arrival) >= 0))
+
+    def test_dim_restricted_voxels_arrive_in_the_last_window(self):
+        alpha = np.zeros(int(np.prod(self.SHAPE)), dtype=np.float32)
+        alpha[0] = 0.5
+        alpha[7] = 0.4
+        restrict = np.array([0, 1, 7, 9], dtype=np.int64)
+        field = self._field(alpha, restrict)
+        lookup = dict(zip(field.order.tolist(), field.arrival.tolist()))
+        self.assertEqual(len(lookup), 4)
+        for index in (1, 9):
+            self.assertGreaterEqual(lookup[index], 1.0 - WIDTH - DIM_ARRIVAL_SPAN - 1e-6)
+            self.assertLessEqual(lookup[index], 1.0 - WIDTH + 1e-6)
+        self.assertLess(lookup[0], 1.0 - WIDTH)
+        self.assertLess(lookup[7], 1.0 - WIDTH)
+
+    def test_only_dim_restricted_voxels_still_cover_the_subset(self):
+        alpha = np.zeros(int(np.prod(self.SHAPE)), dtype=np.float32)
+        restrict = np.array([2, 3, 4], dtype=np.int64)
+        field = self._field(alpha, restrict)
+        self.assertEqual(len(field), 3)
+        self.assertTrue(np.all(np.diff(field.arrival) >= 0))
+        # 末段窗口里均匀淡入：最晚的一个正好在上限，全部在进度 1 之前完成。
+        self.assertAlmostEqual(float(field.arrival.max()), 1.0 - WIDTH, places=6)
+        self.assertGreaterEqual(
+            float(field.arrival.min()), 1.0 - WIDTH - DIM_ARRIVAL_SPAN - 1e-6
+        )
+
+    def test_out_of_range_and_empty_restrictions(self):
+        alpha = np.full(int(np.prod(self.SHAPE)), 0.5, dtype=np.float32)
+        field = self._field(alpha, np.array([-3, 0, 10_000], dtype=np.int64))
+        self.assertEqual(field.order.tolist(), [0])
+        self.assertEqual(len(self._field(alpha, np.zeros(0, dtype=np.int64))), 0)
+
+    def test_without_restrict_the_field_is_unchanged(self):
+        alpha = np.random.default_rng(6).random(int(np.prod(self.SHAPE))).astype(np.float32)
+        explicit = self._field(alpha, None)
+        implicit = build_arrival_field(
+            alpha,
+            self.SHAPE,
+            origin=(0.0, 0.0, 0.0),
+            spacing=(1.0, 1.0, 1.0),
+            targets=self.TARGETS,
+            landing=self.LANDING,
+            width=WIDTH,
+            distance_term=DISTANCE_TERM,
+        )
+        np.testing.assert_array_equal(explicit.order, implicit.order)
+        np.testing.assert_allclose(explicit.arrival, implicit.arrival)
 
 if __name__ == "__main__":
     unittest.main()

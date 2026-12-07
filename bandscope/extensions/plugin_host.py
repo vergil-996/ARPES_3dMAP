@@ -36,6 +36,10 @@ from bandscope.extensions.api import (
     MIN_INTRO_DURATION,
     MIN_INTRO_POINTS,
     SOURCE_FILE,
+    TRANSITION_CAPABILITIES,
+    TRANSITION_KIND_ENTER,
+    TRANSITION_KIND_EXIT,
+    TRANSITION_KINDS,
     AnalysisInput2D,
     AnalysisResultError,
     AnalysisTaskHandle,
@@ -59,6 +63,7 @@ from bandscope.extensions.volume_intro import (
     intro_world_positions,
     reveal_factor,
     sample_intro_targets,
+    shifted_origin,
     smoothstep01,
     vtk_flat_indices,
 )
@@ -260,6 +265,33 @@ class _IntroRun:
 
 
 
+@dataclass
+class _TransitionRun:
+    """一次体数据过渡（退场 / 吸回）的运行状态；只存在于宿主，插件拿不到。"""
+
+    plugin_id: str
+    instance: object
+    source: VolumeIntroSource
+    #: 方向：``"exit"``（退场）或 ``"enter"``（吸回）。
+    kind: str
+    duration: float
+    started_at: Optional[float]
+    scene_token: tuple
+    observer_tag: Optional[object] = None
+    slow_frames: int = 0
+    force_points: bool = False
+    #: 逐体素揭示通道；只有吸回才挂，退场为 None。
+    reveal: Optional[object] = None
+    baseline: Optional[np.ndarray] = None
+    target_voxel_index: Optional[np.ndarray] = None
+    #: 吸回时一开始不可见的体素（VTK 点序的布尔掩码）。
+    hidden: Optional[np.ndarray] = None
+    reveal_bound: bool = False
+    landing_alpha: Optional[np.ndarray] = None
+    landing_gain: float = 1.0
+    frame_ms: Optional[List[float]] = None
+    preroll_ms: float = 0.0
+
 class PluginSession:
     """一个主窗口对应一个会话。"""
 
@@ -276,6 +308,9 @@ class PluginSession:
         self._intro_overlay = intro_overlay
         self._intro: Optional[_IntroRun] = None
         self._intro_timer: Optional[QTimer] = None
+        #: 正在播放的体数据过渡（退场 / 吸回）与它的帧定时器。
+        self._transition: Optional[_TransitionRun] = None
+        self._transition_timer: Optional[QTimer] = None
         self.host = _HostBridge(self)
         self._hosts: Dict[str, _HostBridge] = {"": self.host}
         self._context = PluginContext()
@@ -304,6 +339,7 @@ class PluginSession:
     def shutdown(self) -> None:
         """实例释放只由 PluginManager 的统一入口执行，恰好一次。"""
         self.cancel_volume_intro()
+        self.cancel_volume_transition()
         self._cards.clear()
         self._analysis_cards.clear()
         self._settings_panels.clear()
@@ -434,6 +470,9 @@ class PluginSession:
         if self._intro is not None and getattr(context, "view", "") != "3d":
             # 离开三维视图：叠加层没有落点，立即结束并恢复体素可见性。
             self.cancel_volume_intro()
+        if self._transition is not None and getattr(context, "view", "") != "3d":
+            # 过渡同样只在主三维视图里有落点。
+            self.cancel_volume_transition()
         for record in self.manager.ready_plugins():
             try:
                 record.instance.on_context_changed(context)
@@ -626,6 +665,7 @@ class PluginSession:
     def reset_panel_state(self) -> None:
         """只重置插件面板参数，不取消已提交的分析、不作废派生缓存。"""
         self.cancel_volume_intro()
+        self.cancel_volume_transition()
         for record in self.manager.plugins():
             if record.instance is None:
                 continue
@@ -638,6 +678,7 @@ class PluginSession:
         """加载新的数据文件：清空与旧数据绑定的峰位，并作废进行中的分析。"""
         # 旧数据上的入场动画不能带到新数据上。
         self.cancel_volume_intro()
+        self.cancel_volume_transition()
         # 先取消：正在跑的任务会在检查点退出，晚到的结果也会被数据代次核对丢弃。
         self._analysis_runner.cancel_all()
         # 派生结果按冻结来源重算，新数据下旧来源与缓存一律作废。
@@ -1169,6 +1210,7 @@ class PluginSession:
         这次入场不播放，不影响渲染。
         """
         self.cancel_volume_intro()
+        self.cancel_volume_transition()
         record = self._intro_record(plugin_id)
         if record is None:
             return False
@@ -1673,6 +1715,473 @@ class PluginSession:
         except Exception as exc:
             self._failed[run.plugin_id] = f"入场收尾失败：{type(exc).__name__}: {exc}"
 
+
+    # ------------------------------------------------------------------
+    # 能力 7：体数据过渡叠加层（API 5）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def is_transition_plugin(record) -> bool:
+        """是否声明了体数据过渡叠加层能力。"""
+        manifest = getattr(record, "manifest", None)
+        capabilities = set(getattr(manifest, "capabilities", ()) or ())
+        return set(TRANSITION_CAPABILITIES).issubset(capabilities)
+
+    @property
+    def transition_active(self) -> bool:
+        """体数据过渡动画是否正在播放。"""
+        return self._transition is not None
+
+    def _transition_record(self, plugin_id: str = ""):
+        """本次过渡的插件：指定了 ID 就必须是它，否则取第一个声明该能力的。"""
+        if plugin_id:
+            record = self.manager.record(str(plugin_id))
+            if record is not None and record.ready and self.is_transition_plugin(record):
+                return record
+            return None
+        for record in self.manager.ready_plugins():
+            if self.is_transition_plugin(record):
+                return record
+        return None
+
+    def begin_volume_transition(self, kind: str, other) -> bool:
+        """在当前三维视图里播放一次体数据过渡；返回是否真的开始播放。
+
+        ``kind`` 取 ``"exit"``（退场：被去掉的体素散出视野外）或 ``"enter"``（吸回：
+        新出现的体素被吸回并逐体素点亮）。``other`` 是「另一侧」的最小上下文
+        （``data`` / ``full_shape`` / ``data_bounds``）：退场时它是新页（当前渲染的
+        就是它），吸回时它是刚离开的裁剪页。宿主用当前渲染上下文与它算出缺失体素
+        掩码，按亮度抽样后交给插件；任何一步失败都只让这次过渡不播放。
+        """
+        self.cancel_volume_intro()
+        self.cancel_volume_transition()
+        if kind not in TRANSITION_KINDS:
+            return False
+        record = self._transition_record()
+        if record is None:
+            return False
+        volume_session = getattr(self.window, "volume_session", None)
+        if volume_session is None or not getattr(volume_session, "active", False):
+            return False
+        current = getattr(self.window, "current_render_context", None)
+        if not isinstance(current, dict) or current.get("view") != "3d":
+            return False
+        level_info = getattr(volume_session, "level_info", None)
+        world_frame = getattr(volume_session, "world_frame", None)
+        if not level_info or world_frame is None:
+            return False
+        try:
+            count = int(record.instance.volume_transition_point_count(kind))
+            duration = float(record.instance.volume_transition_duration(kind))
+        except Exception as exc:
+            self._failed[record.plugin_id] = f"过渡参数读取失败：{type(exc).__name__}: {exc}"
+            return False
+        if count <= 0 or duration <= 0.0:
+            return False
+        count = max(MIN_INTRO_POINTS, min(MAX_INTRO_POINTS, count))
+        duration = max(MIN_INTRO_DURATION, min(MAX_INTRO_DURATION, duration))
+        exiting = kind == TRANSITION_KIND_EXIT
+        try:
+            from bandscope.core.crop_model import minimal_spatial_bounds, missing_samples_mask
+
+            full_ctx, reduced_ctx = (other, current) if exiting else (current, other)
+            mask = missing_samples_mask(full_ctx, reduced_ctx)
+            if mask is None:
+                print(
+                    "Volume transition skipped: the missing-voxel mask could not be computed"
+                    " (full: full_shape=%s data_bounds=%s shape=%s;"
+                    " reduced: full_shape=%s data_bounds=%s shape=%s)"
+                    % (
+                        full_ctx.get("full_shape"),
+                        full_ctx.get("data_bounds"),
+                        tuple(np.asarray(full_ctx["data"]).shape),
+                        reduced_ctx.get("full_shape"),
+                        reduced_ctx.get("data_bounds"),
+                        tuple(np.asarray(reduced_ctx["data"]).shape),
+                    )
+                )
+                return False
+            if not bool(mask.any()):
+                print("Volume transition skipped: no voxel differs between the two pages")
+                return False
+            full_data = np.asarray(full_ctx["data"])
+            full_bounds = minimal_spatial_bounds(full_ctx)
+            current_bounds = minimal_spatial_bounds(current)
+            origin_new, spacing = world_frame()
+            start = tuple(
+                int(current_bounds[2 * axis]) - int(full_bounds[2 * axis]) for axis in range(3)
+            )
+            origin_full = shifted_origin(origin_new, start, spacing)
+            seed = INTRO_SAMPLE_SEED + (1 if exiting else 2)
+            flat, weights = sample_intro_targets(
+                full_data, level_info, count=count, seed=seed, restrict=mask
+            )
+        except Exception as exc:
+            self._failed[record.plugin_id] = f"过渡目标抽样失败：{type(exc).__name__}: {exc}"
+            return False
+        if flat.size == 0:
+            print("Volume transition skipped: no sampleable voxels in the changed region")
+            return False
+        targets = intro_world_positions(
+            flat, full_data.shape, origin=origin_full, spacing=spacing
+        )
+        spec = self._intro_page_spec()
+        source = VolumeIntroSource(
+            plugin_id=record.plugin_id,
+            source_token=uuid.uuid4().hex,
+            page_id=str(getattr(spec, "page_id", "") or ""),
+            page_title=str(getattr(spec, "title", "") or ""),
+            full_shape=tuple(int(size) for size in tuple(full_ctx.get("full_shape") or full_data.shape)[:3]),
+            data_bounds=tuple(int(value) for value in full_bounds),
+            shape=tuple(int(size) for size in full_data.shape),
+            spacing=tuple(float(value) for value in spacing),
+            origin=tuple(float(value) for value in origin_full),
+            targets=read_only_array(targets, dtype=np.float32),
+            weights=read_only_array(weights, dtype=np.float32),
+            max_points=MAX_INTRO_POINTS,
+            kind=kind,
+        )
+        overlay = self._ensure_intro_overlay(spacing)
+        if overlay is None:
+            return False
+        try:
+            record.instance.on_volume_transition_started(source)
+        except Exception as exc:
+            self._failed[record.plugin_id] = f"过渡准备失败：{type(exc).__name__}: {exc}"
+            return False
+        reveal = None
+        baseline = None
+        hidden = None
+        target_voxel_index = None
+        if not exiting:
+            # 吸回：只有新出现的体素一开始不可见，其余保持基线。
+            hidden = np.ascontiguousarray(mask.ravel(order="F"))
+            target_voxel_index = vtk_flat_indices(flat, full_data.shape)
+            started = self._begin_transition_reveal(volume_session, hidden)
+            if started is None:
+                try:
+                    record.instance.on_volume_transition_finished(source, completed=False)
+                except Exception as exc:
+                    self._failed[record.plugin_id] = f"过渡收尾失败：{type(exc).__name__}: {exc}"
+                return False
+            reveal, baseline = started
+        run = _TransitionRun(
+            plugin_id=record.plugin_id,
+            instance=record.instance,
+            source=source,
+            kind=kind,
+            duration=duration,
+            started_at=None,
+            scene_token=self._intro_scene_token(volume_session),
+            reveal=reveal,
+            baseline=baseline,
+            target_voxel_index=target_voxel_index,
+            hidden=hidden,
+        )
+        self._transition = run
+        # 预演帧：先向插件要第 0 帧，吸回时绑定到达场与落位亮度，再画出第一帧。
+        setup_started = time.perf_counter()
+        first = self._transition_first_points(run)
+        if first is not None and reveal is not None:
+            try:
+                self._bind_transition_reveal(run, first)
+            except Exception as exc:
+                self._failed[record.plugin_id] = f"过渡逐体素揭示失败：{type(exc).__name__}: {exc}"
+                self._finish_volume_transition(completed=False)
+                first = None
+        if first is not None:
+            self._install_transition_observer(run)
+            self._start_transition_timer()
+            try:
+                self._tick_volume_transition(first)
+            except Exception as exc:
+                print(f"Volume transition first frame failed: {exc}")
+        if self._transition is not run:
+            return False
+        run.preroll_ms = (time.perf_counter() - setup_started) * 1000.0
+        run.started_at = time.perf_counter()
+        return True
+
+    def cancel_volume_transition(self) -> None:
+        """立即结束过渡（如果正在播放），并恢复真实体素的可见性。"""
+        if self._transition is not None:
+            self._finish_volume_transition(completed=False)
+
+    def _begin_transition_reveal(self, volume_session, hidden):
+        """挂上带掩码的揭示通道（只有隐藏子集清零），返回 ``(通道, 基线不透明度)``。"""
+        data = getattr(volume_session, "level_data", None)
+        size = int(np.asarray(data).size) if data is not None else 0
+        if size <= 0 or size > INTRO_REVEAL_MAX_VOXELS:
+            print("Volume transition skipped: the volume is too large for the per-voxel reveal")
+            return None
+        reveal = None
+        try:
+            from bandscope.rendering.render_core import VolumeReveal
+
+            reveal = VolumeReveal(volume_session, width=INTRO_REVEAL_WIDTH)
+            baseline = reveal.begin(hidden=hidden)
+        except Exception as exc:
+            print(f"Volume transition reveal unavailable: {exc}")
+            if reveal is not None:
+                try:
+                    reveal.finish()
+                except Exception:
+                    pass
+            return None
+        return reveal, baseline
+
+    def _transition_first_points(self, run):
+        """向插件要第 0 帧点集并校验；拿不到时收尾本次过渡并返回 None。"""
+        try:
+            points = run.instance.volume_transition_frame(run.source, 0.0)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"过渡帧生成失败：{type(exc).__name__}: {exc}"
+            self._finish_volume_transition(completed=False)
+            return None
+        if points is None:
+            self._finish_volume_transition(completed=False)
+            return None
+        try:
+            return validate_volume_intro_points(points, max_points=run.source.max_points)
+        except VolumeIntroError as exc:
+            self._failed[run.plugin_id] = f"过渡点集无效：{exc}"
+            self._finish_volume_transition(completed=False)
+            return None
+
+    def _bind_transition_reveal(self, run, points) -> None:
+        """用第 0 帧的落位进度给隐藏子集定到达时间，并校准粒子落位亮度。"""
+        source = run.source
+        count = int(np.asarray(points.positions).shape[0])
+        if count != source.point_count:
+            raise VolumeIntroError(
+                f"过渡第 0 帧有 {count} 个点，与目标体素数 {source.point_count} 不一致。"
+            )
+        baseline = run.baseline
+        if baseline is None:
+            raise VolumeIntroError("过渡揭示通道没有给出基线不透明度。")
+        volume_session = getattr(self.window, "volume_session", None)
+        origin_new, spacing = volume_session.world_frame()
+        field = build_arrival_field(
+            baseline,
+            source.shape,
+            origin=origin_new,
+            spacing=spacing,
+            targets=source.targets,
+            landing=points.landing,
+            width=INTRO_REVEAL_WIDTH,
+            visible_threshold=INTRO_REVEAL_VISIBLE_THRESHOLD,
+            distance_term=INTRO_REVEAL_DISTANCE_TERM,
+            restrict=run.hidden,
+        )
+        run.reveal.bind(field.order, field.arrival, baseline)
+        run.landing_alpha, run.landing_gain = self._intro_landing_alpha(run, baseline, field)
+        run.baseline = None
+        run.reveal_bound = True
+
+    def _advance_transition_reveal(self, run, points, progress: float) -> bool:
+        """把吸回的揭示推进到当前进度；第 0 帧先用插件给的落位进度绑定到达场。"""
+        reveal = run.reveal
+        try:
+            if not run.reveal_bound:
+                self._bind_transition_reveal(run, points)
+            reveal.advance(progress)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"过渡逐体素揭示失败：{type(exc).__name__}: {exc}"
+            return False
+        return True
+
+    def _draw_transition_points(self, run, points, progress: float) -> bool:
+        """把这一帧还看得见的粒子画进场景；粒子全部淡出后撤掉叠加层。"""
+        overlay = self._intro_overlay
+        volume_session = getattr(self.window, "volume_session", None)
+        level_info = getattr(volume_session, "level_info", None)
+        if overlay is None or not level_info:
+            return False
+        count = int(np.asarray(points.positions).shape[0])
+        scalars = points.scalars if points.scalars is not None else np.ones(count, dtype=np.float32)
+        try:
+            from bandscope.rendering.volume_intro import MAX_CUBE_POINTS, intro_rgba
+
+            rgba = intro_rgba(scalars, self._intro_colormap(), level_info)
+            if run.kind == TRANSITION_KIND_ENTER:
+                # 吸回与入场同义：粒子落位时降到体素的等效不透明度，落位后淡出。
+                rgba[:, 3] *= self._intro_point_alpha(run, points, progress)
+            elif points.alpha is not None:
+                rgba[:, 3] *= np.asarray(points.alpha, dtype=np.float32)
+            else:
+                rgba[:, 3] *= np.float32(points.opacity)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"过渡配色失败：{type(exc).__name__}: {exc}"
+            return False
+        alive = rgba[:, 3] > INTRO_OVERLAY_EPSILON
+        if not bool(alive.any()):
+            if getattr(overlay, "active", True):
+                try:
+                    overlay.clear(render=True)
+                except Exception as exc:
+                    self._failed[run.plugin_id] = f"过渡绘制失败：{exc}"
+                    return False
+            return True
+        shape = "point" if run.force_points else points.shape
+        started = time.perf_counter()
+        try:
+            overlay.show(
+                points.positions[alive],
+                rgba[alive],
+                opacity=1.0,
+                size=float(points.size),
+                shape=shape,
+                render=True,
+                total=int(run.source.point_count),
+            )
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"过渡绘制失败：{exc}"
+            return False
+        elapsed = time.perf_counter() - started
+        if (
+            shape != "point"
+            and int(run.source.point_count) <= MAX_CUBE_POINTS
+            and run.started_at is not None
+        ):
+            run.slow_frames = run.slow_frames + 1 if elapsed > INTRO_SLOW_FRAME_SECONDS else 0
+            if run.slow_frames >= INTRO_SLOW_FRAME_LIMIT:
+                run.force_points = True
+        return True
+
+    def _start_transition_timer(self) -> None:
+        timer = self._transition_timer
+        if timer is None:
+            timer = QTimer()
+            timer.setInterval(INTRO_FRAME_INTERVAL_MS)
+            timer.timeout.connect(self._tick_volume_transition)
+            self._transition_timer = timer
+        timer.start()
+
+    def _stop_transition_timer(self) -> None:
+        timer = self._transition_timer
+        if timer is not None:
+            timer.stop()
+
+    def _install_transition_observer(self, run) -> None:
+        """用户在三维视图里一交互就跳过过渡：视角操作不该被动画挡住。"""
+        iren = getattr(getattr(self.window, "plotter", None), "iren", None)
+        if iren is None:
+            return
+        try:
+            run.observer_tag = iren.add_observer(
+                "StartInteractionEvent", self._on_transition_interaction
+            )
+        except Exception:
+            run.observer_tag = None
+
+    def _remove_transition_observer(self, run) -> None:
+        iren = getattr(getattr(self.window, "plotter", None), "iren", None)
+        if iren is None:
+            return
+        for name in ("remove_observer", "RemoveObserver"):
+            remover = getattr(iren, name, None)
+            if remover is None:
+                continue
+            try:
+                remover(run.observer_tag)
+                break
+            except Exception:
+                continue
+
+    def _on_transition_interaction(self, *_args) -> None:
+        self.cancel_volume_transition()
+
+    def _tick_volume_transition(self, points=None) -> None:
+        """一帧：按真实流逝时间算进度，向插件要点集，校验后（吸回时）点亮体素并画粒子。"""
+        run = self._transition
+        if run is None:
+            self._stop_transition_timer()
+            return
+        volume_session = getattr(self.window, "volume_session", None)
+        if (
+            volume_session is None
+            or not getattr(volume_session, "active", False)
+            or self._intro_scene_token(volume_session) != run.scene_token
+        ):
+            self._finish_volume_transition(completed=False)
+            return
+        started = time.perf_counter()
+        preroll = run.started_at is None
+        if preroll:
+            progress = 0.0
+        else:
+            progress = min(1.0, max(0.0, (started - run.started_at) / run.duration))
+        if points is None:
+            try:
+                points = run.instance.volume_transition_frame(run.source, progress)
+            except Exception as exc:
+                self._failed[run.plugin_id] = f"过渡帧生成失败：{type(exc).__name__}: {exc}"
+                self._finish_volume_transition(completed=False)
+                return
+            if points is None:
+                self._finish_volume_transition(completed=False)
+                return
+            try:
+                points = validate_volume_intro_points(points, max_points=run.source.max_points)
+            except VolumeIntroError as exc:
+                self._failed[run.plugin_id] = f"过渡点集无效：{exc}"
+                self._finish_volume_transition(completed=False)
+                return
+        if run.reveal is not None and not self._advance_transition_reveal(run, points, progress):
+            self._finish_volume_transition(completed=False)
+            return
+        if not self._draw_transition_points(run, points, progress):
+            self._finish_volume_transition(completed=False)
+            return
+        if not preroll:
+            if run.frame_ms is None:
+                run.frame_ms = []
+            run.frame_ms.append((time.perf_counter() - started) * 1000.0)
+            if len(run.frame_ms) > INTRO_FRAME_LOG_LIMIT:
+                del run.frame_ms[: -INTRO_FRAME_LOG_LIMIT]
+        if progress >= 1.0:
+            self._finish_volume_transition(completed=True)
+
+    def _finish_volume_transition(self, *, completed: bool) -> None:
+        """收尾：停表、撤监听、摘揭示通道、清叠加层、恢复可见性，并通知插件一次。"""
+        run = self._transition
+        if run is None:
+            return
+        self._transition = None
+        self._stop_transition_timer()
+        self._remove_transition_observer(run)
+        if run.reveal is not None:
+            self._finish_intro_reveal(run)
+        overlay = self._intro_overlay
+        if overlay is not None and getattr(overlay, "active", True):
+            try:
+                overlay.clear(render=True)
+            except Exception:
+                pass
+        self._set_volume_visible(True)
+        try:
+            run.instance.on_volume_transition_finished(run.source, completed=completed)
+        except Exception as exc:
+            self._failed[run.plugin_id] = f"过渡收尾失败：{type(exc).__name__}: {exc}"
+
+    def transition_reveal_stats(self) -> Optional[dict]:
+        """当前过渡的逐体素揭示状态（验收脚本读取）；没有在播放时返回 None。"""
+        run = self._transition
+        if run is None:
+            return None
+        reveal = run.reveal
+        frame_ms = run.frame_ms or []
+        return {
+            "kind": run.kind,
+            "bound": bool(run.reveal_bound),
+            "visible_voxels": 0 if reveal is None else int(reveal.visible_count),
+            "revealed_fraction": 0.0 if reveal is None else float(reveal.revealed_fraction),
+            "landing_gain": float(run.landing_gain),
+            "frames": len(frame_ms),
+            "frame_ms_max": float(max(frame_ms)) if frame_ms else 0.0,
+            "frame_ms_median": float(np.median(frame_ms)) if frame_ms else 0.0,
+            "preroll_ms": float(run.preroll_ms),
+            "force_points": bool(run.force_points),
+        }
 
     # ------------------------------------------------------------------
     # 刷新

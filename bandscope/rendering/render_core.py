@@ -255,6 +255,8 @@ class VolumeReveal:
         self._base = None
         self._full = None
         self._cursor = None
+        #: 带掩码揭示时一开始不可见的体素（VTK 点序平铺下标）；None 表示整块都不可见。
+        self._hidden = None
         self._progress = 0.0
         self._style_key = None
         self._active = False
@@ -262,8 +264,13 @@ class VolumeReveal:
         self._complete = False
 
     # ------------------------------------------------------------------ 生命周期
-    def begin(self) -> np.ndarray:
-        """挂上二分量通道、第二分量清零，返回基线不透明度（VTK 点序的平铺数组）。"""
+    def begin(self, hidden=None) -> np.ndarray:
+        """挂上二分量通道，返回基线不透明度（VTK 点序的平铺数组）。
+
+        ``hidden`` 为 None 时第二分量全部清零（入场：整块体素都等粒子落位才点亮）；
+        给出 VTK 点序的平铺下标时只把这些体素清零，其余保持基线（吸回：只有新出现
+        的体素等粒子落位才点亮）。
+        """
         session = self.session
         self._channel = VolumeAlphaChannel(
             session.volume, session.grid, session.host_buffer, session.finite_flat
@@ -273,7 +280,11 @@ class VolumeReveal:
         baseline = self._channel.buffer[:, 1].copy()
         # 完整基线留一份：进度 1 时整条写回，最后一帧就等于正常画面（见 advance）。
         self._full = baseline
-        self._channel.buffer[:, 1] = 0.0
+        self._hidden = self._normalized_hidden(hidden)
+        if self._hidden is None:
+            self._channel.buffer[:, 1] = 0.0
+        else:
+            self._channel.buffer[self._hidden, 1] = 0.0
         self._touch()
         self._assert_wiring()
         self._style_key = self._session_key()
@@ -347,6 +358,7 @@ class VolumeReveal:
             self._arrival = None
             self._base = None
             self._full = None
+            self._hidden = None
             self._cursor = None
 
     # ------------------------------------------------------------------ 状态
@@ -395,10 +407,26 @@ class VolumeReveal:
             )
         self._touch()
 
+    def _normalized_hidden(self, hidden):
+        """把调用方给的隐藏下标整理成 VTK 点序的平铺下标（去重、排序、丢掉越界）；None 原样返回。"""
+        if hidden is None:
+            return None
+        index = np.asarray(hidden)
+        if index.dtype == bool:
+            index = np.flatnonzero(index.reshape(-1))
+        index = np.asarray(index, dtype=np.int64).reshape(-1)
+        size = int(self._channel.buffer.shape[0])
+        return np.ascontiguousarray(np.unique(index[(index >= 0) & (index < size)]))
+
     def _write_current(self) -> None:
         """按当前进度重写全部参与揭示的体素；会话换基线之后用。"""
         buffer = self._channel.buffer
-        buffer[:, 1] = 0.0
+        if self._hidden is None:
+            buffer[:, 1] = 0.0
+        else:
+            # 带掩码：未隐藏的体素保持基线，隐藏子集从 0 起按到达场点亮。
+            buffer[:, 1] = self._full
+            buffer[self._hidden, 1] = 0.0
         if self._order is not None and self._order.size:
             factor = reveal_factor(self._progress, self._arrival, self.width)
             buffer[self._order, 1] = self._base * factor.astype(np.float32)
@@ -465,7 +493,10 @@ class VolumeReveal:
         self._write_baseline()
         self._full = self._channel.buffer[:, 1].copy()
         if self._order is None:
-            self._channel.buffer[:, 1] = 0.0
+            if self._hidden is None:
+                self._channel.buffer[:, 1] = 0.0
+            else:
+                self._channel.buffer[self._hidden, 1] = 0.0
             self._touch()
             return
         self._base = np.ascontiguousarray(self._channel.buffer[self._order, 1])

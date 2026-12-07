@@ -58,6 +58,31 @@ def make_source(count=256, token="token-a"):
     )
 
 
+class ManifestTests(unittest.TestCase):
+    """清单与当前宿主对得上：入场与过渡两项能力都在，版本声明可被宿主接受。"""
+
+    def test_manifest_declares_both_overlays_and_matches_the_host(self):
+        import json
+        from pathlib import Path
+
+        from bandscope.app_metadata import APP_VERSION
+        from bandscope.extensions import compat
+
+        manifest = Path(__file__).resolve().parents[3] / "plugins" / "voxel_swarm_intro" / "plugin.json"
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertIn("volume_intro_overlay", payload["capabilities"])
+        self.assertIn("volume_transition_overlay", payload["capabilities"])
+        self.assertIn("plugin_settings", payload["capabilities"])
+        verdict = compat.evaluate_compatibility(
+            name=payload["name"],
+            requires_app=payload["requires_app"],
+            api_version=payload["api_version"],
+            capabilities=tuple(payload["capabilities"]),
+            app_version=APP_VERSION,
+        )
+        self.assertTrue(verdict.ok, verdict.reason)
+
+
 class EntryTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

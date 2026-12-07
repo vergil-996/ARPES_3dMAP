@@ -27,12 +27,24 @@ from PyQt5.QtWidgets import QWidget
 
 from bandscope.extensions.api import (
     CAPABILITY_VOLUME_INTRO_OVERLAY,
+    CAPABILITY_VOLUME_TRANSITION_OVERLAY,
+    TRANSITION_KIND_ENTER,
+    TRANSITION_KIND_EXIT,
     Plugin,
     VolumeIntroPoints,
     VolumeIntroSource,
 )
 
-from .swarm import SCHEMA_VERSION, SwarmParams, SwarmState, build_swarm, swarm_frame
+from .swarm import (
+    SCHEMA_VERSION,
+    ExitState,
+    SwarmParams,
+    SwarmState,
+    build_exit,
+    build_swarm,
+    exit_frame,
+    swarm_frame,
+)
 
 LEVEL_INFO = "info"
 LEVEL_WARNING = "warning"
@@ -47,6 +59,9 @@ class VoxelSwarmIntroPlugin(Plugin):
         self._panel: Optional[QWidget] = None
         self._settings_panel: Optional[QWidget] = None
         self._swarm: Optional[SwarmState] = None
+        #: 正在准备的退场 / 吸回粒子状态；按来源 token 归属。
+        self._exit: Optional[ExitState] = None
+        self._enter: Optional[SwarmState] = None
         self._defaults_loaded = False
 
     # ------------------------------------------------------------------
@@ -129,6 +144,59 @@ class VoxelSwarmIntroPlugin(Plugin):
             self._swarm = None
 
     # ------------------------------------------------------------------
+    # 协议：体数据过渡叠加层（API 5）
+    # ------------------------------------------------------------------
+    def volume_transition_point_count(self, kind: str) -> int:
+        params = self._params.clamped()
+        if kind == TRANSITION_KIND_EXIT:
+            return int(params.points) if params.exit_enabled else 0
+        if kind == TRANSITION_KIND_ENTER:
+            return int(params.points) if params.enabled else 0
+        return 0
+
+    def volume_transition_duration(self, kind: str) -> float:
+        params = self._params.clamped()
+        if kind == TRANSITION_KIND_EXIT:
+            return float(params.exit_duration)
+        if kind == TRANSITION_KIND_ENTER:
+            return float(params.duration)
+        return 0.0
+
+    def on_volume_transition_started(self, source: VolumeIntroSource) -> None:
+        try:
+            if str(getattr(source, "kind", "")) == TRANSITION_KIND_EXIT:
+                self._exit = build_exit(source, self._params)
+            else:
+                self._enter = build_swarm(source, self._params)
+        except Exception as exc:
+            self._exit = None
+            self._enter = None
+            self._notify(f"蜂群准备失败，本次不播放过渡效果：{exc}", LEVEL_WARNING)
+
+    def volume_transition_frame(
+        self, source: VolumeIntroSource, progress: float
+    ) -> Optional[VolumeIntroPoints]:
+        exiting = str(getattr(source, "kind", "")) == TRANSITION_KIND_EXIT
+        state = self._exit if exiting else self._enter
+        if state is None or state.source_token != str(source.source_token):
+            # 状态不属于这次过渡（宿主换了数据，或准备阶段失败）：按协议返回 None。
+            return None
+        try:
+            return exit_frame(state, progress) if exiting else swarm_frame(state, progress)
+        except Exception as exc:
+            self._notify(f"蜂群帧生成失败：{exc}", LEVEL_WARNING)
+            return None
+
+    def on_volume_transition_finished(
+        self, source: VolumeIntroSource, *, completed: bool
+    ) -> None:
+        token = str(source.source_token)
+        if self._exit is not None and self._exit.source_token == token:
+            self._exit = None
+        if self._enter is not None and self._enter.source_token == token:
+            self._enter = None
+
+    # ------------------------------------------------------------------
     # 协议：状态
     # ------------------------------------------------------------------
     def export_state(self) -> Dict[str, Any]:
@@ -142,9 +210,13 @@ class VoxelSwarmIntroPlugin(Plugin):
     def reset_for_new_data(self) -> None:
         """换数据时只清掉绑定旧数据的粒子状态；参数与数据无关，保持不变。"""
         self._swarm = None
+        self._exit = None
+        self._enter = None
 
     def release(self) -> None:
         self._swarm = None
+        self._exit = None
+        self._enter = None
         self._panel = None
         self._settings_panel = None
         self._host = None
@@ -175,8 +247,10 @@ class VoxelSwarmIntroPlugin(Plugin):
         previous = self._params.to_state()
         self._params = params
         if params.to_state() != previous:
-            # 参数变了：下一次入场按新参数重新准备粒子。
+            # 参数变了：下一次入场与过渡按新参数重新准备粒子。
             self._swarm = None
+            self._exit = None
+            self._enter = None
         panel = self._live_settings_panel()
         if panel is not None:
             panel.set_params(params)
@@ -205,8 +279,10 @@ class VoxelSwarmIntroPlugin(Plugin):
         return panel
 
     def _on_params_changed(self) -> None:
-        # 参数变了：下一次入场按新参数重新准备粒子。
+        # 参数变了：下一次入场与过渡按新参数重新准备粒子。
         self._swarm = None
+        self._exit = None
+        self._enter = None
 
     def _on_settings_panel_destroyed(self, panel) -> None:
         """设置对话框关闭：未保存的改动丢弃，参数回到已保存的默认值。"""
@@ -251,4 +327,9 @@ class VoxelSwarmIntroPlugin(Plugin):
 #: 清单 entry_point 指向的名字；保留一个显式别名便于阅读。
 PluginClass = VoxelSwarmIntroPlugin
 
-__all__ = ["VoxelSwarmIntroPlugin", "PluginClass", CAPABILITY_VOLUME_INTRO_OVERLAY]
+__all__ = [
+    "VoxelSwarmIntroPlugin",
+    "PluginClass",
+    CAPABILITY_VOLUME_INTRO_OVERLAY,
+    CAPABILITY_VOLUME_TRANSITION_OVERLAY,
+]
