@@ -91,7 +91,6 @@ def main():
             log(f"[smoke] appearance page grab -> {ppage}")
             assert window.canvas_tool_overlay.reset_button.isEnabled(), "3D 画布工具未启用"
             assert "150 × 150 × 200 × 25" in window.left_workspace.page_tree.source_meta.toolTip()
-            assert "原始数据" in window.left_workspace.source_breadcrumb.text()
             assert not hasattr(window.timeline_bar, "play_button"), "时间轴不应提供自动播放按钮"
             window.canvas_tool_overlay.focus_button.click()
             QTimer.singleShot(350, step_focus_capture)

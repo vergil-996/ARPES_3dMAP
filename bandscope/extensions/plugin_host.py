@@ -60,7 +60,10 @@ from bandscope.extensions.derived_host import DerivedPageController
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
     build_arrival_field,
+    glide_factor,
     intro_world_positions,
+    reindex_display_arrays,
+    restrict_mask_to_grid,
     reveal_factor,
     sample_intro_targets,
     shifted_origin,
@@ -205,6 +208,21 @@ INTRO_FRAME_LOG_LIMIT = 600
 #: （强度 + 不透明度），外加一份完整基线 4 字节/体素。
 INTRO_REVEAL_MAX_VOXELS = 48_000_000
 
+#: 超过这个体素数的体数据不启用显示映射滑移：滑移要在揭示通道之外再留两份
+#: 8 字节/体素的显示数组（上一页与新页）。
+TRANSITION_MORPH_MAX_VOXELS = 12_000_000
+
+#: 过渡期间每帧耗时的预算（毫秒）：6 万粒子 60 ms、更多粒子 80 ms。超过它就把
+#: 映射滑移改成隔帧更新（粒子仍每帧画），整块插值的开销减半。
+TRANSITION_MORPH_BUDGET_MS = (60.0, 80.0)
+
+#: 映射滑移的窗口（占过渡进度的比例）。吸回在揭示窗口（0.55 起）之前基本完成，
+#: 粒子落位时体素已经是最终亮度；退场贯穿全程。
+TRANSITION_GLIDE_WINDOW = {
+    TRANSITION_KIND_ENTER: (0.0, 0.6),
+    TRANSITION_KIND_EXIT: (0.0, 1.0),
+}
+
 
 def _intro_particle_fade(progress: float, landing) -> np.ndarray:
     """粒子落位后的淡出系数：落位时刻为 1，经过 INTRO_REVEAL_WIDTH 后为 0。"""
@@ -291,6 +309,17 @@ class _TransitionRun:
     landing_gain: float = 1.0
     frame_ms: Optional[List[float]] = None
     preroll_ms: float = 0.0
+    #: 显示映射滑移是否已经挂上揭示通道，以及它的窗口。
+    morph_active: bool = False
+    glide_window: tuple = (0.0, 1.0)
+    #: 目标体素在上一页显示数组上的颜色坐标与 alpha（退场第 0 帧的外观）。
+    particle_out: Optional[np.ndarray] = None
+    #: 退场第 0 帧每个粒子的不透明度（按被去掉体素的等效不透明度校准）与增益。
+    exit_alpha0: Optional[np.ndarray] = None
+    exit_gain: float = 1.0
+    #: 滑移的更新步长（1 = 每帧；2 = 隔帧）与已经写过的帧数。
+    morph_stride: int = 1
+    morph_frames: int = 0
 
 class PluginSession:
     """一个主窗口对应一个会话。"""
@@ -1743,7 +1772,19 @@ class PluginSession:
                 return record
         return None
 
-    def begin_volume_transition(self, kind: str, other) -> bool:
+    def can_play_volume_transition(self, kind: str = "") -> bool:
+        """是否有就绪的过渡插件愿意播放 ``kind`` 方向；主窗口据此决定要不要捕获快照。"""
+        record = self._transition_record()
+        if record is None:
+            return False
+        if not kind:
+            return True
+        try:
+            return int(record.instance.volume_transition_point_count(kind)) > 0
+        except Exception:
+            return False
+
+    def begin_volume_transition(self, kind: str, other, *, outgoing=None) -> bool:
         """在当前三维视图里播放一次体数据过渡；返回是否真的开始播放。
 
         ``kind`` 取 ``"exit"``（退场：被去掉的体素散出视野外）或 ``"enter"``（吸回：
@@ -1751,6 +1792,10 @@ class PluginSession:
         （``data`` / ``full_shape`` / ``data_bounds``）：退场时它是新页（当前渲染的
         就是它），吸回时它是刚离开的裁剪页。宿主用当前渲染上下文与它算出缺失体素
         掩码，按亮度抽样后交给插件；任何一步失败都只让这次过渡不播放。
+
+        ``outgoing`` 是主窗口在换页之前捕获的上一页显示数组快照（见
+        :meth:`_prepare_transition_morph`）；给出且两页的显示映射确实不同时启用
+        显示映射滑移，否则按原有路径播放。
         """
         self.cancel_volume_intro()
         self.cancel_volume_transition()
@@ -1824,6 +1869,10 @@ class PluginSession:
         targets = intro_world_positions(
             flat, full_data.shape, origin=origin_full, spacing=spacing
         )
+        morph = self._prepare_transition_morph(
+            kind, other, outgoing, volume_session, current, full_ctx, reduced_ctx,
+            mask, flat, full_data, full_bounds, current_bounds, spacing,
+        )
         spec = self._intro_page_spec()
         source = VolumeIntroSource(
             plugin_id=record.plugin_id,
@@ -1864,6 +1913,13 @@ class PluginSession:
                     self._failed[record.plugin_id] = f"过渡收尾失败：{type(exc).__name__}: {exc}"
                 return False
             reveal, baseline = started
+        elif morph is not None and morph["glide"]:
+            # 退场也挂揭示通道：承载映射滑移的整块写入。没有到达场，被去掉的体素
+            # 在两侧数组里都是 0，全程不可见，由粒子代表。
+            started = self._begin_transition_reveal(volume_session, morph["hidden_local"])
+            if started is not None:
+                reveal, _baseline = started
+                hidden = morph["hidden_local"]
         run = _TransitionRun(
             plugin_id=record.plugin_id,
             instance=record.instance,
@@ -1876,6 +1932,10 @@ class PluginSession:
             baseline=baseline,
             target_voxel_index=target_voxel_index,
             hidden=hidden,
+            glide_window=TRANSITION_GLIDE_WINDOW[kind],
+            particle_out=None if morph is None else morph["particle_out"],
+            exit_alpha0=None if morph is None else morph["exit_alpha0"],
+            exit_gain=1.0 if morph is None else morph["exit_gain"],
         )
         self._transition = run
         # 预演帧：先向插件要第 0 帧，吸回时绑定到达场与落位亮度，再画出第一帧。
@@ -1883,7 +1943,15 @@ class PluginSession:
         first = self._transition_first_points(run)
         if first is not None and reveal is not None:
             try:
-                self._bind_transition_reveal(run, first)
+                if not exiting:
+                    self._bind_transition_reveal(run, first)
+                if morph is not None and morph["glide"]:
+                    run.morph_active = bool(reveal.set_morph(
+                        morph["outgoing"], morph["incoming"], window=morph["window"],
+                        outgoing_level_info=morph["outgoing_level_info"],
+                        incoming_level_info=morph["incoming_level_info"],
+                        cmap=morph["cmap"],
+                    ))
             except Exception as exc:
                 self._failed[record.plugin_id] = f"过渡逐体素揭示失败：{type(exc).__name__}: {exc}"
                 self._finish_volume_transition(completed=False)
@@ -1905,6 +1973,130 @@ class PluginSession:
         """立即结束过渡（如果正在播放），并恢复真实体素的可见性。"""
         if self._transition is not None:
             self._finish_volume_transition(completed=False)
+
+    def _prepare_transition_morph(self, kind, other, outgoing, volume_session, current,
+                                  full_ctx, reduced_ctx, mask, flat, full_data,
+                                  full_bounds, current_bounds, spacing):
+        """把上一页的显示数组搬到当前网格，并判断两页的显示映射是否不同。
+
+        返回 None（不启用）或一个字典：``outgoing`` / ``incoming``（当前网格上的
+        ``(N, 2)`` 显示数组）、``glide``（可见体素上的两份数组是否不同）、``window``、
+        两侧 ``level_info``、色带名、``hidden_local``（当前网格上被去掉的体素）、
+        ``particle_out``（目标体素在上一页数组上的颜色坐标与 alpha）与退场第 0 帧的
+        粒子不透明度 ``exit_alpha0``。任何一步对不上都只让滑移不启用。
+        """
+        from bandscope.core.crop_model import minimal_spatial_bounds
+
+        def skip(reason):
+            """滑移不启用时只记一行日志：过渡照常按原有路径播放。"""
+            print("Volume transition glide skipped: " + str(reason))
+            return None
+
+        if not isinstance(outgoing, dict) or outgoing.get("display") is None:
+            return skip("no outgoing display snapshot")
+        exiting = kind == TRANSITION_KIND_EXIT
+        arrays = np.asarray(outgoing.get("display"))
+        try:
+            out_shape = tuple(int(size) for size in outgoing.get("shape") or ())
+            out_bounds = tuple(int(value) for value in outgoing.get("data_bounds") or ())
+            out_full = tuple(int(size) for size in outgoing.get("full_shape") or out_shape)
+        except (TypeError, ValueError):
+            return skip("snapshot geometry is not parsable")
+        if len(out_shape) != 3 or len(out_bounds) != 6 or arrays.ndim != 2 or arrays.shape[1] != 2:
+            return skip("snapshot shape %s / bounds %s are not a (N, 2) grid" % (out_shape, out_bounds))
+        if arrays.shape[0] != out_shape[0] * out_shape[1] * out_shape[2]:
+            return skip("snapshot length does not match its shape")
+        # 快照必须与载荷同源，且描述的正是「另一侧」那一页的网格。
+        other_page = str(other.get("page_id", "")) if isinstance(other, dict) else ""
+        snapshot_page = str(outgoing.get("page_id", ""))
+        if other_page and snapshot_page and other_page != snapshot_page:
+            return skip("snapshot page %s does not match payload page %s" % (snapshot_page, other_page))
+        full_shape = tuple(int(size) for size in (full_ctx.get("full_shape") or full_data.shape)[:3])
+        if out_full != full_shape:
+            return skip("snapshot full shape %s does not match %s" % (out_full, full_shape))
+        side_bounds = full_bounds if exiting else minimal_spatial_bounds(reduced_ctx)
+        side_data = full_data if exiting else np.asarray(reduced_ctx["data"])
+        if out_bounds != tuple(int(value) for value in side_bounds):
+            return skip("snapshot bounds %s do not match %s" % (out_bounds, tuple(side_bounds)))
+        if out_shape != tuple(int(size) for size in side_data.shape):
+            return skip("snapshot shape %s does not match %s" % (out_shape, tuple(side_data.shape)))
+        size = int(np.asarray(volume_session.level_data).size)
+        if size <= 0 or size > TRANSITION_MORPH_MAX_VOXELS:
+            return skip("the volume is too large for the display glide")
+        current_shape = tuple(int(size) for size in np.asarray(current["data"]).shape)
+        try:
+            out_grid = reindex_display_arrays(
+                arrays, out_shape, out_bounds, current_shape, current_bounds
+            )
+            incoming = volume_session.export_display_arrays()
+        except Exception as exc:
+            print(f"Volume transition glide unavailable: {exc}")
+            return None
+        if incoming is None or np.asarray(incoming).shape[0] != size:
+            return skip("the session has no display arrays for the new page")
+        incoming = np.ascontiguousarray(incoming, dtype=np.float32).reshape(-1, 2)
+        if exiting:
+            restricted = restrict_mask_to_grid(mask, full_bounds, current_bounds, current_shape)
+            if restricted is None:
+                return skip("the removed-voxel mask does not fit the new page grid")
+            hidden_local = np.ascontiguousarray(restricted.ravel(order="F"))
+            # 被去掉的体素交给粒子代表：不在新页网格里原地淡出。
+            out_grid[hidden_local] = 0.0
+        else:
+            hidden_local = np.ascontiguousarray(mask.ravel(order="F"))
+        keep = np.ones(size, dtype=bool)
+        keep[hidden_local] = False
+        glide = not np.array_equal(out_grid[keep], incoming[keep])
+        particle_out = None
+        exit_alpha0 = None
+        exit_gain = 1.0
+        if exiting:
+            index = vtk_flat_indices(flat, full_data.shape)
+            if index.size and int(index.max()) < arrays.shape[0]:
+                particle_out = np.ascontiguousarray(arrays[index], dtype=np.float32)
+                exit_alpha0, exit_gain = self._transition_exit_alpha(
+                    volume_session, np.asarray(arrays[:, 1], dtype=np.float32),
+                    np.asarray(mask, dtype=bool).ravel(order="F"), particle_out[:, 1], spacing,
+                )
+        return {
+            "outgoing": out_grid,
+            "incoming": incoming,
+            "glide": bool(glide),
+            "window": TRANSITION_GLIDE_WINDOW[kind],
+            "hidden_local": hidden_local,
+            "outgoing_level_info": dict(outgoing.get("level_info") or {}),
+            "incoming_level_info": dict(getattr(volume_session, "level_info", None) or {}),
+            "cmap": outgoing.get("cmap") or self._intro_colormap(),
+            "particle_out": particle_out,
+            "exit_alpha0": exit_alpha0,
+            "exit_gain": exit_gain,
+        }
+
+    def _transition_exit_alpha(self, volume_session, out_alpha, removed_mask, target_alpha, spacing):
+        """退场第 0 帧每个粒子的不透明度：按被去掉体素在上一页的等效不透明度校准。
+
+        与吸回方向的落位校准同一套做法：粒子数远少于被去掉的体素，用「被去掉体素的
+        等效不透明度之和 ÷ 目标体素之和」做增益（封顶），稀疏的粒子云在第 0 帧的总
+        亮度才与被去掉的区域一致，不会突然亮成一片不透明方块。
+        """
+        volume = getattr(volume_session, "volume", None)
+        unit = 0.0
+        try:
+            unit = float(volume.GetProperty().GetScalarOpacityUnitDistance())
+        except Exception:
+            unit = 0.0
+        thickness = float(np.mean(np.asarray(spacing, dtype=np.float64)))
+        targets = _intro_equivalent_opacity(target_alpha, thickness, unit)
+        visible = _intro_equivalent_opacity(
+            out_alpha[removed_mask & (out_alpha > INTRO_REVEAL_VISIBLE_THRESHOLD)],
+            thickness, unit,
+        )
+        gain = 1.0
+        total_targets = float(targets.sum())
+        total_visible = float(visible.sum())
+        if total_targets > 0.0 and total_visible > total_targets:
+            gain = min(INTRO_LANDING_GAIN_MAX, total_visible / total_targets)
+        return np.clip(gain * targets, 0.0, 1.0).astype(np.float32), float(gain)
 
     def _begin_transition_reveal(self, volume_session, hidden):
         """挂上带掩码的揭示通道（只有隐藏子集清零），返回 ``(通道, 基线不透明度)``。"""
@@ -1977,11 +2169,24 @@ class PluginSession:
         run.baseline = None
         run.reveal_bound = True
 
+    def _skip_transition_morph(self, run, progress: float) -> bool:
+        """帧预算超限时隔帧更新滑移：粒子照常每帧画，整块插值隔一帧写一次。
+
+        第 0 帧（预演帧）与进度 1 必须写：前者是起点画面，后者是终点画面。
+        """
+        if not run.morph_active or run.morph_stride <= 1 or run.started_at is None:
+            return False
+        if progress >= 1.0:
+            return False
+        run.morph_frames += 1
+        return run.morph_frames % run.morph_stride != 0
+
     def _advance_transition_reveal(self, run, points, progress: float) -> bool:
         """把吸回的揭示推进到当前进度；第 0 帧先用插件给的落位进度绑定到达场。"""
         reveal = run.reveal
         try:
-            if not run.reveal_bound:
+            # 退场没有到达场：揭示通道只承载映射滑移，不需要绑定。
+            if not run.reveal_bound and run.kind == TRANSITION_KIND_ENTER:
                 self._bind_transition_reveal(run, points)
             reveal.advance(progress)
         except Exception as exc:
@@ -1998,17 +2203,31 @@ class PluginSession:
             return False
         count = int(np.asarray(points.positions).shape[0])
         scalars = points.scalars if points.scalars is not None else np.ones(count, dtype=np.float32)
+        blend = float(glide_factor(progress, run.glide_window)) if run.morph_active else 1.0
         try:
             from bandscope.rendering.volume_intro import MAX_CUBE_POINTS, intro_rgba
 
+            if (
+                run.morph_active
+                and run.kind == TRANSITION_KIND_EXIT
+                and run.particle_out is not None
+                and run.particle_out.shape[0] == count
+            ):
+                # 退场粒子接替被去掉的体素：颜色从上一页的外观滑到新页的外观。
+                # 吸回方向的新体素在上一页里并不存在，粒子直接用新页的外观。
+                outgoing = run.particle_out[:, 0]
+                scalars = outgoing + (np.asarray(scalars, dtype=np.float32) - outgoing) * np.float32(blend)
             rgba = intro_rgba(scalars, self._intro_colormap(), level_info)
             if run.kind == TRANSITION_KIND_ENTER:
                 # 吸回与入场同义：粒子落位时降到体素的等效不透明度，落位后淡出。
                 rgba[:, 3] *= self._intro_point_alpha(run, points, progress)
-            elif points.alpha is not None:
-                rgba[:, 3] *= np.asarray(points.alpha, dtype=np.float32)
             else:
-                rgba[:, 3] *= np.float32(points.opacity)
+                if points.alpha is not None:
+                    rgba[:, 3] *= np.asarray(points.alpha, dtype=np.float32)
+                else:
+                    rgba[:, 3] *= np.float32(points.opacity)
+                if run.exit_alpha0 is not None and run.exit_alpha0.shape[0] == count:
+                    rgba[:, 3] *= run.exit_alpha0
         except Exception as exc:
             self._failed[run.plugin_id] = f"过渡配色失败：{type(exc).__name__}: {exc}"
             return False
@@ -2126,9 +2345,10 @@ class PluginSession:
                 self._failed[run.plugin_id] = f"过渡点集无效：{exc}"
                 self._finish_volume_transition(completed=False)
                 return
-        if run.reveal is not None and not self._advance_transition_reveal(run, points, progress):
-            self._finish_volume_transition(completed=False)
-            return
+        if run.reveal is not None and not self._skip_transition_morph(run, progress):
+            if not self._advance_transition_reveal(run, points, progress):
+                self._finish_volume_transition(completed=False)
+                return
         if not self._draw_transition_points(run, points, progress):
             self._finish_volume_transition(completed=False)
             return
@@ -2138,6 +2358,12 @@ class PluginSession:
             run.frame_ms.append((time.perf_counter() - started) * 1000.0)
             if len(run.frame_ms) > INTRO_FRAME_LOG_LIMIT:
                 del run.frame_ms[: -INTRO_FRAME_LOG_LIMIT]
+            if run.morph_active and run.morph_stride == 1 and len(run.frame_ms) >= 5:
+                budget = TRANSITION_MORPH_BUDGET_MS[1 if run.source.point_count > 60000 else 0]
+                # 按最近几帧里最慢的一帧判定：只要有一帧超预算就把整块插值隔帧写。
+                if float(max(run.frame_ms[-5:])) > budget:
+                    run.morph_stride = 2
+                    print("Volume transition glide: updating every other frame (frame budget exceeded)")
         if progress >= 1.0:
             self._finish_volume_transition(completed=True)
 
@@ -2176,6 +2402,9 @@ class PluginSession:
             "visible_voxels": 0 if reveal is None else int(reveal.visible_count),
             "revealed_fraction": 0.0 if reveal is None else float(reveal.revealed_fraction),
             "landing_gain": float(run.landing_gain),
+            "morph_active": bool(run.morph_active),
+            "morph_stride": int(run.morph_stride),
+            "exit_gain": float(run.exit_gain),
             "frames": len(frame_ms),
             "frame_ms_max": float(max(frame_ms)) if frame_ms else 0.0,
             "frame_ms_median": float(np.median(frame_ms)) if frame_ms else 0.0,

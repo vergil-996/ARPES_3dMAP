@@ -329,8 +329,12 @@ class BlenderProjectEditor(QWidget):
             if style is None:
                 style = legacy_display_style(snapshot.levels_params, snapshot.payload.get("opacity_mode", "linear"))
             points_supported = self._project_supports_points()
+            from bandscope.core.drawing_ratio import legacy_full_spacing
+
+            reference_shape = snapshot.payload.get("full_shape", snapshot.payload["volume"].shape)
             reference = opacity_reference_distance(
-                snapshot.payload.get("full_shape", snapshot.payload["volume"].shape)
+                reference_shape,
+                snapshot.payload.get("spacing") or legacy_full_spacing(reference_shape),
             )
             style = resolved_display_style(
                 style, reference_distance=reference, convert_opacity=points_supported,
@@ -501,8 +505,13 @@ class BlenderProjectEditor(QWidget):
             info = snapshot.payload["level_info"]
             style = (snapshot.payload.get("display") or {}).get("background_style")
             independent = is_independent(style)
-            unit_distance = (opacity_reference_distance(snapshot.payload["full_shape"])
-                             if independent else None)
+            from bandscope.core.drawing_ratio import legacy_full_spacing
+
+            unit_distance = (opacity_reference_distance(
+                snapshot.payload["full_shape"],
+                snapshot.payload.get("spacing")
+                or legacy_full_spacing(snapshot.payload["full_shape"]),
+            ) if independent else None)
             color, alpha = channels(
                 volume, info, snapshot.payload["opacity_mode"],
                 style=style, unit_distance=unit_distance,

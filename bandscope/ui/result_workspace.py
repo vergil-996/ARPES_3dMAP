@@ -24,35 +24,19 @@ from PyQt5.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QMenu,
     QSplitter,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 import bandscope.ui.theme as theme
-from bandscope.ui.fluent_icon import FluentIconLabel
-from bandscope.ui.page_tree import PageGroupEntry, PageTreeEntry, PageTreePanel, page_kind_icon_name
+from bandscope.ui.page_tree import PageGroupEntry, PageTreeEntry, PageTreePanel
+from bandscope.ui.view_grid import MAX_VIEWS, ViewGrid, ViewGridEntry
 
 #: 页面树初始宽度、最小宽度，以及画布至少保留的宽度。
 NAV_INITIAL_WIDTH = 226
 NAV_MIN_WIDTH = 180
 CANVAS_MIN_WIDTH = 320
-
-VIEW_KIND_LABELS = {
-    "home": "3D VOLUME",
-    "axis_integral": "2D MAP",
-    "axis_integral_crop": "2D MAP",
-    "path_slice": "E–k PATH",
-    "slice_dos": "1D CURVE",
-    "energy_dos": "1D CURVE",
-    "edc_curve": "1D CURVE",
-    "curve_comparison_1d": "1D CURVES",
-    "log_curve": "1D CURVE",
-    "plugin_curve": "1D CURVE",
-}
-
 
 def unique_title_among(existing_titles, base_title) -> str:
     """同名时追加 ``_2``、``_3``…；调用方负责把当前页自己排除在外。"""
@@ -124,43 +108,6 @@ class PageRenameDialog(QDialog):
         return self.edit.text().strip()
 
 
-class PageTitleLabel(QLabel):
-    """工作区顶部的页面名称：双击改名，右键给出改名与恢复自动名称。"""
-
-    rename_requested = pyqtSignal()
-    restore_requested = pyqtSignal()
-
-    def __init__(self, text, parent=None):
-        super().__init__(text, parent)
-        self.renameable = False
-        self.can_restore = False
-
-    def set_rename_state(self, renameable: bool, can_restore: bool):
-        self.renameable = bool(renameable)
-        self.can_restore = bool(can_restore)
-
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton and self.renameable:
-            self.rename_requested.emit()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
-
-    def contextMenuEvent(self, event):
-        if not self.renameable:
-            super().contextMenuEvent(event)
-            return
-        menu = QMenu(self)
-        menu.setStyleSheet(theme.context_menu_qss())
-        rename_action = menu.addAction("重命名…")
-        rename_action.triggered.connect(self.rename_requested.emit)
-        restore_action = menu.addAction("恢复自动名称")
-        restore_action.setEnabled(self.can_restore)
-        restore_action.triggered.connect(self.restore_requested.emit)
-        menu.exec_(event.globalPos())
-        event.accept()
-
-
 @dataclass(frozen=True)
 class PageGroup:
     group_id: str
@@ -192,6 +139,20 @@ class AnalysisPageSpec:
             self.page_kind = "home"
 
 
+@dataclass
+class ViewRecord:
+    """一个视图对象：绑定一个页面，带最近一次渲染的快照。
+
+    同一页面最多开一个视图，所以页面显示状态（相机、色阶、区间）仍按页面唯一，
+    视图只负责「摆在哪一格、显示哪一页」。
+    """
+
+    view_id: str
+    page_id: str
+    #: 非活动视图显示的静态快照（``QPixmap`` 或 ``None``）。
+    snapshot: Any = None
+
+
 class ResultWorkspace(QWidget):
     page_added = pyqtSignal(str)
     page_activated = pyqtSignal(str)
@@ -205,10 +166,28 @@ class ResultWorkspace(QWidget):
     #: 用户要求改名 / 恢复自动名称；应用层负责弹窗、去重与落地。
     page_rename_requested = pyqtSignal(str)
     page_restore_name_requested = pyqtSignal(str)
+    #: 视图对象：新增、关闭、激活、顺序变化，以及拖入被拒（页面 id、原因）。
+    view_opened = pyqtSignal(str)
+    view_closed = pyqtSignal(str)
+    view_activated = pyqtSignal(str)
+    #: 视图即将失焦（切换渲染面之前发出）：宿主先落盘旧页状态并收起工具条。
+    view_deactivating = pyqtSignal(str)
+    view_order_changed = pyqtSignal()
+    view_open_rejected = pyqtSignal(str, str)
+    #: 来源树整体换入 / 换出（加载、切换、关闭数据源）：所有视图需要重渲染一遍。
+    source_tree_changed = pyqtSignal()
 
-    def __init__(self, display_widget: QWidget, parent=None):
+    def __init__(
+        self,
+        display_widget: QWidget,
+        parent=None,
+        *,
+        surface_factory=None,
+        surface_destroyer=None,
+        surface_activator=None,
+    ):
         super().__init__(parent)
-        self.display_widget = display_widget
+        self.display_widget = display_widget if display_widget is not None else QWidget()
         self.home_page_id: Optional[str] = None
         self.current_page_id: Optional[str] = None
         self.activation_counter = 0
@@ -217,6 +196,15 @@ class ResultWorkspace(QWidget):
         self.activation_history = []
         self.children_by_parent: Dict[Optional[str], list] = {}
         self._groups: List[PageGroup] = []
+        # 视图记录归工作区：页面记录不动，视图只引用 page_id。
+        self.views: Dict[str, ViewRecord] = {}
+        self.view_order: List[str] = []
+        self.active_view_id: Optional[str] = None
+        self._view_rebind_enabled = True
+        # 第二期：每个视图自己的渲染面由宿主提供；没有工厂时退回单一画布。
+        self._surface_factory = surface_factory
+        self._surface_destroyer = surface_destroyer
+        self._surface_activator = surface_activator
 
         self.settings = QSettings("ARPES", "ARPES_3dMAP")
         raw_order = self.settings.value("result_workspace/tab_order", "", type=str)
@@ -237,67 +225,14 @@ class ResultWorkspace(QWidget):
         self.content_layout.setContentsMargins(18, 6, 18, 10)
         self.content_layout.setSpacing(12)
 
-        self.header = QFrame(self.content_frame)
-        self.header.setObjectName("result_header")
-        header_layout = QHBoxLayout(self.header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(10)
-        self.header.setFixedHeight(60)
-
-        self.view_icon = FluentIconLabel(self.header)
-        self.view_icon.setFixedSize(30, 30)
-        self.view_icon.setAlignment(Qt.AlignCenter)
-        self.view_icon.hide()
-
-        self.page_title = PageTitleLabel("分析工作区", self.header)
-        self.page_title.setMinimumWidth(0)
-        self.page_title.setStyleSheet(
-            f"color: {theme.TEXT_1}; background: transparent; font-size: 19px; font-weight: 600;"
-        )
-        self.page_title.setToolTip("双击重命名页面")
-        self.page_title.rename_requested.connect(self._on_rename_requested)
-        self.page_title.restore_requested.connect(self._on_restore_requested)
-
-        title_container = QWidget(self.header)
-        title_column = QVBoxLayout(title_container)
-        title_column.setContentsMargins(0, 0, 0, 0)
-        title_column.setSpacing(1)
-        self.source_breadcrumb = QLabel("BandScope 工作区", title_container)
-        self.source_breadcrumb.setStyleSheet(
-            f"color: {theme.TEXT_3}; background: transparent; font-size: 9px;"
-        )
-        title_column.addWidget(self.source_breadcrumb)
-        title_column.addWidget(self.page_title)
-        header_layout.addWidget(self.view_icon)
-        header_layout.addWidget(title_container, 1)
-
-        self.view_kind_label = QLabel(self.header)
-        self.view_kind_label.setFixedHeight(24)
-        self.view_kind_label.setStyleSheet(
-            f"color: {theme.TEXT_2}; background: {theme.ACCENT_SOFT};"
-            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 3px 7px;"
-            f"font-size: 10px; font-family: {theme.FONT_MONO};"
-        )
-        header_layout.addWidget(self.view_kind_label)
-
-        self.scope_label = QLabel(self.header)
-        self.scope_label.setFixedHeight(24)
-        self.scope_label.setStyleSheet(
-            f"color: {theme.TEXT_2}; background: {theme.BG_3};"
-            f"border-radius: 5px; padding: 3px 8px; font-size: 11px;"
-        )
-        header_layout.addWidget(self.scope_label)
-
-        self.close_button = QToolButton(self.header)
-        self.close_button.setText("×")
-        self.close_button.setToolTip("删除当前页面 (Ctrl+W)")
-        self.close_button.setCursor(Qt.PointingHandCursor)
-        self.close_button.setFixedSize(28, 28)
-        self.close_button.clicked.connect(self.close_current_page)
-        header_layout.addWidget(self.close_button)
-
-        self.content_layout.addWidget(self.header)
-        self.content_layout.addWidget(self.display_widget, stretch=1)
+        # 视图网格取代「直接摆一个画布」：唯一的实时渲染面交给网格托管，
+        # 网格只在视图之间移动它的几何，不重新设置父控件。
+        self.view_grid = ViewGrid(self.content_frame)
+        if surface_factory is None:
+            self.view_grid.attach_stage(self.display_widget)
+        self.view_grid.view_close_requested.connect(self.close_view)
+        self.view_grid.view_swap_requested.connect(self.swap_views)
+        self.content_layout.addWidget(self.view_grid, stretch=1)
 
         self.page_tree = PageTreePanel(self)
         self.page_tree.page_activated.connect(self._on_tree_page_activated)
@@ -339,10 +274,6 @@ class ResultWorkspace(QWidget):
             }
             QFrame#result_content_frame {
                 background-color: %(BG0)s;
-                border: none;
-            }
-            QFrame#result_header {
-                background-color: transparent;
                 border: none;
             }
             QToolButton {
@@ -437,6 +368,30 @@ class ResultWorkspace(QWidget):
         self._add_page(spec)
         self.activate_page(spec.page_id)
         return spec
+
+    def add_result_page(self, spec: AnalysisPageSpec) -> Optional[str]:
+        """新建结果页：登记页面但不覆盖活动视图；优先开新视图并移焦。
+
+        满 6 个视图时只登记页面并发 ``view_open_rejected``：结果不丢，活动视图与
+        当前页都不变，用户关掉一个视图后可以从页面树把它拖进来。
+        """
+        self._add_page(spec)
+        existing = self.view_for_page(spec.page_id)
+        if existing is not None:
+            self.activate_view(existing)
+            return existing
+        if len(self.view_order) >= MAX_VIEWS:
+            self.view_open_rejected.emit(str(spec.page_id), "max_views")
+            return None
+        view_id = self._create_view(spec.page_id)
+        self.activate_view(view_id)
+        return view_id
+
+    def _emit_view_deactivating(self, view_id):
+        """切换渲染面之前通知宿主：旧视图要失焦了。"""
+        if view_id is None or view_id not in self.views:
+            return
+        self.view_deactivating.emit(str(view_id))
 
     def add_page_inactive(self, spec: AnalysisPageSpec) -> AnalysisPageSpec:
         """登记新页但不切换当前页。
@@ -579,6 +534,8 @@ class ResultWorkspace(QWidget):
             for page in pages:
                 page.group_id = None
             self.page_specs = {**group_pages, **{p.page_id: p for p in pages}}
+            self._drop_views_for_missing_pages()
+            self.source_tree_changed.emit()
             self.home_page_id = home_page_id
             self._tab_order = [
                 p.page_id for p in pages if p.page_id != home_page_id
@@ -626,6 +583,8 @@ class ResultWorkspace(QWidget):
         ]
         local_pages = {page.page_id: page for page in pages}
         self.page_specs = {**group_pages, **local_pages}
+        self._drop_views_for_missing_pages()
+        self.source_tree_changed.emit()
         self.home_page_id = state.get("home") if state.get("home") in local_pages else None
         self._tab_order = [
             page_id
@@ -651,7 +610,7 @@ class ResultWorkspace(QWidget):
         self.page_tree.restore_navigation_state(state.get("navigation") or {})
         if self.current_page_id is not None:
             self.page_tree.set_current_page(self.current_page_id)
-        self._refresh_header()
+        self._sync_view_binding(self.current_page_id)
         return self.current_spec()
 
     def detach_source_state(self) -> dict:
@@ -659,6 +618,8 @@ class ResultWorkspace(QWidget):
         state = self.export_source_state()
         group_pages = self._group_page_specs()
         self.page_specs = group_pages
+        self._drop_views_for_missing_pages()
+        self.source_tree_changed.emit()
         self.home_page_id = None
         self.current_page_id = None
         self._tab_order = self._group_tab_order()
@@ -669,7 +630,7 @@ class ResultWorkspace(QWidget):
         self.page_tree.clear_search()
         self._refresh_navigation_layout()
         self.page_tree.set_current_page(None)
-        self._refresh_header()
+        self._sync_view_binding(None)
         return state
 
     def detach_all_pages(self) -> List[str]:
@@ -679,6 +640,8 @@ class ResultWorkspace(QWidget):
             [page_id for page_id in self.page_specs if page_id not in group_pages]
         )
         self.page_specs = group_pages
+        self._drop_views_for_missing_pages()
+        self.source_tree_changed.emit()
         self.home_page_id = None
         self.current_page_id = None
         self._tab_order = self._group_tab_order()
@@ -690,7 +653,7 @@ class ResultWorkspace(QWidget):
             self.page_closed.emit(page_id)
         self._refresh_navigation_layout()
         self.page_tree.set_current_page(None)
-        self._refresh_header()
+        self._sync_view_binding(None)
         return removed
 
     def _rebuild_title_index(self):
@@ -872,58 +835,247 @@ class ResultWorkspace(QWidget):
         self.activation_history = [pid for pid in self.activation_history if pid != page_id]
         self.activation_history.append(page_id)
 
+        self._sync_view_binding(page_id)
         self._refresh_navigation_layout()
         self._scroll_active_page_into_view()
-        self._refresh_header()
         self.page_activated.emit(page_id)
 
-    def _refresh_header(self):
-        spec = self.current_spec()
-        if spec is None:
-            self.page_title.setText("分析工作区")
-            self.source_breadcrumb.setText("BandScope 工作区")
-            self.view_icon.clear()
-            self.page_title.setToolTip("双击重命名页面")
-            self.page_title.set_rename_state(False, False)
-            self.view_kind_label.hide()
-            self.scope_label.hide()
-            self.close_button.hide()
+    # ------------------------------------------------------------------
+    # 视图
+    # ------------------------------------------------------------------
+    def view_for_page(self, page_id) -> Optional[str]:
+        """返回显示该页面的视图；同一页面只允许开一个视图。"""
+        for view_id in self.view_order:
+            record = self.views.get(view_id)
+            if record is not None and record.page_id == page_id:
+                return view_id
+        return None
+
+    def _create_view(self, page_id) -> str:
+        view_id = uuid.uuid4().hex
+        while view_id in self.views:
+            view_id = uuid.uuid4().hex
+        self.views[view_id] = ViewRecord(view_id=view_id, page_id=page_id)
+        self.view_order.append(view_id)
+        self._attach_view_surfaces(view_id)
+        self.view_opened.emit(view_id)
+        return view_id
+
+    def _attach_view_surfaces(self, view_id):
+        """第二期：给新视图要一套自己的渲染面并放进它的格子。"""
+        if self._surface_factory is None:
             return
-        title = str(spec.title)
-        home = self.home_spec()
-        source_name = str(home.title) if home is not None else "当前数据源"
-        source_detail = str(spec.source_title or ("原始数据" if spec.page_id == self.home_page_id else "派生分析"))
-        self.source_breadcrumb.setText(f"{source_name}  /  {source_detail}")
-        self.source_breadcrumb.setToolTip(self.source_breadcrumb.text())
-        self.view_icon.set_fluent_icon(page_kind_icon_name(spec.page_kind), 16, theme.TEXT_2)
-        # 工具页（控制面板等）没有页面语义，不提供改名。
-        renameable = spec.page_kind != "control_panel"
-        self.page_title.setText(title)
-        self.page_title.setToolTip(f"{title}（双击重命名）" if renameable else title)
-        self.page_title.set_rename_state(renameable, bool(spec.title_overridden))
-        view_kind = VIEW_KIND_LABELS.get(spec.page_kind, "")
-        if spec.page_kind == "home" and spec.params.get("home_slice_info"):
-            view_kind = "2D SLICE"
-        elif spec.page_kind == "second_derivative":
-            view_kind = "2D MAP" if spec.params.get("source_view") == "2d" else "3D VOLUME"
-        self.view_kind_label.setText(view_kind)
-        self.view_kind_label.setVisible(bool(view_kind))
-        scope = str(spec.params.get("data_scope_label") or "")
-        if spec.params.get("_restored_result") or spec.params.get("_restored_snapshot"):
-            scope += " · 已保存结果（无法重新计算）"
-        elif spec.params.get("_restored_effect"):
-            scope += " · 插件效果快照"
-        self.scope_label.setText(scope)
-        self.scope_label.setVisible(bool(scope))
-        self.close_button.setVisible(spec.closeable)
+        surfaces = self._surface_factory(view_id)
+        self.view_grid.attach_surface(view_id, getattr(surfaces, "stack", surfaces))
 
-    def _on_rename_requested(self):
-        if self.current_page_id is not None:
-            self.page_rename_requested.emit(self.current_page_id)
+    def _release_view_surfaces(self, view_id):
+        if self._surface_destroyer is not None:
+            self._surface_destroyer(view_id)
 
-    def _on_restore_requested(self):
-        if self.current_page_id is not None:
-            self.page_restore_name_requested.emit(self.current_page_id)
+    def _activate_view_surfaces(self, view_id):
+        if self._surface_activator is not None:
+            self._surface_activator(view_id)
+
+    def open_view_for_page(self, page_id) -> Optional[str]:
+        """拖到右侧：已打开的页面只聚焦，满 6 个拒绝，否则新增视图并激活。"""
+        if page_id not in self.page_specs:
+            return None
+        existing = self.view_for_page(page_id)
+        if existing is not None:
+            self.activate_view(existing)
+            return existing
+        if len(self.view_order) >= MAX_VIEWS:
+            self.view_open_rejected.emit(str(page_id), "max_views")
+            return None
+        view_id = self._create_view(page_id)
+        self.activate_view(view_id)
+        return view_id
+
+    def ensure_view_for_page(self, page_id) -> Optional[str]:
+        """加载 / 换源后保证至少有一个视图；已满时不强行新增。"""
+        if page_id is None or page_id not in self.page_specs:
+            return None
+        existing = self.view_for_page(page_id)
+        if existing is not None:
+            return existing
+        if len(self.view_order) >= MAX_VIEWS:
+            return None
+        return self._create_view(page_id)
+
+    def activate_view(self, view_id) -> bool:
+        """把视图设为活动视图；页面不同时顺带激活它的页面。"""
+        record = self.views.get(view_id)
+        if record is None:
+            return False
+        if record.page_id != self.current_page_id:
+            self._emit_view_deactivating(self.active_view_id)
+            self.active_view_id = view_id
+            # 先切渲染面、再激活页面：页面激活会同步触发宿主刷新，渲染面晚一步切，
+            # 这一帧就画在上一个视图的画布上——新视图空白，上一个视图被换成别的页面。
+            # 页面激活链路里不会再切渲染面（活动视图已经在这里定好）。
+            self._activate_view_surfaces(view_id)
+            self.activate_page(record.page_id)
+            self.view_activated.emit(view_id)
+            return True
+        changed = self.active_view_id != view_id
+        if changed:
+            self._emit_view_deactivating(self.active_view_id)
+        self.active_view_id = view_id
+        self._refresh_view_grid()
+        self._activate_view_surfaces(view_id)
+        if changed:
+            self.view_activated.emit(view_id)
+        return True
+
+    def close_view(self, view_id) -> bool:
+        """只关视图：页面记录、页面树与顺序都不动，也不发 ``page_closed``。"""
+        record = self.views.pop(view_id, None)
+        if record is None:
+            return False
+        index = self.view_order.index(view_id)
+        self.view_order.remove(view_id)
+        if view_id == self.active_view_id:
+            # 渲染面还在：先让宿主按旧视图落盘并收起工具条，再回收。
+            self.view_deactivating.emit(str(view_id))
+        self._release_view_surfaces(view_id)
+        self.view_closed.emit(view_id)
+        if view_id == self.active_view_id:
+            if self.view_order:
+                target = self.view_order[index - 1] if index > 0 else self.view_order[0]
+                self.activate_view(target)
+            else:
+                # 最后一个视图也关掉：右侧显示空态，但当前页保持不变。
+                self.active_view_id = None
+                self._refresh_view_grid()
+        else:
+            self._refresh_view_grid()
+        return True
+
+    def close_views_for_page(self, page_id) -> bool:
+        """页面被删除 / 换源时关掉引用它的视图；不改动页面记录。"""
+        view_ids = [
+            view_id
+            for view_id in self.view_order
+            if self.views[view_id].page_id == page_id
+        ]
+        if not view_ids:
+            return False
+        if self.active_view_id in view_ids:
+            self.view_deactivating.emit(str(self.active_view_id))
+        for view_id in view_ids:
+            self.views.pop(view_id, None)
+            self.view_order.remove(view_id)
+            self._release_view_surfaces(view_id)
+            self.view_closed.emit(view_id)
+        if self.active_view_id not in self.views:
+            self.active_view_id = None
+        self._refresh_view_grid()
+        return True
+
+    def _drop_views_for_missing_pages(self) -> bool:
+        """页面消失（删除 / 换源 / 关源）时关掉引用它的视图。"""
+        stale = [
+            view_id
+            for view_id in list(self.view_order)
+            if self.views[view_id].page_id not in self.page_specs
+        ]
+        if not stale:
+            return False
+        if self.active_view_id in stale:
+            self.view_deactivating.emit(str(self.active_view_id))
+        for view_id in stale:
+            self.views.pop(view_id, None)
+            self.view_order.remove(view_id)
+            self._release_view_surfaces(view_id)
+            self.view_closed.emit(view_id)
+        if self.active_view_id not in self.views:
+            self.active_view_id = None
+        return True
+
+    def swap_views(self, first_id, second_id) -> bool:
+        """拖动视图标题条：交换两个视图的位置。"""
+        if first_id == second_id:
+            return False
+        if first_id not in self.views or second_id not in self.views:
+            return False
+        first = self.view_order.index(first_id)
+        second = self.view_order.index(second_id)
+        self.view_order[first], self.view_order[second] = second_id, first_id
+        self._refresh_view_grid()
+        self.view_order_changed.emit()
+        return True
+
+    def set_view_rebind_enabled(self, enabled: bool):
+        """分组页投放时临时关闭「重绑活动视图」，以便随后显式新建视图。"""
+        self._view_rebind_enabled = bool(enabled)
+
+    def set_view_snapshot(self, view_id, pixmap):
+        record = self.views.get(view_id)
+        if record is None:
+            return
+        record.snapshot = pixmap
+        self.view_grid.set_snapshot(view_id, pixmap)
+
+    def apply_theme(self):
+        """主题切换：网格样式与图标按新主题重画；预览图原样保留。
+
+        非活动视图的预览是静态图，撤掉就等于把用户摆好的对照画面清空。
+        """
+        self.view_grid.apply_theme()
+
+    def _sync_view_binding(self, page_id):
+        """页面激活时同步视图绑定：已有视图→激活；否则重绑活动视图或新建。"""
+        if page_id is None or page_id not in self.page_specs:
+            self._refresh_view_grid()
+            return
+        existing = self.view_for_page(page_id)
+        previous = self.active_view_id
+        if existing is not None:
+            self.active_view_id = existing
+        elif self._view_rebind_enabled:
+            if self.active_view_id in self.views:
+                self._rebind_view(self.active_view_id, page_id)
+            elif len(self.view_order) < MAX_VIEWS:
+                self.active_view_id = self._create_view(page_id)
+            elif self.view_order:
+                self.active_view_id = self.view_order[0]
+                self._rebind_view(self.active_view_id, page_id)
+        self._refresh_view_grid()
+        if self.active_view_id != previous and self.active_view_id is not None:
+            self._emit_view_deactivating(previous)
+            self._activate_view_surfaces(self.active_view_id)
+            self.view_activated.emit(self.active_view_id)
+
+    def _rebind_view(self, view_id, page_id):
+        record = self.views.get(view_id)
+        if record is not None:
+            record.page_id = page_id
+            record.snapshot = None
+
+    def _refresh_view_grid(self):
+        entries = []
+        for view_id in self.view_order:
+            record = self.views.get(view_id)
+            if record is None:
+                continue
+            spec = self.page_specs.get(record.page_id)
+            entries.append(
+                ViewGridEntry(
+                    view_id=view_id,
+                    title=str(spec.title) if spec is not None else "",
+                    page_kind=str(spec.page_kind) if spec is not None else "",
+                    scope_label=(
+                        str(spec.params.get("data_scope_label") or "")
+                        if spec is not None
+                        else ""
+                    ),
+                )
+            )
+        self.view_grid.set_views(entries, self.active_view_id)
+        for view_id in self.view_order:
+            record = self.views.get(view_id)
+            if record is not None:
+                self.view_grid.set_snapshot(view_id, record.snapshot)
 
     # ------------------------------------------------------------------
     # 改名
@@ -952,11 +1104,10 @@ class ResultWorkspace(QWidget):
         )
 
     def _refresh_page_surfaces(self, page_id, *, notify):
-        """页面展示面统一刷新：页眉、页面树与当前来源名称。"""
+        """页面展示面统一刷新：页面树、视图标题条与当前来源名称。"""
         self._rebuild_title_index()
         self._refresh_navigation_layout()
-        if page_id == self.current_page_id:
-            self._refresh_header()
+        self._refresh_view_grid()
         if notify:
             self.page_updated.emit(page_id)
 
@@ -1084,10 +1235,13 @@ class ResultWorkspace(QWidget):
         for page_id in removed:
             self.page_closed.emit(page_id)
 
+        # 页面没了，引用它的视图随之关闭；页面记录本身不再变化。
+        self._drop_views_for_missing_pages()
+
         if not current_removed:
+            self._sync_view_binding(self.current_page_id)
             self._refresh_navigation_layout()
             self.page_tree.set_current_page(self.current_page_id)
-            self._refresh_header()
             return
 
         self.current_page_id = None
@@ -1095,9 +1249,9 @@ class ResultWorkspace(QWidget):
         if target_id in self.page_specs:
             self.activate_page(target_id)
         else:
+            self._sync_view_binding(None)
             self._refresh_navigation_layout()
             self.page_tree.set_current_page(None)
-            self._refresh_header()
 
     def _descendant_page_ids(self, page_id: str) -> List[str]:
         """全部后代：不依赖展开状态，被搜索隐藏的页面也算。"""
@@ -1127,8 +1281,9 @@ class ResultWorkspace(QWidget):
         return sorted(page_ids, key=self._depth_of, reverse=True)
 
     def close_current_page(self):
-        if self.current_page_id is not None:
-            self.delete_page(self.current_page_id)
+        """Ctrl+W：只关闭活动视图，不删除页面；删除只在左侧页面树里做。"""
+        if self.active_view_id is not None:
+            self.close_view(self.active_view_id)
 
     def reset_to_home(self):
         """换数据时清下来源树，保留应用级分组及其副本。"""
@@ -1139,6 +1294,7 @@ class ResultWorkspace(QWidget):
             if pid != home_id and self.page_specs[pid].group_id is None
         ]
         self._apply_delete(removable, home_id)
+        self.source_tree_changed.emit()
 
         if home_id is not None and home_id in self.page_specs:
             self.activate_page(home_id)

@@ -87,6 +87,16 @@ class RecordingReveal(VolumeReveal):
         self.record["arrival"] = np.array(arrival, dtype=np.float32, copy=True)
         super().bind(order, arrival, baseline)
 
+    def set_morph(self, outgoing, incoming, **kwargs):
+        started = super().set_morph(outgoing, incoming, **kwargs)
+        if started:
+            self.record["morph"] = {
+                "outgoing": np.array(outgoing, dtype=np.float32, copy=True),
+                "incoming": np.array(incoming, dtype=np.float32, copy=True),
+                "window": tuple(kwargs.get("window", (0.0, 1.0))),
+            }
+        return started
+
     def advance(self, progress):
         super().advance(progress)
         log = type(self).log

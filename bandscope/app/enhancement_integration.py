@@ -139,6 +139,9 @@ class _DisplayStatsTask(QRunnable):
 
 class EnhancementInteractionMixin:
     def _init_enhancement(self):
+        # 这些字段在主窗口上是按视图的属性（读活动视图那一份）；这个标志是
+        # 「增强交互已初始化」的判断依据，裸替身仍可直接写实例属性。
+        self._enhancement_initialized = True
         self._enhancement_selector = None
         self._enhancement_box_widget = None
         self._enhancement_artists = []
@@ -175,15 +178,18 @@ class EnhancementInteractionMixin:
         # 会话内有效；右键命中的色带决定粘贴目标。
         self._color_band_clipboard = None
         self._band_context_target = None
-        self.plotter.iren.add_observer("LeftButtonPressEvent", self._pick_enhancement_box)
-        self.plotter.iren.add_observer("RightButtonPressEvent", self._remember_enhancement_box_context)
         combo = self.page_render.region_combo
         combo.target_changed.connect(self._select_enhancement_target)
         combo.rename_committed.connect(self._rename_enhancement_region)
         self.page_render.btn_lock.toggled.connect(self.on_toggle_color_lock)
         self.page_render.display_value_changed.connect(self._on_display_values_changed)
         self.page_render.display_value_committed.connect(self.flush_render_levels_refresh)
-        self.canvas_2d.mpl_connect("button_press_event", self._pick_enhancement_region)
+
+    def _bind_view_enhancement(self, surfaces):
+        """每个视图的三维 / 二维画布各挂一份增强区域的拾取观察者。"""
+        surfaces.plotter.iren.add_observer("LeftButtonPressEvent", self._pick_enhancement_box)
+        surfaces.plotter.iren.add_observer("RightButtonPressEvent", self._remember_enhancement_box_context)
+        surfaces.canvas_2d.mpl_connect("button_press_event", self._pick_enhancement_region)
 
     def _enhancement_spec(self):
         workspace = self.__dict__.get("left_workspace")
@@ -223,7 +229,7 @@ class EnhancementInteractionMixin:
         if not state or source is spec:
             return
         if STATE_KEY not in spec.params:
-            if source is self._enhancement_spec() and "_enhancement_artists" in self.__dict__:
+            if source is self._enhancement_spec() and self._enhancement_interaction_ready():
                 self._commit_enhancement_controls()
             inherited = copy.deepcopy(state)
             defer_range_locks(inherited)
@@ -430,7 +436,7 @@ class EnhancementInteractionMixin:
         index = next((i for i, r in enumerate(state["regions"]) if r["region_id"] == region_id), None)
         if index is None:
             return
-        if self.__dict__.get("_enhancement_context_target") == region_id:
+        if getattr(self, "_enhancement_context_target", None) == region_id:
             self._enhancement_context_target = None
         self._commit_enhancement_controls()
         state["regions"].pop(index)
@@ -856,7 +862,7 @@ class EnhancementInteractionMixin:
             return False
         update = self._display_channel_update(context, state, cached, context_key)
         previous = cached[1] if cached is not None else None
-        worker_context = dict(context)
+        worker_context = dict(self._enhancement_context_with_spacing(context))
         worker_state = copy.deepcopy(state)
         locked_range = VisualEngine.locked_data_range()
 
@@ -873,6 +879,38 @@ class EnhancementInteractionMixin:
         self.refresh_coordinator.submit_compute(request, work)
         return True
 
+    def _host_drawing_spacing(self, shape):
+        """宿主没有绘制比例钩子时（独立使用的 mixin）回退历史间距。"""
+
+        hook = getattr(self, "_drawing_spacing", None)
+        if hook is None:
+            return None
+        try:
+            return hook(shape)
+        except Exception:
+            return None
+
+    def _enhancement_context_with_spacing(self, context):
+        """给增强上下文补上绘制比例的世界间距。
+
+        不透明度单位距离必须与渲染用的世界间距同源，否则区域与背景的浓淡会跟
+        屏幕对不上。拿不到比例时原样返回，由处理层回退历史值。
+        """
+
+        if not isinstance(context, dict) or context.get("spacing") is not None:
+            return context
+        hook = getattr(self, "_drawing_spacing", None)
+        if hook is None:
+            return context
+        try:
+            shape = context.get("full_shape", np.asarray(context["data"]).shape)
+            spacing = hook(shape)
+        except Exception:
+            return context
+        if spacing is None:
+            return context
+        return {**context, "spacing": tuple(float(value) for value in spacing)}
+
     def _enhancement_display(self, context, spec=None, *, freeze_pending=True, allow_compute=None):
         state = self._enhancement_state(spec)
         if not state or context is None or context.get("view") not in {"2d", "3d"} or context.get("crop_empty"):
@@ -881,6 +919,7 @@ class EnhancementInteractionMixin:
         allow = freeze_pending if allow_compute is None else bool(allow_compute)
         context, region_data = self._enhancement_crop_data(context, spec or self._enhancement_spec(), state,
                                                           allow_compute=allow)
+        context = self._enhancement_context_with_spacing(context)
         if freeze_pending:
             pending_fields = None
             pending = (state.get("common_lock_pending") if state.get("common") else
@@ -941,7 +980,7 @@ class EnhancementInteractionMixin:
         )
 
     def _sync_enhancement_controls(self, spec, context=None):
-        if "_enhancement_artists" not in self.__dict__:
+        if not self._enhancement_interaction_ready():
             return
         state = self._enhancement_state(spec)
         regions = matching_regions(context, state["regions"]) if state and context else []
@@ -1183,51 +1222,64 @@ class EnhancementInteractionMixin:
         if page is not None and hasattr(page, "region_combo"):
             page.region_combo.sync([], None, show_all=False)
 
+    def _enhancement_interaction_ready(self):
+        """增强交互是否已初始化。
+
+        主窗口上这些字段是按视图的属性，不能用 "_enhancement_artists" in __dict__
+        判断；裸替身仍把字段直接写在实例上，两种情况都要认。
+        """
+        if self.__dict__.get("_enhancement_initialized"):
+            return True
+        return "_enhancement_artists" in self.__dict__
+
     def _clear_enhancement_interaction(self):
-        selector = self.__dict__.get("_enhancement_selector")
+        """清掉当前活动视图上的增强交互对象（别的视图的不动）。"""
+        selector = getattr(self, "_enhancement_selector", None)
         if selector is not None:
             selector.dispose()
             self._enhancement_selector = None
-        widget = self.__dict__.get("_enhancement_box_widget")
+        widget = getattr(self, "_enhancement_box_widget", None)
         if widget is not None:
             widget.Off()
-            if widget in self.plotter.box_widgets:
-                self.plotter.box_widgets.remove(widget)
+            box_widgets = getattr(self.plotter, "box_widgets", ())
+            if widget in box_widgets:
+                box_widgets.remove(widget)
             self._enhancement_box_widget = None
-        for artist in self.__dict__.get("_enhancement_artists", []):
+        for artist in list(getattr(self, "_enhancement_artists", None) or []):
             if artist.axes is not None:
                 artist.remove()
         self._enhancement_artists = []
-        for colorbar in self.__dict__.get("_enhancement_colorbars", []):
+        for colorbar in list(getattr(self, "_enhancement_colorbars", None) or []):
             try:
                 colorbar.remove()
             except Exception:
                 pass
         self._enhancement_colorbars = []
-        for title in self.__dict__.get("_enhancement_scalar_bars", []):
+        for title in list(getattr(self, "_enhancement_scalar_bars", None) or []):
             try:
                 self.plotter.remove_scalar_bar(title, render=False)
             except Exception:
                 pass
         self._enhancement_scalar_bars = []
         self._enhancement_scalar_bar_records = []
-        for name in self.__dict__.get("_enhancement_actors", []):
+        for name in list(getattr(self, "_enhancement_actors", None) or []):
             self.plotter.remove_actor(name, render=False)
         self._enhancement_actors = []
+        self._enhancement_actor_regions = {}
         self._enhancement_draw_key = None
         self._enhancement_box_signature = None
         self._enhancement_bar_signature = None
         self._band_context_target = None
 
     def _enhancement_blit_artists(self):
-        artists = list(self.__dict__.get("_enhancement_artists", []))
-        selector = self.__dict__.get("_enhancement_selector")
+        artists = list(getattr(self, "_enhancement_artists", None) or [])
+        selector = getattr(self, "_enhancement_selector", None)
         if selector is not None:
             artists.extend(selector.artists)
         return artists
 
     def _draw_enhancement_regions(self, context, fields, *, redraw=True):
-        if "_enhancement_artists" not in self.__dict__:
+        if not self._enhancement_interaction_ready():
             return
         if self._crop_enabled():
             self._clear_enhancement_interaction()
@@ -1267,7 +1319,7 @@ class EnhancementInteractionMixin:
         # 数量不变时复用色带，只更新 mappable 与刻度；数量变化由绘制函数重建。
         self._enhancement_colorbars = draw_region_colorbars_2d(
             self.ax_2d, fields["regions"], self.page_render.get_selected_cmap(),
-            existing=self.__dict__.get("_enhancement_colorbars", ()))
+            existing=getattr(self, "_enhancement_colorbars", None) or ())
         if self._enhancement_selector is not None and active:
             self._enhancement_selector.sync_bounds(physical_bounds(context, active["bounds"]))
         if redraw:
@@ -1408,14 +1460,16 @@ class EnhancementInteractionMixin:
              region["level_info"]["gamma_power"], bool(region["enabled"]))
             for region in fields["regions"]
         )
-        if box_signature != self.__dict__.get("_enhancement_box_signature"):
+        if box_signature != getattr(self, "_enhancement_box_signature", None):
             self._enhancement_actor_regions = {}
             for name in self._enhancement_actors:
                 self.plotter.remove_actor(name, render=False)
             self._enhancement_actors = []
             shape = context.get("full_shape", context["data"].shape)
             for region in fields["regions"]:
-                bounds = self.core.logical_to_render_bounds(region["bounds"], shape, clamp=False)
+                bounds = self.core.logical_to_render_bounds(
+                    region["bounds"], shape, clamp=False,
+                    spacing=self._host_drawing_spacing(shape))
                 name = "enhancement:" + region["region_id"]
                 import pyvista as pv
                 actor = self.plotter.add_mesh(pv.Box(bounds=bounds).outline(), color=theme.ACCENT, name=name, render=False)
@@ -1426,8 +1480,8 @@ class EnhancementInteractionMixin:
                 self._enhancement_actors.extend((name, name+":label"))
             self._enhancement_box_signature = box_signature
             self._enhancement_bar_signature = None
-        if bar_signature != self.__dict__.get("_enhancement_bar_signature"):
-            for title in self.__dict__.get("_enhancement_scalar_bars", []):
+        if bar_signature != getattr(self, "_enhancement_bar_signature", None):
+            for title in list(getattr(self, "_enhancement_scalar_bars", None) or []):
                 try:
                     self.plotter.remove_scalar_bar(title, render=False)
                 except Exception:
@@ -1463,7 +1517,10 @@ class EnhancementInteractionMixin:
                 try:
                     shape = context.get("full_shape", context["data"].shape)
                     self._enhancement_box_widget = self.plotter.add_box_widget(
-                        self._on_enhancement_box, bounds=self.core.logical_to_render_bounds(active["bounds"], shape, clamp=False),
+                        self._on_enhancement_box,
+                        bounds=self.core.logical_to_render_bounds(
+                            active["bounds"], shape, clamp=False,
+                            spacing=self._host_drawing_spacing(shape)),
                         factor=1, rotation_enabled=False, color=theme.ACCENT, interaction_event="always")
                     self._enhancement_box_widget.AddObserver("StartInteractionEvent", self._start_enhancement_box)
                     self._enhancement_box_widget.AddObserver("EndInteractionEvent", self._finish_enhancement_box)
@@ -1500,7 +1557,8 @@ class EnhancementInteractionMixin:
             for region in reversed(self._enhancement_outline_regions(
                     matching_regions(context, state["regions"]))):
                 bounds = self.core.logical_to_render_bounds(
-                    region["bounds"], shape, clamp=False)
+                    region["bounds"], shape, clamp=False,
+                    spacing=self._host_drawing_spacing(shape))
                 if bounds is None:
                     continue
                 points = []
@@ -1562,7 +1620,7 @@ class EnhancementInteractionMixin:
         # record for that actor instead of letting the later region shadow it.
         resolved = []
         seen_actors = set()
-        for record in self.__dict__.get("_enhancement_scalar_bar_records", ()):
+        for record in getattr(self, "_enhancement_scalar_bar_records", None) or ():
             if not isinstance(record, dict):
                 continue
             actor = record.get("actor")
@@ -1627,12 +1685,13 @@ class EnhancementInteractionMixin:
         if region:
             context = self.current_render_context
             shape = context.get("full_shape", context["data"].shape)
-            update_region_bounds(region, tuple(self.core.render_to_logical_bounds(poly.bounds, shape, clamp=False)))
+            update_region_bounds(region, tuple(self.core.render_to_logical_bounds(
+                poly.bounds, shape, clamp=False, spacing=self._host_drawing_spacing(shape))))
             self._enhancement_state()["revision"] += 1
             self._enhancement_refresh(interactive=True)
 
     def _enhancement_event_filter(self, watched, event):
-        if "_enhancement_artists" not in self.__dict__:
+        if not self._enhancement_interaction_ready():
             return False
         if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape and self._enhancement_selected() is not None:
             if watched in (self.canvas_2d, self.plotter, self.plotter.interactor):

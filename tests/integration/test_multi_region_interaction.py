@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import QApplication, QPushButton, QWidget
 
 from bandscope.app.refactored_app import My3DAnalyzer
 from bandscope.app.enhancement_integration import EnhancementInteractionMixin
+from bandscope.app.view_surfaces import ViewInteraction
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.crop_model import CropSelection
 from bandscope.rendering.refresh_pipeline import RefreshCause, RenderQuality
@@ -437,12 +438,12 @@ class SelectionModeTests(unittest.TestCase):
         draft = controller.selection
         host = My3DAnalyzer.__new__(My3DAnalyzer)
         host.crop_controller = controller
-        host.btn_tb_crop = QPushButton()
-        host.btn_tb_erase = QPushButton()
-        for button in (host.btn_tb_crop, host.btn_tb_erase):
-            button.setCheckable(True)
-        host.canvas_tool_overlay = CanvasToolOverlay(
-            parent, host.btn_tb_crop, host.btn_tb_erase, QPushButton()
+        overlay = CanvasToolOverlay(parent)
+        # 工具条与按钮按视图持有：宿主属性读的是当前活动视图那一套。
+        host.__dict__["_active_surfaces"] = SimpleNamespace(
+            canvas_tool_overlay=overlay,
+            interaction=ViewInteraction(),
+            plotter=SimpleNamespace(render=Mock()),
         )
         host.path_slice_controller = Mock()
         host._clear_enhancement_interaction = Mock()
@@ -453,8 +454,7 @@ class SelectionModeTests(unittest.TestCase):
         host.left_workspace = SimpleNamespace(current_spec=lambda: None)
         host.current_render_context = None
         host._update_crop_cursor = Mock()
-        host.plotter = SimpleNamespace(render=Mock())
-        host.canvas_tool_overlay.selection_toggled.connect(
+        overlay.selection_toggled.connect(
             lambda checked: host.on_selection_toggled(checked)
         )
         host.btn_tb_crop.toggled.connect(lambda checked: host.on_toggle_interactive_box(checked))

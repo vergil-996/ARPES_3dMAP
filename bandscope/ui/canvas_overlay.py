@@ -1,7 +1,24 @@
 """画布右侧的视角预设与常用操作工具条。"""
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QSignalBlocker, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QPainterPath, QPen, QRegion
-from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QSignalBlocker,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QPen
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFrame,
+    QVBoxLayout,
+    QWidget,
+)
 
 from bandscope.ui import theme
 from bandscope.ui.fluent_icon import FluentIconEngine
@@ -43,9 +60,92 @@ class _LetterActionButton(ActionButton):
         self.setIcon(QIcon(FluentIconEngine(svg)))
 
 
+class _RoundedPanel(QFrame):
+    """顶层透明浮窗里的圆角卡片：自己画背景，四角不露原生方角。
+
+    Windows 上原生 WS_CHILD 不支持逐像素 Alpha，所以浮层一律做成顶层
+    Qt.Tool | Qt.FramelessWindowHint + WA_TranslucentBackground，背景与描边
+    在 paintEvent 里按主题色抗锯齿绘制（不再用 SetWindowRgn 硬裁剪）。
+    """
+
+    def __init__(self, parent=None, *, radius=7):
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self._radius = int(radius)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(theme.BORDER_HEX), 1))
+        painter.setBrush(QColor(theme.BG_2))
+        painter.drawRoundedRect(rect, self._radius, self._radius)
+
+
+class _DragHandle(QFrame):
+    """工具条顶部的拖动把手：按住拖动整条，双击复位到默认右上角。"""
+
+    drag_pressed = pyqtSignal(object)
+    drag_moved = pyqtSignal(object)
+    drag_released = pyqtSignal()
+    reset_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("canvas_tool_drag_handle")
+        self.setFixedSize(20, 5)
+        self.setCursor(Qt.SizeAllCursor)
+        self.setToolTip("按住拖动工具条")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(
+            "QFrame#canvas_tool_drag_handle {"
+            f" background-color: {theme.BORDER_HEX}; border: none; border-radius: 2px; }}"
+        )
+        # 打开鼠标跟踪：没有按下键状态的移动事件也要收到（合成事件不带 buttons）。
+        self.setMouseTracking(True)
+        self._pressed = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            self.drag_pressed.emit(event.globalPos())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        # 按下状态自己记：合成事件（QTest）不带 buttons()，真实鼠标靠它也够。
+        if self._pressed:
+            self.drag_moved.emit(event.globalPos())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._pressed and event.button() == Qt.LeftButton:
+            self._pressed = False
+            self.drag_released.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = False
+            self.reset_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class CanvasToolOverlay(QFrame):
-    # 给原生窗口的像素取整留出余量，特别是在 Windows 分数缩放下。
-    _MASK_INSET = 2
+    #: 工具条内边距：顶层透明浮窗不需要再给原生遮罩留余量。
+    PADDING = 4
+    #: 圆角半径。
+    CORNER_RADIUS = 7
+    #: 失焦淡出 / 聚焦淡入的时长（毫秒）。
+    FADE_DURATION_MS = 200
     reset_requested = pyqtSignal()
     focus_requested = pyqtSignal(bool)
     view_preset_requested = pyqtSignal(str)
@@ -58,20 +158,44 @@ class CanvasToolOverlay(QFrame):
     slice_dos_requested = pyqtSignal()
     new_region_requested = pyqtSignal()
 
-    def __init__(self, parent, crop_button, erase_button, export_button):
-        super().__init__(parent)
+    def __init__(self, parent):
+        # 顶层无边框透明浮窗：Windows 上由 DWM 硬件合成，8-bit 抗锯齿圆角，
+        # 2D 与 3D 画布上都不会再留灰边。parent 仍是所属视图的渲染栈（所有权、
+        # 销毁与 theme.apply_widget_theme 遍历都靠它），坐标也仍以它为基准。
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setObjectName("canvas_tool_overlay")
-        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setStyleSheet(
             "QFrame#canvas_tool_overlay { background: transparent; border: none; }"
         )
         layout = QVBoxLayout(self)
-        padding = 4 + self._MASK_INSET
+        padding = self.PADDING
         layout.setContentsMargins(padding, padding, padding, padding)
         layout.setSpacing(4)
         self._3d_active = False
         self._return_active = False
         self._separators = []
+        # 位置记忆（会话内、按视图）与聚焦状态。
+        self._user_position = None
+        self._drag_offset = None
+        self._focused = True
+        self._fade_animation = None
+        self._fade_hide_after = False
+        # 暂时收起状态与上一次的紧凑布局结果。
+        self._suspending = False
+        self._host_suspended = False
+        self._suspended_panels = (False, False)
+        self._compact = False
+        self._last_parent_size = parent.size() if parent is not None else None
+        self.setMouseTracking(True)
+        # 拖动把手：按住拖动整条，双击复位到默认右上角。
+        self.drag_handle = _DragHandle(self)
+        self.drag_handle.drag_pressed.connect(self._begin_drag)
+        self.drag_handle.drag_moved.connect(self._drag_to)
+        self.drag_handle.drag_released.connect(self._end_drag)
+        self.drag_handle.reset_requested.connect(self.clear_user_position)
+        layout.addWidget(self.drag_handle, 0, Qt.AlignHCenter)
 
         self.preset_container = QFrame(self)
         preset_layout = QVBoxLayout(self.preset_container)
@@ -135,35 +259,44 @@ class CanvasToolOverlay(QFrame):
         self.rotation_panel.closed.connect(self._on_rotation_panel_closed)
         self._on_rotation_angle_presented(0.0)
 
-        self.crop_button = crop_button
-        self.erase_button = erase_button
-        self.export_button = export_button
+        # 每套工具条自建裁剪 / 裁空 / 导出按钮：宿主单例被反复 setParent 会让
+        # 旧视图的工具条丢掉这三个按钮。
+        self.crop_button = ActionButton(self)
+        self.crop_button.setCheckable(True)
+        self.erase_button = ActionButton(self)
+        self.erase_button.setCheckable(True)
+        self.export_button = ActionButton(self)
+        self.export_button.setCheckable(False)
         self.selection_button = ActionButton(self)
         self.selection_button.setCheckable(True)
         self._configure_button(
             self.selection_button, "框选范围", "ic_fluent_select_object_regular"
         )
         layout.addWidget(self.selection_button, 0, Qt.AlignHCenter)
-        for button, name, icon in (
-            (self.crop_button, "裁剪", "ic_fluent_crop_regular"),
-            (self.erase_button, "裁空", "ic_fluent_eraser_regular"),
+        for button, name, icon, hint in (
+            (
+                self.crop_button,
+                "裁剪",
+                "ic_fluent_crop_regular",
+                "开启裁剪：在画布上拖动选区；Esc 退出裁剪模式",
+            ),
+            (
+                self.erase_button,
+                "裁空",
+                "ic_fluent_eraser_regular",
+                "开启裁空：在画布上拖动选区；Esc 退出裁空模式",
+            ),
         ):
-            button.setParent(self)
             self._configure_button(button, name, icon)
+            button.setToolTip(hint)
             layout.addWidget(button, 0, Qt.AlignHCenter)
-        self.export_button.setParent(self)
         self._configure_button(
             self.export_button, "导出结果", "ic_fluent_arrow_export_regular"
         )
         layout.addWidget(self.export_button, 0, Qt.AlignHCenter)
 
-        self.selection_panel = QFrame(parent)
+        self.selection_panel = _RoundedPanel(parent)
         self.selection_panel.setObjectName("canvas_selection_panel")
-        self.selection_panel.setAttribute(Qt.WA_StyledBackground, True)
-        self.selection_panel.setStyleSheet(
-            f"QFrame#canvas_selection_panel {{ background-color: {theme.BG_2};"
-            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 7px; }}"
-        )
         selection_layout = QVBoxLayout(self.selection_panel)
         self._selection_layout = selection_layout
         selection_layout.setContentsMargins(4, 4, 4, 4)
@@ -196,6 +329,8 @@ class CanvasToolOverlay(QFrame):
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
+        # 浮窗默认不显示：所属视图已经可见时（复用池里接手的渲染面）下一拍补一次同步。
+        QTimer.singleShot(0, self._sync_visibility)
 
     def install_path_button(self, button):
         self.path_button = button
@@ -328,7 +463,8 @@ class CanvasToolOverlay(QFrame):
         position = self._fit_panel_position(
             panel.size(), anchor, bounds, self._layout_obstacles(panel)
         )
-        panel.move(parent.mapFromGlobal(position))
+        # 次级栏是顶层浮窗：直接用全局坐标，不再换回视图坐标。
+        panel.move(position)
 
     def rotation_angle(self):
         return self.rotation_panel.current_angle()
@@ -376,9 +512,398 @@ class CanvasToolOverlay(QFrame):
         )
         panel.move(position)
 
+    # ---------------------------------------------------------------- 拖动
+    def _begin_drag(self, global_pos):
+        if self._drag_offset is not None:
+            return
+        self._drag_offset = QPoint(global_pos) - self.mapToGlobal(QPoint(0, 0))
+
+    def _drag_to(self, global_pos):
+        parent = self.parentWidget()
+        if parent is None or self._drag_offset is None:
+            return
+        target = parent.mapFromGlobal(QPoint(global_pos) - self._drag_offset)
+        self._user_position = self._clamp_position(target)
+        self.move(parent.mapToGlobal(self._user_position))
+        self._reposition_panels()
+
+    def _end_drag(self):
+        self._drag_offset = None
+
+    def _clamp_position(self, point):
+        """工具条整体必须留在所属视图的渲染栈里。"""
+        parent = self.parentWidget()
+        if parent is None:
+            return QPoint(point)
+        area = parent.rect()
+        max_x = max(0, area.width() - self.width())
+        max_y = max(0, area.height() - self.height())
+        return QPoint(
+            max(0, min(int(point.x()), max_x)),
+            max(0, min(int(point.y()), max_y)),
+        )
+
+    def _parent_size_changed(self, parent):
+        size = parent.size()
+        previous = getattr(self, "_last_parent_size", None)
+        self._last_parent_size = size
+        if previous is None:
+            return False
+        return previous != size
+
+    def _reposition_panels(self):
+        if self.selection_panel.isVisible():
+            self._position_selection_panel()
+            self.selection_panel.raise_()
+        if self.rotation_panel.isVisible():
+            self._position_rotation_panel()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._begin_drag(event.globalPos())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None:
+            self._drag_to(event.globalPos())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_offset is not None and event.button() == Qt.LeftButton:
+            self._end_drag()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    # ---------------------------------------------------------------- 位置记忆
+    def set_user_position(self, point):
+        self._user_position = None if point is None else QPoint(point)
+        if self._user_position is not None:
+            self.reposition()
+
+    def user_position(self):
+        return QPoint(self._user_position) if self._user_position is not None else None
+
+    def clear_user_position(self):
+        self._user_position = None
+        self.reposition()
+
+    # ---------------------------------------------------------------- 聚焦显隐
+    def is_focused(self):
+        return self._focused
+
+    def set_focused(self, focused, *, animate=True):
+        """只在聚焦视图显示：失焦收起浮层并淡出，聚焦淡入。
+
+        收起时屏蔽 ``selection_toggled``：视图要记住失焦前的裁剪模式，不能因为
+        工具条隐藏就被宿主关掉。
+        """
+        focused = bool(focused)
+        self._focused = focused
+        if focused:
+            self._stop_fade()
+            self._suspended_panels = (False, False)
+            if self._can_show():
+                if not self.isVisible():
+                    self.show()
+                self.reposition()
+                self._fade_to(1.0, animate=animate, hide_after=False)
+            else:
+                # 所属视图 / 宿主窗口此刻不可见（或有模态对话框）：只记状态，
+                # 不让浮窗凭空飘在屏幕上；稍后再按当时的状态同步一次。
+                self.setWindowOpacity(1.0)
+                self._schedule_visibility_sync()
+            return
+        blocker = QSignalBlocker(self.selection_button)
+        self.close_rotation_panel(commit=False)
+        self._set_selection_panel_visible(False)
+        self.selection_button.setChecked(False)
+        del blocker
+        self._fade_to(0.0, animate=animate, hide_after=True)
+        self._schedule_hide_guard()
+
+    def _can_show(self):
+        """浮窗此刻能不能显示：所属视图、宿主顶层窗口与模态对话框三重护栏。"""
+        parent = self.parentWidget()
+        if parent is None or not parent.isVisible():
+            return False
+        window = parent.window()
+        if window is None or not window.isVisible() or window.isMinimized():
+            return False
+        modal = QApplication.activeModalWidget()
+        # 弹出菜单（Qt.Popup）也会进模态列表：右键菜单开着时工具条必须留在原处，
+        # 菜单自己压在它上面，不能因此把工具条收起来。
+        return modal is None or modal.windowType() == Qt.Popup
+
+    def _fade_to(self, opacity, *, animate=True, hide_after=False):
+        self._stop_fade()
+        self._fade_hide_after = bool(hide_after)
+        if not animate:
+            self.setWindowOpacity(float(opacity))
+            if hide_after:
+                self._hide_quietly()
+            return
+        # 原生 windowOpacity：整窗透明合成，3D OpenGL 画布上也能真透明淡入淡出。
+        animation = QPropertyAnimation(self, b"windowOpacity", self)
+        animation.setDuration(self.FADE_DURATION_MS)
+        animation.setEasingCurve(QEasingCurve.OutCubic)
+        animation.setStartValue(float(self.windowOpacity()))
+        animation.setEndValue(float(opacity))
+        animation.finished.connect(self._finish_fade)
+        self._fade_animation = animation
+        animation.start()
+
+    def _stop_fade(self):
+        animation = self._fade_animation
+        self._fade_animation = None
+        if animation is not None:
+            try:
+                animation.stop()
+            except Exception:
+                pass
+
+    def _finish_fade(self):
+        hide_after = self._fade_hide_after
+        self._fade_hide_after = False
+        self._fade_animation = None
+        if hide_after:
+            self._hide_quietly()
+        else:
+            # 稳态必须完全不透明（离屏平台上 windowOpacity 可能不生效）。
+            self.setWindowOpacity(1.0)
+
+    def _hide_quietly(self):
+        blocker = QSignalBlocker(self.selection_button)
+        # 走 suspend 分支：这里只收浮窗本身，不改次级面板与勾选状态。
+        self._suspending = True
+        try:
+            self.hide()
+        finally:
+            self._suspending = False
+        del blocker
+
+    # ---------------------------------------------------- 宿主生命周期与跟随
+    def _default_local_position(self, parent):
+        """默认停靠：视图右上角（紧凑布局贴到顶）。"""
+        return QPoint(
+            max(0, parent.width() - self.width() - 12),
+            2 if self._compact else 12,
+        )
+
+    def _follow_parent(self):
+        """所属视图 / 宿主窗口移动：只把浮窗贴回视图，不重排内容。"""
+        parent = self.parentWidget()
+        if parent is None or not self.isVisible():
+            return
+        if self._user_position is not None:
+            self._user_position = self._clamp_position(self._user_position)
+            local = self._user_position
+        else:
+            local = self._default_local_position(parent)
+        self.move(parent.mapToGlobal(local))
+        self._reposition_panels()
+
+    def _sync_visibility(self):
+        """宿主 / 视图 / 模态对话框的显隐变化：浮窗跟着显隐，不改聚焦状态。"""
+        if not self._can_show():
+            self._suspend()
+            return
+        if self._focused:
+            self._resume()
+            return
+        # 失焦但宿主可见：工具条保持收起；只把之前因宿主不可见而收起的面板放回去。
+        # 不能在这里无差别收面板——宿主或用户可能刚重新打开旋钮 / 次级栏，
+        # 面板的 hideEvent 会取消正在进行的拖动。
+        if self._host_suspended:
+            self._host_suspended = False
+            self._restore_panels()
+
+    def _schedule_visibility_sync(self):
+        """聚焦时宿主恰好不可见：下一拍与稍后再各同步一次。
+
+        模态对话框关闭、视图挂回网格这类变化不一定再发一次事件；这里补两次
+        复查，避免「该显示却一直没显示」。
+        """
+        QTimer.singleShot(0, self._sync_visibility)
+        QTimer.singleShot(250, self._sync_visibility)
+
+    def _schedule_hide_guard(self):
+        """淡出动画靠事件循环推进；窗口被遮挡时定时器会被节流，这里补一个兜底。"""
+        QTimer.singleShot(
+            self.FADE_DURATION_MS + 150, self._hide_if_still_blurred
+        )
+
+    def _hide_if_still_blurred(self):
+        if self._focused or not self.isVisible():
+            return
+        self._stop_fade()
+        self._hide_quietly()
+
+    def _suspend(self):
+        """暂时收起浮窗与次级面板（宿主最小化、视图隐藏、模态对话框打开）。"""
+        self._stop_fade()
+        if not self._host_suspended:
+            self._host_suspended = True
+            self._suspended_panels = (
+                self.selection_panel.isVisible(),
+                self.rotation_panel.isVisible(),
+            )
+        if self.isVisible():
+            self._hide_quietly()
+        self.selection_panel.hide()
+        self.rotation_panel.hide()
+
+    def _resume(self):
+        """宿主恢复可见且视图聚焦：浮窗贴回视图，之前展开的次级面板原样重开。"""
+        self._host_suspended = False
+        if not self.isVisible():
+            self.show()
+        if self._fade_animation is None:
+            self.setWindowOpacity(1.0)
+        self.reposition()
+        self._restore_panels()
+
+    def _restore_panels(self):
+        """把宿主不可见期间收起的次级面板按记录放回去。"""
+        selection, rotation = self._suspended_panels
+        self._suspended_panels = (False, False)
+        if selection:
+            self._set_selection_panel_visible(True)
+        if rotation:
+            self.show_rotation_panel()
+
+    # ---------------------------------------------------------------- 状态存取
+    def _state_buttons(self):
+        """按属性名索引按钮：预设按钮用 preset_buttons 自己的键。"""
+        buttons = {
+            "crop_button": self.crop_button,
+            "erase_button": self.erase_button,
+            "export_button": self.export_button,
+            "selection_button": self.selection_button,
+            "rotation_button": self.rotation_button,
+            "switch_axes": self.switch_axes,
+            "switch_flip": self.switch_flip,
+            "focus_button": self.focus_button,
+            "reset_button": self.reset_button,
+        }
+        buttons.update(self.preset_buttons)
+        return buttons
+
+    def capture_state(self):
+        """失焦前记住：位置、每个按钮的勾选与可用状态、两个浮层是否展开。"""
+        return {
+            "position": self.user_position(),
+            "buttons": {
+                name: {
+                    "checked": bool(button.isChecked()),
+                    "enabled": bool(button.isEnabled()),
+                }
+                for name, button in self._state_buttons().items()
+            },
+            "selection_panel": bool(self.selection_panel.isVisible()),
+            "rotation_panel": bool(self.rotation_panel.isVisible()),
+        }
+
+    def restore_state(self, state, *, reopen_panels=True):
+        """聚焦时恢复：全程屏蔽信号，浮层按记忆重开。
+
+        按钮的勾选与可用状态原样写回，但都由 ``QSignalBlocker`` 挡住，
+        宿主不会收到任何信号；浮层的展开与否单独记忆。
+        """
+        state = state or {}
+        position = state.get("position")
+        self._user_position = QPoint(position) if position is not None else None
+        saved = state.get("buttons") or {}
+        buttons = self._state_buttons()
+        blockers = []
+        try:
+            for name, button in buttons.items():
+                entry = saved.get(name)
+                if entry is None:
+                    # 兼容早期用 "preset:3d" 这类前缀记预设按钮的存档。
+                    entry = saved.get(f"preset:{name}")
+                if not isinstance(entry, dict):
+                    continue
+                blockers.append(QSignalBlocker(button))
+                if button.isCheckable():
+                    button.setChecked(bool(entry.get("checked", button.isChecked())))
+                if "enabled" in entry:
+                    button.setEnabled(bool(entry["enabled"]))
+        finally:
+            del blockers
+        # 专注画布的图标随勾选状态走，这里手动同步一次。
+        self._on_focus_toggled(self.focus_button.isChecked())
+        # 框选次级栏：勾选与展开是两件事，按记忆分别恢复。
+        blocker = QSignalBlocker(self.selection_button)
+        try:
+            reopen_selection = bool(state.get("selection_panel"))
+            if reopen_panels and (reopen_selection or self.selection_button.isChecked()):
+                self.selection_button.setChecked(True)
+                self._set_selection_panel_visible(True)
+            else:
+                self._set_selection_panel_visible(False)
+        finally:
+            del blocker
+        # Z 旋钮面板：开合状态由面板可见性决定，按钮勾选跟着面板走。
+        if reopen_panels and state.get("rotation_panel"):
+            self.show_rotation_panel()
+        else:
+            self.close_rotation_panel(commit=False)
+        self.reposition()
+
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Show and watched.objectName() == "crop_popup":
+        try:
+            return self._event_filter(watched, event)
+        except RuntimeError:
+            # 应用级过滤器：事件投递期间本浮窗可能已被销毁；虚函数里未捕获的异常
+            # 会被 PyQt5 转成 qFatal 中止进程。
+            return False
+
+    def _event_filter(self, watched, event):
+        event_type = event.type()
+        if event_type == QEvent.Show and watched.objectName() == "crop_popup":
             QTimer.singleShot(0, self.reposition)
+            return super().eventFilter(watched, event)
+        if watched is self:
+            if event_type == QEvent.ParentChange:
+                # 换父控件后宿主顶层窗口可能变了：下一拍按新的层级重新同步显隐。
+                QTimer.singleShot(0, self._sync_visibility)
+            return super().eventFilter(watched, event)
+        parent = self.parentWidget()
+        if watched is parent:
+            if event_type == QEvent.Resize:
+                # 所属视图真的缩放了才重新夹紧：父控件在子控件渲染期间也会发一次
+                # Resize（尺寸未变），那时重排内容没有意义。
+                if self._parent_size_changed(watched):
+                    self.reposition()
+                return False
+            if event_type == QEvent.Move:
+                self._follow_parent()
+                return False
+            if event_type in (QEvent.Show, QEvent.Hide, QEvent.WindowStateChange):
+                self._sync_visibility()
+                return False
+        # 宿主顶层窗口每次现取：渲染栈是先建的，构造时它自己还是顶层，
+        # 缓存下来的话主窗口移动时浮窗就收不到 Move 事件。
+        window = parent.window() if parent is not None else None
+        if window is not None and window is not parent and watched is window:
+            if event_type in (QEvent.Move, QEvent.Resize):
+                self._follow_parent()
+                return False
+            if event_type in (QEvent.Show, QEvent.Hide, QEvent.WindowStateChange):
+                self._sync_visibility()
+                return False
+        if (
+            event_type in (QEvent.Show, QEvent.Hide)
+            and isinstance(watched, QWidget)
+            and watched.isModal()
+        ):
+            # 模态对话框开关：Qt.Tool 浮窗在 Windows 上会压在它上面，先收起。
+            QTimer.singleShot(0, self._sync_visibility)
         return super().eventFilter(watched, event)
 
     def _on_rotation_angle_presented(self, angle):
@@ -400,46 +925,21 @@ class CanvasToolOverlay(QFrame):
         if self.rotation_button.rect().contains(local):
             self._suppress_rotation_click = True
 
-    def _rounded_rect_path(self, pen_inset=0):
-        inset = self._MASK_INSET + pen_inset
-        path = QPainterPath()
-        path.addRoundedRect(
-            QRectF(self.rect()).adjusted(inset, inset, -inset, -inset), 7, 7
-        )
-        return path
-
     def paintEvent(self, _event):
+        # 顶层透明浮窗：不擦底、不遮罩，直接画抗锯齿圆角；四角保持逐像素透明。
         painter = QPainter(self)
-        # 原生 VTK 画布由窗口遮罩露出，遮罩内的抗锯齿像素需要实色底层。
-        border = QColor(theme.BORDER_HEX)
-        painter.fillRect(self.rect(), border)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(border, 1))
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(theme.BORDER_HEX), 1))
         painter.setBrush(QColor(theme.BG_2))
-        painter.drawPath(self._rounded_rect_path(pen_inset=0.5))
-
-    def _update_corner_mask(self):
-        mask = QRegion(self._rounded_rect_path().toFillPolygon().toPolygon())
-        window = self.windowHandle()
-        if window is None:
-            self.setMask(mask)
-        else:
-            # QWidget 画满底层，只让原生窗口裁剪，避免两次取整留下黑线。
-            if not self.mask().isEmpty():
-                self.clearMask()
-            window.setMask(mask)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._update_corner_mask()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._update_corner_mask()
+        painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
 
     def hideEvent(self, event):
-        self.close_rotation_panel(commit=False)
-        self.close_selection_panel()
+        if not self._suspending:
+            self.close_rotation_panel(commit=False)
+            self.close_selection_panel()
+            # selection_panel 是独立浮窗（父控件的子窗口），不随 overlay 隐藏。
+            self.selection_panel.hide()
         super().hideEvent(event)
 
     @staticmethod
@@ -500,12 +1000,12 @@ class CanvasToolOverlay(QFrame):
 
     def reposition(self):
         parent = self.parentWidget()
-        if parent is None:
+        if parent is None or parent.width() <= 1 or parent.height() <= 1:
             return
         for key, button in self.preset_buttons.items():
             button.setVisible(self._3d_active or (key == "3d" and self._return_active))
         available_height = max(0, parent.height() - 24)
-        padding = 4 + self._MASK_INSET
+        padding = self.PADDING
         layout = self.layout()
         layout.setSpacing(4)
         self._view_layout.setSpacing(4)
@@ -550,10 +1050,12 @@ class CanvasToolOverlay(QFrame):
             separator.setVisible(not compact)
         layout.activate()
         self.resize(layout.sizeHint())
-        self.move(max(0, parent.width() - self.width() - 12), 2 if compact else 12)
+        self._compact = compact
+        # 位置记忆仍是「相对所属视图」的逻辑坐标，只在最终落位时换成全局坐标。
+        if self._user_position is not None:
+            self._user_position = self._clamp_position(self._user_position)
+            self.move(parent.mapToGlobal(self._user_position))
+        else:
+            self.move(parent.mapToGlobal(self._default_local_position(parent)))
         self.raise_()
-        if self.selection_panel.isVisible():
-            self._position_selection_panel()
-            self.selection_panel.raise_()
-        if self.rotation_panel.isVisible():
-            self._position_rotation_panel()
+        self._reposition_panels()

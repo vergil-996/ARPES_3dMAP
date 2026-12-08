@@ -429,9 +429,19 @@ class AnalyzerCore(QObject):
         return logical_texts
 
     @staticmethod
-    def logical_to_render_bounds(bounds, shape, target_size=200.0, *, clamp=True):
+    def logical_to_render_bounds(bounds, shape, spacing=None, *, clamp=True, target_size=200.0):
+        """逻辑（采样点）边界 → 世界坐标边界。
+
+        spacing 是每根轴每个采样点的世界间距，来自绘制比例；新代码必须传它。
+        target_size 只保留给旧复现与旧测试的兼容路径（每轴都跨同一长度）。
+        """
         if bounds is None:
             return None
+
+        if spacing is not None:
+            from bandscope.core.drawing_ratio import logical_to_world
+
+            return logical_to_world(bounds, spacing, shape=shape, clamp=clamp)
 
         render_bounds = []
         for axis_idx in range(3):
@@ -448,7 +458,13 @@ class AnalyzerCore(QObject):
         return render_bounds
 
     @staticmethod
-    def render_to_logical_bounds(bounds, shape, target_size=200.0, *, clamp=True):
+    def render_to_logical_bounds(bounds, shape, spacing=None, *, clamp=True, target_size=200.0):
+        """世界坐标边界 → 逻辑（采样点）边界；spacing 优先，见 logical_to_render_bounds。"""
+        if spacing is not None:
+            from bandscope.core.drawing_ratio import world_to_logical
+
+            return world_to_logical(bounds, spacing, shape=shape, clamp=clamp)
+
         logical_bounds = []
         for axis_idx in range(3):
             axis_size = shape[axis_idx]

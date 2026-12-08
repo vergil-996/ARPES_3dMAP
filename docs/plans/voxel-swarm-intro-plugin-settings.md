@@ -94,6 +94,30 @@
 - 不改 `swarm.py` 的数值实现（`SwarmParams.to_state()` 与 `from_state()` 复用为设置状态）。
 - 不把重播按钮搬进设置对话框。
 
+## 后续调整（2026-12-08）：移除重播入口
+
+维护者决定：多视图下拖入 3D 结果页不会重播入场（入场标志只在真正加载文件时置位，第一次三维渲染时取走），而「重播入场效果」在多视图里依赖单一画布，因此直接移除插件的重播功能。范围只限插件侧：宿主 API `PluginHostV5.replay_volume_intro()` 与宿主测试保留不动。
+
+改动：
+
+- 删除插件 `controls.py`（三维「外观」页卡片）。`entry.py` 的 `create_panel()` 只接下宿主句柄、载入已保存默认值并返回 None（宿主按「无面板」处理）；删除 `_on_replay_requested()` 与 `_panel` 引用。
+- 插件 `README.md` 去掉卡片与重播的说明；`tests/plugins/voxel_swarm_intro/test_controls.py` 删除；`test_entry.py` 与 `tests/integration/test_volume_intro_flow.py` 去掉重播用例，改为断言不再提供卡片、宿主不挂载卡片、没有卡片时宿主句柄仍然绑定。
+- `scripts/validation/verify_volume_intro.py` 去掉点击卡片的 `replay` 阶段与相关断言，设置入口阶段改为断言三维「外观」页不再挂出本插件的卡片；经宿主会话发起的重播（组合验收、性能、交互取消）保留。
+- `docs/plans/README.md` 索引同步。
+
+验证：
+
+| 项目 | 结果 |
+|---|---|
+| 插件套件 `tests/plugins/voxel_swarm_intro` | 83 项通过 |
+| `tests.integration.test_volume_intro_flow`、`test_volume_transition_flow`、`tests.extensions.test_volume_intro_session`、`test_volume_intro` | 165 项通过 |
+| 分目录重跑 `core` / `exporting` / `extensions` / `plugins` / `processing` / `rendering` / `ui` / `updates` | 全部通过（`tests/support` 没有测试） |
+| 全量 `python -m unittest discover -s tests -t .` | 未完成：1470 项通过后进程在 `tests/integration/test_path_slice.py` 原生崩溃（退出码 0xC0000409），崩溃点在另一项在做的切片定位器代码 `bandscope/app/slice_locator_integration.py`（未跟踪，运行期间仍在被改写）；与本改动无关 |
+| `scripts/validation/verify_volume_intro.py`（真实窗口 + WSe₂） | 未执行 |
+| 插件包重新构建 | 未执行 |
+
+未改动：插件版本号（仍为 1.5.0）、清单能力集合、`api_version` 与 `requires_app`。
+
 ## 下一步
 
 1. 维护者做人工视觉复核（设置对话框、开关样式、两列布局）。

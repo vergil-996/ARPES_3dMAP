@@ -1127,6 +1127,10 @@ def _snapshot_from_entry(blend_path, entry, arrays_path, legacy):
         if arrays["display_color"].shape != shape + (3,):
             raise BlenderProjectError(f"条目 {entry.get('entry_id')} 的 display_color 形状不一致。")
     full_shape = tuple(int(value) for value in mapping.get("full_shape", shape))
+    from bandscope.core.drawing_ratio import legacy_full_spacing
+
+    entry_spacing = tuple(
+        float(value) for value in mapping.get("spacing", legacy_full_spacing(full_shape)))
     bounds = tuple(int(value) for value in mapping.get("data_bounds_inclusive", (
         0, shape[0] - 1, 0, shape[1] - 1, 0, shape[2] - 1,
     )))
@@ -1167,7 +1171,7 @@ def _snapshot_from_entry(blend_path, entry, arrays_path, legacy):
         restricted = has_restricted_normalization(original_style)
         display_style = resolved_display_style(
             original_style,
-            reference_distance=opacity_reference_distance(full_shape),
+            reference_distance=opacity_reference_distance(full_shape, entry_spacing),
             convert_opacity=points_supported,
         )
         if restricted and locked is not None:
@@ -1225,9 +1229,7 @@ def _snapshot_from_entry(blend_path, entry, arrays_path, legacy):
             "volume": volume,
             "data_bounds": bounds,
             "full_shape": full_shape,
-            "spacing": tuple(float(value) for value in mapping.get("spacing", tuple(
-                200.0 / (size - 1) if size > 1 else 1.0 for size in full_shape
-            ))),
+            "spacing": entry_spacing,
             "clip_render_bounds": clip,
             "include_zero": include_zero,
             "opacity_mode": opacity_mode,
@@ -1359,8 +1361,12 @@ def update_snapshot_display(snapshot, *, cmap_name, levels_params, locked_range,
     from bandscope.core.display_style import has_opacity_points
     from bandscope.processing.display_transfer import opacity_reference_distance
 
+    from bandscope.core.drawing_ratio import legacy_full_spacing
+
+    reference_shape = snapshot.payload.get("full_shape", snapshot.payload["volume"].shape)
     reference = opacity_reference_distance(
-        snapshot.payload.get("full_shape", snapshot.payload["volume"].shape)
+        reference_shape,
+        snapshot.payload.get("spacing") or legacy_full_spacing(reference_shape),
     )
     selected = resolved_display_style(
         selected, reference_distance=reference, convert_opacity=points_supported,

@@ -10,7 +10,7 @@ from vtkmodules.util.numpy_support import numpy_to_vtk
 
 import bandscope.ui.theme as theme
 from bandscope.core.display_style import resolved_render_quality
-from bandscope.extensions.volume_intro import RevealCursor, reveal_factor
+from bandscope.extensions.volume_intro import RevealCursor, glide_factor, reveal_factor
 from bandscope.processing import display_transfer
 from bandscope.rendering.color_mapping import LeveledColormap
 
@@ -262,6 +262,8 @@ class VolumeReveal:
         self._active = False
         #: 进度是否已经到 1（完整基线已经写回第二分量）。
         self._complete = False
+        #: 显示映射滑移（上一页 → 新页的逐体素显示数组插值）；不启用时为 None。
+        self._morph = None
 
     # ------------------------------------------------------------------ 生命周期
     def begin(self, hidden=None) -> np.ndarray:
@@ -302,28 +304,202 @@ class VolumeReveal:
         self._full = np.ascontiguousarray(base)
         self._base = np.ascontiguousarray(base[self._order])
         self._cursor = RevealCursor(self._arrival)
+        if self._morph is not None:
+            self._reset_morph_gate()
 
     def advance(self, progress: float) -> None:
-        """把进度推进到 ``progress``：只改写本帧进入淡入带的体素。"""
-        if not self._active or self._cursor is None:
+        """把进度推进到 ``progress``：只改写本帧进入淡入带的体素。
+
+        启用映射滑移时整块缓冲按「上一页 → 新页」插值重写，隐藏子集再按门控单独写；
+        退场方向没有到达场，滑移照常推进。
+        """
+        if not self._active:
+            return
+        if self._morph is None and self._cursor is None:
             return
         value = float(min(1.0, max(self._progress, float(progress))))
-        start, stop = self._cursor.advance(value, self.width)
-        if stop > start:
-            factor = reveal_factor(value, self._arrival[start:stop], self.width)
-            self._channel.buffer[self._order[start:stop], 1] = self._base[start:stop] * factor
-            self._touch()
+        if self._morph is not None:
+            self._write_morph(value)
+        else:
+            start, stop = self._cursor.advance(value, self.width)
+            if stop > start:
+                factor = reveal_factor(value, self._arrival[start:stop], self.width)
+                self._channel.buffer[self._order[start:stop], 1] = self._base[start:stop] * factor
+                self._touch()
         self._progress = value
         if value >= 1.0 and not self._complete:
             # 进度 1：把完整基线写回第二分量。参与揭示的体素此时已经等于基线，但
             # 基线不透明度低于可见阈值、没参与揭示的体素一直是 0；不写回的话，
             # 最后一帧会比正常画面少一层由这些低不透明度体素累积出来的薄雾。
             self._complete = True
-            if self._full is not None and self._full.size == self._channel.buffer.shape[0]:
+            if self._morph is not None:
+                # 滑移的终点：两个分量都等于新页的显示数组。
+                np.copyto(self._channel.buffer, self._morph["incoming"])
+                self._touch()
+            elif self._full is not None and self._full.size == self._channel.buffer.shape[0]:
                 self._channel.buffer[:, 1] = self._full
                 self._touch()
             else:
                 self._write_baseline()
+
+    # ------------------------------------------------------------------ 映射滑移
+    def set_morph(self, outgoing, incoming, *, window=(0.0, 1.0), outgoing_level_info=None,
+                  incoming_level_info=None, cmap=None) -> bool:
+        """启用显示映射滑移：逐帧把缓冲从上一页的显示数组插值到新页的显示数组。
+
+        两份数组都是 VTK 点序的 ``(N, 2)``（颜色坐标 + 最终 alpha）。进度 0 严格等于
+        ``outgoing``，进度 1 严格等于 ``incoming``；隐藏子集的 alpha 再乘到达门控，
+        尚未到达的体素始终为 0。形状对不上或含非有限值时返回 False（不启用）。
+        """
+        if not self._active or self._channel is None:
+            return False
+        size = int(self._channel.buffer.shape[0])
+        try:
+            source = np.ascontiguousarray(outgoing, dtype=np.float32).reshape(-1, 2)
+            target = np.ascontiguousarray(incoming, dtype=np.float32).reshape(-1, 2)
+        except (TypeError, ValueError):
+            return False
+        if source.shape[0] != size or target.shape[0] != size:
+            return False
+        if not (np.all(np.isfinite(source)) and np.all(np.isfinite(target))):
+            return False
+        self._morph = {
+            "outgoing": source,
+            "incoming": target,
+            "window": (float(window[0]), float(window[1])),
+            "gate": None,
+            "blend": 0.0,
+            "outgoing_level_info": dict(outgoing_level_info or {}),
+            "incoming_level_info": dict(incoming_level_info or {}),
+            "cmap": None if cmap is None else str(cmap),
+        }
+        self._reset_morph_gate()
+        self._install_display_transfer()
+        self._write_morph(self._progress)
+        return True
+
+    def _reset_morph_gate(self) -> None:
+        """整块门控数组：非隐藏体素为 1，隐藏子集从 0 起按到达时间淡入。
+
+        门控按体素下标整块存放，每帧只把本帧进入淡入带的体素写进去，再对第二分量做
+        一次整块乘法。逐帧对隐藏子集做 gather / scatter 在 450 万体素上要 60 ms 左右，
+        整块乘法只要 3 ms。
+        """
+        morph = self._morph
+        if morph is None or self._channel is None:
+            return
+        order = self._order
+        if order is None or not order.size:
+            morph["gate"] = None
+            return
+        gate = np.ones(int(self._channel.buffer.shape[0]), dtype=np.float32)
+        gate[order] = 0.0
+        morph["gate"] = gate
+
+    @property
+    def morph_active(self) -> bool:
+        """是否启用了显示映射滑移。"""
+        return self._morph is not None
+
+    def morph_blend(self) -> float:
+        """当前滑移因子（0 = 上一页的画面，1 = 新页的画面）。"""
+        return 0.0 if self._morph is None else float(self._morph["blend"])
+
+    def _write_morph(self, value: float) -> None:
+        """按进度 ``value`` 重写整块缓冲：``outgoing + (incoming - outgoing) * g``。"""
+        morph = self._morph
+        buffer = self._channel.buffer
+        factor = glide_factor(value, morph["window"])
+        morph["blend"] = factor
+        # 三次原地整块运算直接落在通道缓冲上，不再额外留一份临时数组。
+        np.subtract(morph["incoming"], morph["outgoing"], out=buffer)
+        np.multiply(buffer, np.float32(factor), out=buffer)
+        np.add(buffer, morph["outgoing"], out=buffer)
+        gate = morph["gate"]
+        order = self._order
+        if gate is not None and order is not None and order.size:
+            if gate.size != int(buffer.shape[0]):
+                self._reset_morph_gate()
+                gate = morph["gate"]
+            start, stop = self._cursor.advance(value, self.width)
+            if stop > start:
+                gate[order[start:stop]] = reveal_factor(value, self._arrival[start:stop], self.width)
+            # 隐藏子集：整块乘上门控，尚未到达的体素严格为 0。
+            np.multiply(buffer[:, 1], gate, out=buffer[:, 1])
+        self._touch()
+        self._update_morph_colorbar(factor)
+
+    def _install_display_transfer(self) -> None:
+        """滑移期间把 mapper 切到显示空间：``[0, 1]`` 上的纯调色板 + 恒等不透明度。
+
+        component 0 已经是颜色坐标（带过 Gamma 与色带区间），不能再按强度范围查一次表。
+        """
+        morph = self._morph or {}
+        style = getattr(self.session, "_last_style", None)
+        cmap = morph.get("cmap") or (style[2] if style else "magma")
+        palette = colormaps.get_cmap(cmap)
+        samples = np.linspace(0.0, 1.0, 256)
+        colors = palette(samples, bytes=True).astype(np.float64) / 255.0
+        function = vtk.vtkColorTransferFunction()
+        for position, rgba in zip(samples, colors):
+            function.AddRGBPoint(float(position), float(rgba[0]), float(rgba[1]), float(rgba[2]))
+        prop = self._volume.GetProperty()
+        try:
+            # 查色表操作会重建体属性的不透明度折线，必须放在设恒等映射之前。
+            self._volume.mapper.lookup_table.apply_cmap(palette, n_values=256)
+            self._volume.mapper.scalar_range = (0.0, 1.0)
+            self._volume.mapper.lookup_table.scalar_range = (0.0, 1.0)
+        except Exception:
+            pass
+        prop.SetColor(function)
+        prop.SetScalarOpacity(identity_opacity_function())
+        prop.SetIndependentComponents(False)
+
+    def _update_morph_colorbar(self, factor: float) -> None:
+        """色带刻度跟着滑移走：黑 / 灰 / 白强度值按因子插值。"""
+        morph = self._morph or {}
+        source = morph.get("outgoing_level_info") or {}
+        target = morph.get("incoming_level_info") or {}
+        if not source or not target:
+            return
+        info = dict(target)
+        for key in ("black_value", "gray_value", "white_value", "data_min", "data_max"):
+            if key in source and key in target:
+                info[key] = float(source[key]) + (float(target[key]) - float(source[key])) * float(factor)
+        cmap = morph.get("cmap") or "magma"
+        try:
+            plotter = self.session.plotter
+            scalar_bar = plotter.scalar_bars[VisualEngine.COLORBAR_TITLE]
+            scalar_bar.SetLookupTable(VisualEngine._3d_colorbar_lut(cmap, info))
+            VisualEngine._apply_3d_colorbar_ticks(plotter, info, normalized=True)
+        except Exception:
+            pass
+
+    def _rebase_morph(self) -> None:
+        """会话基线在滑移期间变了：以当前画面为新起点，重新取新页显示数组并继续滑移。"""
+        morph = self._morph
+        try:
+            incoming = self.session.export_display_arrays()
+        except Exception:
+            incoming = None
+        if incoming is None:
+            return
+        target = np.ascontiguousarray(incoming, dtype=np.float32).reshape(-1, 2)
+        if target.shape[0] != self._channel.buffer.shape[0]:
+            return
+        # 新起点是「未乘门控的当前画面」：隐藏子集随后再乘一次门控，画面保持连续。
+        source = morph["outgoing"]
+        blend = np.float32(morph["blend"])
+        morph["outgoing"] = np.ascontiguousarray(
+            source + (morph["incoming"] - source) * blend, dtype=np.float32
+        )
+        morph["incoming"] = target
+        now = float(self._progress)
+        _low, high = morph["window"]
+        morph["window"] = (now, high if now < high else 1.0)
+        morph["incoming_level_info"] = dict(getattr(self.session, "level_info", None) or {})
+        self._install_display_transfer()
+        self._write_morph(now)
 
     def finish(self) -> None:
         """恢复基线并把通道还原成入场前的样子；场景已重建时什么都不做。"""
@@ -353,6 +529,7 @@ class VolumeReveal:
             self._active = False
             if getattr(session, "_reveal", None) is self:
                 session._reveal = None
+            self._morph = None
             self._channel = None
             self._order = None
             self._arrival = None
@@ -438,6 +615,8 @@ class VolumeReveal:
         prop.SetIndependentComponents(False)
         prop.SetScalarOpacity(identity_opacity_function())
         self._volume.mapper.dataset = self._channel.grid_alpha
+        if self._morph is not None:
+            self._install_display_transfer()
         self._volume.mapper.Modified()
 
     def _touch(self) -> None:
@@ -489,6 +668,9 @@ class VolumeReveal:
         之后才变得可见的体素仍然不可见，结束时随通道一起恢复。
         """
         if self._channel is None:
+            return
+        if self._morph is not None:
+            self._rebase_morph()
             return
         self._write_baseline()
         self._full = self._channel.buffer[:, 1].copy()
@@ -1097,11 +1279,26 @@ class VisualEngine:
     DEFAULT_3D_AXIS_TITLES = ("Kx", "Ky", "E (eV)")
 
     @staticmethod
-    def render_axes(plotter, data_shape, coords, axis_titles=None):
-        """重画 3D 坐标轴与刻度；``axis_titles`` 为 X/Y/E 三条轴名。
+    def render_axes(plotter, data_shape, coords, axis_titles=None, spacing=None,
+                    full_shape=None):
+        """重画 3D 坐标轴与刻度；axis_titles 为 X/Y/E 三条轴名。
 
-        传 None 时沿用既有默认文字，保持旧调用与既有截图不变。
+        传 None 时沿用既有默认文字，保持旧调用与既有截图不变。spacing 与
+        full_shape 给出实际世界盒（绘制比例），坐标轴盒必须与数据体贴合；缺省时
+        退回历史「每轴 200 单位」。
         """
+        from bandscope.core.drawing_ratio import (
+            legacy_full_spacing,
+            world_lengths_from_spacing,
+        )
+
+        box_shape = tuple(int(size) for size in (full_shape or data_shape))
+        box_spacing = (
+            tuple(float(value) for value in spacing)
+            if spacing is not None
+            else legacy_full_spacing(box_shape)
+        )
+        box_lengths = world_lengths_from_spacing(box_shape, box_spacing)
         titles = list(VisualEngine.DEFAULT_3D_AXIS_TITLES)
         if axis_titles is not None:
             titles = [str(title or "") for title in axis_titles][:3] + [""] * 3
@@ -1119,7 +1316,9 @@ class VisualEngine:
             else:
                 ax_color = theme.TEXT_2
 
-            actor = plotter.show_bounds(bounds=[0, 200, 0, 200, 0, 200], grid='back', location='outer', ticks='both',
+            actor = plotter.show_bounds(
+                bounds=[0.0, box_lengths[0], 0.0, box_lengths[1], 0.0, box_lengths[2]],
+                grid='back', location='outer', ticks='both',
                 axes_ranges=[float(np.min(xp)), float(np.max(xp)), float(np.min(yp)), float(np.max(yp)),
                     float(np.min(zp)), float(np.max(zp))], font_size=10, color=ax_color, fmt="%.2f", xtitle=titles[0],
                 ytitle=titles[1], ztitle=titles[2], render=False)
@@ -1186,18 +1385,6 @@ class VisualEngine:
         return tuple(str(axis_titles.get(axis_key) or "") for axis_key in ("x", "y"))
 
     @staticmethod
-    def _2d_uses_equal_aspect(slice_info):
-        """沿能量轴切片/积分得到的图像，两轴同为动量，按物理坐标等比显示。
-
-        kx–ky 面上单位相同，1:1 才是真形：动量空间的圆保持为圆。含能量轴的
-        图像横纵单位不同，等比没有物理意义，继续铺满画布。
-        """
-        try:
-            return int(slice_info.get("axis", -1)) == 2
-        except (TypeError, ValueError):
-            return False
-
-    @staticmethod
     def render_2d_slice(
         ax,
         canvas,
@@ -1212,14 +1399,19 @@ class VisualEngine:
         axis_titles=None,
         axis_title_positions=None,
         display_fields=None,
+        aspect=None,
     ):
-        """画 2D 图像；``axis_titles`` 是 ``{"x": ..., "y": ...}`` 轴标题。
+        """画 2D 图像；axis_titles 是 {"x": ..., "y": ...} 轴标题。
 
-        标题为空串表示隐藏该轴；``axis_title_positions`` 给的是相对绘图区坐标
-        （用户拖过的位置），缺省时恢复 matplotlib 的自动排布。``axis_titles``
-        为 None 表示这次渲染不管理轴标题（标签按重建路径的 ``ax.clear()`` 走）。
-        标题属于画面的一部分却不落在 ``ax.bbox`` 内，因此它进了渲染签名：
+        标题为空串表示隐藏该轴；axis_title_positions 给的是相对绘图区坐标
+        （用户拖过的位置），缺省时恢复 matplotlib 的自动排布。axis_titles
+        为 None 表示这次渲染不管理轴标题（标签按重建路径的 ax.clear() 走）。
+        标题属于画面的一部分却不落在 ax.bbox 内，因此它进了渲染签名：
         文字一变就让快速刷新的底图作废。
+
+        aspect 是绘制比例给出的数值宽高比（纵轴每数据单位的显示长度 ÷ 横轴每
+        数据单位的显示长度）；None 表示铺满画布。比例同样进渲染签名，否则改了
+        比例还会从旧底图里 blit 出过期的版式。
         """
         try:
             VisualEngine._ensure_2d_preview_cache(ax, canvas)
@@ -1284,12 +1476,14 @@ class VisualEngine:
 
             # 轴标题属于画面的一部分，但不是 ax.bbox 内的像素：标题一变就必须
             # 走整帧重绘，否则快速刷新会从旧底图里 blit 出过期的标签。
+            resolved_aspect = None if aspect is None else float(aspect)
             render_signature = (
                 slice_info.get("mode", "slice"),
                 int(idx),
                 tuple(img.shape),
                 VisualEngine._2d_title_signature(axis_titles),
                 display_fields is not None,
+                resolved_aspect,
             )
             image = getattr(ax, "_arpes_image", None)
             can_update = (
@@ -1368,14 +1562,6 @@ class VisualEngine:
             ax.set_xlim(ext[0], ext[1])
             ax.set_ylim(ext[2], ext[3])
 
-            # 图像比例只能由数据决定，不能跟随窗口宽高比：等比时 matplotlib 在
-            # 每次绘制时把画幅收进给定的位置并按需留白，窗口缩放不需要重新布局，
-            # 图像也永远不会被拉扁。
-            if VisualEngine._2d_uses_equal_aspect(slice_info):
-                ax.set_aspect("equal", adjustable="box", anchor="C")
-            else:
-                ax.set_aspect("auto")
-
             ax.set_title(title, color=theme.TEXT_1)
 
             # 额外加固：强制坐标轴刻度显示
@@ -1397,6 +1583,15 @@ class VisualEngine:
             elif hasattr(ax, "_arpes_enhancement_facecolor"):
                 ax.set_facecolor(ax._arpes_enhancement_facecolor)
                 del ax._arpes_enhancement_facecolor
+
+            # 图像比例由绘制比例决定，不能跟随窗口宽高比：固定比例时 matplotlib
+            # 在每次绘制时把画幅收进给定的位置并按需留白，窗口缩放不需要重新布局，
+            # 图像也永远不会被拉扁。放在增强图层之后设置，区域层新建时带上的
+            # aspect 不会覆盖它。
+            if resolved_aspect is None:
+                ax.set_aspect("auto")
+            else:
+                ax.set_aspect(resolved_aspect, adjustable="box", anchor="C")
             canvas.draw_idle()
 
         except Exception as e:
@@ -1424,6 +1619,7 @@ class VolumeRenderSession:
         self._axes_signature = None
         self._axes_state = None
         self._domain_signature = None
+        self._spacing = None
         self.opacity_multiplier = None
         self.alpha_channel = None
         self.display_channel = None
@@ -1493,6 +1689,7 @@ class VolumeRenderSession:
         self._axes_signature = None
         self._axes_state = None
         self._domain_signature = None
+        self._spacing = None
         self.alpha_channel = None
         self.display_channel = None
         self.finite_flat = None
@@ -1500,6 +1697,35 @@ class VolumeRenderSession:
         self._reveal = None
         if render:
             self.plotter.render()
+
+    def export_display_arrays(self):
+        """当前画面的逐体素显示数组：VTK 点序的 ``(N, 2)``（颜色坐标 + 最终 alpha）。
+
+        显示路径（局部增强 / 独立不透明度）直接拷贝显示通道；plain 路径按当前
+        ``level_info`` 与不透明度模式物化成同一套「颜色坐标 + alpha」，并乘上插件
+        倍率。拿不到时返回 None。映射滑移用它取「上一页」与「新页」两侧的数组。
+        """
+        if not self.active or self.level_data is None or not self.level_info:
+            return None
+        size = int(np.asarray(self.level_data).size)
+        channel = self.display_channel
+        if channel is not None and channel.buffer.shape[0] == size:
+            return np.array(channel.buffer, dtype=np.float32, copy=True)
+        try:
+            color, alpha = display_transfer.channels(
+                self.level_data, self.level_info, self.opac_mode
+            )
+        except Exception as exc:
+            print(f"Display arrays unavailable: {exc}")
+            return None
+        opacity = np.asarray(alpha, dtype=np.float32)
+        if self.opacity_multiplier is not None:
+            gain = np.asarray(self.opacity_multiplier, dtype=np.float32)
+            opacity = np.clip(opacity * gain[None, None, :], 0.0, 1.0)
+        result = np.empty((size, 2), dtype=np.float32)
+        result[:, 0] = np.asarray(color, dtype=np.float32).ravel(order="F")
+        result[:, 1] = opacity.ravel(order="F")
+        return result
 
     def set_opacity_multiplier(self, multiplier, energy_length):
         """设置能量方向的一维透明度倍率；None 表示回到原有单分量渲染。"""
@@ -1608,6 +1834,7 @@ class VolumeRenderSession:
         force_data=False,
         data_bounds=None,
         full_shape=None,
+        spacing=None,
         include_zero=False,
         opacity_multiplier=None,
         axis_titles=None,
@@ -1634,6 +1861,13 @@ class VolumeRenderSession:
 
         token = self._array_token(source)
         normalized_full_shape = tuple(int(size) for size in (full_shape or source.shape))
+        from bandscope.core.drawing_ratio import legacy_full_spacing
+
+        normalized_spacing = (
+            tuple(float(value) for value in spacing)
+            if spacing is not None
+            else legacy_full_spacing(normalized_full_shape)
+        )
         normalized_bounds = (
             tuple(int(value) for value in data_bounds)
             if data_bounds is not None
@@ -1674,6 +1908,7 @@ class VolumeRenderSession:
             not self.active
             or self.shape != tuple(source.shape)
             or self._domain_signature != domain_signature
+            or self._spacing != normalized_spacing
             or self.has_mask != has_mask
         ):
             self._build_scene(
@@ -1683,6 +1918,7 @@ class VolumeRenderSession:
                 cmap,
                 data_bounds=normalized_bounds,
                 full_shape=normalized_full_shape,
+                spacing=normalized_spacing,
                 include_zero=bool(include_zero),
                 masked=has_mask,
             )
@@ -1785,15 +2021,14 @@ class VolumeRenderSession:
         *,
         data_bounds,
         full_shape,
+        spacing,
         include_zero=False,
         masked=False,
     ):
         self.clear(render=False)
         shape = tuple(int(size) for size in data.shape)
-        spacing = tuple(
-            200.0 / (int(full_shape[axis]) - 1) if int(full_shape[axis]) > 1 else 1.0
-            for axis in range(3)
-        )
+        spacing = tuple(float(value) for value in spacing)
+        self._spacing = spacing
         # Preserve absolute full-domain voxel indices in VTK itself.  Moving
         # ImageData.origin for every ROI leaves the compact texture zero-based
         # and has produced stale texture/transform behaviour on some integrated
@@ -1922,7 +2157,7 @@ class VolumeRenderSession:
 
         prop = self.volume.GetProperty()
         if self._domain_signature is not None:
-            distance = display_transfer.volume_unit_distance(self.shape, self._domain_signature[0])
+            distance = display_transfer.volume_unit_distance(self.shape, self._spacing)
             if distance > 0.0:
                 prop.SetScalarOpacityUnitDistance(distance)
         prop.SetColor(color_function)
@@ -1995,6 +2230,9 @@ class VolumeRenderSession:
 
     def _update_axes(self, show_axes, coords, axis_titles=None):
         self._axes_state = bool(show_axes), coords, axis_titles
+        box_spacing = getattr(self, "_spacing", None)
+        domain = getattr(self, "_domain_signature", None)
+        box_full_shape = domain[0] if domain is not None else None
         coord_signature = None
         if show_axes and coords:
             pieces = []
@@ -2012,12 +2250,16 @@ class VolumeRenderSession:
             if axis_titles is None
             else tuple(str(title or "") for title in axis_titles)
         )
-        signature = bool(show_axes), coord_signature, title_signature
+        signature = (
+            bool(show_axes), coord_signature, title_signature,
+            box_spacing, box_full_shape,
+        )
         if signature == self._axes_signature:
             return
         if show_axes and coords:
             VisualEngine.render_axes(
-                self.plotter, self.grid.dimensions, coords, axis_titles=axis_titles
+                self.plotter, self.grid.dimensions, coords, axis_titles=axis_titles,
+                spacing=box_spacing, full_shape=box_full_shape,
             )
         else:
             self.plotter.remove_bounds_axes()

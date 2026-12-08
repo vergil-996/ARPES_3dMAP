@@ -186,6 +186,7 @@ class Render2DAxisTitleTests(unittest.TestCase):
             (0, 50, 100),
             COORDS,
             axis_titles={"x": "kx", "y": "ky"},
+            aspect=1.0,
         )
         canvas.draw()
         self.assertEqual(float(axes.get_aspect()), 1.0)

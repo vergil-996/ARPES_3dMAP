@@ -772,7 +772,16 @@ def missing_samples_mask(full_context, reduced_context):
     if tuple(stop[axis] - start[axis] for axis in range(3)) != reduced.shape:
         return None
     present = np.zeros(full.shape, dtype=bool)
-    present[start[0]:stop[0], start[1]:stop[1], start[2]:stop[2]] = np.isfinite(reduced)
+    block = np.isfinite(reduced)
+    # 旋转裁剪在包围盒内把选区外填成 0：只看有限性会把这些体素当成「仍然存在」，
+    # 它们既不会飞出也不会飞回。带有效掩码时按「有限且有效」判定存在性。
+    getter = getattr(reduced_context, "get", None)
+    valid = getter("spatial_valid_mask") if callable(getter) else None
+    if valid is not None:
+        valid = np.asarray(valid, dtype=bool)
+        if valid.shape == block.shape:
+            block = block & valid
+    present[start[0]:stop[0], start[1]:stop[1], start[2]:stop[2]] = block
     return np.isfinite(full) & ~present
 
 

@@ -25,7 +25,7 @@ class ViewRecipeDisplaySchemaTests(unittest.TestCase):
 
     def test_schema_1_is_validated_then_migrated_to_current_schema(self):
         migrated = ViewRecipeDocument(self.document).validate().data
-        self.assertEqual(migrated["schema_version"], 6)
+        self.assertEqual(migrated["schema_version"], 7)
         self.assertEqual(migrated["pages"][0]["params"][STATE_KEY]["background"]["display_mode"], "independent")
         self.assertEqual(
             migrated["pages"][0]["params"][STATE_KEY]["background"]["opacity"]["interpolation"],
@@ -76,7 +76,7 @@ class ViewRecipeDisplaySchemaTests(unittest.TestCase):
             ViewRecipeDocument(tampered).validate()
 
         migrated = ViewRecipeDocument(document).validate().data
-        self.assertEqual(migrated["schema_version"], 6)
+        self.assertEqual(migrated["schema_version"], 7)
         restored_state = migrated["pages"][0]["params"][STATE_KEY]
         self.assertEqual(restored_state["background"]["normalization"], {"mode": "full"})
         self.assertEqual(restored_state["background"]["display_mode"], "independent")
@@ -106,7 +106,7 @@ class ViewRecipeDisplaySchemaTests(unittest.TestCase):
 
         migrated = ViewRecipeDocument(document).validate().data
         opacity = migrated["pages"][0]["params"][STATE_KEY]["background"]["opacity"]
-        self.assertEqual(migrated["schema_version"], 6)
+        self.assertEqual(migrated["schema_version"], 7)
         self.assertEqual(opacity["interpolation"], "linear")
         self.assertEqual(opacity["points"], [
             [0.0, 0.1], [0.4, 0.1], [0.4, 0.8], [1.0, 0.8],
@@ -135,7 +135,7 @@ class ViewRecipeDisplaySchemaTests(unittest.TestCase):
 
         restored = ViewRecipeDocument.load(path).data
         opacity = restored["pages"][0]["params"][STATE_KEY]["background"]["opacity"]
-        self.assertEqual(restored["schema_version"], 6)
+        self.assertEqual(restored["schema_version"], 7)
         self.assertEqual(opacity["interpolation"], "smooth")
         self.assertEqual(opacity["points"], [list(point) for point in points])
         self.assertEqual(opacity["segments"], segments)

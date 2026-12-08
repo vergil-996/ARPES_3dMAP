@@ -38,7 +38,7 @@ class TimePreviewTests(unittest.TestCase):
             context.update(data_bounds=(0, 136, 0, 138, 0, 132), full_shape=self.data.shape)
         analyzer.left_workspace = SimpleNamespace(current_spec=lambda: spec)
         analyzer.core = SimpleNamespace(raw_data=self.data, coords=coords,
-                                        logical_to_render_bounds=lambda bounds, shape: tuple(bounds))
+                                        logical_to_render_bounds=lambda bounds, shape, **_kw: tuple(bounds))
         analyzer.current_render_context = None
         analyzer.left_display_stack = Mock()
         analyzer.ax_2d = Mock()
@@ -280,7 +280,13 @@ class XYSlowPreviewTests(unittest.TestCase):
         window = self.window
         canvas = window.canvas_2d
         self.assertTrue(window.path_slice_controller.can_use_source(self.spec))
-        self.assertEqual(float(window.ax_2d.get_aspect()), 1.0)
+        # 二维比例由绘制比例给出；这里只要求图像按比例留白（不是 auto）。
+        from bandscope.core import drawing_ratio as ratio_model
+
+        expected_aspect = ratio_model.slice_aspect(
+            2, window.core.coords, window._drawing_lengths()
+        )
+        self.assertAlmostEqual(float(window.ax_2d.get_aspect()), expected_aspect)
         blit_frames = []
         draw_events = []
         original_blit = canvas.blit

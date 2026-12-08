@@ -150,14 +150,15 @@ class RotationDialPanel(QFrame):
     angle_presented = pyqtSignal(float)
     closed = pyqtSignal()
 
+    #: 面板圆角半径。
+    CORNER_RADIUS = 8
+
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setObjectName("rotation_dial_panel")
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(
-            f"QFrame#rotation_dial_panel {{ background-color: {theme.BG_2};"
-            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 8px; }}"
-        )
+        # 顶层透明浮窗：圆角背景由 paintEvent 抗锯齿绘制，四角不留原生方角杂点。
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self._editor_dirty = False
         self._suppress_commit = False
 
@@ -197,6 +198,14 @@ class RotationDialPanel(QFrame):
         self.edit_rotation.editingFinished.connect(self._on_editing_finished)
         self.zero_button.clicked.connect(self.zero_angle)
         self.adjustSize()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(theme.BORDER_HEX), 1))
+        painter.setBrush(QColor(theme.BG_2))
+        painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
 
     def current_angle(self):
         try:

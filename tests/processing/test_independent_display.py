@@ -116,13 +116,16 @@ class IndependentDisplayTests(unittest.TestCase):
         self.assertGreater(float(alpha[6]), 0.0)
 
     def test_reference_distance_is_derived_from_the_full_display_grid(self):
+        from bandscope.core.drawing_ratio import legacy_full_spacing
         from bandscope.processing.display_transfer import volume_unit_distance
 
         full = (100, 80, 40)
-        self.assertEqual(opacity_reference_distance(full), volume_unit_distance(full, full))
-        self.assertEqual(opacity_reference_distance(full),
-                         opacity_reference_distance((100, 80, 40, 25)))
-        self.assertGreater(opacity_reference_distance(full), 0.0)
+        spacing = legacy_full_spacing(full)
+        self.assertEqual(opacity_reference_distance(full, spacing),
+                         volume_unit_distance(full, spacing))
+        self.assertEqual(opacity_reference_distance(full, spacing),
+                         opacity_reference_distance((100, 80, 40, 25), spacing))
+        self.assertGreater(opacity_reference_distance(full, spacing), 0.0)
         alpha = np.array([0.0, 0.25, 0.5, 1.0])
         rebased = rebase_opacity(alpha, 1.0, 2.0)
         np.testing.assert_allclose(rebased[:-1], 1.0 - (1.0 - alpha[:-1]) ** 2.0, rtol=1e-12)

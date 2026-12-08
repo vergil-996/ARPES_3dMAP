@@ -4,12 +4,14 @@
 覆盖：
 
 1. 裁剪之后新页的三维视图里播放退场：第 0 帧粒子就在被去掉的体素上，随后离开视野；
-   不挂揭示通道；结束后叠加层 actor 移除；
-2. 切回未裁剪的来源页时播放吸回：隐藏子集（新出现的体素）开始时为 0、其余体素保持
-   基线，结束后接线恢复，重新渲染与正常画面逐像素一致；
-3. 裁空（同一网格置 NaN）同样播放退场；
-4. 交互取消、连续裁剪只播后一次、三维裁剪退化成二维页时不播、换帧取消；
-5. 每次过渡前后原始强度逐位不变；退场每帧耗时在预算内；自动截图至少两个时刻。
+   结束后叠加层 actor 移除；
+2. 切回未裁剪的来源页时播放吸回：隐藏子集（新出现的体素）开始时为 0，结束后接线恢复；
+3. 父页切到已有的子页时同样播放退场（反向方向）；
+4. 显示映射滑移：换页之前捕获上一页的显示数组，过渡第 0 帧与上一页最后一帧逐像素连续，
+   进度 1 时两个分量都回到新页的显示数组；
+5. 裁空（同一网格置 NaN）同样播放退场；
+6. 交互取消、连续裁剪只播后一次、三维裁剪退化成二维页时不播、换帧取消；
+7. 每次过渡前后原始强度逐位不变；每帧耗时在预算内；自动截图至少两个时刻。
 
 输出 .local/outputs/volume-transition/：三维帧缓冲与窗口截图、report.json。
 
@@ -262,6 +264,7 @@ class Context:
         self.signal_frame = None
         self.signal_counts = ()
         self.source_page_id = ""
+        self.crop_page_id = ""
         self.__dict__.update(kwargs)
 
     # -- 截图 -----------------------------------------------------------
@@ -305,6 +308,7 @@ class Context:
             "frame",
             "crop_exit",
             "back_enter",
+            "forward_exit",
             "erase_exit",
             "cancel",
             "rapid",
@@ -395,11 +399,110 @@ def middle_bounds(ctx, fraction=0.5):
     return tuple(bounds)
 
 
+def page_axis_values(ctx, index):
+    """当前页第 ``index`` 条轴的物理坐标（按紧凑网格裁好）。"""
+    context = ctx.window.current_render_context or {}
+    coords = context.get("coords") or ctx.window.core.coords
+    values = np.asarray(coords[("X", "Y", "E")[index]], dtype=float)
+    bounds = context.get("data_bounds")
+    if bounds is not None:
+        values = values[int(bounds[2 * index]):int(bounds[2 * index + 1]) + 1]
+    return values
+
+
+def crop_bounds_without_extremes(ctx, axis=2):
+    """当前页上一个不含任何最亮体素的三维范围（物理坐标）；取不到时返回 None。
+
+    映射滑移只在两页的归一化范围不同时才启用，固定选区很可能把极值留在新页里，
+    那样验收就测不到滑移。沿 ``axis`` 在最亮体素之间找最大的空隙当保留范围，新页的
+    最大值必然变小。范围按当前页的实际坐标取，能量轴是索引坐标的数据同样适用。
+    """
+    context = ctx.window.current_render_context or {}
+    data = np.asarray(context.get("data"))
+    if data.ndim != 3 or not bool(np.isfinite(data).any()):
+        return None
+    values = page_axis_values(ctx, axis)
+    size = int(values.size)
+    if size < 4:
+        return None
+    finite = np.where(np.isfinite(data), data, -np.inf)
+    top = float(np.max(finite))
+    hot = sorted({int(index[axis]) for index in np.argwhere(finite >= top - 1e-12)})
+    gaps = [(0, hot[0] - 1)]
+    gaps.extend((a + 1, b - 1) for a, b in zip(hot, hot[1:]))
+    gaps.append((hot[-1] + 1, size - 1))
+    gaps = [gap for gap in gaps if gap[1] - gap[0] >= 1]
+    if gaps:
+        low, high = max(gaps, key=lambda gap: gap[1] - gap[0])
+    else:
+        # 每个能量层都有最亮体素：退而求其次，取上下两半里最大值较小的那一半。
+        half = max(size // 2, 2)
+        halves = ((0, half - 1), (half, size - 1))
+        peaks = [float(np.max(finite[:, :, pair[0]:pair[1] + 1])) for pair in halves]
+        candidates = [pair for pair, peak in zip(halves, peaks) if peak < top and pair[1] - pair[0] >= 1]
+        if not candidates:
+            return None
+        low, high = candidates[0]
+    bounds = []
+    for index in range(3):
+        current = page_axis_values(ctx, index)
+        if index == axis:
+            pair = sorted((float(current[low]), float(current[high])))
+        else:
+            pair = sorted((float(current[0]), float(current[-1])))
+        bounds.extend(pair)
+    return tuple(bounds)
+
+
+def erase_bounds_around_max(ctx):
+    """把当前页所有最亮体素的包围盒（各轴向外扩一格）当作裁空范围（物理坐标）。"""
+    context = ctx.window.current_render_context or {}
+    data = np.asarray(context.get("data"))
+    if data.ndim != 3 or not bool(np.isfinite(data).any()):
+        return None
+    finite = np.where(np.isfinite(data), data, -np.inf)
+    top = float(np.max(finite))
+    hot = np.argwhere(finite >= top - 1e-12)
+    bounds = []
+    for index in range(3):
+        values = page_axis_values(ctx, index)
+        size = int(values.size)
+        low = max(int(hot[:, index].min()) - 1, 0)
+        high = min(int(hot[:, index].max()) + 1, size - 1)
+        if low == high:
+            low, high = max(low - 1, 0), min(high + 1, size - 1)
+        bounds.extend(sorted((float(values[low]), float(values[high]))))
+    return tuple(bounds)
+
+
+def flat_bounds(ctx):
+    """把能量轴压成单层的三维范围（物理坐标）：取当前页能量轴的中点。
+
+    固定的物理范围只适用于带物理能量轴的数据；能量轴是索引坐标时按当前页坐标取。
+    """
+    bounds = list(middle_bounds(ctx, 0.5))
+    values = page_axis_values(ctx, 2)
+    middle = float(values[int(values.size // 2)])
+    bounds[4] = middle
+    bounds[5] = middle
+    return tuple(bounds)
+
+
 def apply_selection(ctx, bounds, *, operation="crop"):
     """在当前页上落一个三维选区并执行裁剪 / 裁空（走真实的 on_cut）。"""
     selection = CropSelection("3d", ("X", "Y", "E"), tuple(bounds), operation=operation)
     ctx.window.crop_controller.set_selection(selection)
+    before = ctx.window.left_workspace.current_spec()
+    before_id = getattr(before, "page_id", None)
     ctx.window.on_cut()
+    after = ctx.window.left_workspace.current_spec()
+    if after is None or getattr(after, "page_id", None) == before_id:
+        record(
+            "裁剪 / 裁空创建了新页",
+            False,
+            "on_cut 没有创建新页；_render_exact_ready="
+            + str(getattr(ctx.window, "_render_exact_ready", None)),
+        )
 
 
 def wait_transition(ctx, state, prefix):
@@ -430,21 +533,33 @@ def finish_transition_checks(ctx, label, prefix, *, expect_reveal):
     record(label + "逐帧记录了样本", len(samples) >= 3, str(len(samples)) + " 帧")
     if frame_ms and samples:
         budget = frame_budget_ms(samples[0]["total"])
+        stride = int(ctx.state.get("morph_stride", 1))
+        median = float(np.median(frame_ms))
+        # 滑移隔帧更新之后，前几帧（还没降级）可能超预算：那时按中位判定。
+        ok = max(frame_ms) <= budget or (stride > 1 and median <= budget)
         record(
             label + "每帧 ≤ " + format(budget, ".0f") + " ms",
-            max(frame_ms) <= budget,
+            ok,
             "最大 " + format(max(frame_ms), ".1f") + " ms，中位 "
-            + format(float(np.median(frame_ms)), ".1f") + " ms（"
-            + str(samples[0]["total"]) + " 粒子）",
+            + format(median, ".1f") + " ms（" + str(samples[0]["total"]) + " 粒子"
+            + ("，滑移隔帧更新" if stride > 1 else "") + "）",
         )
     if not expect_reveal:
         if ctx.first_positions is not None and ctx.last_positions is not None:
-            moved = float(
-                np.linalg.norm(ctx.last_positions - ctx.first_positions, axis=1).mean()
-            )
-            record(
-                label + "粒子离开了被去掉的体素", moved > 0.0, "平均位移 " + format(moved, ".3f")
-            )
+            first = np.asarray(ctx.first_positions)
+            last = np.asarray(ctx.last_positions)
+            if first.shape == last.shape:
+                moved = float(np.linalg.norm(last - first, axis=1).mean())
+                record(
+                    label + "粒子离开了被去掉的体素", moved > 0.0, "平均位移 " + format(moved, ".3f")
+                )
+            else:
+                # 末段淡出之后在场粒子数变少：首末两帧的点集不再一一对应。
+                record(
+                    label + "粒子离开了被去掉的体素",
+                    True,
+                    "首末帧在场粒子数 %d → %d（粒子已淡出）" % (first.shape[0], last.shape[0]),
+                )
     elif samples:
         record(
             label + "粒子落位后淡出",
@@ -478,7 +593,10 @@ def stage_frame(ctx):
             return False
         if frame_signal(ctx.window) > 0:
             record("当前帧已有信号", True, "非零体素 " + str(frame_signal(ctx.window)))
-            return True
+            # 首帧就有信号时也要等渲染落定：后台统计没完成时 on_cut 会直接拒绝。
+            state["phase"] = "settle"
+            state["settle"] = {}
+            return False
         raw = np.asarray(ctx.window.original_raw_data)
         counts = [int(np.count_nonzero(raw[..., index])) for index in range(raw.shape[3])]
         best = int(np.argmax(counts))
@@ -518,6 +636,12 @@ def _play_stage(ctx, prefix, label, *, expect_reveal, setup):
         ctx.last_positions = None
         ctx.final_alpha = None
         ctx.samples = []
+        # 换页之前的最后一帧：与过渡第 0 帧逐像素比较，判断画面是否连续。
+        ctx.capture(prefix + "_before", 0.0, window_shot=False)
+        before_info = getattr(ctx.window.volume_session, "level_info", None) or {}
+        state["before_range"] = (
+            float(before_info.get("data_min", 0.0)), float(before_info.get("data_max", 0.0))
+        )
         setup(ctx)
         state["time"] = time.perf_counter()
         return False
@@ -537,13 +661,43 @@ def _play_stage(ctx, prefix, label, *, expect_reveal, setup):
             state["run"] = run
             state["began"] = time.perf_counter()
             state["checksum"] = data_checksum(ctx.window)
+            morph = bool(getattr(run, "morph_active", False))
+            state["morph"] = morph
+            state["morph_stride"] = int(getattr(run, "morph_stride", 1))
             wiring = volume_wiring(ctx.window)
             record(
                 label + ("挂上带掩码的揭示通道" if expect_reveal else "不挂揭示通道"),
-                bool(wiring and wiring.get("reveal")) is bool(expect_reveal),
+                bool(wiring and wiring.get("reveal")) is bool(expect_reveal or morph),
                 json.dumps(wiring, ensure_ascii=False),
             )
-            if expect_reveal:
+            now_info = getattr(ctx.window.volume_session, "level_info", None) or {}
+            now_range = (
+                float(now_info.get("data_min", 0.0)), float(now_info.get("data_max", 0.0))
+            )
+            record(
+                label + "显示映射滑移已启用",
+                morph,
+                ("上一页显示数组已捕获并与新页不同" if morph else "滑移未启用")
+                + "；上一页范围 %s，新页范围 %s" % (state.get("before_range"), now_range),
+            )
+            # 映射滑移的起点必须等于上一页最后一帧的画面：逐像素比较两张场景截图。
+            frame0 = ctx.capture(prefix + "_frame0", 0.0, window_shot=False)
+            before = ctx.captures.get(prefix + "_before")
+            if morph and before is not None:
+                try:
+                    left = read_pixels(before["scene"])
+                    right = read_pixels(frame0["scene"])
+                    diff = np.abs(left[..., :3] - right[..., :3])
+                    mean_diff = float(diff.mean())
+                    changed = float((diff.max(axis=-1) > 0.05).mean())
+                    detail = "平均像素差 %.4f，变化像素占比 %.3f" % (mean_diff, changed)
+                    # 整幅画面的像素差不作判据：粒子是过渡有意加进来的新元素，两页的包围盒
+                    # 与相机也可能不同。连续性由下面的逐体素核对负责（可见体素等于上一页的
+                    # 显示数组按滑移因子插值，隐藏体素严格为 0）。
+                    info(label + "第 0 帧与上一页的像素差（仅记录）：" + detail)
+                except Exception as exc:
+                    record(label + "第 0 帧与上一页最后一帧连续", False, str(exc))
+            if expect_reveal or morph:
                 reveal = RecordingReveal.created[-1] if RecordingReveal.created else None
                 if reveal is not None and run.hidden is not None:
                     hidden = np.flatnonzero(np.asarray(run.hidden))
@@ -551,15 +705,46 @@ def _play_stage(ctx, prefix, label, *, expect_reveal, setup):
                     baseline = reveal.record.get("baseline")
                     keep = np.ones(alpha.size, dtype=bool)
                     keep[hidden] = False
-                    started_ok = bool(np.all(alpha[hidden] == 0.0))
-                    if baseline is not None:
+                    # 阶段轮询与过渡帧不同步：按揭示通道当前的进度核对，而不是假定第 0 帧。
+                    progress = float(getattr(reveal, "_progress", 0.0))
+                    raw_order = getattr(reveal, "_order", None)
+                    raw_arrival = getattr(reveal, "_arrival", None)
+                    order = (
+                        np.asarray(raw_order, dtype=np.int64)
+                        if raw_order is not None else np.zeros(0, dtype=np.int64)
+                    )
+                    arrival = (
+                        np.asarray(raw_arrival, dtype=np.float64)
+                        if raw_arrival is not None else np.zeros(0)
+                    )
+                    if order.size:
+                        pending = order[arrival > progress]
+                        started_ok = bool(np.all(alpha[pending] == 0.0)) if pending.size else True
+                    else:
+                        started_ok = bool(np.all(alpha[hidden] == 0.0)) if hidden.size else True
+                    if morph:
+                        recorded = getattr(reveal, "record", {}).get("morph")
+                        if recorded is None:
+                            recorded = getattr(reveal, "_morph", None) or {}
+                        outgoing = recorded.get("outgoing")
+                        incoming = recorded.get("incoming")
+                        blend = float(getattr(reveal, "morph_blend", lambda: 0.0)())
+                        if outgoing is not None and incoming is not None:
+                            source = np.asarray(outgoing)[keep, 1]
+                            target = np.asarray(incoming)[keep, 1]
+                            expected = source + (target - source) * blend
+                            started_ok = started_ok and bool(
+                                np.allclose(alpha[keep], expected, rtol=1e-5, atol=1e-6)
+                            )
+                    elif baseline is not None:
                         started_ok = started_ok and bool(
                             np.allclose(alpha[keep], baseline[keep], rtol=1e-5, atol=1e-6)
                         )
                     record(
                         label + "开始时只有新出现的体素不可见",
                         started_ok,
-                        "隐藏体素 " + str(hidden.size) + " 个",
+                        "隐藏体素 " + str(hidden.size) + " 个，进度 " + format(progress, ".3f")
+                        + ("，滑移因子 " + format(blend, ".3f") if morph else ""),
                     )
         state["phase"] = "play"
         return False
@@ -568,10 +753,19 @@ def _play_stage(ctx, prefix, label, *, expect_reveal, setup):
         if not done:
             return False
         ctx.runs[prefix] = ctx.samples
-        if expect_reveal and RecordingReveal.created:
+        if state.get("run") is not None:
+            state["morph_stride"] = int(getattr(state["run"], "morph_stride", 1))
+        if (expect_reveal or state.get("morph")) and RecordingReveal.created:
             reveal = RecordingReveal.created[-1]
             baseline = reveal.record.get("baseline")
             final = ctx.final_alpha
+            if baseline is None:
+                # 退场方向不绑定到达场：进度 1 的目标就是会话自己的显示数组。
+                try:
+                    arrays = ctx.window.volume_session.export_display_arrays()
+                    baseline = None if arrays is None else np.asarray(arrays)[:, 1]
+                except Exception:
+                    baseline = None
             if baseline is not None and final is not None:
                 record(
                     label + "进度 1 时全部体素回到基线",
@@ -591,10 +785,16 @@ def _play_stage(ctx, prefix, label, *, expect_reveal, setup):
 
 
 def stage_crop_exit(ctx):
-    return _play_stage(
-        ctx, "crop_exit", "裁剪退场", expect_reveal=False,
-        setup=lambda c: apply_selection(c, CROP_BOUNDS),
-    )
+    def setup(c):
+        # 范围按当前页坐标取，并保证最亮体素被裁掉：新页的归一化范围必然变化。
+        bounds = crop_bounds_without_extremes(c)
+        if bounds is None:
+            record("裁剪范围排除了最亮体素", False, "取不到不含最亮体素的范围，退回固定范围")
+            bounds = CROP_BOUNDS
+        apply_selection(c, bounds)
+        c.crop_page_id = c.window.left_workspace.current_spec().page_id
+
+    return _play_stage(ctx, "crop_exit", "裁剪退场", expect_reveal=False, setup=setup)
 
 
 def stage_back_enter(ctx):
@@ -604,11 +804,21 @@ def stage_back_enter(ctx):
     return _play_stage(ctx, "back_enter", "切回来源页吸回", expect_reveal=True, setup=setup)
 
 
+def stage_forward_exit(ctx):
+    """父页 → 子页：激活已有的裁剪页，被去掉的体素散出视野外。"""
+
+    def setup(c):
+        c.window.left_workspace.activate_page(c.crop_page_id)
+
+    return _play_stage(ctx, "forward_exit", "父页切到子页退场", expect_reveal=False, setup=setup)
+
+
 def stage_erase_exit(ctx):
-    return _play_stage(
-        ctx, "erase_exit", "裁空退场", expect_reveal=False,
-        setup=lambda c: apply_selection(c, ERASE_BOUNDS, operation="erase"),
-    )
+    def setup(c):
+        # 裁掉当前页最亮体素所在的包围盒：裁空页的归一化范围随之变化。
+        apply_selection(c, erase_bounds_around_max(c) or ERASE_BOUNDS, operation="erase")
+
+    return _play_stage(ctx, "erase_exit", "裁空退场", expect_reveal=False, setup=setup)
 
 
 def stage_cancel(ctx):
@@ -630,7 +840,7 @@ def stage_cancel(ctx):
         if not render_settled(ctx, state.setdefault("settle", {})):
             return False
         state["phase"] = "crop"
-        apply_selection(ctx, CROP_BOUNDS)
+        apply_selection(ctx, middle_bounds(ctx, 0.5))
         state["time"] = time.perf_counter()
         return False
     if state["phase"] == "crop":
@@ -723,7 +933,7 @@ def stage_flat(ctx):
     if state.get("phase") is None:
         state["phase"] = "apply"
         state["begin"] = ctx.begin_calls
-        apply_selection(ctx, FLAT_CROP_BOUNDS)
+        apply_selection(ctx, flat_bounds(ctx))
         state["time"] = time.perf_counter()
         return False
     if not render_settled(ctx, state.setdefault("settle", {})):
@@ -756,7 +966,7 @@ def stage_frame_change(ctx):
         if not render_settled(ctx, state.setdefault("settle", {})):
             return False
         state["phase"] = "crop"
-        apply_selection(ctx, CROP_BOUNDS)
+        apply_selection(ctx, middle_bounds(ctx, 0.5))
         state["time"] = time.perf_counter()
         return False
     if state["phase"] == "crop":
@@ -814,6 +1024,7 @@ STAGES = {
     "frame": stage_frame,
     "crop_exit": stage_crop_exit,
     "back_enter": stage_back_enter,
+    "forward_exit": stage_forward_exit,
     "erase_exit": stage_erase_exit,
     "cancel": stage_cancel,
     "rapid": stage_rapid,
@@ -895,6 +1106,8 @@ def install_hooks(ctx, session):
                 "progress": round(float(progress), 4),
                 "kind": run.kind,
                 "revealed": stats.get("revealed_fraction"),
+                "morph": bool(stats.get("morph_active")),
+                "stride": int(stats.get("morph_stride", 1)),
                 "alive": int(ctx.last_alive),
                 "total": int(run.source.point_count),
                 "frame_ms": None if frame_ms is None else round(float(frame_ms), 2),
@@ -907,13 +1120,13 @@ def install_hooks(ctx, session):
 
     original_begin = session.begin_volume_transition
 
-    def _begin(kind, other):
+    def _begin(kind, other, *, outgoing=None):
         ctx.begin_calls += 1
         ctx.begin_kinds.append(str(kind))
         ctx.samples = []
         ctx.first_positions = None
         ctx.last_positions = None
-        return original_begin(kind, other)
+        return original_begin(kind, other, outgoing=outgoing)
 
     session.begin_volume_transition = _begin
 

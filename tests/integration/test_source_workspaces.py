@@ -136,7 +136,6 @@ class _WorkspaceFixture(unittest.TestCase):
         first_id = self.load_first()
         workspace = self.window.left_workspace
         self.assertEqual(workspace.home_spec().title, "first")
-        self.assertEqual(workspace.page_title.text(), "first")
         self.assertEqual(workspace.page_tree.entry_titles(), ["first"])
 
         self.window.load_data(str(self.second_path))
@@ -145,7 +144,6 @@ class _WorkspaceFixture(unittest.TestCase):
 
         self.window._commit_source_alias(second_id, "第二份数据")
         self.assertEqual(workspace.home_spec().title, "第二份数据")
-        self.assertEqual(workspace.page_title.text(), "第二份数据")
         self.assertEqual(workspace.page_tree.entry_titles(), ["第二份数据"])
 
         self.window.activate_source(first_id)

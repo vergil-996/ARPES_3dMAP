@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import matplotlib.patheffects as path_effects
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from bandscope.ui.mpl_canvas import BandScopeFigureCanvas as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.transforms import blended_transform_factory
 from PyQt5 import sip

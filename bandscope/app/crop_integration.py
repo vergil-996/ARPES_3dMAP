@@ -20,9 +20,16 @@ from bandscope.rendering.render_core import VisualEngine
 
 def _crop_mode_button(host, operation):
     key = "btn_tb_erase" if operation == "erase" else "btn_tb_crop"
-    if hasattr(host, "__dict__"):
-        return host.__dict__.get(key)
+    # 按钮按视图持有（主窗口上是 property）：必须走属性读取，__dict__ 拿不到。
     return getattr(host, key, None)
+
+
+def _publish_result_page(host, spec):
+    """结果页进工作区：真实宿主走 ``add_result_page``（开新视图），替身退回 ``add_page``。"""
+    publisher = getattr(host, "_publish_result_page", None)
+    if callable(publisher):
+        return publisher(spec)
+    return host.left_workspace.add_page(spec)
 
 
 def _show_crop_popup_on_toggle(host, operation):
@@ -60,6 +67,86 @@ def _sync_crop_popup_visibility(host, context):
         return
     if not popup.isVisible():
         popup.show_near(operation_button)
+
+
+def transition_other_context(spec, context) -> dict:
+    """待播过渡载荷里的「另一侧」最小上下文：数据、网格、有效掩码与来源页 id。
+
+    ``page_id`` 让宿主核对显示数组快照与载荷是否同源；``spatial_valid_mask`` 让旋转裁剪
+    在包围盒内被零填充的体素也按「被去掉」处理。模块级函数：裁剪混入与页面激活共用，
+    不要求宿主另外实现方法。
+    """
+    other = {
+        "data": context["data"],
+        "full_shape": context.get("full_shape"),
+        "data_bounds": context.get("data_bounds"),
+        "page_id": str(getattr(spec, "page_id", "") or ""),
+    }
+    valid = context.get("spatial_valid_mask")
+    if valid is not None:
+        other["spatial_valid_mask"] = valid
+    return other
+
+
+def capture_pending_transition_display(host) -> None:
+    """换页之前把上一页的显示数组快照进待播载荷（映射滑移的起点）。
+
+    必须在新页体数据接进管线之前做：会话重建、换数据或体量裁剪清空会话都会改写
+    通道缓冲。只在有就绪的过渡插件愿意播放时捕获；任何一步失败都只让本次过渡
+    不滑移。模块级函数：裁剪混入与页面激活共用，不要求宿主另外实现方法。
+    """
+    state = getattr(host, "__dict__", {})
+    payload = state.get("_pending_volume_transition")
+    if not isinstance(payload, dict) or payload.get("outgoing") is not None:
+        return
+    if payload.get("outgoing_failed"):
+        return
+    previous = state.get("_last_3d_spec")
+    # 渲染面属性是类上的 property，不能从 __dict__ 里取。
+    volume_session = getattr(host, "volume_session", None)
+    other = payload.get("other")
+    other_page = str(other.get("page_id", "")) if isinstance(other, dict) else ""
+    if (
+        previous is None
+        or volume_session is None
+        or not getattr(volume_session, "active", False)
+        or (other_page and other_page != str(getattr(previous, "page_id", "") or ""))
+    ):
+        print(
+            "Volume transition snapshot skipped: no previous 3D page matching the payload"
+            f" (previous={getattr(previous, 'page_id', None)}, payload={other_page})"
+        )
+        payload["outgoing_failed"] = True
+        return
+    getter = getattr(host, "_plugin_session", None)
+    session = getter() if callable(getter) else None
+    if session is None or not session.can_play_volume_transition(str(payload.get("kind", ""))):
+        print("Volume transition snapshot skipped: no transition plugin for this direction")
+        payload["outgoing_failed"] = True
+        return
+    try:
+        arrays = volume_session.export_display_arrays()
+        domain = volume_session.domain()
+        page_render = getattr(host, "page_render", None)
+        cmap = str(page_render.get_selected_cmap() or "magma") if page_render is not None else "magma"
+    except Exception as exc:
+        print(f"Volume transition snapshot unavailable: {exc}")
+        payload["outgoing_failed"] = True
+        return
+    if arrays is None or domain is None:
+        print("Volume transition snapshot skipped: the session has no display arrays")
+        payload["outgoing_failed"] = True
+        return
+    full_shape, bounds = domain
+    payload["outgoing"] = {
+        "display": arrays,
+        "shape": tuple(int(size) for size in volume_session.shape),
+        "full_shape": tuple(int(size) for size in full_shape),
+        "data_bounds": tuple(int(value) for value in bounds),
+        "level_info": dict(volume_session.level_info or {}),
+        "cmap": cmap,
+        "page_id": str(getattr(previous, "page_id", "") or ""),
+    }
 
 
 class CropInteractionMixin:
@@ -139,7 +226,7 @@ class CropInteractionMixin:
         return CropInteractionMixin._axis_crop_selection_at_event(self, event)
 
     def _axis_crop_selection_at_event(self, event):
-        selectors = self.__dict__.get("axis_crop_selectors", {})
+        selectors = getattr(self, "axis_crop_selectors", None) or {}
         if not selectors:
             return None
         pos = event.pos()
@@ -233,7 +320,7 @@ class CropInteractionMixin:
         return selection_id
 
     def _toggle_region_mode(self, operation, checked):
-        overlay = self.__dict__.get("canvas_tool_overlay")
+        overlay = getattr(self, "canvas_tool_overlay", None)
         selection_button = getattr(overlay, "selection_button", None)
         if checked:
             CropInteractionMixin._set_selection_mode(self, True)
@@ -280,6 +367,17 @@ class CropInteractionMixin:
             result.extend(sorted(indices))
         return result
 
+    def _host_drawing_spacing(self, shape):
+        """宿主没有绘制比例钩子时（独立使用的 mixin）回退历史间距。"""
+
+        hook = getattr(self, "_drawing_spacing", None)
+        if hook is None:
+            return None
+        try:
+            return hook(shape)
+        except Exception:
+            return None
+
     def _get_render_bounds_for_box(self, logical_bounds=None):
         shape = self._full_domain_spatial_shape()
         if shape is None:
@@ -289,7 +387,8 @@ class CropInteractionMixin:
             return None
         # Keep draft geometry outside the data. apply_selection intersects the
         # range with available samples only when the user applies the action.
-        return self.core.logical_to_render_bounds(bounds, shape, clamp=False)
+        return self.core.logical_to_render_bounds(
+            bounds, shape, clamp=False, spacing=self._host_drawing_spacing(shape))
 
     def _sync_slice_edits_from_logical_bounds(self, logical_bounds=None, selection_id=None):
         if self.core.raw_data is None:
@@ -333,7 +432,8 @@ class CropInteractionMixin:
         shape = self._full_domain_spatial_shape()
         if shape is None:
             return
-        bounds = self.core.render_to_logical_bounds(render_bounds, shape, clamp=False)
+        bounds = self.core.render_to_logical_bounds(
+            render_bounds, shape, clamp=False, spacing=self._host_drawing_spacing(shape))
         self._sync_slice_edits_from_logical_bounds(bounds, selection_id=selection_id)
 
     def _update_slice_source_range(self, spec, *, axis_index=None):
@@ -419,10 +519,14 @@ class CropInteractionMixin:
             selections = list(controller.selections_for_page())
         else:
             selections = [(0, controller.selection)] if controller.selection is not None else []
-        selectors = self.__dict__.setdefault("axis_crop_selectors", {})
-        coordinator = self.__dict__.setdefault(
-            "axis_crop_gesture_coordinator", CropBoxGestureCoordinator()
-        )
+        selectors = getattr(self, "axis_crop_selectors", None)
+        if selectors is None:
+            selectors = {}
+            self.axis_crop_selectors = selectors
+        coordinator = getattr(self, "axis_crop_gesture_coordinator", None)
+        if coordinator is None:
+            coordinator = CropBoxGestureCoordinator()
+            self.axis_crop_gesture_coordinator = coordinator
         visible = self._crop_enabled() and self._supports_axis_crop_context(spec, context)
         wanted = {selection_id for selection_id, selection in selections
                   if visible and selection is not None and selection.view != "3d"}
@@ -574,14 +678,13 @@ class CropInteractionMixin:
             self._pending_volume_transition = {
                 "kind": "exit",
                 "page_id": spec.page_id,
-                "other": {
-                    "data": context["data"],
-                    "full_shape": context.get("full_shape"),
-                    "data_bounds": context.get("data_bounds"),
-                },
+                "other": transition_other_context(source, context),
             }
+            # 立刻取走来源页的显示数组：体量裁剪随后会清空体渲染会话（见
+            # _invalidate_scope_render_state），渲染时再取就来不及了。
+            capture_pending_transition_display(self)
         controller.popup.hide()
-        self.left_workspace.add_page(spec)
+        _publish_result_page(self, spec)
         if volume_roi:
             self._invalidate_scope_render_state()
             self._request_scope_denoise_if_needed(spec)

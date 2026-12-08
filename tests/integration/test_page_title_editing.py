@@ -11,8 +11,6 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.app.qt_bootstrap import configure_qt_plugin_path
@@ -22,11 +20,7 @@ configure_qt_plugin_path()
 
 from bandscope.app.refactored_app import My3DAnalyzer
 from bandscope.ui import theme
-from bandscope.ui.result_workspace import (
-    AnalysisPageSpec,
-    PageTitleLabel,
-    ResultWorkspace,
-)
+from bandscope.ui.result_workspace import AnalysisPageSpec, ResultWorkspace
 
 
 class _DialogStub:
@@ -91,15 +85,13 @@ class PageTitleSurfaceTests(_WorkspaceFixture):
         self.assertEqual(page.auto_title, "X轴积分_5")
         self.assertFalse(page.title_overridden)
 
-    def test_rename_shows_in_the_header_hint_and_emits_an_update(self):
+    def test_rename_shows_in_the_page_tree_and_emits_an_update(self):
         page = _spec("p1", "X轴积分_5")
         self.workspace.add_page(page)
         self.workspace.set_page_title("p1", "费米面")
 
         self.assertEqual(page.title, "费米面")
         self.assertTrue(page.title_overridden)
-        self.assertEqual(self.workspace.page_title.text(), "费米面")
-        self.assertIn("费米面", self.workspace.page_title.toolTip())
         self.assertIn("费米面", self.workspace.page_tree.entry_titles())
         self.assertEqual(self.updated, ["p1"])
 
@@ -111,11 +103,11 @@ class PageTitleSurfaceTests(_WorkspaceFixture):
         items = [root.child(index).text(0) for index in range(root.childCount())]
         self.assertEqual(items, ["费米面"])
 
-    def test_update_page_refreshes_the_current_header(self):
+    def test_update_page_refreshes_the_page_tree(self):
         page = _spec("p1", "X轴积分_5")
         self.workspace.add_page(page)
         self.workspace.update_page("p1", title="改名后")
-        self.assertEqual(self.workspace.page_title.text(), "改名后")
+        self.assertIn("改名后", self.workspace.page_tree.entry_titles())
 
     def test_rename_does_not_touch_identity_params_or_source_relations(self):
         page = _spec("p1", "X轴积分_5", params={"low": 3}, source_page_id="home")
@@ -138,49 +130,10 @@ class PageTitleSurfaceTests(_WorkspaceFixture):
 
     def test_tool_pages_do_not_offer_renaming(self):
         self.workspace.add_page(_spec("tools", "去噪参数", "control_panel"))
-        self.assertFalse(self.workspace.page_title.renameable)
+        self.assertFalse(self.workspace.page_tree._entries["tools"].renameable)
 
         self.workspace.activate_page("home")
-        self.assertTrue(self.workspace.page_title.renameable)
-
-
-class PageTitleMenuTests(_WorkspaceFixture):
-    def test_double_click_emits_a_rename_request(self):
-        label = PageTitleLabel("标题")
-        label.set_rename_state(True, False)
-        requested = []
-        label.rename_requested.connect(lambda: requested.append(True))
-        event = QMouseEvent(
-            QMouseEvent.MouseButtonDblClick,
-            QPoint(4, 4),
-            Qt.LeftButton,
-            Qt.LeftButton,
-            Qt.NoModifier,
-        )
-        label.mouseDoubleClickEvent(event)
-        self.assertEqual(requested, [True])
-
-    def test_double_click_is_ignored_when_the_page_has_no_rename_entry(self):
-        label = PageTitleLabel("标题")
-        label.set_rename_state(False, False)
-        requested = []
-        label.rename_requested.connect(lambda: requested.append(True))
-        event = QMouseEvent(
-            QMouseEvent.MouseButtonDblClick,
-            QPoint(4, 4),
-            Qt.LeftButton,
-            Qt.LeftButton,
-            Qt.NoModifier,
-        )
-        label.mouseDoubleClickEvent(event)
-        self.assertEqual(requested, [])
-
-    def test_header_forwards_the_current_page_id(self):
-        self.workspace.add_page(_spec("p1", "X轴积分_5"))
-        requested = []
-        self.workspace.page_rename_requested.connect(requested.append)
-        self.workspace._on_rename_requested()
-        self.assertEqual(requested, ["p1"])
+        self.assertTrue(self.workspace.page_tree._entries["home"].renameable)
 
 
 class RenameFlowTests(_WorkspaceFixture):

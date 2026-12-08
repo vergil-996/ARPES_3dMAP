@@ -123,9 +123,25 @@ def main():
     def capture(name, widget=None):
         QApplication.processEvents()
         QTest.qWait(250)
-        target = widget or window
         path = args.output_dir / name
-        if not target.grab().save(str(path)):
+        if widget is not None:
+            pixmap = widget.grab()
+        else:
+            # 悬浮工具条与次级栏是独立顶层窗口，window.grab() 抓不到：
+            # 整窗截图改用桌面区域截屏（桌面上不能有别的窗口遮挡）。
+            rect = window.frameGeometry()
+            tool_overlay = getattr(window, "canvas_tool_overlay", None)
+            tools = [tool_overlay, window.crop_controller.popup]
+            if tool_overlay is not None:
+                tools.extend([tool_overlay.selection_panel, tool_overlay.rotation_panel])
+            for tool in tools:
+                if tool is not None and tool.isVisible():
+                    rect = rect.united(tool.frameGeometry())
+            screen = QApplication.screenAt(rect.center()) or QApplication.primaryScreen()
+            if screen is None:
+                raise AssertionError("找不到桌面截图屏幕")
+            pixmap = screen.grabWindow(0, rect.x(), rect.y(), rect.width(), rect.height())
+        if not pixmap.save(str(path)):
             raise AssertionError(f"截图失败：{path}")
         screenshots.append(path.name)
         print(f"[capture] {path}", flush=True)
@@ -326,7 +342,8 @@ def main():
         before_geometry = vtk_widget_geometry(widget_getter())
         rendered_before = float(window._rendered_rotation_angle)
         current_before = float(window.rotation_angle)
-        actor_target_before = window.__dict__.get("_actor_preview_rotation_angle")
+        # 预览角按视图持有（interaction 属性），不能再从 __dict__ 里取。
+        actor_target_before = getattr(window, "_actor_preview_rotation_angle", None)
         blocked_angles = [rendered_before, current_before]
         if actor_target_before is not None:
             blocked_angles.append(float(actor_target_before))
@@ -363,7 +380,7 @@ def main():
             Qt.NoButton, Qt.LeftButton,
         )
         wait_for(
-            lambda: window.__dict__.get("_actor_preview_rotation_angle") is not None
+            lambda: getattr(window, "_actor_preview_rotation_angle", None) is not None
             and abs(window._actor_preview_rotation_angle - intermediate_angle) < 1e-6,
             f"{label} 体积 Actor 中间预览",
             settle_ms=0,
@@ -373,7 +390,7 @@ def main():
         preview_after = {
             "rendered_angle": float(window._rendered_rotation_angle),
             "current_angle": float(window.rotation_angle),
-            "actor_target": window.__dict__.get("_actor_preview_rotation_angle"),
+            "actor_target": getattr(window, "_actor_preview_rotation_angle", None),
             "actual_orientation": orientation,
             "exact_ready": bool(window._render_exact_ready),
         }
@@ -421,6 +438,10 @@ def main():
         home_source = window.left_workspace.current_spec()
         overlay = window.canvas_tool_overlay
         panel = overlay.rotation_panel
+        # 多视图流程在数据加载后会把工具条失焦（宿主既有行为），这里显式聚焦再验收。
+        overlay.set_focused(True, animate=False)
+        QApplication.processEvents()
+        QTest.qWait(200)
         record(
             "系统缩放与原生画布工具栏",
             overlay.isVisible() and all(
@@ -718,14 +739,22 @@ def main():
         window.resize(1300, 540)
         QApplication.processEvents()
         QTest.qWait(500)
+        # 宿主切页 / 换视图时可能把工具条失焦（既有流程），这里显式聚焦再验收可达性。
+        overlay.set_focused(True, animate=False)
+        QApplication.processEvents()
+        QTest.qWait(300)
+        # 工具条是顶层浮窗：自身坐标是全局的，先换回所属视图坐标再比较。
+        overlay_top = window.left_display_stack.mapFromGlobal(
+            overlay.mapToGlobal(QPoint(0, 0))
+        ).y()
         record(
             "低高度收起视角预设且底部操作可达",
             overlay.preset_container.isHidden()
             and overlay.export_button.isVisible()
             and overlay.focus_button.isVisible()
-            and overlay.y() + overlay.height() <= window.left_display_stack.height(),
+            and overlay_top + overlay.height() <= window.left_display_stack.height(),
             f"canvas={window.left_display_stack.width()}x{window.left_display_stack.height()}, "
-            f"overlay={overlay.y()}..{overlay.y() + overlay.height()}, "
+            f"overlay={overlay_top}..{overlay_top + overlay.height()}, "
             f"presets_hidden={overlay.preset_container.isHidden()}, "
             f"export={overlay.export_button.isVisible()}, focus={overlay.focus_button.isVisible()}",
         )

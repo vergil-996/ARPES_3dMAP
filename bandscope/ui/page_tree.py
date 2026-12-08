@@ -16,8 +16,8 @@
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
-from PyQt5.QtCore import QItemSelectionModel, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QIcon
+from PyQt5.QtCore import QItemSelectionModel, QMimeData, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QDrag, QIcon
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -36,6 +36,7 @@ from PyQt5.QtWidgets import (
 
 import bandscope.ui.theme as theme
 from bandscope.ui.fluent_icon import FluentIconLabel
+from bandscope.ui.view_mime import PAGE_MIME, ghost_pixmap
 
 #: 页面类型 -> SiUI 图标名；与旧图标栏保持同一套图形。
 PAGE_KIND_ICONS = {
@@ -404,14 +405,70 @@ class PageTreeView(QTreeWidget):
         super().keyPressEvent(event)
 
     # ---------------------------------------------------------------- 拖拽
+    def drag_mime_data(self, item):
+        """拖拽载荷：Qt 自己的模型数据（保住树内同级排序）+ 页面 id（供右侧接住）。"""
+        page_id = self.item_page_id(item)
+        if not page_id:
+            return None
+        mime = QMimeData()
+        index = self.indexFromItem(item)
+        if index.isValid():
+            model_mime = self.model().mimeData([index])
+            if model_mime is not None:
+                mime = model_mime
+        mime.setData(PAGE_MIME, str(page_id).encode("utf-8"))
+        mime.setText(str(page_id))
+        return mime
+
+    def drag_ghost_pixmap(self, item):
+        """拖拽时跟随光标的虚化复制体（这一行）。"""
+        if item is None:
+            return None
+        rect = self.visualItemRect(item)
+        if not rect.isValid():
+            return None
+        return ghost_pixmap(self.viewport().grab(rect))
+
     def startDrag(self, supported_actions):
         if len(self.selected_page_ids()) != 1:
             return
         self._dragged_item = self.currentItem()
         try:
-            super().startDrag(Qt.CopyAction | Qt.MoveAction)
+            mime = self.drag_mime_data(self._dragged_item)
+            if mime is None:
+                return
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            ghost = self.drag_ghost_pixmap(self._dragged_item)
+            if ghost is not None:
+                drag.setPixmap(ghost)
+                drag.setHotSpot(QPoint(ghost.width() // 2, ghost.height() // 2))
+            else:
+                drag.setHotSpot(self.visualItemRect(self._dragged_item).topLeft())
+            # 默认动作仍是移动：树内同级排序的语义不变；右侧视图网格按复制接住。
+            drag.exec_(Qt.CopyAction | Qt.MoveAction, Qt.MoveAction)
         finally:
             self._dragged_item = None
+
+    def _is_foreign_drag(self, event) -> bool:
+        """别的控件发起的投放一律不接：条目不会被 Qt 搬走。
+
+        ``source()`` 为 ``None`` 的合成事件（测试里模拟树内投放）按内部拖拽处理。
+        """
+        source = event.source()
+        return source is not None and source is not self
+
+    def dragEnterEvent(self, event):
+        if self._is_foreign_drag(event):
+            event.ignore()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if self._is_foreign_drag(event):
+            event.ignore()
+            return
+        super().dragMoveEvent(event)
 
     def resolve_drop(self, dragged, target, position):
         """把一次投放解析成 ``(拖拽页, 参照页, 插到它前面?)``；不允许则返回 None。
@@ -437,6 +494,9 @@ class PageTreeView(QTreeWidget):
 
     def dropEvent(self, event):
         # 顺序统一由工作区重算，这里只把意图报上去，不让 Qt 自己搬条目。
+        if self._is_foreign_drag(event):
+            event.ignore()
+            return
         resolved = self.resolve_drop(
             self._dragged_item, self.itemAt(event.pos()), self.dropIndicatorPosition()
         )
@@ -476,7 +536,8 @@ class PageGroupView(QTreeWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.header().setStretchLastSection(False)
-        self.setDragDropMode(QAbstractItemView.DropOnly)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDropIndicatorShown(True)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -499,6 +560,40 @@ class PageGroupView(QTreeWidget):
             return None
         group_id = item.data(0, cls.GROUP_ROLE)
         return str(group_id) if group_id else None
+
+    def drag_mime_data(self, item):
+        """分组里的页面也能拖到右侧；分组标题本身没有页面，不发起拖拽。"""
+        page_id = self.item_page_id(item)
+        if not page_id:
+            return None
+        mime = QMimeData()
+        mime.setData(PAGE_MIME, str(page_id).encode("utf-8"))
+        mime.setText(str(page_id))
+        return mime
+
+    def drag_ghost_pixmap(self, item):
+        """分组里的页面拖出去时的虚化复制体（这一行）。"""
+        if item is None:
+            return None
+        rect = self.visualItemRect(item)
+        if not rect.isValid():
+            return None
+        return ghost_pixmap(self.viewport().grab(rect))
+
+    def startDrag(self, supported_actions):
+        item = self.currentItem()
+        mime = self.drag_mime_data(item)
+        if mime is None:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        ghost = self.drag_ghost_pixmap(item)
+        if ghost is not None:
+            drag.setPixmap(ghost)
+            drag.setHotSpot(QPoint(ghost.width() // 2, ghost.height() // 2))
+        else:
+            drag.setHotSpot(self.visualItemRect(item).topLeft())
+        drag.exec_(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
 
     def resolve_drop(self, source, target):
         if not isinstance(source, PageTreeView):

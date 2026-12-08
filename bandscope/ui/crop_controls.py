@@ -1,8 +1,8 @@
 """Toolbar crop mode, per-page drafts and the draggable numeric range window."""
 from dataclasses import replace
 
-from PyQt5.QtCore import QObject, QPoint, Qt, pyqtSignal
-from PyQt5.QtGui import QCursor
+from PyQt5.QtCore import QObject, QPoint, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QCursor, QPainter, QPen
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -30,6 +30,8 @@ class CropPopup(QFrame):
 
     #: 标题行右端的拖动提示：整行可拖动，无边框窗口靠它表明自己是浮窗。
     DRAG_HINT_TEXT = "按住拖动"
+    #: 浮窗圆角半径。
+    CORNER_RADIUS = 8
 
     def __init__(self, parent=None):
         # 用 Qt.Tool 而不是 Qt.Popup：窗口由工具栏的裁剪/裁空开关打开，
@@ -37,7 +39,9 @@ class CropPopup(QFrame):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setObjectName("crop_popup")
         self.setFixedWidth(360)
-        self.setStyleSheet(f"QFrame#crop_popup {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER}; border-radius: 8px; }}")
+        # 顶层透明浮窗：圆角背景由 paintEvent 抗锯齿绘制，四角不留原生方角杂点。
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.ArrowCursor)
         self._drag_offset = None
         self._user_position = None
@@ -82,6 +86,14 @@ class CropPopup(QFrame):
         self.remove_button.clicked.connect(self.remove_requested)
         actions.addWidget(self.remove_button)
         layout.addLayout(actions)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(theme.BORDER_HEX), 1))
+        painter.setBrush(QColor(theme.BG_2))
+        painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
 
     def _create_header(self):
         header = QWidget(self)

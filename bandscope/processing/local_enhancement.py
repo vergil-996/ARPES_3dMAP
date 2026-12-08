@@ -203,8 +203,13 @@ def resolve_display(context, state, *, background_locked_range=None, region_data
     background_include_zero = view == "3d" and bool(context.get("include_zero"))
     region_data = region_data or {}
     full_shape = context.get("full_shape", source.shape)
-    legacy_distance = volume_unit_distance(source.shape, full_shape) if view == "3d" else 0.0
-    unified_distance = opacity_reference_distance(full_shape) if view == "3d" else 0.0
+    spacing = context.get("spacing")
+    if spacing is None:
+        from bandscope.core.drawing_ratio import legacy_full_spacing
+
+        spacing = legacy_full_spacing(full_shape)
+    legacy_distance = volume_unit_distance(source.shape, spacing) if view == "3d" else 0.0
+    unified_distance = opacity_reference_distance(full_shape, spacing) if view == "3d" else 0.0
     candidates = []
     for region in regions:
         slices = region_slices(context, region)
@@ -247,7 +252,7 @@ def resolve_display(context, state, *, background_locked_range=None, region_data
         if context.get("enhancement_errors", {}).get(region["region_id"]):
             record["error"] = context["enhancement_errors"][region["region_id"]]
         if view == "3d" and values is not None:
-            record["opacity_unit_distance"] = volume_unit_distance(np.shape(values), full_shape)
+            record["opacity_unit_distance"] = volume_unit_distance(np.shape(values), spacing)
         resolved.append(record)
         if status in {"ready", "constant"}:
             owners[slices] = len(resolved)

@@ -273,11 +273,17 @@ def main():
             scene.setDevicePixelRatio(target.devicePixelRatioF())
             painter = QPainter(pixmap)
             painter.drawPixmap(target.mapTo(window, QPoint(0, 0)), scene)
+            # 工具条与次级栏是顶层浮窗：mapTo(window, …) 给的是全局坐标，
+            # 叠到主窗口截图上要先进全局再换回窗口坐标。
             overlay = window.canvas_tool_overlay
-            painter.drawPixmap(overlay.mapTo(window, QPoint(0, 0)), overlay.grab())
+            painter.drawPixmap(
+                window.mapFromGlobal(overlay.mapToGlobal(QPoint(0, 0))), overlay.grab()
+            )
             if overlay.selection_panel.isVisible():
-                painter.drawPixmap(overlay.selection_panel.mapTo(window, QPoint(0, 0)),
-                                   overlay.selection_panel.grab())
+                painter.drawPixmap(
+                    window.mapFromGlobal(overlay.selection_panel.mapToGlobal(QPoint(0, 0))),
+                    overlay.selection_panel.grab(),
+                )
             painter.end()
         ok = pixmap.save(str(path))
         artifacts.append({"name": name, "path": str(path), "saved": bool(ok), "automatic_capture": True})

@@ -18,13 +18,14 @@ from bandscope.core.display_style import (
     resolved_display_style,
     with_display_mode,
 )
+from bandscope.core.drawing_ratio import legacy_full_spacing
 from bandscope.processing.display_transfer import (
     compatible_opacity_points,
     legacy_opacity_points,
     opacity_reference_distance,
 )
 
-REFERENCE = opacity_reference_distance((150, 150, 200))
+REFERENCE = opacity_reference_distance((150, 150, 200), legacy_full_spacing((150, 150, 200)))
 
 
 class DisplayStyleTests(unittest.TestCase):

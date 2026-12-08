@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""插件入口：声明、粒子状态生命周期、设置入口与重播。"""
+"""插件入口：声明、粒子状态生命周期与设置入口。"""
 import os
 import unittest
 
@@ -23,17 +23,11 @@ from plugins.voxel_swarm_intro.swarm import (
 
 
 class FakeHost:
-    """只实现插件用到的宿主接口：重播、提示与按插件 ID 保存的默认值。"""
+    """只实现插件用到的宿主接口：提示与按插件 ID 保存的默认值。"""
 
-    def __init__(self, replay=True, defaults=None):
-        self.replay = replay
-        self.replay_calls = 0
+    def __init__(self, defaults=None):
         self.notes = []
         self._defaults = dict(defaults or {})
-
-    def replay_volume_intro(self):
-        self.replay_calls += 1
-        return self.replay
 
     def notify(self, message, *, level="info"):
         self.notes.append((str(message), str(level)))
@@ -230,45 +224,22 @@ class PageStateTests(EntryTestCase):
 
 
 class PanelTests(EntryTestCase):
-    def test_panel_is_created_and_bound_to_the_host(self):
+    def test_no_appearance_card_is_offered(self):
+        plugin = VoxelSwarmIntroPlugin()
+        self.assertIsNone(plugin.create_panel(FakeHost()))
+
+    def test_host_handle_is_bound_without_a_card(self):
         plugin = VoxelSwarmIntroPlugin()
         host = FakeHost()
-        panel = plugin.create_panel(host)
-        self.addCleanup(panel.deleteLater)
-        self.assertIsInstance(panel, QWidget)
-
-    def test_replay_button_calls_the_host(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        panel = plugin.create_panel(host)
-        self.addCleanup(panel.deleteLater)
-        panel.btn_replay.click()
-        self.assertEqual(host.replay_calls, 1)
-
-    def test_refused_replay_explains_why(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost(replay=False)
-        panel = plugin.create_panel(host)
-        self.addCleanup(panel.deleteLater)
-        panel.btn_replay.click()
-        self.assertEqual(host.replay_calls, 1)
-        self.assertTrue(any("三维" in text for text, _level in host.notes))
-
-    def test_replay_while_disabled_points_at_the_settings_entry(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        panel = plugin.create_panel(host)
-        self.addCleanup(panel.deleteLater)
-        plugin.restore_settings({"enabled": False})
-        panel.btn_replay.click()
-        self.assertEqual(host.replay_calls, 0)
-        self.assertTrue(any("设置" in text for text, _level in host.notes))
+        plugin.create_panel(host)
+        # 没有卡片也要能提示：粒子准备失败时的警告经宿主发出。
+        plugin.on_volume_intro_started(make_source(count=0))
+        self.assertTrue(any(level == "warning" for _text, level in host.notes))
 
     def test_release_drops_references(self):
         plugin = VoxelSwarmIntroPlugin()
         plugin.create_panel(FakeHost())
         plugin.release()
-        self.assertIsNone(plugin._panel)
         self.assertIsNone(plugin._settings_panel)
         self.assertIsNone(plugin._host)
 
@@ -313,7 +284,7 @@ class SettingsPanelTests(EntryTestCase):
         self.assertEqual(plugin.volume_intro_point_count(), 5000)
         self.assertIs(panel.params, plugin._params)
 
-    def test_saved_defaults_are_loaded_when_the_card_is_created(self):
+    def test_saved_defaults_are_loaded_when_the_host_is_bound(self):
         plugin = VoxelSwarmIntroPlugin()
         host = FakeHost(defaults={"points": 30000, "enabled": False})
         plugin.create_panel(host)

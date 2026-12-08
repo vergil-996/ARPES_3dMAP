@@ -42,6 +42,8 @@ class PathSliceController:
         self.window = window
         self.sampler = PathSliceSampler()
         self.active_source_id = None
+        # 草稿 artist 画在某个视图的二维画布上：按视图分桶，切换视图不互相清掉。
+        self._draft_artists_by_view = {}
         self._draft_artists = []
         self._path_controls_active = False
         self._viewport_layouts = {}
@@ -63,8 +65,19 @@ class PathSliceController:
             self.bar.thickness_changed.connect(self.on_thickness_changed)
             self.bar.viewport_start_changed.connect(self.on_viewport_start_changed)
             self.bar.layoutChanged.connect(window._on_canvas_layout_changed)
-            window.canvas_2d.mpl_connect("button_press_event", self.on_canvas_click)
-            window.canvas_2d.mpl_connect("button_press_event", self.on_canvas_double_click)
+            # 画布连接按视图挂：见主窗口的 _bind_view_path_slice。
+
+    def _active_view_key(self):
+        surfaces = self.window.__dict__.get("_active_surfaces")
+        return getattr(surfaces, "view_id", None) if surfaces is not None else None
+
+    @property
+    def _draft_artists(self):
+        return self._draft_artists_by_view.setdefault(self._active_view_key(), [])
+
+    @_draft_artists.setter
+    def _draft_artists(self, value):
+        self._draft_artists_by_view[self._active_view_key()] = list(value)
 
     @classmethod
     def for_window(cls, window) -> "PathSliceController":
@@ -108,7 +121,7 @@ class PathSliceController:
         return current is not None and spec is not None and current.page_id == spec.page_id
 
     def _set_available(self, available: bool) -> None:
-        overlay = self.window.__dict__.get("canvas_tool_overlay")
+        overlay = getattr(self.window, "canvas_tool_overlay", None)
         if overlay is not None:
             overlay.set_path_available(bool(available))
 
@@ -121,7 +134,7 @@ class PathSliceController:
             return
         if checked:
             for name in ("btn_tb_crop", "btn_tb_erase"):
-                button = self.window.__dict__.get(name)
+                button = getattr(self.window, name, None)
                 if button is not None and button.isChecked():
                     button.setChecked(False)
             self.active_source_id = spec.page_id
@@ -461,7 +474,11 @@ class PathSliceController:
         self.window._seed_control_state_for_spec(spec)
         self._clear_draft_artists()
         self.deactivate()
-        self.window.left_workspace.add_page(spec)
+        publisher = getattr(self.window, "_publish_result_page", None)
+        if callable(publisher):
+            publisher(spec)
+        else:
+            self.window.left_workspace.add_page(spec)
         return spec.page_id
 
     def _source_spec(self, spec, source: Mapping[str, Any]):

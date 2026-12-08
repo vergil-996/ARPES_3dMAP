@@ -44,6 +44,7 @@ _UNSET = object()
 class AxisAssignmentDialog(QDialog):
     calibration_requested = pyqtSignal()
     energy_calibration_requested = pyqtSignal()
+    drawing_ratio_requested = pyqtSignal()
     CALIBRATION_APPLIED = QDialog.Accepted + 1
 
     def __init__(
@@ -187,6 +188,13 @@ class AxisAssignmentDialog(QDialog):
         )
         self.energy_calibration_button.clicked.connect(self.energy_calibration_requested.emit)
         buttons_row.addWidget(self.energy_calibration_button)
+        self.drawing_ratio_button = QPushButton("绘制比例…", self)
+        self.drawing_ratio_button.setAccessibleName("绘制比例设置")
+        self.drawing_ratio_button.setToolTip(
+            "按坐标来源与单位推导默认绘制比例，并可手动拉伸；三维、二维与导出共用同一比例。"
+        )
+        self.drawing_ratio_button.clicked.connect(self.drawing_ratio_requested.emit)
+        buttons_row.addWidget(self.drawing_ratio_button)
         buttons_row.addStretch(1)
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self

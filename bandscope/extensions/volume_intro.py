@@ -206,6 +206,69 @@ def vtk_flat_indices(flat_indices, shape) -> np.ndarray:
     return np.ascontiguousarray(ix + nx * (iy + ny * iz), dtype=np.int64)
 
 
+def reindex_display_arrays(source, source_shape, source_bounds, target_shape, target_bounds):
+    """把一侧网格上的显示数组重索引到另一侧网格；目标网格里没有覆盖到的体素为 0。
+
+    显示数组是 VTK 点序的 `(N, 2)`：第一个分量是颜色坐标（0~1，已经带过 Gamma 与
+    色带区间），第二个分量是最终不透明度。两侧网格用同一套完整网格下的 inclusive
+    `data_bounds` 描述，形状是各自的紧凑形状。映射滑移用它把「上一页的显示数组」
+    搬到当前渲染网格上。
+    """
+    values = np.ascontiguousarray(source, dtype=np.float32)
+    sizes = tuple(int(size) for size in source_shape)
+    target = tuple(int(size) for size in target_shape)
+    if values.ndim != 2 or values.shape[1] != 2:
+        raise ValueError("显示数组必须是 (N, 2)。")
+    if len(sizes) != 3 or len(target) != 3 or min(sizes + target) <= 0:
+        raise ValueError("显示数组两侧的形状必须是三个正整数。")
+    if values.shape[0] != sizes[0] * sizes[1] * sizes[2]:
+        raise ValueError("显示数组长度与来源形状不一致。")
+    result = np.zeros((target[0] * target[1] * target[2], 2), dtype=np.float32)
+    # VTK 点序是 x 最快：把 (N, 2) 看成 (z, y, x, 分量) 的 C 序视图，切片不需要建下标数组。
+    source_view = values.reshape(sizes[2], sizes[1], sizes[0], 2)
+    target_view = result.reshape(target[2], target[1], target[0], 2)
+    source_slices, target_slices = [], []
+    for axis in range(3):
+        source_low = int(source_bounds[2 * axis])
+        target_low = int(target_bounds[2 * axis])
+        low = max(source_low, target_low)
+        high = min(source_low + sizes[axis], target_low + target[axis])
+        if high <= low:
+            return result
+        source_slices.append(slice(low - source_low, high - source_low))
+        target_slices.append(slice(low - target_low, high - target_low))
+    target_view[tuple(reversed(target_slices))] = source_view[tuple(reversed(source_slices))]
+    return result
+
+
+def restrict_mask_to_grid(mask, full_bounds, reduced_bounds, reduced_shape):
+    """把完整网格上的布尔掩码（C 序）限制到紧凑网格上；放不进时返回 None。
+
+    退场方向的「被去掉体素」掩码落在完整一侧的网格上，而揭示通道挂在当前（新页）
+    的紧凑网格上，需要先把它搬过来才能在新页网格里把这些体素清零。
+    """
+    values = np.asarray(mask, dtype=bool)
+    sizes = tuple(int(size) for size in reduced_shape)
+    if values.ndim != 3 or len(sizes) != 3:
+        return None
+    start = [int(reduced_bounds[2 * axis]) - int(full_bounds[2 * axis]) for axis in range(3)]
+    stop = [start[axis] + sizes[axis] for axis in range(3)]
+    if any(start[axis] < 0 or stop[axis] > values.shape[axis] for axis in range(3)):
+        return None
+    return np.ascontiguousarray(
+        values[start[0]:stop[0], start[1]:stop[1], start[2]:stop[2]]
+    )
+
+
+def glide_factor(progress, window=(0.0, 1.0)) -> float:
+    """映射滑移因子：窗口内按 smoothstep 从 0 升到 1，窗口外钳到 0 / 1。"""
+    low, high = float(window[0]), float(window[1])
+    span = high - low
+    if not np.isfinite(span) or span <= 0.0:
+        return 1.0 if float(progress) >= high else 0.0
+    return float(smoothstep01((float(progress) - low) / span))
+
+
 def _threshold(value: float, arrival: np.ndarray) -> np.ndarray:
     """把查找阈值换成到达数组的 dtype。
 
@@ -422,7 +485,10 @@ __all__ = [
     "RevealCursor",
     "build_arrival_field",
     "display_positions",
+    "glide_factor",
     "intro_world_positions",
+    "reindex_display_arrays",
+    "restrict_mask_to_grid",
     "reveal_factor",
     "sample_intro_targets",
     "shifted_origin",

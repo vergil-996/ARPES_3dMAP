@@ -991,10 +991,11 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
     fig = _new_figure(width_mm, height_mm, dpi, bool(options.transparent))
     ax = fig.add_axes([0.15, 0.15, 0.7, 0.7])
 
+    frozen_aspect = snapshot.payload.get("aspect")
     image = ax.imshow(
         img,
         cmap=cmap,
-        aspect="auto",
+        aspect="auto" if frozen_aspect is None else float(frozen_aspect),
         origin="lower",
         extent=ext,
         interpolation="spline16",   # 出版导出沿用样条平滑；主视图已改为最近邻硬边
@@ -1769,7 +1770,8 @@ def render_3d(snapshot, style, overrides, options, dpi: int) -> Figure:
             from bandscope.rendering.render_core import VolumeAlphaChannel
             from bandscope.rendering.local_enhancement import apply_volume_display
             from bandscope.processing.display_transfer import channels, opacity_reference_distance
-            reference_distance = opacity_reference_distance(snapshot.payload["full_shape"])
+            reference_distance = opacity_reference_distance(
+                snapshot.payload["full_shape"], snapshot.payload["spacing"])
             if alpha_channel is not None:
                 alpha_channel.detach()
             if enhancement is not None and (enhancement["active"] or independent):

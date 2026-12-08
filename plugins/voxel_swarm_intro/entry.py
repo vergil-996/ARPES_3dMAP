@@ -51,12 +51,11 @@ LEVEL_WARNING = "warning"
 
 
 class VoxelSwarmIntroPlugin(Plugin):
-    """插件主体。参数是插件级设置；外观页卡片只提供重播入口。"""
+    """插件主体。参数是插件级设置，唯一入口是插件管理里本插件的「设置」。"""
 
     def __init__(self):
         self._host = None
         self._params = SwarmParams()
-        self._panel: Optional[QWidget] = None
         self._settings_panel: Optional[QWidget] = None
         self._swarm: Optional[SwarmState] = None
         #: 正在准备的退场 / 吸回粒子状态；按来源 token 归属。
@@ -68,15 +67,14 @@ class VoxelSwarmIntroPlugin(Plugin):
     # 协议：面板
     # ------------------------------------------------------------------
     def create_panel(self, host):
-        # 延迟导入：加载插件时不需要 Qt 控件类，只有真正挂载面板才建。
-        from .controls import SwarmPanel
+        """不提供三维视图「外观」页卡片：返回 None，宿主按「无面板」处理。
 
+        仍然接下宿主句柄并载入已保存的默认值：入场与过渡准备失败时的提示要靠它，
+        参数也要在第一次渲染之前就位。
+        """
         self._host = host
         self._load_saved_defaults_once()
-        panel = SwarmPanel()
-        panel.replay_requested.connect(self._on_replay_requested)
-        self._panel = panel
-        return panel
+        return None
 
     def create_settings_panel(self, host):
         """参数面板；宿主挂进插件管理里本插件的设置对话框并负责释放。"""
@@ -217,7 +215,6 @@ class VoxelSwarmIntroPlugin(Plugin):
         self._swarm = None
         self._exit = None
         self._enter = None
-        self._panel = None
         self._settings_panel = None
         self._host = None
 
@@ -293,26 +290,6 @@ class VoxelSwarmIntroPlugin(Plugin):
             self._apply_params(SwarmParams.from_state(self._saved_defaults()))
         except Exception:
             pass
-
-    def _on_replay_requested(self) -> None:
-        host = self._host
-        if host is None:
-            return
-        if not self._params.clamped().enabled:
-            self._notify(
-                "入场效果已在插件设置里关闭；到插件管理里本插件的「设置」重新开启后才能重播。",
-                LEVEL_INFO,
-            )
-            return
-        try:
-            started = bool(host.replay_volume_intro())
-        except Exception as exc:
-            self._notify(f"无法重播入场效果：{exc}", LEVEL_WARNING)
-            return
-        if not started:
-            self._notify(
-                "入场效果没有启动：请确认当前是三维视图，且数据体已经加载。", LEVEL_INFO
-            )
 
     def _notify(self, message: str, level: str = LEVEL_INFO) -> None:
         host = self._host

@@ -347,7 +347,7 @@ class RotatedViewRecipeTests(unittest.TestCase):
         path = self.path.parent / "nested.bsview.json"
         path.write_text(ViewRecipeDocument(plain(document)).dumps(), encoding="utf-8")
         restored = ViewRecipeDocument.load(path).data
-        self.assertEqual(restored["schema_version"], 6)
+        self.assertEqual(restored["schema_version"], 7)
         target = next(page for page in restored["pages"] if page["page_id"] == "target")
         self.assertEqual(target["params"]["crop_regions"], [plain(angled)])
         self.assertEqual(

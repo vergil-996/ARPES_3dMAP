@@ -11,7 +11,9 @@ import numpy as np
 import pyvista as pv
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
-from bandscope.extensions.volume_intro import reveal_factor, smoothstep01
+from matplotlib import colormaps
+
+from bandscope.extensions.volume_intro import glide_factor, reveal_factor, smoothstep01
 from bandscope.processing import display_transfer
 from bandscope.rendering.render_core import (
     VolumeAlphaChannel,
@@ -371,6 +373,200 @@ class MaskedRevealTests(RevealTestCase):
         self.assertEqual(scalars.ndim, 1)
         np.testing.assert_array_equal(scalars, self.flat_intensity())
         self.assertEqual(self.session.volume.GetProperty().GetIndependentComponents(), 1)
+
+class MorphRevealTests(RevealTestCase):
+    """显示映射滑移：缓冲从上一页的显示数组插值到新页的显示数组。"""
+
+    WINDOW = (0.0, 0.6)
+
+    def _arrays(self, scale=1.0, shift=0.0):
+        """一份显示数组：颜色坐标与 alpha 都随平铺下标变化。"""
+        size = int(np.prod(SHAPE))
+        index = np.linspace(0.0, 1.0, size, dtype=np.float32)
+        arrays = np.empty((size, 2), dtype=np.float32)
+        arrays[:, 0] = np.clip(index * scale + shift, 0.0, 1.0)
+        arrays[:, 1] = np.clip(0.2 + 0.6 * index * scale, 0.0, 1.0)
+        return arrays
+
+    def _hidden(self, count=12):
+        baseline = self.expected_baseline()
+        return np.flatnonzero(baseline > 0.02)[:count]
+
+    def _morph(self, hidden=None, window=WINDOW, zero_hidden=False):
+        reveal = VolumeReveal(self.session, width=WIDTH)
+        baseline = reveal.begin(hidden=hidden)
+        outgoing = self._arrays(scale=1.0)
+        incoming = self._arrays(scale=0.5, shift=0.1)
+        if hidden is not None:
+            if zero_hidden:
+                outgoing[hidden] = 0.0
+            order = np.asarray(hidden, dtype=np.int64)
+            arrival = np.linspace(0.2, 0.8, order.size).astype(np.float32)
+            reveal.bind(order, arrival, baseline)
+        self.assertTrue(reveal.set_morph(outgoing, incoming, window=window))
+        return reveal, outgoing, incoming
+
+    def buffer(self, reveal):
+        return np.array(reveal._channel.buffer, dtype=np.float32, copy=True)
+
+    def test_frame_zero_equals_the_outgoing_arrays(self):
+        reveal, outgoing, _incoming = self._morph()
+        self.assertTrue(reveal.morph_active)
+        self.assertEqual(reveal.morph_blend(), 0.0)
+        np.testing.assert_allclose(self.buffer(reveal), outgoing, rtol=0, atol=1e-7)
+        scalars = self.mapper_scalars()
+        self.assertEqual(scalars.shape[1], 2)
+        self.assertTrue(np.all(scalars[:, 0] >= 0.0) and np.all(scalars[:, 0] <= 1.0))
+
+    def test_progress_one_equals_the_incoming_arrays_in_both_components(self):
+        reveal, _outgoing, incoming = self._morph(hidden=self._hidden(), zero_hidden=True)
+        reveal.advance(0.5)
+        reveal.advance(1.0)
+        np.testing.assert_allclose(self.buffer(reveal), incoming, rtol=0, atol=1e-7)
+        self.assertEqual(reveal.morph_blend(), 1.0)
+
+    def test_visible_voxels_interpolate_with_the_glide_factor(self):
+        hidden = self._hidden()
+        reveal, outgoing, incoming = self._morph(hidden=hidden, zero_hidden=True)
+        keep = np.ones(outgoing.shape[0], dtype=bool)
+        keep[hidden] = False
+        for progress in (0.15, 0.3, 0.45):
+            reveal.advance(progress)
+            factor = glide_factor(progress, self.WINDOW)
+            expected = outgoing[keep] + (incoming[keep] - outgoing[keep]) * factor
+            np.testing.assert_allclose(
+                self.buffer(reveal)[keep], expected, rtol=1e-6, atol=1e-6
+            )
+            self.assertAlmostEqual(reveal.morph_blend(), factor, places=9)
+
+    def test_hidden_voxels_stay_zero_until_their_arrival(self):
+        hidden = self._hidden()
+        reveal, _outgoing, _incoming = self._morph(hidden=hidden, zero_hidden=True)
+        arrival = np.asarray(reveal._arrival)
+        for progress in (0.0, 0.2, 0.5, 0.8, 0.95):
+            reveal.advance(progress)
+            alpha = reveal.alpha()
+            pending = hidden[arrival > progress]
+            if pending.size:
+                np.testing.assert_array_equal(alpha[pending], 0.0)
+
+    def test_glide_runs_without_an_arrival_field(self):
+        # 退场方向不绑定到达场：没有游标也要从上一页走到新页。
+        reveal, outgoing, incoming = self._morph()
+        self.assertIsNone(reveal._cursor)
+        reveal.advance(0.3)
+        factor = glide_factor(0.3, self.WINDOW)
+        expected = outgoing + (incoming - outgoing) * factor
+        np.testing.assert_allclose(self.buffer(reveal), expected, rtol=1e-6, atol=1e-6)
+        reveal.advance(1.0)
+        np.testing.assert_allclose(self.buffer(reveal), incoming, rtol=0, atol=1e-7)
+
+    def test_window_clamps_at_both_ends(self):
+        reveal, outgoing, incoming = self._morph(window=(0.2, 0.4))
+        reveal.advance(0.1)
+        np.testing.assert_allclose(self.buffer(reveal), outgoing, rtol=0, atol=1e-7)
+        reveal.advance(0.5)
+        np.testing.assert_allclose(self.buffer(reveal), incoming, rtol=0, atol=1e-7)
+
+    def test_mismatched_or_non_finite_arrays_are_refused(self):
+        reveal = VolumeReveal(self.session, width=WIDTH)
+        reveal.begin()
+        self.assertFalse(reveal.set_morph(self._arrays()[:-1], self._arrays()))
+        broken = self._arrays()
+        broken[0, 1] = np.nan
+        self.assertFalse(reveal.set_morph(broken, self._arrays()))
+        self.assertFalse(reveal.morph_active)
+        self.assertEqual(reveal.morph_blend(), 0.0)
+
+    def test_session_rerender_rebases_without_a_jump_and_keeps_display_space(self):
+        reveal, _outgoing, _incoming = self._morph()
+        reveal.advance(0.3)
+        before = self.buffer(reveal)
+        multiplier = np.full(SHAPE[2], 0.25, dtype=np.float64)
+        self.session.render(
+            self.data, LEVELS, "linear", show_axes=False, render=False,
+            opacity_multiplier=multiplier,
+        )
+        after = self.buffer(reveal)
+        # 重新定基的那一帧等于重绘之前的画面；颜色坐标仍在显示空间里。
+        np.testing.assert_allclose(after, before, rtol=1e-6, atol=1e-6)
+        self.assertTrue(np.all(after[:, 0] >= 0.0) and np.all(after[:, 0] <= 1.0))
+        # 新的目标是会话重绘之后的显示数组。
+        reveal.advance(1.0)
+        np.testing.assert_allclose(
+            self.buffer(reveal), self.session.export_display_arrays(), rtol=1e-6, atol=1e-6
+        )
+
+    def test_mapper_transfer_is_the_plain_palette_over_the_unit_range(self):
+        reveal, _outgoing, _incoming = self._morph()
+        prop = self.session.volume.GetProperty()
+        function = prop.GetRGBTransferFunction()
+        palette = colormaps.get_cmap("magma")
+        for position in (0.0, 1.0):
+            # 与 apply_volume_display 同一套做法：调色板按 8 位取样后写进传递函数。
+            expected = np.asarray(palette(position, bytes=True), dtype=np.float64)[:3] / 255.0
+            np.testing.assert_allclose(function.GetColor(position), expected, atol=1e-6)
+        self.assertEqual(tuple(self.session.volume.mapper.scalar_range), (0.0, 1.0))
+        self.assertEqual(prop.GetIndependentComponents(), 0)
+
+    def test_colorbar_follows_the_glide(self):
+        reveal = VolumeReveal(self.session, width=WIDTH)
+        reveal.begin()
+        info = dict(self.session.level_info)
+        outgoing_info = dict(info, black_value=0.0, white_value=1.0, gray_value=0.5)
+        incoming_info = dict(info, black_value=0.0, white_value=2.0, gray_value=1.0)
+        self.assertTrue(reveal.set_morph(
+            self._arrays(), self._arrays(scale=0.5), window=(0.0, 1.0),
+            outgoing_level_info=outgoing_info, incoming_level_info=incoming_info,
+        ))
+        bar = self.session.plotter.scalar_bars["Intensity"]
+        before = bar.GetLookupTable().GetMTime()
+        reveal.advance(0.5)
+        self.assertGreater(bar.GetLookupTable().GetMTime(), before)
+
+    def test_finish_restores_the_single_component_wiring(self):
+        reveal, _outgoing, _incoming = self._morph()
+        reveal.advance(0.5)
+        reveal.finish()
+        self.assertFalse(reveal.active)
+        self.assertFalse(reveal.morph_active)
+        self.assertIsNone(self.session._reveal)
+        scalars = self.mapper_scalars()
+        self.assertEqual(scalars.ndim, 1)
+        np.testing.assert_array_equal(scalars, self.flat_intensity())
+        prop = self.session.volume.GetProperty()
+        self.assertEqual(prop.GetIndependentComponents(), 1)
+        self.assertGreater(prop.GetScalarOpacity().GetSize(), 2)
+
+
+class ExportDisplayArraysTests(RevealTestCase):
+    """会话导出的显示数组：颜色坐标 + 最终 alpha，与二分量通道同构。"""
+
+    def test_plain_path_materializes_color_coordinates_and_alpha(self):
+        arrays = self.session.export_display_arrays()
+        self.assertEqual(arrays.shape, (int(np.prod(SHAPE)), 2))
+        color, alpha = display_transfer.channels(
+            self.session.level_data, self.session.level_info, self.session.opac_mode
+        )
+        np.testing.assert_allclose(arrays[:, 0], np.asarray(color).ravel(order="F"), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(arrays[:, 1], np.asarray(alpha).ravel(order="F"), rtol=1e-6, atol=1e-6)
+        self.assertTrue(np.all(arrays[:, 0] >= 0.0) and np.all(arrays[:, 0] <= 1.0))
+
+    def test_plugin_multiplier_is_included(self):
+        multiplier = np.full(SHAPE[2], 0.25, dtype=np.float64)
+        self.session.render(
+            self.data, LEVELS, "linear", show_axes=False, render=False,
+            opacity_multiplier=multiplier,
+        )
+        arrays = self.session.export_display_arrays()
+        np.testing.assert_allclose(
+            arrays[:, 1], self.expected_baseline(multiplier), rtol=1e-5, atol=1e-6
+        )
+
+    def test_missing_data_returns_none(self):
+        session = VolumeRenderSession(self.plotter)
+        self.assertIsNone(session.export_display_arrays())
+
 
 if __name__ == "__main__":
     unittest.main()

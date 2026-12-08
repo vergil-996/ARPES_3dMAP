@@ -85,7 +85,6 @@ def main():
         assert not window.theme_switch.grab().isNull()
         assert window.btn_tb_settings.iconSize() == QSize(18, 18)
         assert not window.left_workspace.page_tree.source_icon.icon().isNull()
-        assert not window.left_workspace.view_icon.icon().isNull()
         capture(window, f"main-{name}.png")
         overlay = window.canvas_tool_overlay
         overlay.focus_button.click()

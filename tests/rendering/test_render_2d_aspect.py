@@ -1,7 +1,8 @@
-"""2D 图像比例：kx–ky 面按物理坐标 1:1，含能量轴的图继续铺满画布。
+"""2D 图像比例：由绘制比例给出的数值 aspect 决定，缺省时铺满画布。
 
-回归背景：图像曾统一用 aspect='auto' 绘制，形状完全跟随窗口宽高比，
-小窗里看着是圆的 Fermi 面一进全屏就被拉成横椭圆。
+回归背景：图像曾统一用 aspect='auto' 绘制，形状完全跟随窗口宽高比，小窗里看着
+是圆的 Fermi 面一进全屏就被拉成横椭圆。现在比例由绘制比例统一给出，并且必须
+进渲染签名——否则快速刷新会从旧底图里 blit 出过期的版式。
 """
 import unittest
 from unittest.mock import Mock
@@ -48,7 +49,7 @@ def _scale_per_unit(axes):
 
 
 class Render2DAspectTests(unittest.TestCase):
-    def test_kx_ky_slice_keeps_physical_one_to_one_scale(self):
+    def test_unit_aspect_keeps_physical_one_to_one_scale(self):
         coords = _coords()
         data, slice_info = _slice_for_axis(2, coords)
 
@@ -56,53 +57,79 @@ class Render2DAspectTests(unittest.TestCase):
             with self.subTest(window=f"{width_px}x{height_px}"):
                 figure, canvas, axes = _figure(width_px, height_px)
                 VisualEngine.render_2d_slice(
-                    axes, canvas, data, slice_info, (0, 50, 100), coords
+                    axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=1.0
                 )
                 canvas.draw()
                 scale_x, scale_y = _scale_per_unit(axes)
                 self.assertAlmostEqual(scale_x, scale_y, delta=0.02 * scale_x)
 
-    def test_kx_ky_slice_keeps_its_shape_when_the_window_grows(self):
+    def test_numeric_aspect_stretches_the_vertical_axis(self):
+        coords = _coords()
+        data, slice_info = _slice_for_axis(1, coords)
+        figure, canvas, axes = _figure(1200, 900)
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=2.0
+        )
+        canvas.draw()
+        scale_x, scale_y = _scale_per_unit(axes)
+        self.assertAlmostEqual(scale_y / scale_x, 2.0, delta=0.02)
+
+    def test_aspect_keeps_its_shape_when_the_window_grows(self):
         coords = _coords()
         data, slice_info = _slice_for_axis(2, coords)
         figure, canvas, axes = _figure(760, 560)
-        VisualEngine.render_2d_slice(axes, canvas, data, slice_info, (0, 50, 100), coords)
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=1.0
+        )
         canvas.draw()
         small = axes.bbox.bounds
 
         figure.set_size_inches(19.0, 9.8)
         canvas.draw()
         wide = axes.bbox.bounds
-        self.assertAlmostEqual(
-            small[2] / small[3], wide[2] / wide[3], delta=0.01
-        )
+        self.assertAlmostEqual(small[2] / small[3], wide[2] / wide[3], delta=0.01)
         # 全屏下只是变大，不再被横向拉扁
         self.assertGreater(wide[2], small[2])
 
-    def test_energy_momentum_slice_still_fills_the_panel(self):
+    def test_missing_aspect_still_fills_the_panel(self):
         coords = _coords()
-        for axis in (0, 1):
-            with self.subTest(axis=axis):
-                data, slice_info = _slice_for_axis(axis, coords)
-                figure, canvas, axes = _figure(1900, 980)
-                VisualEngine.render_2d_slice(
-                    axes, canvas, data, slice_info, (0, 50, 100), coords
-                )
-                canvas.draw()
-                self.assertEqual(axes.get_aspect(), "auto")
-                slot = axes.get_position(original=True)
-                self.assertAlmostEqual(
-                    axes.bbox.width, slot.width * figure.get_figwidth() * figure.dpi, delta=1.5
-                )
+        data, slice_info = _slice_for_axis(1, coords)
+        figure, canvas, axes = _figure(1900, 980)
+        VisualEngine.render_2d_slice(axes, canvas, data, slice_info, (0, 50, 100), coords)
+        canvas.draw()
+        self.assertEqual(axes.get_aspect(), "auto")
+        slot = axes.get_position(original=True)
+        self.assertAlmostEqual(
+            axes.bbox.width, slot.width * figure.get_figwidth() * figure.dpi, delta=1.5
+        )
+
+    def test_changing_aspect_forces_a_full_rebuild(self):
+        """比例进渲染签名：改了比例就不能走快速刷新的旧底图。"""
+
+        coords = _coords()
+        data, slice_info = _slice_for_axis(2, coords)
+        figure, canvas, axes = _figure(1200, 900)
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=1.0
+        )
+        canvas.draw()
+        self.assertAlmostEqual(float(axes.get_aspect()), 1.0)
+
+        canvas.draw_idle = Mock()
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords,
+            quality="preview", aspect=2.0,
+        )
+        self.assertAlmostEqual(float(axes.get_aspect()), 2.0)
 
     def test_colorbar_is_glued_to_the_image_in_both_modes(self):
         coords = _coords()
-        for axis in (1, 2):
+        for axis, aspect in ((1, 2.0), (2, 1.0)):
             with self.subTest(axis=axis):
                 data, slice_info = _slice_for_axis(axis, coords)
                 figure, canvas, axes = _figure(1900, 980)
                 VisualEngine.render_2d_slice(
-                    axes, canvas, data, slice_info, (0, 50, 100), coords
+                    axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=aspect
                 )
                 canvas.draw()
                 colorbar = axes._arpes_colorbar
@@ -119,7 +146,9 @@ class Render2DAspectTests(unittest.TestCase):
         coords = _coords()
         data, slice_info = _slice_for_axis(2, coords)
         figure, canvas, axes = _figure(1200, 900)
-        VisualEngine.render_2d_slice(axes, canvas, data, slice_info, (0, 50, 100), coords)
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=1.0
+        )
         canvas.draw()
         colorbar = axes._arpes_colorbar
 
@@ -132,7 +161,9 @@ class Render2DAspectTests(unittest.TestCase):
         coords = _coords()
         data, slice_info = _slice_for_axis(2, coords)
         figure, canvas, axes = _figure(1200, 900)
-        VisualEngine.render_2d_slice(axes, canvas, data, slice_info, (0, 50, 100), coords)
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=1.0
+        )
         canvas.draw()
         self.assertEqual(float(axes.get_aspect()), 1.0)
 
@@ -157,7 +188,7 @@ class Render2DAspectTests(unittest.TestCase):
         self.assertEqual(axes.get_aspect(), "auto")
 
         VisualEngine.render_2d_slice(
-            axes, canvas, kx_ky_data, kx_ky_info, (0, 50, 100), coords
+            axes, canvas, kx_ky_data, kx_ky_info, (0, 50, 100), coords, aspect=1.0
         )
         canvas.draw()
         scale_x, scale_y = _scale_per_unit(axes)
@@ -167,7 +198,9 @@ class Render2DAspectTests(unittest.TestCase):
         coords = _coords(n_x=60, n_y=60, n_e=24)
         data, slice_info = _slice_for_axis(2, coords)
         figure, canvas, axes = _figure(1900, 980)
-        VisualEngine.render_2d_slice(axes, canvas, data, slice_info, (0, 50, 100), coords)
+        VisualEngine.render_2d_slice(
+            axes, canvas, data, slice_info, (0, 50, 100), coords, aspect=1.0
+        )
         canvas.draw()
         image_box = axes.bbox
         outside_x = int(max(image_box.x0 - 30, 1))
@@ -183,17 +216,12 @@ class Render2DAspectTests(unittest.TestCase):
             (0, 0, 1),
             coords,
             quality="preview",
+            aspect=1.0,
         )
 
         frame = np.asarray(canvas.buffer_rgba())
         np.testing.assert_array_equal(frame[400, outside_x], before_outside)
         self.assertFalse(np.array_equal(frame[400, int(image_box.x1) - 30], before_inside))
-
-    def test_aspect_policy_reads_the_slice_axis(self):
-        self.assertTrue(VisualEngine._2d_uses_equal_aspect({"axis": 2}))
-        self.assertFalse(VisualEngine._2d_uses_equal_aspect({"axis": 0}))
-        self.assertFalse(VisualEngine._2d_uses_equal_aspect({"axis": 1}))
-        self.assertFalse(VisualEngine._2d_uses_equal_aspect({}))
 
 
 if __name__ == "__main__":

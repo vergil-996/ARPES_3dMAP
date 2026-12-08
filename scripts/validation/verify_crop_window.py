@@ -22,7 +22,7 @@ from bandscope.app.qt_bootstrap import configure_qt_high_dpi, configure_qt_plugi
 configure_qt_high_dpi()
 configure_qt_plugin_path()
 
-from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QRect, Qt, QTimer
 from PyQt5.QtGui import QColor, QMouseEvent, QPainter, QPixmap
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
@@ -153,14 +153,13 @@ def main():
         check("展开主框选按钮启用交互并建立草稿",
               window.crop_controller.enabled and window.crop_controller.selection is not None)
         parent = overlay.parentWidget()
-        anchor = selection_button.mapTo(parent, QPoint(0, 0))
-        expected_x = max(0, min(anchor.x() - selection_panel.width() - 8,
-                                max(0, parent.width() - selection_panel.width())))
-        expected_y = max(0, min(anchor.y() + (selection_button.height() - selection_panel.height()) // 2,
-                                max(0, parent.height() - selection_panel.height())))
-        check(f"次级工具条位置正确（{selection_panel.pos()} / 预期 {(expected_x, expected_y)}）",
-              selection_panel.x() == expected_x and selection_panel.y() == expected_y
-              and parent.rect().contains(selection_panel.geometry()))
+        anchor = selection_button.mapToGlobal(QPoint(0, 0))
+        # 次级栏现在是顶层透明浮窗：自身坐标是全局的，按全局矩形核对。
+        panel_rect = QRect(selection_panel.mapToGlobal(QPoint(0, 0)), selection_panel.size())
+        parent_rect = QRect(parent.mapToGlobal(QPoint(0, 0)), parent.size())
+        check(f"次级工具条落在主按钮左侧并留在所属视图内（{panel_rect} / 按钮 {anchor}）",
+              panel_rect.x() + panel_rect.width() + 8 <= anchor.x()
+              and parent_rect.contains(panel_rect))
 
         click(crop_button)
         check("真实点击初级「裁剪」直接呼出范围窗口", crop_button.isChecked() and popup.isVisible())

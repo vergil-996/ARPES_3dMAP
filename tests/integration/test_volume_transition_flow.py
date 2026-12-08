@@ -26,6 +26,7 @@ from bandscope.extensions.plugin_host import INTRO_SAMPLE_SEED, PluginSession
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
     intro_world_positions,
+    reindex_display_arrays,
     sample_intro_targets,
     shifted_origin,
 )
@@ -127,6 +128,8 @@ class SwarmTransitionFlowTests(unittest.TestCase):
         # 主窗口桩：过渡触发入口只读这几样东西。
         self.analyzer = My3DAnalyzer.__new__(My3DAnalyzer)
         self.analyzer.plugin_session = self.session
+        self.analyzer.volume_session = self.volume_session
+        self.analyzer.page_render = SimpleNamespace(get_selected_cmap=lambda: "magma")
         self.analyzer.__dict__["_pending_volume_transition"] = None
         self.analyzer.__dict__["_last_3d_spec"] = None
 
@@ -144,27 +147,49 @@ class SwarmTransitionFlowTests(unittest.TestCase):
             full_shape=context.get("full_shape"),
         )
 
-    def arm(self, kind, other, page_id="home"):
+    def snapshot(self, context, page_id):
+        """让会话渲染 context 并导出它的显示数组快照（与主窗口捕获点同一套）。"""
+        self.render(context)
+        domain = self.volume_session.domain()
+        return {
+            "display": self.volume_session.export_display_arrays(),
+            "shape": tuple(self.volume_session.shape),
+            "full_shape": tuple(domain[0]),
+            "data_bounds": tuple(domain[1]),
+            "level_info": dict(self.volume_session.level_info),
+            "cmap": "magma",
+            "page_id": page_id,
+        }
+
+    def arm(self, kind, other, page_id="home", *, snapshot=None, other_page_id=""):
         """按 on_cut / 切回来源页落下的载荷形状落待播载荷。"""
-        self.analyzer.__dict__["_pending_volume_transition"] = {
+        payload = {
             "kind": kind,
             "page_id": page_id,
             "other": {
                 "data": other["data"],
                 "full_shape": other.get("full_shape"),
                 "data_bounds": other.get("data_bounds"),
+                "page_id": other_page_id,
             },
         }
+        if snapshot is not None:
+            payload["outgoing"] = snapshot
+        self.analyzer.__dict__["_pending_volume_transition"] = payload
+        return payload
 
-    def start(self, kind, other, current, page_id="home"):
+    def start(self, kind, other, current, page_id="home", *, snapshot=None, other_page_id=""):
         """渲染新页，再由主窗口取走待播载荷；返回宿主里的过渡运行状态。"""
         self.render(current)
-        self.arm(kind, other, page_id)
+        self.arm(kind, other, page_id, snapshot=snapshot, other_page_id=other_page_id)
         self.analyzer._maybe_start_volume_transition(current, SimpleNamespace(page_id=page_id))
         timer = self.session._transition_timer
         if timer is not None:
             timer.stop()
         return self.session._transition
+
+    def buffer(self, run):
+        return np.array(run.reveal._channel.buffer, dtype=np.float32, copy=True)
 
     def start_exit(self):
         return self.start("exit", self.full, self.cropped)
@@ -337,6 +362,138 @@ class SwarmTransitionFlowTests(unittest.TestCase):
         }
         analyzer._arm_enter_transition(target)
         self.assertIsNone(analyzer.__dict__.get("_pending_volume_transition"))
+
+    def test_parent_to_child_activation_arms_the_exit(self):
+        analyzer = self.analyzer
+        analyzer._compute_render_context = lambda spec: self.full
+        parent = SimpleNamespace(page_id="home", source_page_id=None, params={})
+        child = SimpleNamespace(
+            page_id="cut", source_page_id="home", params={"crop_regions": [{"operation": "crop"}]}
+        )
+        analyzer.__dict__["_last_3d_spec"] = parent
+        analyzer.__dict__["_pending_volume_transition"] = None
+        analyzer._arm_page_transition(child)
+        payload = analyzer.__dict__.get("_pending_volume_transition")
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["kind"], "exit")
+        self.assertEqual(payload["page_id"], "cut")
+        self.assertEqual(payload["other"]["page_id"], "home")
+
+        # 反方向（子页 → 父页）仍然是吸回。
+        analyzer.__dict__["_last_3d_spec"] = child
+        analyzer.__dict__["_pending_volume_transition"] = None
+        analyzer._arm_page_transition(parent)
+        payload = analyzer.__dict__.get("_pending_volume_transition")
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["kind"], "enter")
+
+        # 无关页面之间不落载荷；裁剪创建时落下的同页退场载荷原样保留。
+        analyzer.__dict__["_last_3d_spec"] = SimpleNamespace(page_id="other", params={})
+        analyzer.__dict__["_pending_volume_transition"] = None
+        analyzer._arm_page_transition(child)
+        self.assertIsNone(analyzer.__dict__.get("_pending_volume_transition"))
+        analyzer.__dict__["_pending_volume_transition"] = {
+            "kind": "exit", "page_id": "cut", "other": {}
+        }
+        analyzer._arm_page_transition(child)
+        self.assertEqual(analyzer.__dict__["_pending_volume_transition"]["kind"], "exit")
+
+    def test_capture_snapshots_the_previous_page_before_the_new_render(self):
+        analyzer = self.analyzer
+        snapshot = self.snapshot(self.full, "home")
+        analyzer.__dict__["_last_3d_spec"] = SimpleNamespace(page_id="home")
+        payload = analyzer.__dict__["_pending_volume_transition"] = {
+            "kind": "exit",
+            "page_id": "cut",
+            "other": {
+                "data": self.full["data"],
+                "full_shape": SHAPE,
+                "data_bounds": None,
+                "page_id": "home",
+            },
+        }
+        analyzer._capture_pending_transition_display()
+        outgoing = payload["outgoing"]
+        self.assertIsNotNone(outgoing)
+        self.assertEqual(outgoing["page_id"], "home")
+        self.assertEqual(outgoing["shape"], SHAPE)
+        # 与直接导出的上一页显示数组一致；新页渲染之后快照仍然不变。
+        np.testing.assert_array_equal(outgoing["display"], snapshot["display"])
+        self.render(self.cropped)
+        np.testing.assert_array_equal(payload["outgoing"]["display"], snapshot["display"])
+
+    def test_capture_is_skipped_without_a_transition_plugin_or_a_matching_page(self):
+        analyzer = self.analyzer
+        analyzer.__dict__["_last_3d_spec"] = SimpleNamespace(page_id="home")
+        payload = analyzer.__dict__["_pending_volume_transition"] = {
+            "kind": "exit",
+            "page_id": "cut",
+            "other": {"data": self.full["data"], "page_id": "home"},
+        }
+        analyzer.plugin_session = None
+        analyzer._capture_pending_transition_display()
+        self.assertIsNone(payload.get("outgoing"))
+        self.assertTrue(payload.get("outgoing_failed"))
+
+        analyzer.plugin_session = self.session
+        analyzer.__dict__["_last_3d_spec"] = SimpleNamespace(page_id="elsewhere")
+        payload.pop("outgoing_failed", None)
+        analyzer._capture_pending_transition_display()
+        self.assertIsNone(payload.get("outgoing"))
+        self.assertTrue(payload.get("outgoing_failed"))
+
+    def test_exit_with_a_snapshot_starts_from_the_parent_picture(self):
+        snapshot = self.snapshot(self.full, "home")
+        run = self.start(
+            "exit", self.full, self.cropped, page_id="cut",
+            snapshot=snapshot, other_page_id="home",
+        )
+        # 基准取换页渲染之后：过渡不改动新页的原始强度。
+        before = self.digest()
+        self.assertIsNotNone(run)
+        self.assertIsNotNone(run.reveal)
+        self.assertTrue(run.morph_active)
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 2)
+        hidden = np.flatnonzero(np.asarray(run.hidden))
+        buffer = self.buffer(run)
+        np.testing.assert_array_equal(buffer[hidden], 0.0)
+        keep = np.ones(buffer.shape[0], dtype=bool)
+        keep[hidden] = False
+        expected = reindex_display_arrays(
+            snapshot["display"], snapshot["shape"], snapshot["data_bounds"],
+            self.cropped["data"].shape, self.cropped["data_bounds"],
+        )
+        np.testing.assert_allclose(buffer[keep], expected[keep], rtol=1e-6, atol=1e-6)
+        self.advance_to(1.0)
+        self.assertIsNone(self.session._transition)
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
+        self.assertEqual(self.digest(), before)
+
+    def test_enter_with_a_snapshot_starts_from_the_child_picture(self):
+        snapshot = self.snapshot(self.cropped, "cut")
+        self.render(self.full)
+        incoming = self.volume_session.export_display_arrays()
+        before = self.digest()
+        run = self.start(
+            "enter", self.cropped, self.full, page_id="home",
+            snapshot=snapshot, other_page_id="cut",
+        )
+        self.assertIsNotNone(run)
+        self.assertTrue(run.morph_active)
+        hidden = np.flatnonzero(np.asarray(run.hidden))
+        buffer = self.buffer(run)
+        np.testing.assert_array_equal(buffer[hidden], 0.0)
+        keep = np.ones(buffer.shape[0], dtype=bool)
+        keep[hidden] = False
+        expected = reindex_display_arrays(
+            snapshot["display"], snapshot["shape"], snapshot["data_bounds"],
+            self.full["data"].shape, self.volume_session.domain()[1],
+        )
+        np.testing.assert_allclose(buffer[keep], expected[keep], rtol=1e-6, atol=1e-6)
+        self.advance_to(1.0)
+        self.assertIsNone(self.session._transition)
+        self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
+        self.assertEqual(self.digest(), before)
 
     def test_enter_is_armed_only_for_crop_derivatives(self):
         analyzer = self.analyzer

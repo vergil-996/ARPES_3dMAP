@@ -21,6 +21,7 @@ import numpy as np
 
 from bandscope.core.crop_model import CropSelection, apply_selection
 from bandscope.extensions.plugin_host import (
+    INTRO_LANDING_GAIN_MAX,
     INTRO_OVERLAY_EPSILON,
     INTRO_SAMPLE_SEED,
     MAX_INTRO_DURATION,
@@ -32,6 +33,7 @@ from bandscope.extensions.plugin_host import (
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
     intro_world_positions,
+    reindex_display_arrays,
     sample_intro_targets,
     shifted_origin,
     vtk_flat_indices,
@@ -54,6 +56,7 @@ from tests.support.volume_intro import (
 
 # 宿主画第一帧时才导入渲染模块；提前导入，避免在假时钟下发生重量级导入。
 from bandscope.rendering import volume_intro as _rendering_intro  # noqa: F401
+from bandscope.rendering.volume_intro import intro_rgba
 
 PLUGIN_ID = "transition_probe"
 REQUIRES_APP = ">=1.25.0,<2.0.0"
@@ -413,6 +416,13 @@ class BeginTests(TransitionSessionTestCase):
         # 目标体素在 VTK 点序下的下标与宿主抽样一致。
         self.assertEqual(run.target_voxel_index.size, run.source.point_count)
 
+    def test_can_play_reports_the_ready_plugin_and_its_directions(self):
+        self.assertTrue(self.session.can_play_volume_transition())
+        self.assertTrue(self.session.can_play_volume_transition("exit"))
+        self.assertTrue(self.session.can_play_volume_transition("enter"))
+        # 方向是否参与由插件自己声明：合成插件对任何方向都报同样的点数。
+        self.assertEqual(self.plugin.kinds[-2:], ["exit", "enter"])
+
     def test_unknown_kind_is_refused(self):
         self.assertFalse(self.begin("sideways", self.full_context, self.cropped_context))
         self.assertIsNone(self.session._transition)
@@ -471,6 +481,179 @@ class BeginTests(TransitionSessionTestCase):
                 session.cancel_volume_transition()
 
 
+class GlideSessionTests(TransitionSessionTestCase):
+    """带上一页显示数组快照的过渡：映射滑移、退场揭示通道与粒子校准。"""
+
+    def setUp(self):
+        super().setUp()
+        # 亮区放在裁剪范围之外：整页与裁剪页的归一化范围不同，滑移才有东西可做。
+        self.data = self.data.copy()
+        self.data[0:2, :, :] = 2.0
+        self.full_context = dict(self.full_context, data=self.data)
+        self.cropped_context = apply_selection(
+            self.full_context, CropSelection("3d", ("X", "Y", "E"), (4, 11, 4, 11, 5, 14))
+        )
+        self.window.current_render_context = self.full_context
+
+    def snapshot(self, context, page_id):
+        """让会话渲染 context 并导出它的显示数组快照（与主窗口捕获点同一套）。"""
+        self.volume_session.render(
+            context["data"], LEVELS, "linear", show_axes=False, render=False,
+            data_bounds=context.get("data_bounds"), full_shape=context.get("full_shape"),
+        )
+        domain = self.volume_session.domain()
+        return {
+            "display": self.volume_session.export_display_arrays(),
+            "shape": tuple(self.volume_session.shape),
+            "full_shape": tuple(domain[0]),
+            "data_bounds": tuple(domain[1]),
+            "level_info": dict(self.volume_session.level_info),
+            "cmap": "magma",
+            "page_id": page_id,
+        }
+
+    def begin_with(self, kind, other, current, snapshot, other_page_id):
+        self.set_current(current)
+        started = self.session.begin_volume_transition(
+            kind, dict(other, page_id=other_page_id), outgoing=snapshot
+        )
+        timer = self.session._transition_timer
+        if timer is not None:
+            timer.stop()
+        return started
+
+    def buffer(self, run):
+        return np.array(run.reveal._channel.buffer, dtype=np.float32, copy=True)
+
+    def test_exit_with_a_snapshot_attaches_a_glide_reveal(self):
+        snapshot = self.snapshot(self.full_context, "source")
+        self.assertTrue(self.begin_with(
+            "exit", self.full_context, self.cropped_context, snapshot, "source"
+        ))
+        run = self.session._transition
+        self.assertIsNotNone(run.reveal)
+        self.assertTrue(run.morph_active)
+        self.assert_revealing()
+        self.assertTrue(self.session.transition_reveal_stats()["morph_active"])
+        # 第 0 帧：缓冲等于上一页显示数组重索引到子页网格；被去掉的体素为 0。
+        hidden = np.flatnonzero(np.asarray(run.hidden))
+        expected = reindex_display_arrays(
+            snapshot["display"], snapshot["shape"], snapshot["data_bounds"],
+            self.cropped_context["data"].shape, self.cropped_context["data_bounds"],
+        )
+        buffer = self.buffer(run)
+        np.testing.assert_array_equal(buffer[hidden], 0.0)
+        keep = np.ones(buffer.shape[0], dtype=bool)
+        keep[hidden] = False
+        np.testing.assert_allclose(buffer[keep], expected[keep], rtol=1e-6, atol=1e-6)
+
+    def test_exit_particles_start_with_the_outgoing_appearance(self):
+        snapshot = self.snapshot(self.full_context, "source")
+        self.assertTrue(self.begin_with(
+            "exit", self.full_context, self.cropped_context, snapshot, "source"
+        ))
+        run = self.session._transition
+        self.assertIsNotNone(run.particle_out)
+        self.assertEqual(run.particle_out.shape[0], run.source.point_count)
+        # 第 0 帧的粒子颜色来自上一页的颜色坐标，而不是新页的显示位置。
+        expected = intro_rgba(
+            run.particle_out[:, 0], "magma", self.volume_session.level_info
+        )
+        alpha = np.float32(0.9) * run.exit_alpha0
+        alive = alpha > INTRO_OVERLAY_EPSILON
+        np.testing.assert_allclose(
+            self.overlay.last_rgba[:, :3], expected[alive][:, :3], rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(self.overlay.last_rgba[:, 3], alpha[alive], rtol=1e-5, atol=1e-5)
+        self.assertTrue(np.all(run.exit_alpha0 >= 0.0) and np.all(run.exit_alpha0 <= 1.0))
+        self.assertLessEqual(run.exit_gain, INTRO_LANDING_GAIN_MAX)
+
+    def test_enter_glides_from_the_child_page_and_keeps_hidden_voxels_dark(self):
+        snapshot = self.snapshot(self.cropped_context, "cut")
+        self.set_current(self.full_context)
+        incoming = self.volume_session.export_display_arrays()
+        started = self.session.begin_volume_transition(
+            "enter", dict(self.cropped_context, page_id="cut"), outgoing=snapshot
+        )
+        timer = self.session._transition_timer
+        if timer is not None:
+            timer.stop()
+        self.assertTrue(started)
+        run = self.session._transition
+        self.assertTrue(run.morph_active)
+        hidden = np.flatnonzero(np.asarray(run.hidden))
+        expected = reindex_display_arrays(
+            snapshot["display"], snapshot["shape"], snapshot["data_bounds"],
+            self.full_context["data"].shape, self.volume_session.domain()[1],
+        )
+        buffer = self.buffer(run)
+        np.testing.assert_array_equal(buffer[hidden], 0.0)
+        keep = np.ones(buffer.shape[0], dtype=bool)
+        keep[hidden] = False
+        np.testing.assert_allclose(buffer[keep], expected[keep], rtol=1e-6, atol=1e-6)
+        # 中段：尚未到达的隐藏体素仍然严格为 0。
+        self.advance_to(0.6)
+        order = np.asarray(run.reveal._order)
+        arrival = np.asarray(run.reveal._arrival)
+        alpha = run.reveal.alpha()
+        pending = order[arrival > 0.6]
+        self.assertGreater(pending.size, 0)
+        np.testing.assert_array_equal(alpha[pending], 0.0)
+        # 末帧：两个分量都回到新页的显示数组。
+        run.reveal.advance(1.0)
+        np.testing.assert_allclose(self.buffer(run), incoming, rtol=1e-6, atol=1e-6)
+        self.session.cancel_volume_transition()
+
+    def test_slow_frames_switch_the_glide_to_every_other_frame(self):
+        snapshot = self.snapshot(self.full_context, "source")
+        self.overlay = _SlowOverlay(self.clock, 0.2)
+        self.session = PluginSession(
+            self.window, manager=self.manager, intro_overlay=self.overlay
+        )
+        self.addCleanup(self.session.shutdown)
+        self.assertTrue(self.begin_with(
+            "exit", self.full_context, self.cropped_context, snapshot, "source"
+        ))
+        run = self.session._transition
+        self.assertTrue(run.morph_active)
+        for _ in range(6):
+            if self.session._transition is not run:
+                break
+            self.tick(0.01)
+        self.assertEqual(run.morph_stride, 2)
+        self.assertEqual(self.session.transition_reveal_stats()["morph_stride"], 2)
+
+    def test_identical_mappings_keep_the_plain_exit_path(self):
+        # 两页的归一化范围完全相同：滑移不启用，退场照旧不挂揭示通道。
+        data = np.full(self.volume_shape, 0.25, dtype=np.float32)
+        data[8, 8, :] = 1.0
+        full = dict(self.full_context, data=data)
+        cropped = apply_selection(full, CropSelection("3d", ("X", "Y", "E"), (4, 11, 4, 11, 5, 14)))
+        snapshot = self.snapshot(full, "source")
+        self.assertTrue(self.begin_with("exit", full, cropped, snapshot, "source"))
+        run = self.session._transition
+        self.assertIsNone(run.reveal)
+        self.assertFalse(run.morph_active)
+        self.assert_single_component()
+
+    def test_snapshot_from_another_page_is_ignored(self):
+        snapshot = self.snapshot(self.full_context, "elsewhere")
+        self.assertTrue(self.begin_with(
+            "exit", self.full_context, self.cropped_context, snapshot, "source"
+        ))
+        run = self.session._transition
+        self.assertIsNone(run.reveal)
+        self.assertFalse(run.morph_active)
+
+    def test_snapshot_with_a_mismatched_grid_is_ignored(self):
+        snapshot = self.snapshot(self.full_context, "source")
+        broken = dict(snapshot, shape=(4, 4, 4), data_bounds=(0, 3, 0, 3, 0, 3))
+        self.assertTrue(self.begin_with(
+            "exit", self.full_context, self.cropped_context, broken, "source"
+        ))
+        self.assertFalse(self.session._transition.morph_active)
+
+
 class NoCapabilityTests(TransitionSessionTestCase):
     capabilities = ["volume_intro_overlay"]
 
@@ -478,6 +661,8 @@ class NoCapabilityTests(TransitionSessionTestCase):
         self.assertFalse(self.begin_exit())
         self.assertIsNone(self.session._transition)
         self.assertEqual(self.plugin.started, [])
+        self.assertFalse(self.session.can_play_volume_transition())
+        self.assertFalse(self.session.can_play_volume_transition("exit"))
 
 
 class FrameTests(TransitionSessionTestCase):

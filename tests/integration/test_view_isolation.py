@@ -1,0 +1,373 @@
+# -*- coding: utf-8 -*-
+"""多视图隔离：交互对象按视图持有、盒框叠加渲染器不串视图、失焦记住 / 聚焦恢复、
+新建结果页开新视图。
+
+不需要 OpenGL：渲染面用普通 QWidget 与假 plotter，页面树是合成的。
+"""
+import os
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from types import SimpleNamespace
+
+import vtk
+from PyQt5.QtWidgets import QApplication, QWidget
+
+from bandscope.app.refactored_app import My3DAnalyzer
+from bandscope.app.view_surfaces import ViewSurfaces
+from bandscope.ui import theme
+from bandscope.ui.crop_controls import CropController
+from bandscope.ui.view_grid import MAX_VIEWS
+from tests.support.pages import HOME_ID, make_workspace, page_spec, reset_workspace_settings
+
+
+class _FakeRenderWindow:
+    def __init__(self):
+        self.renderers = []
+
+    def AddRenderer(self, renderer):
+        self.renderers.append(renderer)
+
+    def HasRenderer(self, renderer):
+        return any(item is renderer for item in self.renderers)
+
+    def RemoveRenderer(self, renderer):
+        self.renderers = [item for item in self.renderers if item is not renderer]
+
+
+class _FakePlotter:
+    def __init__(self):
+        self.ren_win = _FakeRenderWindow()
+        self.renderer = vtk.vtkRenderer()
+        self.box_widgets = []
+        self.rendered = 0
+
+    def render(self):
+        self.rendered += 1
+
+
+class _FakeBoxWidget:
+    def __init__(self):
+        self.off = 0
+
+    def Off(self):
+        self.off += 1
+
+
+class _FakeOverlay:
+    def __init__(self):
+        self.captured = []
+        self.restored = []
+        self.focus_calls = []
+        self.state = {"buttons": {}}
+        self.crop_button = None
+        self.erase_button = None
+
+    def capture_state(self):
+        self.captured.append(dict(self.state))
+        return dict(self.state)
+
+    def restore_state(self, state, *, reopen_panels=True):
+        self.restored.append((dict(state or {}), bool(reopen_panels)))
+
+    def set_focused(self, focused, *, animate=True):
+        self.focus_calls.append((bool(focused), bool(animate)))
+
+    def raise_(self):
+        pass
+
+
+def _surfaces(view_id, *, plotter=None, overlay=None):
+    return ViewSurfaces(
+        view_id=view_id,
+        stack=QWidget(),
+        plotter=plotter if plotter is not None else _FakePlotter(),
+        fig=None,
+        canvas_2d=None,
+        ax_2d=None,
+        blank=None,
+        volume_session=None,
+        canvas_tool_overlay=overlay if overlay is not None else _FakeOverlay(),
+    )
+
+
+def _host(*surfaces_list):
+    host = My3DAnalyzer.__new__(My3DAnalyzer)
+    host.__dict__["_view_surfaces"] = {item.view_id: item for item in surfaces_list}
+    host.__dict__["_active_surfaces"] = surfaces_list[0] if surfaces_list else None
+    return host
+
+
+class _AppFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        theme.apply_siui_palette()
+
+
+class InteractionPropertyTests(_AppFixture):
+    def test_reads_and_writes_follow_the_active_view(self):
+        first, second = _surfaces("v1"), _surfaces("v2")
+        host = _host(first, second)
+
+        host._crop_box_widgets[1] = "widget-a"
+        self.assertEqual(first.interaction.crop_box_widgets, {1: "widget-a"})
+
+        host.__dict__["_active_surfaces"] = second
+        self.assertEqual(host._crop_box_widgets, {})
+        host._crop_box_widgets[2] = "widget-b"
+        self.assertEqual(second.interaction.crop_box_widgets, {2: "widget-b"})
+        self.assertEqual(first.interaction.crop_box_widgets, {1: "widget-a"})
+
+    def test_bare_host_falls_back_to_instance_overrides(self):
+        host = My3DAnalyzer.__new__(My3DAnalyzer)
+
+        host._crop_box_widgets["x"] = 1
+
+        self.assertEqual(host._crop_box_widgets, {"x": 1})
+        self.assertIsNone(host._crop_box_renderer)
+        self.assertEqual(host.axis_crop_selectors, {})
+        self.assertEqual(host._enhancement_artists, [])
+
+    def test_toolbar_buttons_come_from_the_active_overlay(self):
+        overlay_a, overlay_b = _FakeOverlay(), _FakeOverlay()
+        overlay_a.crop_button = "crop-a"
+        overlay_b.crop_button = "crop-b"
+        first = _surfaces("v1", overlay=overlay_a)
+        second = _surfaces("v2", overlay=overlay_b)
+        host = _host(first, second)
+
+        self.assertEqual(host.btn_tb_crop, "crop-a")
+        host.__dict__["_active_surfaces"] = second
+        self.assertEqual(host.btn_tb_crop, "crop-b")
+
+    def test_switching_views_keeps_each_views_2d_selectors(self):
+        first, second = _surfaces("v1"), _surfaces("v2")
+        host = _host(first, second)
+        selector = SimpleNamespace(dispose=lambda: None)
+
+        host.axis_crop_selectors[1] = selector
+        host.__dict__["_active_surfaces"] = second
+
+        self.assertEqual(host.axis_crop_selectors, {})
+        self.assertEqual(first.interaction.axis_crop_selectors, {1: selector})
+
+
+class CropBoxOverlayRendererTests(_AppFixture):
+    def test_each_view_keeps_its_own_overlay_renderer(self):
+        first, second = _surfaces("v1"), _surfaces("v2")
+        host = _host(first, second)
+
+        renderer_one = My3DAnalyzer._crop_box_overlay_renderer(host)
+        host.__dict__["_active_surfaces"] = second
+        renderer_two = My3DAnalyzer._crop_box_overlay_renderer(host)
+
+        self.assertIsNot(renderer_one, renderer_two)
+        self.assertEqual(first.plotter.ren_win.renderers, [renderer_one])
+        self.assertEqual(second.plotter.ren_win.renderers, [renderer_two])
+        self.assertIs(first.interaction.crop_box_renderer, renderer_one)
+        self.assertIs(second.interaction.crop_box_renderer, renderer_two)
+
+    def test_returning_to_a_view_reuses_its_own_renderer(self):
+        first, second = _surfaces("v1"), _surfaces("v2")
+        host = _host(first, second)
+
+        renderer_one = My3DAnalyzer._crop_box_overlay_renderer(host)
+        host.__dict__["_active_surfaces"] = second
+        My3DAnalyzer._crop_box_overlay_renderer(host)
+        host.__dict__["_active_surfaces"] = first
+        again = My3DAnalyzer._crop_box_overlay_renderer(host)
+
+        self.assertIs(again, renderer_one)
+        self.assertEqual(len(first.plotter.ren_win.renderers), 1)
+
+
+class InteractionResetTests(_AppFixture):
+    def test_reset_removes_widgets_and_the_overlay_renderer(self):
+        plotter = _FakePlotter()
+        surfaces = _surfaces("v1", plotter=plotter)
+        host = _host(surfaces)
+        renderer = My3DAnalyzer._crop_box_overlay_renderer(host)
+        widget = _FakeBoxWidget()
+        surfaces.interaction.crop_box_widgets[1] = widget
+        plotter.box_widgets.append(widget)
+        surfaces.interaction.crop_box_renderer = renderer
+
+        surfaces.interaction.reset(surfaces)
+
+        self.assertEqual(surfaces.interaction.crop_box_widgets, {})
+        self.assertEqual(plotter.box_widgets, [])
+        self.assertEqual(widget.off, 1)
+        self.assertEqual(plotter.ren_win.renderers, [])
+        self.assertIsNone(surfaces.interaction.crop_box_renderer)
+
+
+class BlurFocusTests(_AppFixture):
+    def setUp(self):
+        self.parent = QWidget()
+        self.calls = []
+        self.first = _surfaces("v1")
+        self.second = _surfaces("v2")
+        self.host = _host(self.first, self.second)
+        host = self.host
+        host.crop_controller = CropController(self.parent)
+        host.active_page_spec = SimpleNamespace(page_id="p1")
+        host.current_render_context = None
+        host.left_workspace = SimpleNamespace(current_spec=lambda: None)
+        host._persist_active_page_state = lambda: self.calls.append("persist")
+        host._capture_3d_camera_position = lambda *args: self.calls.append("camera")
+        host._update_export_button_states = lambda: self.calls.append("export")
+        host._update_crop_cursor = lambda: None
+        host._can_show_interactive_box = lambda: False
+        host._refresh_axis_crop_interaction = lambda spec, context: None
+
+    def tearDown(self):
+        self.parent.close()
+        self.parent.deleteLater()
+
+    def test_blur_remembers_old_toolbar_state_without_persisting(self):
+        host = self.host
+        host.crop_controller.enabled = True
+        host.crop_controller.operation = "erase"
+        exported = []
+        host.timeline_bar = SimpleNamespace(
+            export_state=lambda: exported.append("export") or {"rotation_angle": -7.5}
+        )
+
+        My3DAnalyzer._on_view_about_to_blur(host, "v1")
+
+        # 失焦不落盘（换数据源时宿主自己会持久化），只记下旧工具条的开关与角度。
+        self.assertEqual(self.calls, ["camera"])
+        self.assertEqual(exported, ["export"])
+        self.assertEqual(host.__dict__.get("_blurred_image_state"), {"rotation_angle": -7.5})
+        self.assertTrue(self.first.interaction.crop_enabled)
+        self.assertEqual(self.first.interaction.crop_operation, "erase")
+        self.assertEqual(len(self.first.canvas_tool_overlay.captured), 1)
+        self.assertEqual(self.first.canvas_tool_overlay.focus_calls, [(False, True)])
+
+    def test_control_state_uses_the_remembered_image_state_once(self):
+        host = self.host
+        host.__dict__["_blurred_image_state"] = {"rotation_angle": -7.5}
+        host.page_container = SimpleNamespace(currentIndex=lambda: 0)
+        host.timeline_bar = SimpleNamespace(export_state=lambda: {"rotation_angle": 12.25})
+        host._enhancement_export_render_state = lambda state: state
+        host.page_render = SimpleNamespace(export_state=lambda: {})
+        host.page_control_blank = SimpleNamespace(export_state=lambda: {})
+
+        # 没有页面激活的许可时记忆不参与：新结果页不会被旧视图的开关污染。
+        unrelated = My3DAnalyzer._capture_control_state(host)
+        self.assertEqual(unrelated["image"], {"rotation_angle": 12.25})
+        self.assertEqual(host.__dict__.get("_blurred_image_state"), {"rotation_angle": -7.5})
+
+        host.__dict__["_use_blurred_image_state"] = True
+        first = My3DAnalyzer._capture_control_state(host)
+        second = My3DAnalyzer._capture_control_state(host)
+
+        self.assertEqual(first["image"], {"rotation_angle": -7.5})
+        self.assertIsNone(host.__dict__.get("_blurred_image_state"))
+        self.assertEqual(second["image"], {"rotation_angle": 12.25})
+
+    def test_focus_restores_mode_toolbar_and_panels(self):
+        host = self.host
+        self.second.interaction.crop_enabled = True
+        self.second.interaction.crop_operation = "erase"
+        self.second.interaction.toolbar_state = {"selection_panel": True}
+        host.__dict__["_active_surfaces"] = self.second
+        host.crop_controller.enabled = False
+
+        My3DAnalyzer._on_view_focused(host, "v2")
+
+        self.assertTrue(host.crop_controller.enabled)
+        self.assertEqual(host.crop_controller.operation, "erase")
+        self.assertEqual(
+            self.second.canvas_tool_overlay.restored,
+            [({"selection_panel": True}, True)],
+        )
+        self.assertEqual(self.second.canvas_tool_overlay.focus_calls, [(True, True)])
+        self.assertIn("export", self.calls)
+        self.assertIsNone(host.__dict__.get("_blurred_image_state"))
+
+    def test_bulk_refresh_skips_animation_and_panel_reopen(self):
+        host = self.host
+        host.__dict__["_view_bulk_refresh"] = True
+        host.__dict__["_active_surfaces"] = self.second
+
+        My3DAnalyzer._on_view_focused(host, "v2")
+
+        self.assertEqual(self.second.canvas_tool_overlay.focus_calls, [(True, False)])
+        self.assertEqual(self.second.canvas_tool_overlay.restored, [({}, False)])
+
+
+class ResultPageViewTests(_AppFixture):
+    def setUp(self):
+        reset_workspace_settings()
+        self.workspace = make_workspace()
+        self.workspace.resize(900, 600)
+        self.workspace.show()
+        self.rejected = []
+        self.workspace.view_open_rejected.connect(
+            lambda page_id, reason: self.rejected.append((page_id, reason))
+        )
+
+    def tearDown(self):
+        self.workspace.hide()
+        self.workspace.deleteLater()
+
+    def test_result_page_opens_a_new_view_and_moves_focus(self):
+        source_view = self.workspace.active_view_id
+
+        view_id = self.workspace.add_result_page(
+            page_spec("r1", "裁剪 - 原始视图", source_page_id=HOME_ID)
+        )
+
+        self.assertIsNotNone(view_id)
+        self.assertEqual(len(self.workspace.view_order), 2)
+        self.assertEqual(self.workspace.active_view_id, view_id)
+        self.assertEqual(self.workspace.current_page_id, "r1")
+        self.assertEqual(self.workspace.views[source_view].page_id, HOME_ID)
+        self.assertIn(source_view, self.workspace.view_order)
+
+    def test_result_page_at_the_limit_registers_the_page_without_a_view(self):
+        extra = []
+        for index in range(MAX_VIEWS - 1):
+            page_id = f"x{index}"
+            extra.append(page_id)
+            self.workspace.add_page_inactive(
+                page_spec(page_id, f"页 {index}", source_page_id=HOME_ID)
+            )
+        for page_id in [HOME_ID] + extra:
+            self.workspace.open_view_for_page(page_id)
+        self.assertEqual(len(self.workspace.view_order), MAX_VIEWS)
+        active_before = self.workspace.active_view_id
+        current_before = self.workspace.current_page_id
+        self.rejected.clear()
+
+        view_id = self.workspace.add_result_page(
+            page_spec("r1", "裁剪 - 原始视图", source_page_id=HOME_ID)
+        )
+
+        self.assertIsNone(view_id)
+        self.assertEqual(self.rejected, [("r1", "max_views")])
+        self.assertIn("r1", self.workspace.page_specs)
+        self.assertEqual(len(self.workspace.view_order), MAX_VIEWS)
+        self.assertEqual(self.workspace.active_view_id, active_before)
+        self.assertEqual(self.workspace.current_page_id, current_before)
+
+    def test_deactivating_is_emitted_before_the_surfaces_switch(self):
+        order = []
+        self.workspace._surface_activator = lambda view_id: order.append((
+            "activate", view_id))
+        self.workspace.view_deactivating.connect(
+            lambda view_id: order.append(("deactivate", view_id))
+        )
+
+        self.workspace.add_result_page(
+            page_spec("r1", "裁剪 - 原始视图", source_page_id=HOME_ID)
+        )
+
+        self.assertEqual([kind for kind, _view in order], ["deactivate", "activate"])
+
+
+if __name__ == "__main__":
+    unittest.main()

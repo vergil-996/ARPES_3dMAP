@@ -574,7 +574,11 @@ class EdcIntegrationMixin:
             params=params,
         )
         self._seed_control_state_for_spec(spec)
-        self.left_workspace.add_page(spec)
+        publisher = getattr(self, "_publish_result_page", None)
+        if callable(publisher):
+            publisher(spec)
+        else:
+            self.left_workspace.add_page(spec)
         return page_id
 
     def _freeze_edc_source(self, spec, context, rotation_angle):

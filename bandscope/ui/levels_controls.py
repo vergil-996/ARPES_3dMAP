@@ -29,6 +29,10 @@ class _HandleEditor(QWidget):
         self._active_name = None
         self._hovered = None
         self._dragging = False
+        # 已发出 sliderPressed 的手柄；重合待定期间为空，松手时只对真正按下的那枚发 sliderReleased。
+        self._pressed_name = None
+        # 重合按下后等待首次移动方向的按下位置；None 表示归属已定。
+        self._pending_press_x = None
         self._handle_fills = {}
         self._handle_borders = {}
         theme.changed.connect(self._on_theme_changed)
@@ -91,6 +95,21 @@ class _HandleEditor(QWidget):
             return None
         return name
 
+    def _handles_coincide(self):
+        """两枚手柄是否完全重合；重合时按下位置无法区分归属。"""
+        return False
+
+    def _resolve_overlap(self, dx):
+        """重合手柄按首次移动方向（相对按下位置的像素位移）决定归属；方向未明时返回 None。"""
+        return None
+
+    def _press_handle(self, name, fraction):
+        self._active_name = name
+        self._hovered = name
+        self._pressed_name = name
+        getattr(self, name).sliderPressed.emit()
+        self._set_fraction(name, fraction)
+
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return super().mousePressEvent(event)
@@ -100,15 +119,26 @@ class _HandleEditor(QWidget):
         self._active_name = name
         self._hovered = name
         self._dragging = True
+        self._pressed_name = None
+        # 重合时先只记下按下位置，等首次移动方向明确后再决定拖哪一枚。
+        self._pending_press_x = event.pos().x() if self._handles_coincide() else None
         self.setFocus(Qt.MouseFocusReason)
-        getattr(self, name).sliderPressed.emit()
-        self._set_fraction(name, self._fraction_at(event.pos().x()))
+        if self._pending_press_x is None:
+            self._press_handle(name, self._fraction_at(event.pos().x()))
         event.accept()
         self.update()
 
     def mouseMoveEvent(self, event):
         if self._dragging and self._active_name is not None:
-            self._set_fraction(self._active_name, self._fraction_at(event.pos().x()))
+            if self._pending_press_x is not None:
+                name = self._resolve_overlap(event.pos().x() - self._pending_press_x)
+                if name is None:
+                    event.accept()
+                    return
+                self._pending_press_x = None
+                self._press_handle(name, self._fraction_at(event.pos().x()))
+            else:
+                self._set_fraction(self._active_name, self._fraction_at(event.pos().x()))
             event.accept()
             return
         self._update_hover(event.pos())
@@ -117,7 +147,10 @@ class _HandleEditor(QWidget):
     def mouseReleaseEvent(self, event):
         if self._dragging and event.button() == Qt.LeftButton:
             self._dragging = False
-            getattr(self, self._active_name).sliderReleased.emit()
+            self._pending_press_x = None
+            if self._pressed_name is not None:
+                getattr(self, self._pressed_name).sliderReleased.emit()
+                self._pressed_name = None
             event.accept()
             self._update_hover(event.pos())
             self.clearFocus()
@@ -386,7 +419,8 @@ class ColormapRangeEditor(_HandleEditor):
         self.cmap_high = self._make_proxy("cmap_high", 1000, 1000)
         self._active_name = "cmap_low"
         self.setAccessibleName("输出色带：黑、白双滑块")
-        self.setToolTip("选择原色带的输出子区间；方向键以 0.1% 微调。")
+        self.setToolTip("选择原色带的输出子区间；方向键以 0.1% 微调。"
+                        "两枚滑块重合时，向右拉白色滑块、向左拉黑色滑块即可分开。")
 
     def set_colormap(self, cmap):
         self._cmap = str(cmap)
@@ -416,6 +450,17 @@ class ColormapRangeEditor(_HandleEditor):
         else:
             value = max(value, self.cmap_low.value())
         getattr(self, name).setValue(value)
+
+    def _handles_coincide(self):
+        return self.cmap_low.value() == self.cmap_high.value()
+
+    def _resolve_overlap(self, dx):
+        # 重合时两枚手柄叠在同一位置：向右拉白色离开原位，向左拉黑色离开原位。
+        if dx > 0:
+            return "cmap_high"
+        if dx < 0:
+            return "cmap_low"
+        return None
 
     def _step_handle(self, name, step):
         self._set_fraction(name, (getattr(self, name).value() + step) / 1000.0)

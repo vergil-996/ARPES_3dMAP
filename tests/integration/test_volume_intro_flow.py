@@ -151,11 +151,9 @@ class SwarmIntroFlowTests(unittest.TestCase):
         target = run.duration * float(progress)
         self.tick(max(0.0, target - elapsed) + (1e-6 if progress >= 1.0 else 0.0))
 
-    def make_panel(self):
-        """三维视图「外观」页的卡片：只有重播入口。"""
-        panel = self.plugin.create_panel(self.session.host_for(PLUGIN_ID))
-        self.addCleanup(panel.deleteLater)
-        return panel
+    def create_panel(self):
+        """三维视图「外观」页的面板入口：插件不再提供卡片，返回 None。"""
+        return self.plugin.create_panel(self.session.host_for(PLUGIN_ID))
 
     def make_settings_panel(self):
         """插件管理「设置」入口里的参数面板。"""
@@ -361,15 +359,13 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.assertEqual(self.overlay.last_positions.shape[0], run.source.point_count)
 
     # -- 面板与设置入口 -------------------------------------------------
-    def test_replay_button_plays_the_swarm_again(self):
-        panel = self.make_panel()
-        self.load_new_data()
-        self.assertEqual(len(self.overlay.frames), 1)
-        panel.btn_replay.click()
-        self.session._intro_timer.stop()
-        self.assertTrue(self.session.intro_active)
-        self.assertEqual(len(self.overlay.frames), 2)
-        self.assertTrue(self.session.intro_reveal_stats()["bound"])
+    def test_host_mounts_no_appearance_card(self):
+        class _PageRender:
+            def mount_extension_card(self, plugin_id, title, panel):
+                raise AssertionError("插件不再提供卡片，宿主不应挂载")
+
+        self.session.mount_cards(_PageRender())
+        self.assertNotIn(PLUGIN_ID, self.session._cards)
 
     def test_switch_off_stops_automatic_playback(self):
         panel = self.make_settings_panel()
@@ -379,11 +375,9 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.assertFalse(self.session.intro_active)
         self.assertEqual(self.overlay.frames, [])
         self.assertEqual(self.scalars().GetNumberOfComponents(), 1)
-        # 关掉之后在设置里重新打开，仍然可以用外观页卡片手动重播。
+        # 关掉之后在设置里重新打开，下一次加载又会自动播放。
         panel.switch_enabled.setChecked(True)
-        self.make_panel().btn_replay.click()
-        self.session._intro_timer.stop()
-        self.assertTrue(self.session.intro_active)
+        self.assertGreater(self.plugin.volume_intro_point_count(), 0)
 
     def test_slider_point_count_reaches_the_host_sampler(self):
         panel = self.make_settings_panel()
@@ -408,11 +402,8 @@ class SwarmIntroFlowTests(unittest.TestCase):
         self.assertTrue(hasattr(panel, "switch_exit"))
         self.assertTrue(hasattr(panel, "btn_reset"))
         self.assertFalse(hasattr(panel, "btn_replay"))
-        # 外观页卡片只剩重播入口。
-        card = self.make_panel()
-        self.assertTrue(hasattr(card, "btn_replay"))
-        self.assertFalse(hasattr(card, "switch_enabled"))
-        self.assertFalse(hasattr(card, "_sliders"))
+        # 三维「外观」页不再有本插件的卡片。
+        self.assertIsNone(self.create_panel())
 
     def test_settings_entry_saves_defaults_and_discards_unsaved_edits(self):
         self.session.restore_plugin_settings(PLUGIN_ID)
@@ -435,29 +426,13 @@ class SwarmIntroFlowTests(unittest.TestCase):
 
     def test_saved_defaults_drive_the_next_intro(self):
         self.session.save_derived_defaults(PLUGIN_ID, {"points": 5000, "duration": 3.0})
-        self.make_panel()  # 卡片挂载时载入已保存的默认值
+        self.create_panel()  # 宿主挂载面板时载入已保存的默认值
         self.assertEqual(self.plugin.volume_intro_point_count(), 5000)
         self.assertAlmostEqual(self.plugin.volume_intro_duration(), 3.0)
         self.load_new_data()
         expected, _weights, _flat = self.expected_targets(5000)
         self.assertEqual(self.overlay.frames[0]["count"], expected.shape[0])
         self.assertEqual(expected.shape[0], 5000)
-
-    def test_replay_button_reports_when_there_is_no_3d_view(self):
-        panel = self.make_panel()
-        window = make_window(self.volume_session, view_3d=False)
-        window.settings = _MemorySettings()
-        session = PluginSession(window, manager=self.manager, intro_overlay=self.overlay)
-        self.addCleanup(session.shutdown)
-        panel.deleteLater()
-        self.plugin._host = session.host_for(PLUGIN_ID)
-        notes = []
-        session.notify = lambda message, *, level="info": notes.append(message)
-        panel.btn_replay.click()
-        self.assertFalse(session.intro_active)
-        self.assertEqual(len(notes), 1)
-        self.assertIn("入场效果没有启动", notes[0])
-
 
 class SourceTriggerTests(unittest.TestCase):
     """数据源层：只有真正加载成功才置入场标志；失败或中止都不留标志。"""

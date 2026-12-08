@@ -24,6 +24,14 @@ from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
 
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.axis_interval import FourthAxisDragSettings
+from bandscope.core.drawing_ratio import (
+    DrawingRatio,
+    rotation_allowed,
+    slice_aspect,
+    source_default,
+    source_lengths,
+    world_spacing,
+)
 from bandscope.core.source_session import (
     ENTRY_MAT,
     ENTRY_NPZ,
@@ -280,7 +288,7 @@ class SourceWorkspaceMixin:
         self._pending_roi_scope_id = None
 
     def _finish_rotation_interaction(self):
-        overlay = self.__dict__.get("canvas_tool_overlay")
+        overlay = getattr(self, "canvas_tool_overlay", None)
         if overlay is not None:
             overlay.close_rotation_panel()
 
@@ -330,6 +338,7 @@ class SourceWorkspaceMixin:
     def _activate_current_session(self):
         """一次切源只走这里一次：恢复控件 → 页面激活 → 单次刷新。"""
         self._source_activation_count += 1
+        self._sync_rotation_availability()
         workspace = self.left_workspace
         spec = workspace.current_spec()
         self.active_page_spec = spec
@@ -361,7 +370,6 @@ class SourceWorkspaceMixin:
 
         if spec is not None:
             self._request_scope_denoise_if_needed(spec)
-        workspace._refresh_header()
         self._update_statusbar()
         self._update_export_button_states()
         self._update_screenshot_tooltip()
@@ -411,7 +419,6 @@ class SourceWorkspaceMixin:
             # 只落定当前页，不发出激活回调：提交事务统一触发一次绑定与刷新。
             workspace.current_page_id = target_page_id
             workspace._refresh_navigation_layout()
-            workspace._refresh_header()
         state = self._capture_source_state()
         session = None
         try:
@@ -484,6 +491,137 @@ class SourceWorkspaceMixin:
         self._update_statusbar()
         return True
 
+    # ------------------------------------------------------------------
+    # 绘制比例
+    # ------------------------------------------------------------------
+    def _active_drawing_ratio(self):
+        """活动数据源的绘制比例；没有会话时按默认比例。"""
+
+        manager = self.__dict__.get("source_manager")
+        session = manager.active() if manager is not None else None
+        return getattr(session, "drawing_ratio", None) or DrawingRatio()
+
+    def _drawing_default(self):
+        """活动数据源的默认比例判定结果（分支、每轴单位与跨度）。"""
+
+        core = self.__dict__.get("core")
+        return None if core is None else source_default(core)
+
+    def _drawing_lengths(self):
+        """活动数据源当前生效的三轴世界长度。"""
+
+        core = self.__dict__.get("core")
+        return None if core is None else source_lengths(core, self._active_drawing_ratio())
+
+    def _drawing_spacing(self, full_shape):
+        """完整数据域每个采样点的世界间距；拿不到时返回 None，由调用方回退历史值。"""
+
+        lengths = self._drawing_lengths()
+        if lengths is None or full_shape is None:
+            return None
+        try:
+            return world_spacing(full_shape, lengths)
+        except (TypeError, ValueError, IndexError):
+            return None
+
+    def _drawing_aspect(self, slice_axis):
+        """二维切片的数值宽高比；必须用完整数据域的坐标，裁剪页才不会跑偏。"""
+
+        core = self.__dict__.get("core")
+        lengths = self._drawing_lengths()
+        if core is None or lengths is None:
+            return None
+        return slice_aspect(slice_axis, getattr(core, "coords", None), lengths)
+
+    def _rotation_allowed(self):
+        """2D 实时旋转的可用条件：X / Y 单位相同（或都无单位）且未被拉成不同倍率。"""
+
+        core = self.__dict__.get("core")
+        if core is None:
+            return True
+        return rotation_allowed(
+            getattr(core, "coord_units", None), self._active_drawing_ratio()
+        )
+
+    def _reframe_3d_camera(self, old_lengths, new_lengths):
+        """比例变化后包围盒形状变了：保持观察方向，按新旧包围球半径比重新取景。"""
+
+        plotter = self.__dict__.get("plotter")
+        if plotter is None or old_lengths is None or new_lengths is None:
+            return False
+        try:
+            import numpy as np
+
+            camera = plotter.camera
+            position = np.asarray(camera.position, dtype=float)
+            focal = np.asarray(camera.focal_point, dtype=float)
+            direction = position - focal
+            distance = float(np.linalg.norm(direction))
+            old_radius = 0.5 * float(np.linalg.norm(np.asarray(old_lengths, dtype=float)))
+            new_radius = 0.5 * float(np.linalg.norm(np.asarray(new_lengths, dtype=float)))
+            if distance <= 0.0 or old_radius <= 0.0 or new_radius <= 0.0:
+                return False
+            scale = new_radius / old_radius
+            new_center = 0.5 * np.asarray(new_lengths, dtype=float)
+            camera.focal_point = tuple(float(value) for value in new_center)
+            camera.position = tuple(
+                float(value) for value in (new_center + direction * scale)
+            )
+            if getattr(camera, "parallel_projection", False):
+                camera.parallel_scale = float(camera.parallel_scale) * scale
+        except Exception:
+            return False
+        return True
+
+    def _sync_rotation_availability(self):
+        """X / Y 缩放不等时禁用 2D 实时旋转，并说明原因。
+
+        旋转在索引空间里做，显示按世界长度贴图；两轴缩放不等时屏幕上的旋转角会
+        变形，所以只有相等时才允许旋转。
+        """
+
+        overlay = self.__dict__.get("canvas_tool_overlay")
+        if overlay is None:
+            return
+        allowed = bool(self._rotation_allowed())
+        reason = (
+            "Z 轴旋转"
+            if allowed
+            else "X 与 Y 的单位不同，或两者被拉成不同绘制比例：旋转后的图形会变形，已禁用。"
+        )
+        for name in ("rotation_button", "rotation_panel"):
+            widget = getattr(overlay, name, None)
+            if widget is None:
+                continue
+            try:
+                widget.setEnabled(allowed)
+                widget.setToolTip(reason)
+            except Exception:
+                continue
+
+    def on_drawing_ratio_changed(self, ratio):
+        """写入活动会话的绘制比例并刷新该源全部视图；非法值保持原值。"""
+
+        manager = self.__dict__.get("source_manager")
+        session = manager.active() if manager is not None else None
+        if session is None:
+            return False
+        try:
+            updated = (
+                ratio if isinstance(ratio, DrawingRatio)
+                else DrawingRatio.from_mapping(ratio)
+            )
+        except (AttributeError, TypeError, ValueError):
+            return False
+        previous = self._drawing_lengths()
+        session.drawing_ratio = updated
+        self._reframe_3d_camera(previous, self._drawing_lengths())
+        self._sync_rotation_availability()
+        from bandscope.rendering.refresh_pipeline import RefreshCause, RenderQuality
+
+        self.request_refresh(RefreshCause.DATA_SOURCE, RenderQuality.EXACT, immediate=True)
+        return True
+
     def on_source_assignment_requested(self):
         assignment = getattr(self.core, "axis_assignment", None)
         automatic = getattr(self.core, "auto_axis_assignment", None)
@@ -514,6 +652,9 @@ class SourceWorkspaceMixin:
             energy_calibration_requested.connect(
                 lambda: self._open_energy_calibration(dialog)
             )
+        drawing_ratio_requested = getattr(dialog, "drawing_ratio_requested", None)
+        if drawing_ratio_requested is not None:
+            drawing_ratio_requested.connect(lambda: self._open_drawing_ratio(dialog))
         result = dialog.exec_()
         calibration_applied = getattr(
             dialog,
@@ -540,7 +681,24 @@ class SourceWorkspaceMixin:
             updated, restore_original_coordinates=clear_calibration
         ):
             return False
+        self._sync_rotation_availability()
         return self.on_fourth_axis_settings_changed(settings.docking, settings.continuous_pan)
+
+    def _open_drawing_ratio(self, axis_dialog):
+        """打开绘制比例设置；确定后写入会话并刷新该源全部视图。"""
+
+        from bandscope.ui.drawing_ratio_dialog import DrawingRatioDialog
+
+        try:
+            dialog = DrawingRatioDialog(
+                self.core, self._active_drawing_ratio(), parent=axis_dialog
+            )
+        except (TypeError, ValueError) as exc:
+            self._show_message("无法打开绘制比例", str(exc), QMessageBox.Warning)
+            return False
+        dialog.ratioCommitted.connect(self.on_drawing_ratio_changed)
+        dialog.exec_()
+        return True
 
     def _momentum_calibration_indices(self):
         shape = self.core.raw_data.shape
@@ -1097,7 +1255,7 @@ class SourceWorkspaceMixin:
         self._last_compute_backend = self.backend_manager.selected_backend_name()
         self._render_exact_ready = True
         self.axis_title_state = AxisTitleState()
-        controller = self.__dict__.get("axis_title_controller")
+        controller = getattr(self, "axis_title_controller", None)
         if controller is not None:
             controller.state = self.axis_title_state
         self._enhancement_cache = None
@@ -1255,7 +1413,7 @@ class SourceWorkspaceMixin:
             self._recipe_origins = {}
             self._recipe_origin_errors = {}
             self.axis_title_state = AxisTitleState()
-            controller = self.__dict__.get("axis_title_controller")
+            controller = getattr(self, "axis_title_controller", None)
             if controller is not None:
                 controller.state = self.axis_title_state
             self._saved_3d_camera_position = None
@@ -1274,10 +1432,10 @@ class SourceWorkspaceMixin:
         self._bind_axis_interval(home, animate=False)
         self._bind_time_interval(home, animate=False)
         self._configure_time_controls()
-        stack = self.__dict__.get("left_display_stack")
+        stack = getattr(self, "left_display_stack", None)
         if stack is not None:
             stack.setCurrentIndex(0)
-        session = self.__dict__.get("volume_session")
+        session = getattr(self, "volume_session", None)
         if session is not None:
             session.clear(render=False)
         self._clear_interactive_box()

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from bandscope.ui.mpl_canvas import BandScopeFigureCanvas as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal

@@ -10,21 +10,20 @@
 4. 结束后揭示通道摘掉、不透明度回到基准：接线恢复，重新渲染后画面逐像素一致；
 5. 整段入场前后原始强度数组逐位不变；
 6. 插件管理「已安装」列表里本插件条目末尾的「设置」入口：参数面板包含总开关、六个
-   滑块与「恢复默认」，三维视图「外观」页的卡片只剩「重播入场效果」；对话框里的改动
+   滑块与「恢复默认」，三维视图「外观」页不再挂出本插件的卡片；对话框里的改动
    立即对下一次入场生效，「保存为新建默认值」写入本机设置，关闭对话框时未保存的改动
    丢弃，重新打开时显示已保存的值；面板完整落在对话框视口内，右侧数值不被裁切；
 7. 设置入口里保存的参数（时长、粒子数）经协议声明影响宿主抽样与帧循环；入场期间
-   每帧耗时不超过预算（6 万粒子 60 ms，20 万粒子 80 ms）。自动入场与重播要截图，
+   每帧耗时不超过预算（6 万粒子 60 ms，20 万粒子 80 ms）。自动入场要截图，
    截图会挤占动画时间，所以耗时在两个不截图的专用阶段（perf60、perf200）里量；
-8. 重播可以对当前数据体再播一次（真实点击外观页卡片的「重播入场效果」）；
-9. 三维视图里一交互就立即跳过动画；
-10. 自动入场第一帧之前不出现完整数据体：新体数据接进管线到入场启动结束之间宿主
-    不出图，入场开始前的帧缓冲也不是完整画面；
-11. 第 0 帧没有信号时切到非零体素最多的那一帧，并在这一帧上重放「加载路径」的入场
+8. 三维视图里一交互就立即跳过动画；
+9. 自动入场第一帧之前不出现完整数据体：新体数据接进管线到入场启动结束之间宿主
+   不出图，入场开始前的帧缓冲也不是完整画面；
+10. 第 0 帧没有信号时切到非零体素最多的那一帧，并在这一帧上重放「加载路径」的入场
     （重放待播标志 + 数据源刷新），逐像素核对入场开始前的帧缓冲不是完整数据体；
-12. 入场与 NaN 掩码网格、裁剪平面、色带锁定、局部增强分别同时使用，以及四项同时使用：
+11. 入场与 NaN 掩码网格、裁剪平面、色带锁定、局部增强分别同时使用，以及四项同时使用：
     每种状态下入场都能播放、揭示通道接管、结束后接线与画面回到正常渲染；
-13. 每种状态下的入场前后原始强度逐位不变。
+12. 每种状态下的入场前后原始强度逐位不变。
 
 输出 .local/outputs/volume-intro/：三维帧缓冲与窗口截图、设置对话框与插件管理页截图、
 report.json。
@@ -109,7 +108,7 @@ RERENDER_WAIT_S = 0.8
 #: 入场开始前的帧缓冲与入场结束后完整画面的差异像素占比：低于它说明闪过完整数据体。
 PRE_INTRO_PIXEL_TOLERANCE = 0.001
 
-#: 自动入场与重播的截图进度点：覆盖飞行段与整个揭示窗口。
+#: 自动入场的截图进度点：覆盖飞行段与整个揭示窗口。
 CAPTURE_TARGETS = (
     ("early", 0.10),
     ("flight", 0.35),
@@ -125,7 +124,7 @@ CAPTURE_TARGETS = (
 #: 这些截图同时保存整个窗口（其余只存三维帧缓冲）。
 WINDOW_SHOTS = ("early", "reveal_d", "final")
 
-#: 重播阶段使用的参数：在设置入口阶段经对话框设置并保存为默认值。
+#: 设置入口阶段经对话框设置并保存为默认值的参数，后续阶段沿用。
 REPLAY_DURATION = 4.0
 REPLAY_POINTS = 200000
 REPLAY_SPREAD = 1.9
@@ -422,10 +421,6 @@ class Context:
         self.checksum_before = ""
         self.auto_seen_active = False
         self.auto_checked = False
-        self.replay_requested = False
-        self.replay_seen_active = False
-        self.replay_begin = 0
-        self.replay_time = 0.0
         self.rerender_requested = False
         self.rerender_time = 0.0
         self.cancel_requested = False
@@ -538,7 +533,6 @@ class Context:
             "frame",
             "auto_signal",
             "settings",
-            "replay",
             "combo_nan",
             "combo_clip",
             "combo_lock",
@@ -1177,24 +1171,9 @@ def plugin_manager_entry(ctx):
     return plugin_panel, entry
 
 
-def card_replay_button(ctx):
-    """外观页卡片里的「重播入场效果」按钮；经宿主挂出的卡片找，不碰插件私有字段。"""
-    from PyQt5.QtWidgets import QPushButton
-
-    card = ctx.session._cards.get(PLUGIN_ID)
-    if card is None:
-        return None
-    for button in card.findChildren(QPushButton):
-        if button.text() == "重播入场效果":
-            return button
-    return None
-
-
 def stage_settings(ctx):
     """插件管理条目末尾的「设置」入口：参数面板、即时生效、保存默认值与关闭丢弃。"""
     from PyQt5.QtWidgets import QScrollArea
-
-    from bandscope.extensions.ui import SyncedSlider, SyncedSwitch
 
     if ctx.settings_done:
         # 第二步：事件循环已经处理完面板销毁，未保存的改动应当已经丢弃。
@@ -1264,13 +1243,10 @@ def stage_settings(ctx):
         "滑块 " + ", ".join(sliders),
     )
     record("设置面板不含重播入口", not hasattr(panel, "btn_replay"), "")
-    card = ctx.session._cards.get(PLUGIN_ID)
-    card_sliders = len(card.findChildren(SyncedSlider)) if card is not None else -1
-    card_switches = len(card.findChildren(SyncedSwitch)) if card is not None else -1
     record(
-        "外观页卡片只剩重播入口",
-        card_replay_button(ctx) is not None and card_sliders == 0 and card_switches == 0,
-        "滑块 " + str(card_sliders) + " 个，开关 " + str(card_switches) + " 个",
+        "三维「外观」页不再挂出本插件的卡片",
+        ctx.session._cards.get(PLUGIN_ID) is None,
+        "",
     )
 
     panel._sliders["duration"][0].setValue(int(round(REPLAY_DURATION * 10)))
@@ -1326,50 +1302,6 @@ def stage_settings(ctx):
     ctx.app.processEvents()
     ctx.settings_done = True
     return False
-
-
-def stage_replay(ctx):
-    """用设置入口里保存的参数（长时长、20 万粒子），点外观页卡片再播一次。"""
-    session = ctx.session
-    if not ctx.replay_requested:
-        ctx.replay_requested = True
-        ctx.duration = float(ctx.plugin.volume_intro_duration())
-        record(
-            "重播使用设置入口里保存的参数",
-            ctx.plugin.volume_intro_point_count() == REPLAY_POINTS
-            and abs(ctx.duration - REPLAY_DURATION) < 1e-6,
-            "声明时长 " + str(ctx.duration) + " 秒，" + str(ctx.plugin.volume_intro_point_count()) + " 粒子",
-        )
-        ctx.replay_begin = ctx.begin_calls
-        ctx.replay_time = time.perf_counter()
-        button = card_replay_button(ctx)
-        started = False
-        if button is not None:
-            button.click()
-            started = bool(session.intro_active)
-        record(
-            "点击外观页卡片的「重播入场效果」",
-            started,
-            "" if button is not None else "没有找到按钮",
-        )
-        return not started
-    if ctx.begin_calls <= ctx.replay_begin:
-        record("重播发起了一次新的入场", False, "宿主没有开始新的入场")
-        return True
-    if session.intro_active:
-        ctx.replay_seen_active = True
-        elapsed = time.perf_counter() - ctx.replay_time
-        ctx.capture_at("replay", elapsed, CAPTURE_TARGETS)
-        return False
-    if not ctx.replay_seen_active:
-        if time.perf_counter() - ctx.replay_time > ctx.duration + 2.0:
-            record("重播真正开始播放", False, "宿主开始了重播，但没有进入播放状态")
-            return True
-        return False
-    ctx.runs["replay"] = ctx.samples
-    ctx.verify_end_state("replay", "重播")
-    check_reveal(ctx, "重播", "replay")
-    return True
 
 
 def check_frame_budget(ctx, label, prefix, points):
@@ -1484,7 +1416,6 @@ STAGES = {
     "frame": stage_frame,
     "auto_signal": stage_auto_signal,
     "settings": stage_settings,
-    "replay": stage_replay,
     "combo_nan": lambda ctx: stage_combo(
         ctx, "combo_nan", "NaN 掩码网格", setup_nan, evidence_nan, teardown_nan
     ),

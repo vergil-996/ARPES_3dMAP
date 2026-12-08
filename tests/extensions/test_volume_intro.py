@@ -27,7 +27,10 @@ from bandscope.extensions.volume_intro import (
     RevealCursor,
     build_arrival_field,
     display_positions,
+    glide_factor,
     intro_world_positions,
+    reindex_display_arrays,
+    restrict_mask_to_grid,
     reveal_factor,
     sample_intro_targets,
     shifted_origin,
@@ -767,6 +770,106 @@ class RestrictedArrivalFieldTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(explicit.order, implicit.order)
         np.testing.assert_allclose(explicit.arrival, implicit.arrival)
+
+class ReindexDisplayArraysTests(unittest.TestCase):
+    """显示数组按两侧 data_bounds 重索引；域外为 0，形状或长度不符时显式失败。"""
+
+    def _source(self, shape, value=0.5):
+        size = int(np.prod(shape))
+        return np.full((size, 2), value, dtype=np.float32)
+
+    def test_sub_grid_lands_on_the_matching_voxels(self):
+        # 非对称形状：子网格 (2, 3, 4) 落在父网格 (5, 7, 9) 的 (1, 2, 3) 起点上。
+        source = self._source((2, 3, 4))
+        result = reindex_display_arrays(
+            source, (2, 3, 4), (1, 2, 2, 4, 3, 6), (5, 7, 9), (0, 4, 0, 6, 0, 8)
+        )
+        self.assertEqual(result.shape, (5 * 7 * 9, 2))
+        view = result.reshape(9, 7, 5, 2)
+        np.testing.assert_array_equal(view[3:7, 2:5, 1:3], 0.5)
+        outside = np.ones((9, 7, 5), dtype=bool)
+        outside[3:7, 2:5, 1:3] = False
+        np.testing.assert_array_equal(view[outside], 0.0)
+
+    def test_parent_grid_is_cut_down_to_the_child(self):
+        parent = self._source((5, 7, 9), value=0.25)
+        result = reindex_display_arrays(
+            parent, (5, 7, 9), (0, 4, 0, 6, 0, 8), (2, 3, 4), (1, 2, 2, 4, 3, 6)
+        )
+        self.assertEqual(result.shape, (2 * 3 * 4, 2))
+        np.testing.assert_array_equal(result, 0.25)
+
+    def test_disjoint_grids_give_zeros(self):
+        result = reindex_display_arrays(
+            self._source((2, 2, 2)), (2, 2, 2), (0, 1, 0, 1, 0, 1), (2, 2, 2), (5, 6, 5, 6, 5, 6)
+        )
+        np.testing.assert_array_equal(result, 0.0)
+
+    def test_components_are_carried_independently(self):
+        size = 2 * 3 * 4
+        source = np.empty((size, 2), dtype=np.float32)
+        source[:, 0] = np.linspace(0.0, 1.0, size)
+        source[:, 1] = np.linspace(1.0, 0.0, size)
+        result = reindex_display_arrays(
+            source, (2, 3, 4), (0, 1, 0, 2, 0, 3), (2, 3, 4), (0, 1, 0, 2, 0, 3)
+        )
+        np.testing.assert_array_equal(result, source)
+
+    def test_wrong_shapes_are_rejected(self):
+        with self.assertRaises(ValueError):
+            reindex_display_arrays(
+                self._source((2, 2, 2)), (3, 2, 2), (0, 1, 0, 1, 0, 1), (2, 2, 2), (0, 1, 0, 1, 0, 1)
+            )
+        with self.assertRaises(ValueError):
+            reindex_display_arrays(
+                np.zeros((8, 3), dtype=np.float32), (2, 2, 2), (0, 1, 0, 1, 0, 1),
+                (2, 2, 2), (0, 1, 0, 1, 0, 1),
+            )
+
+
+class RestrictMaskToGridTests(unittest.TestCase):
+    """退场方向把「被去掉体素」掩码从完整网格搬到当前（新页）网格。"""
+
+    def test_mask_is_cut_to_the_reduced_bounds(self):
+        mask = np.zeros((5, 7, 9), dtype=bool)
+        mask[1:3, 2:5, 3:7] = True
+        restricted = restrict_mask_to_grid(mask, (0, 4, 0, 6, 0, 8), (1, 2, 2, 4, 3, 6), (2, 3, 4))
+        self.assertEqual(restricted.shape, (2, 3, 4))
+        self.assertTrue(bool(restricted.all()))
+
+    def test_grid_outside_the_full_mask_returns_none(self):
+        mask = np.zeros((5, 7, 9), dtype=bool)
+        self.assertIsNone(
+            restrict_mask_to_grid(mask, (0, 4, 0, 6, 0, 8), (4, 6, 0, 6, 0, 8), (3, 7, 9))
+        )
+        self.assertIsNone(
+            restrict_mask_to_grid(mask, (0, 4, 0, 6, 0, 8), (1, 2, 2, 4, 3, 6), (2, 3))
+        )
+
+
+class GlideFactorTests(unittest.TestCase):
+    """映射滑移因子：窗口内 smoothstep，两端钳位。"""
+
+    def test_window_clamps_at_both_ends(self):
+        window = (0.0, 0.6)
+        self.assertEqual(glide_factor(0.0, window), 0.0)
+        self.assertEqual(glide_factor(-0.5, window), 0.0)
+        self.assertEqual(glide_factor(0.6, window), 1.0)
+        self.assertEqual(glide_factor(1.0, window), 1.0)
+
+    def test_midpoint_is_half_and_monotonic(self):
+        window = (0.0, 1.0)
+        self.assertAlmostEqual(glide_factor(0.5, window), 0.5, places=9)
+        values = [glide_factor(p, window) for p in np.linspace(0.0, 1.0, 21)]
+        self.assertEqual(values, sorted(values))
+
+    def test_offset_window_and_degenerate_span(self):
+        self.assertEqual(glide_factor(0.2, (0.2, 0.8)), 0.0)
+        self.assertEqual(glide_factor(0.9, (0.2, 0.8)), 1.0)
+        self.assertAlmostEqual(glide_factor(0.5, (0.2, 0.8)), 0.5, places=9)
+        self.assertEqual(glide_factor(0.4, (0.5, 0.5)), 0.0)
+        self.assertEqual(glide_factor(0.6, (0.5, 0.5)), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

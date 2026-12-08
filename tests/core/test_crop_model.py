@@ -257,6 +257,30 @@ class MissingSamplesMaskTests(unittest.TestCase):
         expected[1:5, 2:6, 3:8] = False
         np.testing.assert_array_equal(mask, expected)
 
+    def test_zero_filled_corners_are_removed_only_with_the_valid_mask(self):
+        # 旋转裁剪：紧凑数组是包围盒，选区外被填成 0。只看有限性时这些体素算「存在」，
+        # 不会飞出也不会飞回；带有效掩码时它们按「被去掉」处理。
+        selection = self.box((1, 4, 2, 5, 3, 7), rotation_angle=0.0)
+        cropped = apply_selection(self.context, selection, rotation_angle=30.0)
+        self.assertEqual(cropped["view"], "3d")
+        valid = np.asarray(cropped["spatial_valid_mask"], dtype=bool)
+        self.assertFalse(bool(valid.all()))
+        self.assertTrue(bool((cropped["data"][~valid] == 0).all()))
+
+        with_mask = missing_samples_mask(self.context, cropped)
+        without = missing_samples_mask(
+            self.context,
+            {key: value for key, value in cropped.items() if key != "spatial_valid_mask"},
+        )
+        # 带掩码的结果只会更多：多出来的正是包围盒里被填零的体素。
+        self.assertFalse(bool(np.any(without & ~with_mask)))
+        extra = with_mask & ~without
+        self.assertTrue(bool(extra.any()))
+        bounds = cropped["data_bounds"]
+        inside = np.zeros(self.volume.shape, dtype=bool)
+        inside[bounds[0]:bounds[1] + 1, bounds[2]:bounds[3] + 1, bounds[4]:bounds[5] + 1] = True
+        self.assertTrue(bool(np.all(inside[extra])))
+
     def test_mismatched_or_missing_contexts_return_none(self):
         cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
         other = dict(self.context, full_shape=(5, 7, 8), data=self.volume[:5])

@@ -175,6 +175,15 @@ class TimelineBar(QFrame):
         self.slider_time = FrameSliderAdapter(self)
         self.total_label = None
 
+    def bind_view_controls(self, view_controls):
+        """活动视图换了：底条改接新视图悬浮工具条上的视图控件。"""
+        if view_controls is None:
+            return
+        self._view_controls_owner = view_controls
+        self.switch_axes = view_controls.switch_axes
+        self.switch_flip = view_controls.switch_flip
+        self.edit_rotation = view_controls.edit_rotation
+
     def _bind_view_controls(self, view_controls):
         if view_controls is not None:
             self.switch_axes = view_controls.switch_axes

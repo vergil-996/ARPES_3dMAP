@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import QAbstractItemView, QApplication, QMenu, QTreeWidget
 
 from bandscope.ui import theme
 from bandscope.ui.page_tree import PAGE_KIND_ICONS, PageTreeEntry, PageTreePanel
+from bandscope.ui.view_mime import PAGE_MIME
 from bandscope.ui.result_workspace import (
     CANVAS_MIN_WIDTH,
     NAV_INITIAL_WIDTH,
@@ -137,17 +138,6 @@ class PageTreeStructureTests(_WorkspaceFixture):
             self.panel._entries["p2"].page_kind,
             self.workspace.page_by_id("p2").page_kind,
         )
-
-    def test_header_icon_follows_page_changes_and_clears_with_the_workspace(self):
-        home_icon = self.workspace.view_icon.icon()
-        self.assertFalse(home_icon.isNull())
-
-        self.workspace.activate_page("p2")
-        self.assertIsNot(self.workspace.view_icon.icon(), home_icon)
-        self.assertFalse(self.workspace.view_icon.icon().isNull())
-
-        self.workspace.detach_all_pages()
-        self.assertTrue(self.workspace.view_icon.icon().isNull())
 
     def test_long_names_are_not_elided_and_the_tooltip_carries_the_full_name(self):
         long_title = "超长的页面名称：沿能量轴积分得到的费米面（验收页眉排版）"
@@ -958,6 +948,115 @@ class PageGroupTests(_WorkspaceFixture):
         self.assertIn("p4", self.workspace.page_specs)
         self.assertNotIn(copied.page_id, self.workspace.page_specs)
         self.assertEqual(closed, [copied.page_id])
+
+
+class PageTreeDragOutTests(_WorkspaceFixture):
+    """页面可以拖出树外：载荷带 page_id，外部投放被忽略，树内排序照旧。"""
+
+    def test_drag_payload_carries_the_page_id_and_the_model_data(self):
+        mime = self.tree.drag_mime_data(self.item("p2"))
+
+        self.assertIsNotNone(mime)
+        self.assertEqual(bytes(mime.data(PAGE_MIME)).decode("utf-8"), "p2")
+        self.assertEqual(mime.text(), "p2")
+        self.assertTrue(mime.hasFormat("application/x-qabstractitemmodeldatalist"))
+
+    def test_drag_payload_is_empty_without_a_page(self):
+        self.assertIsNone(self.tree.drag_mime_data(None))
+
+    def test_external_drop_is_ignored_and_rows_stay(self):
+        before = self.panel.visible_page_ids()
+        requested = []
+        self.panel.reorder_requested.connect(
+            lambda *args: requested.append(args)
+        )
+        mime = QMimeData()
+        mime.setData(PAGE_MIME, b"p2")
+        event = QDropEvent(
+            self.tree.visualItemRect(self.item("p4")).center(),
+            Qt.CopyAction,
+            mime,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+
+        with patch.object(
+            QDropEvent, "source", return_value=self.panel.group_tree
+        ):
+            self.tree.dropEvent(event)
+
+        self.assertFalse(event.isAccepted())
+        self.assertEqual(requested, [])
+        self.assertEqual(self.panel.visible_page_ids(), before)
+        self.assertIn("p2", self.workspace.page_specs)
+
+    def test_internal_drop_still_reports_a_sibling_reorder(self):
+        requested = []
+        self.panel.reorder_requested.connect(lambda *args: requested.append(args))
+        self.tree._dragged_item = self.item("p1")
+        event = QDropEvent(
+            self.tree.visualItemRect(self.item("p4")).center(),
+            Qt.MoveAction,
+            QMimeData(),
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+
+        with patch.object(QDropEvent, "source", return_value=self.tree), patch.object(
+            self.tree,
+            "dropIndicatorPosition",
+            return_value=QAbstractItemView.AboveItem,
+        ):
+            self.tree.dropEvent(event)
+        QTest.qWait(20)
+        self.tree._dragged_item = None
+
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(requested, [("p1", "p4", True)])
+
+    def test_group_page_drag_payload_carries_the_copy_page_id(self):
+        group = self.workspace.create_group("拖出分组")
+        copied = self.workspace.copy_page_to_group("p2", group.group_id)
+
+        mime = self.panel.group_tree.drag_mime_data(
+            self.panel._group_items[copied.page_id]
+        )
+
+        self.assertEqual(bytes(mime.data(PAGE_MIME)).decode("utf-8"), copied.page_id)
+
+    def test_drag_ghost_covers_the_dragged_row(self):
+        rect = self.tree.visualItemRect(self.item("p2"))
+
+        ghost = self.tree.drag_ghost_pixmap(self.item("p2"))
+
+        self.assertIsNotNone(ghost)
+        # 跟随体要盖住被拖的那一行（抓图按设备像素取整，允许略大）。
+        self.assertGreaterEqual(ghost.width(), rect.width())
+        self.assertGreaterEqual(ghost.height(), rect.height())
+
+    def test_drag_ghost_is_empty_without_an_item(self):
+        self.assertIsNone(self.tree.drag_ghost_pixmap(None))
+
+    def test_group_page_drag_ghost_covers_the_row(self):
+        group = self.workspace.create_group("拖出分组")
+        copied = self.workspace.copy_page_to_group("p2", group.group_id)
+        self.panel._group_headers[group.group_id].setExpanded(True)
+        QApplication.processEvents()
+
+        ghost = self.panel.group_tree.drag_ghost_pixmap(
+            self.panel._group_items[copied.page_id]
+        )
+
+        self.assertIsNotNone(ghost)
+
+    def test_group_header_does_not_start_a_page_drag(self):
+        group = self.workspace.create_group("仅标题")
+
+        self.assertIsNone(
+            self.panel.group_tree.drag_mime_data(
+                self.panel._group_headers[group.group_id]
+            )
+        )
 
 
 class PageTreeHelperTests(unittest.TestCase):

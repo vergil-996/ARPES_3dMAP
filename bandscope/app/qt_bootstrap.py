@@ -15,7 +15,14 @@ def configure_qt_high_dpi():
     if QCoreApplication.instance() is not None:
         return
 
-    for attribute_name in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):
+    # AA_DontCreateNativeWidgetSiblings：QVTKRenderWindowInteractor 会调 winId() 建原生
+    # Win32 子窗口；不设这一项时 Qt 5 会把同一父控件下的所有兄弟控件连坐升级为原生
+    # WS_CHILD（不支持逐像素 Alpha），二维画布与浮层因此被迫用 SetWindowRgn 硬裁剪。
+    for attribute_name in (
+        "AA_EnableHighDpiScaling",
+        "AA_UseHighDpiPixmaps",
+        "AA_DontCreateNativeWidgetSiblings",
+    ):
         attribute = getattr(Qt, attribute_name, None)
         if attribute is not None:
             QCoreApplication.setAttribute(attribute, True)

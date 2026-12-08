@@ -33,7 +33,9 @@ from bandscope.core.local_enhancement import (
 )
 
 FORMAT = "bandscope.view"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+#: schema 7 起 view_state 记录绘制比例与保存时的世界间距。
+DRAWING_RATIO_SCHEMA_VERSION = 7
 TIME_PAGE_SCHEMA_VERSION = 3
 FULL_RANGE_SCHEMA_VERSION = 4
 OPACITY_POINTS_SCHEMA_VERSION = 5
@@ -318,14 +320,39 @@ def _migrate_full_range_document(document):
     return result
 
 
+def _migrate_drawing_ratio_document(document):
+    """schema 6 → 7：view_state 补上默认绘制比例，世界间距留空由读取方回退。"""
+
+    result = copy.deepcopy(document)
+    view = result.get("view_state") or {}
+    view.setdefault("drawing_ratio", {"x": 1.0, "y": 1.0, "e": 1.0})
+    view.setdefault("drawing_spacing", None)
+    result["view_state"] = view
+    result["schema_version"] = DRAWING_RATIO_SCHEMA_VERSION
+    result["state_digest"] = state_digest(result)
+    return result
+
+
 def document_reference_distance(document):
-    """复现文件对应的不透明度参考距离：取第一个带完整形状的 ROI 来源。"""
+    """复现文件对应的不透明度参考距离：取第一个带完整形状的 ROI 来源。
+
+    新版复现文件在 view_state 里带 drawing_spacing（保存时的世界间距）；旧文件没有
+    这一项，按历史「每轴跨 200 单位」换算，保证旧记录仍能原样打开。
+    """
+    from bandscope.core.drawing_ratio import legacy_full_spacing
     from bandscope.processing.display_transfer import opacity_reference_distance
 
+    stored = (document.get("view_state") or {}).get("drawing_spacing")
     for scope in (document.get("scopes") or {}).values():
         shape = scope.get("full_shape") if isinstance(scope, dict) else None
         if isinstance(shape, (list, tuple)) and len(shape) >= 3:
-            return opacity_reference_distance(shape[:3])
+            sizes = tuple(int(size) for size in shape[:3])
+            spacing = (
+                tuple(float(value) for value in stored)
+                if isinstance(stored, (list, tuple)) and len(stored) == 3
+                else legacy_full_spacing(sizes)
+            )
+            return opacity_reference_distance(sizes, spacing)
     return None
 
 
@@ -580,6 +607,9 @@ class ViewRecipeDocument:
             self.data = _migrate_editable_opacity_document(
                 d, OPACITY_INTERPOLATION_SCHEMA_VERSION,
             )
+            return self.validate()
+        if version == 6:
+            self.data = _migrate_drawing_ratio_document(d)
             return self.validate()
         return self
 

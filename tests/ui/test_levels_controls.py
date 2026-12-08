@@ -279,6 +279,87 @@ class LevelsEditorTests(unittest.TestCase):
         QTest.keyClick(editor, Qt.Key_Right)
         self.assertEqual(editor.cmap_high.value(), 801)
 
+    def make_range_editor(self):
+        editor = ColormapRangeEditor("gray")
+        editor.resize(300, editor.height())
+        editor.show()
+        self.addCleanup(editor.close)
+        self.addCleanup(editor.deleteLater)
+        return editor
+
+    def drag_overlapped_handles(self, editor, offsets, press_offset=0):
+        """在黑色手柄位置（可偏心）按下，按像素位移序列移动后松手。"""
+        position = int(round(editor._handle_positions()["cmap_low"])) + press_offset
+        y = int(round(editor._handle_center_y()))
+        start = QPoint(position, y)
+        QTest.mousePress(editor, Qt.LeftButton, pos=start)
+        self.assertTrue(editor._dragging)
+        for offset in offsets:
+            drag_to(editor, QPoint(position + offset, y))
+        QTest.mouseRelease(editor, Qt.LeftButton, pos=QPoint(position + (offsets[-1] if offsets else 0), y))
+
+    def test_overlapped_output_handles_separate_by_drag_direction(self):
+        editor = self.make_range_editor()
+        scenarios = (
+            # 标签、起始值、位移序列、偏心按下、期望 (黑, 白)
+            ("最左端重合向右拉", 0, (40,), 0, lambda low, high: low == 0 and high > 0),
+            ("中段重合向右拉", 500, (40,), 0, lambda low, high: low == 500 and high > 500),
+            ("中段重合向左拉", 500, (-40,), 0, lambda low, high: low < 500 and high == 500),
+            ("最右端重合向左拉", 1000, (-40,), 0, lambda low, high: low < 1000 and high == 1000),
+            # 端点处被拉的一侧已到边界，另一枚保持原位。
+            ("最左端重合向左拉", 0, (-40,), 0, lambda low, high: low == 0 and high == 0),
+            ("最右端重合向右拉", 1000, (40,), 0, lambda low, high: low == 1000 and high == 1000),
+            # 偏心按下时仍按相对按下位置的方向判定，不会让手柄逆着光标走。
+            ("偏右按下后向右拉", 500, (6,), 4, lambda low, high: low == 500 and high > 500),
+            ("偏右按下后向左拉", 500, (-6,), 4, lambda low, high: low < 500 and high == 500),
+            # 只在首次移动时判定：竖直移动不算方向。
+            ("竖直移动不算方向", 500, (), 0, lambda low, high: low == 500 and high == 500),
+        )
+        for label, start, offsets, press_offset, check in scenarios:
+            with self.subTest(label):
+                editor.cmap_low.setValue(start)
+                editor.cmap_high.setValue(start)
+                self.drag_overlapped_handles(editor, offsets, press_offset)
+                low, high = editor.cmap_low.value(), editor.cmap_high.value()
+                self.assertTrue(check(low, high), (low, high))
+
+    def test_overlapped_output_handles_keep_one_handle_per_drag(self):
+        editor = self.make_range_editor()
+        editor.cmap_low.setValue(500)
+        editor.cmap_high.setValue(500)
+        # 向右拉离后回到原位并继续向左：白色停在黑色处，不会把黑色顶走。
+        self.drag_overlapped_handles(editor, (40, 0, -40))
+        self.assertEqual((editor.cmap_low.value(), editor.cmap_high.value()), (500, 500))
+        self.assertFalse(editor._dragging)
+        self.assertIsNone(editor._pending_press_x)
+
+    def test_overlapped_output_handles_emit_paired_pressed_and_released(self):
+        editor = self.make_range_editor()
+        events = []
+        for name in ("cmap_low", "cmap_high"):
+            slider = getattr(editor, name)
+            slider.sliderPressed.connect(lambda name=name: events.append(("pressed", name)))
+            slider.sliderReleased.connect(lambda name=name: events.append(("released", name)))
+
+        editor.cmap_low.setValue(500)
+        editor.cmap_high.setValue(500)
+        self.drag_overlapped_handles(editor, (40,))
+        self.assertEqual(events, [("pressed", "cmap_high"), ("released", "cmap_high")])
+
+        events.clear()
+        editor.cmap_low.setValue(500)
+        editor.cmap_high.setValue(500)
+        self.drag_overlapped_handles(editor, ())
+        self.assertEqual(events, [])
+
+        events.clear()
+        editor.cmap_low.setValue(200)
+        editor.cmap_high.setValue(800)
+        self.drag_overlapped_handles(editor, (30,))
+        self.assertEqual(events, [("pressed", "cmap_low"), ("released", "cmap_low")])
+        self.assertGreater(editor.cmap_low.value(), 200)
+        self.assertLessEqual(editor.cmap_low.value(), editor.cmap_high.value())
+
     def test_deleted_editor_does_not_receive_theme_callbacks(self):
         editor = LevelsEditor()
         editor.deleteLater()

@@ -367,11 +367,20 @@ def _freeze_3d(window, snapshot: PublicationSnapshot, render_context) -> None:
         data_bounds = (0, data.shape[0] - 1, 0, data.shape[1] - 1, 0, data.shape[2] - 1)
     data_bounds = tuple(int(v) for v in data_bounds)
 
+    # 绘制比例给出的世界间距：导出必须与屏幕同一份，否则出图与画面对不上。
+    spacing_hook = getattr(window, "_drawing_spacing", None)
+    world_spacing = spacing_hook(full_shape) if callable(spacing_hook) else None
+    if world_spacing is None:
+        from bandscope.core.drawing_ratio import legacy_full_spacing
+
+        world_spacing = legacy_full_spacing(full_shape)
+
     clip_ranges = render_context.get("clip_ranges")
     clip_render = None
     if clip_ranges is not None:
         clip_shape = render_context.get("full_shape", data.shape)
-        clip_render = window.core.logical_to_render_bounds(clip_ranges, clip_shape)
+        clip_render = window.core.logical_to_render_bounds(
+            clip_ranges, clip_shape, spacing=world_spacing)
         clip_render = [float(v) for v in clip_render]
 
     include_zero = bool(render_context.get("include_zero", False))
@@ -416,10 +425,7 @@ def _freeze_3d(window, snapshot: PublicationSnapshot, render_context) -> None:
         "volume": data,
         "data_bounds": data_bounds,
         "full_shape": full_shape,
-        "spacing": tuple(
-            200.0 / (full_shape[axis] - 1) if full_shape[axis] > 1 else 1.0
-            for axis in range(3)
-        ),
+        "spacing": tuple(float(value) for value in world_spacing),
         "clip_render_bounds": clip_render,
         "include_zero": include_zero,
         "opacity_mode": background_style["opacity_mode"],
@@ -503,10 +509,18 @@ def _freeze_2d(window, snapshot: PublicationSnapshot, render_context) -> None:
         img, snapshot.levels_params, locked_range=snapshot.locked_range,
         style=display.get("background_style"), resolved_range=display.get("resolved_range"),
     )
+    aspect = None
+    aspect_hook = getattr(window, "_drawing_aspect", None)
+    if callable(aspect_hook):
+        try:
+            aspect = aspect_hook(idx)
+        except Exception:
+            aspect = None
     custom = _custom_axis_titles(window, snapshot.source_page_id, "2d", render_context)
     snapshot.payload.update({
         "image": img,
         "extent": ext,
+        "aspect": aspect,
         "title": str(title),
         "xlabel": custom.get(
             "x",

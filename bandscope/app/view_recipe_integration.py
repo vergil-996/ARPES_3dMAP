@@ -218,7 +218,15 @@ class ViewRecipeMixin:
             source.pop("path", None)
         primary = self.core.source_identity.descriptor(self.core.source_layout)["source_id"]
         camera_pose = self._current_camera_view_pose() if snapshot.camera else None
+        drawing_spacing = self._drawing_spacing(
+            tuple(int(size) for size in np.asarray(self.core.raw_data).shape[:3])
+        )
         view = plain({"camera": snapshot.camera,
+                      "drawing_ratio": self._active_drawing_ratio().as_mapping(),
+                      "drawing_spacing": (
+                          tuple(float(value) for value in drawing_spacing)
+                          if drawing_spacing is not None else None
+                      ),
                       "camera_pose": asdict(camera_pose) if camera_pose else None,
                       "levels": snapshot.levels_params, "locked_range": snapshot.locked_range,
                       "levels_controls": dict(zip(("black", "gray", "white"), snapshot.levels_params)),
@@ -306,9 +314,26 @@ class ViewRecipeMixin:
                 primary_path=str(source_path),
                 target_page_id=target_page_id,
             )
+            self._restore_recipe_drawing_ratio(document)
         except Exception:
             self._abort_source_transaction(previous_id)
             raise
+        return True
+
+    def _restore_recipe_drawing_ratio(self, document):
+        """把复现文件里的绘制比例写进新会话；缺字段或非法值按默认比例。"""
+
+        from bandscope.core.drawing_ratio import DrawingRatio
+
+        manager = self.__dict__.get("source_manager")
+        session = manager.active() if manager is not None else None
+        if session is None:
+            return False
+        stored = (document.get("view_state") or {}).get("drawing_ratio")
+        try:
+            session.drawing_ratio = DrawingRatio.from_mapping(stored)
+        except (TypeError, ValueError):
+            session.drawing_ratio = DrawingRatio()
         return True
 
     def _remap_recipe_pages(self, pages, document):
@@ -426,7 +451,6 @@ class ViewRecipeMixin:
                     page.params["_restored_snapshot"] = True
             if view_state.get("opacity_multiplier") is not None and self.active_page_spec is not None:
                 self.active_page_spec.params["_restored_effect"] = True
-            self.left_workspace._refresh_header()
             self._bind_axis_interval(self.active_page_spec, animate=False)
             self._bind_time_interval(self.active_page_spec, animate=False)
             self._configure_time_controls()
@@ -533,7 +557,6 @@ class ViewRecipeMixin:
         def release():
             self.__dict__.get("_restored_recipe_views", {}).get(page.page_id, {}).pop("opacity_multiplier", None)
             page.params.pop("_restored_effect", None)
-            self.left_workspace._refresh_header()
             self.global_refresh()
         action.triggered.connect(release)
 

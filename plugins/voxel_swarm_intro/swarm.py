@@ -65,7 +65,8 @@ MAX_SIZE = 2.5
 DEFAULT_SEED = 7
 
 #: 退场时长的默认值与允许区间（秒）；宿主时长下限 0.2 秒。
-DEFAULT_EXIT_DURATION = 0.6
+#: 默认值配合显示映射滑移：切换页面时整幅画面的归一化范围一起过渡，太短会一闪而过。
+DEFAULT_EXIT_DURATION = 0.9
 MIN_EXIT_DURATION = 0.3
 MAX_EXIT_DURATION = 1.5
 

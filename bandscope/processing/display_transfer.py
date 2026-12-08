@@ -320,10 +320,16 @@ def normalized_color_samples(values, info):
                    (info["white_value"] - info["black_value"]), 0., 1.)
 
 
-def volume_unit_distance(shape, full_shape):
-    """PyVista's default opacity distance with the host's physical grid spacing."""
-    shape, full_shape = np.asarray(shape, dtype=float), np.asarray(full_shape, dtype=float)
-    spacing = np.divide(200., full_shape-1., out=np.ones(3), where=full_shape > 1.)
+def volume_unit_distance(shape, spacing):
+    """PyVista's default opacity distance with the host's world spacing.
+
+    spacing 是每根轴每个采样点的世界间距，由绘制比例给出；不再内部假设每轴跨
+    200 单位。拉伸比例会改变它，体渲染浓淡随之变化——这是几何一致的结果。
+    """
+    shape = np.asarray(shape, dtype=float)
+    spacing = np.asarray(spacing, dtype=float).reshape(-1)
+    if spacing.size != 3:
+        raise ValueError("世界间距必须是三个值。")
     denominator = np.mean(shape) - 1.
     return float(np.linalg.norm((shape-1.) * spacing) / denominator) if denominator > 0 else 0.
 
@@ -334,13 +340,14 @@ def display_unit_distance(spacing):
     return float(np.min(positive)) if positive.size else 1.0
 
 
-def opacity_reference_distance(full_shape):
+def opacity_reference_distance(full_shape, spacing):
     """可编辑曲线的参考距离：旧“兼容映射 → 线性”在完整显示网格上的单位距离。
 
     完整网格只影响采样步长、不受裁剪影响，因此同一份数据裁剪前后参考距离一致；
-    未裁剪时它就等于旧兼容渲染实际使用的 ``volume_unit_distance``。
+    未裁剪时它就等于旧兼容渲染实际使用的 volume_unit_distance。spacing 必须与
+    实际渲染使用的世界间距同源，否则旧曲线换算出来的观感会与屏幕不一致。
     """
     shape = np.asarray(full_shape, dtype=np.float64).reshape(-1)[:3]
     if shape.size != 3 or not np.all(np.isfinite(shape)) or np.any(shape < 2.0):
         shape = np.array([2.0, 2.0, 2.0])
-    return volume_unit_distance(shape, shape)
+    return volume_unit_distance(shape, spacing)

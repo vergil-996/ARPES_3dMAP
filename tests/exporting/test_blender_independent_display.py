@@ -92,7 +92,8 @@ class IndependentBlenderSceneTests(unittest.TestCase):
         volume = snapshot.payload["volume"]
         original = volume.copy()
         scene = prepare_blender_scene(snapshot)
-        unit = opacity_reference_distance(snapshot.payload["full_shape"])
+        unit = opacity_reference_distance(
+            snapshot.payload["full_shape"], snapshot.payload["spacing"])
         with np.errstate(divide="ignore"):
             _color, alpha = channels(
                 volume, snapshot.payload["level_info"], "linear",
@@ -201,7 +202,8 @@ class IndependentBlenderSceneTests(unittest.TestCase):
             "interpolation": "smooth", "segments": segments,
         }
         scene = prepare_blender_scene(snapshot)
-        unit = opacity_reference_distance(snapshot.payload["full_shape"])
+        unit = opacity_reference_distance(
+            snapshot.payload["full_shape"], snapshot.payload["spacing"])
         _color, alpha = channels(
             snapshot.payload["volume"], snapshot.payload["level_info"], "linear",
             style=style, unit_distance=unit,

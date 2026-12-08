@@ -166,23 +166,22 @@ class PageDeleteFlowTests(_WorkspaceFixture):
                 continue
             self.assertEqual(self.workspace.page_specs[page_id].title, title)
 
-    def test_close_current_page_directly_removes_the_whole_branch(self):
+    def test_close_current_page_only_closes_the_active_view(self):
         self.workspace.activate_page("p1")
 
         self.workspace.close_current_page()
 
-        self.assertEqual(self.remaining(), ["home", "p4"])
-        self.assertEqual(self.workspace.current_page_id, HOME_ID)
-        self.assertEqual(self.closed, ["p3", "p2", "p1"])
-
-    def test_header_close_button_directly_removes_the_current_page(self):
-        self.workspace.activate_page("p2")
-
-        self.workspace.close_button.click()
-
-        self.assertEqual(self.remaining(), ["home", "p1", "p4"])
+        # Ctrl+W 只关视图：页面记录一棵没少，也不发 page_closed。
+        self.assertEqual(self.remaining(), ["home", "p1", "p2", "p3", "p4"])
+        self.assertEqual(self.closed, [])
         self.assertEqual(self.workspace.current_page_id, "p1")
-        self.assertEqual(self.closed, ["p3", "p2"])
+        self.assertEqual(self.workspace.view_order, [])
+        self.assertIsNone(self.workspace.active_view_id)
+
+    def test_no_page_delete_entry_outside_the_tree(self):
+        # 页眉整体移除：视图区里不再有页眉控件，也不再有删除页面的按钮。
+        for name in ("header", "page_title", "source_breadcrumb", "scope_label", "close_button"):
+            self.assertFalse(hasattr(self.workspace, name), name)
 
     def test_reset_to_home_directly_removes_every_result_page(self):
         self.workspace.reset_to_home()

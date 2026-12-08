@@ -3,10 +3,17 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QPoint, QRect, Qt
-from PyQt5.QtGui import QColor, QImage, QTransform
+from PyQt5.QtCore import QEvent, QPoint, QRect, Qt, QTimer
+from PyQt5.QtGui import QColor, QImage, QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QFrame, QPushButton, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from bandscope.app.qt_bootstrap import configure_qt_plugin_path
 
@@ -14,6 +21,20 @@ configure_qt_plugin_path()
 
 from bandscope.ui import theme
 from bandscope.ui.canvas_overlay import CanvasToolOverlay
+
+
+def view_point(parent, widget):
+    """浮窗左上角在所属视图坐标系里的位置。"""
+    return parent.mapFromGlobal(widget.mapToGlobal(QPoint(0, 0)))
+
+
+def view_rect(parent, widget):
+    """浮窗在所属视图坐标系里的矩形。
+
+    工具条与次级栏现在是顶层透明浮窗，自身坐标是全局的；断言仍按「相对所属视图」
+    来写，才能继续验证夹紧、不出视图这些契约。
+    """
+    return QRect(view_point(parent, widget), widget.size())
 
 
 class CanvasToolOverlayTests(unittest.TestCase):
@@ -24,11 +45,9 @@ class CanvasToolOverlayTests(unittest.TestCase):
     def make_overlay(self):
         parent = QWidget()
         parent.resize(800, 600)
-        buttons = [QPushButton(name) for name in ("裁剪", "裁空", "导出结果")]
-        buttons[0].setCheckable(True)
-        buttons[1].setCheckable(True)
-        overlay = CanvasToolOverlay(parent, *buttons)
+        overlay = CanvasToolOverlay(parent)
         self.addCleanup(parent.deleteLater)
+        buttons = [overlay.crop_button, overlay.erase_button, overlay.export_button]
         return parent, overlay, buttons
 
     def test_existing_actions_move_into_the_canvas_tool_group(self):
@@ -39,9 +58,16 @@ class CanvasToolOverlayTests(unittest.TestCase):
         self.assertIs(overlay.selection_panel.parentWidget(), parent)
         self.assertIsInstance(overlay.selection_panel, QFrame)
         self.assertIsInstance(overlay.selection_panel.layout(), QVBoxLayout)
-        self.assertFalse(overlay.selection_panel.windowFlags() & Qt.Popup)
+        # Qt.Tool 的标志位里含 Popup 位（Qt::Tool = Popup | Dialog），所以按窗口类型判断。
+        self.assertEqual(overlay.selection_panel.windowType(), Qt.Tool)
+        self.assertTrue(overlay.selection_panel.testAttribute(Qt.WA_TranslucentBackground))
+        self.assertTrue(overlay.selection_panel.testAttribute(Qt.WA_ShowWithoutActivating))
         self.assertTrue(overlay.selection_button.isCheckable())
         self.assertEqual(overlay.selection_button.accessibleName(), "框选范围")
+        hints = {
+            "裁剪": "开启裁剪：在画布上拖动选区；Esc 退出裁剪模式",
+            "裁空": "开启裁空：在画布上拖动选区；Esc 退出裁空模式",
+        }
         for button, name, icon, letter in (
             (crop_button, "裁剪", "ic_fluent_crop_regular", None),
             (erase_button, "裁空", "ic_fluent_eraser_regular", None),
@@ -55,13 +81,15 @@ class CanvasToolOverlayTests(unittest.TestCase):
             self.assertIs(button.parentWidget(), expected_parent)
             self.assertEqual(button.text(), "")
             self.assertEqual(button.accessibleName(), name)
-            self.assertEqual(button.toolTip(), name)
+            self.assertEqual(button.toolTip(), hints.get(name, name))
             self.assertEqual(button.property("fluentIconName"), icon)
             self.assertEqual(button.property("iconLetter"), letter)
             self.assertFalse(button.icon().isNull())
             self.assertEqual(button.size().width(), 28)
             self.assertEqual(button.size().height(), 26)
         self.assertEqual(export_button.accessibleName(), "导出结果")
+        self.assertEqual(export_button.toolTip(), "导出结果")
+        self.assertFalse(export_button.isCheckable())
         self.assertEqual(export_button.size().width(), 28)
         self.assertEqual(export_button.size().height(), 26)
         self.assertEqual(
@@ -160,36 +188,42 @@ class CanvasToolOverlayTests(unittest.TestCase):
         parent, overlay, _buttons = self.make_overlay()
         parent.show()
         overlay.set_3d_active(True)
-        self.assertEqual(overlay.x() + overlay.width(), parent.width() - 12)
-        self.assertEqual(overlay.y(), 12)
+        rect = view_rect(parent, overlay)
+        self.assertEqual(rect.x() + rect.width(), parent.width() - 12)
+        self.assertEqual(rect.y(), 12)
         parent.resize(420, 360)
         overlay.reposition()
-        self.assertEqual(overlay.x() + overlay.width(), parent.width() - 12)
+        rect = view_rect(parent, overlay)
+        self.assertEqual(rect.x() + rect.width(), parent.width() - 12)
         parent.resize(640, 600)
         overlay.reposition()
         self.assertFalse(overlay.preset_container.isHidden())
         self.assertEqual(overlay.crop_button.height(), 26)
-        self.assertEqual(overlay.x() + overlay.width(), parent.width() - 12)
+        rect = view_rect(parent, overlay)
+        self.assertEqual(rect.x() + rect.width(), parent.width() - 12)
         parent.resize(640, 280)
         overlay.reposition()
         self.assertTrue(overlay.preset_container.isHidden())
         self.assertEqual(overlay.crop_button.height(), 22)
         self.assertEqual(overlay.erase_button.height(), 22)
         self.assertFalse(overlay.reset_button.isHidden())
-        self.assertLessEqual(overlay.y() + overlay.height(), parent.height() - 12)
+        rect = view_rect(parent, overlay)
+        self.assertLessEqual(rect.y() + rect.height(), parent.height() - 12)
         overlay.install_path_button(QPushButton("折线路径切片"))
         overlay.set_path_available(True)
         overlay.set_3d_active(False)
         overlay.set_return_active(True)
         parent.resize(640, 248)
         overlay.reposition()
-        self.assertLessEqual(overlay.y() + overlay.height(), parent.height())
+        rect = view_rect(parent, overlay)
+        self.assertLessEqual(rect.y() + rect.height(), parent.height())
         self.assertFalse(overlay.path_button.isHidden())
 
         parent.resize(640, 218)
         overlay.reposition()
         self.assertTrue(overlay.reset_button.isHidden())
-        self.assertLessEqual(overlay.y() + overlay.height(), parent.height())
+        rect = view_rect(parent, overlay)
+        self.assertLessEqual(rect.y() + rect.height(), parent.height())
         remaining_buttons = (
             overlay.switch_axes,
             overlay.switch_flip,
@@ -203,8 +237,10 @@ class CanvasToolOverlayTests(unittest.TestCase):
         )
         for button in remaining_buttons:
             self.assertFalse(button.isHidden(), button.accessibleName())
-            top = button.mapTo(parent, QPoint(0, 0)).y()
-            bottom = button.mapTo(parent, QPoint(0, button.height())).y()
+            top = view_point(parent, button).y()
+            bottom = parent.mapFromGlobal(
+                button.mapToGlobal(QPoint(0, button.height()))
+            ).y()
             self.assertGreaterEqual(top, 0, button.accessibleName())
             self.assertLessEqual(bottom, parent.height(), button.accessibleName())
 
@@ -218,75 +254,77 @@ class CanvasToolOverlayTests(unittest.TestCase):
         parent.show()
         overlay.reposition()
         overlay.set_selection_panel_visible(True)
-        anchor = overlay.selection_button.mapTo(parent, QPoint(0, 0))
+        anchor = view_point(parent, overlay.selection_button)
         panel = overlay.selection_panel
-        self.assertLessEqual(panel.x() + panel.width() + 8, anchor.x())
-        self.assertGreaterEqual(panel.x(), 0)
-        self.assertGreaterEqual(panel.y(), 0)
-        self.assertLessEqual(panel.x() + panel.width(), parent.width())
-        self.assertLessEqual(panel.y() + panel.height(), parent.height())
+        rect = view_rect(parent, panel)
+        self.assertLessEqual(rect.x() + rect.width() + 8, anchor.x())
+        self.assertGreaterEqual(rect.x(), 0)
+        self.assertGreaterEqual(rect.y(), 0)
+        self.assertLessEqual(rect.x() + rect.width(), parent.width())
+        self.assertLessEqual(rect.y() + rect.height(), parent.height())
 
         parent.resize(360, 90)
         overlay.reposition()
-        anchor = overlay.selection_button.mapTo(parent, QPoint(0, 0))
-        self.assertLessEqual(panel.x() + panel.width() + 8, anchor.x())
-        self.assertGreaterEqual(panel.x(), 0)
-        self.assertGreaterEqual(panel.y(), 0)
-        self.assertLessEqual(panel.x() + panel.width(), parent.width())
-        self.assertLessEqual(panel.y() + panel.height(), parent.height())
+        anchor = view_point(parent, overlay.selection_button)
+        rect = view_rect(parent, panel)
+        self.assertLessEqual(rect.x() + rect.width() + 8, anchor.x())
+        self.assertGreaterEqual(rect.x(), 0)
+        self.assertGreaterEqual(rect.y(), 0)
+        self.assertLessEqual(rect.x() + rect.width(), parent.width())
+        self.assertLessEqual(rect.y() + rect.height(), parent.height())
         self.assertEqual(panel.layout().spacing(), 0)
 
-    def test_rounded_corners_are_transparent(self):
+    def test_toolbar_is_a_translucent_top_level_window_without_hard_clipping(self):
+        parent, overlay, _buttons = self.make_overlay()
+        parent.show()
+        self.assertEqual(overlay.windowType(), Qt.Tool)
+        self.assertTrue(overlay.windowFlags() & Qt.FramelessWindowHint)
+        self.assertTrue(overlay.testAttribute(Qt.WA_TranslucentBackground))
+        self.assertTrue(overlay.testAttribute(Qt.WA_ShowWithoutActivating))
+        self.assertFalse(overlay.testAttribute(Qt.WA_OpaquePaintEvent))
+        # 不再有任何硬裁剪：widget 遮罩与原生窗口遮罩都必须为空。
+        self.assertTrue(overlay.mask().isEmpty())
+        window = overlay.windowHandle()
+        self.assertIsNotNone(window)
+        self.assertTrue(window.mask().isEmpty())
+
+        overlay.resize(overlay.width() + 12, overlay.height() + 24)
+        self.assertTrue(overlay.mask().isEmpty())
+        self.assertTrue(window.mask().isEmpty())
+
+    def test_rounded_corners_are_transparent_with_an_antialiased_border(self):
         _parent, overlay, _buttons = self.make_overlay()
         image = QImage(overlay.size(), QImage.Format_ARGB32)
         image.fill(Qt.transparent)
-        visible = overlay.rect().adjusted(2, 2, -2, -2)
-        # QWidget.render 将可见区域的左上角放在 targetOffset。
-        overlay.render(image, visible.topLeft())
-        self.assertEqual(overlay.mask().boundingRect(), visible)
-        corners = (visible.topLeft(), visible.topRight(), visible.bottomLeft(), visible.bottomRight())
+        overlay.render(image)
+        corners = (
+            QPoint(0, 0),
+            QPoint(overlay.width() - 1, 0),
+            QPoint(0, overlay.height() - 1),
+            QPoint(overlay.width() - 1, overlay.height() - 1),
+        )
         for point in corners:
-            self.assertEqual(image.pixelColor(point).alpha(), 0)
-            self.assertFalse(overlay.mask().contains(point))
-        border = QPoint(visible.left(), visible.center().y())
+            self.assertEqual(image.pixelColor(point).alpha(), 0, point)
+        border = QPoint(0, overlay.height() // 2)
         self.assertEqual(image.pixelColor(border), QColor(theme.BORDER_HEX))
-        self.assertEqual(image.pixelColor(border - QPoint(1, 0)).alpha(), 0)
+        # 圆角处是 8-bit 逐像素抗锯齿：既不是纯透明也不是纯描边色。
+        semi_transparent = [
+            image.pixelColor(x, y).alpha()
+            for x in range(8)
+            for y in range(8)
+            if 0 < image.pixelColor(x, y).alpha() < 255
+        ]
+        self.assertTrue(semi_transparent, "圆角处应有半透明抗锯齿像素")
 
-    def test_pixels_inside_the_window_mask_are_opaque(self):
-        parent, overlay, _buttons = self.make_overlay()
-        parent.show()
-        for scale in (1.0, 1.25):
-            with self.subTest(scale=scale):
-                image = QImage(overlay.size() * scale, QImage.Format_ARGB32)
-                image.setDevicePixelRatio(scale)
-                image.fill(Qt.transparent)
-                overlay.render(image, overlay.mask().boundingRect().topLeft())
-                mask = QTransform.fromScale(scale, scale).map(overlay.mask())
-                self.assertFalse(mask.isEmpty())
-                for y in range(image.height()):
-                    for x in range(image.width()):
-                        if mask.contains(QPoint(x, y)):
-                            self.assertEqual(image.pixelColor(x, y).alpha(), 255, (x, y))
-
-    def test_native_window_clips_the_overlay_after_show_and_resize(self):
-        parent, overlay, _buttons = self.make_overlay()
-        parent.show()
-        widget_mask = overlay.mask()
-        self.assertFalse(widget_mask.isEmpty())
-        overlay.hide()
-        overlay.setAttribute(Qt.WA_NativeWindow)
-        overlay.show()
-        window = overlay.windowHandle()
-        self.assertIsNotNone(window)
-        self.assertTrue(overlay.mask().isEmpty())
-        self.assertEqual(window.mask(), widget_mask)
-
-        overlay.resize(overlay.width() + 12, overlay.height() + 24)
-        visible = overlay.rect().adjusted(2, 2, -2, -2)
-        self.assertTrue(overlay.mask().isEmpty())
-        self.assertEqual(window.mask().boundingRect(), visible)
-        self.assertFalse(window.mask().contains(visible.bottomRight()))
-        self.assertTrue(window.mask().contains(QPoint(visible.right(), visible.center().y())))
+    def test_pixels_inside_the_rounded_rect_stay_opaque(self):
+        _parent, overlay, _buttons = self.make_overlay()
+        image = QImage(overlay.size(), QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        interior = overlay.rect().adjusted(8, 8, -8, -8)
+        for y in range(interior.top(), interior.bottom() + 1):
+            for x in range(interior.left(), interior.right() + 1):
+                self.assertEqual(image.pixelColor(x, y).alpha(), 255, (x, y))
 
     def test_plane_buttons_create_slices_and_3d_returns_to_source(self):
         _parent, overlay, _buttons = self.make_overlay()
@@ -530,6 +568,422 @@ class CanvasToolOverlayTests(unittest.TestCase):
         self.assertIn("恢复", overlay.focus_button.toolTip())
         overlay.set_focus_mode(False)
         self.assertFalse(overlay.focus_button.isChecked())
+
+
+class CanvasToolOverlayFocusTests(unittest.TestCase):
+    """每套工具条自建按钮、可拖动且不出所属视图、只在聚焦视图显示并淡入淡出、状态记忆。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make_overlay(self, size=(800, 600)):
+        parent = QWidget()
+        parent.resize(*size)
+        overlay = CanvasToolOverlay(parent)
+        self.addCleanup(parent.deleteLater)
+        return parent, overlay
+
+    def test_two_overlays_own_separate_primary_buttons(self):
+        _first_parent, first = self.make_overlay()
+        _second_parent, second = self.make_overlay()
+        for name in ("crop_button", "erase_button", "export_button"):
+            self.assertIsNot(getattr(first, name), getattr(second, name))
+            self.assertIs(getattr(first, name).parentWidget(), first)
+            self.assertIs(getattr(second, name).parentWidget(), second)
+
+    @staticmethod
+    def _send_mouse(widget, kind, local, global_pos, *, button=Qt.LeftButton, buttons=Qt.LeftButton):
+        # 显式发事件：QTest.mouseMove 依赖平台光标，离屏环境下不一定送达。
+        event = QMouseEvent(kind, local, global_pos, button, buttons, Qt.NoModifier)
+        QApplication.sendEvent(widget, event)
+
+    def test_dragging_by_the_handle_moves_the_overlay_inside_the_view(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        before = overlay.pos()
+        handle = overlay.drag_handle
+        center = QPoint(handle.width() // 2, handle.height() // 2)
+        start = handle.mapToGlobal(center)
+
+        self._send_mouse(handle, QEvent.MouseButtonPress, center, start)
+        self._send_mouse(
+            handle, QEvent.MouseMove, center, start + QPoint(-120, 60),
+            button=Qt.NoButton,
+        )
+        self._send_mouse(
+            handle, QEvent.MouseButtonRelease, center, start + QPoint(-120, 60),
+            buttons=Qt.NoButton,
+        )
+
+        self.assertNotEqual(overlay.pos(), before)
+        # 位置记忆是视图内相对坐标；浮窗自身坐标是全局的。
+        self.assertEqual(view_point(parent, overlay), overlay.user_position())
+        self.assertTrue(parent.rect().contains(view_rect(parent, overlay)))
+
+    def test_dragging_far_outside_is_clamped_to_the_view(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        handle = overlay.drag_handle
+        start = handle.mapToGlobal(QPoint(2, 2))
+
+        self._send_mouse(handle, QEvent.MouseButtonPress, QPoint(2, 2), start)
+        self._send_mouse(
+            handle, QEvent.MouseMove, QPoint(2, 2), start + QPoint(-5000, -5000),
+            button=Qt.NoButton,
+        )
+        self._send_mouse(
+            handle, QEvent.MouseButtonRelease, QPoint(2, 2), start + QPoint(-5000, -5000),
+            buttons=Qt.NoButton,
+        )
+
+        self.assertEqual(view_point(parent, overlay), QPoint(0, 0))
+        self.assertTrue(parent.rect().contains(view_rect(parent, overlay)))
+
+    def test_dragging_from_the_frame_background_also_moves_the_overlay(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        before = overlay.pos()
+        start = overlay.mapToGlobal(QPoint(1, 1))
+
+        self._send_mouse(overlay, QEvent.MouseButtonPress, QPoint(1, 1), start)
+        self._send_mouse(
+            overlay, QEvent.MouseMove, QPoint(1, 1), start + QPoint(-40, 30),
+            button=Qt.NoButton,
+        )
+        self._send_mouse(
+            overlay, QEvent.MouseButtonRelease, QPoint(1, 1), start + QPoint(-40, 30),
+            buttons=Qt.NoButton,
+        )
+
+        self.assertNotEqual(overlay.pos(), before)
+
+    def test_user_position_is_reclamped_when_the_view_shrinks(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_user_position(QPoint(700, 100))
+        overlay.reposition()
+        self.assertEqual(overlay.user_position(), QPoint(700, 100))
+
+        parent.resize(300, 500)
+        QApplication.processEvents()
+
+        self.assertTrue(parent.rect().contains(view_rect(parent, overlay)))
+        self.assertNotEqual(overlay.user_position(), QPoint(700, 100))
+
+    def test_double_click_on_the_handle_resets_to_the_default_position(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_user_position(QPoint(100, 100))
+        overlay.reposition()
+        handle = overlay.drag_handle
+        center = QPoint(handle.width() // 2, handle.height() // 2)
+
+        self._send_mouse(
+            handle, QEvent.MouseButtonDblClick, center, handle.mapToGlobal(center)
+        )
+
+        self.assertIsNone(overlay.user_position())
+        rect = view_rect(parent, overlay)
+        self.assertEqual(rect.x() + rect.width(), parent.width() - 12)
+
+    def test_losing_focus_hides_overlay_and_panels_without_toggling_selection(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        states = []
+        overlay.selection_toggled.connect(states.append)
+        overlay.set_selection_panel_visible(True)
+        self.assertTrue(overlay.selection_panel.isVisible())
+
+        overlay.set_focused(False, animate=False)
+
+        self.assertFalse(overlay.is_focused())
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(overlay.selection_panel.isVisible())
+        self.assertFalse(overlay.selection_button.isChecked())
+        self.assertEqual(states, [True])
+
+        overlay.set_focused(True, animate=False)
+
+        self.assertTrue(overlay.is_focused())
+        self.assertTrue(overlay.isVisible())
+
+    @staticmethod
+    def _wait_until(predicate, timeout_ms=3000):
+        # 动画靠事件循环推进：轮询等它落定，别只等一个固定时长。
+        waited = 0
+        while waited < timeout_ms and not predicate():
+            QTest.qWait(50)
+            waited += 50
+        return predicate()
+
+    def test_animated_focus_change_settles_in_the_same_state(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+
+        overlay.set_focused(False)
+        self.assertTrue(self._wait_until(lambda: not overlay.isVisible()))
+
+        overlay.set_focused(True)
+        self.assertTrue(self._wait_until(lambda: overlay.isVisible()))
+        # 稳态完全不透明，且不再挂任何图形特效。
+        self.assertTrue(self._wait_until(lambda: overlay.windowOpacity() == 1.0))
+        self.assertIsNone(overlay.graphicsEffect())
+
+    def test_state_round_trip_restores_buttons_position_and_panels(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.crop_button.setChecked(True)
+        overlay.crop_button.setEnabled(False)
+        overlay.set_user_position(QPoint(120, 40))
+        overlay.reposition()
+        overlay.set_selection_panel_visible(True)
+
+        state = overlay.capture_state()
+
+        self.assertEqual(state["position"], QPoint(120, 40))
+        self.assertTrue(state["buttons"]["crop_button"]["checked"])
+        self.assertFalse(state["buttons"]["crop_button"]["enabled"])
+        self.assertTrue(state["selection_panel"])
+        # 页面派生与全局按钮也记下来，但恢复时不回写。
+        self.assertIn("switch_flip", state["buttons"])
+        self.assertIn("focus_button", state["buttons"])
+
+        other_parent, other = self.make_overlay()
+        other_parent.show()
+        other.set_3d_active(True)
+        other.reposition()
+        emitted = []
+        other.selection_toggled.connect(emitted.append)
+
+        other.restore_state(state)
+
+        self.assertTrue(other.crop_button.isChecked())
+        # 存档里记下的可用性一并恢复（全程屏蔽信号，宿主不受打扰）。
+        self.assertFalse(other.crop_button.isEnabled())
+        self.assertEqual(other.user_position(), QPoint(120, 40))
+        self.assertTrue(other.selection_panel.isVisible())
+        self.assertEqual(emitted, [])
+
+    def test_restore_without_reopen_keeps_panels_closed(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_selection_panel_visible(True)
+        state = overlay.capture_state()
+
+        other_parent, other = self.make_overlay()
+        other_parent.show()
+        other.set_3d_active(True)
+        other.reposition()
+        other.restore_state(state, reopen_panels=False)
+
+        self.assertFalse(other.selection_panel.isVisible())
+
+    def test_capture_state_of_a_fresh_overlay_has_no_position(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+
+        state = overlay.capture_state()
+
+        self.assertIsNone(state["position"])
+        self.assertFalse(state["selection_panel"])
+        self.assertFalse(state["rotation_panel"])
+        for name in ("crop_button", "erase_button", "export_button", "selection_button",
+                     "rotation_button", "switch_axes", "switch_flip", "focus_button",
+                     "reset_button", "3d", "xy", "xz", "yz"):
+            self.assertIn(name, state["buttons"])
+            self.assertIn("checked", state["buttons"][name])
+            self.assertIn("enabled", state["buttons"][name])
+
+    def test_losing_focus_closes_the_rotation_panel(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.rotation_button.click()
+        self.assertTrue(overlay.rotation_panel.isVisible())
+
+        overlay.set_focused(False, animate=False)
+
+        self.assertFalse(overlay.rotation_panel.isVisible())
+        self.assertFalse(overlay.rotation_button.isChecked())
+
+    def test_restore_state_reopens_the_rotation_panel(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.rotation_button.click()
+        self.assertTrue(overlay.rotation_panel.isVisible())
+        state = overlay.capture_state()
+        self.assertTrue(state["rotation_panel"])
+
+        other_parent, other = self.make_overlay()
+        other_parent.show()
+        other.set_3d_active(True)
+        other.reposition()
+        other.restore_state(state)
+
+        self.assertTrue(other.rotation_panel.isVisible())
+        self.assertTrue(other.rotation_button.isChecked())
+
+    def test_focusing_a_hidden_view_does_not_leak_a_floating_overlay(self):
+        parent, overlay = self.make_overlay()
+
+        overlay.set_focused(True, animate=False)
+
+        self.assertTrue(overlay.is_focused())
+        self.assertFalse(overlay.isVisible())
+
+        parent.show()
+        QApplication.processEvents()
+
+        self.assertTrue(overlay.isVisible())
+
+    def test_moving_the_host_window_keeps_the_overlay_attached(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        before = view_point(parent, overlay)
+
+        parent.move(parent.pos() + QPoint(40, 30))
+        QApplication.processEvents()
+
+        self.assertEqual(view_point(parent, overlay), before)
+
+    def test_moving_a_nested_host_window_keeps_the_overlay_attached(self):
+        # 真实结构：工具条 -> 渲染栈 -> 网格 -> 主窗口。渲染栈先建、之后才挂进主窗口，
+        # 主窗口移动时只有顶层窗口收到 Move 事件，浮窗必须跟着宿主窗口走。
+        host = QWidget()
+        host.resize(900, 700)
+        self.addCleanup(host.deleteLater)
+        view = QWidget(host)
+        view.setGeometry(0, 0, 800, 600)
+        overlay = CanvasToolOverlay(view)
+        host.show()
+        QApplication.processEvents()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        before = view_point(view, overlay)
+
+        host.move(host.pos() + QPoint(40, 30))
+        QApplication.processEvents()
+
+        self.assertEqual(view_point(view, overlay), before)
+
+    def test_user_position_stays_relative_to_the_view(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_user_position(QPoint(120, 40))
+
+        self.assertEqual(overlay.user_position(), QPoint(120, 40))
+        self.assertEqual(view_point(parent, overlay), QPoint(120, 40))
+
+        parent.move(parent.pos() + QPoint(50, 20))
+        QApplication.processEvents()
+
+        self.assertEqual(overlay.user_position(), QPoint(120, 40))
+        self.assertEqual(view_point(parent, overlay), QPoint(120, 40))
+
+    def test_minimizing_the_host_window_hides_and_restores_the_overlay(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        self.assertTrue(overlay.isVisible())
+
+        parent.showMinimized()
+        QApplication.processEvents()
+
+        self.assertFalse(overlay.isVisible())
+        # 只是宿主窗口最小化：聚焦状态不能被改掉。
+        self.assertTrue(overlay.is_focused())
+
+        parent.showNormal()
+        QApplication.processEvents()
+
+        self.assertTrue(overlay.isVisible())
+
+    def test_hiding_the_view_hides_panels_and_showing_restores_them(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        overlay.set_selection_panel_visible(True)
+        self.assertTrue(overlay.selection_panel.isVisible())
+
+        parent.hide()
+        QApplication.processEvents()
+
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(overlay.selection_panel.isVisible())
+        # 只是暂时收起：勾选状态与宿主记下的裁剪模式不能被改掉。
+        self.assertTrue(overlay.selection_button.isChecked())
+
+        parent.show()
+        QApplication.processEvents()
+
+        self.assertTrue(overlay.isVisible())
+        self.assertTrue(overlay.selection_panel.isVisible())
+
+    def test_blurred_overlay_keeps_a_reopened_rotation_panel(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        overlay.set_focused(False, animate=False)
+        # 失焦后宿主（或脚本）重新打开旋钮面板：之后的显隐同步不能把它收掉，
+        # 面板的 hideEvent 会取消正在进行的拖动。
+        overlay.rotation_button.click()
+        self.assertTrue(overlay.rotation_panel.isVisible())
+
+        overlay._sync_visibility()
+
+        self.assertTrue(overlay.rotation_panel.isVisible())
+        self.assertFalse(overlay.isVisible())
+
+    def test_modal_dialog_temporarily_hides_the_overlay(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        self.assertTrue(overlay.isVisible())
+        dialog = QDialog()
+        dialog.setModal(True)
+        self.addCleanup(dialog.deleteLater)
+        observed = {}
+
+        def probe():
+            QTest.qWait(50)
+            observed["modal"] = QApplication.activeModalWidget()
+            observed["visible"] = overlay.isVisible()
+            dialog.accept()
+
+        QTimer.singleShot(0, probe)
+        dialog.exec_()
+        QApplication.processEvents()
+
+        # 模态对话框开着时浮窗不能压在它上面；关掉后原样恢复。
+        self.assertIs(observed["modal"], dialog)
+        self.assertFalse(observed["visible"])
+        self.assertTrue(overlay.isVisible())
 
 
 if __name__ == "__main__":

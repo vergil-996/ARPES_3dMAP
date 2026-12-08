@@ -85,7 +85,8 @@ class IndependentPublicationTests(unittest.TestCase):
             places=5,
         )
         self.assertAlmostEqual(
-            captured["opacity_unit_distance"], opacity_reference_distance(volume.shape), places=5,
+            captured["opacity_unit_distance"],
+            opacity_reference_distance(volume.shape, snapshot.payload["spacing"]), places=5,
         )
         self.assertEqual(captured["auto_adjust"], 0)
         self.assertEqual(captured["interpolation"], 1)

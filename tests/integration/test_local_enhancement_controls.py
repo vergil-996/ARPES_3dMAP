@@ -986,7 +986,8 @@ class EnhancementBoxIncrementalTests(unittest.TestCase):
         host._enhancement_box_signature = None
         host._enhancement_bar_signature = None
         host._enhancement_dragging = False
-        host.core = SimpleNamespace(logical_to_render_bounds=lambda bounds, shape, clamp=False: tuple(bounds))
+        host.core = SimpleNamespace(
+            logical_to_render_bounds=lambda bounds, shape, clamp=False, **_kw: tuple(bounds))
         host.page_render = SimpleNamespace(get_selected_cmap=lambda: "magma")
         return host
 

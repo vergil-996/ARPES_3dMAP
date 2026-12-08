@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from bandscope.ui.mpl_canvas import BandScopeFigureCanvas as FigureCanvas
 from matplotlib.figure import Figure
 from pyvistaqt import QtInteractor
 from scipy.io import savemat
@@ -59,7 +59,11 @@ from bandscope.ui.camera_view_controls import (
 )
 from bandscope.ui.crop_controls import CropController
 from bandscope.ui.day_night_switch import DayNightSwitch
-from bandscope.app.crop_integration import CropInteractionMixin
+from bandscope.app.crop_integration import (
+    CropInteractionMixin,
+    capture_pending_transition_display,
+    transition_other_context,
+)
 from bandscope.app.edc_integration import EDC_SOURCE_KEY, EdcIntegrationMixin
 from bandscope.app.path_slice_integration import PathSliceController
 from bandscope.app.enhancement_integration import EnhancementInteractionMixin
@@ -67,6 +71,7 @@ from bandscope.app.source_workspace import SourceWorkspaceMixin
 from bandscope.app.time_interval_integration import TimeIntervalMixin
 from bandscope.app.blender_recipe_integration import BlenderRecipeMixin
 from bandscope.app.view_recipe_integration import ViewRecipeMixin
+from bandscope.app.slice_locator_integration import SliceLocatorMixin
 from bandscope.core.crop_model import (
     CropSelection, apply_crop_regions, capture_selection_geometry,
     export_cropped_context, selection_grid_mask, selections_union_mask,
@@ -105,6 +110,12 @@ from bandscope.ui.result_workspace import (
     PageRenameDialog,
     ResultWorkspace,
     unique_title_among,
+)
+from bandscope.app.view_integration import ViewWorkspaceController
+from bandscope.app.view_surfaces_host import (
+    ViewSurfacesMixin,
+    install_interaction_properties,
+    install_surface_properties,
 )
 from bandscope.ui.settings_dialog import SettingsDialog
 from bandscope.core.display_style import new_render_quality, resolved_render_quality
@@ -172,7 +183,7 @@ class QuickCloseMessageBox(QMessageBox):
         return super().eventFilter(watched, event)
 
 
-class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, ViewRecipeMixin, EnhancementInteractionMixin, EdcIntegrationMixin, CropInteractionMixin, QWidget):
+class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, ViewRecipeMixin, EnhancementInteractionMixin, EdcIntegrationMixin, CropInteractionMixin, SliceLocatorMixin, ViewSurfacesMixin, QWidget):
     refreshFinished = pyqtSignal(object)
     refreshFailed = pyqtSignal(object, str)
 
@@ -317,31 +328,18 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         )
 
         self.init_ui()
+        self._init_slice_locator()
         theme.changed.connect(self._on_theme_changed)
         self.crop_controller = CropController(self)
         self.toast_manager = ToastManager(self)
-        self.volume_session = VolumeRenderSession(self.plotter)
+        # 体渲染会话与相机观察者都挂在各自的渲染面上，由 _create_view_surfaces 负责。
         self.path_slice_controller = PathSliceController(self)
         self._init_enhancement()
-        try:
-            self._camera_observer_id = self.plotter.iren.add_observer(
-                "EndInteractionEvent",
-                self._capture_3d_camera_position,
-            )
-        except Exception:
-            self._camera_observer_id = None
         # 相机交互期间按约 30 Hz 回读姿态（拖动/滚轮/平移中的输入框跟随），
         # 交互结束由 EndInteractionEvent 再做一次精确回读并停表。
         self._camera_view_sync_timer = QTimer(self)
         self._camera_view_sync_timer.setInterval(33)
         self._camera_view_sync_timer.timeout.connect(self._tick_camera_view_sync)
-        try:
-            self._camera_interaction_observer_id = self.plotter.iren.add_observer(
-                "StartInteractionEvent",
-                self._on_camera_interaction_started,
-            )
-        except Exception:
-            self._camera_interaction_observer_id = None
         # 扩展在 Qt 与宿主接口就绪之后才加载；未安装任何扩展时这里什么都不做，
         # 主程序的行为与之前完全一致。整段兜底：扩展出任何问题都不能让主程序
         # 打不开——没有扩展时功能照旧，有扩展时最差也只是效果没应用。
@@ -456,9 +454,14 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def eventFilter(self, watched, event):
         event_type = event.type()
-        if watched is getattr(self, "left_display_stack", None) and event_type == QEvent.Resize:
-            self._position_canvas_tool_overlay()
-            return False
+        if event_type == QEvent.Resize:
+            if watched is getattr(self, "left_display_stack", None):
+                self._position_canvas_tool_overlay()
+                return False
+            for surfaces in (self.__dict__.get("_view_surfaces") or {}).values():
+                if surfaces is not None and watched is surfaces.stack:
+                    self._position_view_surfaces_overlay(surfaces)
+                    return False
         if event_type not in (
             QEvent.KeyPress, QEvent.WindowDeactivate, QEvent.FocusOut,
             QEvent.Enter, QEvent.MouseMove, QEvent.MouseButtonPress,
@@ -630,78 +633,23 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._build_toolbar()
         outer_layout.addWidget(self.toolbar)
 
-        self.left_display_stack = QStackedWidget()
-        self.left_display_stack.setObjectName("display_stack")
-        self.left_display_stack.setStyleSheet(f"QStackedWidget#display_stack {{ background-color: {theme.CANVAS_BG}; border-radius: 10px; }}")
+        # 渲染面按视图创建：启动时先建一套（首个视图直接接管它），之后每个视图一套。
+        self._init_view_surfaces_state()
+        self._create_view_surfaces(None)
+        self._activate_view_surfaces(None)
 
-        self.plotter = QtInteractor(self.left_display_stack)
-        self.plotter.set_background(theme.CANVAS_BG)
-        try:
-            self.orientation_marker = self.plotter.add_axes(
-                interactive=False,
-                color=theme.TEXT_2,
-                x_color=theme.CURVE_PALETTE[4],
-                y_color=theme.CURVE_PALETTE[1],
-                z_color=theme.ACCENT,
-                xlabel="kx",
-                ylabel="ky",
-                zlabel="E",
-                viewport=(0.0, 0.0, 0.15, 0.17),
-            )
-            self.orientation_marker.SetVisibility(False)
-        except Exception:
-            self.orientation_marker = None
-        self.left_display_stack.addWidget(self.plotter)
-
-        self.fig = Figure(figsize=(5, 4), dpi=100, facecolor=theme.CANVAS_BG)
-        self.canvas_2d = FigureCanvas(self.fig)
-        self.canvas_2d.setMinimumSize(0, 0)
-        self.canvas_2d.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.canvas_2d.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.canvas_2d.customContextMenuRequested.connect(self._show_curve_context_menu)
-        self.plotter.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.plotter.customContextMenuRequested.connect(self._show_main_context_menu)
-        self.ax_2d = self.fig.add_subplot(111)
-        self.axis_crop_canvas_cid = self.canvas_2d.mpl_connect("button_press_event", self._on_axis_crop_canvas_click)
-        self.plot_coordinate_tooltip = PlotCoordinateTooltip(
-            self.canvas_2d,
-            self.ax_2d,
-            context_provider=lambda: self.current_render_context,
-            active_provider=lambda: self._reads_2d_canvas() and not self._axis_title_dragging(),
-            external_blit_provider=self._axis_crop_selector_will_blit,
-            overlay_artists_provider=self._active_2d_blit_artists,
-        )
-        self.axis_title_controller = AxisTitleController(
-            self.canvas_2d,
-            self.ax_2d,
-            self.axis_title_state,
-            title_context=self._axis_title_context,
-            edit_request=self._ask_axis_title,
-            active_provider=self._reads_2d_canvas,
-            cursor_sink=self._set_axis_title_cursor,
-            on_change=self._on_axis_title_changed,
-        )
-        self.left_display_stack.addWidget(self.canvas_2d)
-
+        # 空白控制页是会话级状态（去噪细节等），全局一份，跟着活动视图换栈。
         self.page_control_blank = BlankControlPage(self.left_display_stack)
         self.left_display_stack.addWidget(self.page_control_blank)
-
-        self.left_display_stack.installEventFilter(self)
-        self.canvas_tool_overlay = CanvasToolOverlay(
-            self.left_display_stack,
-            self.btn_tb_crop,
-            self.btn_tb_erase,
-            self.btn_tb_export,
-        )
-        self.canvas_tool_overlay.reset_requested.connect(self.on_camera_view_reset)
-        self.canvas_tool_overlay.view_preset_requested.connect(self._set_camera_view_preset)
-        self.canvas_tool_overlay.slice_requested.connect(self.on_canvas_axis_slice)
-        self.canvas_tool_overlay.return_3d_requested.connect(self.on_return_to_3d_source)
-        self.canvas_tool_overlay.focus_requested.connect(self._set_canvas_focus_mode)
-        self.canvas_tool_overlay.set_3d_active(False)
         self._position_canvas_tool_overlay()
 
-        self.left_workspace = ResultWorkspace(self.left_display_stack, self)
+        self.left_workspace = ResultWorkspace(
+            self.left_display_stack,
+            self,
+            surface_factory=self._surfaces_for_view,
+            surface_destroyer=self._destroy_view_surfaces,
+            surface_activator=self._activate_view_surfaces,
+        )
 
         self.right_panel = QFrame()
         self.right_panel.setObjectName("control_panel")
@@ -767,6 +715,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.axis_interval_controller.clear()
         self.time_interval_controller.clear()
 
+        # 视图网格的宿主胶水：点选激活、拖入建视图、快照与失效标记。
+        self.view_controller = ViewWorkspaceController(self, self.left_workspace)
+
     def _save_splitter_sizes(self, *_args):
         sizes = getattr(self, "main_splitter", None)
         if sizes is not None:
@@ -821,9 +772,6 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 "截图样式": "ic_fluent_camera_regular",
                 "Blender": "ic_fluent_cube_regular",
                 "导出": "ic_fluent_arrow_export_regular",
-                "导出结果": "ic_fluent_arrow_export_regular",
-                "裁剪": "ic_fluent_crop_regular",
-                "裁空": "ic_fluent_eraser_regular",
             }
             if text in icon_names:
                 theme.set_button_icon(btn, icon_names[text], 16, on_accent=kind == "primary")
@@ -879,19 +827,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.btn_tb_settings.clicked.connect(self.open_settings)
         row.addWidget(self.btn_tb_settings)
 
-        self.btn_tb_export = _make_tb_btn("导出结果", "secondary")
-        self.btn_tb_crop = _make_tb_btn("裁剪", "quiet", 62)
-        self.btn_tb_crop.setCheckable(True)
-        self.btn_tb_crop.setToolTip("开启裁剪：在画布上拖动选区；Esc 退出裁剪模式")
-        self.btn_tb_erase = _make_tb_btn("裁空", "quiet", 62)
-        self.btn_tb_erase.setCheckable(True)
-        self.btn_tb_erase.setToolTip("开启裁空：在画布上拖动选区；Esc 退出裁空模式")
-
         self.btn_tb_load.clicked.connect(self.on_load)
         self.btn_tb_shot.clicked.connect(self.open_publication_dialog)
         self.btn_tb_blender.clicked.connect(lambda: self.open_blender_project_dialog())
         self.btn_main_export.clicked.connect(self.open_publication_dialog)
-        self.btn_tb_export.clicked.connect(self.export_current_result)
 
     def _set_theme(self, name):
         self.settings.setValue("ui/theme", name)
@@ -917,22 +856,24 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             line_colors = [theme.ACCENT] * len(self.ax_2d.lines)
         else:
             line_colors = None
-        crop_selectors = list(self.__dict__.get("axis_crop_selectors", {}).values())
+        crop_selectors = list((getattr(self, "axis_crop_selectors", None) or {}).values())
         if self.axis_crop_selector is not None and self.axis_crop_selector not in crop_selectors:
             crop_selectors.append(self.axis_crop_selector)
-        for selector in (*crop_selectors, self.__dict__.get("_enhancement_selector")):
+        for selector in (*crop_selectors, getattr(self, "_enhancement_selector", None)):
             if selector is not None:
                 selector.update_theme()
         VisualEngine.apply_2d_theme(
             self.ax_2d,
             self.canvas_2d,
             line_colors=line_colors,
-            colorbars=self.__dict__.get("_enhancement_colorbars", ()),
+            colorbars=getattr(self, "_enhancement_colorbars", None) or (),
         )
         self.plotter.render()
         path_controller = self._path_slices()
         if path_controller is not None:
             path_controller.on_theme_changed()
+        # 非活动渲染面在这里按新主题重绘（不重算数据）；活动那一套上面已处理。
+        self._apply_theme_to_surfaces()
 
     def _build_statusbar(self):
         """底部状态栏：运行状态 / 当前页 / 光标坐标 / 数据与后端信息。"""
@@ -1043,8 +984,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _flush_canvas_layout_refresh(self):
         self._canvas_layout_pending = False
         self._position_canvas_tool_overlay()
-        stack = self.__dict__.get("left_display_stack")
-        plotter = self.__dict__.get("plotter")
+        stack = getattr(self, "left_display_stack", None)
+        plotter = getattr(self, "plotter", None)
         if (
             stack is None
             or plotter is None
@@ -1058,10 +999,188 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             # 动画只改布局与绘制，渲染失败不应打断交互。
             pass
 
-    def _position_canvas_tool_overlay(self):
-        overlay = self.__dict__.get("canvas_tool_overlay")
+    @staticmethod
+    def _position_view_surfaces_overlay(surfaces):
+        if surfaces is None:
+            return
+        overlay = getattr(surfaces, "canvas_tool_overlay", None)
         if overlay is not None:
             overlay.reposition()
+
+    def _position_canvas_tool_overlay(self):
+        overlay = getattr(self, "canvas_tool_overlay", None)
+        if overlay is not None:
+            overlay.reposition()
+
+    def _bind_overlay_signals(self, overlay):
+        """每套悬浮工具条都接齐信号。
+
+        工具条是每视图一份的：只接第一套会让后续视图的框选、EDC、切片积分、
+        Z 旋转、坐标与翻转按钮没有任何反应。
+        """
+        if overlay is None:
+            return
+        overlay.reset_requested.connect(self.on_camera_view_reset)
+        overlay.view_preset_requested.connect(self._set_camera_view_preset)
+        overlay.slice_requested.connect(self.on_canvas_axis_slice)
+        overlay.return_3d_requested.connect(self.on_return_to_3d_source)
+        overlay.focus_requested.connect(self._set_canvas_focus_mode)
+        overlay.selection_toggled.connect(self.on_selection_toggled)
+        overlay.new_region_requested.connect(self._on_new_region_requested)
+        overlay.edc_requested.connect(self._create_edc_result_from_selections)
+        overlay.slice_dos_requested.connect(self._create_slice_dos_result_from_selections)
+        overlay.rotation_preview.connect(self.on_rotation_angle_preview)
+        overlay.rotation_committed.connect(self.on_rotation_angle_changed)
+        crop_button = getattr(overlay, "crop_button", None)
+        if crop_button is not None:
+            crop_button.toggled.connect(self.on_toggle_interactive_box)
+        erase_button = getattr(overlay, "erase_button", None)
+        if erase_button is not None:
+            erase_button.toggled.connect(self.on_toggle_erase)
+        export_button = getattr(overlay, "export_button", None)
+        if export_button is not None:
+            export_button.clicked.connect(self.export_current_result)
+        switch_axes = getattr(overlay, "switch_axes", None)
+        if switch_axes is not None:
+            switch_axes.toggled.connect(
+                lambda _checked: self.request_refresh(
+                    RefreshCause.OVERLAY, RenderQuality.EXACT, immediate=True
+                )
+            )
+        switch_flip = getattr(overlay, "switch_flip", None)
+        if switch_flip is not None:
+            switch_flip.toggled.connect(self.on_toggle_e_flip)
+
+    def _publish_result_page(self, spec):
+        """结果页进工作区：不覆盖原视图，优先开新视图并移焦；满 6 个只登记并提示。
+
+        假工作区（测试替身）没有 ``add_result_page`` 时退回旧的 ``add_page``。
+        """
+        workspace = self.left_workspace
+        publisher = getattr(workspace, "add_result_page", None)
+        if callable(publisher):
+            return publisher(spec)
+        return workspace.add_page(spec)
+
+    def _on_view_about_to_blur(self, view_id):
+        """视图失焦前：先落盘旧页状态与这个视图的交互状态，再让工具条淡出。
+
+        顺序很关键：底条此刻还指向旧视图的工具条，切换渲染面之后再持久化会把
+        新视图的开关与角度写进旧页面。
+        """
+        surfaces = self.view_surfaces(view_id) if hasattr(self, "view_surfaces") else None
+        if surfaces is not None:
+            try:
+                self._capture_3d_camera_position()
+            except Exception:
+                pass
+        # 只记住旧视图工具条上的开关与角度，不在这里落盘：换数据源时宿主自己会
+        # 持久化页面状态，多存一次会把控件状态写进错误的页面。页面激活时渲染面已经
+        # 换到新视图，底条读到的是新视图的控件——旧页面要用这里记下的这一份。
+        bar = self.__dict__.get("timeline_bar")
+        export = getattr(bar, "export_state", None) if bar is not None else None
+        if callable(export):
+            try:
+                self.__dict__["_blurred_image_state"] = export()
+            except Exception:
+                pass
+        if surfaces is None:
+            return
+        interaction = getattr(surfaces, "interaction", None)
+        overlay = getattr(surfaces, "canvas_tool_overlay", None)
+        controller = self.__dict__.get("crop_controller")
+        bulk = bool(self.__dict__.get("_view_bulk_refresh"))
+        if interaction is not None and controller is not None:
+            interaction.crop_enabled = bool(controller.enabled)
+            interaction.crop_operation = str(controller.operation)
+            popup = getattr(controller, "popup", None)
+            if popup is not None:
+                visible = bool(popup.isVisible())
+                interaction.crop_popup_visible = visible
+                interaction.crop_popup_position = popup.pos() if visible else None
+                if visible:
+                    popup.hide()
+        if overlay is None:
+            return
+        if interaction is not None:
+            capture = getattr(overlay, "capture_state", None)
+            if callable(capture):
+                try:
+                    interaction.toolbar_state = capture()
+                except Exception:
+                    # 捕获失败保留旧值，不清空这个视图记住的状态。
+                    pass
+        setter = getattr(overlay, "set_focused", None)
+        if callable(setter):
+            try:
+                setter(False, animate=not bulk)
+            except TypeError:
+                setter(False)
+
+    def _on_view_focused(self, view_id):
+        """视图获得焦点：按这个视图记住的状态恢复裁剪模式、工具条与浮层。"""
+        self.__dict__.pop("_blurred_image_state", None)
+        self.__dict__.pop("_use_blurred_image_state", None)
+        surfaces = self.view_surfaces(view_id) if hasattr(self, "view_surfaces") else None
+        if surfaces is None:
+            return
+        interaction = getattr(surfaces, "interaction", None)
+        overlay = getattr(surfaces, "canvas_tool_overlay", None)
+        bulk = bool(self.__dict__.get("_view_bulk_refresh"))
+        controller = self.__dict__.get("crop_controller")
+        if interaction is not None and controller is not None:
+            controller.operation = interaction.crop_operation
+            controller.enabled = interaction.crop_enabled
+            popup = getattr(controller, "popup", None)
+            if popup is not None and interaction.crop_popup_visible and not bulk:
+                try:
+                    position = interaction.crop_popup_position
+                    if position is not None:
+                        popup.show_at(position)
+                    else:
+                        anchor = getattr(overlay, "crop_button", None) or getattr(
+                            overlay, "erase_button", None
+                        )
+                        popup.show_near(anchor)
+                except Exception:
+                    pass
+        if overlay is not None:
+            restore = getattr(overlay, "restore_state", None)
+            if callable(restore) and interaction is not None:
+                try:
+                    restore(interaction.toolbar_state, reopen_panels=not bulk)
+                except TypeError:
+                    try:
+                        restore(interaction.toolbar_state)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            setter = getattr(overlay, "set_focused", None)
+            if callable(setter):
+                try:
+                    setter(True, animate=not bulk)
+                except TypeError:
+                    setter(True)
+        # 按钮可用性按这个视图的页面重新算一遍。
+        try:
+            self._update_export_button_states()
+        except Exception:
+            pass
+        try:
+            self._update_crop_cursor()
+        except Exception:
+            pass
+        try:
+            if self._can_show_interactive_box():
+                self._rebuild_interactive_box()
+            self._refresh_axis_crop_interaction(
+                self.left_workspace.current_spec(), self.current_render_context
+            )
+            self.plotter.render()
+        except Exception:
+            # 恢复只是回到失焦前的状态：这一步失败不能打断视图切换。
+            pass
 
     @staticmethod
     def _copy_camera_position(camera_position):
@@ -1111,7 +1230,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _apply_default_3d_camera_orientation(self):
         """把相机放到默认等轴方向，保持世界 +Z 的原始索引方向。"""
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         if plotter is None:
             return False
         camera = plotter.camera
@@ -1140,7 +1259,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _reset_3d_camera_to_default(self):
         """重置到默认等轴视角并重新取景，不根据坐标值重排索引方向。"""
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         if plotter is None:
             return
         try:
@@ -1191,8 +1310,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         context = self.__dict__.get("current_render_context")
         if not isinstance(context, dict) or context.get("view") != "3d":
             return False
-        plotter = self.__dict__.get("plotter")
-        stack = self.__dict__.get("left_display_stack")
+        plotter = getattr(self, "plotter", None)
+        stack = getattr(self, "left_display_stack", None)
         return (
             plotter is not None
             and stack is not None
@@ -1203,7 +1322,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         page = self.__dict__.get("page_render")
         if page is not None:
             page.set_camera_view_visible(visible, animate=animate)
-        overlay = self.__dict__.get("canvas_tool_overlay")
+        overlay = getattr(self, "canvas_tool_overlay", None)
         if overlay is not None:
             overlay.set_3d_active(visible)
             spec = self.left_workspace.current_spec()
@@ -1213,7 +1332,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 and self.left_workspace.page_by_id(spec.source_page_id) is not None
             )
             overlay.set_return_active(can_return)
-        marker = self.__dict__.get("orientation_marker")
+        marker = getattr(self, "orientation_marker", None)
         if marker is not None:
             marker.SetVisibility(bool(visible))
 
@@ -1244,7 +1363,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _current_camera_view_pose(self):
         """当前相机的真实姿态读数；相机不可用时返回 None。"""
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         if plotter is None:
             return None
         try:
@@ -1288,7 +1407,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
         只做相机与画布层面的更新，不触发数据计算、去噪、体数据重建或完整刷新。
         """
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         if plotter is None:
             return
         try:
@@ -1352,7 +1471,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if not self._camera_view_active():
             return
         self._reset_3d_camera_to_default()
-        overlay = self.__dict__.get("canvas_tool_overlay")
+        overlay = getattr(self, "canvas_tool_overlay", None)
         if overlay is not None:
             for key, button in overlay.preset_buttons.items():
                 button.setChecked(key == "3d")
@@ -1407,6 +1526,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._last_compute_backend = self.backend_manager.selected_backend_name()
         if self.core.raw_data is not None:
             self.request_refresh(RefreshCause.DATA_SOURCE, RenderQuality.EXACT, immediate=True)
+            controller = self.__dict__.get("view_controller")
+            if controller is not None:
+                controller.refresh_all_views()
         else:
             self._update_render_status("complete", self._last_compute_backend)
 
@@ -2048,7 +2170,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             params=spec_params,
         )
         self._seed_control_state_for_spec(spec)
-        self.left_workspace.add_page(spec)
+        self._publish_result_page(spec)
         return spec.page_id
 
     def commit_derived_page_params(self, spec, *, params, title):
@@ -2159,23 +2281,14 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.timeline_bar.slider_time.valueChanged.connect(
             lambda value: self.on_time_slider_changed(value)
         )
-        self.timeline_bar.switch_axes.toggled.connect(
-            lambda _checked: self.request_refresh(RefreshCause.OVERLAY, RenderQuality.EXACT, immediate=True)
-        )
-        self.btn_tb_crop.toggled.connect(self.on_toggle_interactive_box)
-        self.btn_tb_erase.toggled.connect(self.on_toggle_erase)
-        self.canvas_tool_overlay.selection_toggled.connect(self.on_selection_toggled)
-        self.canvas_tool_overlay.new_region_requested.connect(self._on_new_region_requested)
-        self.canvas_tool_overlay.edc_requested.connect(self._create_edc_result_from_selections)
-        self.canvas_tool_overlay.slice_dos_requested.connect(self._create_slice_dos_result_from_selections)
+        # 悬浮工具条的信号（含裁剪 / 裁空 / 导出 / 坐标 / 翻转 / 旋转）由
+        # _bind_overlay_signals 在每套渲染面创建时接齐：只在这里接第一套的话，
+        # 第 2~6 个视图的这些按钮就没有任何反应。
         path_button = getattr(self.path_slice_controller, "button", None)
         if path_button is not None:
             path_button.toggled.connect(
                 lambda checked: checked and self.canvas_tool_overlay.close_selection_panel()
             )
-        self.timeline_bar.switch_flip.toggled.connect(self.on_toggle_e_flip)
-        self.canvas_tool_overlay.rotation_preview.connect(self.on_rotation_angle_preview)
-        self.canvas_tool_overlay.rotation_committed.connect(self.on_rotation_angle_changed)
 
         # 「输出色带」菜单选中另一条色带：只在这里接一次精确刷新（同色带重选不发信号）。
         self.page_render.colormap_changed.connect(
@@ -2421,9 +2534,17 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return self._current_visual_spec()
 
     def _capture_control_state(self):
+        # 切视图时旧页面的开关与角度已经在失焦那一刻记下（渲染面换掉之后底条读的是
+        # 新视图的控件）。只有页面激活那一次持久化可以用这份记忆：别的调用（比如给
+        # 新结果页播种控件状态）必须读当前底条，否则会继承旧视图的开关与角度。
+        image_state = None
+        if self.__dict__.pop("_use_blurred_image_state", False):
+            image_state = self.__dict__.pop("_blurred_image_state", None)
+        if image_state is None:
+            image_state = self.timeline_bar.export_state()
         return {
             "active_control_tab": int(self.page_container.currentIndex()),
-            "image": self.timeline_bar.export_state(),
+            "image": image_state,
             "render": self._enhancement_export_render_state(self.page_render.export_state()),
             "denoise_detail": self.page_control_blank.export_state(),
         }
@@ -2537,7 +2658,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if owner_spec is None:
             return
 
-        overlay = self.__dict__.get("canvas_tool_overlay")
+        overlay = getattr(self, "canvas_tool_overlay", None)
         if overlay is not None:
             overlay.close_rotation_panel(commit=False)
         self._ensure_page_display_state(owner_spec)
@@ -2730,7 +2851,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self._clear_interactive_box()
         except Exception:
             pass
-        session = self.__dict__.get("volume_session")
+        session = getattr(self, "volume_session", None)
         if session is not None:
             session.clear(render=False)
 
@@ -3276,12 +3397,22 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return {label: str(logical_bounds[idx]) for idx, label in enumerate(labels)}
 
     def _crop_box_overlay_renderer(self):
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         render_window = getattr(plotter, "ren_win", None)
         main_renderer = getattr(plotter, "renderer", None)
         if render_window is None or main_renderer is None:
             return None
-        renderer = self.__dict__.get("_crop_box_renderer")
+        renderer = self._crop_box_renderer
+        if renderer is not None:
+            # 叠加渲染器按视图持有：不在当前渲染窗口上（复用池接手）就重建，
+            # 否则盒框会画在别的视图里、跟着那台相机转。
+            try:
+                attached = bool(render_window.HasRenderer(renderer))
+            except Exception:
+                attached = False
+            if not attached:
+                self._crop_box_label_actors.clear()
+                renderer = None
         if renderer is None:
             renderer = vtk.vtkRenderer()
             renderer.SetLayer(max(1, main_renderer.GetLayer() + 1))
@@ -3293,9 +3424,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return renderer
 
     def _remove_crop_box_label(self, selection_id):
-        labels = self.__dict__.setdefault("_crop_box_label_actors", {})
+        labels = self._crop_box_label_actors
         actor = labels.pop(selection_id, None)
-        renderer = self.__dict__.get("_crop_box_renderer")
+        renderer = getattr(self, "_crop_box_renderer", None)
         if actor is not None and renderer is not None:
             renderer.RemoveActor(actor)
 
@@ -3303,7 +3434,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         renderer = self._crop_box_overlay_renderer()
         if renderer is None:
             return
-        labels = self.__dict__.setdefault("_crop_box_label_actors", {})
+        labels = self._crop_box_label_actors
         actor = labels.get(selection_id)
         if actor is None:
             actor = vtk.vtkBillboardTextActor3D()
@@ -3338,12 +3469,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             selections = [(0, controller.selection)] if controller.selection is not None else []
         selections = [(selection_id, selection) for selection_id, selection in selections
                       if selection is not None and selection.view == "3d"]
-        widgets = self.__dict__.setdefault("_crop_box_widgets", {})
-        signatures = self.__dict__.setdefault("_crop_box_signatures", {})
-        syncing = self.__dict__.setdefault("_crop_box_syncing_ids", set())
-        widget_ids = self.__dict__.setdefault("_crop_box_widget_ids", {})
+        widgets = self._crop_box_widgets
+        signatures = self._crop_box_signatures
+        syncing = self._crop_box_syncing_ids
+        widget_ids = self._crop_box_widget_ids
         wanted = {selection_id for selection_id, _selection in selections}
-        labels = self.__dict__.setdefault("_crop_box_label_actors", {})
+        labels = self._crop_box_label_actors
         for selection_id in list(set(widgets) | set(labels)):
             if selection_id not in wanted:
                 self._remove_crop_box_widget(selection_id)
@@ -3398,52 +3529,47 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self._restore_volume_opacity_if_dimmed()
 
     def _on_crop_box_callback(self, selection_id, poly):
-        if selection_id in self.__dict__.setdefault("_crop_box_syncing_ids", set()):
+        if selection_id in self._crop_box_syncing_ids:
             return
         if not self._activate_crop_selection(selection_id):
             return
         bounds = tuple(poly.bounds)
         self._sync_crop_box_label(selection_id, bounds)
-        self.__dict__.setdefault("_crop_box_signatures", {})[selection_id] = tuple(
+        self._crop_box_signatures[selection_id] = tuple(
             round(float(value), 5) for value in bounds
         )
         self._sync_slice_edits_from_render_bounds(bounds, selection_id=selection_id)
 
     def _remove_crop_box_widget(self, selection_id):
-        widgets = self.__dict__.setdefault("_crop_box_widgets", {})
+        widgets = self._crop_box_widgets
         widget = widgets.pop(selection_id, None)
         if widget is not None:
             widget.Off()
+            # 按 id 逐个摘除：clear_box_widgets() 会连同这个视图里的增强盒一起清掉。
             box_widgets = getattr(self.plotter, "box_widgets", ())
             if widget in box_widgets:
                 box_widgets.remove(widget)
-            self.__dict__.setdefault("_crop_box_widget_ids", {}).pop(id(widget), None)
-        self.__dict__.setdefault("_crop_box_signatures", {}).pop(selection_id, None)
+            self._crop_box_widget_ids.pop(id(widget), None)
+        self._crop_box_signatures.pop(selection_id, None)
         self._remove_crop_box_label(selection_id)
 
     def _clear_interactive_box(self):
-        widgets = self.__dict__.setdefault("_crop_box_widgets", {})
-        legacy_widget = self.__dict__.get("_crop_box_widget")
+        widgets = self._crop_box_widgets
+        legacy_widget = self._crop_box_widget
         if legacy_widget is not None and legacy_widget not in widgets.values():
             controller = getattr(self, "crop_controller", None)
             active_id = getattr(controller, "active_selection_id", 0)
             widgets[active_id] = legacy_widget
-        if self.__dict__.get("_enhancement_box_widget") is None:
-            self.plotter.clear_box_widgets()
-            for widget in widgets.values():
-                self.__dict__.setdefault("_crop_box_widget_ids", {}).pop(id(widget), None)
-            widgets.clear()
-            self.__dict__.setdefault("_crop_box_signatures", {}).clear()
-        else:
-            for selection_id in list(widgets):
-                self._remove_crop_box_widget(selection_id)
-        for selection_id in list(self.__dict__.setdefault("_crop_box_label_actors", {})):
+        # 只摘这个视图自己的盒框：clear_box_widgets() 会连增强盒一起清掉。
+        for selection_id in list(widgets):
+            self._remove_crop_box_widget(selection_id)
+        for selection_id in list(self._crop_box_label_actors):
             self._remove_crop_box_label(selection_id)
         self._crop_box_widget = None
         self._box_bounds_signature = None
 
     def _crop_box_selection_at_event(self, watched, event):
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         context = self.__dict__.get("current_render_context")
         if (
             plotter is None
@@ -3476,7 +3602,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return None
 
         closest = None
-        widgets = self.__dict__.get("_crop_box_widgets", {})
+        widgets = getattr(self, "_crop_box_widgets", None) or {}
         for selection_id, widget in widgets.items():
             try:
                 poly = vtk.vtkPolyData()
@@ -3489,7 +3615,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 current_renderer = getattr(widget, "GetCurrentRenderer", None)
                 renderer = current_renderer() if callable(current_renderer) else None
                 if renderer is None:
-                    renderer = self.__dict__.get("_crop_box_renderer") or getattr(plotter, "renderer", None)
+                    renderer = getattr(self, "_crop_box_renderer", None) or getattr(plotter, "renderer", None)
                 if renderer is None:
                     continue
                 for point_index in range(8, min(15, points.GetNumberOfPoints())):
@@ -3519,9 +3645,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return None
 
     def _on_box_interaction_start(self, obj, event):
-        selection_id = self.__dict__.get("_crop_box_widget_ids", {}).get(id(obj))
+        selection_id = self._crop_box_widget_ids.get(id(obj))
         if (selection_id is not None
-                and selection_id not in self.__dict__.get("_crop_box_syncing_ids", set())):
+                and selection_id not in self._crop_box_syncing_ids):
             self._activate_crop_selection(selection_id)
         if self._box_interacting:
             return
@@ -3529,7 +3655,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._box_interacting = True
 
     def _dim_current_volume(self):
-        if self.__dict__.get("_orig_volume_opacity") is not None:
+        if self._orig_volume_opacity is not None:
             return
         vol = self._find_main_volume()
         if vol is None:
@@ -3968,7 +4094,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             },
         )
         self._seed_control_state_for_spec(spec)
-        self.left_workspace.add_page(spec)
+        self._publish_result_page(spec)
         return True
 
     @staticmethod
@@ -4063,7 +4189,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             params=log_params,
         )
         self._seed_control_state_for_spec(new_spec)
-        self.left_workspace.add_page(new_spec)
+        self._publish_result_page(new_spec)
         return True
 
     def open_settings(self):
@@ -4138,7 +4264,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if band_target is None and context and context.get("view") == "2d":
             # 某些平台先发菜单事件、后发 matplotlib 按下事件；按菜单坐标补一次。
             band_target = self._two_d_band_target_at_canvas_pos(pos)
-        target = (self.__dict__.get("_enhancement_context_target")
+        target = (getattr(self, "_enhancement_context_target", None)
                   if context and context.get("view") == "2d" and band_target is None else None)
         self._append_band_actions(menu, band_target)
         self._append_enhancement_actions(menu, target)
@@ -4173,7 +4299,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                        if context and context.get("view") == "3d" else None)
         if band_target is None and context and context.get("view") == "3d":
             band_target = self._three_d_band_target_at_cursor()
-        target = (self.__dict__.get("_enhancement_context_target")
+        target = (getattr(self, "_enhancement_context_target", None)
                   if context and context.get("view") == "3d" and band_target is None else None)
         if target is None and band_target is None and context and context.get("view") == "3d":
             # 右键观察者未先到时再按当前光标补一次拾取，避免菜单漏掉删除入口。
@@ -4536,10 +4662,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         )
         self.btn_tb_export.setEnabled(can_export)
         self.btn_tb_shot.setEnabled(can_capture)
-        crop_button = self.__dict__.get("btn_tb_crop")
+        crop_button = getattr(self, "btn_tb_crop", None)
         if crop_button is not None:
             crop_button.setEnabled(has_data and active_spec is not None and active_spec.page_kind not in {"control_panel", self.PATH_SLICE_PAGE_KIND})
-        erase_button = self.__dict__.get("btn_tb_erase")
+        erase_button = getattr(self, "btn_tb_erase", None)
         if erase_button is not None:
             erase_button.setEnabled(has_data and active_spec is not None and active_spec.page_kind not in {"control_panel", self.PATH_SLICE_PAGE_KIND})
         overlay = getattr(self, "canvas_tool_overlay", None)
@@ -6635,7 +6761,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         previous_page_id = self.active_page_spec.page_id if self.active_page_spec is not None else None
         if previous_page_id is not None and previous_page_id != page_id:
             self.refresh_coordinator.cancel_page(previous_page_id)
+        # 旧页面要按它失焦前那套工具条的状态落盘（见 _capture_control_state）。
+        self.__dict__["_use_blurred_image_state"] = True
         self._persist_active_page_state()
+        self.__dict__.pop("_use_blurred_image_state", None)
         spec = self.left_workspace.page_by_id(page_id)
         if spec is None:
             self.canvas_tool_overlay.close_selection_panel()
@@ -6655,7 +6784,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         # 的区间覆盖这一页。
         self._bind_axis_interval(spec)
         self._bind_time_interval(spec)
-        self._arm_enter_transition(spec)
+        self._arm_page_transition(spec)
         self._request_scope_denoise_if_needed(spec)
         self.global_refresh()
         self._update_screenshot_tooltip()
@@ -6673,11 +6802,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             or params.get("precise_logical_bounds")
         )
 
-    def _arm_enter_transition(self, spec) -> None:
-        """切回未裁剪的来源页时落待播载荷：新出现的体素稍后被吸回并点亮。
+    def _arm_page_transition(self, spec) -> None:
+        """页面激活时落待播过渡载荷：子页 → 父页吸回，父页 → 子页退场。
 
-        裁剪 / 裁空在 ``add_page`` 之前就为新页落下了退场载荷；激活这一页时不能把它清掉，
-        否则退场永远不会播放。
+        同页已有的待播载荷（裁剪 / 裁空创建时落下的退场）原样保留；属于别的页面的
+        旧载荷连同它的显示数组快照一起清掉。
         """
         pending = self.__dict__.get("_pending_volume_transition")
         if (
@@ -6687,24 +6816,88 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         ):
             return
         self._pending_volume_transition = None
+        if spec is None:
+            return
+        if self._arm_enter_transition(spec):
+            return
+        self._arm_exit_transition(spec)
+
+    def _arm_enter_transition(self, spec) -> bool:
+        """切回未裁剪的来源页时落待播载荷：新出现的体素稍后被吸回并点亮。
+
+        裁剪 / 裁空在 ``add_page`` 之前就为新页落下了退场载荷；激活这一页时不能把它清掉，
+        否则退场永远不会播放。返回是否落下了载荷。
+        """
+        pending = self.__dict__.get("_pending_volume_transition")
+        if (
+            pending is not None
+            and spec is not None
+            and str(pending.get("page_id", "")) == str(getattr(spec, "page_id", ""))
+        ):
+            return False
+        self._pending_volume_transition = None
         previous = self.__dict__.get("_last_3d_spec")
         if spec is None or not self._is_crop_derivative_of(previous, spec):
-            return
+            return False
         try:
             previous_context = self._compute_render_context(previous)
         except Exception:
             previous_context = None
         if not isinstance(previous_context, dict) or previous_context.get("view") != "3d":
-            return
+            return False
         self._pending_volume_transition = {
             "kind": "enter",
             "page_id": spec.page_id,
-            "other": {
-                "data": previous_context["data"],
-                "full_shape": previous_context.get("full_shape"),
-                "data_bounds": previous_context.get("data_bounds"),
-            },
+            "other": transition_other_context(previous, previous_context),
         }
+        # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
+        self._capture_pending_transition_display()
+        return True
+
+    def _arm_exit_transition(self, spec) -> bool:
+        """切到上一页的裁剪 / 裁空派生页时落待播载荷：被去掉的体素稍后散出视野外。
+
+        与 :meth:`_arm_enter_transition` 对称：只认直接父子关系，两侧都必须是三维视图。
+        返回是否落下了载荷。
+        """
+        pending = self.__dict__.get("_pending_volume_transition")
+        if (
+            pending is not None
+            and spec is not None
+            and str(pending.get("page_id", "")) == str(getattr(spec, "page_id", ""))
+        ):
+            return False
+        self._pending_volume_transition = None
+        previous = self.__dict__.get("_last_3d_spec")
+        if spec is None or not self._is_crop_derivative_of(spec, previous):
+            return False
+        try:
+            previous_context = self._compute_render_context(previous)
+        except Exception:
+            previous_context = None
+        if not isinstance(previous_context, dict) or previous_context.get("view") != "3d":
+            return False
+        self._pending_volume_transition = {
+            "kind": "exit",
+            "page_id": spec.page_id,
+            "other": transition_other_context(previous, previous_context),
+        }
+        # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
+        self._capture_pending_transition_display()
+        return True
+
+    def _capture_pending_transition_display(self) -> None:
+        """把上一页的显示数组快照进待播载荷；实现见裁剪混入里的模块级函数。"""
+        capture_pending_transition_display(self)
+
+    def _drop_pending_transition_for(self, spec) -> None:
+        """非三维视图不播过渡：把这一页的待播载荷连同显示数组快照丢掉。"""
+        payload = self.__dict__.get("_pending_volume_transition")
+        if payload is None:
+            return
+        if spec is None or str(payload.get("page_id", "")) != str(getattr(spec, "page_id", "")):
+            return
+        self._pending_volume_transition = None
 
     def _maybe_start_volume_transition(self, render_context, spec) -> None:
         """新页三维渲染完成后播放一次体数据过渡（插件能力）；失败不影响渲染。"""
@@ -6718,10 +6911,18 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         session = self._plugin_session()
         if session is None:
             return
+        outgoing = payload.get("outgoing")
         try:
-            session.begin_volume_transition(str(payload.get("kind", "")), payload.get("other"))
+            if outgoing is None:
+                session.begin_volume_transition(str(payload.get("kind", "")), payload.get("other"))
+            else:
+                session.begin_volume_transition(
+                    str(payload.get("kind", "")), payload.get("other"), outgoing=outgoing
+                )
         except Exception as exc:
             print(f"Volume transition unavailable: {exc}")
+        finally:
+            payload["outgoing"] = None
 
     def _sync_controls_from_page(self, spec):
         self._restore_page_ui_state(spec)
@@ -6750,6 +6951,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def on_rotation_angle_changed(self, angle=None):
         if self._syncing_controls:
             return
+        if not self._rotation_allowed():
+            self._reject_rotation()
+            return
         if angle is None:
             angle = self.timeline_bar.get_rotation_angle()
         self.rotation_angle = round(float(angle), 2)
@@ -6764,8 +6968,26 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 snapshot={"rotation_angle": self.rotation_angle},
             )
 
+    def _reject_rotation(self):
+        """比例不等时旋转会变形：回到 0 度，不改动数据与选区。"""
+
+        self.rotation_angle = 0.0
+        for setter in (
+            getattr(getattr(self, "timeline_bar", None), "set_rotation_angle", None),
+            getattr(getattr(self, "canvas_tool_overlay", None), "set_rotation_angle", None),
+        ):
+            if setter is None:
+                continue
+            try:
+                setter(0.0)
+            except Exception:
+                continue
+
     def on_rotation_angle_preview(self, angle=None):
         if self._syncing_controls:
+            return
+        if not self._rotation_allowed():
+            self._reject_rotation()
             return
         try:
             if angle is None:
@@ -7206,6 +7428,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _bind_axis_interval(self, spec, *, animate=True):
         """页面切换时把区间模型和控件绑到该页自己的轴与状态上。"""
+        # 换页即换区间对象：先收起左上角定位器，避免在下一次渲染同步之前
+        # 还按上一页的轴与区间响应拖动。
+        self._hide_slice_locator()
         axis_index, mode, show_position = self._axis_interval_context(spec)
         controller = self.__dict__.get("axis_interval_controller")
         bar = self.__dict__.get("timeline_bar")
@@ -7643,7 +7868,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if spec is None:
             return None
         spec.title = self._make_unique_page_title(spec.title)
-        self.left_workspace.add_page(spec)
+        self._publish_result_page(spec)
         self._update_export_button_states()
         return spec.page_id
 
@@ -8089,7 +8314,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if spec is None:
             self._show_message("无法生成切片", "当前三维来源没有可用数据。", QMessageBox.Information)
             return
-        self.left_workspace.add_page(spec)
+        self._publish_result_page(spec)
 
     def on_return_to_3d_source(self):
         current = self.left_workspace.current_spec()
@@ -8103,7 +8328,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         axis_index = self._axis_index_for_interval(current) if current is not None else 0
         candidate_spec = self._build_canvas_axis_slice_spec(current, axis_index) if self._camera_view_active() else None
         if candidate_spec is not None:
-            self.left_workspace.add_page(candidate_spec)
+            self._publish_result_page(candidate_spec)
 
     def _persist_axis_interval_for_current_page(self):
         """把当前区间写回它所属的页面（含单层切片的源范围）。"""
@@ -8320,7 +8545,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             if spec is None:
                 return None
             spec.title = self._make_unique_page_title(spec.title)
-            workspace.add_page(spec)
+            self._publish_result_page(spec)
             return spec.page_id
 
         plugin_id, separator, action_id = key.partition(":")
@@ -8333,8 +8558,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
 
     def _clear_axis_crop_selector(self):
-        selectors = self.__dict__.setdefault("axis_crop_selectors", {})
-        legacy = self.__dict__.get("axis_crop_selector")
+        selectors = getattr(self, "axis_crop_selectors", None)
+        if selectors is None:
+            selectors = {}
+            self.axis_crop_selectors = selectors
+        legacy = getattr(self, "axis_crop_selector", None)
         if legacy is not None and legacy not in selectors.values():
             controller = getattr(self, "crop_controller", None)
             active_id = getattr(controller, "active_selection_id", 0)
@@ -8364,8 +8592,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _axis_crop_selector_will_blit(self, event):
         if event is None or event.inaxes is not self.ax_2d:
             return False
-        selectors = list(self.__dict__.get("axis_crop_selectors", {}).values())
-        legacy = self.__dict__.get("axis_crop_selector")
+        selectors = list((getattr(self, "axis_crop_selectors", None) or {}).values())
+        legacy = getattr(self, "axis_crop_selector", None)
         if legacy is not None and legacy not in selectors:
             selectors.append(legacy)
         return any(
@@ -8379,8 +8607,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if overlay is not None:
             artists.append(overlay)
 
-        selectors = list(self.__dict__.get("axis_crop_selectors", {}).values())
-        legacy = self.__dict__.get("axis_crop_selector")
+        selectors = list((getattr(self, "axis_crop_selectors", None) or {}).values())
+        legacy = getattr(self, "axis_crop_selector", None)
         if legacy is not None and legacy not in selectors:
             selectors.append(legacy)
         for selector in selectors:
@@ -8401,13 +8629,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return
 
         self.plot_coordinate_tooltip._background = background
-        selectors = list(self.__dict__.get("axis_crop_selectors", {}).values())
-        legacy = self.__dict__.get("axis_crop_selector")
+        selectors = list((getattr(self, "axis_crop_selectors", None) or {}).values())
+        legacy = getattr(self, "axis_crop_selector", None)
         if legacy is not None and legacy not in selectors:
             selectors.append(legacy)
         for selector in selectors:
             selector.background = background
-        enhancement = self.__dict__.get("_enhancement_selector")
+        enhancement = getattr(self, "_enhancement_selector", None)
         if enhancement is not None:
             enhancement.background = background
 
@@ -8415,7 +8643,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     # 轴标题
     # ------------------------------------------------------------------
     def _reset_axis_title_interaction(self):
-        controller = self.__dict__.get("axis_title_controller")
+        controller = getattr(self, "axis_title_controller", None)
         if controller is not None:
             controller.reset_interaction()
 
@@ -8424,7 +8652,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return stack is not None and stack.currentWidget() is getattr(self, "canvas_2d", None)
 
     def _axis_title_dragging(self):
-        controller = self.__dict__.get("axis_title_controller")
+        controller = getattr(self, "axis_title_controller", None)
         return bool(controller is not None and controller.dragging)
 
     @staticmethod
@@ -8623,7 +8851,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
         state = self._axis_titles()
         if view == "2d":
-            controller = self.__dict__.get("axis_title_controller")
+            controller = getattr(self, "axis_title_controller", None)
             title_context = self._axis_title_context(context)
             if controller is None or title_context is None:
                 return False
@@ -8693,6 +8921,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _render_active_page(self, quality=RenderQuality.EXACT, cause=None):
         spec = self.left_workspace.current_spec() or self.left_workspace.home_spec()
         if spec is None:
+            self._hide_slice_locator()
             return
 
         previous_context = self.current_render_context
@@ -8716,6 +8945,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self._clear_interactive_box()
             self.plotter.render()
             self._set_camera_view_visible(False)
+            self._hide_slice_locator()
             return
 
         if self.core.raw_data is None:
@@ -8731,6 +8961,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self.canvas_2d.draw()
             # 未加载数据时也会停在索引 0 的 3D 容器上，但那里没有可调的场景。
             self._set_camera_view_visible(False)
+            self._hide_slice_locator()
             return
 
         try:
@@ -8744,11 +8975,14 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.current_render_context = context
         self._render_context_page_id = getattr(spec, "page_id", None)
         self._activate_crop_context(spec, context)
+        if context.get("view") != "3d" or context.get("crop_empty"):
+            self._drop_pending_transition_for(spec)
         if context.get("crop_empty"):
             self._clear_enhancement_interaction()
             self._sync_enhancement_controls(spec)
             self._render_empty_crop()
             self._set_camera_view_visible(False)
+            self._hide_slice_locator()
             return
         render_context = self._render_context_for_visual_flip(context)
         enhancement_state = self._enhancement_state(spec)
@@ -8758,6 +8992,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if (quality == RenderQuality.EXACT
                 and self._prepare_display_statistics(context, spec, enhancement_state)):
             self._sync_enhancement_controls(spec, context)
+            self._sync_slice_locator(spec, context, quality)
             return
         display_fields = self._enhancement_display(
             context, spec,
@@ -8787,12 +9022,16 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self.left_display_stack.setCurrentIndex(0)
             clip_ranges = render_context.get("clip_ranges")
             render_clip = None
+            # 绘制比例给出的世界间距：三维网格、裁剪面与坐标轴盒共用同一份。
+            world_spacing = self._drawing_spacing(render_context.get("full_shape"))
             if clip_ranges is not None:
                 clip_shape = render_context.get(
                     "full_shape",
                     render_context["data"].shape,
                 )
-                render_clip = self.core.logical_to_render_bounds(clip_ranges, clip_shape)
+                render_clip = self.core.logical_to_render_bounds(
+                    clip_ranges, clip_shape, spacing=world_spacing
+                )
 
             volume_data = render_context["data"]
             stride = 1
@@ -8826,8 +9065,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             # 体素全部可见，于是入场第一帧之前会闪一下完整数据体。入场第一帧与揭示通道
             # 都在 begin_volume_intro 里落定，退出这一段后本轮末尾的渲染照常出图；入场不
             # 播放时同样由它画出完整数据体。
+            # 映射滑移的起点：上一页的显示数组必须在体数据接进管线之前取走。
+            self._capture_pending_transition_display()
             hold_render = (
-                self.__dict__.get("plotter")
+                getattr(self, "plotter", None)
                 if (
                     self.__dict__.get("_pending_volume_intro", False)
                     or self.__dict__.get("_pending_volume_transition")
@@ -8847,6 +9088,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                     quality_config=self.render_quality,
                     data_bounds=render_context.get("data_bounds"),
                     full_shape=render_context.get("full_shape"),
+                    spacing=world_spacing,
                     include_zero=bool(render_context.get("include_zero", False)),
                     opacity_multiplier=opacity_multiplier,
                     axis_titles=self._three_d_axis_titles(spec),
@@ -8854,8 +9096,15 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                     display_token=self.__dict__.get("_enhancement_display_token"),
                     render=False,
                 )
-                if self.__dict__.pop("_pending_default_camera", False):
-                    # 新数据第一次出现体积后再取景：此时包围盒已就绪，默认视角才正确。
+                pending_default_camera = self.__dict__.pop("_pending_default_camera", False)
+                surfaces = self.__dict__.get("_active_surfaces")
+                if getattr(surfaces, "pending_default_camera", False):
+                    # 新接手的渲染面（新建视图、复用池子里的旧画布）第一次出体积。
+                    surfaces.pending_default_camera = False
+                    pending_default_camera = True
+                if pending_default_camera:
+                    # 新数据 / 新渲染面第一次出现体积后再取景：此时包围盒已就绪，默认视角
+                    # 才正确。新画布的相机还停在 VTK 默认位置，不取景数据体整个在视野外。
                     self._reset_3d_camera_to_default()
                 # 取景落定之后再播放入场：粒子出发的散开范围比数据体大，不能参与取景。
                 self._maybe_start_volume_intro()
@@ -8864,8 +9113,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self._capture_3d_camera_position()
             self._last_3d_spec = spec
             self._rendered_rotation_angle = float(self.rotation_angle)
-            if (self.__dict__.get("_box_interacting", False)
-                    or self.__dict__.get("_orig_volume_opacity") is not None):
+            if (self._box_interacting
+                    or self._orig_volume_opacity is not None):
                 self._orig_volume_opacity = None
                 self._dim_current_volume()
         elif render_context["view"] == self.PATH_SLICE_PAGE_KIND:
@@ -8893,6 +9142,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 axis_titles=axis_titles,
                 axis_title_positions=axis_title_positions,
                 display_fields=active_display_fields,
+                aspect=self._drawing_aspect(
+                    (render_context.get("slice_info") or {}).get("axis", 2)
+                ),
             )
             if quality == RenderQuality.PREVIEW and preview_blitted:
                 self._sync_active_2d_blit_background()
@@ -8935,7 +9187,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         )
         # 体数据、框、标签与色带更新完之后只渲染一次；辅助对象自己不再 render。
         is_3d_view = render_context["view"] == "3d"
-        plotter = self.__dict__.get("plotter")
+        plotter = getattr(self, "plotter", None)
         if is_3d_view and plotter is not None:
             plotter.render()
         # 因此时间轴拖动、色带调整等普通 3D 重绘不会让面板反复出现。
@@ -8953,6 +9205,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         path_controller = self._path_slices()
         if path_controller is not None and redraw_overlays:
             path_controller.redraw_draft()
+        self._sync_slice_locator(spec, context, quality)
 
     def on_result_page_closed(self, page_id):
         # 单页 / 分支删除的公共清理；源级关闭也复用同一套按页清理。
@@ -8966,6 +9219,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if path_controller is not None:
             path_controller.on_page_closed(page_id)
         self._forget_page_resources(page_id)
+        self._forget_slice_locator_page(page_id)
         if self.active_page_spec is not None and self.active_page_spec.page_id == page_id:
             self._clear_enhancement_interaction()
             self._enhancement_cache = None
@@ -9017,24 +9271,39 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._teardown_camera_view_bindings()
         super().closeEvent(event)
 
-    def _teardown_camera_view_bindings(self):
-        """窗口关闭时清掉「视角」新增的计时器与 VTK 观察器。"""
-        self._stop_camera_view_sync_timer()
-        interactor = None
-        plotter = self.__dict__.get("plotter")
-        if plotter is not None:
-            interactor = getattr(plotter, "iren", None)
-        if interactor is None:
+    def _bind_view_path_slice(self, surfaces):
+        """每个视图的二维画布各挂一份路径选点连接。"""
+        controller = self._path_slices()
+        if controller is None:
             return
-        for attribute in ("_camera_observer_id", "_camera_interaction_observer_id"):
-            observer_id = self.__dict__.get(attribute)
-            if observer_id is None:
+        surfaces.canvas_2d.mpl_connect("button_press_event", controller.on_canvas_click)
+        surfaces.canvas_2d.mpl_connect("button_press_event", controller.on_canvas_double_click)
+
+    def _on_view_surfaces_activated(self, surfaces):
+        """活动视图换了：路径选点按钮改挂到新视图的悬浮工具条上。"""
+        controller = self._path_slices()
+        if controller is None or getattr(controller, "button", None) is None:
+            return
+        overlay = surfaces.canvas_tool_overlay
+        if overlay is not None:
+            overlay.install_path_button(controller.button)
+
+    def _teardown_camera_view_bindings(self):
+        """窗口关闭时清掉「视角」新增的计时器与各渲染面上的 VTK 观察器。"""
+        self._stop_camera_view_sync_timer()
+        for surfaces in list(self.__dict__.get("_view_surfaces", {}).values()):
+            interactor = getattr(surfaces.plotter, "iren", None)
+            if interactor is None:
                 continue
-            try:
-                interactor.remove_observer(observer_id)
-            except Exception:
-                pass
-            self.__dict__[attribute] = None
+            for observer_id in (surfaces.camera_observer_id, surfaces.camera_interaction_observer_id):
+                if observer_id is None:
+                    continue
+                try:
+                    interactor.remove_observer(observer_id)
+                except Exception:
+                    pass
+            surfaces.camera_observer_id = None
+            surfaces.camera_interaction_observer_id = None
 
     def _build_home_export_payload(self, raw_data, coords):
         if isinstance(raw_data, ScopedDataVolume):
@@ -9581,3 +9850,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if path:
             self._save_dict_to_path(path, export_data)
             self._toast_success("数据已导出", os.path.basename(path))
+
+
+# 渲染面属性装在类上：读的是当前活动视图那一套渲染面。
+install_surface_properties(My3DAnalyzer)
+# 交互对象（盒框、选框、增强框、旋转预览角）与工具条按钮按视图持有。
+install_interaction_properties(My3DAnalyzer)

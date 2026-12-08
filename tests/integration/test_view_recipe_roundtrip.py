@@ -810,7 +810,10 @@ class RecipeRoundtripTests(unittest.TestCase):
         w._load_view_recipe(path, confirm=False, relocate=lambda _: str(self.path))
         self.assertEqual(capture_snapshot(w).payload["render_quality"], new_render_quality())
         self.assertTrue(w.current_render_context["restored_snapshot"])
-        self.assertIn("无法重新计算", w.left_workspace.scope_label.text())
+        restored_params = w.left_workspace.current_spec().params
+        self.assertTrue(
+            restored_params.get("_restored_snapshot") or restored_params.get("_restored_result")
+        )
         np.testing.assert_allclose(w.current_render_context["raw_curves"], context["raw_curves"])
         self.assertIsNotNone(capture_snapshot(w).view_recipe)
 

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from bandscope.core.axis_interval import FourthAxisDragSettings
+from bandscope.core.drawing_ratio import DrawingRatio
 
 #: 入口类型：原始 NPZ、经转换的 MAT、视图复现文件。
 ENTRY_NPZ = "npz"
@@ -88,6 +89,8 @@ class SourceSession:
     home_page_id: Optional[str] = None
     #: 会话级第四轴交互设置；同源页面共享，不写入全局应用设置。
     fourth_axis_drag: FourthAxisDragSettings = field(default_factory=FourthAxisDragSettings)
+    #: 会话级绘制比例（相对默认长度的拉伸倍率）；同源页面与导出共用。
+    drawing_ratio: "DrawingRatio" = field(default_factory=lambda: DrawingRatio())
 
     @property
     def is_view_recipe(self) -> bool:

@@ -6,6 +6,7 @@ import vtk
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from bandscope.core.display_style import legacy_render_quality, new_display_style, new_render_quality
+from bandscope.core.drawing_ratio import legacy_full_spacing
 from bandscope.processing.display_transfer import (
     display_unit_distance,
     opacity_reference_distance,
@@ -122,7 +123,8 @@ class VolumeQualityTests(unittest.TestCase):
         np.testing.assert_array_equal(science, original.ravel(order="F"))
         self.assertAlmostEqual(
             self.session.volume.GetProperty().GetScalarOpacityUnitDistance(),
-            opacity_reference_distance(self.data.shape),
+            opacity_reference_distance(
+                self.data.shape, legacy_full_spacing(self.data.shape)),
         )
         np.testing.assert_allclose(
             first[:, 1], np.clip(fields["alpha"] * gains[None, None, :], 0, 1).ravel(order="F"),

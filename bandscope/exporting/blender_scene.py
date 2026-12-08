@@ -474,15 +474,20 @@ def prepare_blender_scene(snapshot) -> BlenderSceneData:
     expected = tuple(data_bounds[2 * axis + 1] - data_bounds[2 * axis] + 1 for axis in range(3))
     if expected != volume.shape or any(data_bounds[2 * axis] < 0 or data_bounds[2 * axis + 1] >= full_shape[axis] for axis in range(3)):
         raise BlenderSceneError(f"ROI {data_bounds} 与体数据形状 {volume.shape} 不一致。")
-    spacing = tuple(float(v) for v in payload.get("spacing", tuple(
-        200.0 / (full_shape[axis] - 1) if full_shape[axis] > 1 else 1.0 for axis in range(3)
-    )))
+    from bandscope.core.drawing_ratio import (
+        legacy_full_spacing,
+        world_lengths_from_spacing,
+    )
+
+    # 新导出带绘制比例给出的世界间距；旧工程（schema 12 及更早）没有这一项，
+    # 按历史「每轴跨 200 单位」还原，保证旧工程仍能打开。
+    spacing = tuple(float(v) for v in payload.get("spacing", legacy_full_spacing(full_shape)))
     if len(spacing) != 3 or not np.all(np.isfinite(spacing)) or any(v <= 0 for v in spacing):
         raise BlenderSceneError("体数据间距必须为三个正有限数。")
     display = payload.get("display") or {}
-    unit_display = (opacity_reference_distance(full_shape)
+    unit_display = (opacity_reference_distance(full_shape, spacing)
                     if is_independent(display.get("background_style"))
-                    else volume_unit_distance(volume.shape, full_shape))
+                    else volume_unit_distance(volume.shape, spacing))
     display_style = display.get("background_style") or legacy_display_style(
         snapshot.levels_params, payload.get("opacity_mode", "linear"),
     )
@@ -541,6 +546,9 @@ def prepare_blender_scene(snapshot) -> BlenderSceneData:
             raise BlenderSceneError(f"{key} 坐标长度 {values.size} 与完整数据域 {full_shape[axis]} 不一致。")
         coords[key] = values
     aspect = float(payload.get("viewport_aspect", 1.0) or 1.0)
+    # Blender 场景按各轴实际世界长度的一半居中；比例不再是立方体后不能再用 100。
+    box_centers = 0.5 * np.asarray(
+        world_lengths_from_spacing(full_shape, spacing), dtype=np.float64)
     camera = _map_camera(snapshot.camera or {})
     titles = list(payload.get("axis_titles") or [snapshot.axis_label(key) for key in ("X", "Y", "E")])
     titles += [""] * (3 - len(titles))
@@ -555,10 +563,11 @@ def prepare_blender_scene(snapshot) -> BlenderSceneData:
         display_origin=tuple(float(v) for v in origin),
         display_bounds=tuple(float(v) for pair in zip(origin, sample_max) for v in pair),
         blender_spacing=tuple(float(v * DISPLAY_TO_BLENDER) for v in spacing),
-        blender_origin=tuple(float((v - 100.0) * DISPLAY_TO_BLENDER) for v in origin),
+        blender_origin=tuple(
+            float((v - c) * DISPLAY_TO_BLENDER) for v, c in zip(origin, box_centers)),
         blender_bounds=tuple(float(v) for pair in zip(
-            (clip_min - 100.0) * DISPLAY_TO_BLENDER,
-            (clip_max - 100.0) * DISPLAY_TO_BLENDER,
+            (clip_min - box_centers) * DISPLAY_TO_BLENDER,
+            (clip_max - box_centers) * DISPLAY_TO_BLENDER,
         ) for v in pair),
         coords=coords,
         coord_sources=dict(snapshot.coord_sources),

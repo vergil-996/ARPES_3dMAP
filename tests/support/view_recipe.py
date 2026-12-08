@@ -123,6 +123,9 @@ def control_window():
          patch.object(My3DAnalyzer, "global_refresh", refresh):
         update_controller.return_value.create_settings_panel.side_effect = create_update_panel
         window = My3DAnalyzer()
+    # 补丁只覆盖构造期；之后新建的视图（结果页开新视图、拖入建视图）也要用替身画布，
+    # 所以把替身固定在这个窗口上，直到它销毁。
+    window.__dict__["_qt_interactor_override"] = _Plotter
     from bandscope.processing.local_enhancement import cumulative_histogram, finite_range
 
     def prepare_sync(context, spec, state):
