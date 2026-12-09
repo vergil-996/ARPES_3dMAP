@@ -87,8 +87,18 @@ def main():
         assert not window.left_workspace.page_tree.source_icon.icon().isNull()
         capture(window, f"main-{name}.png")
         overlay = window.canvas_tool_overlay
+        if len(window.left_workspace.view_order) < 2:
+            assert overlay.focus_button.isHidden(), "单一视图下应隐藏专注画布"
+            # 多视图下专注画布才出现：开一个结果页视图，再放大 / 恢复。
+            spec = window._build_canvas_axis_slice_spec(window.left_workspace.current_spec(), 2)
+            assert spec is not None, "切片页构造失败"
+            window._publish_result_page(spec)
+        assert len(window.left_workspace.view_order) >= 2, "结果页应开新视图"
+        overlay = window.canvas_tool_overlay
+        assert not overlay.focus_button.isHidden()
         overlay.focus_button.click()
         assert overlay.focus_button.property("fluentIconName") == "ic_fluent_full_screen_minimize_regular"
+        assert window.left_workspace.view_grid.is_zoomed()
         QTimer.singleShot(500, lambda: guard(lambda: capture_focus(name, index)))
 
     def capture_focus(name, index):
@@ -96,7 +106,8 @@ def main():
         capture(window, f"main-focus-{name}.png")
         overlay.focus_button.click()
         assert overlay.focus_button.property("fluentIconName") == "ic_fluent_full_screen_maximize_regular"
-        checks.append(f"主窗口 {name}：顶栏、画布、数据源、页面标题与专注模式")
+        assert not window.left_workspace.view_grid.is_zoomed()
+        checks.append(f"主窗口 {name}：顶栏、画布、数据源、页面标题与专注画布放大")
         window.open_publication_dialog()
         QTimer.singleShot(6500, lambda: guard(lambda: capture_publication(name, index)))
 

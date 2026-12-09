@@ -412,13 +412,76 @@ class SliceLocatorWidgetTests(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertTrue(widget.collapsed)
 
-    def test_clear_scene_restores_the_expanded_state(self):
+    def test_clear_scene_keeps_the_collapsed_state_of_the_same_page(self):
         _parent, widget, _interval = self.make_widget()
         widget.set_collapsed(True)
         widget.clear_scene()
+        # 场景被清掉只是隐藏：同一页重新同步（切到别的视图再切回来）时仍然收起。
+        self.assertTrue(widget.collapsed)
+        self.assertEqual(widget.width(), widget.EXPAND_BUTTON_SIZE)
+        self.assertFalse(widget.isVisible())
+        widget.show_collapsed()
+        self.assertTrue(widget.isVisible())
+
+    def test_rebinding_the_same_page_keeps_the_collapsed_state(self):
+        _parent, widget, _interval = self.make_widget()
+        widget.bind_page("page-a")
+        widget.set_collapsed(True)
+        widget.bind_page("page-a")
+        self.assertTrue(widget.collapsed)
+        self.assertEqual(widget.page_key, "page-a")
+
+    def test_binding_another_page_restores_the_expanded_state(self):
+        _parent, widget, _interval = self.make_widget()
+        widget.bind_page("page-a")
+        widget.set_collapsed(True)
+        widget.bind_page("page-b")
         self.assertFalse(widget.collapsed)
         self.assertEqual(widget.width(), widget.IMAGE_SIZE + 2 * widget.PADDING)
-        self.assertFalse(widget.isVisible())
+        self.assertEqual(widget.page_key, "page-b")
+
+    def test_unbinding_a_page_restores_the_expanded_state(self):
+        _parent, widget, _interval = self.make_widget()
+        widget.bind_page("page-a")
+        widget.set_collapsed(True)
+        widget.bind_page(None)
+        self.assertFalse(widget.collapsed)
+        self.assertEqual(widget.page_key, "")
+
+    def test_toggle_collapsed_at_switches_only_on_the_buttons(self):
+        _parent, widget, _interval = self.make_widget()
+        events = []
+        widget.collapsedChanged.connect(events.append)
+        # 展开时只有右下角的折叠图标算按钮。
+        self.assertFalse(widget.toggle_button_at(QPoint(60, 60)))
+        self.assertFalse(widget.toggle_collapsed_at(QPoint(60, 60)))
+        self.assertFalse(widget.collapsed)
+        self.assertTrue(widget.toggle_collapsed_at(self._collapse_point(widget)))
+        self.assertTrue(widget.collapsed)
+        # 收起后整个控件就是展开按钮。
+        self.assertTrue(widget.toggle_collapsed_at(QPoint(3, 3)))
+        self.assertFalse(widget.collapsed)
+        self.assertEqual(events, [True, False])
+
+    def test_toggle_button_at_is_geometric_even_without_a_scene(self):
+        _parent, widget, _interval = self.make_widget()
+        widget.clear_scene()
+        # 宿主在未聚焦视图上补点：聚焦那一下会先清掉场景，判定只看几何。
+        self.assertTrue(widget.toggle_button_at(self._collapse_point(widget)))
+        self.assertFalse(widget.toggle_button_at(QPoint(60, 60)))
+
+    def test_press_on_the_buttons_needs_the_scene(self):
+        _parent, widget, _interval = self.make_widget()
+        events = []
+        widget.collapsedChanged.connect(events.append)
+        widget.clear_scene()
+        click(widget, self._collapse_point(widget))
+        self.assertFalse(widget.collapsed)
+        widget.set_collapsed(True)
+        widget.clear_scene()
+        click(widget, QPoint(widget.width() // 2, widget.height() // 2))
+        self.assertTrue(widget.collapsed)
+        self.assertEqual(events, [True])
 
     def test_hover_switches_the_cursor_over_the_collapse_button(self):
         _parent, widget, _interval = self.make_widget()

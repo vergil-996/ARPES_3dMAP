@@ -131,10 +131,13 @@
 - 维护者人工视觉复核（圆角观感、灰边、拖动残影）与真实鼠标拖动手感认可。
 - 150% 分数 DPI 的独立实跑（本轮实跑 1.5625 与 1.25）。
 - 冻结包验收。
-- **既有缺口（非本次改动引入）**：数据加载后宿主「销毁旧视图 → 复用渲染面」会把工具条失焦且不再聚焦（`_on_view_about_to_blur` + `_hide_view_toolbar` 之后没有 `view_activated`）。把 `set_focused` monkeypatch 回旧语义（聚焦时无条件 show）复跑同样流程，工具条同样隐藏；验收脚本因此在检查工具条前显式 `set_focused(True)`。修复属于多视图宿主流程，需另开任务。
+- **既有缺口已于 2026-12-08 修复**：数据加载后宿主「销毁旧视图 → 复用渲染面」会把工具条失焦且不再聚焦（`_on_view_about_to_blur` + `_hide_view_toolbar` 之后没有 `view_activated`）。根因是 `ResultWorkspace.replace_pages` 整段阻断信号，新视图在阻断期间接手渲染面，宿主的聚焦钩子收不到通知；修复是在信号恢复后，仅当活动视图确实变了才补发一次 `view_activated`（`bandscope/ui/result_workspace.py`）。打开数据源、关闭全部数据源、恢复复现文件都走这条路径。
+  - 回归用例：`tests/integration/test_view_workspace.py` 的 `test_replacing_pages_announces_the_new_active_view`、`test_replacing_pages_stays_quiet_when_the_active_view_is_unchanged`；`tests/integration/test_view_isolation.py` 的 `SourceLoadToolbarTests`（走真实换树、停靠 / 接手与宿主失焦 / 聚焦钩子）。修复前两个用例都失败，修复后通过。
+  - 真实窗口（`.local/data/WSe2_step.npz`）连续打开两次数据源：工具条均自动显示（聚焦、可见、不透明度 1.0）；把修复临时回退后跑同样流程，工具条为失焦隐藏、不透明度 0，与用户报告一致。
+  - `scripts/validation/verify_canvas_rotation_dial.py`（2 处）与 `verify_canvas_overlay_compositing.py`（1 处）仍在检查前显式 `overlay.set_focused(True, animate=False)`；本轮没有重跑这两个脚本，去掉这些调用后是否仍通过尚未验证。真实窗口核对用的是一次性脚本，未加入 `scripts/validation/`。
 
 ## 下一步
 
 1. 维护者在本机做人工视觉与拖动手感复核，并在能改显示器缩放的机器上补跑 150% DPI。
-2. 多视图宿主流程的「加载后重新聚焦工具条」缺口另开任务修复。
+2. 多视图宿主流程的「加载后重新聚焦工具条」缺口已于 2026-12-08 修复（见「未执行与待办」）；剩余的是人工视觉复核。
 3. 发布前按 [构建与发布](../development/releasing.md) 走冻结包验收。

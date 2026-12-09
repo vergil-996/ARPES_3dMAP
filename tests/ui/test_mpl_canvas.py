@@ -130,6 +130,29 @@ class BandScopeFigureCanvasTests(unittest.TestCase):
             canvas.palette().color(QPalette.Window), QColor(theme.CANVAS_BG)
         )
 
+    def test_corner_radius_clips_the_canvas_corners(self):
+        canvas = self.make_canvas(facecolor="#ff0000")
+        red = QColor("#ff0000")
+        background = QColor(theme.CANVAS_BG)
+        self.assertEqual(canvas.corner_radius, 0)
+        self.assertEqual(self.render(canvas).pixelColor(0, 0), red)
+
+        canvas.set_corner_radius(6)
+        self.assertEqual(canvas.corner_radius, 6)
+
+        image = self.render(canvas)
+        # 四角之外不画：留给单元格的圆角描边；其余照常。
+        self.assertEqual(image.pixelColor(0, 0), background)
+        self.assertEqual(image.pixelColor(6, 6), red)
+        self.assertEqual(image.pixelColor(0, canvas.height() // 2), red)
+        # 局部重绘同样守住圆角。
+        self.assertEqual(
+            self.render(canvas, QRect(0, 0, 20, 20)).pixelColor(0, 0), background
+        )
+
+        canvas.set_corner_radius(0)
+        self.assertEqual(self.render(canvas).pixelColor(0, 0), red)
+
     def test_overflow_strip_is_filled_with_the_figure_facecolor(self):
         canvas = self.make_canvas(facecolor="#101418")
         image = QImage(40, 30, QImage.Format_ARGB32)

@@ -114,6 +114,7 @@ from bandscope.ui.result_workspace import (
 from bandscope.app.view_integration import ViewWorkspaceController
 from bandscope.app.view_surfaces_host import (
     ViewSurfacesMixin,
+    display_stack_qss,
     install_interaction_properties,
     install_surface_properties,
 )
@@ -840,9 +841,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.theme_switch.set_theme(name)
         self.CONTEXT_MENU_STYLE = theme.context_menu_qss()
         self._apply_feedback_styles()
-        self.left_display_stack.setStyleSheet(
-            f"QStackedWidget#display_stack {{ background-color: {theme.CANVAS_BG}; border-radius: 10px; }}"
-        )
+        self.left_display_stack.setStyleSheet(display_stack_qss())
         self.plotter.set_background(theme.CANVAS_BG)
         self.volume_session.update_theme()
         context = self.current_render_context
@@ -1181,6 +1180,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         except Exception:
             # 恢复只是回到失焦前的状态：这一步失败不能打断视图切换。
             pass
+        # 放大是全局开关：新聚焦的工具条按全局状态显示，不沿用这个视图失焦时记下的勾选。
+        self._sync_view_zoom_tools()
 
     @staticmethod
     def _copy_camera_position(camera_position):
@@ -1355,11 +1356,57 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.on_camera_view_pose_committed(CameraPose(*angles, pose.distance))
 
     def _set_canvas_focus_mode(self, checked):
-        checked = bool(checked)
-        self.right_panel.setVisible(not checked)
-        self.left_workspace.page_tree.setVisible(not checked)
-        self.canvas_tool_overlay.set_focus_mode(checked)
+        """专注画布：放大当前视图为唯一视图，再点一次回到多视图。
+
+        分析面板与页面树不再隐藏：放大时仍要靠左侧标签换视图。
+        """
+        self._set_view_zoom(bool(checked))
+
+    def _view_zoom_grid(self):
+        workspace = self.__dict__.get("left_workspace")
+        return getattr(workspace, "view_grid", None) if workspace is not None else None
+
+    def _view_count(self):
+        workspace = self.__dict__.get("left_workspace")
+        order = getattr(workspace, "view_order", None) if workspace is not None else None
+        if order is not None:
+            return len(order)
+        grid = self._view_zoom_grid()
+        return len(grid.view_ids()) if grid is not None else 0
+
+    def _set_view_zoom(self, zoomed):
+        """切换网格的放大模式，并让每一套工具条跟上。"""
+        grid = self._view_zoom_grid()
+        if grid is not None:
+            grid.set_zoomed(bool(zoomed))
+        self._sync_view_zoom_tools()
         self._on_canvas_layout_changed()
+
+    def _sync_view_zoom_tools(self):
+        """所有视图的工具条同步专注画布：放大状态全局一致，单一视图时整颗按钮收起。"""
+        grid = self._view_zoom_grid()
+        if grid is None:
+            return
+        available = self._view_count() >= 2
+        if not available and grid.is_zoomed():
+            # 只剩一个视图：没有可恢复的多视图布局，按钮也要收起。
+            grid.set_zoomed(False)
+        zoomed = grid.is_zoomed()
+        overlays = []
+        for surfaces in (self.__dict__.get("_view_surfaces") or {}).values():
+            overlay = getattr(surfaces, "canvas_tool_overlay", None)
+            if overlay is not None:
+                overlays.append(overlay)
+        override = (self.__dict__.get("_surface_overrides") or {}).get("canvas_tool_overlay")
+        if override is not None and not any(item is override for item in overlays):
+            overlays.append(override)
+        for overlay in overlays:
+            setter = getattr(overlay, "set_focus_mode", None)
+            if callable(setter):
+                setter(zoomed)
+            setter = getattr(overlay, "set_focus_available", None)
+            if callable(setter):
+                setter(available)
 
     def _current_camera_view_pose(self):
         """当前相机的真实姿态读数；相机不可用时返回 None。"""
@@ -7429,7 +7476,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _bind_axis_interval(self, spec, *, animate=True):
         """页面切换时把区间模型和控件绑到该页自己的轴与状态上。"""
         # 换页即换区间对象：先收起左上角定位器，避免在下一次渲染同步之前
-        # 还按上一页的轴与区间响应拖动。
+        # 还按上一页的轴与区间响应拖动。缩略图的收起状态按页保留：同一页重新
+        # 聚焦（切视图回来）不动，换页才恢复展开。
+        self._bind_slice_locator_page(spec)
         self._hide_slice_locator()
         axis_index, mode, show_position = self._axis_interval_context(spec)
         controller = self.__dict__.get("axis_interval_controller")

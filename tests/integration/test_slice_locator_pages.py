@@ -320,5 +320,256 @@ class SliceLocatorPageTests(unittest.TestCase):
         self.assertIsNone(self.window._slice_locator_cache)
 
 
+class SliceLocatorMultiViewTests(unittest.TestCase):
+    """多视图下的缩略图：切走再切回来保持收起；点未聚焦视图的按钮一次同时聚焦并切换。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "source.npz"
+        synthetic_npz(self.path, seed=3)
+        self.window = control_window()
+        self.addCleanup(self.window.close)
+        self.assertTrue(self.window.load_data(str(self.path)))
+        identity = self.window.core.source_identity
+        if identity is not None and identity.future is not None:
+            identity.future.result(timeout=30)
+        self.source = self.window.left_workspace.current_spec()
+        # 未聚焦视图的点击由网格的应用级事件过滤器拦截：窗口必须真的显示出来。
+        self.window.show()
+        QApplication.processEvents()
+
+    # ------------------------------------------------------------------
+    # 辅助
+    # ------------------------------------------------------------------
+    def _render(self):
+        self.window._render_active_page(RenderQuality.EXACT, RefreshCause.PAGE_ACTIVATION)
+
+    @staticmethod
+    def _press(locator, position):
+        """只发一次按下：未聚焦视图的按下由网格拦截，吞掉后不会再有释放。"""
+
+        QApplication.sendEvent(locator, QMouseEvent(
+            QEvent.MouseButtonPress, QPointF(position), Qt.LeftButton, Qt.LeftButton,
+            Qt.NoModifier,
+        ))
+        QApplication.processEvents()
+
+    @staticmethod
+    def _collapse_point(locator):
+        rect = locator._collapse_button_rect()
+        return QPoint(int(rect.center().x()), int(rect.center().y()))
+
+    @staticmethod
+    def _expand_point(locator):
+        return QPoint(locator.width() // 2, locator.height() // 2)
+
+    def _locator(self, view_id):
+        surfaces = self.window.view_surfaces(view_id)
+        self.assertIsNotNone(surfaces)
+        locator = surfaces.slice_locator
+        self.assertIsNotNone(locator)
+        return locator
+
+    def _open_two_views(self):
+        """视图 A 显示轴 2 的切片页；新结果页开视图 B 并移焦。"""
+
+        workspace = self.window.left_workspace
+        first = self.window._build_canvas_axis_slice_spec(self.source, 2)
+        second = self.window._build_canvas_axis_slice_spec(self.source, 0)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        workspace.add_page(first)
+        self._render()
+        view_a = workspace.active_view_id
+        view_b = workspace.add_result_page(second)
+        self.assertIsNotNone(view_b)
+        self.assertNotEqual(view_a, view_b)
+        self._render()
+        # 离屏环境下渲染之后窗口会缩到最小尺寸（与本功能无关的既有行为）：先让这一拍
+        # 落定再显式放大，保证两个视图的格子都放得下缩略图，未聚焦视图里的落点也
+        # 落在它的画面区里。
+        QApplication.processEvents()
+        self.window.resize(1550, 950)
+        QApplication.processEvents()
+        return view_a, view_b
+
+    # ------------------------------------------------------------------
+    # 用例
+    # ------------------------------------------------------------------
+    def test_refocusing_a_view_keeps_its_collapsed_locator(self):
+        view_a, view_b = self._open_two_views()
+        locator_a = self._locator(view_a)
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self._press(locator_a, self._collapse_point(locator_a))
+        self.assertTrue(locator_a.collapsed)
+
+        # 切到视图 B：视图 A 的缩略图保持收起。
+        self.window.view_controller.on_view_clicked(view_b)
+        self._render()
+        self.assertTrue(locator_a.collapsed)
+
+        # 再点回视图 A：重新聚焦不能把收起状态清掉。
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self.assertEqual(self.window.left_workspace.active_view_id, view_a)
+        self.assertTrue(locator_a.collapsed)
+        self.assertFalse(locator_a.isHidden())
+        self.assertEqual(locator_a.width(), locator_a.EXPAND_BUTTON_SIZE)
+
+    def test_bulk_refresh_of_all_views_keeps_the_collapsed_locator(self):
+        """换源 / 换主题 / 换后端后的全量重渲染：逐个激活一遍，收起状态仍然保留。"""
+
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self._press(locator_a, self._collapse_point(locator_a))
+        self.assertTrue(locator_a.collapsed)
+
+        self.window.view_controller.refresh_all_views()
+        self._render()
+
+        self.assertEqual(workspace.active_view_id, view_a)
+        self.assertTrue(locator_a.collapsed)
+
+    def test_refocusing_without_page_activation_keeps_the_collapsed_locator(self):
+        """activate_view 的同一页分支：页面不重新激活、宿主只补一次渲染时同样保持收起。"""
+
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+        page_a = workspace.views[view_a].page_id
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self._press(locator_a, self._collapse_point(locator_a))
+        self.assertTrue(locator_a.collapsed)
+        self.window.view_controller.on_view_clicked(view_b)
+        self._render()
+
+        # 把当前页摆成视图 A 的页：这时再点视图 A 走的是「页面没变」那条分支。
+        workspace.current_page_id = page_a
+        before = workspace.activation_counter
+        self.window.view_controller.on_view_clicked(view_a)
+        self.assertEqual(workspace.activation_counter, before)
+        self._render()
+
+        self.assertEqual(workspace.active_view_id, view_a)
+        self.assertTrue(locator_a.collapsed)
+
+    def test_deleting_the_page_of_a_collapsed_view_leaves_the_reused_locator_expanded(self):
+        """删页：视图随之关闭，渲染面被别的视图接手时不能带着旧页的收起状态。"""
+
+        third = self.window._build_canvas_axis_slice_spec(self.source, 1)
+        self.assertIsNotNone(third)
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+        page_a = workspace.views[view_a].page_id
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self._press(locator_a, self._collapse_point(locator_a))
+        self.assertTrue(locator_a.collapsed)
+        self.window.view_controller.on_view_clicked(view_b)
+        self._render()
+
+        self.assertTrue(workspace.delete_page(page_a))
+        self.assertNotIn(view_a, workspace.views)
+        view_c = workspace.add_result_page(third)
+        self.assertIsNotNone(view_c)
+        self._render()
+
+        # 视图 A 的渲染面被新视图接手：缩略图从展开开始。
+        self.assertIs(self._locator(view_c), locator_a)
+        self.assertFalse(locator_a.collapsed)
+
+    def test_pressing_the_collapse_button_of_an_unfocused_view_focuses_and_collapses(self):
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+        self.assertEqual(workspace.active_view_id, view_b)
+        self.assertFalse(locator_a.collapsed)
+
+        self._press(locator_a, self._collapse_point(locator_a))
+
+        self.assertEqual(workspace.active_view_id, view_a)
+        self.assertTrue(locator_a.collapsed)
+        self.assertEqual(locator_a.width(), locator_a.EXPAND_BUTTON_SIZE)
+
+    def test_pressing_the_expand_button_of_an_unfocused_view_focuses_and_expands(self):
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self._press(locator_a, self._collapse_point(locator_a))
+        self.assertTrue(locator_a.collapsed)
+        self.window.view_controller.on_view_clicked(view_b)
+        self._render()
+        self.assertEqual(workspace.active_view_id, view_b)
+
+        self._press(locator_a, self._expand_point(locator_a))
+
+        self.assertEqual(workspace.active_view_id, view_a)
+        self.assertFalse(locator_a.collapsed)
+        self.assertTrue(locator_a.scene_ready)
+        self.assertEqual(locator_a.width(), locator_a.IMAGE_SIZE + 2 * locator_a.PADDING)
+
+    def test_pressing_the_button_through_the_cell_body_also_toggles(self):
+        """真实点击落在未聚焦视图的单元格上（渲染面鼠标穿透），按钮那一下照样生效。"""
+
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        grid = workspace.view_grid
+        locator_a = self._locator(view_a)
+        body = grid._bodies[view_a]
+        global_pos = locator_a.mapToGlobal(self._collapse_point(locator_a))
+        self.assertTrue(body.rect().contains(body.mapFromGlobal(global_pos)))
+
+        QApplication.sendEvent(body, QMouseEvent(
+            QEvent.MouseButtonPress, QPointF(body.mapFromGlobal(global_pos)),
+            global_pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier,
+        ))
+        QApplication.processEvents()
+
+        self.assertEqual(workspace.active_view_id, view_a)
+        self.assertTrue(locator_a.collapsed)
+
+    def test_pressing_the_thumbnail_body_of_an_unfocused_view_only_focuses(self):
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+
+        self._press(locator_a, QPoint(60, 60))
+
+        self.assertEqual(workspace.active_view_id, view_a)
+        self.assertFalse(locator_a.collapsed)
+        # 这一次按下被网格吞掉：小图不能停在拖动状态。
+        self.assertIsNone(locator_a._drag_last)
+
+    def test_reopening_a_closed_view_starts_with_the_thumbnail_expanded(self):
+        view_a, view_b = self._open_two_views()
+        workspace = self.window.left_workspace
+        locator_a = self._locator(view_a)
+        page_a = workspace.views[view_a].page_id
+        self.window.view_controller.on_view_clicked(view_a)
+        self._render()
+        self._press(locator_a, self._collapse_point(locator_a))
+        self.assertTrue(locator_a.collapsed)
+
+        workspace.close_view(view_a)
+        reopened = workspace.open_view_for_page(page_a)
+        self.assertIsNotNone(reopened)
+        self._render()
+
+        self.assertFalse(self._locator(reopened).collapsed)
+
+
 if __name__ == "__main__":
     unittest.main()

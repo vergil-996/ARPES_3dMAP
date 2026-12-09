@@ -28,7 +28,7 @@ ICON_SPECS = (
     ("裁剪", "ic_fluent_crop_regular", 16),
     ("裁空", "ic_fluent_eraser_regular", 16),
     ("专注画布", "ic_fluent_full_screen_maximize_regular", 16),
-    ("恢复侧栏", "ic_fluent_full_screen_minimize_regular", 16),
+    ("恢复多视图", "ic_fluent_full_screen_minimize_regular", 16),
     ("数据源", "ic_fluent_database_regular", 15),
     ("新建分组", "ic_fluent_folder_add_regular", 20),
     ("控制面板", "ic_fluent_wrench_screwdriver_filled", 16),

@@ -92,23 +92,23 @@ def main():
             assert window.canvas_tool_overlay.reset_button.isEnabled(), "3D 画布工具未启用"
             assert "150 × 150 × 200 × 25" in window.left_workspace.page_tree.source_meta.toolTip()
             assert not hasattr(window.timeline_bar, "play_button"), "时间轴不应提供自动播放按钮"
-            window.canvas_tool_overlay.focus_button.click()
+            # 单一视图下专注画布整颗收起：没有可放大 / 可恢复的对象。
+            assert window.canvas_tool_overlay.focus_button.isHidden(), "单一视图下应隐藏专注画布"
             QTimer.singleShot(350, step_focus_capture)
 
         QTimer.singleShot(300, capture_page)
 
     def step_focus_capture():
-        assert not window.right_panel.isVisible(), "专注模式未隐藏右侧栏"
-        assert not window.left_workspace.page_tree.isVisible(), "专注模式未隐藏页面树"
+        assert window.right_panel.isVisible(), "专注画布不应隐藏右侧分析栏"
+        assert window.left_workspace.page_tree.isVisible(), "专注画布不应隐藏页面树"
         focus_path = os.path.join(out_dir, "smoke_focus.png")
         window.grab().save(focus_path)
         log(f"[smoke] focus grab -> {focus_path}")
-        window.canvas_tool_overlay.focus_button.click()
         QTimer.singleShot(350, step_focus_restored)
 
     def step_focus_restored():
-        assert window.right_panel.isVisible(), "退出专注模式后右侧栏未恢复"
-        assert window.left_workspace.page_tree.isVisible(), "退出专注模式后页面树未恢复"
+        assert window.right_panel.isVisible(), "右侧分析栏应保持可见"
+        assert window.left_workspace.page_tree.isVisible(), "页面树应保持可见"
         clean_pixmap = window.screen().grabWindow(int(window.winId()))
         if not clean_pixmap.isNull():
             clean_path = os.path.join(out_dir, "smoke_workspace_clean.png")

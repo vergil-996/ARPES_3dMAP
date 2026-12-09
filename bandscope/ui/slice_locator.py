@@ -26,7 +26,8 @@ class SliceLocatorWidget(QWidget):
     滚轮推拉距离；中键 / Shift+左键的平移不提供。
 
     右下角的图标收起小图，收起后左上角留一个展开按钮。收起状态只属于当前页：
-    场景被清掉（换页、切到非 2D 页、关页）时自动恢复展开。
+    换页、关页或渲染面换主（``bind_page``）时自动恢复展开；场景只是被隐藏
+    （同一页切到别的视图再切回来）时保持收起。
     """
 
     #: 拖动或滚轮中：相机变了，宿主据此节流重渲染。
@@ -62,6 +63,8 @@ class SliceLocatorWidget(QWidget):
         self._axis = None
         self._active = False
         self._collapsed = False
+        #: 收起状态所属的页面标识：页变了就恢复展开（见 ``bind_page``）。
+        self._page_key = ""
         #: 鼠标悬停的按钮：None / "collapse" / "expand"。
         self._hover = None
         # 相机状态：direction 是从观察中心指向相机的单位向量，view_up 与它正交。
@@ -188,13 +191,36 @@ class SliceLocatorWidget(QWidget):
         self._axis = None
         self._end_drag()
         self._wheel_timer.stop()
+        # 这里只是隐藏场景，页没变：收起状态原样保留（切到别的视图再切回来仍是收起）。
+        # 换页 / 关页 / 渲染面换主由 bind_page 恢复展开（不发信号，宿主会重新同步）。
         if self._collapsed:
-            # 收起状态只属于当前页：换页后自动恢复展开（不发信号，宿主会重新同步）。
+            self._hover = None
+        self._update_cursor()
+        self.hide()
+
+    @property
+    def page_key(self) -> str:
+        """收起状态所属的页面标识（空串 = 还没绑定 / 已解绑）。"""
+
+        return self._page_key
+
+    def bind_page(self, page_key):
+        """绑定页面标识：页变了就恢复展开——收起状态只属于当前页。
+
+        同一页重新绑定（切到别的视图再切回来）保持收起；换页、关页、渲染面换主时
+        传入新页 id 或 ``None`` 即恢复展开。不发信号：宿主随后会重新同步。
+        """
+
+        key = "" if page_key is None else str(page_key)
+        if key == self._page_key:
+            return
+        self._page_key = key
+        if self._collapsed:
             self._collapsed = False
             self._hover = None
             self.setFixedSize(self.sizeHint())
-        self._update_cursor()
-        self.hide()
+            self._update_cursor()
+            self.update()
 
     @property
     def scene_ready(self) -> bool:
@@ -317,6 +343,27 @@ class SliceLocatorWidget(QWidget):
             self.width() - size - inset, self.height() - size - inset, size, size
         )
 
+    def toggle_button_at(self, position) -> bool:
+        """按下位置（控件坐标）是否落在收起 / 展开按钮上。
+
+        只看几何、不看场景是否就绪：宿主在未聚焦视图上补点时，聚焦那一下会先把
+        场景清掉、等下一次渲染再同步。控件自己的按下（``mousePressEvent``）另外
+        还要求场景在场。
+        """
+
+        if self._collapsed:
+            # 收起后整个控件就是左上角的展开按钮。
+            return QRectF(self.rect()).contains(QPointF(position))
+        return self._collapse_button_rect().contains(QPointF(position))
+
+    def toggle_collapsed_at(self, position) -> bool:
+        """位置在收起 / 展开按钮上就切换一次；返回是否切换了。"""
+
+        if not self.toggle_button_at(position):
+            return False
+        self.set_collapsed(not self._collapsed)
+        return True
+
     # ------------------------------------------------------------------
     # 交互：折叠按钮、左键旋转、Ctrl+左键滚转、滚轮推拉
     # ------------------------------------------------------------------
@@ -324,14 +371,14 @@ class SliceLocatorWidget(QWidget):
         if event.button() != Qt.LeftButton:
             return
         if self._collapsed:
+            # 收起后整个控件就是展开按钮；场景不在（控件已隐藏）时按了不生效。
             if self._active:
-                self.set_collapsed(False)
+                self.toggle_collapsed_at(event.pos())
             event.accept()
             return
         if not self.scene_ready:
             return
-        if self._collapse_button_rect().contains(QPointF(event.pos())):
-            self.set_collapsed(True)
+        if self.toggle_collapsed_at(event.pos()):
             event.accept()
             return
         modifiers = event.modifiers()

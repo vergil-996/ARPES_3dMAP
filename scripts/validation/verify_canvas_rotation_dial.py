@@ -751,12 +751,14 @@ def main():
             "低高度收起视角预设且底部操作可达",
             overlay.preset_container.isHidden()
             and overlay.export_button.isVisible()
-            and overlay.focus_button.isVisible()
+            # 专注画布只在多视图下出现：单一视图时整颗收起。
+            and overlay.focus_button.isVisible() == (len(window.left_workspace.view_order) > 1)
             and overlay_top + overlay.height() <= window.left_display_stack.height(),
             f"canvas={window.left_display_stack.width()}x{window.left_display_stack.height()}, "
             f"overlay={overlay_top}..{overlay_top + overlay.height()}, "
             f"presets_hidden={overlay.preset_container.isHidden()}, "
-            f"export={overlay.export_button.isVisible()}, focus={overlay.focus_button.isVisible()}",
+            f"export={overlay.export_button.isVisible()}, focus={overlay.focus_button.isVisible()}, "
+            f"views={len(window.left_workspace.view_order)}",
         )
         capture("slice-low-height.png")
 

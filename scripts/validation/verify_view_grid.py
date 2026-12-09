@@ -12,7 +12,11 @@
 8. 满 6 个再拖入 → 拒绝并提示「最多 6 个视图」；
 9. 关闭全部视图 → 空态提示、当前页不变，再拖入即可恢复；
 10. 非活动视图带静态快照；深浅主题各截一张图；
-11. 拖入后、点选后与空态恢复后，每个视图自己的渲染面里都有画面（三维看帧缓冲、二维看画布）。
+11. 拖入后、点选后与空态恢复后，每个视图自己的渲染面里都有画面（三维看帧缓冲、二维看画布）；
+12. 圆角：三维画布（原生窗口）有输入透明的描边浮窗盖住四角，聚焦三维视图四角的屏幕像素
+    是描边而不是直角画布；光栅画布（二维 / 空白页）不建浮窗。
+13. 专注画布：多视图下放大当前视图为唯一视图、分析与页面侧栏保持可见；放大时点已有
+    视图的标签切到该视图；再点一次回到多视图并聚焦该视图；只剩一个视图时按钮收起。
 
 未覆盖：真实鼠标拖放（Qt 合成事件不触发 ``QDrag``，本脚本以注入投放事件为口径，
 真实拖放列入人工验收）；6 视图下的显存与帧率；快照与实时画面的一致性。
@@ -36,11 +40,82 @@ configure_qt_high_dpi()
 configure_qt_plugin_path()
 
 from PyQt5.QtCore import QItemSelectionModel, QMimeData, QPoint, QRect, Qt, QTimer
-from PyQt5.QtGui import QDropEvent, QMouseEvent
+from PyQt5.QtGui import QColor, QDropEvent, QImage, QMouseEvent, QPainter
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.ui import theme
+from bandscope.app.view_surfaces_host import display_stack_qss
+from bandscope.ui import theme, view_grid
 from bandscope.ui.view_mime import PAGE_MIME, VIEW_MIME
+
+#: Win32 扩展样式：命中测试跳过这个窗口，鼠标事件落到它下面的窗口上。
+WS_EX_TRANSPARENT = 0x00000020
+_GWL_EXSTYLE = -20
+
+
+def _window_from_point(point):
+    """Win32 ``WindowFromPoint``：系统层命中测试（逻辑坐标换算成物理像素）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    screen = QApplication.primaryScreen()
+    ratio = float(screen.devicePixelRatio()) if screen is not None else 1.0
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.restype = wintypes.HWND
+    handle = user32.WindowFromPoint(
+        _POINT(int(round(point.x() * ratio)), int(round(point.y() * ratio)))
+    )
+    # ctypes 对 c_void_p 返回值给的是 int（空指针给 None）。
+    return int(handle) if handle else 0
+
+
+#: ``SetWindowPos`` 的置顶 / 取消置顶与「不动、不激活」标志。
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+
+
+def _set_topmost(hwnd, topmost):
+    """临时把窗口置顶 / 恢复。
+
+    Win32 ``SetWindowPos``：不改 Qt 窗口标志、不重建窗口。取样与命中测试要的是
+    屏幕上真的只有应用窗口在上面，桌面上的其它窗口会盖住取样点。
+    """
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    user32.SetWindowPos(
+        ctypes.c_void_p(hwnd),
+        ctypes.c_void_p(_HWND_TOPMOST if topmost else _HWND_NOTOPMOST),
+        0,
+        0,
+        0,
+        0,
+        _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+    )
+
+
+def _window_ex_style(hwnd):
+    """窗口的扩展样式位（``GetWindowLongW(GWL_EXSTYLE)``）。"""
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    return int(user32.GetWindowLongW(ctypes.c_void_p(hwnd), _GWL_EXSTYLE))
 
 NPZ = None
 OUT_DIR = None
@@ -105,16 +180,17 @@ def grid(window):
     return window.left_workspace.view_grid
 
 
-#: 聚焦描边宽度：渲染面相对单元格画面区内缩这么宽。
-FOCUS_RING_WIDTH = 2
-
-
 def surface_rect(window, view_id):
-    """渲染面在网格坐标系里应有的矩形：画面区内缩一圈。"""
-    body = grid(window).body_rect(view_id)
-    return body.adjusted(
-        FOCUS_RING_WIDTH, FOCUS_RING_WIDTH, -FOCUS_RING_WIDTH, -FOCUS_RING_WIDTH
-    )
+    """渲染面在网格坐标系里应有的矩形：画面区按该渲染面的内缩量收一圈。
+
+    当前页是三维画布（原生窗口）时多收 1px：原生窗口裁不出圆角，由描边浮窗
+    把同一圈描边画在它上面盖住四角。
+    """
+    panel = grid(window)
+    body = panel.body_rect(view_id)
+    surface = panel._surfaces.get(view_id) or panel.stage
+    inset = view_grid.surface_inset(surface)
+    return body.adjusted(inset, inset, -inset, -inset)
 
 
 def send_mouse(widget, kind, pos, *, button=Qt.LeftButton, buttons=Qt.NoButton):
@@ -238,6 +314,42 @@ def real_drag_view(window, view_id):
     return (_RecordingDrag.captured[0] if _RecordingDrag.captured else None), info
 
 
+def click_page_row(window, page_id):
+    """真实鼠标点一下页面树的某一行：按下与松开落在同一行。"""
+    panel = workspace(window).page_tree
+    tree = panel.tree
+    item = panel._items.get(page_id)
+    if item is None:
+        return False
+    panel.reveal_page(page_id)
+    QApplication.processEvents()
+    rect = tree.visualItemRect(item)
+    if not rect.isValid():
+        return False
+    # 按在名称上：行右侧空白会走框选。
+    start = QPoint(rect.left() + 20, rect.center().y())
+    send_mouse(tree.viewport(), QMouseEvent.MouseButtonPress, start, buttons=Qt.LeftButton)
+    send_mouse(tree.viewport(), QMouseEvent.MouseButtonRelease, start)
+    return True
+
+
+def save_screen_shot(window, name):
+    """整屏抓图：``window.grab()`` 抓不到原生 VTK 窗口与顶层工具条。"""
+    screen = QApplication.primaryScreen()
+    if screen is None:
+        return None
+    hwnd = int(window.winId())
+    _set_topmost(hwnd, True)
+    window.raise_()
+    window.activateWindow()
+    QApplication.processEvents()
+    path = os.path.join(OUT_DIR, name)
+    screen.grabWindow(0).save(path)
+    _set_topmost(hwnd, False)
+    log(f"[SHOT] {path}")
+    return path
+
+
 def click_view(window, view_id):
     """真实鼠标点一下某个视图的画面区。"""
     body = grid(window)._bodies[view_id]
@@ -336,6 +448,8 @@ def main():
                 "3 视图空缺位占位框；两个三维视图的盒框叠加渲染器各自挂在自己的渲染窗口上；",
                 "新建结果页开新视图并移焦，满 6 个视图时只登记页面并给出上限提示与建议。",
                 "这些是属性与几何层面的自动断言，指示灯与描边的观感、淡入淡出与原生窗口的合成仍需人工复核。",
+                "专注画布：放大 / 恢复、放大时点标签切视图、单一视图收起按钮均已断言；",
+                "放大后的画面观感与切换时的渲染等待仍需人工复核。",
             ],
         }
         path = os.path.join(OUT_DIR, "report.json")
@@ -615,17 +729,34 @@ def main():
         QTimer.singleShot(200, guarded(step_theme_check))
 
     def step_theme_check():
-        """昼夜切换要全局生效：网格与每个视图的渲染面都按新主题重铺。"""
+        """昼夜切换要全局生效：单元格底板与每个视图的渲染栈都按新主题重铺。"""
         ws = workspace(window)
-        surfaces = grid(window)._surfaces
+        panel = grid(window)
+        surfaces = panel._surfaces
+
+        def body_canvas_color():
+            """单元格底板实际画出来的颜色（底板由 paintEvent 自己画，不在样式表里）。"""
+            body = next(iter(panel._bodies.values()), None)
+            if body is None:
+                return None
+            image = QImage(body.size(), QImage.Format_ARGB32)
+            image.setDevicePixelRatio(1.0)
+            image.fill(0)
+            painter = QPainter(image)
+            body.render(painter)
+            painter.end()
+            return image.pixelColor(body.width() // 2, body.height() // 2)
+
         window._set_theme("dark")
         QApplication.processEvents()
-        dark_canvas = theme.CANVAS_BG
-        check("切到深色后网格样式用深色画布底色", dark_canvas in grid(window).styleSheet())
         check(
-            "所有视图的渲染面都按新主题重铺",
+            "切到深色后单元格用深色画布底色",
+            body_canvas_color() == QColor(theme.CANVAS_BG),
+        )
+        check(
+            "所有视图的渲染栈都是透明底色（不盖描边）",
             all(
-                dark_canvas in surfaces[v].styleSheet()
+                surfaces[v].styleSheet() == display_stack_qss()
                 for v in ws.view_order
                 if v in surfaces
             ),
@@ -633,8 +764,11 @@ def main():
 
         window._set_theme("light")
         QApplication.processEvents()
-        check("切回浅色后网格样式用浅色画布底色", theme.CANVAS_BG in grid(window).styleSheet())
-        note("昼夜主题全局生效", True, "（网格与各视图渲染面都按新主题重铺）")
+        check(
+            "切回浅色后单元格用浅色画布底色",
+            body_canvas_color() == QColor(theme.CANVAS_BG),
+        )
+        note("昼夜主题全局生效", True, "（单元格底板与各视图渲染栈都按新主题重铺）")
         QTimer.singleShot(200, guarded(step_real_drag))
 
     def step_real_drag():
@@ -790,14 +924,11 @@ def main():
                 for view_id, body in bodies.items()
             ),
         )
-        ring_width = 2
         check(
             "渲染面相对单元格内缩一圈露出描边",
             all(
-                window.view_surfaces(view_id).stack.width()
-                == panel.body_rect(view_id).width() - 2 * ring_width
-                and window.view_surfaces(view_id).stack.height()
-                == panel.body_rect(view_id).height() - 2 * ring_width
+                window.view_surfaces(view_id).stack.size()
+                == surface_rect(window, view_id).size()
                 for view_id in order
             ),
         )
@@ -820,6 +951,19 @@ def main():
             )
             + f" active={active}"
         )
+        active_overlay = overlays.get(active)
+        if active_overlay is not None:
+            parent = active_overlay.parentWidget()
+            host = parent.window() if parent is not None else None
+            log(
+                "[DIAG] 活动工具条 "
+                f"parent_visible={parent.isVisible() if parent is not None else None} "
+                f"window_visible={host.isVisible() if host is not None else None} "
+                f"minimized={host.isMinimized() if host is not None else None} "
+                f"modal={QApplication.activeModalWidget()} "
+                f"hidden={active_overlay.isHidden()} "
+                f"host_suspended={getattr(active_overlay, '_host_suspended', None)}"
+            )
         check(
             "只有聚焦视图显示悬挂工具条",
             settled(
@@ -1005,7 +1149,293 @@ def main():
         else:
             note("满 6 个视图时的结果页行为", False, f"只开到 {len(ws.view_order)} 个视图")
         save_shot(window, "view_grid_06_focus_isolation.png")
+        QTimer.singleShot(200, guarded(step_rounded_corners))
+
+    def step_rounded_corners():
+        """圆角：描边浮窗盖住原生三维画布的四角；光栅画布的四角留给描边。"""
+        panel = grid(window)
+        ws = workspace(window)
+        order = list(ws.view_order)
+        active = ws.active_view_id
+        accent = theme.token_color("ACCENT")
+        canvas = theme.token_color("CANVAS_BG")
+        hwnd = int(window.winId())
+        # 桌面上还有别的窗口：取样与命中测试期间把应用窗口临时置顶，结束后恢复。
+        _set_topmost(hwnd, True)
+        QApplication.processEvents()
+        log("[STEP] 圆角检查开始（应用窗口已临时置顶）")
+        native_views = []
+        for view_id in order:
+            surface = panel._surfaces.get(view_id)
+            if surface is None:
+                continue
+            body = panel.body_rect(view_id)
+            body_global = QRect(panel.mapToGlobal(body.topLeft()), body.size())
+            frame = panel._frames.get(id(surface))
+            if view_grid._has_native_window(surface):
+                native_views.append(view_id)
+                check(f"视图 {view_id} 的渲染面可见", surface.isVisible())
+                # 浮窗的显隐跟着渲染面走：渲染面被收起时它也必须收起。
+                check(
+                    f"三维视图 {view_id} 有描边浮窗",
+                    frame is not None and frame.isVisible() == surface.isVisible(),
+                )
+                if frame is None:
+                    continue
+                check(
+                    f"视图 {view_id} 的描边浮窗盖在画面区上",
+                    frame.geometry() == body_global,
+                )
+                check(
+                    f"视图 {view_id} 的描边浮窗对输入透明",
+                    bool(frame.windowFlags() & Qt.WindowTransparentForInput),
+                )
+                log(
+                    f"[DIAG] {view_id} frame={frame.geometry()} body={body_global} "
+                    f"visible={frame.isVisible()} hidden={frame.isHidden()} "
+                    f"parent_visible={surface.isVisible()} window_visible={window.isVisible()} "
+                    f"minimized={window.isMinimized()} modal={QApplication.activeModalWidget()}"
+                )
+                # 输入透明看系统层：Qt 自己的 widgetAt 仍会报出顶层浮窗。
+                frame_hwnd = int(frame.winId())
+                corner = frame.mapToGlobal(QPoint(1, 1))
+                check(
+                    f"视图 {view_id} 的描边浮窗不拦截鼠标（系统层命中测试）",
+                    _window_from_point(corner) != frame_hwnd,
+                )
+                check(
+                    f"视图 {view_id} 的描边浮窗带 WS_EX_TRANSPARENT",
+                    bool(_window_ex_style(frame_hwnd) & WS_EX_TRANSPARENT),
+                )
+                check(
+                    f"视图 {view_id} 的描边浮窗跟随聚焦状态",
+                    frame.is_focused() == (view_id == active),
+                )
+            else:
+                check(
+                    f"光栅视图 {view_id} 没有描边浮窗",
+                    frame is None or not frame.isVisible(),
+                )
+
+        # 屏幕像素：聚焦的三维视图四角是圆角——描边的弧线没有被直角画布盖住。
+        # 取一个渲染面真的可见的三维视图并聚焦它：渲染面被收起的视图没有画布可盖。
+        screen = QApplication.primaryScreen()
+        target = next(
+            (
+                view_id
+                for view_id in native_views
+                if panel._surfaces.get(view_id) is not None
+                and panel._surfaces[view_id].isVisible()
+            ),
+            None,
+        )
+        if screen is None or target is None:
+            note("三维视图四角的屏幕像素", False, "没有可见的三维视图或没有屏幕")
+        else:
+            if target != ws.active_view_id:
+                ws.activate_view(target)
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                QApplication.processEvents()
+                frame = panel._frames.get(id(panel._surfaces[target]))
+                if frame is not None and frame.is_focused() and frame.isVisible():
+                    break
+                time.sleep(0.05)
+            QApplication.processEvents()
+            # 屏幕取样要求本窗口在最前：桌面上可能还有别的窗口。
+            window.raise_()
+            window.activateWindow()
+            QApplication.processEvents()
+            shot = screen.grabWindow(0).toImage()
+            shot.save(os.path.join(OUT_DIR, "screen_rounded_corners.png"))
+            ratio = float(shot.devicePixelRatio())
+            body = panel.body_rect(target)
+            origin = panel.mapToGlobal(body.topLeft())
+
+            def pixel(dx, dy):
+                return shot.pixelColor(
+                    int(round((origin.x() + dx) * ratio)),
+                    int(round((origin.y() + dy) * ratio)),
+                )
+
+            def closer(color, reference, other):
+                def distance(candidate):
+                    return sum(
+                        abs(a - b)
+                        for a, b in zip(color.getRgb()[:3], candidate.getRgb()[:3])
+                    )
+
+                return distance(reference) < distance(other)
+
+            log(
+                f"[DIAG] 屏幕取样 origin={origin} ratio={ratio} "
+                f"edge={pixel(1, body.height() // 2).name()} "
+                f"corner33={pixel(3, 3).name()} corner11={pixel(1, 1).name()} "
+                f"accent={accent.name()} canvas={canvas.name()}"
+            )
+            check(
+                "三维视图直边上是描边",
+                pixel(1, body.height() // 2) == accent,
+            )
+            check(
+                "三维视图四角的描边没有被画布盖住",
+                closer(pixel(3, 3), accent, canvas),
+            )
+            check("三维视图四角之外不是描边", not closer(pixel(1, 1), accent, canvas))
+            save_shot(window, "view_grid_07_rounded_corners.png")
+        _set_topmost(hwnd, False)
+        log("[STEP] 圆角检查完成")
+        QTimer.singleShot(200, guarded(step_focus_zoom))
+
+    def step_focus_zoom():
+        """专注画布：多视图下放大当前视图为唯一视图、侧栏不隐藏；放大时点标签切到对应视图。"""
+        panel = grid(window)
+        ws = workspace(window)
+        order = list(ws.view_order)
+        active = ws.active_view_id
+        overlay = window.canvas_tool_overlay
+        if len(order) < 2 or active is None or overlay is None:
+            note("专注画布放大", False, f"视图数 {len(order)}")
+            QTimer.singleShot(200, guarded(step_done))
+            return
+        log("[STEP] 专注画布放大检查开始")
+        state["zoom_before"] = {view_id: panel.cell_rect(view_id) for view_id in order}
+        state["zoom_active_page"] = ws.views[active].page_id
+        check("多视图下专注画布按钮可见", not overlay.focus_button.isHidden())
+        check("放大前未处于放大状态", not panel.is_zoomed())
+
+        overlay.focus_button.click()
+        QApplication.processEvents()
+
+        area = panel.contentsRect().adjusted(
+            view_grid.CELL_GAP, view_grid.CELL_GAP, -view_grid.CELL_GAP, -view_grid.CELL_GAP
+        )
+        active_surface = panel._surfaces.get(active)
+        check("点击后进入放大", panel.is_zoomed())
+        check("放大后只摆活动视图", panel.visible_view_ids() == [active])
+        check("放大不动视图记录与顺序", panel.view_ids() == order)
+        check("放大后活动视图占满网格", panel.cell_rect(active) == area)
+        check("放大后没有空缺位占位框", panel.placeholder_count() == 0)
+        check("放大后活动视图的渲染面可见", active_surface is not None and active_surface.isVisible())
+        check(
+            "放大后其余视图的渲染面收起",
+            all(
+                panel._surfaces.get(view_id) is not None
+                and panel._surfaces[view_id].isHidden()
+                for view_id in order
+                if view_id != active
+            ),
+        )
+        check("放大不隐藏右侧分析栏", window.right_panel.isVisible())
+        check("放大不隐藏页面树", ws.page_tree.isVisible())
+        overlays = [
+            surfaces.canvas_tool_overlay
+            for surfaces in window.__dict__["_view_surfaces"].values()
+            if getattr(surfaces, "canvas_tool_overlay", None) is not None
+        ]
+        check(
+            "每套工具条的专注画布都处于放大态",
+            all(item.focus_button.isChecked() and not item.focus_button.isHidden() for item in overlays),
+        )
+        save_shot(window, "view_grid_08_focus_zoom.png")
+        # 等工具条淡入落定再整屏抓图：只有整屏抓图能同时拍到原生画布与顶层工具条。
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            QApplication.processEvents()
+            if overlay.isVisible() and float(overlay.windowOpacity()) >= 0.99:
+                break
+            time.sleep(0.05)
+        save_screen_shot(window, "screen_focus_zoom.png")
+
+        # 放大时点一个已有视图的标签：放大画面切到那个视图。
+        other = next(
+            (
+                view_id
+                for view_id in order
+                if view_id != active
+                and ws.page_specs.get(ws.views[view_id].page_id) is not None
+                and ws.page_specs[ws.views[view_id].page_id].group_id is None
+            ),
+            None,
+        )
+        if other is None:
+            note("放大时点标签切视图", False, "没有可用的普通页面视图")
+        else:
+            clicked = click_page_row(window, ws.views[other].page_id)
+            QApplication.processEvents()
+            state["zoom_other"] = other
+            check("放大时真实点击标签切到该标签已有的视图", clicked and ws.active_view_id == other)
+            check("放大状态下继续跟随活动视图", panel.is_zoomed() and panel.visible_view_ids() == [other])
+            check(
+                "放大前的视图绑定没有被改写",
+                ws.views[active].page_id == state["zoom_active_page"],
+            )
+        QTimer.singleShot(400, guarded(step_focus_zoom_restore))
+
+    def step_focus_zoom_restore():
+        """再点一次回到多视图；聚焦视图是放大时点过的标签视图；单一视图下按钮收起。"""
+        panel = grid(window)
+        ws = workspace(window)
+        order = list(ws.view_order)
+        before = state.get("zoom_before") or {}
+        other = state.get("zoom_other")
+        check("恢复前仍处于放大", panel.is_zoomed())
+
+        window.canvas_tool_overlay.focus_button.click()
+        QApplication.processEvents()
+
+        check("再点一次回到多视图", not panel.is_zoomed())
+        check("恢复后全部视图重新摆出", panel.visible_view_ids() == order)
+        check(
+            "恢复后布局与放大前一致",
+            all(panel.cell_rect(view_id) == before.get(view_id) for view_id in order),
+        )
+        check(
+            "恢复后所有渲染面可见",
+            all(
+                panel._surfaces.get(view_id) is not None
+                and panel._surfaces[view_id].isVisible()
+                for view_id in order
+            ),
+        )
+        if other is not None:
+            check("恢复后聚焦视图是放大时点过的标签视图", ws.active_view_id == other)
+        overlays = [
+            surfaces.canvas_tool_overlay
+            for surfaces in window.__dict__["_view_surfaces"].values()
+            if getattr(surfaces, "canvas_tool_overlay", None) is not None
+        ]
+        check(
+            "每套工具条的专注画布都回到未放大",
+            all(not item.focus_button.isChecked() for item in overlays),
+        )
+        save_shot(window, "view_grid_09_focus_zoom_restored.png")
+        save_screen_shot(window, "screen_focus_zoom_restored.png")
+
+        # 单一视图：专注画布连同分隔线一起收起。
+        while len(ws.view_order) > 1:
+            ws.close_view(ws.view_order[-1])
+        QApplication.processEvents()
+        remaining = ws.active_view_id
+        remaining_surface = panel._surfaces.get(remaining)
+        check("只剩一个视图时专注画布收起", window.canvas_tool_overlay.focus_button.isHidden())
+        check("只剩一个视图时不处于放大", not panel.is_zoomed())
+        check(
+            "剩下的视图渲染面可见",
+            remaining_surface is not None and remaining_surface.isVisible(),
+        )
+        save_shot(window, "view_grid_10_single_view.png")
+        single_overlay = window.canvas_tool_overlay
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            QApplication.processEvents()
+            if single_overlay.isVisible() and float(single_overlay.windowOpacity()) >= 0.99:
+                break
+            time.sleep(0.05)
+        save_screen_shot(window, "screen_single_view.png")
+        log("[STEP] 专注画布放大检查完成")
         QTimer.singleShot(200, guarded(step_done))
+
     def step_done():
         finish()
 

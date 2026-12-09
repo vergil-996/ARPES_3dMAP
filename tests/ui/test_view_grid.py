@@ -19,9 +19,10 @@ from PyQt5.QtGui import (
     QPixmap,
     QWheelEvent,
 )
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 
 from bandscope.ui import theme, view_grid
+from tests.support.pixels import render_unit_image
 from bandscope.ui.view_grid import (
     EMPTY_HINT,
     MAX_VIEWS,
@@ -452,6 +453,40 @@ class ViewPlaceholderTests(_GridFixture):
         self.assertTrue(placeholder.testAttribute(Qt.WA_TransparentForMouseEvents))
         self.assertTrue(placeholder.label.testAttribute(Qt.WA_TransparentForMouseEvents))
 
+    def test_placeholder_frame_is_the_view_body_outline(self):
+        self.grid.set_views(entries(3), "v1")
+        rect = self.grid.placeholder_rects()[0]
+        # 3 个视图时占位框在第二行右侧：同列的 v2 与同行的 v3 给出它所在的整格。
+        same_column = self.grid.cell_rect("v2")
+        same_row = self.grid.cell_rect("v3")
+        cell = QRect(
+            same_column.left(), same_row.top(), same_column.width(), same_row.height()
+        )
+
+        # 虚线框与视图画面区同大：同一个画面区矩形，顶边在标题条下面。
+        self.assertEqual(rect, view_grid.cell_body_rect(cell))
+        self.assertEqual(rect.top(), cell.top() + view_grid.HEADER_HEIGHT)
+        self.assertEqual(rect.height(), cell.height() - view_grid.HEADER_HEIGHT)
+        self.assertEqual(self.grid._placeholders[0].geometry(), rect)
+
+    def test_placeholder_border_outer_edge_sits_on_the_frame_edge(self):
+        self.grid.set_views(entries(3), "v1")
+        placeholder = self.grid._placeholders[0]
+        image = render_unit_image(placeholder)
+        width, height = image.width(), image.height()
+
+        def edge_alpha(pixels):
+            return max(image.pixelColor(x, y).alpha() for x, y in pixels)
+
+        # 虚线贴着控件边缘：四条边最外一排都有完全不透明的线。
+        # 往里收半个笔宽时这一排只有半透明像素。
+        self.assertEqual(edge_alpha((x, 0) for x in range(width)), 255)
+        self.assertEqual(edge_alpha((x, height - 1) for x in range(width)), 255)
+        self.assertEqual(edge_alpha((0, y) for y in range(height)), 255)
+        self.assertEqual(edge_alpha((width - 1, y) for y in range(height)), 255)
+        # 圆角之外是透明的：外轮廓的圆角半径与聚焦描边一致。
+        self.assertEqual(image.pixelColor(0, 0).alpha(), 0)
+
 
 class _PressRecorder(QWidget):
     """记录自己有没有收到鼠标事件：事件被过滤器吞掉时，这里应该是没收到。"""
@@ -497,6 +532,76 @@ class ViewPointerFocusTests(_GridFixture):
 
         self.assertEqual(self.clicked, ["v2"])
         # 被吞掉：控件自己没有收到这次按下。
+        self.assertFalse(self.child.pressed)
+
+    def test_inactive_press_handler_decides_before_focus_and_acts_after_it(self):
+        order = []
+
+        def handler(view_id, point, event):
+            order.append(
+                ("decide", view_id, QPoint(point), event.type(), list(self.clicked))
+            )
+            return lambda: order.append(("act", list(self.clicked)))
+
+        self.grid.set_inactive_press_handler(handler)
+
+        self._send(self.child)
+
+        self.assertEqual([item[0] for item in order], ["decide", "act"])
+        # 判定在聚焦之前；落点给的是网格坐标，落在那个未聚焦视图的画面区里。
+        self.assertEqual(order[0][1], "v2")
+        self.assertEqual(order[0][4], [])
+        self.assertTrue(self.grid.body_rect("v2").contains(order[0][2]))
+        self.assertEqual(order[0][3], QEvent.MouseButtonPress)
+        # 补做的那一下发生在聚焦之后。
+        self.assertEqual(order[1][1], ["v2"])
+        # 事件仍然被吞掉：控件自己没有收到这次按下。
+        self.assertFalse(self.child.pressed)
+
+    def test_inactive_press_handler_without_an_action_only_focuses(self):
+        seen = []
+        self.grid.set_inactive_press_handler(
+            lambda view_id, point, event: seen.append(view_id)
+        )
+
+        self._send(self.child)
+
+        self.assertEqual(self.clicked, ["v2"])
+        self.assertEqual(seen, ["v2"])
+        self.assertFalse(self.child.pressed)
+
+    def test_inactive_press_handler_is_not_called_for_the_active_view_or_headers(self):
+        seen = []
+        self.grid.set_inactive_press_handler(lambda *args: seen.append(args))
+        active_child = _PressRecorder(self.grid)
+        active_child.setGeometry(self.grid.body_rect("v1"))
+        active_child.show()
+
+        self._send(active_child)
+        self._send(self.grid._headers["v1"])
+
+        self.assertEqual(seen, [])
+
+    def test_failing_inactive_press_handler_does_not_break_focus(self):
+        def boom(*_args):
+            raise RuntimeError("boom")
+
+        self.grid.set_inactive_press_handler(boom)
+
+        self._send(self.child)
+
+        self.assertEqual(self.clicked, ["v2"])
+        self.assertFalse(self.child.pressed)
+
+    def test_failing_inactive_press_action_does_not_break_focus(self):
+        def boom():
+            raise RuntimeError("boom")
+
+        self.grid.set_inactive_press_handler(lambda *_args: boom)
+
+        self._send(self.child)
+
+        self.assertEqual(self.clicked, ["v2"])
         self.assertFalse(self.child.pressed)
 
     def test_right_press_inside_an_inactive_view_also_focuses_it(self):
@@ -604,4 +709,419 @@ class ViewFocusLedTests(_GridFixture):
 
         for view_id, header in self.grid._headers.items():
             self.assertEqual(header.led.is_active(), view_id == "v3")
+
+
+class _NativeSurface(QWidget):
+    """顶替三维画布：报告自己是原生窗口。
+
+    离屏平台设不上 ``WA_PaintOnScreen``，真去设 ``WA_NativeWindow`` 又会把同级
+    控件连坐升级成原生窗口（应用里靠 ``AA_DontCreateNativeWidgetSiblings`` 挡住）。
+    这里只让判定用的两个标志返回真，其余行为与普通控件一致。
+    """
+
+    def testAttribute(self, attribute):
+        if attribute in (Qt.WA_NativeWindow, Qt.WA_PaintOnScreen):
+            return True
+        return super().testAttribute(attribute)
+
+
+class _FakeChild:
+    """``_has_native_window`` 用的替身：只回答「是不是原生窗口」与「有没有被隐藏」。"""
+
+    def __init__(self, native, hidden):
+        self._native = bool(native)
+        self._hidden = bool(hidden)
+
+    def testAttribute(self, attribute):
+        return self._native and attribute in (Qt.WA_NativeWindow, Qt.WA_PaintOnScreen)
+
+    def isHidden(self):
+        return self._hidden
+
+
+class _FakeSurface:
+    def __init__(self, children):
+        self._children = list(children)
+
+    def testAttribute(self, attribute):
+        return False
+
+    def isHidden(self):
+        return False
+
+    def findChildren(self, _type):
+        return list(self._children)
+
+
+class ViewRoundedCornerTests(_GridFixture):
+    """圆角：描边外沿对齐单元格圆角框；光栅面自己裁圆角，原生面由描边浮窗盖住。"""
+
+    @staticmethod
+    def _closer_to(color, reference, other):
+        """颜色是否更接近 reference（按 RGB 距离比）。"""
+
+        def distance(target):
+            return sum(
+                abs(a - b) for a, b in zip(color.getRgb()[:3], target.getRgb()[:3])
+            )
+
+        return distance(reference) < distance(other)
+
+    def _native_surface(self):
+        surface = _NativeSurface()
+        self.addCleanup(surface.deleteLater)
+        return surface
+
+    def test_ring_outer_edge_is_the_cell_rounded_contour(self):
+        self.grid.set_views(entries(2), "v1")
+        image = render_unit_image(self.grid._bodies["v1"])
+        accent = QColor(theme.ACCENT)
+        canvas = QColor(theme.CANVAS_BG)
+
+        # 外轮廓圆角 8、圆心 (8,8)，描边带是半径 6~8 的圆环：
+        # 对角线上 (2,2) 落在环里，(1,1) 与 (1,2) 已经在环外。
+        self.assertTrue(self._closer_to(image.pixelColor(2, 2), accent, canvas))
+        self.assertEqual(image.pixelColor(1, 1).alpha(), 0)
+        # (1,2) 只有一小角落在外轮廓里：抗锯齿后几乎全透明。
+        self.assertLess(image.pixelColor(1, 2).alpha(), 64)
+        # 环内侧是画布底色。
+        self.assertTrue(self._closer_to(image.pixelColor(5, 5), canvas, accent))
+
+    def test_snapshot_is_clipped_to_the_rounded_canvas_area(self):
+        self.grid.set_views(entries(2), "v1")
+        body = self.grid.body_rect("v2")
+        pixmap = QPixmap(body.size())
+        pixmap.fill(Qt.red)
+        self.grid.set_snapshot("v2", pixmap)
+
+        image = render_unit_image(self.grid._bodies["v2"])
+
+        # 四角之外留给单元格的圆角框，中间的画面照常显示。
+        self.assertNotEqual(image.pixelColor(0, 0), QColor(Qt.red))
+        self.assertNotEqual(image.pixelColor(2, 2), QColor(Qt.red))
+        self.assertEqual(image.pixelColor(8, 8), QColor(Qt.red))
+        self.assertEqual(
+            image.pixelColor(body.width() // 2, body.height() // 2), QColor(Qt.red)
+        )
+
+    def test_native_surface_is_inset_further_and_gets_a_frame(self):
+        self.grid.set_views(entries(2), "v1")
+        plain = QWidget()
+        self.addCleanup(plain.deleteLater)
+        native = self._native_surface()
+
+        self.assertEqual(view_grid.surface_inset(plain), view_grid.FOCUS_RING_WIDTH)
+        self.assertEqual(view_grid.surface_inset(native), view_grid.NATIVE_SURFACE_INSET)
+
+        self.grid.attach_surface("v1", native)
+        self.grid.attach_surface("v2", plain)
+        QApplication.processEvents()
+
+        inset = view_grid.NATIVE_SURFACE_INSET
+        body = self.grid.body_rect("v1")
+        self.assertEqual(
+            native.geometry(), body.adjusted(inset, inset, -inset, -inset)
+        )
+        self.assertEqual(
+            plain.geometry(),
+            self.grid.body_rect("v2").adjusted(
+                view_grid.FOCUS_RING_WIDTH,
+                view_grid.FOCUS_RING_WIDTH,
+                -view_grid.FOCUS_RING_WIDTH,
+                -view_grid.FOCUS_RING_WIDTH,
+            ),
+        )
+        # 只有原生渲染面有描边浮窗，而且它盖在画面区上。
+        self.assertEqual(list(self.grid._frames), [id(native)])
+        frame = self.grid._frames[id(native)]
+        self.assertTrue(frame.is_focused())
+        self.assertTrue(frame.isVisible())
+        self.assertEqual(
+            frame.geometry(),
+            QRect(self.grid.mapToGlobal(body.topLeft()), body.size()),
+        )
+
+    def test_frame_is_input_transparent_and_never_activates(self):
+        self.grid.set_views(entries(1), "v1")
+        native = self._native_surface()
+        self.grid.attach_surface("v1", native)
+        QApplication.processEvents()
+        frame = self.grid._frames[id(native)]
+
+        flags = frame.windowFlags()
+        self.assertTrue(flags & Qt.Tool)
+        self.assertTrue(flags & Qt.FramelessWindowHint)
+        self.assertTrue(flags & Qt.WindowTransparentForInput)
+        self.assertTrue(flags & Qt.WindowDoesNotAcceptFocus)
+        self.assertTrue(frame.testAttribute(Qt.WA_ShowWithoutActivating))
+        self.assertTrue(frame.testAttribute(Qt.WA_TransparentForMouseEvents))
+        self.assertEqual(frame.focusPolicy(), Qt.NoFocus)
+
+    def test_frame_paints_the_ring_above_the_canvas(self):
+        self.grid.set_views(entries(2), "v1")
+        native = self._native_surface()
+        self.grid.attach_surface("v1", native)
+        QApplication.processEvents()
+        frame = self.grid._frames[id(native)]
+        accent = QColor(theme.ACCENT)
+        canvas = QColor(theme.CANVAS_BG)
+        border = QColor(theme.BORDER_HEX)
+
+        focused = render_unit_image(frame)
+        self.assertTrue(self._closer_to(focused.pixelColor(2, 2), accent, canvas))
+        self.assertEqual(focused.pixelColor(1, 1).alpha(), 0)
+        # 环内保持透明：浮窗只画那一圈，不盖住画布。
+        self.assertEqual(
+            focused.pixelColor(frame.width() // 2, frame.height() // 2).alpha(), 0
+        )
+
+        self.grid.set_active_view("v2")
+        QApplication.processEvents()
+
+        self.assertFalse(frame.is_focused())
+        blurred = render_unit_image(frame)
+        # 非聚焦：单元格的画布底色 + 1px 圆角边框，盖住原生画布的直角尖角。
+        self.assertEqual(blurred.pixelColor(0, frame.height() // 2), border)
+        self.assertTrue(self._closer_to(blurred.pixelColor(3, 3), canvas, accent))
+        self.assertEqual(blurred.pixelColor(1, 1).alpha(), 0)
+        self.assertEqual(
+            blurred.pixelColor(frame.width() // 2, frame.height() // 2).alpha(), 0
+        )
+
+    def test_frame_follows_its_surface_and_hides_with_it(self):
+        self.grid.set_views(entries(1), "v1")
+        native = self._native_surface()
+        self.grid.attach_surface("v1", native)
+        QApplication.processEvents()
+        frame = self.grid._frames[id(native)]
+        first = frame.geometry()
+
+        self.grid.resize(700, 500)
+        QApplication.processEvents()
+
+        body = self.grid.body_rect("v1")
+        self.assertNotEqual(frame.geometry(), first)
+        self.assertEqual(
+            frame.geometry(),
+            QRect(self.grid.mapToGlobal(body.topLeft()), body.size()),
+        )
+
+        native.hide()
+        QApplication.processEvents()
+
+        self.assertFalse(frame.isVisible())
+
+    def test_hidden_native_child_does_not_make_the_surface_native(self):
+        # 当前页是二维画布 / 空白页时，隐藏着的三维画布不算：按光栅面处理。
+        self.assertFalse(view_grid._has_native_window(_FakeSurface([])))
+        self.assertFalse(
+            view_grid._has_native_window(_FakeSurface([_FakeChild(True, True)]))
+        )
+        self.assertFalse(
+            view_grid._has_native_window(_FakeSurface([_FakeChild(False, False)]))
+        )
+        self.assertTrue(
+            view_grid._has_native_window(_FakeSurface([_FakeChild(True, False)]))
+        )
+        self.assertEqual(view_grid.surface_inset(None), view_grid.FOCUS_RING_WIDTH)
+
+    def test_page_switch_relayouts_the_grid(self):
+        # 换页会改「当前页是不是原生画布」：渲染面换页时网格必须重新布局。
+        self.grid.set_views(entries(1), "v1")
+        stack = QStackedWidget()
+        self.addCleanup(stack.deleteLater)
+        stack.addWidget(QWidget())
+        stack.addWidget(QWidget())
+        self.grid.attach_surface("v1", stack)
+        QApplication.processEvents()
+        calls = []
+        original = self.grid._relayout
+
+        def counting():
+            calls.append(True)
+            original()
+
+        self.grid._relayout = counting
+        stack.setCurrentIndex(1)
+        QApplication.processEvents()
+
+        self.assertTrue(calls)
+
+
+class ViewGridZoomTests(_GridFixture):
+    """放大模式：只摆活动视图这一格，其余视图原样保留；恢复后布局与放大前一致。"""
+
+    def _attach(self, count):
+        surfaces = {}
+        for index in range(1, count + 1):
+            surface = QWidget()
+            self.addCleanup(surface.deleteLater)
+            self.grid.attach_surface(f"v{index}", surface)
+            surfaces[f"v{index}"] = surface
+        return surfaces
+
+    def test_zoom_shows_only_the_active_view_and_restores_the_layout(self):
+        self.grid.set_views(entries(3), "v2")
+        surfaces = self._attach(3)
+        before = {view_id: self.grid.cell_rect(view_id) for view_id in ("v1", "v2", "v3")}
+
+        self.assertTrue(self.grid.set_zoomed(True))
+
+        self.assertTrue(self.grid.is_zoomed())
+        self.assertEqual(self.grid.visible_view_ids(), ["v2"])
+        # 视图记录与顺序不动：恢复时原样摆回去。
+        self.assertEqual(self.grid.view_ids(), ["v1", "v2", "v3"])
+        area = self.grid.contentsRect().adjusted(
+            view_grid.CELL_GAP, view_grid.CELL_GAP, -view_grid.CELL_GAP, -view_grid.CELL_GAP
+        )
+        self.assertEqual(self.grid.cell_rect("v2"), area)
+        self.assertEqual(self.grid.view_at(before["v1"].center()), "v2")
+        for view_id in ("v1", "v3"):
+            self.assertTrue(self.grid.cell_rect(view_id).isEmpty())
+            self.assertTrue(self.grid.body_rect(view_id).isEmpty())
+            self.assertTrue(self.grid._headers[view_id].isHidden())
+            self.assertTrue(self.grid._bodies[view_id].isHidden())
+            self.assertTrue(surfaces[view_id].isHidden())
+            # 只隐藏：不销毁、不换父控件（换父控件会让 VTK 原生窗口重建）。
+            self.assertIs(self.grid._surfaces[view_id], surfaces[view_id])
+            self.assertIs(surfaces[view_id].parentWidget(), self.grid)
+        self.assertFalse(surfaces["v2"].isHidden())
+        self.assertEqual(self.grid.placeholder_count(), 0)
+
+        self.assertFalse(self.grid.set_zoomed(False))
+
+        self.assertFalse(self.grid.is_zoomed())
+        self.assertEqual(self.grid.visible_view_ids(), ["v1", "v2", "v3"])
+        for view_id in ("v1", "v2", "v3"):
+            self.assertEqual(self.grid.cell_rect(view_id), before[view_id])
+            self.assertFalse(self.grid._headers[view_id].isHidden())
+            self.assertFalse(self.grid._bodies[view_id].isHidden())
+            self.assertFalse(surfaces[view_id].isHidden())
+
+    def test_stale_surface_key_never_hides_the_active_view(self):
+        # 旧键还指着活动视图那一套渲染面时（视图全关掉再打开的路径），放大不能把它藏掉。
+        self.grid.set_views(entries(2), "v1")
+        surfaces = self._attach(2)
+        self.grid._surfaces["stale"] = surfaces["v1"]
+
+        self.grid.set_zoomed(True)
+
+        self.assertFalse(surfaces["v1"].isHidden())
+        self.assertTrue(surfaces["v2"].isHidden())
+
+    def test_attaching_a_surface_to_another_view_drops_the_stale_key(self):
+        self.grid.set_views(entries(1), "v1")
+        surface = QWidget()
+        self.addCleanup(surface.deleteLater)
+        self.grid.attach_surface("v1", surface)
+
+        self.grid.attach_surface("v2", surface)
+
+        self.assertEqual(list(self.grid._surfaces), ["v2"])
+
+    def test_zoom_follows_the_active_view(self):
+        self.grid.set_views(entries(3), "v1")
+        surfaces = self._attach(3)
+        self.grid.set_zoomed(True)
+
+        self.grid.set_active_view("v3")
+
+        self.assertTrue(self.grid.is_zoomed())
+        self.assertEqual(self.grid.visible_view_ids(), ["v3"])
+        self.assertFalse(surfaces["v3"].isHidden())
+        self.assertTrue(surfaces["v1"].isHidden())
+        self.assertTrue(surfaces["v2"].isHidden())
+
+    def test_zoom_needs_two_views_and_drops_when_views_close(self):
+        self.grid.set_views(entries(1), "v1")
+        self.assertFalse(self.grid.can_zoom())
+        self.assertFalse(self.grid.set_zoomed(True))
+        self.assertFalse(self.grid.is_zoomed())
+
+        self.grid.set_views(entries(2), "v1")
+        self.assertTrue(self.grid.set_zoomed(True))
+
+        self.grid.set_views(entries(1), "v1")
+        self.assertFalse(self.grid.is_zoomed())
+        self.assertEqual(self.grid.visible_view_ids(), ["v1"])
+
+        self.grid.set_views(entries(2), "v1")
+        self.grid.set_zoomed(True)
+        self.grid.set_views([], None)
+        self.assertFalse(self.grid.is_zoomed())
+        self.assertEqual(self.grid.visible_view_ids(), [])
+
+    def test_zoom_does_not_intercept_presses_for_hidden_views(self):
+        self.grid.set_views(entries(2), "v1")
+        self._attach(2)
+        event = QMouseEvent(
+            QMouseEvent.MouseButtonPress,
+            QPoint(5, 5),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        self.assertTrue(self.grid._intercept_pointer(self.grid._bodies["v2"], event))
+        self.assertEqual(self.clicked, ["v2"])
+
+        self.grid.set_zoomed(True)
+        self.clicked.clear()
+
+        self.assertFalse(self.grid._intercept_pointer(self.grid._bodies["v2"], event))
+        self.assertEqual(self.clicked, [])
+
+    def test_frame_of_a_hidden_native_surface_is_hidden_while_zoomed(self):
+        self.grid.set_views(entries(2), "v1")
+        plain = QWidget()
+        self.addCleanup(plain.deleteLater)
+        native = _NativeSurface()
+        self.addCleanup(native.deleteLater)
+        self.grid.attach_surface("v1", plain)
+        self.grid.attach_surface("v2", native)
+        QApplication.processEvents()
+        frame = self.grid._frames[id(native)]
+        self.assertTrue(frame.isVisible())
+
+        self.grid.set_zoomed(True)
+        QApplication.processEvents()
+
+        self.assertFalse(frame.isVisible())
+        self.assertIs(native.parentWidget(), self.grid)
+
+        self.grid.set_zoomed(False)
+        QApplication.processEvents()
+
+        self.assertTrue(frame.isVisible())
+
+
+class ViewSurfaceOwnershipTests(_GridFixture):
+    """一套渲染面只归一个视图：换主后旧键不能留着（按键隐藏会把它藏掉）。"""
+
+    def test_reattaching_the_same_widget_under_a_new_view_drops_the_old_key(self):
+        self.grid.set_views(entries(1), "v1")
+        surface = QWidget()
+        self.addCleanup(surface.deleteLater)
+        self.grid.attach_surface("v1", surface)
+        self.assertEqual(list(self.grid._surfaces), ["v1"])
+
+        # 视图关掉：网格没被通知停靠，旧键还指着这套渲染面；新视图接手同一套。
+        self.grid.set_views([], None)
+        self.grid.attach_surface("v2", surface)
+        self.grid.set_views([ViewGridEntry(view_id="v2", title="视图 2")], "v2")
+
+        self.assertEqual(list(self.grid._surfaces), ["v2"])
+        self.assertFalse(surface.isHidden())
+
+    def test_reattaching_a_parked_surface_removes_it_from_the_parked_list(self):
+        self.grid.set_views(entries(1), "v1")
+        surface = QWidget()
+        self.addCleanup(surface.deleteLater)
+        self.grid.attach_surface("v1", surface)
+        self.grid.park_surface("v1")
+        self.assertEqual(self.grid._parked, [surface])
+
+        self.grid.attach_surface("v2", surface)
+
+        self.assertEqual(self.grid._parked, [])
+        self.assertEqual(list(self.grid._surfaces), ["v2"])
 

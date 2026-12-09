@@ -527,6 +527,8 @@ class ResultWorkspace(QWidget):
 
     def replace_pages(self, pages, home_page_id, target_page_id):
         """Install a validated tree without activation callbacks or global preferences."""
+        previous_view_id = self.active_view_id
+        activated_view_id = None
         blocked = self.blockSignals(True)
         try:
             group_pages = self._group_page_specs()
@@ -545,8 +547,15 @@ class ResultWorkspace(QWidget):
             self.page_tree.clear_search()
             self.activate_page(target_page_id)
             self.page_tree.reveal_page(target_page_id)
+            if self.active_view_id is not None and self.active_view_id != previous_view_id:
+                activated_view_id = self.active_view_id
         finally:
             self.blockSignals(blocked)
+        # 整棵树换入期间信号是阻断的：活动视图若在这里新建或换主，宿主收不到
+        # 「视图已激活」，画布悬浮工具条会停在失焦收起的状态（打开数据源、关闭全部
+        # 数据源、恢复复现文件都走这里）。信号恢复后补发一次，与正常激活路径等价。
+        if activated_view_id is not None:
+            self.view_activated.emit(activated_view_id)
 
     # ------------------------------------------------------------------
     # 多数据源：来源树换入换出，全局分组保持不动

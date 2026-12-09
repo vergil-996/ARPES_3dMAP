@@ -12,6 +12,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QSizePolicy, QStackedWidget
 
 import bandscope.ui.theme as theme
+from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
 from bandscope.app.view_surfaces import (
     ViewInteraction,
     ViewSurfaces,
@@ -55,6 +56,15 @@ def surface_property(name):
         self.__dict__.setdefault("_surface_overrides", {})[name] = value
 
     return property(getter, setter)
+
+
+def display_stack_qss() -> str:
+    """渲染栈自己的样式：底色透明、不画边框。
+
+    圆角与描边由单元格（以及压在原生三维画布上面的描边浮窗）画。栈若铺一层
+    直角底色，会把下面那一圈描边的弧线盖掉，画布四角又变回直角。
+    """
+    return "QStackedWidget#display_stack { background: transparent; border: none; }"
 
 
 def install_surface_properties(cls):
@@ -207,13 +217,20 @@ class ViewSurfacesMixin:
 
     @staticmethod
     def _reset_view_interaction(surfaces):
-        """渲染面换主：清掉上一个视图留在它上面的盒框 / 选框 / 增强框与工具条状态。"""
+        """渲染面换主：清掉上一个视图留在它上面的盒框 / 选框 / 增强框、工具条状态
+        与缩略图的收起状态。"""
         if surfaces is None:
             return
         try:
             surfaces.interaction.reset(surfaces)
         except Exception:
             pass
+        bind_page = getattr(getattr(surfaces, "slice_locator", None), "bind_page", None)
+        if callable(bind_page):
+            try:
+                bind_page(None)
+            except Exception:
+                pass
         overlay = getattr(surfaces, "canvas_tool_overlay", None)
         reset_position = getattr(overlay, "set_user_position", None)
         if callable(reset_position):
@@ -225,6 +242,24 @@ class ViewSurfacesMixin:
             surfaces.set_focused(False)
         except Exception:
             pass
+        ViewSurfacesMixin._clear_view_tooltip(surfaces)
+
+    @staticmethod
+    def _clear_view_tooltip(surfaces):
+        """收起这套渲染面上的坐标气泡。
+
+        视图失焦或渲染面换主之后那一格不再重绘，气泡连同它画过的像素会一直留在
+        画布上；下一次整格重绘时才显形，看起来像一片叠在一起的旧提示。
+        """
+        clear = getattr(
+            getattr(surfaces, "plot_coordinate_tooltip", None), "clear", None
+        )
+        if not callable(clear):
+            return
+        try:
+            clear()
+        except Exception as exc:
+            print(f"View binding failed (tooltip clear): {type(exc).__name__}: {exc}")
 
     @property
     def active_surfaces(self) -> Optional[ViewSurfaces]:
@@ -253,9 +288,7 @@ class ViewSurfacesMixin:
 
         stack = QStackedWidget()
         stack.setObjectName("display_stack")
-        stack.setStyleSheet(
-            f"QStackedWidget#display_stack {{ background-color: {theme.CANVAS_BG}; border-radius: 10px; }}"
-        )
+        stack.setStyleSheet(display_stack_qss())
 
         plotter = QtInteractor(stack)
         plotter.set_background(theme.CANVAS_BG)
@@ -283,6 +316,13 @@ class ViewSurfacesMixin:
         canvas_2d.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         ax_2d = fig.add_subplot(111)
         stack.addWidget(canvas_2d)
+        # 视图里的二维画布跟着单元格的圆角描边走：四角之外留给描边。
+        set_corner_radius = getattr(canvas_2d, "set_corner_radius", None)
+        if callable(set_corner_radius):
+            try:
+                set_corner_radius(SURFACE_CORNER_RADIUS)
+            except Exception as exc:  # 替身画布接不上不能拖垮整个视图
+                print(f"View binding failed (corner radius): {type(exc).__name__}: {exc}")
 
         surfaces = ViewSurfaces(
             view_id=view_id,
@@ -385,6 +425,7 @@ class ViewSurfacesMixin:
         if previous is not None:
             previous.set_interactive(False)
             previous.set_focused(False)
+            self._clear_view_tooltip(previous)
         self.__dict__["_active_surfaces"] = surfaces
         surfaces.set_interactive(True)
         surfaces.set_focused(True)
@@ -427,6 +468,12 @@ class ViewSurfacesMixin:
             self.__dict__["_active_surfaces"] = surfaces
             surfaces.set_interactive(False)
             surfaces.stack.hide()
+            grid = self.__dict__.get("left_workspace")
+            panel = getattr(grid, "view_grid", None) if grid is not None else None
+            if panel is not None:
+                # 网格也要停靠：否则它的 _surfaces 里留着指向这套渲染面的旧键，
+                # 下一个视图接手后按键隐藏会把活动视图的渲染面藏掉。
+                panel.park_surface(view_id)
             self._rebind_view_controls()
             return
         was_active = self.__dict__.get("_active_surfaces") is surfaces
@@ -505,9 +552,7 @@ class ViewSurfacesMixin:
         for surfaces in list(self.__dict__["_view_surfaces"].values()):
             if surfaces is active:
                 continue
-            surfaces.stack.setStyleSheet(
-                f"QStackedWidget#display_stack {{ background-color: {theme.CANVAS_BG}; border-radius: 10px; }}"
-            )
+            surfaces.stack.setStyleSheet(display_stack_qss())
             try:
                 surfaces.plotter.set_background(theme.CANVAS_BG)
             except Exception:

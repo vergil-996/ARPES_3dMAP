@@ -7,7 +7,7 @@
 import time
 
 import numpy as np
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import QMessageBox
 
@@ -32,6 +32,8 @@ class ViewWorkspaceController:
         grid = workspace.view_grid
         grid.page_drop_requested.connect(self.on_page_drop_requested)
         grid.view_clicked.connect(self.on_view_clicked)
+        # 未聚焦视图里被吞掉的那一次按下：缩略图的收起 / 展开按钮要照常生效。
+        grid.set_inactive_press_handler(self._on_inactive_view_press)
         workspace.page_closed.connect(self.on_page_closed)
         workspace.source_tree_changed.connect(self.refresh_all_views)
         workspace.view_open_rejected.connect(self.on_view_open_rejected)
@@ -39,6 +41,11 @@ class ViewWorkspaceController:
         deactivating = getattr(workspace, "view_deactivating", None)
         if deactivating is not None:
             deactivating.connect(self.on_view_deactivating)
+        # 视图数量变了（开 / 关 / 换源丢视图）：专注画布的可用性与放大状态要跟着重算。
+        for name in ("view_opened", "view_closed", "view_order_changed"):
+            signal = getattr(workspace, name, None)
+            if signal is not None:
+                signal.connect(self._on_view_inventory_changed)
 
         # 实时画布由宿主放行：渲染没完成前不能放回新格，否则会露出上一个页面的画面。
         grid.set_pending_fallback_enabled(False)
@@ -107,6 +114,16 @@ class ViewWorkspaceController:
         if callable(refresh):
             refresh()
 
+    def _on_view_inventory_changed(self, *_args):
+        """视图开 / 关 / 换序：让宿主按新数量同步专注画布（单一视图收起、不足两个退出放大）。"""
+        hook = getattr(self.host, "_sync_view_zoom_tools", None)
+        if not callable(hook):
+            return
+        try:
+            hook()
+        except Exception as exc:
+            print(f"View zoom sync failed: {type(exc).__name__}: {exc}")
+
     # ------------------------------------------------------------------ 点选
     def on_view_clicked(self, view_id):
         """点哪个视图就控制哪个：先给旧活动视图留快照，再切活动视图。"""
@@ -121,6 +138,42 @@ class ViewWorkspaceController:
             # 同上：页面没换，宿主不会刷新；渲染面还没画过就是空的。
             self._request_host_render()
         self._notify_canvas_layout()
+
+    def _on_inactive_view_press(self, view_id, point, event):
+        """点在未聚焦视图缩略图的收起 / 展开按钮上：返回聚焦之后要补的那一次点击。
+
+        未聚焦视图的按下会被网格吞掉（只聚焦），按钮要再点一次才有反应。这里在
+        聚焦之前判定落点（聚焦会把定位器清掉、等下一次渲染再同步），聚焦之后
+        切换——一次点击同时完成聚焦与收起 / 展开。
+        """
+
+        if event.type() != QEvent.MouseButtonPress or event.button() != Qt.LeftButton:
+            return None
+        grid = self.workspace.view_grid
+        getter = getattr(self.host, "view_surfaces", None)
+        if not callable(getter):
+            return None
+        try:
+            surfaces = getter(view_id)
+        except Exception:
+            return None
+        locator = getattr(surfaces, "slice_locator", None)
+        hit = getattr(locator, "toggle_button_at", None)
+        if not callable(hit) or not grid.isAncestorOf(locator):
+            return None
+        if not locator.isVisible():
+            # 缩略图没摆出来（画布太小放不下，reposition 把它收起来了）：那里没有按钮可点。
+            return None
+        if not hit(locator.mapFrom(grid, point)):
+            return None
+        return lambda: self._toggle_view_locator(view_id, locator)
+
+    def _toggle_view_locator(self, view_id, locator):
+        """聚焦之后切换那个视图的缩略图；视图没能激活（已关闭等）就不动它。"""
+
+        if self.workspace.active_view_id != view_id:
+            return
+        locator.set_collapsed(not locator.collapsed)
 
     def on_page_closed(self, page_id):
         """页面被删 / 源关闭：引用它的视图随之关闭（工作区内部也会兜底）。"""
@@ -258,11 +311,34 @@ class ViewWorkspaceController:
             self._set_bulk_refresh(False)
 
     # ------------------------------------------------------------------ 快照
+    def _clear_active_tooltip(self):
+        """抓快照前先收掉活动视图的坐标气泡。
+
+        快照抓的是整幅缓冲，气泡画在坐标轴框外的部分会一起被拍进去。
+        """
+        getter = getattr(self.host, "view_surfaces", None)
+        if not callable(getter):
+            return
+        try:
+            surfaces = getter(self.workspace.active_view_id)
+        except Exception:
+            return
+        clear = getattr(
+            getattr(surfaces, "plot_coordinate_tooltip", None), "clear", None
+        )
+        if not callable(clear):
+            return
+        try:
+            clear()
+        except Exception as exc:
+            print(f"View tooltip clear failed: {type(exc).__name__}: {exc}")
+
     def capture_snapshot(self, view_id):
         """把当前渲染栈上的画面抓成静态快照；抓不到就留空快照，绝不抛异常。"""
         workspace = self.workspace
         if view_id not in workspace.views:
             return
+        self._clear_active_tooltip()
         try:
             pixmap = self._grab_stage()
         except Exception:

@@ -13,7 +13,7 @@ Agg 的整数截断常比 Qt 擦除区域少 1 个物理像素，于是每次局
 """
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from PyQt5.QtCore import QPoint, QRectF
-from PyQt5.QtGui import QColor, QImage, QPainter, QPalette
+from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPalette
 
 from bandscope.ui import theme
 
@@ -23,7 +23,23 @@ class BandScopeFigureCanvas(FigureCanvasQTAgg):
 
     def __init__(self, figure=None, *args, **kwargs):
         super().__init__(figure, *args, **kwargs)
+        #: 四角圆角半径；0 是直角（对话框里的画布保持直角）。
+        self._corner_radius = 0
         self.sync_background()
+
+    # ------------------------------------------------------------------ 圆角
+    @property
+    def corner_radius(self) -> int:
+        """画布四角的圆角半径（0 = 直角）。"""
+        return self._corner_radius
+
+    def set_corner_radius(self, radius: int):
+        """把画布四角裁成圆角：视图里的画布要与单元格的圆角描边对齐。"""
+        radius = max(0, int(radius))
+        if radius == self._corner_radius:
+            return
+        self._corner_radius = radius
+        self.update()
 
     # ------------------------------------------------------------------ 背景
     def sync_background(self):
@@ -58,6 +74,14 @@ class BandScopeFigureCanvas(FigureCanvasQTAgg):
             return
         painter = QPainter(self)
         try:
+            if self._corner_radius > 0:
+                # 四角之外留给单元格的圆角描边：裁剪路径走抗锯齿，边缘不露锯齿。
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                clip = QPainterPath()
+                clip.addRoundedRect(
+                    QRectF(self.rect()), self._corner_radius, self._corner_radius
+                )
+                painter.setClipPath(clip)
             # 零拷贝读整幅 Agg 缓冲：QPainter 自己按脏区裁剪，不做浮点裁切。
             buf = memoryview(self.buffer_rgba())
             qimage = QImage(

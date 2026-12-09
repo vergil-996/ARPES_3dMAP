@@ -67,6 +67,18 @@ class SliceLocatorMixin:
     def _on_slice_locator_lock_changed(self, _locked):
         self._refresh_slice_locator_marker()
 
+    def _bind_slice_locator_page(self, spec):
+        """页面切换时把定位器绑到这一页：页变了就恢复展开（见 ``bind_page``）。
+
+        每个视图有自己的定位器：同一页重新绑定（切视图回来）保持收起，
+        换页才恢复展开。
+        """
+
+        locator = getattr(self, "slice_locator", None)
+        bind = getattr(locator, "bind_page", None)
+        if callable(bind):
+            bind(getattr(spec, "page_id", None))
+
     # ------------------------------------------------------------------
     # 页面判定
     # ------------------------------------------------------------------

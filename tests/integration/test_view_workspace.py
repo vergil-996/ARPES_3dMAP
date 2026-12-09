@@ -356,6 +356,28 @@ class ViewLifecycleTests(_ViewFixture):
         self.assertEqual(self.workspace.current_page_id, home.page_id)
         self.assertIsNotNone(self.workspace.view_for_page(home.page_id))
 
+    def test_replacing_pages_announces_the_new_active_view(self):
+        activated = []
+        self.workspace.view_activated.connect(activated.append)
+        home = page_spec("home2", "新主页", "home", closeable=False)
+
+        self.workspace.replace_pages([home], home.page_id, home.page_id)
+
+        # 换树期间信号是阻断的：新视图接手渲染面之后宿主必须收到一次激活通知，
+        # 否则画布悬浮工具条停在失焦收起的状态。
+        self.assertIsNotNone(self.workspace.active_view_id)
+        self.assertEqual(activated, [self.workspace.active_view_id])
+
+    def test_replacing_pages_stays_quiet_when_the_active_view_is_unchanged(self):
+        current = self.workspace.current_page_id
+        spec = self.workspace.page_specs[current]
+        activated = []
+        self.workspace.view_activated.connect(activated.append)
+
+        self.workspace.replace_pages([spec], current, current)
+
+        self.assertEqual(activated, [])
+
     def test_detaching_the_source_drops_its_views_but_keeps_group_views(self):
         group = self.workspace.create_group("收藏")
         copied = self.workspace.copy_page_to_group("p2", group.group_id)

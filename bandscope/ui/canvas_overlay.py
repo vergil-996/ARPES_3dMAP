@@ -146,6 +146,10 @@ class CanvasToolOverlay(QFrame):
     CORNER_RADIUS = 7
     #: 失焦淡出 / 聚焦淡入的时长（毫秒）。
     FADE_DURATION_MS = 200
+    #: 判定可用高度时给所属视图留的余量（顶部停靠留白 + 底部余量）。
+    HEIGHT_RESERVE = 24
+    #: 预设显隐与紧凑判定的滞回带：尺寸只差几像素时保持上一轮结果，不来回翻。
+    HYSTERESIS_PX = 8
     reset_requested = pyqtSignal()
     focus_requested = pyqtSignal(bool)
     view_preset_requested = pyqtSignal(str)
@@ -187,6 +191,12 @@ class CanvasToolOverlay(QFrame):
         self._host_suspended = False
         self._suspended_panels = (False, False)
         self._compact = False
+        #: 上一轮预设按钮组是否显示：滞回判定的输入。
+        self._presets_shown = False
+        #: 淡入淡出期间攒下的重排请求：动画结束时一次性落定。
+        self._relayout_pending = False
+        #: 兜底定时器是否已挂：动画被节流时也要把攒下的重排落定。
+        self._relayout_guard_armed = False
         self._last_parent_size = parent.size() if parent is not None else None
         self.setMouseTracking(True)
         # 拖动把手：按住拖动整条，双击复位到默认右上角。
@@ -318,13 +328,18 @@ class CanvasToolOverlay(QFrame):
         self.slice_dos_button.clicked.connect(self.slice_dos_requested.emit)
         self.new_region_button.clicked.connect(self.new_region_requested.emit)
 
-        layout.addWidget(self._separator(), 0, Qt.AlignHCenter)
+        self._focus_separator = self._separator()
+        layout.addWidget(self._focus_separator, 0, Qt.AlignHCenter)
         self.focus_button = ActionButton(self)
         self.focus_button.setCheckable(True)
         self._configure_button(self.focus_button, "专注画布", "ic_fluent_full_screen_maximize_regular")
         self.focus_button.toggled.connect(self._on_focus_toggled)
         self.focus_button.toggled.connect(self.focus_requested)
         layout.addWidget(self.focus_button, 0, Qt.AlignHCenter)
+        #: 单一视图下没有「放大 / 恢复」可切：宿主会让按钮连同分隔线一起收起。
+        self._focus_available = True
+        # 初始提示按「未放大」写一次：按钮上的说明始终是下一步动作。
+        self._on_focus_toggled(False)
         self.adjustSize()
         app = QApplication.instance()
         if app is not None:
@@ -341,14 +356,12 @@ class CanvasToolOverlay(QFrame):
         layout = self.layout()
         layout.insertWidget(max(0, layout.indexOf(self.selection_button)), button, 0, Qt.AlignHCenter)
         button.hide()
-        self.adjustSize()
         self.reposition()
 
     def set_path_available(self, available):
         button = getattr(self, "path_button", None)
         if button is not None:
             button.setVisible(bool(available))
-            self.adjustSize()
             self.reposition()
 
     def set_selection_panel_visible(self, visible):
@@ -675,6 +688,10 @@ class CanvasToolOverlay(QFrame):
         else:
             # 稳态必须完全不透明（离屏平台上 windowOpacity 可能不生效）。
             self.setWindowOpacity(1.0)
+        if self._relayout_pending:
+            # 淡入淡出期间攒下的状态变更：动画落定后一次性重排。
+            self._relayout_pending = False
+            self.reposition()
 
     def _hide_quietly(self):
         blocker = QSignalBlocker(self.selection_button)
@@ -976,13 +993,23 @@ class CanvasToolOverlay(QFrame):
     def _on_focus_toggled(self, checked):
         name = "ic_fluent_full_screen_minimize_regular" if checked else "ic_fluent_full_screen_maximize_regular"
         theme.set_button_icon(self.focus_button, name, 16)
-        self.focus_button.setToolTip("恢复分析侧栏" if checked else "专注画布：隐藏分析与页面侧栏")
+        self.focus_button.setToolTip("恢复多视图" if checked else "专注画布：放大当前视图为唯一视图")
 
     def set_focus_mode(self, checked):
         self.focus_button.blockSignals(True)
         self.focus_button.setChecked(bool(checked))
         self.focus_button.blockSignals(False)
         self._on_focus_toggled(bool(checked))
+
+    def set_focus_available(self, available):
+        """专注画布只在多视图下有意义：单一视图时整颗按钮连同分隔线一起收起。"""
+        available = bool(available)
+        if available == self._focus_available:
+            return
+        self._focus_available = available
+        self.focus_button.setVisible(available)
+        self._focus_separator.setVisible(available)
+        self.reposition()
 
     def set_3d_active(self, active):
         self._3d_active = bool(active)
@@ -999,34 +1026,55 @@ class CanvasToolOverlay(QFrame):
         self.reposition()
 
     def reposition(self):
+        """按所属视图的尺寸重排工具条并落位。
+
+        判定只取决于当前状态：先把间距、按钮高度与各组可见性归一到「完整基准态」
+        再测量，不吃上一轮遗留的尺寸——否则同一尺寸连着调用两次会得出不同长度，
+        聚焦切换时工具条就会来回伸缩。
+        """
         parent = self.parentWidget()
         if parent is None or parent.width() <= 1 or parent.height() <= 1:
             return
-        for key, button in self.preset_buttons.items():
-            button.setVisible(self._3d_active or (key == "3d" and self._return_active))
-        available_height = max(0, parent.height() - 24)
-        padding = self.PADDING
-        layout = self.layout()
-        layout.setSpacing(4)
-        self._view_layout.setSpacing(4)
-        layout.setContentsMargins(padding, padding, padding, padding)
-        for separator in self._separators:
-            separator.show()
+        self._relayout_pending = False
+        if self._defer_relayout():
+            # 淡入淡出期间不改长度：只把浮窗贴回视图，攒到动画结束再一次性落定。
+            self._place(parent)
+            return
+        self._relayout(parent)
+        self._place(parent)
 
-        presets_allowed = self._3d_active or self._return_active
-        self.preset_container.setVisible(presets_allowed)
-        layout.activate()
-        full_height = layout.sizeHint().height()
-        self.preset_container.setVisible(presets_allowed and full_height <= available_height)
-        layout.activate()
-        compact = layout.sizeHint().height() > available_height
+    def _defer_relayout(self):
+        """淡入淡出期间不改可见长度：状态变更攒到动画结束再一次性落定。"""
+        if self._fade_animation is None or not self.isVisible():
+            return False
+        self._relayout_pending = True
+        if not self._relayout_guard_armed:
+            self._relayout_guard_armed = True
+            # 窗口被遮挡时动画会被节流：补一个兜底，别让攒下的重排一直挂着。
+            QTimer.singleShot(self.FADE_DURATION_MS + 150, self._flush_pending_relayout)
+        return True
 
-        layout.setSpacing(0 if compact else 4)
-        self._view_layout.setSpacing(0 if compact else 4)
-        layout.setContentsMargins(
-            padding, 2 if compact else padding, padding, 2 if compact else padding
-        )
-        compact_buttons = [
+    def _flush_pending_relayout(self):
+        """兜底落定：动画没按时结束也把攒下的重排做完（绕过延后，直接重排）。"""
+        self._relayout_guard_armed = False
+        if not self._relayout_pending:
+            return
+        self._relayout_pending = False
+        parent = self.parentWidget()
+        if parent is None or parent.width() <= 1 or parent.height() <= 1:
+            return
+        self._relayout(parent)
+        self._place(parent)
+
+    def _own_path_button(self):
+        """路径选点按钮全局一份、每次激活改挂到新视图：不是自己的就不能算进布局。"""
+        button = getattr(self, "path_button", None)
+        if button is not None and button.parentWidget() is not self:
+            return None
+        return button
+
+    def _density_buttons(self):
+        buttons = [
             *self.preset_buttons.values(),
             self.reset_button,
             self.switch_axes,
@@ -1038,19 +1086,92 @@ class CanvasToolOverlay(QFrame):
             self.export_button,
             self.focus_button,
         ]
-        path_button = getattr(self, "path_button", None)
+        path_button = self._own_path_button()
         if path_button is not None:
-            compact_buttons.append(path_button)
-        self.reset_button.setVisible(
-            not (compact and not self._3d_active and not self.reset_button.isEnabled())
+            buttons.append(path_button)
+        return buttons
+
+    def _apply_density(self, compact):
+        """整套密度：间距、边距、按钮高度与分隔线按同一口径一次设齐。"""
+        padding = self.PADDING
+        layout = self.layout()
+        layout.setSpacing(0 if compact else 4)
+        self._view_layout.setSpacing(0 if compact else 4)
+        layout.setContentsMargins(
+            padding, 2 if compact else padding, padding, 2 if compact else padding
         )
-        for button in compact_buttons:
+        for button in self._density_buttons():
             button.setFixedHeight(22 if compact else 26)
         for separator in self._separators:
             separator.setVisible(not compact)
-        layout.activate()
-        self.resize(layout.sizeHint())
+
+    def _measure(self, layout):
+        """按当前控件状态重算布局尺寸，不吃 Qt 缓存的旧 sizeHint。
+
+        嵌套布局（视图控件组、预设按钮组）的缓存尺寸会落后一拍：只刷新外层时，
+        外层 sizeHint 会把内层的旧值算进去，工具条就比实际长出一截。两遍刷新读到稳定。
+        """
+        nested = (self._view_layout, self.preset_container.layout())
+        for _ in range(2):
+            for item in nested:
+                if item is not None:
+                    item.invalidate()
+                    item.activate()
+            layout.invalidate()
+            layout.activate()
+
+    def _set_presets_visible(self, container_visible):
+        """预设按钮组：三维页四颗全开，返回来源页只留 3D；容器可以整组收起。"""
+        for key, button in self.preset_buttons.items():
+            button.setVisible(self._3d_active or (key == "3d" and self._return_active))
+        self.preset_container.setVisible(bool(container_visible))
+
+    def _relayout(self, parent):
+        """先归一到完整基准态再测量；放不下先压紧，压紧后仍放不下才收预设。
+
+        预设按钮组排在压紧之后：收起它要少四个按钮，而「压紧且保留预设」(323) 比
+        「完整但收起预设」(328) 还矮 5px——两排网格的单元格通常压紧就能全放下。
+        """
+        layout = self.layout()
+        available = max(0, parent.height() - self.HEIGHT_RESERVE)
+        presets_allowed = self._3d_active or self._return_active
+
+        # 1) 完整基准态：所有可变项归一后再测量。
+        self._apply_density(compact=False)
+        self._set_presets_visible(presets_allowed)
+        self.reset_button.setVisible(True)
+        self.focus_button.setVisible(self._focus_available)
+        self._focus_separator.setVisible(self._focus_available)
+        self._measure(layout)
+        full_height = layout.sizeHint().height()
+
+        # 2) 先压紧：完整形态放不下就压紧；已经压紧时多容忍一个滞回带。
+        compact = full_height > available - (
+            self.HYSTERESIS_PX if self._compact else 0
+        )
         self._compact = compact
+        self._apply_density(compact)
+        self.reset_button.setVisible(
+            not (compact and not self._3d_active and not self.reset_button.isEnabled())
+        )
+        self._focus_separator.setVisible(not compact and self._focus_available)
+        self._measure(layout)
+
+        # 3) 再收预设：压紧后仍放不下才整组收起；已经显示时多容忍一个滞回带。
+        show_presets = presets_allowed and layout.sizeHint().height() <= available + (
+            self.HYSTERESIS_PX if self._presets_shown else 0
+        )
+        self._presets_shown = show_presets
+        self._set_presets_visible(show_presets)
+        self._measure(layout)
+
+        target = layout.sizeHint()
+        # Qt 给顶层窗口设的最小尺寸落后一拍：先清掉再改尺寸，否则会被上一拍的旧值顶住，
+        # 窗口就停在比布局高几像素的尺寸上。
+        self.setMinimumSize(0, 0)
+        self.resize(target)
+
+    def _place(self, parent):
         # 位置记忆仍是「相对所属视图」的逻辑坐标，只在最终落位时换成全局坐标。
         if self._user_position is not None:
             self._user_position = self._clamp_position(self._user_position)

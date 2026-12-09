@@ -15,9 +15,11 @@ import vtk
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.app.refactored_app import My3DAnalyzer
+from bandscope.app.view_integration import ViewWorkspaceController
 from bandscope.app.view_surfaces import ViewSurfaces
 from bandscope.ui import theme
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.result_workspace import ResultWorkspace
 from bandscope.ui.view_grid import MAX_VIEWS
 from tests.support.pages import HOME_ID, make_workspace, page_spec, reset_workspace_settings
 
@@ -76,6 +78,34 @@ class _FakeOverlay:
 
     def raise_(self):
         pass
+
+
+class _FakeTooltip:
+    """坐标气泡替身：只记 ``clear`` / ``hide`` 各被调了几次。"""
+
+    def __init__(self):
+        self.cleared = 0
+        self.hidden = 0
+
+    def clear(self):
+        self.cleared += 1
+
+    def hide(self, redraw=True):
+        self.hidden += 1
+
+
+class _CanvasPlotter(QWidget):
+    """能被 ``set_interactive`` 设属性的画布替身（渲染面要按视图开关鼠标穿透）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.ren_win = _FakeRenderWindow()
+        self.renderer = vtk.vtkRenderer()
+        self.box_widgets = []
+        self.rendered = 0
+
+    def render(self):
+        self.rendered += 1
 
 
 def _surfaces(view_id, *, plotter=None, overlay=None):
@@ -299,6 +329,55 @@ class BlurFocusTests(_AppFixture):
         self.assertEqual(self.second.canvas_tool_overlay.restored, [({}, False)])
 
 
+class TooltipBlurTests(_AppFixture):
+    """视图失焦 / 渲染面换主 / 抓快照前都要收掉坐标气泡。
+
+    那一格之后不再重绘，气泡连同它画过的像素会一直留着，下一次整格重绘时
+    才显形，看起来像一片叠在一起的旧提示。
+    """
+
+    def test_switching_surfaces_clears_the_previous_tooltip(self):
+        first = _surfaces("v1", plotter=_CanvasPlotter())
+        second = _surfaces("v2", plotter=_CanvasPlotter())
+        first.plot_coordinate_tooltip = _FakeTooltip()
+        second.plot_coordinate_tooltip = _FakeTooltip()
+        host = _host(first, second)
+        host._path_slices = lambda: None
+
+        host._activate_view_surfaces("v2")
+
+        self.assertEqual(first.plot_coordinate_tooltip.cleared, 1)
+        self.assertEqual(second.plot_coordinate_tooltip.cleared, 0)
+
+    def test_reusing_a_surface_clears_its_tooltip(self):
+        surfaces = _surfaces("v1")
+        surfaces.plot_coordinate_tooltip = _FakeTooltip()
+
+        My3DAnalyzer._reset_view_interaction(surfaces)
+
+        self.assertEqual(surfaces.plot_coordinate_tooltip.cleared, 1)
+
+    def test_capture_snapshot_clears_the_active_tooltip_before_grabbing(self):
+        reset_workspace_settings()
+        workspace = make_workspace()
+        tooltip = _FakeTooltip()
+        surfaces = _surfaces("v1")
+        surfaces.plot_coordinate_tooltip = tooltip
+        cleared_when_grabbed = []
+
+        controller = ViewWorkspaceController(
+            SimpleNamespace(view_surfaces=lambda view_id: surfaces),
+            workspace,
+            snapshot_provider=lambda: cleared_when_grabbed.append(tooltip.cleared),
+        )
+        self.addCleanup(controller.shutdown)
+
+        controller.capture_snapshot(workspace.active_view_id)
+
+        # 快照抓的是整幅缓冲：气泡必须先收掉再抓。
+        self.assertEqual(cleared_when_grabbed, [1])
+
+
 class ResultPageViewTests(_AppFixture):
     def setUp(self):
         reset_workspace_settings()
@@ -367,6 +446,90 @@ class ResultPageViewTests(_AppFixture):
         )
 
         self.assertEqual([kind for kind, _view in order], ["deactivate", "activate"])
+
+
+class SourceLoadToolbarTests(_AppFixture):
+    """打开数据源：旧视图丢弃后新视图接手渲染面，悬浮工具条必须重新聚焦。
+
+    走的是真实链路：``ResultWorkspace`` 的换树、``ViewSurfacesMixin`` 的停靠 / 接手、
+    宿主的失焦 / 聚焦钩子与 ``ViewWorkspaceController`` 的信号接线；只有画布与工具条
+    是替身（不需要 OpenGL）。
+    """
+
+    def setUp(self):
+        reset_workspace_settings()
+        self.parent = QWidget()
+        self.created = []
+        self.host = self._make_host()
+        self.workspace = ResultWorkspace(
+            QWidget(),
+            surface_factory=self.host._surfaces_for_view,
+            surface_destroyer=self.host._destroy_view_surfaces,
+            surface_activator=self.host._activate_view_surfaces,
+        )
+        self.host.left_workspace = self.workspace
+        self.workspace.set_home_page(
+            page_spec(HOME_ID, "原始视图", "home", closeable=False)
+        )
+        self.controller = ViewWorkspaceController(
+            self.host, self.workspace, snapshot_provider=lambda: None
+        )
+
+    def tearDown(self):
+        self.controller.shutdown()
+        self.workspace.hide()
+        self.workspace.deleteLater()
+        self.parent.close()
+        self.parent.deleteLater()
+
+    def _make_host(self):
+        host = My3DAnalyzer.__new__(My3DAnalyzer)
+        host._init_view_surfaces_state()
+        host.crop_controller = SimpleNamespace(
+            enabled=False, operation="crop", popup=None
+        )
+        host.current_render_context = None
+        host._capture_3d_camera_position = lambda *args: None
+        host._update_export_button_states = lambda: None
+        host._update_crop_cursor = lambda: None
+        host._can_show_interactive_box = lambda: False
+        host._refresh_axis_crop_interaction = lambda spec, context: None
+
+        def create(view_id=None):
+            surfaces = ViewSurfaces(
+                view_id=view_id,
+                stack=QWidget(),
+                plotter=_CanvasPlotter(),
+                fig=None,
+                canvas_2d=None,
+                ax_2d=None,
+                blank=None,
+                volume_session=None,
+                canvas_tool_overlay=_FakeOverlay(),
+            )
+            self.created.append(surfaces)
+            host.__dict__["_view_surfaces"][view_id] = surfaces
+            return surfaces
+
+        host._create_view_surfaces = create
+        return host
+
+    def test_opening_a_source_refocuses_the_reused_toolbar(self):
+        surfaces = self.created[0]
+        self.assertEqual(len(self.workspace.view_order), 1)
+
+        # 打开数据源：先摘掉旧来源树（视图失焦、渲染面停靠），再整棵换入新树。
+        self.workspace.detach_source_state()
+        home = page_spec("home2", "原始视图", "home")
+        self.workspace.replace_pages([home], home.page_id, home.page_id)
+
+        self.assertIsNotNone(self.workspace.active_view_id)
+        # 新视图接手的仍是停靠的那一套渲染面，没有另建画布。
+        self.assertEqual(len(self.created), 1)
+        self.assertIs(surfaces, self.host.view_surfaces(self.workspace.active_view_id))
+        focus_calls = surfaces.canvas_tool_overlay.focus_calls
+        self.assertIn((False, False), focus_calls)  # 停靠时收起过
+        self.assertEqual(focus_calls[-1], (True, True))  # 接手后重新聚焦
 
 
 if __name__ == "__main__":

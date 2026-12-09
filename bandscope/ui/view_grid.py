@@ -23,7 +23,7 @@ from PyQt5.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QDrag, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QDrag, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -39,12 +39,17 @@ from bandscope.ui.fluent_icon import FluentIconLabel
 from bandscope.ui.page_tree import page_kind_icon_name
 
 from bandscope.ui.view_mime import PAGE_MIME, VIEW_MIME, ghost_pixmap
+from bandscope.ui.view_frame_overlay import ViewFrameOverlay
 
 __all__ = [
     "PAGE_MIME",
     "VIEW_MIME",
     "MAX_VIEWS",
     "PLACEHOLDER_HINT",
+    "SURFACE_CORNER_RADIUS",
+    "NATIVE_SURFACE_INSET",
+    "surface_inset",
+    "cell_body_rect",
     "ViewGrid",
     "ViewGridEntry",
     "ViewCellHeader",
@@ -64,7 +69,13 @@ CELL_MIN_WIDTH = 160
 CELL_MIN_HEIGHT = 120
 #: 聚焦视图的整格描边：画在单元格上，渲染面相对单元格内缩这么宽把它露出来。
 FOCUS_RING_WIDTH = 2
+#: 单元格画面区的圆角半径：描边外沿与单元格自己的圆角框共用这一套外轮廓。
 FOCUS_RING_RADIUS = 8
+#: 画布可见区域的圆角半径：描边外沿向内收一圈。
+SURFACE_CORNER_RADIUS = FOCUS_RING_RADIUS - FOCUS_RING_WIDTH
+#: 含原生窗口的渲染面（三维画布）多收 1px：原生窗口裁不出圆角，只能让直角尖角
+#: 落在描边外沿以内，再由描边浮窗（ViewFrameOverlay）画在它上面盖住。
+NATIVE_SURFACE_INSET = FOCUS_RING_WIDTH + 1
 #: 一个视图都没有时的空态提示。
 EMPTY_HINT = "从左侧页面树或分组拖入页面以创建视图"
 #: 空缺视图位（还没放视图的格子）上的提示文案。
@@ -72,6 +83,49 @@ PLACEHOLDER_HINT = "拖入标签页"
 NO_PREVIEW = "（无预览）"
 #: 挂起状态的兜底放行时间：宿主没有来放行（裸工作区、测试）时自己放行。
 PENDING_FALLBACK_MS = 400
+
+
+def _is_native(widget) -> bool:
+    """控件是不是原生窗口：它不经过主窗口的绘制缓冲，裁不出抗锯齿圆角。"""
+    return widget.testAttribute(Qt.WA_NativeWindow) or widget.testAttribute(
+        Qt.WA_PaintOnScreen
+    )
+
+
+def _has_native_window(widget) -> bool:
+    """渲染面当前页上是否有原生窗口（VTK 三维画布）。
+
+    VTK 的 ``QVTKRenderWindowInteractor`` 构造时调 ``winId()`` 建原生 Win32
+    子窗口并设 ``WA_PaintOnScreen``；它压在单元格上面，描边盖不住它。
+    子控件只看没被显式隐藏的：二维画布 / 空白页在页上时，隐藏着的三维画布不算。
+    """
+    if widget is None:
+        return False
+    if _is_native(widget):
+        # 渲染面自己就是原生窗口：不管此刻有没有显示，都按原生处理。
+        return True
+    return any(
+        _is_native(child) and not child.isHidden()
+        for child in widget.findChildren(QWidget)
+    )
+
+
+def surface_inset(widget) -> int:
+    """渲染面相对单元格画面区的内缩：原生渲染面多收 1px，其余按描边宽度。"""
+    return NATIVE_SURFACE_INSET if _has_native_window(widget) else FOCUS_RING_WIDTH
+
+
+def cell_body_rect(cell: QRect) -> QRect:
+    """单元格画面区：整格去掉标题条那一截。
+
+    聚焦描边画在这里，空缺位的虚线占位框也取同一块——两者外轮廓等大。
+    """
+    return QRect(
+        cell.left(),
+        cell.top() + HEADER_HEIGHT,
+        cell.width(),
+        max(1, cell.height() - HEADER_HEIGHT),
+    )
 
 
 def grid_shape(count) -> Tuple[int, int]:
@@ -282,12 +336,53 @@ class ViewCellHeader(QWidget):
         drag.exec_(Qt.MoveAction)
 
 
+class _RoundedSnapshotLabel(QLabel):
+    """非活动视图的静态快照：按画布可见区域的圆角裁剪。
+
+    快照铺满整个单元格，不裁的话它的直角会压到单元格的圆角框上。
+    """
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        clip = QPainterPath()
+        clip.addRoundedRect(
+            QRectF(self.rect()).adjusted(
+                FOCUS_RING_WIDTH,
+                FOCUS_RING_WIDTH,
+                -FOCUS_RING_WIDTH,
+                -FOCUS_RING_WIDTH,
+            ),
+            SURFACE_CORNER_RADIUS,
+            SURFACE_CORNER_RADIUS,
+        )
+        painter.setClipPath(clip)
+        pixmap = self.pixmap()
+        if pixmap is None or pixmap.isNull():
+            painter.setPen(QColor(theme.TEXT_3))
+            painter.drawText(self.rect(), Qt.AlignCenter, self.text())
+        else:
+            size = pixmap.size()
+            painter.drawPixmap(
+                QPoint(
+                    (self.width() - size.width()) // 2,
+                    (self.height() - size.height()) // 2,
+                ),
+                pixmap,
+            )
+        painter.end()
+
+
 class ViewCellBody(QFrame):
     """视图画面区：非活动视图显示快照，按下即请求激活。
 
     聚焦视图的整格强调色描边也画在这里：渲染面相对本控件内缩一圈，
-    描边落在露出来的那一圈上。描边不能画进渲染栈——三维画布是原生
-    Win32 子窗口，普通控件盖不住它，只能用 SetWindowRgn 硬裁剪。
+    描边落在露出来的那一圈上。描边外沿与单元格自己的圆角框共用同一套
+    外轮廓，所以画布可见区域是圆角。
+
+    描边不能画进渲染栈——三维画布是原生 Win32 子窗口，普通控件盖不住
+    它：原生渲染面改由 ``ViewFrameOverlay`` 把同一圈描边画在它上面。
     """
 
     clicked = pyqtSignal(str)
@@ -310,15 +405,29 @@ class ViewCellBody(QFrame):
         return self._focused
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-        if not self._focused:
-            return
+        # 底板、边框与聚焦描边都自己用抗锯齿画：QSS 的圆角在这里画不圆，
+        # 四角仍是直角底色，会和描边的圆角对不上。
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(theme.ACCENT), FOCUS_RING_WIDTH))
+        rect = QRectF(self.rect())
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(theme.token_color("CANVAS_BG"))
         painter.drawRoundedRect(rect, FOCUS_RING_RADIUS, FOCUS_RING_RADIUS)
+        painter.setBrush(Qt.NoBrush)
+        if self._focused:
+            # 描边外沿对齐单元格圆角框的外轮廓：路径内缩半个画笔宽，圆角同步收半个。
+            radius = FOCUS_RING_RADIUS - FOCUS_RING_WIDTH / 2.0
+            painter.setPen(QPen(theme.token_color("ACCENT"), FOCUS_RING_WIDTH))
+            painter.drawRoundedRect(
+                rect.adjusted(1.0, 1.0, -1.0, -1.0), radius, radius
+            )
+        else:
+            painter.setPen(QPen(theme.token_color("BORDER_HEX"), 1))
+            painter.drawRoundedRect(
+                rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                FOCUS_RING_RADIUS - 0.5,
+                FOCUS_RING_RADIUS - 0.5,
+            )
         painter.end()
 
     def mousePressEvent(self, event):
@@ -330,6 +439,7 @@ class ViewCellBody(QFrame):
 class ViewPlaceholder(QFrame):
     """空缺视图位：虚线圆角边框 + 「拖入标签页」提示。
 
+    虚线框的外轮廓与视图画面区的聚焦描边一致（同大、同圆角）。
     鼠标穿透：它只是提示，真实点击与拖放都交给下面的网格处理。
     """
 
@@ -373,7 +483,8 @@ class ViewPlaceholder(QFrame):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        rect = self.rect().adjusted(1, 1, -1, -1)
+        # 外沿贴着控件边缘：1px 画笔内缩半个笔宽，圆角同步收半个。
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         pen = QPen(Qt.DashLine)
         pen.setWidthF(1.0)
         pen.setColor(theme.token_color("ACCENT" if self._highlighted else "BORDER_HEX"))
@@ -382,7 +493,9 @@ class ViewPlaceholder(QFrame):
             painter.setBrush(theme.token_color("ACCENT_SOFT"))
         else:
             painter.setBrush(Qt.NoBrush)
-        painter.drawRoundedRect(rect, 8, 8)
+        painter.drawRoundedRect(
+            rect, FOCUS_RING_RADIUS - 0.5, FOCUS_RING_RADIUS - 0.5
+        )
         painter.end()
 
 
@@ -418,8 +531,14 @@ class ViewGrid(QWidget):
         self._stage: Optional[QWidget] = None
         #: 第二期：每个视图自己的实时渲染面（没有就用快照）。
         self._surfaces: Dict[str, QWidget] = {}
+        #: 未聚焦视图收到按下时的补充处理（聚焦之后调用）；见 set_inactive_press_handler。
+        self._inactive_press_handler = None
         #: 视图关掉后停靠在这里的渲染面：始终挂在网格下，不换父控件、不销毁。
         self._parked: List[QWidget] = []
+        #: 原生渲染面的描边浮窗：按渲染面对象索引（浮窗挂在渲染面上跟着它走）。
+        self._frames: Dict[int, ViewFrameOverlay] = {}
+        #: 放大模式：只摆当前活动视图这一格，其余视图原样保留（不删记录、不换父控件）。
+        self._zoomed = False
         # 切换活动视图时，新页面渲染完成前先把实时画布收起来：它还画着上一个页面。
         self._pending = False
         self._pending_timer = QTimer(self)
@@ -475,9 +594,8 @@ class ViewGrid(QWidget):
                 background-color: %(BG0)s;
             }
             QFrame#view_cell_body {
-                background-color: %(CANVAS)s;
-                border: 1px solid %(BORD)s;
-                border-radius: 8px;
+                background: transparent;
+                border: none;
             }
             QWidget#view_cell_header {
                 background-color: %(BG2)s;
@@ -527,6 +645,23 @@ class ViewGrid(QWidget):
         painter.end()
 
     # ---------------------------------------------------------------- 渲染面
+    def _watch_surface_pages(self, widget):
+        """渲染面换页（二维 / 三维 / 空白）时重新布局。
+
+        当前页是不是原生画布决定内缩与描边浮窗：三维画布要浮窗盖住四角，
+        二维画布与空白页自己裁圆角。
+        """
+        signal = getattr(widget, "currentChanged", None)
+        connect = getattr(signal, "connect", None)
+        if callable(connect):
+            try:
+                connect(self._on_surface_page_changed)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _on_surface_page_changed(self, *_args):
+        self._relayout()
+
     def attach_stage(self, widget: Optional[QWidget]):
         """把唯一的实时渲染面收成自己的子控件；之后只在视图之间移动几何。"""
         if widget is None:
@@ -534,6 +669,7 @@ class ViewGrid(QWidget):
         self._stage = widget
         widget.setParent(self)
         self._install_filter(widget)
+        self._watch_surface_pages(widget)
         widget.hide()
         self._relayout()
 
@@ -554,6 +690,15 @@ class ViewGrid(QWidget):
             return
         if widget.parentWidget() is not self:
             widget.setParent(self)
+        self._watch_surface_pages(widget)
+        # 一套渲染面只归一个视图：换主后旧视图的键不能再留着。视图全关掉再打开时
+        # 网格没被通知停靠，旧键还指着这套渲染面；按键隐藏时会把活动视图的渲染面
+        # 一并藏掉。停靠列表同理：已经重新挂出来的渲染面不再算停靠。
+        for other_id, other in list(self._surfaces.items()):
+            if other is widget and other_id != view_id:
+                self._surfaces.pop(other_id, None)
+        if any(parked is widget for parked in self._parked):
+            self._parked = [parked for parked in self._parked if parked is not widget]
         self._surfaces[view_id] = widget
         self._relayout()
 
@@ -565,6 +710,7 @@ class ViewGrid(QWidget):
         widget.hide()
         widget.setGeometry(QRect(0, 0, 1, 1))
         self._parked.append(widget)
+        self._sync_frames()
 
     def take_parked_surface(self) -> Optional[QWidget]:
         """取一个停靠着的渲染面给新视图复用。"""
@@ -610,6 +756,33 @@ class ViewGrid(QWidget):
     def view_ids(self) -> List[str]:
         return list(self._order)
 
+    # ---------------------------------------------------------------- 放大
+    def can_zoom(self) -> bool:
+        """至少两个视图才有「放大 / 恢复」可切。"""
+        return len(self._order) >= 2 and self._active_id is not None
+
+    def is_zoomed(self) -> bool:
+        return self._zoomed
+
+    def set_zoomed(self, zoomed: bool) -> bool:
+        """放大模式开关：只改显示，视图记录、顺序与渲染面的父子关系都不动。
+
+        放大的是「当前活动视图」：活动视图换了（点左侧标签、开结果页）放大画面跟着换。
+        视图不足两个时不能放大；返回是否真的处于放大状态。
+        """
+        zoomed = bool(zoomed) and self.can_zoom()
+        if zoomed == self._zoomed:
+            return self._zoomed
+        self._zoomed = zoomed
+        self._relayout()
+        return self._zoomed
+
+    def visible_view_ids(self) -> List[str]:
+        """当前摆出来的视图；放大时只有活动视图。"""
+        if self._zoomed:
+            return [self._active_id] if self._active_id in self._entries else []
+        return list(self._order)
+
     @property
     def active_view_id(self) -> Optional[str]:
         return self._active_id
@@ -621,7 +794,7 @@ class ViewGrid(QWidget):
         return QRect(self._body_rects.get(str(view_id), QRect()))
 
     def placeholder_rects(self) -> List[QRect]:
-        """空缺视图位（还没放视图的格子）的矩形，网格坐标。"""
+        """空缺视图位（还没放视图的格子）的虚线框矩形，网格坐标：与视图画面区同大。"""
         return [QRect(rect) for rect in self._placeholder_rects]
 
     def placeholder_count(self) -> int:
@@ -654,7 +827,7 @@ class ViewGrid(QWidget):
                 body.clicked.connect(self.view_clicked)
                 self._install_filter(body)
                 self._bodies[view_id] = body
-                snapshot = QLabel(body)
+                snapshot = _RoundedSnapshotLabel(body)
                 snapshot.setObjectName("view_cell_snapshot")
                 snapshot.setAlignment(Qt.AlignCenter)
                 snapshot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -739,16 +912,88 @@ class ViewGrid(QWidget):
 
     # ---------------------------------------------------------------- 布局
     @staticmethod
-    def _surface_rect(body: QRect) -> QRect:
+    def _surface_rect(body: QRect, inset: int = FOCUS_RING_WIDTH) -> QRect:
         """渲染面相对单元格内缩一圈：把单元格上的聚焦描边露出来。"""
-        if body.width() <= 2 * FOCUS_RING_WIDTH or body.height() <= 2 * FOCUS_RING_WIDTH:
+        if body.width() <= 2 * inset or body.height() <= 2 * inset:
             return QRect(body)
-        return body.adjusted(
-            FOCUS_RING_WIDTH, FOCUS_RING_WIDTH, -FOCUS_RING_WIDTH, -FOCUS_RING_WIDTH
+        return body.adjusted(inset, inset, -inset, -inset)
+
+    def _frame_for(self, surface) -> ViewFrameOverlay:
+        """原生渲染面的描边浮窗：每个渲染面一份，挂在渲染面上跟着它走。"""
+        key = id(surface)
+        frame = self._frames.get(key)
+        if frame is None:
+            frame = ViewFrameOverlay(
+                surface,
+                inset=NATIVE_SURFACE_INSET,
+                ring_width=FOCUS_RING_WIDTH,
+                radius=FOCUS_RING_RADIUS,
+            )
+            frame.destroyed.connect(
+                lambda *_args, key=key: self._frames.pop(key, None)
+            )
+            self._frames[key] = frame
+        return frame
+
+    def _sync_frames(self):
+        """原生渲染面的描边浮窗：按当前布局摆位、聚焦与显隐。
+
+        光栅渲染面（二维画布、空白页）不需要浮窗——它们的四角由各自的绘制
+        裁成圆角；只有原生窗口裁不出圆角，才要把描边画在它上面。
+        """
+        stage_live = (
+            not self.has_surfaces()
+            and self._stage is not None
+            and self._surfaces.get(self._active_id) is None
         )
+        placed = {}
+        if stage_live:
+            placed[id(self._stage)] = (self._stage, True)
+        for view_id in self.visible_view_ids():
+            surface = self._surfaces.get(view_id)
+            if surface is None or (stage_live and view_id == self._active_id):
+                continue
+            placed[id(surface)] = (surface, view_id == self._active_id)
+        native = {
+            key
+            for key, (surface, _focused) in placed.items()
+            if _has_native_window(surface)
+        }
+        for key, frame in list(self._frames.items()):
+            if key not in native:
+                frame.hide()
+        for key in native:
+            surface, focused = placed[key]
+            frame = self._frame_for(surface)
+            frame.set_focused(focused)
+            frame.sync()
+
+    def _hide_cells_outside(self, visible):
+        """把不在 ``visible`` 里的视图收起来：标题条、单元格、预览与渲染面。
+
+        放大模式只隐藏、不销毁、不换父控件：渲染面换父控件会让 VTK 的原生窗口重建。
+        """
+        for store in (self._headers, self._bodies, self._snapshots):
+            for view_id, widget in store.items():
+                if view_id not in visible:
+                    widget.hide()
+        # 渲染面按「有没有被可见视图引用」判断，不只看键：旧键万一还指着活动视图那一套，
+        # 按键隐藏会把正在显示的画布一起藏掉。
+        shown = {
+            id(self._surfaces[view_id])
+            for view_id in visible
+            if view_id in self._surfaces
+        }
+        for view_id, surface in self._surfaces.items():
+            if view_id not in visible and id(surface) not in shown:
+                surface.hide()
 
     def _relayout(self):
-        rows, cols = grid_shape(len(self._order))
+        if self._zoomed and not self.can_zoom():
+            # 视图关到只剩一个（或没有活动视图）：没有可恢复的多视图布局。
+            self._zoomed = False
+        visible = self.visible_view_ids()
+        rows, cols = grid_shape(len(visible))
         self._cell_rects = {}
         self._body_rects = {}
         if rows == 0 or cols == 0:
@@ -757,6 +1002,7 @@ class ViewGrid(QWidget):
             self._clear_placeholders()
             if self._stage is not None:
                 self._stage.hide()
+            self._hide_cells_outside(set())
             self.update()
             return
 
@@ -766,22 +1012,24 @@ class ViewGrid(QWidget):
         cell_width = max(1, (area.width() - CELL_GAP * (cols - 1)) // cols)
         cell_height = max(1, (area.height() - CELL_GAP * (rows - 1)) // rows)
 
-        for index, view_id in enumerate(self._order):
+        for index, view_id in enumerate(visible):
             row, column = divmod(index, cols)
             left = area.left() + column * (cell_width + CELL_GAP)
             top = area.top() + row * (cell_height + CELL_GAP)
             cell = QRect(left, top, cell_width, cell_height)
-            body_height = max(1, cell_height - HEADER_HEIGHT)
-            body = QRect(left, top + HEADER_HEIGHT, cell_width, body_height)
+            body = cell_body_rect(cell)
             self._cell_rects[view_id] = cell
             self._body_rects[view_id] = body
 
             header = self._headers.get(view_id)
             if header is not None:
                 header.setGeometry(QRect(cell.left(), cell.top(), cell.width(), HEADER_HEIGHT))
+                # 放大时收起的标题条 / 单元格在恢复多视图时要重新显示。
+                header.show()
             cell_body = self._bodies.get(view_id)
             if cell_body is not None:
                 cell_body.setGeometry(body)
+                cell_body.show()
             snapshot = self._snapshots.get(view_id)
             if snapshot is not None:
                 snapshot.setGeometry(QRect(0, 0, body.width(), body.height()))
@@ -789,28 +1037,33 @@ class ViewGrid(QWidget):
             if surface is not None:
                 if surface.parentWidget() is not self:
                     surface.setParent(self)
-                surface.setGeometry(self._surface_rect(body))
+                # 先显示再算内缩：原生窗口的判定看的是「有没有被显式隐藏」。
                 surface.show()
+                surface.setGeometry(self._surface_rect(body, surface_inset(surface)))
             self._apply_snapshot_label(view_id)
 
         # 空缺位：网格里还有没放视图的格子，给它们摆虚线占位框。
+        # 占位框只占画面区（整格去掉标题条）：虚线外轮廓与视图的聚焦描边等大。
         placeholder_rects: List[QRect] = []
-        for index in range(len(self._order), rows * cols):
+        for index in range(len(visible), rows * cols):
             row, column = divmod(index, cols)
             left = area.left() + column * (cell_width + CELL_GAP)
             top = area.top() + row * (cell_height + CELL_GAP)
-            placeholder_rects.append(QRect(left, top, cell_width, cell_height))
+            placeholder_rects.append(
+                cell_body_rect(QRect(left, top, cell_width, cell_height))
+            )
         self._sync_placeholders(placeholder_rects)
+        self._hide_cells_outside(set(visible))
 
         if self.has_surfaces():
             # 第二期：每个视图自己就是实时画面，没有需要收起 / 遮住的东西。
-            for view_id in self._order:
+            for view_id in visible:
                 self._apply_snapshot_label(view_id, show=False)
         elif self._pending:
             # 实时画布还画着上一个页面：先收起来，各格都显示自己的快照。
             if self._stage is not None:
                 self._stage.hide()
-            for view_id in self._order:
+            for view_id in visible:
                 self._apply_snapshot_label(view_id, show=True)
         elif not self.has_surfaces():
             if self._stage is not None:
@@ -818,15 +1071,18 @@ class ViewGrid(QWidget):
                 if active_body is None or active_body.isEmpty():
                     self._stage.hide()
                 else:
-                    self._stage.setGeometry(self._surface_rect(active_body))
                     self._stage.show()
+                    self._stage.setGeometry(
+                        self._surface_rect(active_body, surface_inset(self._stage))
+                    )
                     self._stage.raise_()
-            for view_id in self._order:
+            for view_id in visible:
                 self._apply_snapshot_label(view_id)
         for surface in self._surfaces.values():
             surface.raise_()
         for header in self._headers.values():
             header.raise_()
+        self._sync_frames()
         self.update()
 
     def resizeEvent(self, event):
@@ -843,6 +1099,8 @@ class ViewGrid(QWidget):
             placeholder.apply_theme()
         for body in self._bodies.values():
             body.update()
+        for frame in self._frames.values():
+            frame.apply_theme()
         self.update()
 
     def _pending_on_change(self, previous_active):
@@ -945,9 +1203,43 @@ class ViewGrid(QWidget):
             view_id = self._inactive_view_at(point)
             if view_id is None:
                 continue
+            action = self._resolve_inactive_press(view_id, point, event)
             self.view_clicked.emit(view_id)
+            self._run_inactive_press_action(action)
             return True
         return False
+
+    def set_inactive_press_handler(self, handler):
+        """注册未聚焦视图按下时的补充处理：``handler(view_id, point, event)``。
+
+        点在未聚焦视图的画面区本来会被整个吞掉（只聚焦）。宿主可以借此让某个控件
+        的这一次点击照常生效——例如缩略图的收起 / 展开按钮。处理在聚焦**之前**调用
+        （判断要用聚焦前的状态：聚焦会重绘、隐藏那个控件），要补做就返回一个无参
+        回调，网格在 ``view_clicked`` 之后调用它；返回 None 表示照常只聚焦。
+        ``point`` 是网格坐标；处理与回调里的异常都不影响聚焦。
+        """
+
+        self._inactive_press_handler = handler
+
+    def _resolve_inactive_press(self, view_id, point, event):
+        handler = self._inactive_press_handler
+        if handler is None:
+            return None
+        try:
+            return handler(view_id, QPoint(point), event)
+        except Exception as exc:
+            # 应用级过滤器里不能抛：PyQt5 会把未捕获的异常转成 qFatal 中止进程。
+            print(f"Inactive press handler failed: {type(exc).__name__}: {exc}")
+            return None
+
+    @staticmethod
+    def _run_inactive_press_action(action):
+        if action is None:
+            return
+        try:
+            action()
+        except Exception as exc:
+            print(f"Inactive press action failed: {type(exc).__name__}: {exc}")
 
     @staticmethod
     def _is_floating_event(watched) -> bool:

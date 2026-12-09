@@ -569,6 +569,38 @@ class CanvasToolOverlayTests(unittest.TestCase):
         overlay.set_focus_mode(False)
         self.assertFalse(overlay.focus_button.isChecked())
 
+    def test_focus_tooltip_describes_zoom_instead_of_hiding_sidebars(self):
+        _parent, overlay, _buttons = self.make_overlay()
+        self.assertIn("放大", overlay.focus_button.toolTip())
+        self.assertNotIn("侧栏", overlay.focus_button.toolTip())
+        overlay.set_focus_mode(True)
+        self.assertIn("恢复多视图", overlay.focus_button.toolTip())
+
+    def test_focus_tool_can_be_hidden_for_a_single_view(self):
+        parent, overlay, _buttons = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        self.assertFalse(overlay.focus_button.isHidden())
+        self.assertFalse(overlay._focus_separator.isHidden())
+
+        overlay.set_focus_available(False)
+
+        self.assertTrue(overlay.focus_button.isHidden())
+        self.assertTrue(overlay._focus_separator.isHidden())
+        # 收起后重新排布（含紧凑态）也不会把它放回来。
+        overlay.reposition()
+        self.assertTrue(overlay.focus_button.isHidden())
+        self.assertTrue(overlay._focus_separator.isHidden())
+        # 收起期间宿主同步放大状态：只改勾选，不改可见性。
+        overlay.set_focus_mode(True)
+        self.assertTrue(overlay.focus_button.isChecked())
+        self.assertTrue(overlay.focus_button.isHidden())
+
+        overlay.set_focus_available(True)
+
+        self.assertFalse(overlay.focus_button.isHidden())
+        self.assertFalse(overlay._focus_separator.isHidden())
+
 
 class CanvasToolOverlayFocusTests(unittest.TestCase):
     """每套工具条自建按钮、可拖动且不出所属视图、只在聚焦视图显示并淡入淡出、状态记忆。"""

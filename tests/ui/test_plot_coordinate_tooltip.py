@@ -1,6 +1,8 @@
+import math
 import unittest
 from unittest.mock import Mock
 
+import numpy as np
 from matplotlib.backend_bases import MouseEvent
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
@@ -117,6 +119,83 @@ class PlotCoordinateTooltipTests(unittest.TestCase):
 
         self.canvas.draw()
         self.assertIsNotNone(self.tooltip._background)
+
+    def _overflow_harness(self, width=300, height=220):
+        """多视图小格子量级：气泡必然画到坐标轴框外。"""
+        figure = Figure(figsize=(width / 100.0, height / 100.0), dpi=100)
+        canvas = FigureCanvasAgg(figure)
+        axes = figure.add_subplot(111)
+        image = axes.imshow(np.linspace(0.0, 1.0, 400).reshape(20, 20), aspect="auto")
+        figure.colorbar(image, ax=axes)
+        axes.set_xlabel("kx (1/A)")
+        axes.set_ylabel("E (eV)")
+        tooltip = PlotCoordinateTooltip(
+            canvas,
+            axes,
+            context_provider=lambda: {
+                "view": "2d",
+                "plot_axes": {"x_label": "kx (1/A)", "y_label": "E (eV)"},
+            },
+        )
+        canvas.draw()
+        return canvas, axes, tooltip
+
+    @staticmethod
+    def _move(canvas, axes, index):
+        bounds = axes.bbox
+        x = bounds.x0 + bounds.width * (0.5 + 0.48 * math.sin(index * 0.9))
+        y = bounds.y0 + bounds.height * (0.5 + 0.45 * math.cos(index * 0.7))
+        canvas.callbacks.process(
+            "motion_notify_event", MouseEvent("motion_notify_event", canvas, x, y)
+        )
+
+    def test_bubbles_painted_outside_the_axes_do_not_pile_up(self):
+        """快速来回移动后，缓冲里只能剩当前这一只气泡。
+
+        气泡不受坐标轴裁剪，局部重绘又只还原坐标轴框：画到框外的像素若不还原，
+        每个鼠标事件留一片，下一次整格重绘时就是一片叠在一起的旧提示。
+        """
+        canvas, axes, tooltip = self._overflow_harness()
+        for index in range(150):
+            self._move(canvas, axes, index)
+        after_burst = np.array(canvas.buffer_rgba()).copy()
+
+        canvas.draw()
+        self._move(canvas, axes, 149)
+        expected = np.array(canvas.buffer_rgba()).copy()
+
+        self.assertTrue(tooltip.annotation.get_visible())
+        np.testing.assert_array_equal(after_burst, expected)
+
+    def test_clear_drops_painted_pixels_even_when_the_bubble_is_hidden(self):
+        canvas, axes, tooltip = self._overflow_harness()
+        clean = np.array(canvas.buffer_rgba()).copy()
+
+        self._move(canvas, axes, 7)
+        tooltip.hide(redraw=False)
+        self.assertFalse(tooltip.annotation.get_visible())
+        self.assertTrue((np.array(canvas.buffer_rgba()) != clean).any())
+
+        tooltip.clear()
+
+        np.testing.assert_array_equal(np.array(canvas.buffer_rgba()), clean)
+
+    def test_bubble_painted_by_an_external_blitter_is_restored_on_the_next_pass(self):
+        """拖动裁剪框时由选框代画的气泡，下一次自己重绘时必须连轴外一起还原。"""
+        canvas, axes, tooltip = self._overflow_harness()
+        tooltip.external_blit_provider = lambda _event: True
+        self._move(canvas, axes, 3)
+        axes.draw_artist(tooltip.annotation)  # 选框只还原坐标轴框，替我们把气泡画上去
+        tooltip.external_blit_provider = None
+
+        self._move(canvas, axes, 4)
+        after = np.array(canvas.buffer_rgba()).copy()
+
+        canvas.draw()
+        self._move(canvas, axes, 4)
+        expected = np.array(canvas.buffer_rgba()).copy()
+
+        np.testing.assert_array_equal(after, expected)
 
 
 if __name__ == "__main__":

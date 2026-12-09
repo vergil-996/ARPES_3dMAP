@@ -529,10 +529,46 @@ def main():
     window.resize(1100, 720)
     QTest.qWait(300)
     capture("08-narrow-window")
-    window._set_canvas_focus_mode(True)
-    QTest.qWait(300)
-    capture("09-focus-canvas")
-    window._set_canvas_focus_mode(False)
+    # 专注画布：不再隐藏分析与页面侧栏；单一视图下整颗收起，多视图下放大当前视图。
+    ws = window.left_workspace
+    panel = ws.view_grid
+    overlay = window.canvas_tool_overlay
+    if len(ws.view_order) < 2:
+        record(
+            "单一视图下专注画布收起且侧栏保持可见",
+            overlay.focus_button.isHidden()
+            and window.right_panel.isVisible()
+            and ws.page_tree.isVisible(),
+        )
+        window._set_canvas_focus_mode(True)
+        QTest.qWait(300)
+        record("单一视图下不会进入放大", not panel.is_zoomed())
+        capture("09-focus-canvas")
+        window._set_canvas_focus_mode(False)
+    else:
+        record(
+            "多视图下专注画布可见且侧栏保持可见",
+            not overlay.focus_button.isHidden()
+            and window.right_panel.isVisible()
+            and ws.page_tree.isVisible(),
+        )
+        window._set_canvas_focus_mode(True)
+        QTest.qWait(300)
+        record(
+            "多视图下放大只摆活动视图",
+            panel.is_zoomed() and panel.visible_view_ids() == [ws.active_view_id],
+        )
+        record(
+            "放大不隐藏分析与页面侧栏",
+            window.right_panel.isVisible() and ws.page_tree.isVisible(),
+        )
+        capture("09-focus-canvas")
+        window._set_canvas_focus_mode(False)
+        QTest.qWait(300)
+        record(
+            "再点一次回到多视图",
+            not panel.is_zoomed() and panel.visible_view_ids() == list(ws.view_order),
+        )
     window.resize(1500, 920)
     QTest.qWait(300)
 
