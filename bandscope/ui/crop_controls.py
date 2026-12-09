@@ -1,7 +1,7 @@
 """Toolbar crop mode, per-page drafts and the draggable numeric range window."""
 from dataclasses import replace
 
-from PyQt5.QtCore import QObject, QPoint, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor, QPainter, QPen
 from PyQt5.QtWidgets import (
     QApplication,
@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
 
 import bandscope.ui.theme as theme
 from bandscope.core.crop_model import axis_labels, reorient_volume_selection, selection_for_context
+from bandscope.ui.floating_layer import defer, is_layer_event, is_layer_window, layer_blocked
 from bandscope.ui.numeric_wheel import enable_numeric_wheel
 
 
@@ -45,6 +46,11 @@ class CropPopup(QFrame):
         self.setCursor(Qt.ArrowCursor)
         self._drag_offset = None
         self._user_position = None
+        #: 用户或宿主想让它显示：有别的顶层窗口在前时先收起，宿主回到前台再原样显示。
+        self._desired_visible = False
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -155,9 +161,52 @@ class CropPopup(QFrame):
         y = max(area.top(), min(position.y(), area.bottom() - self.height() + 1))
         return QPoint(x, y)
 
+    # ------------------------------------------------------------------
+    # 让位：别的顶层窗口在前时不显示、不提层
+    # ------------------------------------------------------------------
+    def _layer_blocked(self):
+        parent = self.parentWidget()
+        return layer_blocked(parent.window() if parent is not None else None)
+
+    def hide(self):
+        # 显式收起：用户或宿主不要它显示了。
+        self._desired_visible = False
+        super().hide()
+
+    def eventFilter(self, watched, event):
+        try:
+            if (
+                watched is not self
+                and is_layer_event(watched, event)
+                and not is_layer_window(watched)
+            ):
+                defer(self, 0, self._sync_visibility)
+        except RuntimeError:
+            # 应用级过滤器：事件投递期间本浮窗可能已被销毁。
+            pass
+        return False
+
+    def _sync_visibility(self):
+        if not self._desired_visible:
+            return
+        if self._layer_blocked():
+            if self.isVisible():
+                # 只收窗口，不改「想显示」的状态。
+                super().hide()
+            return
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+
     def show_at(self, position):
         self.adjustSize()
         self.move(self._clamp_position(position))
+        self._desired_visible = True
+        if self._layer_blocked():
+            # 别的顶层窗口在前：浮窗不能压在它上面，先收起，宿主回到前台再原样显示。
+            if self.isVisible():
+                super().hide()
+            return
         self.show()
         self.raise_()
 

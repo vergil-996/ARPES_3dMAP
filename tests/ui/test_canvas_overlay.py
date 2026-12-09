@@ -938,6 +938,111 @@ class CanvasToolOverlayFocusTests(unittest.TestCase):
         self.assertEqual(overlay.user_position(), QPoint(120, 40))
         self.assertEqual(view_point(parent, overlay), QPoint(120, 40))
 
+    def test_remembered_position_scales_with_the_view_size(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_user_position(QPoint(400, 300))
+
+        parent.resize(1600, 1200)
+        QApplication.processEvents()
+
+        # 记忆是占视图宽高的比例：视图放大一倍，位置跟着放大一倍。
+        self.assertEqual(overlay.user_position(), QPoint(800, 600))
+        self.assertEqual(view_point(parent, overlay), QPoint(800, 600))
+        self.assertTrue(parent.rect().contains(view_rect(parent, overlay)))
+
+    def test_zoom_cycle_returns_to_the_remembered_relative_place(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        # 多视图态停在右缘附近：放大 → 缩小 → 再放大。
+        overlay.set_user_position(QPoint(700, 100))
+        parent.resize(1600, 600)
+        QApplication.processEvents()
+        self.assertEqual(overlay.user_position(), QPoint(1400, 100))
+
+        parent.resize(800, 600)
+        QApplication.processEvents()
+        self.assertTrue(parent.rect().contains(view_rect(parent, overlay)))
+
+        parent.resize(1600, 600)
+        QApplication.processEvents()
+        # 缩小被夹到边上不改记忆：再放大回到原来的相对位置，不再停在视图中间。
+        self.assertEqual(overlay.user_position(), QPoint(1400, 100))
+        self.assertEqual(view_point(parent, overlay), QPoint(1400, 100))
+
+    def test_dragged_position_scales_with_the_view_size(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        handle = overlay.drag_handle
+        center = QPoint(handle.width() // 2, handle.height() // 2)
+        start = handle.mapToGlobal(center)
+        self._send_mouse(handle, QEvent.MouseButtonPress, center, start)
+        self._send_mouse(
+            handle, QEvent.MouseMove, center, start + QPoint(-200, 100),
+            button=Qt.NoButton,
+        )
+        self._send_mouse(
+            handle, QEvent.MouseButtonRelease, center, start + QPoint(-200, 100),
+            button=Qt.LeftButton, buttons=Qt.NoButton,
+        )
+        dragged = overlay.user_position()
+        self.assertIsNotNone(dragged)
+
+        parent.resize(1600, 1200)
+        QApplication.processEvents()
+
+        self.assertEqual(
+            overlay.user_position(), QPoint(dragged.x() * 2, dragged.y() * 2)
+        )
+
+    def test_hidden_overlay_still_follows_the_view_size(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_user_position(QPoint(400, 300))
+        overlay.set_focused(False, animate=False)
+        self.assertFalse(overlay.isVisible())
+
+        parent.resize(1600, 1200)
+        QApplication.processEvents()
+
+        # 收起期间视图一样会缩放：记忆位置照样按新尺寸换算。
+        self.assertEqual(overlay.user_position(), QPoint(800, 600))
+
+    def test_captured_position_is_restored_by_ratio_after_the_view_resizes(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+        overlay.set_user_position(QPoint(700, 100))
+        state = overlay.capture_state()
+
+        parent.resize(1600, 1200)
+        QApplication.processEvents()
+        overlay.restore_state(state)
+
+        self.assertEqual(overlay.user_position(), QPoint(1400, 200))
+
+    def test_state_without_a_ratio_is_read_against_the_current_view(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.set_3d_active(True)
+        overlay.reposition()
+
+        overlay.restore_state({"position": QPoint(120, 40)})
+
+        self.assertEqual(overlay.user_position(), QPoint(120, 40))
+        parent.resize(1600, 1200)
+        QApplication.processEvents()
+        self.assertEqual(overlay.user_position(), QPoint(240, 80))
+
     def test_minimizing_the_host_window_hides_and_restores_the_overlay(self):
         parent, overlay = self.make_overlay()
         parent.show()
@@ -1016,6 +1121,104 @@ class CanvasToolOverlayFocusTests(unittest.TestCase):
         self.assertIs(observed["modal"], dialog)
         self.assertFalse(observed["visible"])
         self.assertTrue(overlay.isVisible())
+
+    @staticmethod
+    def _settle():
+        for _ in range(3):
+            QApplication.processEvents()
+
+    def test_non_modal_dialog_temporarily_hides_the_overlay_and_panels(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        overlay.set_selection_panel_visible(True)
+        overlay.rotation_button.click()
+        self.assertTrue(overlay.isVisible())
+        self.assertTrue(overlay.selection_panel.isVisible())
+        self.assertTrue(overlay.rotation_panel.isVisible())
+
+        dialog = QDialog(parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        self._settle()
+
+        # 非模态对话框在前：浮窗与次级面板都要让位，不能压在它上面接走点击。
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(overlay.selection_panel.isVisible())
+        self.assertFalse(overlay.rotation_panel.isVisible())
+        # 只是让位：聚焦状态与勾选不能被改掉。
+        self.assertTrue(overlay.is_focused())
+        self.assertTrue(overlay.selection_button.isChecked())
+
+        dialog.close()
+        self._settle()
+
+        self.assertTrue(overlay.isVisible())
+        self.assertTrue(overlay.selection_panel.isVisible())
+        self.assertTrue(overlay.rotation_panel.isVisible())
+
+    def test_restore_state_while_a_dialog_is_in_front_defers_panels(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        dialog = QDialog(parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        self._settle()
+
+        overlay.restore_state({"selection_panel": True, "rotation_panel": True})
+
+        self.assertFalse(overlay.selection_panel.isVisible())
+        self.assertFalse(overlay.rotation_panel.isVisible())
+        # 挂起期间存档仍要记下「宿主回到前台后会展开」。
+        state = overlay.capture_state()
+        self.assertTrue(state["selection_panel"])
+        self.assertTrue(state["rotation_panel"])
+
+        dialog.close()
+        self._settle()
+
+        self.assertTrue(overlay.selection_panel.isVisible())
+        self.assertTrue(overlay.rotation_panel.isVisible())
+
+    def test_focus_request_while_a_dialog_is_in_front_keeps_the_overlay_hidden(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        dialog = QDialog(parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        self._settle()
+
+        overlay.set_focused(True)
+        self.assertFalse(overlay.isVisible())
+        overlay.reposition()
+        self.assertFalse(overlay.isVisible())
+
+        dialog.close()
+        self._settle()
+
+        self.assertTrue(overlay.isVisible())
+
+    def test_half_typed_rotation_angle_is_not_committed_when_a_dialog_opens(self):
+        parent, overlay = self.make_overlay()
+        parent.show()
+        overlay.reposition()
+        overlay.rotation_button.click()
+        commits = []
+        overlay.rotation_committed.connect(commits.append)
+        overlay.edit_rotation.lineEdit().setText("12.5")
+        self.assertTrue(overlay.rotation_panel.isVisible())
+
+        dialog = QDialog(parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        self._settle()
+
+        # 打开对话框只是让位，不能替用户提交输入框里没写完的角度。
+        self.assertFalse(overlay.rotation_panel.isVisible())
+        self.assertEqual(commits, [])
+        self.assertFalse(overlay.rotation_panel._editor_dirty)
 
 
 if __name__ == "__main__":

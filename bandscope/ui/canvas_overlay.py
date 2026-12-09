@@ -9,7 +9,6 @@ from PyQt5.QtCore import (
     QSize,
     Qt,
     QSignalBlocker,
-    QTimer,
     pyqtSignal,
 )
 from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QPen
@@ -21,6 +20,13 @@ from PyQt5.QtWidgets import (
 )
 
 from bandscope.ui import theme
+from bandscope.ui.floating_layer import (
+    defer,
+    foreign_windows,
+    is_layer_event,
+    is_layer_window,
+    layer_blocked,
+)
 from bandscope.ui.fluent_icon import FluentIconEngine
 from bandscope.ui.rotation_dial import RotationDialPanel
 from bandscope.ui.ui_controls import ActionButton
@@ -182,6 +188,9 @@ class CanvasToolOverlay(QFrame):
         self._separators = []
         # 位置记忆（会话内、按视图）与聚焦状态。
         self._user_position = None
+        #: 记忆位置占所属视图宽高的比例：视图尺寸变了（放大 / 缩小 / 窗口缩放）
+        #: 按它换算落点，位置本身只记当前视图里的像素。
+        self._user_ratio = None
         self._drag_offset = None
         self._focused = True
         self._fade_animation = None
@@ -345,7 +354,7 @@ class CanvasToolOverlay(QFrame):
         if app is not None:
             app.installEventFilter(self)
         # 浮窗默认不显示：所属视图已经可见时（复用池里接手的渲染面）下一拍补一次同步。
-        QTimer.singleShot(0, self._sync_visibility)
+        defer(self, 0, self._sync_visibility)
 
     def install_path_button(self, button):
         self.path_button = button
@@ -379,11 +388,16 @@ class CanvasToolOverlay(QFrame):
 
     def _set_selection_panel_visible(self, visible):
         if visible:
+            if self._layer_blocked():
+                self._defer_panels(selection=True)
+                return
             self._position_selection_panel()
             self.selection_panel.show()
             self.selection_panel.raise_()
-        else:
-            self.selection_panel.hide()
+            return
+        self.selection_panel.hide()
+        if self._host_suspended:
+            self._suspended_panels = (False, self._suspended_panels[1])
 
     @staticmethod
     def _global_rect(widget):
@@ -497,12 +511,17 @@ class CanvasToolOverlay(QFrame):
 
     def show_rotation_panel(self):
         self._suppress_rotation_click = False
+        if self._layer_blocked():
+            self._defer_panels(rotation=True)
+            return
         self._position_rotation_panel()
         self.rotation_panel.show()
         self.rotation_panel.raise_()
         self._sync_rotation_button()
 
     def close_rotation_panel(self, *, commit=True):
+        if self._host_suspended:
+            self._suspended_panels = (self._suspended_panels[0], False)
         if not self.rotation_panel.isVisible():
             self._sync_rotation_button()
             return
@@ -536,7 +555,7 @@ class CanvasToolOverlay(QFrame):
         if parent is None or self._drag_offset is None:
             return
         target = parent.mapFromGlobal(QPoint(global_pos) - self._drag_offset)
-        self._user_position = self._clamp_position(target)
+        self._remember_position(self._clamp_position(target), parent)
         self.move(parent.mapToGlobal(self._user_position))
         self._reposition_panels()
 
@@ -565,6 +584,9 @@ class CanvasToolOverlay(QFrame):
         return previous != size
 
     def _reposition_panels(self):
+        if self._layer_blocked():
+            self._suspend()
+            return
         if self.selection_panel.isVisible():
             self._position_selection_panel()
             self.selection_panel.raise_()
@@ -593,16 +615,62 @@ class CanvasToolOverlay(QFrame):
         super().mouseReleaseEvent(event)
 
     # ---------------------------------------------------------------- 位置记忆
+    @staticmethod
+    def _ratio_of(point, parent):
+        """落点占所属视图宽高的比例；视图尺寸不可用时不记比例（按绝对像素处理）。"""
+        if parent is None or parent.width() <= 1 or parent.height() <= 1:
+            return None
+        return (point.x() / parent.width(), point.y() / parent.height())
+
+    @staticmethod
+    def _valid_ratio(ratio):
+        """存档里的比例是否可用：两个有限数。"""
+        try:
+            return (
+                ratio is not None
+                and len(ratio) == 2
+                and all(isinstance(value, (int, float)) for value in ratio)
+            )
+        except TypeError:
+            return False
+
+    def _remember_position(self, point, parent):
+        """记下工具条的落点：当前视图里的像素位置 + 它占视图宽高的比例。"""
+        self._user_position = QPoint(point)
+        self._user_ratio = self._ratio_of(self._user_position, parent)
+
+    def _rescaled_user_position(self, parent):
+        """按所属视图的当前尺寸换算记忆位置，再夹进视图里。
+
+        记忆是比例：视图放大 / 缩小后按比例换算，夹紧只影响这一次的落点，不改记忆，
+        所以缩小时被夹到边上、再放大时仍回到原来的相对位置。
+        """
+        if self._user_position is None:
+            return None
+        ratio = self._user_ratio
+        if ratio is None or parent.width() <= 1 or parent.height() <= 1:
+            return self._clamp_position(self._user_position)
+        return self._clamp_position(
+            QPoint(
+                int(round(ratio[0] * parent.width())),
+                int(round(ratio[1] * parent.height())),
+            )
+        )
+
     def set_user_position(self, point):
-        self._user_position = None if point is None else QPoint(point)
-        if self._user_position is not None:
-            self.reposition()
+        if point is None:
+            self._user_position = None
+            self._user_ratio = None
+            return
+        self._remember_position(QPoint(point), self.parentWidget())
+        self.reposition()
 
     def user_position(self):
         return QPoint(self._user_position) if self._user_position is not None else None
 
     def clear_user_position(self):
         self._user_position = None
+        self._user_ratio = None
         self.reposition()
 
     # ---------------------------------------------------------------- 聚焦显隐
@@ -619,16 +687,22 @@ class CanvasToolOverlay(QFrame):
         self._focused = focused
         if focused:
             self._stop_fade()
-            self._suspended_panels = (False, False)
             if self._can_show():
+                self._host_suspended = False
+                self._suspended_panels = (False, False)
                 if not self.isVisible():
                     self.show()
                 self.reposition()
                 self._fade_to(1.0, animate=animate, hide_after=False)
             else:
-                # 所属视图 / 宿主窗口此刻不可见（或有模态对话框）：只记状态，
+                # 所属视图 / 宿主窗口此刻不可见，或有别的顶层窗口在前：只记状态，
                 # 不让浮窗凭空飘在屏幕上；稍后再按当时的状态同步一次。
                 self.setWindowOpacity(1.0)
+                if self._layer_blocked():
+                    # 别的顶层窗口在前：立即收起，不能等下一拍。
+                    self._suspend()
+                else:
+                    self._suspended_panels = (False, False)
                 self._schedule_visibility_sync()
             return
         blocker = QSignalBlocker(self.selection_button)
@@ -639,18 +713,31 @@ class CanvasToolOverlay(QFrame):
         self._fade_to(0.0, animate=animate, hide_after=True)
         self._schedule_hide_guard()
 
+    def _host_window(self):
+        """浮窗所属的宿主顶层窗口（主窗口，或它自己的对话框）。"""
+        parent = self.parentWidget()
+        return parent.window() if parent is not None else None
+
+    def _layer_blocked(self):
+        """别的顶层窗口（对话框）此刻是否在前：浮窗与面板必须让位。"""
+        return layer_blocked(self._host_window())
+
     def _can_show(self):
-        """浮窗此刻能不能显示：所属视图、宿主顶层窗口与模态对话框三重护栏。"""
+        """浮窗此刻能不能显示：所属视图、宿主顶层窗口、模态对话框与其它顶层窗口。"""
         parent = self.parentWidget()
         if parent is None or not parent.isVisible():
             return False
         window = parent.window()
         if window is None or not window.isVisible() or window.isMinimized():
             return False
-        modal = QApplication.activeModalWidget()
-        # 弹出菜单（Qt.Popup）也会进模态列表：右键菜单开着时工具条必须留在原处，
-        # 菜单自己压在它上面，不能因此把工具条收起来。
-        return modal is None or modal.windowType() == Qt.Popup
+        # 模态对话框与宿主名下可见的其它顶层窗口都会压在浮窗上面：必须让位。
+        # 弹出菜单（Qt.Popup）不算：右键菜单开着时工具条必须留在原处。
+        return not layer_blocked(window)
+
+    def raise_if_clear(self):
+        """只在浮窗此刻能显示时把它提到最前：有别的顶层窗口在前时不让位。"""
+        if self._can_show():
+            self.raise_()
 
     def _fade_to(self, opacity, *, animate=True, hide_after=False):
         self._stop_fade()
@@ -717,7 +804,7 @@ class CanvasToolOverlay(QFrame):
         if parent is None or not self.isVisible():
             return
         if self._user_position is not None:
-            self._user_position = self._clamp_position(self._user_position)
+            self._user_position = self._rescaled_user_position(parent)
             local = self._user_position
         else:
             local = self._default_local_position(parent)
@@ -745,14 +832,12 @@ class CanvasToolOverlay(QFrame):
         模态对话框关闭、视图挂回网格这类变化不一定再发一次事件；这里补两次
         复查，避免「该显示却一直没显示」。
         """
-        QTimer.singleShot(0, self._sync_visibility)
-        QTimer.singleShot(250, self._sync_visibility)
+        defer(self, 0, self._sync_visibility)
+        defer(self, 250, self._sync_visibility)
 
     def _schedule_hide_guard(self):
         """淡出动画靠事件循环推进；窗口被遮挡时定时器会被节流，这里补一个兜底。"""
-        QTimer.singleShot(
-            self.FADE_DURATION_MS + 150, self._hide_if_still_blurred
-        )
+        defer(self, self.FADE_DURATION_MS + 150, self._hide_if_still_blurred)
 
     def _hide_if_still_blurred(self):
         if self._focused or not self.isVisible():
@@ -761,7 +846,7 @@ class CanvasToolOverlay(QFrame):
         self._hide_quietly()
 
     def _suspend(self):
-        """暂时收起浮窗与次级面板（宿主最小化、视图隐藏、模态对话框打开）。"""
+        """暂时收起浮窗与次级面板（宿主最小化、视图隐藏、对话框在前）。"""
         self._stop_fade()
         if not self._host_suspended:
             self._host_suspended = True
@@ -772,7 +857,26 @@ class CanvasToolOverlay(QFrame):
         if self.isVisible():
             self._hide_quietly()
         self.selection_panel.hide()
-        self.rotation_panel.hide()
+        if foreign_windows(self._host_window()):
+            # 非模态对话框在前：只收起旋钮，不提交输入框里没写完的角度。
+            self.rotation_panel.dismiss()
+        else:
+            self.rotation_panel.hide()
+
+    def _defer_panels(self, *, selection=None, rotation=None):
+        """此刻不能让位展开面板：记下想展开的面板，等宿主回到前台再展开。"""
+        if not self._host_suspended:
+            self._host_suspended = True
+            self._suspended_panels = (
+                self.selection_panel.isVisible(),
+                self.rotation_panel.isVisible(),
+            )
+        current_selection, current_rotation = self._suspended_panels
+        self._suspended_panels = (
+            current_selection if selection is None else bool(selection),
+            current_rotation if rotation is None else bool(rotation),
+        )
+        self._suspend()
 
     def _resume(self):
         """宿主恢复可见且视图聚焦：浮窗贴回视图，之前展开的次级面板原样重开。"""
@@ -814,6 +918,8 @@ class CanvasToolOverlay(QFrame):
         """失焦前记住：位置、每个按钮的勾选与可用状态、两个浮层是否展开。"""
         return {
             "position": self.user_position(),
+            # 位置占视图宽高的比例：视图尺寸变了（放大 / 缩小）时按它换算，不按旧像素。
+            "position_ratio": self._user_ratio,
             "buttons": {
                 name: {
                     "checked": bool(button.isChecked()),
@@ -821,8 +927,15 @@ class CanvasToolOverlay(QFrame):
                 }
                 for name, button in self._state_buttons().items()
             },
-            "selection_panel": bool(self.selection_panel.isVisible()),
-            "rotation_panel": bool(self.rotation_panel.isVisible()),
+            # 挂起期间面板是收着的：按「宿主回到前台后会展开」的状态记。
+            "selection_panel": bool(
+                self.selection_panel.isVisible()
+                or (self._host_suspended and self._suspended_panels[0])
+            ),
+            "rotation_panel": bool(
+                self.rotation_panel.isVisible()
+                or (self._host_suspended and self._suspended_panels[1])
+            ),
         }
 
     def restore_state(self, state, *, reopen_panels=True):
@@ -833,7 +946,15 @@ class CanvasToolOverlay(QFrame):
         """
         state = state or {}
         position = state.get("position")
-        self._user_position = QPoint(position) if position is not None else None
+        if position is None:
+            self._user_position = None
+            self._user_ratio = None
+        else:
+            # 没有比例的旧存档按当前视图尺寸记：位置先按当前视图解释，之后再随尺寸换算。
+            self._remember_position(QPoint(position), self.parentWidget())
+            saved_ratio = state.get("position_ratio")
+            if self._valid_ratio(saved_ratio):
+                self._user_ratio = (float(saved_ratio[0]), float(saved_ratio[1]))
         saved = state.get("buttons") or {}
         buttons = self._state_buttons()
         blockers = []
@@ -883,12 +1004,12 @@ class CanvasToolOverlay(QFrame):
     def _event_filter(self, watched, event):
         event_type = event.type()
         if event_type == QEvent.Show and watched.objectName() == "crop_popup":
-            QTimer.singleShot(0, self.reposition)
+            defer(self, 0, self.reposition)
             return super().eventFilter(watched, event)
         if watched is self:
             if event_type == QEvent.ParentChange:
                 # 换父控件后宿主顶层窗口可能变了：下一拍按新的层级重新同步显隐。
-                QTimer.singleShot(0, self._sync_visibility)
+                defer(self, 0, self._sync_visibility)
             return super().eventFilter(watched, event)
         parent = self.parentWidget()
         if watched is parent:
@@ -915,12 +1036,15 @@ class CanvasToolOverlay(QFrame):
                 self._sync_visibility()
                 return False
         if (
+            is_layer_event(watched, event) and not is_layer_window(watched)
+        ) or (
             event_type in (QEvent.Show, QEvent.Hide)
             and isinstance(watched, QWidget)
             and watched.isModal()
         ):
-            # 模态对话框开关：Qt.Tool 浮窗在 Windows 上会压在它上面，先收起。
-            QTimer.singleShot(0, self._sync_visibility)
+            # 顶层窗口开关或激活（含模态与非模态对话框）：Qt.Tool 浮窗在 Windows 上会压在
+            # 它上面，下一拍按最新层级重新同步——有对话框在前就收起。
+            defer(self, 0, self._sync_visibility)
         return super().eventFilter(watched, event)
 
     def _on_rotation_angle_presented(self, angle):
@@ -1051,7 +1175,7 @@ class CanvasToolOverlay(QFrame):
         if not self._relayout_guard_armed:
             self._relayout_guard_armed = True
             # 窗口被遮挡时动画会被节流：补一个兜底，别让攒下的重排一直挂着。
-            QTimer.singleShot(self.FADE_DURATION_MS + 150, self._flush_pending_relayout)
+            defer(self, self.FADE_DURATION_MS + 150, self._flush_pending_relayout)
         return True
 
     def _flush_pending_relayout(self):
@@ -1172,11 +1296,16 @@ class CanvasToolOverlay(QFrame):
         self.resize(target)
 
     def _place(self, parent):
-        # 位置记忆仍是「相对所属视图」的逻辑坐标，只在最终落位时换成全局坐标。
+        # 位置记忆是「相对所属视图」的比例：先按当前视图尺寸换算成视图内坐标，
+        # 再在最终落位时换成全局坐标。
         if self._user_position is not None:
-            self._user_position = self._clamp_position(self._user_position)
+            self._user_position = self._rescaled_user_position(parent)
             self.move(parent.mapToGlobal(self._user_position))
         else:
             self.move(parent.mapToGlobal(self._default_local_position(parent)))
+        if self._layer_blocked():
+            # 别的顶层窗口在前：浮窗不能压在它上面，先收起。
+            self._suspend()
+            return
         self.raise_()
         self._reposition_panels()

@@ -11,11 +11,12 @@
 除那一圈描边外保持逐像素透明。它跟着所属渲染面与宿主窗口移动 / 缩放 / 显隐，
 模态对话框打开时收起（``Qt.Tool`` 浮窗在 Windows 上会压在它上面）。
 """
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt
 from PyQt5.QtGui import QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QApplication, QWidget
 
 import bandscope.ui.theme as theme
+from bandscope.ui.floating_layer import defer, is_layer_event, is_layer_window, layer_blocked
 
 __all__ = ["ViewFrameOverlay"]
 
@@ -80,9 +81,9 @@ class ViewFrameOverlay(QWidget):
         window = parent.window()
         if window is None or not window.isVisible() or window.isMinimized():
             return False
-        modal = QApplication.activeModalWidget()
-        # 弹出菜单（Qt.Popup）也进模态列表：右键菜单开着时描边必须留在原处。
-        return modal is None or modal.windowType() == Qt.Popup
+        # 模态对话框与宿主名下可见的其它顶层窗口都会压在描边上面：必须让位。
+        # 弹出菜单（Qt.Popup）不算：右键菜单开着时描边必须留在原处。
+        return not layer_blocked(window)
 
     def sync(self):
         """按所属渲染面的当前位置与宿主状态摆位 / 显隐。"""
@@ -121,7 +122,7 @@ class ViewFrameOverlay(QWidget):
         if watched is self:
             if event_type == QEvent.ParentChange:
                 # 换父控件后所属渲染面可能变了：下一拍按新的位置重新同步。
-                QTimer.singleShot(0, self.sync)
+                defer(self, 0, self.sync)
             return False
         if watched is parent:
             if event_type in (QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
@@ -142,12 +143,14 @@ class ViewFrameOverlay(QWidget):
                     self.sync()
                     return False
         if (
+            is_layer_event(watched, event) and not is_layer_window(watched)
+        ) or (
             event_type in (QEvent.Show, QEvent.Hide)
             and isinstance(watched, QWidget)
             and watched.isModal()
         ):
-            # 模态对话框开关：Qt.Tool 浮窗在 Windows 上会压在它上面，先收起。
-            QTimer.singleShot(0, self.sync)
+            # 顶层窗口开关或激活（含模态与非模态对话框）：下一拍按最新层级重新同步。
+            defer(self, 0, self.sync)
         return False
 
     # ------------------------------------------------------------------ 绘制

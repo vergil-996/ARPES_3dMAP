@@ -19,7 +19,7 @@ from PyQt5.QtGui import (
     QPixmap,
     QWheelEvent,
 )
-from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QStackedWidget, QWidget
 
 from bandscope.ui import theme, view_grid
 from tests.support.pixels import render_unit_image
@@ -324,7 +324,7 @@ class ViewGridInteractionTests(_GridFixture):
         tool.show()
         QApplication.processEvents()
 
-        self.assertTrue(ViewGrid._is_floating_event(tool))
+        self.assertTrue(self.grid._is_floating_event(tool))
         center = tool.rect().center()
         tool_event = QMouseEvent(
             QMouseEvent.MouseButtonPress,
@@ -337,6 +337,30 @@ class ViewGridInteractionTests(_GridFixture):
         # 工具浮窗压在非活动视图上方：点它不能被网格当成「点了下面的视图」吞掉。
         self.assertFalse(self.grid._intercept_pointer(tool, tool_event))
         self.assertEqual(self.clicked, [])
+
+        # 其它顶层窗口（Qt.Window 型呼出窗口）同样放行：不按窗口类型枚举。
+        for popup in (
+            QWidget(None),
+            QDialog(None, Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowTitleHint),
+        ):
+            with self.subTest(popup=type(popup).__name__):
+                self.addCleanup(popup.deleteLater)
+                popup.setGeometry(QRect(self.grid.mapToGlobal(body.topLeft()), QSize(60, 40)))
+                popup.show()
+                QApplication.processEvents()
+                self.assertTrue(self.grid._is_floating_event(popup))
+                popup_center = popup.rect().center()
+                popup_event = QMouseEvent(
+                    QMouseEvent.MouseButtonPress,
+                    popup_center,
+                    popup.mapToGlobal(popup_center),
+                    Qt.LeftButton,
+                    Qt.LeftButton,
+                    Qt.NoModifier,
+                )
+                self.assertFalse(self.grid._intercept_pointer(popup, popup_event))
+                self.assertEqual(self.clicked, [])
+                popup.hide()
 
         # 对照：普通子控件落在非活动视图上仍然会激活那个视图。
         plain = QWidget(self.grid)
@@ -856,6 +880,27 @@ class ViewRoundedCornerTests(_GridFixture):
         self.assertTrue(frame.testAttribute(Qt.WA_ShowWithoutActivating))
         self.assertTrue(frame.testAttribute(Qt.WA_TransparentForMouseEvents))
         self.assertEqual(frame.focusPolicy(), Qt.NoFocus)
+
+    def test_frame_yields_to_a_host_owned_dialog(self):
+        self.grid.set_views(entries(1), "v1")
+        native = self._native_surface()
+        self.grid.attach_surface("v1", native)
+        QApplication.processEvents()
+        frame = self.grid._frames[id(native)]
+        self.assertTrue(frame.isVisible())
+
+        dialog = QDialog(self.grid)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        for _ in range(3):
+            QApplication.processEvents()
+        # 非模态对话框在前：描边浮窗也要让位，不能画在它上面。
+        self.assertFalse(frame.isVisible())
+
+        dialog.close()
+        for _ in range(3):
+            QApplication.processEvents()
+        self.assertTrue(frame.isVisible())
 
     def test_frame_paints_the_ring_above_the_canvas(self):
         self.grid.set_views(entries(2), "v1")

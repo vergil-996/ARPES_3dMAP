@@ -10,7 +10,7 @@ import numpy as np
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QContextMenuEvent, QKeyEvent, QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QLineEdit, QPushButton, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QLineEdit, QPushButton, QWidget
 
 from bandscope.ui.crop_controls import CropController
 from bandscope.app.crop_integration import CropInteractionMixin
@@ -254,6 +254,24 @@ class CropControlTests(unittest.TestCase):
         QTest.keyClick(popup.edits[0], Qt.Key_Escape)
         self.assertFalse(popup.isVisible())
         self.assertEqual(self.controller.selection, selection)
+
+    def test_popup_yields_to_a_host_owned_dialog_and_comes_back(self):
+        popup = self.controller.popup
+        popup.show_at(QPoint(10, 10))
+        self.assertTrue(popup.isVisible())
+
+        dialog = QDialog(self.parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        for _ in range(3):
+            QApplication.processEvents()
+        # 非模态对话框在前：范围浮窗不能让位压到它上面。
+        self.assertFalse(popup.isVisible())
+
+        dialog.close()
+        for _ in range(3):
+            QApplication.processEvents()
+        self.assertTrue(popup.isVisible())
 
     def test_canvas_bar_state_has_no_legacy_crop_widgets_or_serialized_mode(self):
         bar = TimelineBar()

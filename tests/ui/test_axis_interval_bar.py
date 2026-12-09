@@ -9,7 +9,7 @@ import numpy as np
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QColor, QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QDialog
 
 from bandscope.app.qt_bootstrap import configure_qt_plugin_path
 from bandscope.core.axis_interval import (
@@ -90,6 +90,21 @@ class DualIntervalMouseTests(unittest.TestCase):
         self._drag(self._point("low"), self._point(x=self.slider._x_for(11.0)))
         self.assertEqual(self.controller.interval.low, 10.0)
         self.assertEqual(len(self.commits), 1)
+
+    def test_coordinate_popup_does_not_show_above_a_dialog_in_front(self):
+        self._bind_fourth_axis([0.0, 10.0, 30.0])
+        popup = self.slider.coordinate_popup
+        dialog = QDialog(self.control)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+
+        self._hover(self._point("low"))
+        self.assertFalse(popup.isVisible())
+
+        dialog.close()
+        self._hover(self._point(x=self.slider.width() - 2))
+        self._hover(self._point("low"))
+        self.assertTrue(popup.isVisible())
 
     def test_fourth_axis_auto_thirty_samples_allows_fractional_endpoint(self):
         self._bind_fourth_axis(np.arange(30, dtype=float))

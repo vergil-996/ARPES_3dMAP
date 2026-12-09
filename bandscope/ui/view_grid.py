@@ -1241,19 +1241,18 @@ class ViewGrid(QWidget):
         except Exception as exc:
             print(f"Inactive press action failed: {type(exc).__name__}: {exc}")
 
-    @staticmethod
-    def _is_floating_event(watched) -> bool:
-        """事件是否来自压在网格上方的浮层（菜单、提示、对话框）。
+    def _is_floating_event(self, watched) -> bool:
+        """事件是否来自网格所在顶层窗口之外的窗口。
 
-        这类窗口可能正好盖在网格上，不能因为落点重合就吞掉它的点击。
+        菜单、提示、对话框、工具浮窗与其它顶层窗口都可能正好盖在网格上，不能因为落点
+        重合就吞掉它们的点击——按「是不是本网格自己的窗口」判断，而不是按窗口类型枚举。
         """
         if not isinstance(watched, QWidget):
             return False
         window = watched.window()
         if window is None:
             return False
-        # Qt.Tool：悬浮工具条、框选次级栏、Z 旋钮与裁剪范围浮窗都是顶层工具窗口。
-        return window.windowType() in (Qt.Popup, Qt.ToolTip, Qt.Dialog, Qt.Tool)
+        return window is not self.window()
     # ---------------------------------------------------------------- 拖放
     def eventFilter(self, watched, event):
         try:

@@ -469,6 +469,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             QEvent.MouseButtonRelease, QEvent.ContextMenu,
         ):
             return False
+        # 应用级过滤器会看到所有窗口的事件：只处理主窗口自己的控件，
+        # 呼出窗口（对话框、工具浮窗）里的按键与点击不能被宿主抢走。
+        if not self._is_own_window_event(watched):
+            return False
         path_controller = self._path_slices()
         if event_type == QEvent.KeyPress and path_controller is not None and path_controller.handle_key_event(event):
             return True
@@ -500,6 +504,17 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             and QApplication.activeWindow() is self
             and QApplication.activeModalWidget() is None
         )
+
+    def _is_own_window_event(self, watched):
+        """事件是否来自主窗口自己的控件：对话框与工具浮窗里的事件不算。"""
+        if not isinstance(watched, QWidget):
+            return False
+        try:
+            host = self.window()
+        except RuntimeError:
+            # 用 __new__ 造的替身没有 QWidget 部分：按宿主就是自己判断。
+            host = self
+        return watched.window() is host
 
     @staticmethod
     def _number_shortcut_index(event):

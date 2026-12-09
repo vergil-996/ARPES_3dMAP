@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 from bandscope.ui import theme
+from bandscope.ui.floating_layer import layer_blocked
 from bandscope.ui.groove_painting import paint_groove
 from bandscope.ui.relief_painting import paint_raised_path
 
@@ -130,6 +131,10 @@ class CoordinatePopup(QFrame):
                 anchor.setY(global_center.y() + 24)
         self.move(anchor)
         self._hide_timer.stop()
+        if layer_blocked(slider.window()):
+            # 别的顶层窗口在前：坐标浮窗不能压在它上面。
+            self.hide()
+            return
         self.show()
         self.raise_()
 

@@ -202,8 +202,10 @@ class ViewSurfaces:
         if not self.focused or overlay is None:
             return
         try:
-            # 聚焦视图的工具条（顶层浮窗）提到最前，盖过其它工具窗口。
-            overlay.raise_()
+            # 聚焦视图的工具条（顶层浮窗）提到最前，盖过其它工具窗口；
+            # 有别的顶层窗口在前时不让位。
+            raise_clear = getattr(overlay, "raise_if_clear", None)
+            (raise_clear or overlay.raise_)()
         except Exception:
             # 只是层级：提不上去不能影响视图切换。
             pass
