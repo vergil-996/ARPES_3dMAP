@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Tuple
 
 import numpy as np
 
@@ -108,6 +108,45 @@ LANDING_SPAN = 0.34
 #: 落位顺序的空间连贯度：低频随机场的粗网格每轴格数。格数越少，相邻体素越可能
 #: 一起落位；太大则落位顺序接近随机，体素会一块亮一块暗。
 LANDING_GRID = 8
+
+# ---------------------------------------------------------------------------
+# 双视图定向迁移：沿宿主给出的流向流出 / 涌入
+# ---------------------------------------------------------------------------
+
+#: 迁移流出：出发延迟上限（占本侧阶段的比例）；越靠近目标视图边界越先出发。
+MIGRATE_OUT_MAX_DELAY = 0.30
+
+#: 迁移流出：沿流向外拉的速度曲线指数（>1 表示由慢到快加速离开）。
+MIGRATE_OUT_ACCEL = 1.7
+
+#: 迁移流出：开始与结束淡出的局部进度；离开边界后快速淡出、不拖尾。
+MIGRATE_OUT_FADE_START = 0.55
+MIGRATE_OUT_FADE_END = 0.90
+
+#: 迁移流入：出发延迟上限、落位窗口（占本侧阶段的比例）。
+MIGRATE_IN_MAX_DELAY = 0.15
+MIGRATE_IN_LANDING_START = 0.35
+MIGRATE_IN_LANDING_END = 0.90
+
+#: 迁移落位顺序里沿流向投影与低频空间噪声的权重（和为 1）：最先到达侧略早落位，
+#: 相邻体素因为共用低频场而空间连贯。
+MIGRATE_IN_FLOW_WEIGHT = 0.65
+
+#: 迁移横向流束：横向偏移相对散开半径的比例。流出用 sin(π·u) 包络，
+#: 起始严格在原位、中段略微展开、离开前收束回流向轴线。
+MIGRATE_LATERAL = 0.20
+
+#: 迁移用的旋进倍率：定向流只保留轻微的一点螺旋。
+MIGRATE_SWIRL_SCALE = 0.35
+
+#: 宿主没有给出 flow_distance 时的兜底距离（相对数据体半对角线）。
+DEFAULT_FLOW_DISTANCE_FACTOR = 2.2
+
+#: 迁移的随机种子偏移：与入场 / 退场用同一组参数时布局不同。
+MIGRATE_SEED_OFFSET = 211
+
+#: 宿主没有给出可用 flow_direction 时的默认流向。
+DEFAULT_FLOW_DIRECTION = (1.0, 0.0, 0.0)
 
 
 def _finite(value, fallback: float) -> float:
@@ -237,13 +276,22 @@ def _rotate_about_axes(vectors: np.ndarray, axes: np.ndarray, angles: np.ndarray
     return out
 
 
-def _landing_progress(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.ndarray:
-    """每个粒子的落位进度：在揭示窗口里大致均匀，并且空间上连贯。
+def _uniform_rank(values) -> np.ndarray:
+    """把一组数值拉成 [0, 1] 的均匀名次；相邻且相近的值保持相近。"""
+    array = np.asarray(values, dtype=np.float64).reshape(-1)
+    count = int(array.size)
+    rank = np.empty(count, dtype=np.float64)
+    if count == 0:
+        return rank
+    if count == 1:
+        rank[0] = 0.0
+        return rank
+    rank[np.argsort(array, kind="stable")] = np.linspace(0.0, 1.0, count)
+    return rank
 
-    落位顺序取自一张低频随机场（粗网格随机数做三线性插值）：相邻体素的落位时间
-    接近，真实体素是一片一片点亮的；再按名次把落位时间拉成均匀分布，避免集中到
-    后段——那样揭示会跑在落位前面。
-    """
+
+def _spatial_noise(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.ndarray:
+    """低频随机场（粗网格随机数做三线性插值）：相邻体素的取值接近。"""
     count = int(targets.shape[0])
     origin = np.asarray(source.origin, dtype=np.float64)
     extent = np.maximum(np.asarray(source.extent, dtype=np.float64), 1e-6)
@@ -262,8 +310,18 @@ def _landing_progress(rng, source: VolumeIntroSource, targets: np.ndarray) -> np
                 weight_z = fraction[:, 2] if dz else 1.0 - fraction[:, 2]
                 corner = grid[lower[:, 0] + dx, lower[:, 1] + dy, lower[:, 2] + dz]
                 field += weight_x * weight_y * weight_z * corner
-    rank = np.empty(count, dtype=np.float64)
-    rank[np.argsort(field, kind="stable")] = np.linspace(0.0, 1.0, count)
+    return field
+
+
+def _landing_progress(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.ndarray:
+    """每个粒子的落位进度：在揭示窗口里大致均匀，并且空间上连贯。
+
+    落位顺序取自一张低频随机场（粗网格随机数做三线性插值）：相邻体素的落位时间
+    接近，真实体素是一片一片点亮的；再按名次把落位时间拉成均匀分布，避免集中到
+    后段——那样揭示会跑在落位前面。
+    """
+    field = _spatial_noise(rng, source, targets)
+    rank = _uniform_rank(field)
     return np.ascontiguousarray(REVEAL_START + LANDING_SPAN * rank, dtype=np.float32)
 
 
@@ -450,6 +508,345 @@ def exit_frame(state: ExitState, progress: float) -> VolumeIntroPoints:
         alpha=alpha,
     )
 
+
+def _flow_axis(source: VolumeIntroSource) -> np.ndarray:
+    """宿主给出的单位流向；缺失或退化时回退到 +X。"""
+    fallback = np.asarray(DEFAULT_FLOW_DIRECTION, dtype=np.float64)
+    raw = getattr(source, "flow_direction", None)
+    if raw is None:
+        return fallback
+    try:
+        vector = np.asarray(raw, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return fallback
+    if vector.size != 3 or not np.all(np.isfinite(vector)):
+        return fallback
+    norm = float(np.linalg.norm(vector))
+    if not np.isfinite(norm) or norm < 1e-9:
+        return fallback
+    return vector / norm
+
+
+def _flow_distance(source: VolumeIntroSource) -> float:
+    """宿主估算的逃逸距离；缺失或非正时按数据体半对角线兜底。"""
+    try:
+        half = float(source.half_diagonal)
+    except Exception:
+        half = 1.0
+    if not np.isfinite(half) or half <= 0.0:
+        half = 1.0
+    try:
+        value = float(getattr(source, "flow_distance", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if not np.isfinite(value) or value <= 0.0:
+        value = DEFAULT_FLOW_DISTANCE_FACTOR * half
+    return float(value)
+
+
+def _flow_phase(source: VolumeIntroSource) -> Tuple[float, float]:
+    """本侧在全局迁移时间轴里的起止窗口；非法声明回退到整段时间轴。"""
+    raw = getattr(source, "flow_phase", (0.0, 1.0))
+    try:
+        start = float(raw[0])
+        end = float(raw[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return (0.0, 1.0)
+    if not np.isfinite(start) or not np.isfinite(end):
+        return (0.0, 1.0)
+    start = min(1.0, max(0.0, start))
+    end = min(1.0, max(0.0, end))
+    if end <= start + 1e-6:
+        return (0.0, 1.0)
+    return (start, end)
+
+
+def _phase_local(progress, phase: Tuple[float, float]) -> float:
+    """全局进度 → 本侧阶段内的局部进度（0~1）。"""
+    start, end = phase
+    span = max(float(end) - float(start), 1e-6)
+    return float(np.clip((_finite(progress, 0.0) - start) / span, 0.0, 1.0))
+
+
+def _perpendicular_offsets(rng, count, direction, radius, scale) -> np.ndarray:
+    """垂直于流向的随机横向偏移，用于流束的收束 / 散度。"""
+    magnitude = radius * float(scale) * (0.4 + 0.6 * rng.random(int(count)))
+    offsets = _random_unit_vectors(rng, count).astype(np.float64) * magnitude[:, None]
+    offsets -= direction[None, :] * (offsets @ direction)[:, None]
+    return np.ascontiguousarray(offsets, dtype=np.float32)
+
+
+@dataclass(frozen=True)
+class MigrateOutState:
+    """一次迁移流出（V1 → 视图外）播放的全部粒子常量；由 build_migrate_out 生成。"""
+
+    source_token: str
+    targets: np.ndarray
+    weights: np.ndarray
+    direction: np.ndarray
+    lateral: np.ndarray
+    delays: np.ndarray
+    spans: np.ndarray
+    buzz_dirs: np.ndarray
+    buzz_phase: np.ndarray
+    distance: float
+    radius: float
+    phase: Tuple[float, float]
+    params: SwarmParams
+
+
+def build_migrate_out(source: VolumeIntroSource, params: SwarmParams) -> MigrateOutState:
+    """准备定向流出的粒子常量。
+
+    出发顺序沿 ``source.flow_direction`` 排序：投影越大（越靠近目标视图边界）的体素
+    越先出发，整股流像被从近侧开始抽走。运动从原位沿流向加速拉出到
+    ``source.flow_distance``，横向偏移随进度收束、绕流向轻微螺旋，离开边界后淡出。
+    """
+    params = params.clamped()
+    targets = np.ascontiguousarray(np.asarray(source.targets, dtype=np.float32))
+    weights = np.ascontiguousarray(
+        np.asarray(source.weights, dtype=np.float32).reshape(-1)
+    )
+    count = int(targets.shape[0])
+    if count == 0 or targets.ndim != 2 or targets.shape[1] != 3:
+        raise ValueError("宿主没有给出可用的目标体素。")
+    if weights.size != count:
+        raise ValueError("目标体素与显示位置数量不一致。")
+    direction = _flow_axis(source)
+    distance = _flow_distance(source)
+    phase = _flow_phase(source)
+    try:
+        half = float(source.half_diagonal)
+    except Exception:
+        half = 1.0
+    radius = max(half, 1e-6) * float(params.spread)
+    rng = np.random.default_rng(int(params.seed) + MIGRATE_SEED_OFFSET)
+    projection = np.asarray(targets, dtype=np.float64) @ direction
+    low = float(projection.min())
+    high = float(projection.max())
+    if high - low > 1e-9:
+        rank = (projection - low) / (high - low)
+    else:
+        rank = np.zeros(count, dtype=np.float64)
+    delays = MIGRATE_OUT_MAX_DELAY * (1.0 - rank)
+    lateral = _perpendicular_offsets(rng, count, direction, radius, MIGRATE_LATERAL)
+    stored_direction = np.ascontiguousarray(direction, dtype=np.float32)
+    return MigrateOutState(
+        source_token=str(source.source_token),
+        targets=targets,
+        weights=weights,
+        direction=stored_direction,
+        lateral=lateral,
+        delays=np.ascontiguousarray(delays, dtype=np.float32),
+        spans=np.ascontiguousarray(np.maximum(1.0 - delays, 1e-6), dtype=np.float32),
+        buzz_dirs=_random_unit_vectors(rng, count),
+        buzz_phase=np.ascontiguousarray(rng.random(count), dtype=np.float32),
+        distance=float(distance),
+        radius=float(radius),
+        phase=phase,
+        params=params,
+    )
+
+
+def migrate_out_frame(state: MigrateOutState, progress: float) -> VolumeIntroPoints:
+    """全局进度 ``progress``（0~1）对应的一帧流出点集。
+
+    进度 0 时粒子严格落在被掏空的体素上；随着各自延迟结束，粒子沿
+    ``flow_direction`` 加速拉出到 ``flow_distance``，横向流束收束并轻微螺旋。
+    离开边界后逐点不透明度快速降到 0，不拖尾；``landing`` 填 0（宿主不使用）。
+    """
+    params = state.params
+    local_progress = np.float32(_phase_local(progress, state.phase))
+    local = np.clip(
+        (local_progress - state.delays) / state.spans,
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    ratio = np.power(local, np.float32(MIGRATE_OUT_ACCEL))
+    travel = np.float32(state.distance) * ratio
+    angle = (
+        np.float32(2.0 * np.pi * params.swirl * MIGRATE_SWIRL_SCALE) * local
+    )
+    axes = np.broadcast_to(state.direction, (state.targets.shape[0], 3))
+    rotated = _rotate_about_axes(state.lateral, axes, angle)
+    # 横向流束的包络：进度 0 严格在原位，中段略微展开，离开前收束回流向轴线。
+    envelope = np.sin(np.float32(np.pi) * local)
+    buzz = (
+        np.float32(BUZZ_AMPLITUDE * state.radius)
+        * local
+        * np.sin(
+            np.float32(2.0 * np.pi * BUZZ_CYCLES) * local_progress
+            + np.float32(2.0 * np.pi) * state.buzz_phase
+        )
+    )
+    positions = (
+        state.targets
+        + state.direction * travel[:, None]
+        + rotated * envelope[:, None]
+        + state.buzz_dirs * buzz[:, None]
+    )
+    scalars = np.clip(state.weights + np.float32(FLIGHT_GLOW) * ratio, 0.0, 1.0)
+    mean_ratio = float(np.mean(ratio)) if ratio.size else 0.0
+    size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_ratio)
+    fade_span = max(MIGRATE_OUT_FADE_END - MIGRATE_OUT_FADE_START, 1e-6)
+    fade_t = np.clip(
+        (local - np.float32(MIGRATE_OUT_FADE_START)) / np.float32(fade_span),
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    fade = fade_t * fade_t * (np.float32(3.0) - np.float32(2.0) * fade_t)
+    alpha = np.ascontiguousarray(np.float32(1.0) - fade, dtype=np.float32)
+    return VolumeIntroPoints(
+        positions=np.ascontiguousarray(positions, dtype=np.float32),
+        landing=np.zeros(state.targets.shape[0], dtype=np.float32),
+        scalars=np.ascontiguousarray(scalars, dtype=np.float32),
+        opacity=1.0,
+        size=float(size),
+        shape=INTRO_SHAPE_CUBE,
+        alpha=alpha,
+    )
+
+
+@dataclass(frozen=True)
+class MigrateInState:
+    """一次迁移涌入（视图外 → V2）播放的全部粒子常量；由 build_migrate_in 生成。"""
+
+    source_token: str
+    targets: np.ndarray
+    weights: np.ndarray
+    direction: np.ndarray
+    lateral: np.ndarray
+    delays: np.ndarray
+    spans: np.ndarray
+    #: 每个粒子的落位进度（全局时间轴 0~1），与 targets 一一对应。
+    landing: np.ndarray
+    buzz_dirs: np.ndarray
+    buzz_phase: np.ndarray
+    distance: float
+    radius: float
+    phase: Tuple[float, float]
+    params: SwarmParams
+
+
+def build_migrate_in(source: VolumeIntroSource, params: SwarmParams) -> MigrateInState:
+    """准备定向涌入的粒子常量。
+
+    起点在 ``targets - flow_direction * flow_distance`` 附近、带轻微横向流束散度；
+    粒子沿流向涌入，落位进度同时参考沿流向的投影顺序与低频空间噪声：最先进入画面
+    的一侧略早落位，相邻体素因为共用低频场而空间连贯。落位窗口落在本侧阶段的
+    ``[35%, 90%]``，末段保留 ``LANDING_TAIL`` 的线性速度。
+    """
+    params = params.clamped()
+    targets = np.ascontiguousarray(np.asarray(source.targets, dtype=np.float32))
+    weights = np.ascontiguousarray(
+        np.asarray(source.weights, dtype=np.float32).reshape(-1)
+    )
+    count = int(targets.shape[0])
+    if count == 0 or targets.ndim != 2 or targets.shape[1] != 3:
+        raise ValueError("宿主没有给出可用的目标体素。")
+    if weights.size != count:
+        raise ValueError("目标体素与显示位置数量不一致。")
+    direction = _flow_axis(source)
+    distance = _flow_distance(source)
+    phase = _flow_phase(source)
+    try:
+        half = float(source.half_diagonal)
+    except Exception:
+        half = 1.0
+    radius = max(half, 1e-6) * float(params.spread)
+    rng = np.random.default_rng(int(params.seed) + MIGRATE_SEED_OFFSET + 1)
+    projection = np.asarray(targets, dtype=np.float64) @ direction
+    flow_rank = _uniform_rank(projection)
+    noise_rank = _uniform_rank(_spatial_noise(rng, source, targets))
+    rank = _uniform_rank(
+        MIGRATE_IN_FLOW_WEIGHT * flow_rank
+        + (1.0 - MIGRATE_IN_FLOW_WEIGHT) * noise_rank
+    )
+    landing_local = MIGRATE_IN_LANDING_START + (
+        MIGRATE_IN_LANDING_END - MIGRATE_IN_LANDING_START
+    ) * rank
+    phase_start, phase_end = phase
+    landing = phase_start + (phase_end - phase_start) * landing_local
+    delays = MIGRATE_IN_MAX_DELAY * (1.0 - flow_rank)
+    delays = np.minimum(delays, landing_local - 1e-3)
+    delays = np.maximum(delays, 0.0)
+    spans = np.maximum(landing_local - delays, 1e-3)
+    lateral = _perpendicular_offsets(
+        rng, count, direction, radius, MIGRATE_LATERAL * 1.4
+    )
+    stored_direction = np.ascontiguousarray(direction, dtype=np.float32)
+    return MigrateInState(
+        source_token=str(source.source_token),
+        targets=targets,
+        weights=weights,
+        direction=stored_direction,
+        lateral=lateral,
+        delays=np.ascontiguousarray(delays, dtype=np.float32),
+        spans=np.ascontiguousarray(spans, dtype=np.float32),
+        landing=np.ascontiguousarray(landing, dtype=np.float32),
+        buzz_dirs=_random_unit_vectors(rng, count),
+        buzz_phase=np.ascontiguousarray(rng.random(count), dtype=np.float32),
+        distance=float(distance),
+        radius=float(radius),
+        phase=phase,
+        params=params,
+    )
+
+
+def migrate_in_frame(state: MigrateInState, progress: float) -> VolumeIntroPoints:
+    """全局进度 ``progress``（0~1）对应的一帧涌入点集。
+
+    粒子从目标体素反方向 ``flow_distance`` 处涌入，沿流向靠近；距离按磁力曲线
+    ``(1 - u) ^ magnet`` 衰减，保留 ``LANDING_TAIL`` 的线性尾段与轻微旋进，
+    落位时精确落在目标体素上，颜色等于目标体素的显示位置。``landing`` 全程不变。
+    """
+    params = state.params
+    local_progress = np.float32(_phase_local(progress, state.phase))
+    local = np.clip(
+        (local_progress - state.delays) / state.spans,
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    if float(local_progress) >= 1.0:
+        # 时间轴末尾严格落位：float32 的除法可能留下 1e-7 的残差。
+        local = np.ones_like(local)
+    inv = np.float32(1.0) - local
+    remaining = (
+        np.float32(1.0 - LANDING_TAIL) * np.power(inv, np.float32(params.magnet))
+        + np.float32(LANDING_TAIL) * inv
+    )
+    angle = np.float32(2.0 * np.pi * params.swirl) * np.power(
+        inv, np.float32(1.3)
+    )
+    axes = np.broadcast_to(state.direction, (state.targets.shape[0], 3))
+    rotated = _rotate_about_axes(state.lateral, axes, angle)
+    buzz = (
+        np.float32(BUZZ_AMPLITUDE * state.radius)
+        * inv
+        * np.sin(
+            np.float32(2.0 * np.pi * BUZZ_CYCLES) * local_progress
+            + np.float32(2.0 * np.pi) * state.buzz_phase
+        )
+    )
+    positions = (
+        state.targets
+        - state.direction * (np.float32(state.distance) * remaining)[:, None]
+        + rotated * remaining[:, None]
+        + state.buzz_dirs * buzz[:, None]
+    )
+    scalars = np.clip(state.weights + np.float32(FLIGHT_GLOW) * remaining, 0.0, 1.0)
+    mean_remaining = float(np.mean(remaining)) if remaining.size else 0.0
+    size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_remaining)
+    return VolumeIntroPoints(
+        positions=np.ascontiguousarray(positions, dtype=np.float32),
+        landing=state.landing,
+        scalars=np.ascontiguousarray(scalars, dtype=np.float32),
+        opacity=1.0,
+        size=float(size),
+        shape=INTRO_SHAPE_CUBE,
+    )
+
+
 __all__ = [
     "DEFAULT_DURATION",
     "DEFAULT_EXIT_DURATION",
@@ -463,10 +860,16 @@ __all__ = [
     "EXIT_SEED_OFFSET",
     "ExitState",
     "MAX_EXIT_DELAY",
+    "MigrateInState",
+    "MigrateOutState",
     "MAX_EXIT_DURATION",
     "MIN_EXIT_DURATION",
     "build_exit",
+    "build_migrate_in",
+    "build_migrate_out",
     "exit_frame",
+    "migrate_in_frame",
+    "migrate_out_frame",
     "LANDING_GRID",
     "LANDING_SPAN",
     "MAX_DURATION",

@@ -187,6 +187,10 @@ class ViewSurfaces:
     focused: bool = False
     #: 挂在这一套渲染面上的观察者 / 连接；销毁时逐个清理。
     cleanup: List[Any] = field(default_factory=list)
+    #: 这个视图专属的体数据入场叠加层，第一次播放时懒创建；换主 / 销毁时解绑。
+    intro_overlay: Any = None
+    #: 这个视图上一次三维渲染的页面规格；切焦时用它判断「上一 3D 页」。
+    last_3d_spec: Any = None
 
     def set_interactive(self, enabled: bool):
         """只有活动视图接收鼠标事件；非活动视图点一下就是激活它。"""

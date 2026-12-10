@@ -1,7 +1,7 @@
 # 体素蜂群多视图适配：底座隔离、双向切页过渡与双视图定向迁移
 
 - 日期：2026-12-09
-- 状态：设计完成，待实施（交由实施 agent 分阶段落地）
+- 状态：阶段 1–3 自动化已落地并通过全量回归；真实窗口验收（§7.2）已实跑通过；人工视觉复核（§7.3）、发布与归档未完成。验收记录见 §9。
 - 前置：
   - [多视图聚焦、隔离与结果页开新视图](multi-view-focus-isolation.md)
   - [专注画布改为多视图放大](view-zoom-focus.md)
@@ -310,3 +310,49 @@
 
 1. 实施 agent 按 **阶段 1 → 阶段 2 → 阶段 3** 依次认领并落地，共享文件（`refactored_app.py`、`plugin_host.py`、`api.py`、`compat.py`）建议单线顺序集成，避免冲突。
 2. 每阶段落地后更新本文档的「状态」与验收记录；全部自动化与真实窗口验收通过、维护者视觉复核并发布后，连同材料归档至 `docs/archive/`。
+
+---
+
+## 9. 验收记录（2026-12-09 ~ 2026-12-10）
+
+实施按 阶段 1 → 阶段 2 → 阶段 3（拆成 3a 协议 / 数值 / 插件 与 3b 宿主协调器 / 窗口验收）单线顺序落地，共享文件不并行；全程未执行 git commit / push。
+
+### 9.1 改动前基线
+
+`python -m unittest discover -s tests -t . -v` → `Ran 3157 tests in 629.062s` → `FAILED (failures=8, skipped=5)`。8 个失败与本计划无关，均为 Qt 离屏环境下的鼠标 / 悬停类用例：`tests.exporting.test_orientation_preview`（1）、`tests.ui.test_axis_interval_bar`（2）、`tests.ui.test_momentum_calibration_dialog`（5）。日志 `.local/logs/baseline-tests.log`。
+
+### 9.2 各阶段自动化
+
+| 阶段 | 内容 | 全量回归 | 结论 |
+|---|---|---|---|
+| 阶段 1 | 底座隔离（按视图 `intro_overlay` / `last_3d_spec`、Run 绑定目标视图、`cancel_for_surfaces`）、切焦清理与放大预捕获、`volume_roi` 时序、V2 继承 V1 相机朝向 | `Ran 3178` → 8 失败（与基线逐条一致） | 通过 |
+| 阶段 2 | `retained_samples_mask` / `diff_samples_masks`、叠加层多命名槽、同源任意 3D 页 `kind="auto"` 延迟分派、双向 `"both"` | `Ran 3214` → 同 8 失败 | 通过 |
+| 阶段 3a | 迁移能力与 `volume_migration_*` 钩子、`VolumeIntroSource.flow_*`、三个纯数值辅助、插件 1.6.0 定向流 | 定向 355 + 88 全通过（未单独跑全量） | 通过 |
+| 阶段 3b | `_MigrationRun` 双视图协调器、`view_body_rect` / `geometry_changed`、降级矩阵、成对收尾 | `Ran 3291` → 同 8 失败 | 通过 |
+
+窗口验收修通后又做了一处最小产品修复（`view_integration.on_view_clicked` 在抓快照之前先取消迁移），随后全量回归 `Ran 3293 tests in 577.515s` → `FAILED (failures=8, skipped=5)`，仍只有既有 8 条。
+
+全量耗时说明：基线 629s、阶段 1 1287s、阶段 2 1377s、阶段 3b 1415s、最终 577s。同一份代码在不同次运行之间相差 2 倍以上，判定为机器负载波动，不是本次改动引入的测试变慢。
+
+### 9.3 真实窗口验收（§7.2）
+
+脚本 `scripts/validation/verify_volume_multiview_swarm.py`，数据 `.local/data/WSe2_step.npz`，宿主 1.26.0，插件 `voxel_swarm_intro 1.6.0`，Windows 真实窗口（`QT_QPA_PLATFORM=windows`）。结果 `passed=55, failed=0, not_executed=[]`，退出码 0；报告 `.local/outputs/volume-multiview-swarm/report.json`，自动截图同目录。
+
+- ① 平铺裁剪开 V2：V2 首帧 `in_revealed=0.0`（截图仅色条与方位标）；V1 掏空 589152 体素；单次抽样 48062；相机 `direction_dot=1.0 / up_dot=1.0 / 居中误差 0.0`；V1 长回到达场 0.45–0.94、V2 涌入 0.40–0.88，两端终值均等于基线；原始强度 sha1 `08226b59…` 不变。
+- ② 平铺裁空开 V3：抽样 60000 / 保留 4499973；V3 与 V1 同一网格与构图；两端终值等于基线；sha1 不变。
+- ③ 平铺来回切焦：迁移 +0、过渡 +0，无待播载荷残留。
+- ④ 播放中途打断（≈0.3）：点击另一视图 / 拖动视角 / 关视图的「取消被触发 → 成对收尾完成」分别为 37.2 / 39.7 / 40.1 ms，两端不留残帧。
+- ⑤ 放大模式页面树切换：原始↔裁剪、裁剪↔兄弟裁空共 6 次过渡均播放并收尾，双视图迁移 +0。
+- ⑥ 帧耗时：迁移 24 帧 median 46.75 ms / max 153.72 ms；过渡 150 帧 median 44.26 ms / max 94.60 ms。
+
+口径说明：报告里的「100 ms」量的是「取消被触发 → 两端观察者 / 揭示 / 叠加层摘除并各补绘一帧完成」。报告同时如实记录「用户动作到观测」的总耗时（点击 839.5 ms、关视图 663.6 ms、拖动 51.5 ms），其中点击 / 关视图的耗时主要是既有的视图快照与控件拆卸，不是动画清理。若维护者要求「用户动作到画面静止 ≤ 100 ms」，点击与关视图路径仍会超时。
+
+未覆盖：E 轴翻转打开时的迁移体素对应（本次验收 E 翻转关闭）。
+
+### 9.4 未执行 / 待办
+
+- §7.3 人工视觉复核（跨隙节奏、长回手感、裁空密度、兄弟页双向观感）**未执行**，需维护者亲自确认；自动截图与数值断言不等于视觉验收。
+- 插件 `1.6.0` 的 `requires_app` 仍是 `>=1.26.0,<2.0.0`，发布前必须对齐到首个包含 `volume_migration_overlay` 宿主能力的主程序版本。
+- 未改主程序版本号、未打包、未发布、未归档；本次未执行 git commit / push。
+- 已知残余风险：放大模式每次失焦会导出一次显示数组快照（大体积多次切页有短时内存与耗时开销）；相机继承快照只在渲染面首帧消费；迁移仅在两端体素数 ≤ 48M 时启用。
+- `docs/development/testing.md` 的验收脚本清单未收录本脚本（该清单同样没有收录既有的 `verify_volume_intro.py` / `verify_volume_transition.py`），按现状未改。

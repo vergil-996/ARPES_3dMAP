@@ -11,6 +11,7 @@ from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from bandscope.rendering.volume_intro import (
     COLOR_ARRAY,
+    EXIT_OVERLAY_NAME,
     MAX_CUBE_POINTS,
     OVERLAY_NAME,
     VolumeIntroOverlay,
@@ -127,6 +128,83 @@ class CapacityTests(OverlayTestCase):
             self.overlay.show(np.zeros((0, 3), dtype=np.float32), rgba(0), render=False)
         with self.assertRaises(ValueError):
             self.overlay.show(positions(3), rgba(2), render=False)
+
+
+class MultiSlotTests(OverlayTestCase):
+    """双向过渡：退场粒子与吸回粒子同画布共存，各用一套命名槽。"""
+
+    def mesh_for(self, name):
+        return self.plotter.actors[name].GetMapper().dataset
+
+    def centres_for(self, name, count):
+        vertices = vtk_to_numpy(self.mesh_for(name).GetPoints().GetData())
+        return vertices.reshape(int(count), CUBE_VERTICES, 3).mean(axis=1)
+
+    def test_two_named_slots_coexist_without_overwriting_each_other(self):
+        default_points = positions(6, seed=1)
+        exit_points = positions(4, seed=2)
+        self.overlay.show(default_points, rgba(6), total=6, render=False)
+        self.overlay.show(
+            exit_points, rgba(4, alpha=0.5), total=4, render=False,
+            name=EXIT_OVERLAY_NAME,
+        )
+
+        self.assertIn(OVERLAY_NAME, self.plotter.actors)
+        self.assertIn(EXIT_OVERLAY_NAME, self.plotter.actors)
+        self.assertEqual(self.mesh_for(OVERLAY_NAME).GetNumberOfPoints(), 6 * CUBE_VERTICES)
+        self.assertEqual(
+            self.mesh_for(EXIT_OVERLAY_NAME).GetNumberOfPoints(), 4 * CUBE_VERTICES
+        )
+        # 第二槽没有改写默认槽的顶点：两套粒子各在各的位置上。
+        np.testing.assert_allclose(
+            self.centres_for(OVERLAY_NAME, 6), default_points, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            self.centres_for(EXIT_OVERLAY_NAME, 4), exit_points, atol=1e-5
+        )
+        self.assertTrue(self.overlay.active)
+
+    def test_clear_removes_every_slot(self):
+        self.overlay.show(positions(6), rgba(6), total=6, render=False)
+        self.overlay.show(
+            positions(4, seed=2), rgba(4), total=4, render=False,
+            name=EXIT_OVERLAY_NAME,
+        )
+        self.overlay.clear()
+        self.assertNotIn(OVERLAY_NAME, self.plotter.actors)
+        self.assertNotIn(EXIT_OVERLAY_NAME, self.plotter.actors)
+        self.assertFalse(self.overlay.active)
+
+    def test_clearing_one_slot_keeps_the_other_and_its_actor(self):
+        self.overlay.show(positions(6), rgba(6), total=6, render=False)
+        self.overlay.show(
+            positions(4, seed=2), rgba(4), total=4, render=False,
+            name=EXIT_OVERLAY_NAME,
+        )
+        default_actor = self.plotter.actors[OVERLAY_NAME]
+        self.overlay.clear(name=EXIT_OVERLAY_NAME)
+        self.assertNotIn(EXIT_OVERLAY_NAME, self.plotter.actors)
+        self.assertIn(OVERLAY_NAME, self.plotter.actors)
+        self.assertIs(self.plotter.actors[OVERLAY_NAME], default_actor)
+        self.assertTrue(self.overlay.active)
+
+        # 退场槽单独重建时默认槽的网格与 actor 都不换。
+        default_mesh = self.mesh_for(OVERLAY_NAME)
+        self.overlay.show(
+            positions(2, seed=5), rgba(2), total=2, render=False,
+            name=EXIT_OVERLAY_NAME,
+        )
+        self.assertIs(self.plotter.actors[OVERLAY_NAME], default_actor)
+        self.assertIs(self.mesh_for(OVERLAY_NAME), default_mesh)
+        self.assertEqual(
+            self.mesh_for(EXIT_OVERLAY_NAME).GetNumberOfPoints(), 2 * CUBE_VERTICES
+        )
+
+    def test_base_size_can_change_at_runtime(self):
+        self.overlay.base_size = 4.0
+        self.overlay.show(positions(3), rgba(3), total=3, render=False)
+        cubes = self.vertices().reshape(3, CUBE_VERTICES, 3)
+        self.assertAlmostEqual(float(np.ptp(cubes[0][:, 0])), 4.0, places=5)
 
 
 if __name__ == "__main__":

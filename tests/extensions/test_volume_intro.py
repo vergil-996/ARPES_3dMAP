@@ -23,9 +23,11 @@ from bandscope.extensions.compat import (
 from bandscope.extensions.volume_intro import (
     DEFAULT_INTRO_FLOOR,
     DIM_ARRIVAL_SPAN,
+    VIEWPORT_ESCAPE_SAFETY,
     ArrivalField,
     RevealCursor,
     build_arrival_field,
+    build_regrow_arrival_field,
     display_positions,
     glide_factor,
     intro_world_positions,
@@ -33,8 +35,10 @@ from bandscope.extensions.volume_intro import (
     restrict_mask_to_grid,
     reveal_factor,
     sample_intro_targets,
+    screen_vector_to_camera_world_direction,
     shifted_origin,
     smoothstep01,
+    viewport_escape_distance,
     vtk_flat_indices,
 )
 
@@ -869,6 +873,284 @@ class GlideFactorTests(unittest.TestCase):
         self.assertAlmostEqual(glide_factor(0.5, (0.2, 0.8)), 0.5, places=9)
         self.assertEqual(glide_factor(0.4, (0.5, 0.5)), 0.0)
         self.assertEqual(glide_factor(0.6, (0.5, 0.5)), 1.0)
+
+
+class ScreenDirectionTests(unittest.TestCase):
+    """两视图中心差 → 目标相机世界方向：正交基、Qt 屏幕 y 向下、退化回退。"""
+
+    CAMERA = {
+        "camera_position": (0.0, 0.0, 10.0),
+        "focal_point": (0.0, 0.0, 0.0),
+        "view_up": (0.0, 1.0, 0.0),
+    }
+
+    def direction(self, dx, dy, **overrides):
+        camera = dict(self.CAMERA)
+        camera.update(overrides)
+        return np.asarray(
+            screen_vector_to_camera_world_direction(dx, dy, **camera), dtype=np.float64
+        )
+
+    def test_screen_axes_match_the_camera_basis(self):
+        np.testing.assert_allclose(self.direction(1.0, 0.0), [1.0, 0.0, 0.0], atol=1e-9)
+        np.testing.assert_allclose(self.direction(-1.0, 0.0), [-1.0, 0.0, 0.0], atol=1e-9)
+        # Qt 屏幕 y 向下：屏幕向下对应相机的 -up。
+        np.testing.assert_allclose(self.direction(0.0, 1.0), [0.0, -1.0, 0.0], atol=1e-9)
+        np.testing.assert_allclose(self.direction(0.0, -1.0), [0.0, 1.0, 0.0], atol=1e-9)
+
+    def test_diagonal_is_a_unit_vector(self):
+        value = self.direction(1.0, 1.0)
+        self.assertAlmostEqual(float(np.linalg.norm(value)), 1.0, places=9)
+        np.testing.assert_allclose(
+            value, np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0), atol=1e-9
+        )
+
+    def test_rotated_camera_uses_its_own_basis(self):
+        # 相机在 +X 看向原点、上方向 +Y：屏幕向右是世界 -Z，屏幕向下是世界 -Y。
+        np.testing.assert_allclose(
+            self.direction(1.0, 0.0, camera_position=(10.0, 0.0, 0.0)),
+            [0.0, 0.0, -1.0],
+            atol=1e-9,
+        )
+        np.testing.assert_allclose(
+            self.direction(0.0, 1.0, camera_position=(10.0, 0.0, 0.0)),
+            [0.0, -1.0, 0.0],
+            atol=1e-9,
+        )
+
+    def test_arbitrary_camera_basis_stays_orthonormal(self):
+        position = np.array([4.0, -3.0, 7.0])
+        focal = np.array([1.0, 2.0, -1.0])
+        up = np.array([0.0, 1.0, 0.3])
+        right = self.direction(
+            1.0, 0.0, camera_position=position, focal_point=focal, view_up=up
+        )
+        down = self.direction(
+            0.0, 1.0, camera_position=position, focal_point=focal, view_up=up
+        )
+        forward = (focal - position) / np.linalg.norm(focal - position)
+        self.assertAlmostEqual(float(np.dot(right, down)), 0.0, places=9)
+        self.assertAlmostEqual(float(np.dot(right, forward)), 0.0, places=9)
+        self.assertAlmostEqual(float(np.dot(down, forward)), 0.0, places=9)
+        self.assertAlmostEqual(float(np.linalg.norm(right)), 1.0, places=9)
+        self.assertAlmostEqual(float(np.linalg.norm(down)), 1.0, places=9)
+
+    def test_degenerate_inputs_fall_back_to_x(self):
+        fallback = (1.0, 0.0, 0.0)
+        self.assertEqual(
+            screen_vector_to_camera_world_direction(
+                1.0,
+                0.0,
+                camera_position=(1.0, 2.0, 3.0),
+                focal_point=(1.0, 2.0, 3.0),
+                view_up=(0.0, 1.0, 0.0),
+            ),
+            fallback,
+        )
+        self.assertEqual(
+            screen_vector_to_camera_world_direction(
+                0.0, 0.0, camera_position=(0.0, 0.0, 10.0),
+                focal_point=(0.0, 0.0, 0.0), view_up=(0.0, 1.0, 0.0),
+            ),
+            fallback,
+        )
+        self.assertEqual(
+            screen_vector_to_camera_world_direction(
+                float("nan"), 0.0, camera_position=(0.0, 0.0, 10.0),
+                focal_point=(0.0, 0.0, 0.0), view_up=(0.0, 1.0, 0.0),
+            ),
+            fallback,
+        )
+        # 上方向与视线平行：换参考轴重建基，结果仍是有限单位向量。
+        parallel = self.direction(1.0, 0.0, view_up=(0.0, 0.0, 1.0))
+        self.assertAlmostEqual(float(np.linalg.norm(parallel)), 1.0, places=9)
+        self.assertTrue(np.all(np.isfinite(parallel)))
+
+
+class ViewportEscapeDistanceTests(unittest.TestCase):
+    """视口逃逸距离：透视按深度与视场角，平行投影按 parallel_scale，均带安全系数。"""
+
+    def test_perspective_uses_depth_and_view_angle(self):
+        value = viewport_escape_distance(
+            (0.0, 0.0, 0.0),
+            5.0,
+            camera_position=(0.0, 0.0, 10.0),
+            focal_point=(0.0, 0.0, 0.0),
+            view_angle=30.0,
+            aspect=2.0,
+            parallel_projection=False,
+            parallel_scale=1.0,
+        )
+        half_height = 10.0 * np.tan(np.radians(15.0))
+        expected = VIEWPORT_ESCAPE_SAFETY * (
+            float(np.hypot(half_height, half_height * 2.0)) + 5.0
+        )
+        self.assertAlmostEqual(value, expected, places=6)
+        self.assertGreater(value, 5.0)
+
+    def test_parallel_projection_ignores_the_camera_distance(self):
+        near = viewport_escape_distance(
+            (0.0, 0.0, 0.0),
+            2.0,
+            camera_position=(0.0, 0.0, 10.0),
+            focal_point=(0.0, 0.0, 0.0),
+            view_angle=30.0,
+            aspect=1.5,
+            parallel_projection=True,
+            parallel_scale=4.0,
+        )
+        far = viewport_escape_distance(
+            (0.0, 0.0, 0.0),
+            2.0,
+            camera_position=(0.0, 0.0, 1000.0),
+            focal_point=(0.0, 0.0, 0.0),
+            view_angle=30.0,
+            aspect=1.5,
+            parallel_projection=True,
+            parallel_scale=4.0,
+        )
+        self.assertAlmostEqual(near, far, places=9)
+        expected = VIEWPORT_ESCAPE_SAFETY * (float(np.hypot(4.0, 6.0)) + 2.0)
+        self.assertAlmostEqual(near, expected, places=6)
+
+    def test_degenerate_inputs_still_return_a_finite_positive_distance(self):
+        value = viewport_escape_distance(
+            (0.0, 0.0, 0.0),
+            3.0,
+            camera_position=(0.0, 0.0, 0.0),
+            focal_point=(0.0, 0.0, 0.0),
+            view_angle=0.0,
+            aspect=0.0,
+            parallel_projection=False,
+            parallel_scale=0.0,
+        )
+        self.assertTrue(np.isfinite(value))
+        self.assertGreater(value, 3.0)
+        parallel = viewport_escape_distance(
+            (0.0, 0.0, 0.0),
+            0.0,
+            camera_position=(0.0, 0.0, 10.0),
+            focal_point=(0.0, 0.0, 0.0),
+            view_angle=float("nan"),
+            aspect=float("nan"),
+            parallel_projection=True,
+            parallel_scale=0.0,
+        )
+        self.assertTrue(np.isfinite(parallel))
+        self.assertGreater(parallel, 0.0)
+
+
+class RegrowArrivalFieldTests(unittest.TestCase):
+    """无粒子长回：边界优先、全选回退波面、暗体素末段淡入、VTK 点序。"""
+
+    SHAPE = (6, 6, 6)
+
+    def _alpha(self, value=0.5):
+        return np.full(int(np.prod(self.SHAPE)), value, dtype=np.float32)
+
+    def _block_mask(self):
+        mask = np.zeros(self.SHAPE, dtype=bool)
+        mask[1:5, 1:5, 1:5] = True
+        return mask
+
+    def _field(self, mask, alpha=None, **kwargs):
+        return build_regrow_arrival_field(
+            self._alpha() if alpha is None else alpha,
+            self.SHAPE,
+            mask_c_order=mask,
+            start_progress=0.4,
+            end_progress=1.0,
+            width=0.06,
+            **kwargs,
+        )
+
+    def _lookup(self, field):
+        return {int(index): float(value) for index, value in zip(field.order, field.arrival)}
+
+    def test_order_uses_vtk_point_order_and_arrival_is_sorted(self):
+        mask = self._block_mask()
+        field = self._field(mask)
+        expected = vtk_flat_indices(np.flatnonzero(mask.reshape(-1)), self.SHAPE)
+        self.assertEqual(set(field.order.tolist()), set(expected.tolist()))
+        self.assertEqual(len(field), int(mask.sum()))
+        self.assertTrue(np.all(np.diff(field.arrival) >= 0.0))
+        self.assertGreaterEqual(float(field.arrival.min()), 0.4 - 1e-6)
+        self.assertLessEqual(float(field.arrival.max()), 1.0 - 0.06 + 1e-6)
+
+    def test_boundary_voxels_grow_back_before_the_center(self):
+        from scipy.ndimage import distance_transform_edt
+
+        mask = self._block_mask()
+        field = self._field(mask)
+        c_indices = np.flatnonzero(mask.reshape(-1))
+        vtk = vtk_flat_indices(c_indices, self.SHAPE)
+        distances = distance_transform_edt(mask).reshape(-1)[c_indices]
+        lookup = self._lookup(field)
+        arrivals = np.array([lookup[int(index)] for index in vtk])
+        order = np.argsort(distances, kind="stable")
+        self.assertTrue(np.all(np.diff(arrivals[order]) >= -1e-6))
+        # 距离 1 的外边界最先长回，中心体素最后合拢。
+        boundary = np.ravel_multi_index((1, 3, 3), self.SHAPE)
+        center = np.ravel_multi_index((3, 3, 3), self.SHAPE)
+        boundary_vtk = int(vtk_flat_indices([boundary], self.SHAPE)[0])
+        center_vtk = int(vtk_flat_indices([center], self.SHAPE)[0])
+        self.assertAlmostEqual(lookup[boundary_vtk], 0.4, places=6)
+        self.assertGreater(lookup[center_vtk], lookup[boundary_vtk])
+        self.assertAlmostEqual(lookup[center_vtk], 1.0 - 0.06, places=6)
+
+    def test_a_fully_selected_mask_uses_the_fallback_wave(self):
+        mask = np.ones(self.SHAPE, dtype=bool)
+        field = self._field(mask, fallback_direction=(-1.0, 0.0, 0.0))
+        c_indices = np.arange(int(np.prod(self.SHAPE)))
+        vtk = vtk_flat_indices(c_indices, self.SHAPE)
+        xs = np.unravel_index(c_indices, self.SHAPE)[0]
+        lookup = self._lookup(field)
+        per_x = []
+        for axis in range(self.SHAPE[0]):
+            values = [lookup[int(index)] for index, x in zip(vtk, xs) if x == axis]
+            self.assertAlmostEqual(max(values), min(values), places=6)
+            per_x.append(float(np.mean(values)))
+        # 沿 -X 的波面：x 越大（物理上越靠 +X）越先长回。
+        self.assertEqual(per_x, sorted(per_x, reverse=True))
+        self.assertAlmostEqual(per_x[-1], 0.4, places=6)
+        self.assertAlmostEqual(per_x[0], 1.0 - 0.06, places=6)
+
+    def test_dim_voxels_fade_in_over_the_tail_window(self):
+        mask = self._block_mask()
+        alpha = self._alpha()
+        c_indices = np.flatnonzero(mask.reshape(-1))
+        vtk = vtk_flat_indices(c_indices, self.SHAPE)
+        alpha[vtk[:24]] = 0.0
+        field = self._field(mask, alpha=alpha)
+        lookup = self._lookup(field)
+        dim = np.sort(np.array([lookup[int(index)] for index in vtk[:24]]))
+        bright = np.array([lookup[int(index)] for index in vtk[24:]])
+        self.assertGreaterEqual(float(dim.min()), 1.0 - 0.06 - DIM_ARRIVAL_SPAN - 1e-6)
+        self.assertLessEqual(float(dim.max()), 1.0 - 0.06 + 1e-6)
+        self.assertLess(float(bright.min()), float(dim.min()))
+        self.assertGreater(float(dim.max() - dim.min()), 0.1)
+
+    def test_empty_mask_and_shape_mismatch(self):
+        empty = self._field(np.zeros(self.SHAPE, dtype=bool))
+        self.assertEqual(len(empty), 0)
+        with self.assertRaises(ValueError):
+            build_regrow_arrival_field(
+                self._alpha(),
+                self.SHAPE,
+                mask_c_order=np.zeros((2, 2, 2), dtype=bool),
+                start_progress=0.4,
+                end_progress=1.0,
+                width=0.06,
+            )
+        with self.assertRaises(ValueError):
+            build_regrow_arrival_field(
+                np.zeros(8, dtype=np.float32),
+                self.SHAPE,
+                mask_c_order=self._block_mask(),
+                start_progress=0.4,
+                end_progress=1.0,
+                width=0.06,
+            )
 
 
 if __name__ == "__main__":

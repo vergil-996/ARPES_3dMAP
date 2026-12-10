@@ -41,6 +41,15 @@ class ViewWorkspaceController:
         deactivating = getattr(workspace, "view_deactivating", None)
         if deactivating is not None:
             deactivating.connect(self.on_view_deactivating)
+        # 网格尺寸变化会同时改变「V1→V2 屏幕方向」与视口逃逸距离：迁移按旧几何播放
+        # 已经没有意义，宿主在这里成对收尾。测试替身的网格没有这个信号，跳过。
+        geometry = getattr(grid, "geometry_changed", None)
+        connect = getattr(geometry, "connect", None)
+        if callable(connect):
+            try:
+                connect(self._on_view_geometry_changed)
+            except Exception:
+                pass
         # 视图数量变了（开 / 关 / 换源丢视图）：专注画布的可用性与放大状态要跟着重算。
         for name in ("view_opened", "view_closed", "view_order_changed"):
             signal = getattr(workspace, name, None)
@@ -114,8 +123,25 @@ class ViewWorkspaceController:
         if callable(refresh):
             refresh()
 
+    def _on_view_geometry_changed(self, *_args):
+        """网格尺寸变了：正在按旧几何播放的双视图迁移必须成对收尾。"""
+        cancel = getattr(self.host, "_cancel_volume_migration", None)
+        if not callable(cancel):
+            return
+        try:
+            cancel()
+        except Exception as exc:
+            print(f"View geometry migration cancel failed: {type(exc).__name__}: {exc}")
+
     def _on_view_inventory_changed(self, *_args):
         """视图开 / 关 / 换序：让宿主按新数量同步专注画布（单一视图收起、不足两个退出放大）。"""
+        # 换序 / 关视图同样让两端的屏幕方向失效：先成对收尾迁移。
+        cancel = getattr(self.host, "_cancel_volume_migration", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception as exc:
+                print(f"View inventory migration cancel failed: {type(exc).__name__}: {exc}")
         hook = getattr(self.host, "_sync_view_zoom_tools", None)
         if not callable(hook):
             return
@@ -130,6 +156,16 @@ class ViewWorkspaceController:
         workspace = self.workspace
         previous = workspace.active_view_id
         if previous is not None and previous != view_id:
+            # 双视图迁移在点另一个视图时立刻成对收尾：快照必须拍收尾后的稳定画面，
+            # 用户也不该看着旧动画继续播完（快照本身可能要几百毫秒）才移焦。
+            cancel = getattr(self.host, "_cancel_volume_migration", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception as exc:
+                    print(
+                        f"View click migration cancel failed: {type(exc).__name__}: {exc}"
+                    )
             self.capture_snapshot(previous)
         before = workspace.activation_counter
         if not workspace.activate_view(view_id):
@@ -182,6 +218,16 @@ class ViewWorkspaceController:
     def on_view_open_rejected(self, page_id, reason):
         if reason != "max_views":
             return
+        # 视图没开成：这个页面待播的过渡 / 迁移载荷连同显示数组快照都不能留到
+        # 下一次激活，否则用户之后拖入别的页面时会突然播放一段无关动画。
+        state = getattr(self.host, "__dict__", None)
+        if isinstance(state, dict):
+            for key in ("_pending_volume_transition", "_pending_volume_migration"):
+                payload = state.get(key)
+                if isinstance(payload, dict) and str(
+                    payload.get("page_id", "")
+                ) == str(page_id):
+                    state[key] = None
         show = getattr(self.host, "_show_message", None)
         if callable(show):
             show(LIMIT_TITLE, self._limit_message(page_id), QMessageBox.Warning)

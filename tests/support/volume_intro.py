@@ -105,7 +105,11 @@ class RecordingReveal(VolumeReveal):
 
 
 class FakeOverlay:
-    """记录每一帧的叠加层替身；`delay` 用来模拟绘制很慢的机器。"""
+    """记录每一帧的叠加层替身；`delay` 用来模拟绘制很慢的机器。
+
+    支持与生产叠加层相同的 ``name`` 命名槽：``frames`` 仍记录全部帧，``slots`` 按槽
+    分开保存，双向过渡的退场与吸回粒子因此可以分别断言、互不覆盖。
+    """
 
     def __init__(self, delay=0.0):
         self.delay = float(delay)
@@ -114,6 +118,21 @@ class FakeOverlay:
         self.active = False
         self.last_positions = None
         self.last_rgba = None
+        #: 命名槽 → 该槽的帧、最近一帧的位置 / 颜色。``None`` 是默认槽。
+        self.slots = {}
+
+    def _slot(self, name):
+        key = None if name is None else str(name)
+        slot = self.slots.get(key)
+        if slot is None:
+            slot = {"frames": [], "last_positions": None, "last_rgba": None}
+            self.slots[key] = slot
+        return slot
+
+    def frames_for(self, name=None):
+        """某个命名槽收到的帧（默认槽传 None）。"""
+        slot = self.slots.get(None if name is None else str(name))
+        return list(slot["frames"]) if slot is not None else []
 
     def show(
         self,
@@ -125,28 +144,38 @@ class FakeOverlay:
         shape="cube",
         render=True,
         total=None,
+        name=None,
     ):
         if self.delay:
             time.sleep(self.delay)
         points = np.asarray(positions, dtype=np.float32)
         colors = np.asarray(rgba, dtype=np.float32)
-        self.frames.append(
-            {
-                "count": int(points.shape[0]),
-                "rgba": int(colors.shape[0]),
-                "opacity": float(opacity),
-                "size": float(size),
-                "shape": str(shape),
-                "total": None if total is None else int(total),
-            }
-        )
+        frame = {
+            "count": int(points.shape[0]),
+            "rgba": int(colors.shape[0]),
+            "opacity": float(opacity),
+            "size": float(size),
+            "shape": str(shape),
+            "total": None if total is None else int(total),
+            "name": None if name is None else str(name),
+        }
+        self.frames.append(frame)
+        slot = self._slot(name)
+        slot["frames"].append(frame)
+        slot["last_positions"] = np.array(points, copy=True)
+        slot["last_rgba"] = np.array(colors, copy=True)
         self.last_positions = np.array(points, copy=True)
         self.last_rgba = np.array(colors, copy=True)
         self.active = True
 
-    def clear(self, *, render=False):
+    def clear(self, *, render=False, name=None):
         self.cleared += 1
-        self.active = False
+        if name is None:
+            self.slots.clear()
+            self.active = False
+            return
+        self.slots.pop(str(name), None)
+        self.active = bool(self.slots)
 
 
 class FakeIren:
@@ -164,6 +193,49 @@ class FakeIren:
 
     def remove_observer(self, tag):
         self.observers.pop(tag, None)
+
+
+class FakePlotter:
+    """多视图测试用的画布替身：交互器可观察、渲染次数可计数。"""
+
+    def __init__(self):
+        self.iren = FakeIren()
+        self.rendered = 0
+        self.renderer = SimpleNamespace(ResetCameraClippingRange=lambda: None)
+
+    def render(self):
+        self.rendered += 1
+
+
+class FakeViewSurfaces:
+    """渲染面替身：只提供 ``PluginSession`` 会读取的字段。"""
+
+    def __init__(self, view_id, volume_session=None):
+        self.view_id = view_id
+        self.volume_session = volume_session
+        self.plotter = FakePlotter()
+        self.intro_overlay = None
+        self.last_3d_spec = None
+        self.canvas_tool_overlay = None
+
+
+def attach_multiview(window, *surfaces):
+    """把窗口桩改成「多视图」：活动渲染面可在给定几套之间切换。"""
+    if not surfaces:
+        return window
+
+    def switch(surface):
+        window.active_surfaces = surface
+        window.plotter = surface.plotter
+        window.volume_session = surface.volume_session
+        return surface
+
+    window.switch_view = switch
+    window.active_surfaces = surfaces[0]
+    window.plotter = surfaces[0].plotter
+    window.volume_session = surfaces[0].volume_session
+    window.left_display_stack = SimpleNamespace(currentWidget=lambda: window.plotter)
+    return window
 
 
 class FakeClock:
@@ -222,7 +294,10 @@ __all__ = [
     "FakeClock",
     "FakeIren",
     "FakeOverlay",
+    "FakePlotter",
+    "FakeViewSurfaces",
     "RecordingReveal",
+    "attach_multiview",
     "make_volume_session",
     "make_window",
     "synthetic_volume",

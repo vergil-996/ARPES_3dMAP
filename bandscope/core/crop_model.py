@@ -736,16 +736,15 @@ def minimal_spatial_bounds(context, data=None) -> tuple:
     return parsed
 
 
-def missing_samples_mask(full_context, reduced_context):
-    """完整一侧网格上「在 full 里有限、在 reduced 里不存在」的体素掩码。
+def _presence_on_full_grid(full_context, reduced_context):
+    """把 reduced 的存在性映射回 full 的紧凑网格。
 
-    两侧都按最小上下文取用：``data``（三维数组）、``full_shape``（三元组，缺省时取
-    ``data`` 自己的形状）与 ``data_bounds``（六元组，缺省时取整块）。reduced 的存在性
-    = ``finite(reduced.data)`` 映射回 full 的紧凑网格；两侧完整形状不同、reduced 的
-    紧凑数组放不进 full 的网格、或缺项时返回 None——调用方据此跳过动画，绝不画错位置。
+    返回 ``(full, present)``：``full`` 是 full 一侧的三维数组，``present`` 是与之同形
+    的布尔掩码（reduced 有限且有效的体素在 full 网格上为 True）。任何缺项、形状对不
+    上或越界都返回 None——调用方据此跳过动画，绝不画错位置。
 
-    过渡动画用它回答两个方向同一个问题：退场时「被去掉的体素在哪」（full = 来源页，
-    reduced = 新页），吸回时「新出现的体素在哪」（full = 新页，reduced = 上一页）。
+    存在性同时看 ``finite`` 与 ``spatial_valid_mask``：旋转裁剪在包围盒内把选区外填
+    成 0，只看有限性会把这些体素当成「仍然存在」，它们既不会飞出也不会飞回。
     """
     if full_context is None or reduced_context is None:
         return None
@@ -773,8 +772,6 @@ def missing_samples_mask(full_context, reduced_context):
         return None
     present = np.zeros(full.shape, dtype=bool)
     block = np.isfinite(reduced)
-    # 旋转裁剪在包围盒内把选区外填成 0：只看有限性会把这些体素当成「仍然存在」，
-    # 它们既不会飞出也不会飞回。带有效掩码时按「有限且有效」判定存在性。
     getter = getattr(reduced_context, "get", None)
     valid = getter("spatial_valid_mask") if callable(getter) else None
     if valid is not None:
@@ -782,7 +779,163 @@ def missing_samples_mask(full_context, reduced_context):
         if valid.shape == block.shape:
             block = block & valid
     present[start[0]:stop[0], start[1]:stop[1], start[2]:stop[2]] = block
+    return full, present
+
+
+def missing_samples_mask(full_context, reduced_context):
+    """完整一侧网格上「在 full 里有限、在 reduced 里不存在」的体素掩码。
+
+    两侧都按最小上下文取用：``data``（三维数组）、``full_shape``（三元组，缺省时取
+    ``data`` 自己的形状）与 ``data_bounds``（六元组，缺省时取整块）。reduced 的存在性
+    = ``finite(reduced.data)`` 映射回 full 的紧凑网格；两侧完整形状不同、reduced 的
+    紧凑数组放不进 full 的网格、或缺项时返回 None——调用方据此跳过动画，绝不画错位置。
+
+    过渡动画用它回答两个方向同一个问题：退场时「被去掉的体素在哪」（full = 来源页，
+    reduced = 新页），吸回时「新出现的体素在哪」（full = 新页，reduced = 上一页）。
+    """
+    parsed = _presence_on_full_grid(full_context, reduced_context)
+    if parsed is None:
+        return None
+    full, present = parsed
     return np.isfinite(full) & ~present
+
+
+def retained_samples_mask(full_context, reduced_context):
+    """完整一侧网格上「在 full 里有限、在 reduced 里依然存在」的体素掩码。
+
+    与 :func:`missing_samples_mask` 是同一份存在性判断的互补结果：裁剪时是框内体素，
+    裁空时是框外体素，旋转裁剪按 ``spatial_valid_mask`` 排除包围盒里被填零的角落。
+    阶段 3 的定向迁移用它描述「从来源页保留进新页」的那部分体素。
+    """
+    parsed = _presence_on_full_grid(full_context, reduced_context)
+    if parsed is None:
+        return None
+    full, present = parsed
+    return np.isfinite(full) & present
+
+
+def _validated_compact_grid(context, data):
+    """校验一个最小上下文是「有效三维紧凑网格」，返回 ``(full_shape, bounds)``。
+
+    紧凑网格必须严格等于 ``data_bounds`` 覆盖的体素数，并且落在完整逻辑形状内；
+    任何一项不成立都返回 None，让差异计算放弃而不是画错位置。
+    """
+    if context is None:
+        return None
+    full_shape = _minimal_full_shape(context, data)
+    bounds = minimal_spatial_bounds(context, data)
+    if len(full_shape) != 3 or any(int(size) <= 0 for size in full_shape):
+        return None
+    if len(bounds) != 6:
+        return None
+    sizes = tuple(tuple(int(size) for size in np.asarray(data).shape[:3]))
+    for axis in range(3):
+        low = int(bounds[2 * axis])
+        high = int(bounds[2 * axis + 1])
+        if low < 0 or high < low or high >= int(full_shape[axis]):
+            return None
+        if int(sizes[axis]) != high - low + 1:
+            return None
+    return full_shape, bounds
+
+
+def _visible_samples(context, data):
+    """一侧自己的「可见样本」：有限且未被 ``spatial_valid_mask`` 排除。
+
+    差异计算两侧都用它做基准：旋转裁剪在包围盒里填零的角落既不算存在、也不算
+    被去掉——它们本来就不参与体渲染。
+    """
+    visible = np.isfinite(data)
+    method = getattr(context, "get", None)
+    valid = method("spatial_valid_mask") if callable(method) else None
+    if valid is not None:
+        valid = np.asarray(valid, dtype=bool)
+        if valid.shape == visible.shape:
+            visible = visible & valid
+    return visible
+
+
+def _project_presence(source_context, source, source_bounds, target_shape, target_bounds):
+    """把 source 的「有限且有效」存在性投影到目标紧凑网格上。
+
+    只填两个网格在完整逻辑空间里的交集，目标网格未被覆盖的体素保持 False；
+    source 与目标完全不重叠时返回全 False。这是兄弟裁剪页、祖先页这类包围盒
+    互不包含的差异计算所必需的：不能用「source 必须整个放进目标网格」的旧约束。
+    """
+    present = np.zeros(tuple(int(size) for size in target_shape), dtype=bool)
+    def getter(key, default=None):
+        method = getattr(source_context, "get", None)
+        return method(key, default) if callable(method) else default
+    block = np.isfinite(source)
+    valid = getter("spatial_valid_mask")
+    if valid is not None:
+        valid = np.asarray(valid, dtype=bool)
+        if valid.shape == block.shape:
+            block = block & valid
+    slices_source = []
+    slices_target = []
+    for axis in range(3):
+        low = max(int(source_bounds[2 * axis]), int(target_bounds[2 * axis]))
+        high = min(
+            int(source_bounds[2 * axis]) + int(source.shape[axis]),
+            int(target_bounds[2 * axis]) + int(target_shape[axis]),
+        )
+        if high <= low:
+            return present
+        slices_source.append(slice(low - int(source_bounds[2 * axis]), high - int(source_bounds[2 * axis])))
+        slices_target.append(slice(low - int(target_bounds[2 * axis]), high - int(target_bounds[2 * axis])))
+    present[tuple(slices_target)] = block[tuple(slices_source)]
+    return present
+
+
+def diff_samples_masks(old_context, new_context):
+    """两张同源三维页的体素集合差：退出与吸回各自的抽样源。
+
+    两侧必须共享同一个 ``full_shape``，且都是有效三维紧凑网格（``data_bounds`` 与
+    ``data`` 形状一致、落在完整形状内）；否则返回 None。返回值都是各自紧凑网格上的
+    布尔掩码：
+
+    - ``removed_in_old``：old 里有限、new 里不存在（退场抽样源）；
+    - ``added_in_new``：new 里有限、old 里不存在（吸回抽样源与 ``VolumeReveal`` 隐藏掩码）；
+    - ``has_removed`` / ``has_added``：两侧是否真的有差异。
+
+    「不存在」同时看 ``finite`` 与 ``spatial_valid_mask``；两页完全没有差异时返回
+    两个空掩码。投影只填两者包围盒的交集，兄弟裁剪页与祖先页不需要一方包含另一方。
+    """
+    if old_context is None or new_context is None:
+        return None
+    try:
+        old = np.asarray(old_context["data"])
+        new = np.asarray(new_context["data"])
+    except Exception:
+        return None
+    if old.ndim != 3 or new.ndim != 3 or old.size == 0 or new.size == 0:
+        return None
+    try:
+        old_grid = _validated_compact_grid(old_context, old)
+        new_grid = _validated_compact_grid(new_context, new)
+    except Exception:
+        return None
+    if old_grid is None or new_grid is None:
+        return None
+    if old_grid[0] != new_grid[0]:
+        return None
+    full_shape = old_grid[0]
+    present_new = _project_presence(
+        new_context, new, new_grid[1], old.shape, old_grid[1]
+    )
+    present_old = _project_presence(
+        old_context, old, old_grid[1], new.shape, new_grid[1]
+    )
+    removed_in_old = _visible_samples(old_context, old) & ~present_new
+    added_in_new = _visible_samples(new_context, new) & ~present_old
+    return {
+        "removed_in_old": removed_in_old,
+        "added_in_new": added_in_new,
+        "has_removed": bool(removed_in_old.any()),
+        "has_added": bool(added_in_new.any()),
+        "full_shape": tuple(int(size) for size in full_shape),
+    }
 
 
 def export_cropped_context(context):

@@ -4,7 +4,8 @@ from dataclasses import replace
 import numpy as np
 
 from bandscope.core.crop_model import (CropSelection, apply_crop_regions, apply_selection,
-                        export_cropped_context, missing_samples_mask, selection_for_context,
+                        diff_samples_masks, export_cropped_context, missing_samples_mask,
+                        retained_samples_mask, selection_for_context,
                         selections_union_mask)
 
 
@@ -293,6 +294,215 @@ class MissingSamplesMaskTests(unittest.TestCase):
         self.assertIsNone(
             missing_samples_mask(self.context, dict(cropped, data=cropped["data"][:, :2]))
         )
+
+class RetainedSamplesMaskTests(unittest.TestCase):
+    """迁移与双向过渡共用的保留体素掩码：full 里有限、reduced 里依然存在。"""
+
+    def setUp(self):
+        self.coords = {"X": np.arange(6.), "Y": np.arange(7.), "E": np.arange(8.)}
+        self.volume = np.arange(6 * 7 * 8, dtype=float).reshape(6, 7, 8)
+        self.context = {"view": "3d", "data": self.volume, "coords": self.coords,
+                        "full_shape": (6, 7, 8)}
+
+    def box(self, bounds, **changes):
+        return replace(CropSelection("3d", ("X", "Y", "E"), tuple(bounds)), **changes)
+
+    def test_axis_aligned_crop_keeps_the_samples_inside_the_box(self):
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        mask = retained_samples_mask(self.context, cropped)
+        expected = np.zeros(self.volume.shape, dtype=bool)
+        expected[1:5, 2:6, 3:8] = True
+        np.testing.assert_array_equal(mask, expected)
+        self.assertEqual(int(mask.sum()), int(cropped["data"].size))
+
+    def test_erase_keeps_everything_outside_the_erased_box(self):
+        erased = apply_selection(
+            self.context, self.box((2, 3, 2, 3, 2, 3), operation="erase")
+        )
+        mask = retained_samples_mask(self.context, erased)
+        expected = np.ones(self.volume.shape, dtype=bool)
+        expected[2:4, 2:4, 2:4] = False
+        np.testing.assert_array_equal(mask, expected)
+        self.assertEqual(int(mask.sum()), int(self.volume.size - 8))
+
+    def test_rotated_crop_excludes_the_zero_filled_corners(self):
+        selection = self.box((1, 4, 2, 5, 3, 7), rotation_angle=0.0)
+        cropped = apply_selection(self.context, selection, rotation_angle=30.0)
+        valid = np.asarray(cropped["spatial_valid_mask"], dtype=bool)
+        self.assertFalse(bool(valid.all()))
+        mask = retained_samples_mask(self.context, cropped)
+        bounds = cropped["data_bounds"]
+        expected = np.zeros(self.volume.shape, dtype=bool)
+        expected[
+            bounds[0]:bounds[1] + 1,
+            bounds[2]:bounds[3] + 1,
+            bounds[4]:bounds[5] + 1,
+        ] = np.isfinite(cropped["data"]) & valid
+        np.testing.assert_array_equal(mask, expected)
+        # 包围盒里被填零的角落不参与保留：它们不在迁移 / 滑移的可见集合里。
+        inside = np.zeros(self.volume.shape, dtype=bool)
+        inside[bounds[0]:bounds[1] + 1, bounds[2]:bounds[3] + 1, bounds[4]:bounds[5] + 1] = True
+        self.assertTrue(bool(np.any(inside & ~mask)))
+
+    def test_non_finite_full_samples_are_never_retained(self):
+        volume = self.volume.copy()
+        volume[1, 2, 3] = np.nan
+        full = dict(self.context, data=volume)
+        cropped = apply_selection(self.context, self.box((0, 4, 0, 5, 0, 7)))
+        mask = retained_samples_mask(full, cropped)
+        self.assertFalse(bool(mask[1, 2, 3]))
+        self.assertTrue(bool(mask[1, 2, 4]))
+
+    def test_stacked_crops_keep_only_the_final_intersection(self):
+        first = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        second = apply_selection(first, self.box((2, 3, 3, 4, 4, 5)))
+        mask = retained_samples_mask(first, second)
+        expected = np.zeros(first["data"].shape, dtype=bool)
+        expected[1:3, 1:3, 1:3] = True
+        np.testing.assert_array_equal(mask, expected)
+
+        chain = apply_crop_regions(
+            self.context,
+            [self.box((1, 4, 2, 5, 3, 7)).to_dict(),
+             self.box((2, 3, 3, 4, 4, 5)).to_dict()],
+        )
+        full_mask = retained_samples_mask(self.context, chain)
+        expected_full = np.zeros(self.volume.shape, dtype=bool)
+        expected_full[2:4, 3:5, 4:6] = True
+        np.testing.assert_array_equal(full_mask, expected_full)
+
+    def test_mismatched_or_missing_contexts_return_none(self):
+        cropped = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        other = dict(self.context, full_shape=(5, 7, 8), data=self.volume[:5])
+        self.assertIsNone(retained_samples_mask(self.context, other))
+        self.assertIsNone(retained_samples_mask(None, cropped))
+        self.assertIsNone(
+            retained_samples_mask(self.context, dict(cropped, data=cropped["data"][:2]))
+        )
+
+
+class DiffSamplesMaskTests(unittest.TestCase):
+    """两张同源三维页的体素差：退场抽样源与吸回抽样源。"""
+
+    def setUp(self):
+        self.coords = {"X": np.arange(6.), "Y": np.arange(7.), "E": np.arange(8.)}
+        self.volume = np.arange(6 * 7 * 8, dtype=float).reshape(6, 7, 8)
+        self.context = {"view": "3d", "data": self.volume, "coords": self.coords,
+                        "full_shape": (6, 7, 8)}
+
+    def box(self, bounds, **changes):
+        return replace(CropSelection("3d", ("X", "Y", "E"), tuple(bounds)), **changes)
+
+    def test_parent_to_child_reports_removed_and_no_added(self):
+        child = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        diff = diff_samples_masks(self.context, child)
+        expected = np.ones(self.volume.shape, dtype=bool)
+        expected[1:5, 2:6, 3:8] = False
+        np.testing.assert_array_equal(diff["removed_in_old"], expected)
+        self.assertFalse(bool(diff["added_in_new"].any()))
+        self.assertTrue(diff["has_removed"])
+        self.assertFalse(diff["has_added"])
+
+    def test_child_to_parent_reports_added_and_no_removed(self):
+        child = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        diff = diff_samples_masks(child, self.context)
+        self.assertFalse(bool(diff["removed_in_old"].any()))
+        expected = np.zeros(self.volume.shape, dtype=bool)
+        expected[1:5, 2:6, 3:8] = True
+        np.testing.assert_array_equal(diff["added_in_new"], ~expected)
+        self.assertFalse(diff["has_removed"])
+        self.assertTrue(diff["has_added"])
+
+    def test_ancestor_to_grandchild_only_reports_the_outer_ring(self):
+        middle = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        leaf = apply_selection(middle, self.box((2, 3, 3, 4, 4, 5)))
+        diff = diff_samples_masks(self.context, leaf)
+        expected = np.ones(self.volume.shape, dtype=bool)
+        expected[2:4, 3:5, 4:6] = False
+        np.testing.assert_array_equal(diff["removed_in_old"], expected)
+        self.assertFalse(bool(diff["added_in_new"].any()))
+        # 反过来：祖先相对孙页只多不少，新增掩码正好是孙页那块以外的全部体素。
+        reverse = diff_samples_masks(leaf, self.context)
+        self.assertFalse(bool(reverse["removed_in_old"].any()))
+        self.assertTrue(reverse["has_added"])
+        expected_added = np.ones(self.volume.shape, dtype=bool)
+        expected_added[2:4, 3:5, 4:6] = False
+        np.testing.assert_array_equal(reverse["added_in_new"], expected_added)
+        self.assertEqual(
+            int(reverse["added_in_new"].sum()),
+            int(self.volume.size - leaf["data"].size),
+        )
+
+    def test_sibling_crops_report_both_directions(self):
+        first = apply_selection(self.context, self.box((0, 3, 0, 3, 0, 3)))
+        second = apply_selection(self.context, self.box((2, 5, 2, 5, 2, 5)))
+        diff = diff_samples_masks(first, second)
+        # first 网格上，落在 second 框里的那一段（本地 2:4）仍然存在，其余被去掉。
+        expected_removed = np.ones(first["data"].shape, dtype=bool)
+        expected_removed[2:4, 2:4, 2:4] = False
+        np.testing.assert_array_equal(diff["removed_in_old"], expected_removed)
+        # second 网格上，本地 0:2 与 first 重叠，其余是新出现的体素。
+        expected_added = np.ones(second["data"].shape, dtype=bool)
+        expected_added[0:2, 0:2, 0:2] = False
+        np.testing.assert_array_equal(diff["added_in_new"], expected_added)
+        self.assertTrue(diff["has_removed"])
+        self.assertTrue(diff["has_added"])
+
+    def test_disjoint_sibling_crops_report_everything_on_both_sides(self):
+        first = apply_selection(self.context, self.box((0, 1, 0, 1, 0, 1)))
+        second = apply_selection(self.context, self.box((4, 5, 5, 6, 6, 7)))
+        diff = diff_samples_masks(first, second)
+        self.assertTrue(bool(diff["removed_in_old"].all()))
+        self.assertTrue(bool(diff["added_in_new"].all()))
+        self.assertEqual(int(diff["removed_in_old"].sum()), int(first["data"].size))
+        self.assertEqual(int(diff["added_in_new"].sum()), int(second["data"].size))
+
+    def test_identical_pages_have_an_empty_diff(self):
+        child = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        diff = diff_samples_masks(child, child)
+        self.assertFalse(diff["has_removed"])
+        self.assertFalse(diff["has_added"])
+        self.assertFalse(bool(diff["removed_in_old"].any()))
+        self.assertFalse(bool(diff["added_in_new"].any()))
+        # 存在性只看有限 / 有效，不看强度值：同一网格里换数值不算差异。
+        scaled = dict(child, data=np.asarray(child["data"]) * 2.0)
+        self.assertFalse(diff_samples_masks(child, scaled)["has_removed"])
+        self.assertFalse(diff_samples_masks(child, scaled)["has_added"])
+
+    def test_rotated_crops_ignore_invalid_corners_on_both_sides(self):
+        first = apply_selection(
+            self.context, self.box((1, 4, 2, 5, 3, 7), rotation_angle=0.0),
+            rotation_angle=30.0,
+        )
+        valid = np.asarray(first["spatial_valid_mask"], dtype=bool)
+        self.assertFalse(bool(valid.all()))
+        diff = diff_samples_masks(first, first)
+        # 两侧都按「有限且有效」判定存在性：填零角落既不算被去掉也不算新出现。
+        self.assertFalse(diff["has_removed"])
+        self.assertFalse(diff["has_added"])
+        np.testing.assert_array_equal(
+            diff["removed_in_old"], np.zeros(first["data"].shape, dtype=bool)
+        )
+        # 同一网格里换强度值不算差异。
+        changed = diff_samples_masks(first, dict(first, data=np.abs(first["data"])))
+        self.assertFalse(changed["has_removed"])
+        self.assertFalse(changed["has_added"])
+
+    def test_mismatched_full_shape_or_invalid_bounds_return_none(self):
+        child = apply_selection(self.context, self.box((1, 4, 2, 5, 3, 7)))
+        self.assertIsNone(diff_samples_masks(self.context, None))
+        self.assertIsNone(diff_samples_masks(None, child))
+        self.assertIsNone(
+            diff_samples_masks(
+                dict(self.context, full_shape=(6, 7, 9), data=self.volume), child
+            )
+        )
+        for bounds in ((-1, 4, 0, 5, 0, 7), (0, 100, 0, 5, 0, 7), (1, 4, 2, 5, 3, 7)):
+            with self.subTest(bounds=bounds):
+                broken = dict(self.context, data_bounds=bounds)
+                self.assertIsNone(diff_samples_masks(broken, child))
+        self.assertIsNone(diff_samples_masks(self.context, {"data": np.zeros((6, 7))}))
+
 
 if __name__ == "__main__":
     unittest.main()

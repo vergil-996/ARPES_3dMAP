@@ -35,6 +35,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 | `plugin_settings` | 在插件管理里该插件条目后的「设置」入口提供设置界面与默认值（API 3） |
 | `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层，粒子落位即点亮真实体素（API 5） |
 | `volume_transition_overlay` | 裁剪 / 裁空之后播放退场、切回来源页时播放吸回：被去掉或新出现的体素以蜂群形式过渡（API 5） |
+| `volume_migration_overlay` | 平铺多视图下裁剪 / 裁空新建三维视图时，保留的体素从来源视图定向流出、再从目标视图边界涌入落位（API 5） |
 
 安装、启动加载、构建脚本、官方目录筛选与主程序升级评估共用同一套判定函数（`bandscope.extensions.compat`），同一份声明到哪儿都是同一个结论和同一句原因。构建脚本会在打包前用当前宿主核对一遍：不通过就不出包。
 
@@ -182,6 +183,28 @@ class Plugin(Plugin):
 - 退场只画粒子，不挂揭示通道；吸回挂带掩码的揭示通道：只有新出现的体素从 0 点亮，其余体素全程保持基线，进度 1 时写回完整基线并摘掉通道。
 - 取消条件与入场相同（交互、离开三维视图、换数据、面板重置、场景变化、旋转预览、会话关闭）；取消与出错都会调用一次 `on_volume_transition_finished(..., completed=False)`。
 - 过渡由宿主在裁剪 / 裁空与页面激活时发起，插件不能自行开始，也没有重播入口。
+
+### 体数据双视图迁移叠加层（API 5）
+
+平铺多视图下裁剪 / 裁空并新建三维视图 V2 时，宿主先尝试双视图定向迁移：来源视图 V1 里保留进 V2 的体素沿「通往 V2」的方向流出并被 V1 掏空，随后从 V2 朝向 V1 的一侧涌入并逐体素落位；视图之间的空隙不出现体素，V1 被掏空的部分最后无粒子平滑长回。插件声明 `volume_migration_overlay` 才参与，否则退回单视图过渡。插件实现五个钩子（默认不参与）：
+
+```python
+class Plugin(Plugin):
+    def volume_migration_point_count(self) -> int: ...   # 0 表示不参与迁移
+    def volume_migration_duration(self) -> float: ...    # 秒；宿主按 0.4~5.0 裁剪
+    def on_volume_migration_started(self, source) -> None: ...
+    def volume_migration_frame(self, source, progress): ...  # 全局进度；None 立即结束这一端
+    def on_volume_migration_finished(self, source, *, completed) -> None: ...
+```
+
+约定：
+
+- 一段迁移由两端组成：`"migrate_out"`（V1 里保留的体素沿流向拉出）与 `"migrate_in"`（同一批体素从 V2 边界涌入并落位）。宿主对两端各调用一次 `on_volume_migration_started` / `on_volume_migration_finished`，两端的 `source_token` 分属两个视图、彼此不同；插件必须让两份状态同时存活，不能像单槽那样互相覆盖。
+- 迁移时 `VolumeIntroSource` 额外给出三个**带默认值**的可选字段：`flow_direction`（单位世界向量；流出指向目标视图边界，涌入指向从来源视图飞入的方向，`None` 表示没有方向信息）、`flow_distance`（沿流向保证穿出 / 源自视口边界外的世界距离，`0` 表示宿主未估算）、`flow_phase`（本端在全局迁移时间轴里的起止窗口，默认 `(0.0, 1.0)`）。三个字段都有默认值，旧插件与旧构造调用不受影响。
+- `volume_migration_frame` 收到的是整段迁移的**全局进度**（0~1），不是本端窗口内的局部进度；插件用 `flow_phase` 换算到自己的时间窗口。实现同样应当是 `(source, progress)` 的纯函数。
+- 点集校验与入场、过渡同一套：`landing` 必填（流出不使用，填 0 即可），`alpha` 可选。涌入端第 0 帧的 `landing` 与 `targets` 一一对应，宿主据此在 V2 里绑定到达场、逐体素点亮；流出端宿主只画粒子，粒子离开视口后剔除。
+- 宿主负责两视图的掏空与长回、双端叠加层、时钟与成对收尾；插件只交回纯数据，不接触 VTK、视图几何或时钟。任一端被取消或出错都会成对调用一次 `on_volume_migration_finished(..., completed=False)`。
+- 未声明 `volume_migration_overlay` 的插件不会收到迁移钩子；`SUPPORTED_API_VERSIONS` 不变（仍为 `{1, 2, 3, 5}`），新增能力与字段都是向后兼容的加法。
 
 ## 构建和验证
 

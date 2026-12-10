@@ -88,12 +88,148 @@ def transition_other_context(spec, context) -> dict:
     return other
 
 
-def capture_pending_transition_display(host) -> None:
+def active_page_cmap(host) -> str:
+    """宿主当前页的输出色带名；拿不到时回退 magma。
+
+    双视图迁移只在启动时取一次：V1 侧用裁剪前的色带，V2 侧用新页的色带，粒子
+    落位颜色因此与各自的体渲染一致。
+    """
+    page_render = getattr(host, "__dict__", {}).get("page_render")
+    try:
+        return str(page_render.get_selected_cmap() or "magma") if page_render is not None else "magma"
+    except Exception:
+        return "magma"
+
+
+def render_bounds_signature(context) -> dict:
+    """数据体世界包围盒签名：形状 + 局部边界 + 完整形状。
+
+    用于判断新旧页是否占据同一个世界包围盒：裁空保留整网格（签名相同，直接沿用
+    父视图相机），裁剪 / 体量 ROI 缩小网格（签名不同，需要重新居中适配）。
+    """
+    if not isinstance(context, dict):
+        return {}
+    try:
+        shape = tuple(int(size) for size in np.asarray(context.get("data")).shape)
+    except Exception:
+        shape = ()
+    try:
+        raw_bounds = context.get("data_bounds")
+        bounds = tuple(int(value) for value in raw_bounds) if raw_bounds is not None else ()
+    except (TypeError, ValueError):
+        bounds = ()
+    try:
+        raw_full = context.get("full_shape")
+        full_shape = tuple(int(size) for size in raw_full) if raw_full else ()
+    except (TypeError, ValueError):
+        full_shape = ()
+    return {"shape": shape, "data_bounds": bounds, "full_shape": full_shape}
+
+
+def _plain_vector3(value):
+    try:
+        values = value.to_list()
+    except AttributeError:
+        values = value
+    try:
+        result = tuple(float(component) for component in values)
+    except (TypeError, ValueError):
+        return None
+    if len(result) != 3 or not all(np.isfinite(result)):
+        return None
+    return result
+
+
+def inherit_camera_snapshot(host, context):
+    """父视图当前相机姿态的快照，供新开的三维结果页继承观察朝向。
+
+    ``bounds`` 是父页的包围盒签名；新页首帧拿它与自己的渲染上下文比较，相同就
+    原样沿用相机（典型是裁空），不同则只继承方向、围绕新数据体重新居中适配。
+    拿不到相机或数据时返回 None，新页照常走默认取景。
+    """
+    camera = getattr(getattr(host, "plotter", None), "camera", None)
+    if camera is None:
+        return None
+    position = _plain_vector3(getattr(camera, "position", None))
+    focal_point = _plain_vector3(getattr(camera, "focal_point", None))
+    view_up = _plain_vector3(getattr(camera, "up", None))
+    if position is None or focal_point is None or view_up is None:
+        return None
+    distance = float(np.linalg.norm(np.asarray(position) - np.asarray(focal_point)))
+    if not np.isfinite(distance) or distance <= 1e-9:
+        return None
+    try:
+        parallel_projection = bool(camera.GetParallelProjection())
+    except Exception:
+        parallel_projection = False
+    try:
+        parallel_scale = float(camera.GetParallelScale())
+    except Exception:
+        parallel_scale = 1.0
+    if not np.isfinite(parallel_scale) or parallel_scale <= 0.0:
+        parallel_scale = 1.0
+    state = getattr(host, "__dict__", {})
+    return {
+        "position": position,
+        "focal_point": focal_point,
+        "view_up": view_up,
+        "parallel_projection": parallel_projection,
+        "parallel_scale": parallel_scale,
+        "e_flip_applied": bool(state.get("_camera_e_flip_applied", False)),
+        "bounds": render_bounds_signature(context),
+    }
+
+
+def transition_display_snapshot(host, *, volume_session=None, spec=None):
+    """导出某套体渲染会话的显示数组快照；没有可用数据时返回 None。
+
+    显式给出 ``volume_session`` 时就用它（失焦预捕获）；否则从活动渲染面上取，
+    但只有当那个视图上一次渲染的正是 ``spec`` 时才用它的会话——切焦之后活动视图
+    已经是新视图，绝不能把新视图的缓冲当成上一页。
+    """
+    surfaces = getattr(host, "active_surfaces", None)
+    if volume_session is None and surfaces is not None:
+        candidate = getattr(surfaces, "volume_session", None)
+        session_spec = getattr(surfaces, "last_3d_spec", None)
+        pages_match = spec is None or (
+            session_spec is not None
+            and str(getattr(session_spec, "page_id", "")) == str(getattr(spec, "page_id", ""))
+        )
+        if candidate is not None and pages_match:
+            volume_session = candidate
+    if volume_session is None and (surfaces is None or spec is None):
+        volume_session = getattr(host, "volume_session", None)
+    if volume_session is None or not getattr(volume_session, "active", False):
+        return None
+    arrays = volume_session.export_display_arrays()
+    domain = volume_session.domain()
+    if arrays is None or domain is None:
+        return None
+    # 裸 __new__ 的主窗口桩没有构造 QWidget：sip 属性查找会抛 RuntimeError，
+    # 只从实例 __dict__ 取页面渲染器。
+    page_render = getattr(host, "__dict__", {}).get("page_render")
+    try:
+        cmap = str(page_render.get_selected_cmap() or "magma") if page_render is not None else "magma"
+    except Exception:
+        cmap = "magma"
+    full_shape, bounds = domain
+    return {
+        "display": arrays,
+        "shape": tuple(int(size) for size in volume_session.shape),
+        "full_shape": tuple(int(size) for size in full_shape),
+        "data_bounds": tuple(int(value) for value in bounds),
+        "level_info": dict(volume_session.level_info or {}),
+        "cmap": cmap,
+        "page_id": str(getattr(spec, "page_id", "") or ""),
+    }
+
+
+def capture_pending_transition_display(host, *, spec=None, volume_session=None) -> None:
     """换页之前把上一页的显示数组快照进待播载荷（映射滑移的起点）。
 
-    必须在新页体数据接进管线之前做：会话重建、换数据或体量裁剪清空会话都会改写
-    通道缓冲。只在有就绪的过渡插件愿意播放时捕获；任何一步失败都只让本次过渡
-    不滑移。模块级函数：裁剪混入与页面激活共用，不要求宿主另外实现方法。
+    必须在新页体数据接进管线之前做：会话重建、换数据或新页渲染都会改写通道缓冲。
+    只在有就绪的过渡插件愿意播放时捕获；任何一步失败都只让本次过渡不滑移。
+    模块级函数：裁剪混入与页面激活共用，不要求宿主另外实现方法。
     """
     state = getattr(host, "__dict__", {})
     payload = state.get("_pending_volume_transition")
@@ -101,20 +237,17 @@ def capture_pending_transition_display(host) -> None:
         return
     if payload.get("outgoing_failed"):
         return
-    previous = state.get("_last_3d_spec")
-    # 渲染面属性是类上的 property，不能从 __dict__ 里取。
-    volume_session = getattr(host, "volume_session", None)
+    surfaces = getattr(host, "active_surfaces", None)
+    if spec is None:
+        spec = getattr(surfaces, "last_3d_spec", None) if surfaces is not None else None
+        if spec is None:
+            spec = state.get("_last_3d_spec")
     other = payload.get("other")
     other_page = str(other.get("page_id", "")) if isinstance(other, dict) else ""
-    if (
-        previous is None
-        or volume_session is None
-        or not getattr(volume_session, "active", False)
-        or (other_page and other_page != str(getattr(previous, "page_id", "") or ""))
-    ):
+    if spec is None or (other_page and other_page != str(getattr(spec, "page_id", "") or "")):
         print(
             "Volume transition snapshot skipped: no previous 3D page matching the payload"
-            f" (previous={getattr(previous, 'page_id', None)}, payload={other_page})"
+            f" (previous={getattr(spec, 'page_id', None)}, payload={other_page})"
         )
         payload["outgoing_failed"] = True
         return
@@ -125,28 +258,18 @@ def capture_pending_transition_display(host) -> None:
         payload["outgoing_failed"] = True
         return
     try:
-        arrays = volume_session.export_display_arrays()
-        domain = volume_session.domain()
-        page_render = getattr(host, "page_render", None)
-        cmap = str(page_render.get_selected_cmap() or "magma") if page_render is not None else "magma"
+        snapshot = transition_display_snapshot(
+            host, volume_session=volume_session, spec=spec
+        )
     except Exception as exc:
         print(f"Volume transition snapshot unavailable: {exc}")
         payload["outgoing_failed"] = True
         return
-    if arrays is None or domain is None:
+    if snapshot is None:
         print("Volume transition snapshot skipped: the session has no display arrays")
         payload["outgoing_failed"] = True
         return
-    full_shape, bounds = domain
-    payload["outgoing"] = {
-        "display": arrays,
-        "shape": tuple(int(size) for size in volume_session.shape),
-        "full_shape": tuple(int(size) for size in full_shape),
-        "data_bounds": tuple(int(value) for value in bounds),
-        "level_info": dict(volume_session.level_info or {}),
-        "cmap": cmap,
-        "page_id": str(getattr(previous, "page_id", "") or ""),
-    }
+    payload["outgoing"] = snapshot
 
 
 class CropInteractionMixin:
@@ -622,6 +745,8 @@ class CropInteractionMixin:
         volume_roi = home_volume_crop and abs(rotation_angle) < 1e-6
         self._persist_active_page_state()
         params = copy.deepcopy(source.params)
+        # 相机继承是一次性的：来源页若还留着上一轮快照，不能被派生页继续带下去。
+        params.pop("inherit_camera_from", None)
         kind = source.page_kind
         scope_id = source.data_scope_id
         if home_volume_crop:
@@ -674,18 +799,59 @@ class CropInteractionMixin:
                 "axis": axis_index, "index": index, "mode": "integral", "range": (index, index),
             }
         if selection.view == "3d" and cropped.get("view") == "3d" and context.get("view") == "3d":
+            # V2 默认继承 V1 的观察朝向：父视图相机快照记在一次性视图元数据里，
+            # 新页首帧取景时消费；裁剪 / 裁空都沿用同一套语义。
+            inherited_camera = inherit_camera_snapshot(self, context)
+            if inherited_camera is not None:
+                params["inherit_camera_from"] = inherited_camera
             # 退场：被去掉的体素所在的来源页交给宿主，新页首帧渲染之后播放。
             self._pending_volume_transition = {
                 "kind": "exit",
                 "page_id": spec.page_id,
                 "other": transition_other_context(source, context),
             }
-            # 立刻取走来源页的显示数组：体量裁剪随后会清空体渲染会话（见
-            # _invalidate_scope_render_state），渲染时再取就来不及了。
+            # 立刻取走来源页的显示数组：新页渲染会改写会话缓冲，渲染时再取就来不及了。
             capture_pending_transition_display(self)
+            # 双视图定向迁移的载荷：来源视图 + 来源上下文。平铺多视图、两视图都在网格
+            # 可见、插件声明 volume_migration_overlay 时才消费；其余场景原样退回上面的
+            # 单视图退场（放大模式 / 旧插件 / V1 不可用 / 超体素上限）。
+            self._pending_volume_migration = {
+                "page_id": spec.page_id,
+                "source_view_id": getattr(
+                    self.__dict__.get("_active_surfaces"), "view_id", None
+                ),
+                "other": transition_other_context(source, context),
+                "context": context,
+                "cmap": active_page_cmap(self),
+            }
+        if volume_roi:
+            # ROI 换了数据域：派生缓存必须在激活新页之前失效。这里只清缓存，
+            # 不清父视图的体渲染会话——清会话会让新页首帧被二次刷新打断。
+            invalidate = getattr(self, "_invalidate_denoise_dependents", None)
+            if callable(invalidate):
+                try:
+                    invalidate()
+                except Exception as exc:
+                    # 裸 __new__ 的部分宿主替身没有 Qt / 缓存状态：失效失败不能
+                    # 阻断裁剪建页，真实宿主这里只会清缓存、不会抛。
+                    print(
+                        f"ROI cache invalidation skipped: {type(exc).__name__}: {exc}"
+                    )
         controller.popup.hide()
+        workspace = getattr(self, "left_workspace", None)
+        uses_result_views = callable(getattr(workspace, "add_result_page", None))
         _publish_result_page(self, spec)
         if volume_roi:
-            self._invalidate_scope_render_state()
-            self._request_scope_denoise_if_needed(spec)
-            self.global_refresh()
+            # 真实宿主已经开新视图并激活页面（激活链路自己会请求去噪与刷新），
+            # 这里不再二次刷新。只有旧单视图替身的 add_page 不会重新激活时兜底。
+            current = None
+            try:
+                current = getattr(self, "left_workspace", None).current_spec()
+            except Exception:
+                current = None
+            if (
+                not uses_result_views
+                and str(getattr(current, "page_id", "")) != str(getattr(spec, "page_id", ""))
+            ):
+                self._request_scope_denoise_if_needed(spec)
+                self.global_refresh()

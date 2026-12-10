@@ -24,6 +24,7 @@ from bandscope.core.crop_model import (
     waterfall_offsets,
 )
 from bandscope.app.refactored_app import My3DAnalyzer
+from bandscope.app.crop_integration import render_bounds_signature
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.axis_interval import AxisInterval
 from bandscope.core.data_scope import DataScopeDescriptor, ScopedDataVolume
@@ -723,6 +724,29 @@ class CropExportMetadataTests(unittest.TestCase):
         self.assertIsNone(analyzer._build_export_payload(spec, None, {"delay": np.arange(3.0)}))
 
 
+class _FakeCamera:
+    """父视图相机的最小替身：只提供快照读取与平行投影字段。"""
+
+    def __init__(self):
+        self.position = (10.0, 20.0, 30.0)
+        self.focal_point = (1.0, 2.0, 3.0)
+        self.up = (0.0, 0.0, 1.0)
+        self._parallel = True
+        self._scale = 5.0
+
+    def GetParallelProjection(self):
+        return self._parallel
+
+    def SetParallelProjection(self, value):
+        self._parallel = bool(value)
+
+    def GetParallelScale(self):
+        return self._scale
+
+    def SetParallelScale(self, value):
+        self._scale = float(value)
+
+
 class OnCutTests(unittest.TestCase):
     """CropInteractionMixin.on_cut with a stubbed analyzer surface."""
 
@@ -837,6 +861,31 @@ class OnCutTests(unittest.TestCase):
         self.assertNotIn("clip_ranges", child.params)
         self.assertTrue(child.params["local_crop_denoise"])
 
+    def test_home_volume_crop_records_the_source_view_for_the_migration(self):
+        """3D 裁剪建页时除单视图退场载荷外，还要落下来源视图的迁移载荷。"""
+        context = _grid_context()
+        selection = CropSelection("3d", ("X", "Y", "E"), (-1.0, 0.5, 0.5, 2.5, 3.0, 8.0))
+        spec = AnalysisPageSpec("home", "原始视图", "home", "system", params={})
+        analyzer = self._make_analyzer(spec, context, selection)
+        analyzer.__dict__["_active_surfaces"] = SimpleNamespace(view_id="v1")
+        # 裸 __new__ 桩没有构造 QWidget：这里只验证载荷，兜底刷新不参与。
+        analyzer.global_refresh = lambda: None
+
+        analyzer.on_cut()
+
+        child = analyzer.added
+        self.assertIsNotNone(child)
+        payload = analyzer.__dict__["_pending_volume_migration"]
+        self.assertEqual(payload["page_id"], child.page_id)
+        self.assertEqual(payload["source_view_id"], "v1")
+        self.assertIs(payload["context"], context)
+        self.assertIs(payload["other"]["data"], context["data"])
+        self.assertEqual(payload["cmap"], "magma")
+        # 单视图退场载荷照旧存在，供放大模式 / 旧插件降级。
+        transition = analyzer.__dict__["_pending_volume_transition"]
+        self.assertEqual(transition["kind"], "exit")
+        self.assertEqual(transition["page_id"], child.page_id)
+
     def test_home_volume_roi_registers_scope_without_regions(self):
         context = _grid_context()
         selection = CropSelection("3d", ("X", "Y", "E"), (-1.0, 0.5, 0.5, 2.5, 3.0, 8.0))
@@ -847,9 +896,14 @@ class OnCutTests(unittest.TestCase):
         analyzer._validate_denoise_for_descriptor = lambda *a: None
         descriptor = SimpleNamespace(scope_id="roi-1", label="ROI #1")
         analyzer._register_roi_scope = lambda bounds: descriptor
-        analyzer._invalidate_scope_render_state = lambda: None
-        analyzer._request_scope_denoise_if_needed = lambda _spec: None
-        analyzer.global_refresh = lambda: None
+        calls = []
+        analyzer._invalidate_denoise_dependents = lambda: calls.append("invalidate")
+        analyzer._invalidate_scope_render_state = Mock()
+        analyzer._request_scope_denoise_if_needed = lambda _spec: calls.append("denoise")
+        analyzer.global_refresh = lambda: calls.append("refresh")
+        analyzer.left_workspace.add_page = lambda new_spec: (
+            calls.append("publish"), setattr(analyzer, "added", new_spec)
+        )[-1]
         analyzer.on_cut()
         child = analyzer.added
         self.assertIsNotNone(child)
@@ -858,6 +912,72 @@ class OnCutTests(unittest.TestCase):
         self.assertNotIn("crop_regions", child.params)
         self.assertNotIn("local_crop_denoise", child.params)
         self.assertEqual(child.params["clip_ranges"], list(child.params["precise_logical_bounds"]))
+        # 缓存失效必须发生在新页进工作区之前；父视图的体渲染会话不能被清。
+        self.assertEqual(calls[:2], ["invalidate", "publish"])
+        analyzer._invalidate_scope_render_state.assert_not_called()
+        # 旧单视图 add_page 替身不会重新激活页面，保留一次兜底刷新。
+        self.assertEqual(calls[2:], ["denoise", "refresh"])
+
+    def test_home_volume_roi_skips_the_follow_up_refresh_when_the_page_is_active(self):
+        context = _grid_context()
+        selection = CropSelection("3d", ("X", "Y", "E"), (-1.0, 0.5, 0.5, 2.5, 3.0, 8.0))
+        spec = AnalysisPageSpec("home", "原始视图", "home", "system", params={})
+        analyzer = self._make_analyzer(spec, context, selection)
+        analyzer.original_raw_data = np.zeros((6, 7, 8, 1), dtype=np.float32)
+        analyzer.global_denoise_methods = {}
+        analyzer._validate_denoise_for_descriptor = lambda *a: None
+        analyzer._register_roi_scope = lambda bounds: SimpleNamespace(scope_id="roi-1", label="ROI #1")
+        calls = []
+        analyzer._invalidate_denoise_dependents = lambda: calls.append("invalidate")
+        analyzer._invalidate_scope_render_state = Mock()
+        analyzer._request_scope_denoise_if_needed = Mock()
+        analyzer.global_refresh = Mock()
+
+        def publish(new_spec):
+            # 真实宿主：add_result_page 会开新视图并激活页面。
+            analyzer.left_workspace = SimpleNamespace(current_spec=lambda: new_spec)
+            analyzer.added = new_spec
+            calls.append("publish")
+            return "view-1"
+
+        analyzer._publish_result_page = publish
+        analyzer.on_cut()
+
+        self.assertIsNotNone(analyzer.added)
+        self.assertEqual(calls, ["invalidate", "publish"])
+        analyzer._request_scope_denoise_if_needed.assert_not_called()
+        analyzer.global_refresh.assert_not_called()
+        analyzer._invalidate_scope_render_state.assert_not_called()
+
+    def test_3d_result_records_the_parent_camera_for_first_frame_inheritance(self):
+        context = _grid_context()
+        selection = CropSelection("3d", ("X", "Y", "E"), (-1.0, 0.5, 0.5, 2.5, 3.0, 8.0))
+        spec = AnalysisPageSpec("home", "原始视图", "home", "system", params={})
+        spec.params["inherit_camera_from"] = {"position": (9.0, 9.0, 9.0)}
+        analyzer = self._make_analyzer(spec, context, selection)
+        analyzer.original_raw_data = np.zeros((6, 7, 8, 1), dtype=np.float32)
+        analyzer.global_denoise_methods = {}
+        analyzer._validate_denoise_for_descriptor = lambda *a: None
+        analyzer._register_roi_scope = lambda bounds: SimpleNamespace(scope_id="roi-1", label="ROI #1")
+        analyzer._invalidate_denoise_dependents = lambda: None
+        analyzer._request_scope_denoise_if_needed = lambda _spec: None
+        analyzer.global_refresh = lambda: None
+        camera = _FakeCamera()
+        analyzer.plotter = SimpleNamespace(camera=camera)
+        analyzer.__dict__["_camera_e_flip_applied"] = True
+
+        analyzer.on_cut()
+
+        child = analyzer.added
+        snapshot = child.params["inherit_camera_from"]
+        # 来源页残留的旧快照被覆盖，记录的是父视图此刻的真实姿态。
+        self.assertEqual(snapshot["position"], camera.position)
+        self.assertEqual(snapshot["focal_point"], camera.focal_point)
+        self.assertEqual(snapshot["view_up"], camera.up)
+        self.assertTrue(snapshot["parallel_projection"])
+        self.assertEqual(snapshot["parallel_scale"], 5.0)
+        self.assertTrue(snapshot["e_flip_applied"])
+        self.assertEqual(snapshot["bounds"], render_bounds_signature(context))
 
 
 if __name__ == "__main__":

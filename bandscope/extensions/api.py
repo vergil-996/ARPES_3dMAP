@@ -41,14 +41,19 @@ from bandscope.extensions.compat import (  # noqa: F401
     CAPABILITY_PLUGIN_SETTINGS,
     CAPABILITY_RESULT_CURVE_1D,
     CAPABILITY_VOLUME_INTRO_OVERLAY,
+    CAPABILITY_VOLUME_MIGRATION_OVERLAY,
     CAPABILITY_VOLUME_TRANSITION_OVERLAY,
     DERIVED_CAPABILITIES,
     INTRO_CAPABILITIES,
+    MIGRATION_CAPABILITIES,
+    MIGRATION_KINDS,
     SUPPORTED_API_VERSIONS,
     SUPPORTED_CAPABILITIES,
     TRANSITION_CAPABILITIES,
     TRANSITION_KIND_ENTER,
     TRANSITION_KIND_EXIT,
+    TRANSITION_KIND_MIGRATE_IN,
+    TRANSITION_KIND_MIGRATE_OUT,
     TRANSITION_KINDS,
     evaluate_compatibility,
     parse_requires_app,
@@ -516,6 +521,42 @@ class Plugin(abc.ABC):
         self, source: "VolumeIntroSource", *, completed: bool
     ) -> None:
         """本次过渡结束时调用一次；``completed`` 为假表示被跳过、取消或出错。"""
+
+    # -- API 5：双视图定向迁移叠加层（默认不参与） -----------------------
+    def volume_migration_point_count(self) -> int:
+        """希望宿主为双视图迁移抽样多少个保留体素；0 表示不参与迁移。
+
+        宿主按 :data:`MIN_INTRO_POINTS` ~ :data:`MAX_INTRO_POINTS` 裁剪。迁移只在
+        平铺多视图下由宿主发起，未声明 ``volume_migration_overlay`` 能力的插件不会
+        收到这些钩子。
+        """
+        return 0
+
+    def volume_migration_duration(self) -> float:
+        """双端迁移（流出 + 涌入 + 来源视图长回）的时间轴时长（秒）；宿主裁剪到 0.4~5.0。"""
+        return 0.0
+
+    def on_volume_migration_started(self, source: "VolumeIntroSource") -> None:
+        """宿主即将播放一段双视图迁移时，对每一端各调用一次；在这里准备粒子状态。
+
+        ``source.kind`` 取 :data:`MIGRATION_KINDS` 之一；同一段迁移的流出端与涌入端
+        会给出不同的 ``source_token``（分别属于来源视图与目标视图），插件必须让两份
+        状态同时存活，不能像单槽那样互相覆盖。
+        """
+
+    def volume_migration_frame(self, source: "VolumeIntroSource", progress: float):
+        """按全局进度交回该端的一帧点集；返回 None 表示立即结束这一端。
+
+        ``progress`` 是整段迁移的全局进度（0~1），不是本端窗口内的局部进度；插件
+        用 ``source.flow_phase`` 把全局进度换算成自己的时间窗口。实现应当是
+        ``(source, progress)`` 的纯函数。
+        """
+        return None
+
+    def on_volume_migration_finished(
+        self, source: "VolumeIntroSource", *, completed: bool
+    ) -> None:
+        """本端迁移结束时调用一次；``completed`` 为假表示被取消、打断或出错。"""
 
 
 @dataclass
@@ -1250,6 +1291,11 @@ class VolumeIntroSource:
     ``kind`` 区分用途：``"intro"``（默认，入场）、``"exit"``（退场）与 ``"enter"``
     （吸回）。过渡时 ``shape`` / ``origin`` 描述**目标体素所在的那套网格**，插件据此
     决定散开范围；``"exit"`` 的粒子最终飞出视野外，不落在任何体素上。
+
+    双视图定向迁移另用 :data:`MIGRATION_KINDS` 的 ``kind``：``"migrate_out"`` 从来源
+    视图流出，``"migrate_in"`` 从目标视图边界涌入。此时 ``flow_direction`` /
+    ``flow_distance`` / ``flow_phase`` 给出宿主算好的流向、逃逸距离与全局时间窗口；
+    三个字段都有默认值，旧插件与旧构造调用不受影响。
     """
 
     plugin_id: str
@@ -1268,8 +1314,18 @@ class VolumeIntroSource:
         default_factory=lambda: np.zeros(0, dtype=np.float32)
     )
     max_points: int = MAX_INTRO_POINTS
-    #: 用途：``"intro"``（入场，默认）、``"exit"``（退场）或 ``"enter"``（吸回）。
+    #: 用途：``"intro"``（入场，默认）、``"exit"``（退场）或 ``"enter"``（吸回）；
+    #: 双视图迁移另取 :data:`MIGRATION_KINDS` 之一。
     kind: str = "intro"
+    #: 迁移的世界方向（单位向量）：``"migrate_out"`` 指向目标视图边界，
+    #: ``"migrate_in"`` 指向从来源视图边界飞入的方向。None 表示没有方向信息，
+    #: 插件回退到自己的默认方向。
+    flow_direction: Optional[Tuple[float, float, float]] = None
+    #: 沿 ``flow_direction`` 保证穿出 / 源自视口边界外的世界距离；0 表示宿主没有
+    #: 估算，插件按数据体大小兜底。
+    flow_distance: float = 0.0
+    #: 本侧粒子在全局迁移时间轴里的起止窗口（0~1），插件据此对齐两端的节奏。
+    flow_phase: Tuple[float, float] = (0.0, 1.0)
 
     @property
     def point_count(self) -> int:

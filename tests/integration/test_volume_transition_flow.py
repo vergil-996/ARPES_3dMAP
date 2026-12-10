@@ -375,17 +375,18 @@ class SwarmTransitionFlowTests(unittest.TestCase):
         analyzer._arm_page_transition(child)
         payload = analyzer.__dict__.get("_pending_volume_transition")
         self.assertIsNotNone(payload)
-        self.assertEqual(payload["kind"], "exit")
+        # 装弹只落上一页与 auto 标记；方向等新页首帧按体素差集判定。
+        self.assertEqual(payload["kind"], "auto")
         self.assertEqual(payload["page_id"], "cut")
         self.assertEqual(payload["other"]["page_id"], "home")
 
-        # 反方向（子页 → 父页）仍然是吸回。
+        # 反方向（子页 → 父页）同样先落 auto，首帧判成吸回。
         analyzer.__dict__["_last_3d_spec"] = child
         analyzer.__dict__["_pending_volume_transition"] = None
         analyzer._arm_page_transition(parent)
         payload = analyzer.__dict__.get("_pending_volume_transition")
         self.assertIsNotNone(payload)
-        self.assertEqual(payload["kind"], "enter")
+        self.assertEqual(payload["kind"], "auto")
 
         # 无关页面之间不落载荷；裁剪创建时落下的同页退场载荷原样保留。
         analyzer.__dict__["_last_3d_spec"] = SimpleNamespace(page_id="other", params={})

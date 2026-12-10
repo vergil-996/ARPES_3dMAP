@@ -15,8 +15,13 @@ from bandscope.extensions.api import (
     PluginManifest,
 )
 from bandscope.extensions.compat import (
+    CAPABILITY_VOLUME_MIGRATION_OVERLAY,
+    MIGRATION_CAPABILITIES,
+    MIGRATION_KINDS,
     SUPPORTED_API_VERSIONS,
     SUPPORTED_CAPABILITIES,
+    TRANSITION_KIND_MIGRATE_IN,
+    TRANSITION_KIND_MIGRATE_OUT,
     AppRequirement,
     compare_versions,
     evaluate_compatibility,
@@ -156,6 +161,41 @@ class EvaluateCompatibilityTests(unittest.TestCase):
     def test_manifest_accepts_when_verdict_accepts(self):
         manifest = PluginManifest.from_mapping(manifest_payload(requires_app=">=1.10.0,<1.12.0"))
         manifest.check_compatibility("1.11.2")
+
+
+class MigrationCapabilityTests(unittest.TestCase):
+    """双视图迁移能力：加法式扩展，旧插件与旧接口集合不受影响。"""
+
+    def test_migration_capability_is_supported_and_api_set_is_unchanged(self):
+        self.assertIn(CAPABILITY_VOLUME_MIGRATION_OVERLAY, SUPPORTED_CAPABILITIES)
+        self.assertEqual(
+            MIGRATION_CAPABILITIES, (CAPABILITY_VOLUME_MIGRATION_OVERLAY,)
+        )
+        self.assertEqual(SUPPORTED_API_VERSIONS, frozenset({1, 2, 3, 5}))
+
+    def test_plugin_declaring_the_migration_capability_is_accepted(self):
+        result = verdict(
+            capabilities=["volume_intro_overlay", "volume_migration_overlay"]
+        )
+        self.assertTrue(result.ok, result.reason)
+
+    def test_unknown_capability_is_still_refused_next_to_migration(self):
+        result = verdict(
+            capabilities=["volume_migration_overlay", "teleport"]
+        )
+        self.assertFalse(result.ok)
+        self.assertFalse(result.capabilities_ok)
+        self.assertEqual(result.missing_capabilities, ("teleport",))
+
+    def test_migration_kinds_are_explicit_and_separate_from_transitions(self):
+        self.assertEqual(
+            MIGRATION_KINDS,
+            (TRANSITION_KIND_MIGRATE_OUT, TRANSITION_KIND_MIGRATE_IN),
+        )
+        self.assertEqual(TRANSITION_KIND_MIGRATE_OUT, "migrate_out")
+        self.assertEqual(TRANSITION_KIND_MIGRATE_IN, "migrate_in")
+        self.assertNotIn(TRANSITION_KIND_MIGRATE_OUT, ("exit", "enter"))
+        self.assertNotIn(TRANSITION_KIND_MIGRATE_IN, ("exit", "enter"))
 
 
 class VersionOrderingTests(unittest.TestCase):

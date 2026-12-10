@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import unittest
@@ -19,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from bandscope.core.crop_model import CropSelection, apply_selection
+from bandscope.core.crop_model import CropSelection, apply_selection, diff_samples_masks
 from bandscope.extensions.plugin_host import (
     INTRO_LANDING_GAIN_MAX,
     INTRO_OVERLAY_EPSILON,
@@ -48,7 +49,9 @@ from tests.support.volume_intro import (
     LEVELS,
     FakeClock,
     FakeOverlay,
+    FakeViewSurfaces,
     RecordingReveal,
+    attach_multiview,
     make_volume_session,
     make_window,
     synthetic_volume,
@@ -56,7 +59,7 @@ from tests.support.volume_intro import (
 
 # 宿主画第一帧时才导入渲染模块；提前导入，避免在假时钟下发生重量级导入。
 from bandscope.rendering import volume_intro as _rendering_intro  # noqa: F401
-from bandscope.rendering.volume_intro import intro_rgba
+from bandscope.rendering.volume_intro import EXIT_OVERLAY_NAME, OVERLAY_NAME, intro_rgba
 
 PLUGIN_ID = "transition_probe"
 REQUIRES_APP = ">=1.25.0,<2.0.0"
@@ -806,6 +809,325 @@ class StatsTests(TransitionSessionTestCase):
         self.assertGreaterEqual(stats["frames"], 1)
         self.session.cancel_volume_transition()
         self.assertIsNone(self.session.transition_reveal_stats())
+
+
+class MultiViewTransitionTests(TransitionSessionTestCase):
+    """多视图：过渡只画在启动时绑定的那套渲染面上，失焦只收旧视图。"""
+
+    def setUp(self):
+        super().setUp()
+        # 多视图里不能用注入的单例替身：每个视图要有自己的叠加层。
+        self.session._intro_overlay = None
+        self.first = FakeViewSurfaces("v1", self.volume_session)
+        self.first.intro_overlay = self.overlay
+        second_data = synthetic_volume(self.volume_shape)
+        self.second_session, self.second_plotter = make_volume_session(second_data)
+        self.addCleanup(self.second_plotter.close)
+        self.second = FakeViewSurfaces("v2", self.second_session)
+        self.second.intro_overlay = FakeOverlay()
+        self.window = attach_multiview(self.window, self.first, self.second)
+        self.session.window = self.window
+
+    def _render_on_second(self, context):
+        self.second_session.render(
+            context["data"],
+            LEVELS,
+            "linear",
+            show_axes=False,
+            render=False,
+            data_bounds=context.get("data_bounds"),
+            full_shape=context.get("full_shape"),
+        )
+
+    def test_an_intro_on_v1_then_a_transition_on_v2_uses_v2_overlay(self):
+        self.assertTrue(self.session.begin_volume_intro())
+        timer = self.session._intro_timer
+        if timer is not None:
+            timer.stop()
+        self.assertGreater(len(self.first.intro_overlay.frames), 0)
+        first_frames = len(self.first.intro_overlay.frames)
+        self.session.cancel_volume_intro()
+
+        self.window.switch_view(self.second)
+        self.window.current_render_context = self.cropped_context
+        self._render_on_second(self.cropped_context)
+        self.assertTrue(self.session.begin_volume_transition("exit", self.full_context))
+        timer = self.session._transition_timer
+        if timer is not None:
+            timer.stop()
+
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        self.assertIs(run.overlay, self.second.intro_overlay)
+        self.assertIs(run.plotter, self.second.plotter)
+        self.assertIs(run.volume_session, self.second_session)
+        self.assertEqual(run.view_id, "v2")
+        self.assertGreater(len(self.second.intro_overlay.frames), 0)
+        # V1 的叠加层没有收到 V2 的任何一帧。
+        self.assertEqual(len(self.first.intro_overlay.frames), first_frames)
+        self.assertFalse(self.first.intro_overlay.active)
+        self.session.cancel_volume_transition()
+
+    def test_cancel_for_surfaces_stops_only_the_running_view(self):
+        self.assertTrue(self.begin_enter())
+        self.tick(0.2)
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        reveal = run.reveal
+        self.assertIsNotNone(reveal)
+        self.assertTrue(reveal.active)
+
+        self.window.switch_view(self.second)
+        self.session.cancel_for_surfaces(self.first)
+
+        self.assertIsNone(self.session._transition)
+        self.assertIsNone(run.reveal)
+        self.assertIsNone(run.overlay)
+        self.assertNotIn(id(self.first.plotter), self.session._plotter_overlays)
+        self.assertFalse(reveal.active)
+        self.assertEqual(self.first.plotter.iren.observers, {})
+        self.assertGreaterEqual(self.first.plotter.rendered, 1)
+        self.assertTrue(self.first.volume_session.volume.GetVisibility())
+        self.assertEqual(self.plugin.finished, [False])
+        # V2 没有被碰过。
+        self.assertEqual(self.second.plotter.iren.observers, {})
+        self.assertEqual(self.second.intro_overlay.frames, [])
+        self.assertEqual(self.second.plotter.rendered, 0)
+
+
+class AutoAndBothTransitionTests(TransitionSessionTestCase):
+    """同源任意两页：auto 分派、双向腿、重叠滑移与两边收尾。"""
+
+    volume_shape = (16, 16, 20)
+
+    def setUp(self):
+        super().setUp()
+        # 两个部分重叠的兄弟裁剪页：A 与 B 互不包含，正是双向过渡的场景。
+        self.first_crop = apply_selection(
+            self.full_context,
+            CropSelection("3d", ("X", "Y", "E"), (2, 9, 3, 10, 4, 13)),
+        )
+        self.second_crop = apply_selection(
+            self.full_context,
+            CropSelection("3d", ("X", "Y", "E"), (5, 12, 6, 13, 7, 16)),
+        )
+        self.window.current_render_context = self.full_context
+
+    # -- 驱动 -----------------------------------------------------------
+    def begin_auto(self, other, current, *, outgoing=None):
+        self.set_current(current)
+        started = self.session.begin_volume_transition(
+            "auto", other, outgoing=outgoing
+        )
+        timer = self.session._transition_timer
+        if timer is not None:
+            timer.stop()
+        return started
+
+    def snapshot(self, context, page_id):
+        self.set_current(context)
+        domain = self.volume_session.domain()
+        return {
+            "display": self.volume_session.export_display_arrays(),
+            "shape": tuple(self.volume_session.shape),
+            "full_shape": tuple(domain[0]),
+            "data_bounds": tuple(domain[1]),
+            "level_info": dict(self.volume_session.level_info),
+            "cmap": "magma",
+            "page_id": page_id,
+        }
+
+    def digest(self):
+        return hashlib.sha1(
+            np.ascontiguousarray(self.volume_session.level_data).tobytes()
+        ).hexdigest()
+
+    def buffer(self, run):
+        return np.array(run.reveal._channel.buffer, dtype=np.float32, copy=True)
+
+    def flat_indices(self, positions, source):
+        sizes = tuple(int(size) for size in source.shape)
+        offsets = (
+            np.asarray(positions, dtype=np.float64)
+            - np.asarray(source.origin, dtype=np.float64)
+        ) / np.asarray(source.spacing, dtype=np.float64)
+        coords = np.rint(offsets).astype(int)
+        return coords[:, 0] * (sizes[1] * sizes[2]) + coords[:, 1] * sizes[2] + coords[:, 2]
+
+    # -- auto 分派 -------------------------------------------------------
+    def test_can_play_reports_auto_when_either_direction_is_supported(self):
+        self.assertTrue(self.session.can_play_volume_transition("auto"))
+
+    def test_auto_parent_to_child_plays_the_exit(self):
+        self.assertTrue(self.begin_auto(self.full_context, self.cropped_context))
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        self.assertEqual(run.kind, "exit")
+        self.assertIsNone(run.exit_leg)
+        self.assertEqual(self.plugin.kinds, ["exit"])
+
+    def test_auto_child_to_parent_plays_the_enter(self):
+        self.assertTrue(self.begin_auto(self.cropped_context, self.full_context))
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        self.assertEqual(run.kind, "enter")
+        self.assertIsNone(run.exit_leg)
+        self.assertEqual(self.plugin.kinds, ["enter"])
+
+    def test_auto_without_a_voxel_diff_does_not_play(self):
+        self.assertFalse(self.begin_auto(self.full_context, self.full_context))
+        self.assertIsNone(self.session._transition)
+        self.assertEqual(self.plugin.started, [])
+
+    def test_auto_with_incompatible_grids_does_not_play(self):
+        other = dict(self.full_context, full_shape=(8, 16, 20), data=self.data[:8])
+        self.assertFalse(self.begin_auto(other, self.cropped_context))
+        self.assertIsNone(self.session._transition)
+
+    # -- 双向 -----------------------------------------------------------
+    def test_sibling_crops_play_both_legs_on_one_run(self):
+        self.assertTrue(self.begin_auto(self.first_crop, self.second_crop))
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        self.assertEqual(run.kind, "both")
+        self.assertIsNotNone(run.exit_leg)
+        self.assertEqual(run.source.kind, "enter")
+        self.assertEqual(run.exit_leg.source.kind, "exit")
+        self.assertEqual([source.kind for source in self.plugin.started], ["exit", "enter"])
+        self.assertEqual(self.plugin.kinds, ["exit", "enter"])
+        # 两条腿共用同一套画布与叠加层，但退场腿用第二命名槽。
+        self.assertIs(run.exit_leg.overlay, run.overlay)
+        self.assertEqual(run.exit_leg.name, EXIT_OVERLAY_NAME)
+        self.assertGreater(len(self.overlay.frames_for(EXIT_OVERLAY_NAME)), 0)
+        self.assertGreater(len(self.overlay.frames_for(OVERLAY_NAME)), 0)
+
+    def test_particle_budget_is_split_by_voxel_counts(self):
+        self.assertTrue(self.begin_auto(self.first_crop, self.second_crop))
+        run = self.session._transition
+        diff = diff_samples_masks(self.first_crop, self.second_crop)
+        removed_total = int(np.count_nonzero(
+            np.isfinite(self.first_crop["data"]) & diff["removed_in_old"]
+        ))
+        added_total = int(np.count_nonzero(
+            np.isfinite(self.second_crop["data"]) & diff["added_in_new"]
+        ))
+        total = run.source.point_count + run.exit_leg.source.point_count
+        self.assertLessEqual(total, 300)
+        self.assertGreater(total, 0)
+        expected_exit = int(round(300 * removed_total / (removed_total + added_total)))
+        expected_exit = max(1, min(299, expected_exit))
+        self.assertEqual(run.exit_leg.source.point_count, expected_exit)
+        self.assertEqual(run.source.point_count, 300 - expected_exit)
+
+    def test_both_legs_sample_their_own_changed_voxels(self):
+        self.assertTrue(self.begin_auto(self.first_crop, self.second_crop))
+        run = self.session._transition
+        diff = diff_samples_masks(self.first_crop, self.second_crop)
+        exit_positions = self.overlay.slots[EXIT_OVERLAY_NAME]["last_positions"]
+        exit_flat = self.flat_indices(exit_positions, run.exit_leg.source)
+        self.assertTrue(bool(diff["removed_in_old"].reshape(-1)[exit_flat].all()))
+        enter_positions = self.overlay.slots[OVERLAY_NAME]["last_positions"]
+        enter_flat = self.flat_indices(enter_positions, run.source)
+        self.assertTrue(bool(diff["added_in_new"].reshape(-1)[enter_flat].all()))
+
+    def test_both_with_a_snapshot_morphs_the_overlap_and_restores_the_baseline(self):
+        snapshot = self.snapshot(self.first_crop, "first")
+        self.assertTrue(self.begin_auto(self.first_crop, self.second_crop, outgoing=snapshot))
+        run = self.session._transition
+        before = self.digest()
+        self.assertIsNotNone(run.reveal)
+        self.assertTrue(run.morph_active)
+        diff = diff_samples_masks(self.first_crop, self.second_crop)
+        hidden = np.flatnonzero(np.asarray(run.hidden))
+        np.testing.assert_array_equal(
+            hidden, np.flatnonzero(diff["added_in_new"].ravel(order="F"))
+        )
+        buffer = self.buffer(run)
+        np.testing.assert_array_equal(buffer[hidden], 0.0)
+        keep = np.ones(buffer.shape[0], dtype=bool)
+        keep[hidden] = False
+        expected = reindex_display_arrays(
+            snapshot["display"], snapshot["shape"], snapshot["data_bounds"],
+            self.second_crop["data"].shape, self.second_crop["data_bounds"],
+        )
+        np.testing.assert_allclose(buffer[keep], expected[keep], rtol=1e-6, atol=1e-6)
+        self.advance_to(0.5)
+        self.assertIsNotNone(self.session._transition)
+        self.advance_to(1.0)
+        self.assertIsNone(self.session._transition)
+        self.assert_single_component()
+        self.assertEqual(self.digest(), before)
+        self.assertEqual(self.plugin.finished, [True, True])
+        self.assertFalse(self.overlay.active)
+
+    def test_the_enter_leg_finishing_first_keeps_the_exit_particles(self):
+        # 吸回腿 1 s、退场腿 2 s：吸回先完成时只能清主槽，不能把退场粒子一起清掉。
+        manager = self._install(
+            entry_source(duration="1.0 if str(kind) == 'enter' else 2.0"),
+            root=self.root / "staggered",
+        )
+        self.addCleanup(manager.shutdown)
+        session = PluginSession(self.window, manager=manager, intro_overlay=self.overlay)
+        self.addCleanup(session.shutdown)
+        self.set_current(self.second_crop)
+        self.assertTrue(session.begin_volume_transition("auto", self.first_crop))
+        timer = session._transition_timer
+        if timer is not None:
+            timer.stop()
+        run = session._transition
+        self.assertIsNotNone(run)
+        self.assertEqual(run.enter_duration, 1.0)
+        self.assertEqual(run.exit_leg.duration, 2.0)
+
+        elapsed = self.clock.now - run.started_at
+        self.clock.advance(1.05 - elapsed)
+        session._tick_volume_transition()
+
+        self.assertIsNotNone(session._transition)
+        self.assertTrue(run.enter_done)
+        self.assertFalse(run.exit_leg.done)
+        self.assertNotIn(OVERLAY_NAME, self.overlay.slots)
+        self.assertIn(EXIT_OVERLAY_NAME, self.overlay.slots)
+        self.assertIsNotNone(
+            self.overlay.slots[EXIT_OVERLAY_NAME]["last_positions"]
+        )
+        # 主槽在吸回完成时被清掉，但帧历史仍在：吸回腿确实画过预演帧。
+        primary_frames = [
+            frame for frame in self.overlay.frames if frame["name"] == OVERLAY_NAME
+        ]
+        self.assertGreaterEqual(len(primary_frames), 1)
+        session.cancel_volume_transition()
+        self.assertFalse(self.overlay.active)
+
+    def test_interaction_cancels_both_legs_and_restores_the_baseline(self):
+        snapshot = self.snapshot(self.first_crop, "first")
+        self.assertTrue(self.begin_auto(self.first_crop, self.second_crop, outgoing=snapshot))
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        self.tick(0.4)
+        self.interact()
+        self.assertIsNone(self.session._transition)
+        self.assertEqual(self.plugin.finished, [False, False])
+        self.assert_single_component()
+        self.assertFalse(self.overlay.active)
+        self.assertTrue(self.second_crop["data"].size > 0)
+
+    def test_cancel_for_surfaces_finishes_both_legs_once(self):
+        from types import SimpleNamespace
+
+        self.assertTrue(self.begin_auto(self.first_crop, self.second_crop))
+        run = self.session._transition
+        self.assertIsNotNone(run)
+        surfaces = SimpleNamespace(
+            view_id=None,
+            plotter=self.window.plotter,
+            volume_session=self.volume_session,
+            intro_overlay=self.overlay,
+        )
+        self.session.cancel_for_surfaces(surfaces)
+        self.assertIsNone(self.session._transition)
+        self.assertEqual(self.plugin.finished, [False, False])
+        self.assert_single_component()
 
 
 if __name__ == "__main__":

@@ -506,6 +506,8 @@ class ViewGrid(QWidget):
     view_clicked = pyqtSignal(str)
     view_close_requested = pyqtSignal(str)
     view_swap_requested = pyqtSignal(str, str)
+    #: 网格尺寸变了（窗口 / 分割条 / 布局）：双视图迁移的方向与视口逃逸距离已过期。
+    geometry_changed = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -792,6 +794,17 @@ class ViewGrid(QWidget):
 
     def body_rect(self, view_id) -> QRect:
         return QRect(self._body_rects.get(str(view_id), QRect()))
+
+    def view_body_rect(self, view_id) -> Optional[QRect]:
+        """单元格画面区的只读几何（网格坐标）；视图不在网格里时返回 None。
+
+        双视图迁移用它算 V1→V2 的 2D 屏幕方向向量：两个矩形的中心差就是粒子在
+        屏幕上要飞的方向，再投影到各自相机基底。
+        """
+        rect = self._body_rects.get(str(view_id))
+        if rect is None or rect.isEmpty():
+            return None
+        return QRect(rect)
 
     def placeholder_rects(self) -> List[QRect]:
         """空缺视图位（还没放视图的格子）的虚线框矩形，网格坐标：与视图画面区同大。"""
@@ -1088,6 +1101,8 @@ class ViewGrid(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._relayout()
+        # 画面区几何变了：正在按旧几何播放的双视图迁移必须成对收尾（宿主监听）。
+        self.geometry_changed.emit()
 
     # ---------------------------------------------------------------- 过渡
     def apply_theme(self):

@@ -5,8 +5,8 @@
 
 * 持有 :class:swarm.SwarmParams（总开关、时长、粒子数、磁力、旋进、散开范围、
   粒子尺寸）。参数只在设置面板里编辑，面板只是它的一层视图。
-* 实现协议里的入场钩子：声明点数与时长、按宿主给的目标体素准备粒子状态、按进度
-  交回纯数据点集。
+* 实现协议里的入场、过渡与双视图迁移钩子：声明点数与时长、按宿主给的目标体素
+  准备粒子状态、按进度交回纯数据点集。
 * **不碰渲染、不碰 VTK、不改强度数组**：点集交给宿主校验和绘制，真实体素的显隐
   与淡入也由宿主负责。
 
@@ -21,15 +21,18 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from PyQt5.QtWidgets import QWidget
 
 from bandscope.extensions.api import (
     CAPABILITY_VOLUME_INTRO_OVERLAY,
+    CAPABILITY_VOLUME_MIGRATION_OVERLAY,
     CAPABILITY_VOLUME_TRANSITION_OVERLAY,
     TRANSITION_KIND_ENTER,
     TRANSITION_KIND_EXIT,
+    TRANSITION_KIND_MIGRATE_IN,
+    TRANSITION_KIND_MIGRATE_OUT,
     Plugin,
     VolumeIntroPoints,
     VolumeIntroSource,
@@ -41,13 +44,25 @@ from .swarm import (
     SwarmParams,
     SwarmState,
     build_exit,
+    build_migrate_in,
+    build_migrate_out,
     build_swarm,
     exit_frame,
+    migrate_in_frame,
+    migrate_out_frame,
     swarm_frame,
 )
 
 LEVEL_INFO = "info"
 LEVEL_WARNING = "warning"
+
+
+def _migration_kind(source) -> Optional[str]:
+    """迁移来源的方向；不是迁移钩子的 kind 时返回 None。"""
+    kind = str(getattr(source, "kind", ""))
+    if kind in (TRANSITION_KIND_MIGRATE_OUT, TRANSITION_KIND_MIGRATE_IN):
+        return kind
+    return None
 
 
 class VoxelSwarmIntroPlugin(Plugin):
@@ -61,6 +76,9 @@ class VoxelSwarmIntroPlugin(Plugin):
         #: 正在准备的退场 / 吸回粒子状态；按来源 token 归属。
         self._exit: Optional[ExitState] = None
         self._enter: Optional[SwarmState] = None
+        #: 双视图迁移的粒子状态：``(source_token, kind)`` → 流出 / 涌入状态。
+        #: 流出端与涌入端属于两个视图、两个 token，必须同时存活互不覆盖。
+        self._migrations: Dict[Tuple[str, str], Any] = {}
         self._defaults_loaded = False
 
     # ------------------------------------------------------------------
@@ -195,6 +213,63 @@ class VoxelSwarmIntroPlugin(Plugin):
             self._enter = None
 
     # ------------------------------------------------------------------
+    # 协议：双视图定向迁移叠加层（API 5）
+    # ------------------------------------------------------------------
+    def volume_migration_point_count(self) -> int:
+        """双视图迁移的粒子数；关闭「裁剪 / 裁空退场」开关时不参与迁移。
+
+        迁移属于过渡类效果，复用退场开关；入场主开关只管加载后的入场，不影响迁移。
+        """
+        params = self._params.clamped()
+        return int(params.points) if params.exit_enabled else 0
+
+    def volume_migration_duration(self) -> float:
+        """迁移时间轴复用退场时长：整段接力要短促，停留太久会显得拖沓。"""
+        return float(self._params.clamped().exit_duration)
+
+    def on_volume_migration_started(self, source: VolumeIntroSource) -> None:
+        """按方向准备流出 / 涌入状态，按 (token, kind) 存放。"""
+        kind = _migration_kind(source)
+        if kind is None:
+            return
+        key = (str(source.source_token), kind)
+        try:
+            if kind == TRANSITION_KIND_MIGRATE_OUT:
+                self._migrations[key] = build_migrate_out(source, self._params)
+            else:
+                self._migrations[key] = build_migrate_in(source, self._params)
+        except Exception as exc:
+            self._migrations.pop(key, None)
+            self._notify(f"蜂群迁移准备失败，本次不播放迁移效果：{exc}", LEVEL_WARNING)
+
+    def volume_migration_frame(
+        self, source: VolumeIntroSource, progress: float
+    ) -> Optional[VolumeIntroPoints]:
+        kind = _migration_kind(source)
+        if kind is None:
+            return None
+        token = str(source.source_token)
+        state = self._migrations.get((token, kind))
+        if state is None or state.source_token != token:
+            # 状态不属于这一端（宿主换了数据，或准备阶段失败）：按协议返回 None。
+            return None
+        try:
+            if kind == TRANSITION_KIND_MIGRATE_OUT:
+                return migrate_out_frame(state, progress)
+            return migrate_in_frame(state, progress)
+        except Exception as exc:
+            self._notify(f"蜂群帧生成失败：{exc}", LEVEL_WARNING)
+            return None
+
+    def on_volume_migration_finished(
+        self, source: VolumeIntroSource, *, completed: bool
+    ) -> None:
+        kind = _migration_kind(source)
+        if kind is None:
+            return
+        self._migrations.pop((str(source.source_token), kind), None)
+
+    # ------------------------------------------------------------------
     # 协议：状态
     # ------------------------------------------------------------------
     def export_state(self) -> Dict[str, Any]:
@@ -210,11 +285,13 @@ class VoxelSwarmIntroPlugin(Plugin):
         self._swarm = None
         self._exit = None
         self._enter = None
+        self._migrations.clear()
 
     def release(self) -> None:
         self._swarm = None
         self._exit = None
         self._enter = None
+        self._migrations.clear()
         self._settings_panel = None
         self._host = None
 
@@ -244,10 +321,11 @@ class VoxelSwarmIntroPlugin(Plugin):
         previous = self._params.to_state()
         self._params = params
         if params.to_state() != previous:
-            # 参数变了：下一次入场与过渡按新参数重新准备粒子。
+            # 参数变了：下一次入场、过渡与迁移按新参数重新准备粒子。
             self._swarm = None
             self._exit = None
             self._enter = None
+            self._migrations.clear()
         panel = self._live_settings_panel()
         if panel is not None:
             panel.set_params(params)
@@ -276,10 +354,11 @@ class VoxelSwarmIntroPlugin(Plugin):
         return panel
 
     def _on_params_changed(self) -> None:
-        # 参数变了：下一次入场与过渡按新参数重新准备粒子。
+        # 参数变了：下一次入场、过渡与迁移按新参数重新准备粒子。
         self._swarm = None
         self._exit = None
         self._enter = None
+        self._migrations.clear()
 
     def _on_settings_panel_destroyed(self, panel) -> None:
         """设置对话框关闭：未保存的改动丢弃，参数回到已保存的默认值。"""
@@ -308,5 +387,6 @@ __all__ = [
     "VoxelSwarmIntroPlugin",
     "PluginClass",
     CAPABILITY_VOLUME_INTRO_OVERLAY,
+    CAPABILITY_VOLUME_MIGRATION_OVERLAY,
     CAPABILITY_VOLUME_TRANSITION_OVERLAY,
 ]

@@ -61,7 +61,10 @@ from bandscope.ui.crop_controls import CropController
 from bandscope.ui.day_night_switch import DayNightSwitch
 from bandscope.app.crop_integration import (
     CropInteractionMixin,
+    active_page_cmap,
     capture_pending_transition_display,
+    render_bounds_signature,
+    transition_display_snapshot,
     transition_other_context,
 )
 from bandscope.app.edc_integration import EDC_SOURCE_KEY, EdcIntegrationMixin
@@ -1083,11 +1086,20 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         新视图的开关与角度写进旧页面。
         """
         surfaces = self.view_surfaces(view_id) if hasattr(self, "view_surfaces") else None
+        bulk = bool(self.__dict__.get("_view_bulk_refresh"))
         if surfaces is not None:
             try:
                 self._capture_3d_camera_position()
             except Exception:
                 pass
+            # 失焦前先把这一套画布上的体数据动画干净收尾（还原真实基线显示数组、
+            # 摘观察者、补绘一帧），旧视图不会停在半透明 / 空场景；另一侧视图正在
+            # 播放的动画不受影响。之后放大模式才捕获 outgoing，快照才是真基线。
+            self._cancel_view_volume_animations(surfaces)
+            if not bulk and self._view_is_zoomed():
+                source = self._capture_blurred_zoom_source(surfaces, view_id)
+                if source is not None:
+                    self.__dict__["_blurred_zoom_source"] = source
         # 只记住旧视图工具条上的开关与角度，不在这里落盘：换数据源时宿主自己会
         # 持久化页面状态，多存一次会把控件状态写进错误的页面。页面激活时渲染面已经
         # 换到新视图，底条读到的是新视图的控件——旧页面要用这里记下的这一份。
@@ -1103,7 +1115,6 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         interaction = getattr(surfaces, "interaction", None)
         overlay = getattr(surfaces, "canvas_tool_overlay", None)
         controller = self.__dict__.get("crop_controller")
-        bulk = bool(self.__dict__.get("_view_bulk_refresh"))
         if interaction is not None and controller is not None:
             interaction.crop_enabled = bool(controller.enabled)
             interaction.crop_operation = str(controller.operation)
@@ -1130,6 +1141,59 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 setter(False, animate=not bulk)
             except TypeError:
                 setter(False)
+
+    def _cancel_view_volume_animations(self, surfaces) -> None:
+        """让插件会话只收掉绑定在这套渲染面上的动画，失败不影响视图切换。"""
+        session = self._plugin_session()
+        cancel = getattr(session, "cancel_for_surfaces", None) if session is not None else None
+        if not callable(cancel):
+            return
+        try:
+            cancel(surfaces)
+        except Exception as exc:
+            print(
+                f"View blur volume animation cancel failed: {type(exc).__name__}: {exc}"
+            )
+
+    def _view_is_zoomed(self) -> bool:
+        """当前网格是否处于放大模式；没有网格的测试替身按未放大处理。"""
+        grid = self._view_zoom_grid()
+        getter = getattr(grid, "is_zoomed", None) if grid is not None else None
+        if callable(getter):
+            try:
+                return bool(getter())
+            except Exception:
+                return False
+        return bool(self.__dict__.get("_view_zoomed", False))
+
+    def _capture_blurred_zoom_source(self, surfaces, view_id):
+        """放大模式切焦前，记下旧视图的页面、上下文与真实显示数组快照。
+
+        随后 ``activate_view(V2)`` 会先把活动渲染面切到 V2，再激活页面；到那时
+        ``volume_session`` 已经是 V2 的，只有这里预捕获的 outgoing 才是 V1 的画面。
+        """
+        spec = self.__dict__.get("active_page_spec")
+        if spec is None:
+            spec = self.__dict__.get("_last_3d_spec")
+        context = self.__dict__.get("current_render_context")
+        if spec is None or not isinstance(context, dict) or context.get("view") != "3d":
+            return None
+        volume_session = getattr(surfaces, "volume_session", None)
+        try:
+            outgoing = transition_display_snapshot(
+                self, volume_session=volume_session, spec=spec
+            )
+        except Exception as exc:
+            print(f"View blur display capture failed: {type(exc).__name__}: {exc}")
+            outgoing = None
+        if outgoing is None:
+            return None
+        return {
+            "spec": spec,
+            "context": context,
+            "outgoing": outgoing,
+            "view_id": view_id,
+        }
 
     def _on_view_focused(self, view_id):
         """视图获得焦点：按这个视图记住的状态恢复裁剪模式、工具条与浮层。"""
@@ -1291,6 +1355,76 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._apply_pending_e_flip_camera()
         self._refresh_camera_view_scene(force_sync=True)
 
+    @staticmethod
+    def _render_bounds_signature(context) -> dict:
+        """新页渲染上下文的数据体包围盒签名（与裁剪快照里的 bounds 同构）。"""
+        return render_bounds_signature(context)
+
+    def _take_inherited_3d_camera(self, spec):
+        """取走新页携带的父视图相机快照：只在新渲染面首次出体积时消费一次。"""
+        if spec is None:
+            return None
+        params = getattr(spec, "params", None)
+        if not isinstance(params, dict):
+            return None
+        snapshot = params.pop("inherit_camera_from", None)
+        return snapshot if isinstance(snapshot, dict) else None
+
+    def _apply_inherited_3d_camera(self, inherited, *, same_bounds: bool) -> bool:
+        """让新页继承父视图的观察朝向，并围绕自己的数据体取景。
+
+        ``same_bounds``（典型裁空）直接沿用父视图的相机位置 / 焦点 / up 与平行投影
+        缩放；包围盒变化时先 ``reset_camera`` 取新数据体的居中焦点与适配距离，再按
+        父视图单位方向放回相机，保留方位 / 仰角 / 滚转。最后同步 E 翻转标记，避免
+        ``_apply_pending_e_flip_camera`` 在下一次刷新时再翻 180°。
+        """
+        plotter = getattr(self, "plotter", None)
+        if plotter is None or not isinstance(inherited, dict):
+            return False
+        try:
+            camera = plotter.camera
+            position = tuple(float(value) for value in inherited.get("position") or ())
+            focal_point = tuple(float(value) for value in inherited.get("focal_point") or ())
+            view_up = tuple(float(value) for value in inherited.get("view_up") or ())
+            if len(position) != 3 or len(focal_point) != 3 or len(view_up) != 3:
+                return False
+            if not same_bounds:
+                plotter.reset_camera()
+                focal_point = tuple(float(value) for value in camera.focal_point)
+                distance = float(camera.distance)
+                direction = np.asarray(position, dtype=np.float64) - np.asarray(
+                    inherited.get("focal_point") or (), dtype=np.float64
+                )
+                length = float(np.linalg.norm(direction))
+                if (
+                    not np.isfinite(length)
+                    or length <= 1e-12
+                    or not np.isfinite(distance)
+                    or distance <= 0.0
+                ):
+                    return False
+                position = tuple(focal_point + direction / length * distance)
+            camera.position = position
+            camera.focal_point = focal_point
+            camera.up = view_up
+            try:
+                camera.SetParallelProjection(bool(inherited.get("parallel_projection")))
+                if same_bounds:
+                    camera.SetParallelScale(float(inherited.get("parallel_scale", 1.0)))
+            except Exception:
+                pass
+            camera.OrthogonalizeViewUp()
+            try:
+                plotter.renderer.ResetCameraClippingRange()
+            except Exception:
+                pass
+            # 与父视图一致：新页首帧已经带着父视图的翻转姿态，不能再翻一次。
+            self._camera_e_flip_applied = bool(inherited.get("e_flip_applied"))
+            return True
+        except Exception as exc:
+            print(f"Inherited 3D camera unavailable: {type(exc).__name__}: {exc}")
+            return False
+
     def _apply_pending_e_flip_camera(self):
         desired = bool(self.timeline_bar.switch_flip.isChecked())
         applied = bool(getattr(self, "_camera_e_flip_applied", False))
@@ -1391,6 +1525,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _set_view_zoom(self, zoomed):
         """切换网格的放大模式，并让每一套工具条跟上。"""
+        # 放大后 V1 不再可见：按旧视口几何播放的双视图迁移必须成对收尾。
+        self._cancel_volume_migration()
         grid = self._view_zoom_grid()
         if grid is not None:
             grid.set_zoomed(bool(zoomed))
@@ -2834,8 +2970,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def on_time_slider_changed(self, value):
         if self._syncing_controls or self.core.raw_data is None:
             return
-        # 待播过渡绑定的是旧帧的来源数据：换帧时丢掉。
+        # 待播过渡 / 迁移绑定的是旧帧的来源数据：换帧时丢掉。
         self._pending_volume_transition = None
+        self._pending_volume_migration = None
         self._persist_time_interval_state()
         self.request_refresh(RefreshCause.DATA_SOURCE, interactive=True)
 
@@ -6865,10 +7002,113 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         )
 
     def _arm_page_transition(self, spec) -> None:
-        """页面激活时落待播过渡载荷：子页 → 父页吸回，父页 → 子页退场。
+        """页面激活时落待播过渡载荷：同源任意两张 3D 页都可以播过渡。
 
-        同页已有的待播载荷（裁剪 / 裁空创建时落下的退场）原样保留；属于别的页面的
-        旧载荷连同它的显示数组快照一起清掉。
+        装弹时只捕获上一页的 ``other`` 与 ``outgoing``，方向留到新页首帧渲染后由
+        宿主用体素差集自动分派（``kind="auto"``）：只少不多 → 退场，只多不少 →
+        吸回，又少又多（兄弟裁剪页互切）→ 双向。
+
+        平铺多视图点击已打开的视图、拖入新建视图与批量重渲染都不是真正的换页：
+        上一 3D 页取「活动视图自己的 last_3d_spec」，与新页相同或为空就不装弹。
+        放大模式先用 ``_on_view_about_to_blur`` 预捕获的旧视图快照。
+        同页已有的待播载荷（裁剪 / 裁空创建时落下的退场）原样保留。
+        """
+        if self.__dict__.get("_view_bulk_refresh"):
+            # 批量重渲染逐个激活视图：既不是用户切页，也不能让动画与刷新互抢。
+            self._pending_volume_transition = None
+            self._pending_volume_migration = None
+            self.__dict__.pop("_blurred_zoom_source", None)
+            return
+        # 迁移载荷只属于它自己的新页：激活别的页说明这次裁剪已经翻过去了。
+        migration = self.__dict__.get("_pending_volume_migration")
+        if migration is not None and str(migration.get("page_id", "")) != str(
+            getattr(spec, "page_id", "")
+        ):
+            self._pending_volume_migration = None
+        pending = self.__dict__.get("_pending_volume_transition")
+        if (
+            pending is not None
+            and spec is not None
+            and str(pending.get("page_id", "")) == str(getattr(spec, "page_id", ""))
+        ):
+            # 裁剪创建时已落好同页载荷并自带 outgoing：失焦预捕获已被它取代。
+            self.__dict__.pop("_blurred_zoom_source", None)
+            return
+        self._pending_volume_transition = None
+        blurred = self.__dict__.pop("_blurred_zoom_source", None)
+        if spec is None:
+            return
+        previous = None
+        previous_context = None
+        outgoing = None
+        if self._view_is_zoomed() and isinstance(blurred, dict):
+            candidate = blurred.get("spec")
+            if candidate is not None and str(
+                getattr(candidate, "page_id", "")
+            ) != str(getattr(spec, "page_id", "")):
+                previous = candidate
+                previous_context = blurred.get("context")
+                outgoing = blurred.get("outgoing")
+        if previous is None:
+            surfaces = getattr(self, "active_surfaces", None)
+            if surfaces is not None:
+                # 有渲染面时只认这个视图自己的上一次 3D 页；新视图没有就是没有，
+                # 不能回退到窗口级 last_3d_spec，否则拖入新视图会误触发过渡。
+                previous = getattr(surfaces, "last_3d_spec", None)
+            else:
+                previous = self.__dict__.get("_last_3d_spec")
+            if previous is not None and str(
+                getattr(previous, "page_id", "")
+            ) == str(getattr(spec, "page_id", "")):
+                previous = None
+        if previous is None:
+            return
+        self._arm_auto_transition(
+            spec, previous=previous, previous_context=previous_context, outgoing=outgoing
+        )
+
+    def _transition_same_source(self, previous, spec) -> bool:
+        """两页是否属于当前活动数据源：同一页面表里的两条 3D 页。
+
+        真实宿主用 ``left_workspace.page_by_id`` 判定——页面表只装当前数据源的页面，
+        跨源分组副本不在其中。测试替身没有页面表时退回来源页字段：直接父子或共享
+        同一个来源页（兄弟裁剪页）都算同源；互不相干的页面不装弹。
+        """
+        if previous is None or spec is None:
+            return False
+        previous_id = str(getattr(previous, "page_id", "") or "")
+        page_id = str(getattr(spec, "page_id", "") or "")
+        if not previous_id or not page_id or previous_id == page_id:
+            return False
+        try:
+            workspace = self.left_workspace
+        except Exception:
+            workspace = None
+        getter = getattr(workspace, "page_by_id", None) if workspace is not None else None
+        if callable(getter):
+            try:
+                return getter(previous_id) is not None and getter(page_id) is not None
+            except Exception:
+                return False
+        previous_source = getattr(previous, "source_page_id", None)
+        page_source = getattr(spec, "source_page_id", None)
+        if previous_source is not None and str(previous_source) == page_id:
+            return True
+        if page_source is not None and str(page_source) == previous_id:
+            return True
+        return (
+            previous_source is not None
+            and page_source is not None
+            and str(previous_source) == str(page_source)
+        )
+
+    def _arm_auto_transition(self, spec, *, previous=None, previous_context=None,
+                             outgoing=None) -> bool:
+        """同源任意两张 3D 页：装弹时只捕获上一页，方向留给新页首帧判定。
+
+        与旧的 ``_arm_enter_transition`` / ``_arm_exit_transition`` 的差别是判定不再
+        依赖裁剪派生关系：父↔子、祖先↔后代、兄弟裁剪页互切走同一条载荷。载荷仍带
+        ``page_id`` 与上一页 ``other``，显示数组快照在换页前取走。
         """
         pending = self.__dict__.get("_pending_volume_transition")
         if (
@@ -6876,15 +7116,37 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             and spec is not None
             and str(pending.get("page_id", "")) == str(getattr(spec, "page_id", ""))
         ):
-            return
+            return False
         self._pending_volume_transition = None
-        if spec is None:
-            return
-        if self._arm_enter_transition(spec):
-            return
-        self._arm_exit_transition(spec)
+        if spec is None or previous is None:
+            return False
+        if not self._transition_same_source(previous, spec):
+            return False
+        if not isinstance(previous_context, dict):
+            try:
+                previous_context = self._compute_render_context(previous)
+            except Exception:
+                previous_context = None
+        if not isinstance(previous_context, dict) or previous_context.get("view") != "3d":
+            return False
+        payload = {
+            "kind": "auto",
+            "page_id": spec.page_id,
+            "other": transition_other_context(previous, previous_context),
+        }
+        if outgoing is not None:
+            payload["outgoing"] = outgoing
+        self._pending_volume_transition = payload
+        if outgoing is None:
+            # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
+            self._capture_pending_transition_display(previous=previous)
+        return True
 
-    def _arm_enter_transition(self, spec) -> bool:
+    def _previous_transition_spec(self):
+        """兼容旧调用：没有显式传入时按窗口级记录取上一 3D 页。"""
+        return self.__dict__.get("_last_3d_spec")
+
+    def _arm_enter_transition(self, spec, *, previous=None, previous_context=None, outgoing=None) -> bool:
         """切回未裁剪的来源页时落待播载荷：新出现的体素稍后被吸回并点亮。
 
         裁剪 / 裁空在 ``add_page`` 之前就为新页落下了退场载荷；激活这一页时不能把它清掉，
@@ -6898,25 +7160,31 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         ):
             return False
         self._pending_volume_transition = None
-        previous = self.__dict__.get("_last_3d_spec")
+        if previous is None:
+            previous = self._previous_transition_spec()
         if spec is None or not self._is_crop_derivative_of(previous, spec):
             return False
-        try:
-            previous_context = self._compute_render_context(previous)
-        except Exception:
-            previous_context = None
+        if not isinstance(previous_context, dict):
+            try:
+                previous_context = self._compute_render_context(previous)
+            except Exception:
+                previous_context = None
         if not isinstance(previous_context, dict) or previous_context.get("view") != "3d":
             return False
-        self._pending_volume_transition = {
+        payload = {
             "kind": "enter",
             "page_id": spec.page_id,
             "other": transition_other_context(previous, previous_context),
         }
-        # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
-        self._capture_pending_transition_display()
+        if outgoing is not None:
+            payload["outgoing"] = outgoing
+        self._pending_volume_transition = payload
+        if outgoing is None:
+            # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
+            self._capture_pending_transition_display(previous=previous)
         return True
 
-    def _arm_exit_transition(self, spec) -> bool:
+    def _arm_exit_transition(self, spec, *, previous=None, previous_context=None, outgoing=None) -> bool:
         """切到上一页的裁剪 / 裁空派生页时落待播载荷：被去掉的体素稍后散出视野外。
 
         与 :meth:`_arm_enter_transition` 对称：只认直接父子关系，两侧都必须是三维视图。
@@ -6930,36 +7198,399 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         ):
             return False
         self._pending_volume_transition = None
-        previous = self.__dict__.get("_last_3d_spec")
+        if previous is None:
+            previous = self._previous_transition_spec()
         if spec is None or not self._is_crop_derivative_of(spec, previous):
             return False
-        try:
-            previous_context = self._compute_render_context(previous)
-        except Exception:
-            previous_context = None
+        if not isinstance(previous_context, dict):
+            try:
+                previous_context = self._compute_render_context(previous)
+            except Exception:
+                previous_context = None
         if not isinstance(previous_context, dict) or previous_context.get("view") != "3d":
             return False
-        self._pending_volume_transition = {
+        payload = {
             "kind": "exit",
             "page_id": spec.page_id,
             "other": transition_other_context(previous, previous_context),
         }
-        # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
-        self._capture_pending_transition_display()
+        if outgoing is not None:
+            payload["outgoing"] = outgoing
+        self._pending_volume_transition = payload
+        if outgoing is None:
+            # 落载荷时上一页还在屏上：先取显示数组，渲染时再取只是兜底。
+            self._capture_pending_transition_display(previous=previous)
         return True
 
-    def _capture_pending_transition_display(self) -> None:
+    def _capture_pending_transition_display(self, *, previous=None, volume_session=None) -> None:
         """把上一页的显示数组快照进待播载荷；实现见裁剪混入里的模块级函数。"""
-        capture_pending_transition_display(self)
+        capture_pending_transition_display(
+            self, spec=previous, volume_session=volume_session
+        )
 
     def _drop_pending_transition_for(self, spec) -> None:
-        """非三维视图不播过渡：把这一页的待播载荷连同显示数组快照丢掉。"""
+        """非三维视图 / 空裁剪不播动画：把这一页的待播载荷（含迁移）连同快照丢掉。"""
+        page_id = "" if spec is None else str(getattr(spec, "page_id", ""))
         payload = self.__dict__.get("_pending_volume_transition")
-        if payload is None:
+        if payload is not None and str(payload.get("page_id", "")) == page_id:
+            self._pending_volume_transition = None
+        migration = self.__dict__.get("_pending_volume_migration")
+        if migration is not None and str(migration.get("page_id", "")) == page_id:
+            self._pending_volume_migration = None
+
+    # ------------------------------------------------------------------
+    # 双视图定向迁移（平铺多视图：V1 掏空流出 → V2 空白涌入点亮 → V1 长回）
+    # ------------------------------------------------------------------
+    def _cancel_volume_migration(self) -> None:
+        """让插件会话成对收尾正在播放的双视图迁移；没有会话时静默跳过。"""
+        session = self._plugin_session()
+        cancel = getattr(session, "cancel_volume_migration", None) if session is not None else None
+        if not callable(cancel):
             return
-        if spec is None or str(payload.get("page_id", "")) != str(getattr(spec, "page_id", "")):
-            return
-        self._pending_volume_transition = None
+        try:
+            cancel()
+        except Exception as exc:
+            print(f"Volume migration cancel failed: {type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _plotter_aspect(plotter) -> float:
+        """画布视口的宽高比（VTK 的视口尺寸）；拿不到时按正方形处理。"""
+        renderer = getattr(plotter, "renderer", None)
+        getter = getattr(renderer, "GetSize", None)
+        size = None
+        try:
+            if callable(getter):
+                size = getter()
+            if size is None:
+                size = getattr(plotter, "window_size", None) or getattr(plotter, "size", None)
+            width, height = int(size[0]), int(size[1])
+            if width > 0 and height > 0:
+                return float(width) / float(height)
+        except Exception:
+            pass
+        return 1.0
+
+    @classmethod
+    def _camera_flow_geometry(cls, plotter, center, half_diagonal, screen_dx, screen_dy):
+        """一侧相机基底下的流向（单位世界向量）与视口逃逸距离。
+
+        方向由两视图中心的 2D 屏幕差投影到这一侧相机的 ``right/up`` 得到；逃逸距离
+        按这一侧相机的投影参数估算，粒子才真正飞出 / 来自这个视口的边界。
+        """
+        from bandscope.extensions.volume_intro import (
+            screen_vector_to_camera_world_direction,
+            viewport_escape_distance,
+        )
+
+        fallback = (2.5 * max(float(half_diagonal), 1e-6))
+        camera = getattr(plotter, "camera", None)
+        if camera is None:
+            return (1.0, 0.0, 0.0), fallback
+        try:
+            position = tuple(float(value) for value in camera.position)
+            focal_point = tuple(float(value) for value in camera.focal_point)
+            view_up = tuple(float(value) for value in camera.up)
+        except Exception:
+            return (1.0, 0.0, 0.0), fallback
+        direction = screen_vector_to_camera_world_direction(
+            screen_dx, screen_dy,
+            camera_position=position,
+            focal_point=focal_point,
+            view_up=view_up,
+        )
+        try:
+            view_angle = float(camera.GetViewAngle())
+        except Exception:
+            try:
+                view_angle = float(getattr(camera, "view_angle", 30.0))
+            except Exception:
+                view_angle = 30.0
+        try:
+            parallel_projection = bool(camera.GetParallelProjection())
+        except Exception:
+            parallel_projection = False
+        try:
+            parallel_scale = float(camera.GetParallelScale())
+        except Exception:
+            parallel_scale = 1.0
+        distance = viewport_escape_distance(
+            center,
+            half_diagonal,
+            camera_position=position,
+            focal_point=focal_point,
+            view_angle=view_angle,
+            aspect=cls._plotter_aspect(plotter),
+            parallel_projection=parallel_projection,
+            parallel_scale=parallel_scale,
+        )
+        return direction, float(distance)
+
+    @staticmethod
+    def _volume_flow_center(shape, origin, spacing):
+        """体数据在场景里的中心与半对角线（粒子散开 / 逃逸距离的基准）。"""
+        counts = np.asarray(shape, dtype=np.float64)
+        spacing_values = np.asarray(spacing, dtype=np.float64)
+        origin_values = np.asarray(origin, dtype=np.float64).reshape(-1)
+        if origin_values.size != 3:
+            origin_values = np.zeros(3, dtype=np.float64)
+        extent = np.maximum(counts - 1.0, 0.0) * spacing_values
+        return (
+            tuple(float(value) for value in origin_values + 0.5 * extent),
+            float(0.5 * np.linalg.norm(extent)),
+        )
+
+    def _migration_screen_direction(self, grid, view_out, view_in):
+        """V1→V2 的 2D 屏幕单位方向（Qt 坐标：x 向右、y 向下）。
+
+        两个视图的画面区矩形都来自 ``ViewGrid``；任一矩形缺失或中心重合时回退
+        ``(1, 0)``（向右），保证宿主与插件拿到的永远是有限单位向量。
+        """
+        def rect(view_id):
+            getter = getattr(grid, "view_body_rect", None) if grid is not None else None
+            if callable(getter):
+                try:
+                    value = getter(view_id)
+                    if value is not None:
+                        return value
+                except Exception:
+                    pass
+            getter = getattr(grid, "body_rect", None) if grid is not None else None
+            if callable(getter):
+                try:
+                    value = getter(view_id)
+                    if value is not None and not value.isEmpty():
+                        return value
+                except Exception:
+                    pass
+            return None
+
+        first = rect(view_out)
+        second = rect(view_in)
+        dx = dy = 0.0
+        try:
+            if first is not None and second is not None:
+                dx = float(second.center().x() - first.center().x())
+                dy = float(second.center().y() - first.center().y())
+        except Exception:
+            dx = dy = 0.0
+        length = float(np.hypot(dx, dy))
+        if not np.isfinite(length) or length < 1e-9:
+            return 1.0, 0.0
+        return dx / length, dy / length
+
+    def _maybe_start_volume_migration(self, render_context, spec) -> bool:
+        """平铺多视图下裁剪 / 裁空开新 3D 视图：两端成对播一次定向迁移。
+
+        只抽样一次：保留掩码（``retained_samples_mask``）在 V1 数据上按亮度抽一批
+        物理体素，同一批体素分别换算到 V1 / V2 的世界网格与显示权重。前置条件任一
+        不满足都不消费单视图载荷，调用方随后照旧走单视图退场 / 直接出图。
+        """
+        payload = self.__dict__.pop("_pending_volume_migration", None)
+        if not payload:
+            return False
+        if spec is None or str(getattr(spec, "page_id", "")) != str(payload.get("page_id", "")):
+            return False
+        if not isinstance(render_context, dict) or render_context.get("view") != "3d":
+            # 裁剪退化成二维页：这一页的过渡载荷（含显示数组快照）立即作废。
+            self._drop_pending_transition_for(spec)
+            return False
+        if self._view_is_zoomed():
+            return False
+        session = self._plugin_session()
+        if session is None:
+            return False
+        try:
+            parameters = session.migration_parameters()
+        except Exception:
+            parameters = None
+        if not parameters:
+            return False
+        count, _duration = parameters
+        surfaces_in = self.__dict__.get("_active_surfaces")
+        view_in = getattr(surfaces_in, "view_id", None)
+        view_out = payload.get("source_view_id")
+        if not view_in or not view_out or str(view_out) == str(view_in):
+            return False
+        surfaces_out = (self.__dict__.get("_view_surfaces") or {}).get(view_out)
+        if surfaces_out is None or surfaces_out is surfaces_in:
+            return False
+        grid = self._view_zoom_grid()
+        getter = getattr(grid, "visible_view_ids", None) if grid is not None else None
+        if callable(getter):
+            try:
+                visible = set(str(item) for item in getter())
+            except Exception:
+                visible = None
+            if visible is not None and (
+                str(view_out) not in visible or str(view_in) not in visible
+            ):
+                return False
+        volume_out = getattr(surfaces_out, "volume_session", None)
+        volume_in = getattr(surfaces_in, "volume_session", None)
+        if not getattr(volume_out, "active", False) or not getattr(volume_in, "active", False):
+            return False
+        context_out = payload.get("context") or payload.get("other")
+        if not isinstance(context_out, dict):
+            return False
+        previous_spec = getattr(surfaces_out, "last_3d_spec", None)
+        other_page = str((payload.get("other") or {}).get("page_id", "") or "")
+        if (
+            previous_spec is not None
+            and other_page
+            and str(getattr(previous_spec, "page_id", "")) != other_page
+        ):
+            return False
+        try:
+            data_out = np.asarray(context_out["data"])
+            data_in = np.asarray(render_context["data"])
+        except Exception:
+            return False
+        if data_out.ndim != 3 or data_in.ndim != 3 or data_out.size == 0 or data_in.size == 0:
+            return False
+        try:
+            from bandscope.extensions.plugin_host import INTRO_REVEAL_MAX_VOXELS
+        except Exception:
+            INTRO_REVEAL_MAX_VOXELS = 48_000_000
+        if data_out.size > INTRO_REVEAL_MAX_VOXELS or data_in.size > INTRO_REVEAL_MAX_VOXELS:
+            return False
+        level_out = getattr(volume_out, "level_info", None)
+        level_in = getattr(volume_in, "level_info", None)
+        if not level_out or not level_in:
+            return False
+        try:
+            from bandscope.core.crop_model import retained_samples_mask
+
+            mask = retained_samples_mask(context_out, render_context)
+        except Exception:
+            return False
+        if mask is None or tuple(mask.shape) != tuple(data_out.shape):
+            return False
+        if not bool(mask.any()):
+            # 空迁移：待播退场载荷连同显示数组快照一起丢弃，不播放任何动画。
+            self._drop_pending_transition_for(spec)
+            return False
+        try:
+            from bandscope.extensions.volume_intro import (
+                display_positions,
+                intro_world_positions,
+                sample_intro_targets,
+            )
+
+            flat, weights_out = sample_intro_targets(
+                data_out, level_out, count=count, seed=4000000007, restrict=mask
+            )
+        except Exception:
+            return False
+        if flat.size == 0:
+            return False
+        weights_out = np.asarray(weights_out, dtype=np.float32).reshape(-1)
+        try:
+            origin_out, spacing_out = volume_out.world_frame()
+            origin_in, spacing_in = volume_in.world_frame()
+        except Exception:
+            return False
+        bounds_out = (payload.get("other") or {}).get("data_bounds")
+        bounds_in = render_context.get("data_bounds")
+        try:
+            start_out = tuple(int(bounds_out[2 * axis]) for axis in range(3)) if bounds_out else (0, 0, 0)
+            start_in = tuple(int(bounds_in[2 * axis]) for axis in range(3)) if bounds_in else (0, 0, 0)
+        except Exception:
+            start_out = start_in = (0, 0, 0)
+        ny, nz = data_out.shape[1], data_out.shape[2]
+        ix = flat // (ny * nz)
+        iy = (flat // nz) % ny
+        iz = flat % nz
+        fx = ix + start_out[0] - start_in[0]
+        fy = iy + start_out[1] - start_in[1]
+        fz = iz + start_out[2] - start_in[2]
+        inside = (
+            (fx >= 0) & (fx < data_in.shape[0])
+            & (fy >= 0) & (fy < data_in.shape[1])
+            & (fz >= 0) & (fz < data_in.shape[2])
+        )
+        if not bool(inside.all()):
+            keep = np.flatnonzero(inside)
+            if keep.size == 0:
+                return False
+            flat = flat[keep]
+            weights_out = weights_out[keep]
+            fx, fy, fz = fx[keep], fy[keep], fz[keep]
+        values_in = data_in[fx, fy, fz]
+        finite = np.isfinite(values_in)
+        if not bool(finite.all()):
+            keep = np.flatnonzero(finite)
+            if keep.size == 0:
+                return False
+            flat = flat[keep]
+            weights_out = weights_out[keep]
+            fx, fy, fz = fx[keep], fy[keep], fz[keep]
+            values_in = values_in[keep]
+        try:
+            weights_in = np.asarray(display_positions(values_in, level_in), dtype=np.float32)
+        except Exception:
+            return False
+        flat_in = (fx * data_in.shape[1] + fy) * data_in.shape[2] + fz
+        try:
+            targets_out = intro_world_positions(
+                flat, data_out.shape, origin=origin_out, spacing=spacing_out
+            )
+            targets_in = intro_world_positions(
+                flat_in, data_in.shape, origin=origin_in, spacing=spacing_in
+            )
+        except Exception:
+            return False
+        screen_dx, screen_dy = self._migration_screen_direction(grid, view_out, view_in)
+        center_out, half_out = self._volume_flow_center(data_out.shape, origin_out, spacing_out)
+        center_in, half_in = self._volume_flow_center(data_in.shape, origin_in, spacing_in)
+        try:
+            direction_out, distance_out = self._camera_flow_geometry(
+                getattr(surfaces_out, "plotter", None), center_out, half_out, screen_dx, screen_dy
+            )
+            direction_in, distance_in = self._camera_flow_geometry(
+                getattr(surfaces_in, "plotter", None), center_in, half_in, screen_dx, screen_dy
+            )
+        except Exception:
+            return False
+        geometry = {
+            "surfaces_out": surfaces_out,
+            "surfaces_in": surfaces_in,
+            "spec_out": previous_spec if previous_spec is not None else payload.get("spec_out"),
+            "spec_in": spec,
+            "context_out": context_out,
+            "context_in": render_context,
+            "shape_out": tuple(int(size) for size in data_out.shape),
+            "shape_in": tuple(int(size) for size in data_in.shape),
+            "full_shape_out": (payload.get("other") or {}).get("full_shape"),
+            "full_shape_in": render_context.get("full_shape"),
+            "data_bounds_out": bounds_out,
+            "data_bounds_in": bounds_in,
+            "retained_mask": mask,
+            "flat_out": flat,
+            "flat_in": flat_in,
+            "weights_out": weights_out,
+            "weights_in": weights_in,
+            "targets_out": targets_out,
+            "targets_in": targets_in,
+            "direction_out": direction_out,
+            "distance_out": distance_out,
+            "direction_in": direction_in,
+            "distance_in": distance_in,
+            "cmap_out": payload.get("cmap"),
+            "cmap_in": active_page_cmap(self),
+        }
+        try:
+            started = bool(session.begin_volume_migration(geometry))
+        except Exception as exc:
+            print(f"Volume migration unavailable: {exc}")
+            started = False
+        if started:
+            # 迁移接管了这次变化：同页的单视图退场载荷（含 outgoing 快照）不再播放。
+            transition = self.__dict__.get("_pending_volume_transition")
+            if isinstance(transition, dict) and str(
+                transition.get("page_id", "")
+            ) == str(getattr(spec, "page_id", "")):
+                self.__dict__["_pending_volume_transition"] = None
+        return started
 
     def _maybe_start_volume_transition(self, render_context, spec) -> None:
         """新页三维渲染完成后播放一次体数据过渡（插件能力）；失败不影响渲染。"""
@@ -7064,6 +7695,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             session = self._plugin_session()
             if session is not None:
                 session.cancel_volume_transition()
+                session.cancel_volume_migration()
             # Actor rotation is cheap enough to follow each wheel step and does
             # not need to wait for the throttled numerical-preview timer.
             self._apply_rotation_actor_preview(self.rotation_angle)
@@ -9136,6 +9768,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 if (
                     self.__dict__.get("_pending_volume_intro", False)
                     or self.__dict__.get("_pending_volume_transition")
+                    or self.__dict__.get("_pending_volume_migration")
                 )
                 else None
             )
@@ -9169,13 +9802,28 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 if pending_default_camera:
                     # 新数据 / 新渲染面第一次出现体积后再取景：此时包围盒已就绪，默认视角
                     # 才正确。新画布的相机还停在 VTK 默认位置，不取景数据体整个在视野外。
-                    self._reset_3d_camera_to_default()
+                    # 裁剪 / 裁空开出的 V2 带着父视图相机姿态：同包围盒原样沿用，
+                    # 包围盒变化只继承朝向并重新居中适配；没有快照才回到默认视角。
+                    inherited = self._take_inherited_3d_camera(spec)
+                    same_bounds = inherited is not None and inherited.get(
+                        "bounds"
+                    ) == self._render_bounds_signature(render_context)
+                    if inherited is None or not self._apply_inherited_3d_camera(
+                        inherited, same_bounds=same_bounds
+                    ):
+                        self._reset_3d_camera_to_default()
                 # 取景落定之后再播放入场：粒子出发的散开范围比数据体大，不能参与取景。
                 self._maybe_start_volume_intro()
+                # 双视图定向迁移优先：条件不满足时它不消费单视图载荷，过渡照旧回退。
+                self._maybe_start_volume_migration(render_context, spec)
                 # 过渡同样等新页的体数据与取景落定之后再播。
                 self._maybe_start_volume_transition(render_context, spec)
             self._capture_3d_camera_position()
             self._last_3d_spec = spec
+            # 每个视图自己记着上一 3D 页：平铺切焦时用它判断「是不是同一页」。
+            active_surfaces = self.__dict__.get("_active_surfaces")
+            if active_surfaces is not None:
+                active_surfaces.last_3d_spec = spec
             self._rendered_rotation_angle = float(self.rotation_angle)
             if (self._box_interacting
                     or self._orig_volume_opacity is not None):
@@ -9270,15 +9918,37 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if path_controller is not None and redraw_overlays:
             path_controller.redraw_draft()
         self._sync_slice_locator(spec, context, quality)
+        if render_context.get("view") != "3d":
+            # 这个视图已经换成二维 / 曲线页：历史 3D 页不再是「屏上的上一页」，
+            # 之后若再绑定三维页也不该拿它去算过渡。
+            active_surfaces = self.__dict__.get("_active_surfaces")
+            if active_surfaces is not None:
+                active_surfaces.last_3d_spec = None
 
     def on_result_page_closed(self, page_id):
         # 单页 / 分支删除的公共清理；源级关闭也复用同一套按页清理。
         payload = self.__dict__.get("_pending_volume_transition")
         if payload is not None and str(payload.get("page_id", "")) == str(page_id):
             self._pending_volume_transition = None
+        migration = self.__dict__.get("_pending_volume_migration")
+        if migration is not None and str(migration.get("page_id", "")) == str(page_id):
+            self._pending_volume_migration = None
         last = self.__dict__.get("_last_3d_spec")
         if last is not None and str(getattr(last, "page_id", "")) == str(page_id):
             self._last_3d_spec = None
+        # 每个视图各自记着自己的上一 3D 页：关页时一并清掉，避免复用视图时
+        # 拿已删除页面去算过渡上下文。
+        for surfaces in list((self.__dict__.get("_view_surfaces") or {}).values()):
+            spec = getattr(surfaces, "last_3d_spec", None)
+            if spec is not None and str(getattr(spec, "page_id", "")) == str(page_id):
+                surfaces.last_3d_spec = None
+        blurred = self.__dict__.get("_blurred_zoom_source")
+        if isinstance(blurred, dict):
+            blurred_spec = blurred.get("spec")
+            if blurred_spec is not None and str(
+                getattr(blurred_spec, "page_id", "")
+            ) == str(page_id):
+                self.__dict__.pop("_blurred_zoom_source", None)
         path_controller = self._path_slices()
         if path_controller is not None:
             path_controller.on_page_closed(page_id)

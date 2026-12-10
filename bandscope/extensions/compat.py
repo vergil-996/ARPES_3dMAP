@@ -45,6 +45,9 @@ CAPABILITY_PLUGIN_SETTINGS = "plugin_settings"
 CAPABILITY_VOLUME_INTRO_OVERLAY = "volume_intro_overlay"
 #: 能力标识：插件可以提交体数据过渡叠加层的点集，由宿主校验并渲染（API 5）。
 CAPABILITY_VOLUME_TRANSITION_OVERLAY = "volume_transition_overlay"
+#: 能力标识：插件可以提交双视图定向迁移叠加层的点集（流出 + 涌入），由宿主校验并
+#: 渲染（API 5）。未声明本能力的插件只走单视图入场 / 过渡，不参与双视图迁移。
+CAPABILITY_VOLUME_MIGRATION_OVERLAY = "volume_migration_overlay"
 
 #: 过渡方向：被去掉的体素散出视野外（退场）。
 TRANSITION_KIND_EXIT = "exit"
@@ -52,6 +55,13 @@ TRANSITION_KIND_EXIT = "exit"
 TRANSITION_KIND_ENTER = "enter"
 #: 宿主支持的过渡方向。
 TRANSITION_KINDS = (TRANSITION_KIND_EXIT, TRANSITION_KIND_ENTER)
+
+#: 迁移方向：保留体素从来源视图沿 ``flow_direction`` 定向流出（V1 → 视图外）。
+TRANSITION_KIND_MIGRATE_OUT = "migrate_out"
+#: 迁移方向：保留体素从目标视图边界涌入并逐体素落位（视图外 → V2）。
+TRANSITION_KIND_MIGRATE_IN = "migrate_in"
+#: 宿主支持的迁移方向。
+MIGRATION_KINDS = (TRANSITION_KIND_MIGRATE_OUT, TRANSITION_KIND_MIGRATE_IN)
 
 #: 分析插件（API 2）必须同时声明这三项能力，缺一不可。
 ANALYSIS_CAPABILITIES = (
@@ -77,6 +87,10 @@ INTRO_CAPABILITIES = (CAPABILITY_VOLUME_INTRO_OVERLAY,)
 #: 新出现体素的抽样、结果校验、渲染、时钟，以及吸回时按落位进度逐体素点亮真实体素。
 TRANSITION_CAPABILITIES = (CAPABILITY_VOLUME_TRANSITION_OVERLAY,)
 
+#: 双视图定向迁移插件（API 5）声明这一项能力：插件交回流出与涌入两个方向的纯数据
+#: 点集，宿主负责两视图间保留体素的抽样、结果校验、双端渲染与时钟。
+MIGRATION_CAPABILITIES = (CAPABILITY_VOLUME_MIGRATION_OVERLAY,)
+
 #: 宿主声明支持的插件接口版本集合。插件清单里的 ``api_version`` 必须是其中
 #: 之一才会被加载；新增接口版本时在这里追加，而不是让旧判断“近似通过”。
 #:
@@ -93,6 +107,7 @@ SUPPORTED_CAPABILITIES = frozenset(
         *DERIVED_CAPABILITIES,
         *INTRO_CAPABILITIES,
         *TRANSITION_CAPABILITIES,
+        *MIGRATION_CAPABILITIES,
     }
 )
 

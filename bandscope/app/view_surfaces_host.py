@@ -19,6 +19,29 @@ from bandscope.app.view_surfaces import (
     interaction_default,
 )
 
+
+def _cancel_surfaces_volume_animations(host, surfaces) -> None:
+    """让插件会话停掉绑定在这套渲染面上的入场 / 过渡动画。
+
+    没有宿主（类级静态调用）或宿主没有插件会话时静默跳过：测试替身与裸窗口
+    不需要为清理再补一套假会话。
+    """
+    if host is None or surfaces is None:
+        return
+    getter = getattr(host, "_plugin_session", None)
+    try:
+        session = getter() if callable(getter) else getattr(host, "plugin_session", None)
+    except Exception:
+        session = None
+    cancel = getattr(session, "cancel_for_surfaces", None) if session is not None else None
+    if not callable(cancel):
+        return
+    try:
+        cancel(surfaces)
+    except Exception as exc:
+        print(f"View binding failed (volume animation cancel): {type(exc).__name__}: {exc}")
+
+
 #: 主窗口属性名 -> 渲染面字段名。
 SURFACE_ATTRS = {
     "left_display_stack": "stack",
@@ -196,7 +219,7 @@ class ViewSurfacesMixin:
         parked = self.view_surfaces(None)
         if parked is not None:
             registry.pop(None, None)
-            self._reset_view_interaction(parked)
+            self._reset_view_interaction(parked, self)
             parked.view_id = view_id
             parked.pending_default_camera = True
             registry[view_id] = parked
@@ -204,7 +227,7 @@ class ViewSurfacesMixin:
         pool = self.__dict__.get("_surface_pool") or []
         if pool:
             surfaces = pool.pop()
-            self._reset_view_interaction(surfaces)
+            self._reset_view_interaction(surfaces, self)
             surfaces.view_id = view_id
             surfaces.pending_default_camera = True
             try:
@@ -216,11 +239,17 @@ class ViewSurfacesMixin:
         return self._create_view_surfaces(view_id)
 
     @staticmethod
-    def _reset_view_interaction(surfaces):
-        """渲染面换主：清掉上一个视图留在它上面的盒框 / 选框 / 增强框、工具条状态
-        与缩略图的收起状态。"""
+    def _reset_view_interaction(surfaces, host=None):
+        """渲染面换主：先停掉绑定在它上面的体数据动画，再清掉上一个视图留下的
+        盒框 / 选框 / 增强框、工具条状态、缩略图与入场叠加层。
+
+        ``host`` 只用来回调插件会话；保留一个参数的类级静态调用
+        （``My3DAnalyzer._reset_view_interaction(surfaces)``）继续可用，此时跳过
+        会话回调，只做本地的交互 / 叠加层清理。
+        """
         if surfaces is None:
             return
+        _cancel_surfaces_volume_animations(host, surfaces)
         try:
             surfaces.interaction.reset(surfaces)
         except Exception:
@@ -243,6 +272,14 @@ class ViewSurfacesMixin:
         except Exception:
             pass
         ViewSurfacesMixin._clear_view_tooltip(surfaces)
+        overlay = getattr(surfaces, "intro_overlay", None)
+        if overlay is not None:
+            try:
+                overlay.clear(render=False)
+            except Exception:
+                pass
+        surfaces.intro_overlay = None
+        surfaces.last_3d_spec = None
 
     @staticmethod
     def _clear_view_tooltip(surfaces):
@@ -456,7 +493,7 @@ class ViewSurfacesMixin:
         if surfaces is None:
             return
         registry = self.__dict__["_view_surfaces"]
-        self._reset_view_interaction(surfaces)
+        self._reset_view_interaction(surfaces, self)
         self._hide_view_toolbar(surfaces)
         if not registry:
             # 最后一个视图也关了：把这套渲染面停靠下来（隐藏、不接收鼠标），

@@ -2,9 +2,9 @@
 """三维入场叠加层：把插件交回的纯数据点集画成体素方块或点精灵。
 
 宿主独占这一层：插件只给位置、标量、不透明度、尺寸与形状，场景对象、配色与
-actor 生命周期都在这里。叠加层用固定名字登记，不参与相机取景
+actor 生命周期都在这里。叠加层按命名槽登记，不参与相机取景
 （`reset_camera=False`）——粒子出发的散开范围比数据体大得多，参与取景会把
-视角拉远。
+视角拉远。默认槽用于入场、单向过渡与吸回，第二槽用于双向过渡的退场粒子。
 
 每帧只更新顶点与颜色：网格按本次入场的粒子总数建一次，之后在场粒子变少（落位
 淡出）时只改写缓冲里还活着的那一段，已经淡出的粒子折叠成一个不可见的点，不再
@@ -21,8 +21,11 @@ from matplotlib import colormaps
 
 from bandscope.rendering.color_mapping import LeveledColormap
 
-#: 叠加层 actor 的固定名字。
+#: 叠加层 actor 的默认槽：入场、单向过渡与吸回粒子。
 OVERLAY_NAME = "volume_intro_overlay"
+
+#: 双向过渡里退场粒子的第二槽：与默认槽同画布共存，互不覆盖。
+EXIT_OVERLAY_NAME = "volume_exit_overlay"
 
 #: 点数据的颜色数组名；以 `_rgba` 结尾，PyVista 会按 RGBA 解释。
 COLOR_ARRAY = "intro_rgba"
@@ -102,18 +105,24 @@ def cube_faces(count: int) -> np.ndarray:
 
 
 class VolumeIntroOverlay:
-    """绑定到一个 plotter 的入场叠加层。"""
+    """绑定到一个 plotter 的入场叠加层，可同时管理多个命名槽。
+
+    默认槽 :data:`OVERLAY_NAME` 用于入场、单向过渡与吸回粒子；双向过渡的退场粒子
+    画在 :data:`EXIT_OVERLAY_NAME` 槽里，两套粒子同画布共存、互不覆盖。每个槽有
+    自己的网格与 actor，``clear()`` 不给 ``name`` 时清掉这个叠加层关联的全部 actor。
+    """
 
     def __init__(self, plotter, *, base_size: float = 1.0):
         self.plotter = plotter
         self.base_size = float(base_size) if float(base_size) > 0.0 else 1.0
         self.active = False
-        self._meshes: Dict[str, pv.PolyData] = {}
-        self._actors: Dict[str, object] = {}
+        #: 键是 ``(槽名, 形状)``：退场与吸回粒子各用一套网格，互不覆盖。
+        self._meshes: Dict[tuple, pv.PolyData] = {}
+        self._actors: Dict[tuple, object] = {}
         #: 每种形状的容量（粒子数）与复用的顶点、颜色缓冲。
-        self._capacity: Dict[str, int] = {}
-        self._vertices: Dict[str, np.ndarray] = {}
-        self._colors: Dict[str, np.ndarray] = {}
+        self._capacity: Dict[tuple, int] = {}
+        self._vertices: Dict[tuple, np.ndarray] = {}
+        self._colors: Dict[tuple, np.ndarray] = {}
 
     # ------------------------------------------------------------------ 绘制
     def show(
@@ -126,12 +135,15 @@ class VolumeIntroOverlay:
         shape: str = "cube",
         render: bool = True,
         total: Optional[int] = None,
+        name: str = OVERLAY_NAME,
     ) -> None:
         """画一帧。点集非法时抛 `ValueError`，由宿主结束本次入场。
 
         `total` 是本次入场的粒子总数：形状与网格容量按它决定，在场粒子变少时不再
         重建网格，也不会因为在场数跌破立方体上限而中途从点精灵翻成立方体。
+        `name` 选择命名槽：不同槽的粒子同画布共存，互不覆盖。
         """
+        slot = str(name or OVERLAY_NAME)
         points = np.ascontiguousarray(positions, dtype=np.float32)
         colors = np.ascontiguousarray(rgba, dtype=np.float32)
         if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
@@ -141,13 +153,13 @@ class VolumeIntroOverlay:
         count = int(points.shape[0])
         capacity = max(count, int(total) if total else count)
         use_cubes = str(shape) == "cube" and capacity <= MAX_CUBE_POINTS
-        key = "cube" if use_cubes else "point"
-        mesh = self._mesh_for(key, capacity)
-        self._fill(key, points, colors, float(size))
+        key = (slot, "cube" if use_cubes else "point")
+        mesh = self._mesh_for(slot, key[1], capacity)
+        self._fill(slot, key[1], points, colors, float(size))
         mesh.points = self._vertices[key]
         mesh.point_data[COLOR_ARRAY] = self._colors[key]
         mesh.Modified()
-        actor = self._actor_for(key, mesh, opacity, size)
+        actor = self._actor_for(slot, key[1], mesh, opacity, size)
         try:
             actor.GetProperty().SetOpacity(float(opacity))
             if not use_cubes:
@@ -158,17 +170,31 @@ class VolumeIntroOverlay:
         if render:
             self.plotter.render()
 
-    def clear(self, *, render: bool = False) -> None:
-        try:
-            self.plotter.remove_actor(OVERLAY_NAME, render=False)
-        except Exception:
-            pass
-        self._meshes.clear()
-        self._actors.clear()
-        self._capacity.clear()
-        self._vertices.clear()
-        self._colors.clear()
-        self.active = False
+    def clear(self, *, render: bool = False, name: Optional[str] = None) -> None:
+        """清掉叠加层的 actor 与缓冲。
+
+        不给 ``name`` 时清掉这个叠加层关联的**全部**命名槽；给出时只清那一槽，
+        双向过渡可以在一侧先完成时单独收掉该侧粒子。
+        """
+        slots = list({slot for slot, _shape in self._actors})
+        slots += [slot for slot, _shape in self._meshes if slot not in slots]
+        if name is not None:
+            slots = [slot for slot in slots if slot == str(name)]
+        for slot in slots:
+            try:
+                self.plotter.remove_actor(slot, render=False)
+            except Exception:
+                pass
+        keep = None if name is None else str(name)
+        def drop(mapping: Dict[tuple, object]) -> None:
+            for key in [key for key in mapping if key[0] == keep or keep is None]:
+                mapping.pop(key, None)
+        drop(self._meshes)
+        drop(self._actors)
+        drop(self._capacity)
+        drop(self._vertices)
+        drop(self._colors)
+        self.active = bool(self._actors)
         if render:
             self.plotter.render()
 
@@ -179,29 +205,31 @@ class VolumeIntroOverlay:
         base = pixels if pixels is not None and pixels > 0.0 else BASE_POINT_PIXELS
         return max(MIN_POINT_PIXELS, base * float(size))
 
-    def _mesh_for(self, key: str, capacity: int) -> pv.PolyData:
+    def _mesh_for(self, name: str, key: str, capacity: int) -> pv.PolyData:
         """容量够用就复用网格；第一次或容量变大时才丢掉旧 actor、按新容量重建。"""
-        cached = self._meshes.get(key)
-        if cached is not None and self._capacity.get(key, 0) >= capacity:
+        slot = (name, key)
+        cached = self._meshes.get(slot)
+        if cached is not None and self._capacity.get(slot, 0) >= capacity:
             return cached
-        self._drop_actor(key)
+        self._drop_actor(slot)
         per_particle = _CUBE_VERTEX_COUNT if key == "cube" else 1
         vertices = np.zeros((capacity * per_particle, 3), dtype=np.float32)
         if key == "cube":
             mesh = pv.PolyData(vertices, cube_faces(capacity))
         else:
             mesh = pv.PolyData(vertices)
-        self._meshes[key] = mesh
-        self._capacity[key] = int(capacity)
-        self._vertices[key] = vertices
-        self._colors[key] = np.zeros((capacity * per_particle, 4), dtype=np.float32)
+        self._meshes[slot] = mesh
+        self._capacity[slot] = int(capacity)
+        self._vertices[slot] = vertices
+        self._colors[slot] = np.zeros((capacity * per_particle, 4), dtype=np.float32)
         return mesh
 
-    def _fill(self, key: str, points: np.ndarray, colors: np.ndarray, size: float) -> None:
+    def _fill(self, name: str, key: str, points: np.ndarray, colors: np.ndarray, size: float) -> None:
         """把还活着的粒子写进缓冲的前一段，其余折叠成一个不可见的点。"""
+        slot = (name, key)
         count = int(points.shape[0])
-        vertices = self._vertices[key]
-        palette = self._colors[key]
+        vertices = self._vertices[slot]
+        palette = self._colors[slot]
         if key == "cube":
             edge = np.float32(max(self.base_size * size, 1e-3))
             cubes = vertices.reshape(-1, _CUBE_VERTEX_COUNT, 3)
@@ -218,12 +246,13 @@ class VolumeIntroOverlay:
             palette[:count] = colors
             palette[count:] = 0.0
 
-    def _actor_for(self, key: str, mesh: pv.PolyData, opacity: float, size: float):
-        actor = self._actors.get(key)
+    def _actor_for(self, name: str, key: str, mesh: pv.PolyData, opacity: float, size: float):
+        slot = (name, key)
+        actor = self._actors.get(slot)
         if actor is not None:
             return actor
-        # 两种形状共用一个 actor 名字：换形状时先移除另一种。
-        self._drop_actor("point" if key == "cube" else "cube")
+        # 每个命名槽同一时刻只画一种形状：换形状时先移除这一槽的另一种。
+        self._drop_actor((name, "point" if key == "cube" else "cube"))
         if key == "cube":
             actor = self.plotter.add_mesh(
                 mesh,
@@ -235,7 +264,7 @@ class VolumeIntroOverlay:
                 diffuse=CUBE_DIFFUSE,
                 specular=CUBE_SPECULAR,
                 smooth_shading=False,
-                name=OVERLAY_NAME,
+                name=name,
                 reset_camera=False,
                 show_scalar_bar=False,
                 render=False,
@@ -248,20 +277,23 @@ class VolumeIntroOverlay:
                 opacity=float(opacity),
                 point_size=self._point_pixels(float(size)),
                 render_points_as_spheres=False,
-                name=OVERLAY_NAME,
+                name=name,
                 reset_camera=False,
                 show_scalar_bar=False,
                 render=False,
             )
-        self._actors[key] = actor
+        self._actors[slot] = actor
         return actor
 
-    def _drop_actor(self, key: str) -> None:
-        if self._actors.pop(key, None) is None:
+    def _drop_actor(self, slot: tuple) -> None:
+        if self._actors.pop(slot, None) is None:
             return
-        self._meshes.pop(key, None)
+        self._meshes.pop(slot, None)
+        self._capacity.pop(slot, None)
+        self._vertices.pop(slot, None)
+        self._colors.pop(slot, None)
         try:
-            self.plotter.remove_actor(OVERLAY_NAME, render=False)
+            self.plotter.remove_actor(slot[0], render=False)
         except Exception:
             pass
 
@@ -269,6 +301,7 @@ class VolumeIntroOverlay:
 __all__ = [
     "BASE_POINT_PIXELS",
     "COLOR_ARRAY",
+    "EXIT_OVERLAY_NAME",
     "MAX_CUBE_POINTS",
     "MIN_POINT_PIXELS",
     "OVERLAY_NAME",

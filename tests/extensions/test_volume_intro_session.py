@@ -55,7 +55,9 @@ from tests.support.volume_intro import (
     LEVELS,
     FakeClock,
     FakeOverlay,
+    FakeViewSurfaces,
     RecordingReveal,
+    attach_multiview,
     make_volume_session,
     make_window,
     synthetic_volume,
@@ -976,6 +978,82 @@ class ReplayTests(IntroSessionTestCase):
     def test_bridge_of_another_plugin_is_refused(self):
         self.assertFalse(self.session.host_for("other_plugin").replay_volume_intro())
         self.assertEqual(self.overlay.frames, [])
+
+
+class MultiViewIntroTests(IntroSessionTestCase):
+    """多视图：入场只画在启动时绑定的那套渲染面上，失焦只收旧视图。"""
+
+    volume_shape = (16, 16, 20)
+
+    def setUp(self):
+        super().setUp()
+        # 多视图里不能用注入的单例替身：每个视图要有自己的叠加层。
+        self.session._intro_overlay = None
+        self.first = FakeViewSurfaces("v1", self.volume_session)
+        self.first.intro_overlay = self.overlay
+        second_data = synthetic_volume(self.volume_shape)
+        self.second_session, self.second_plotter = make_volume_session(second_data)
+        self.addCleanup(self.second_plotter.close)
+        self.second = FakeViewSurfaces("v2", self.second_session)
+        self.second.intro_overlay = FakeOverlay()
+        self.window = attach_multiview(self.window, self.first, self.second)
+        self.session.window = self.window
+
+    def _begin_on(self, surfaces):
+        self.window.switch_view(surfaces)
+        return self.begin()
+
+    def test_a_second_view_plays_on_its_own_overlay(self):
+        self.assertTrue(self._begin_on(self.first))
+        first_run = self.session._intro
+        self.assertIs(first_run.overlay, self.first.intro_overlay)
+        self.assertGreater(len(self.first.intro_overlay.frames), 0)
+        first_frames = len(self.first.intro_overlay.frames)
+        self.session.cancel_volume_intro()
+
+        self.assertTrue(self._begin_on(self.second))
+        run = self.session._intro
+        self.assertIsNotNone(run)
+        self.assertIs(run.overlay, self.second.intro_overlay)
+        self.assertIs(run.plotter, self.second.plotter)
+        self.assertIs(run.volume_session, self.second_session)
+        self.assertEqual(run.view_id, "v2")
+        self.assertGreater(len(self.second.intro_overlay.frames), 0)
+        # V1 的叠加层没有收到 V2 的任何一帧。
+        self.assertEqual(len(self.first.intro_overlay.frames), first_frames)
+        self.assertFalse(self.first.intro_overlay.active)
+
+    def _assert_blur_cleans_the_old_view(self):
+        self.assertTrue(self._begin_on(self.first))
+        self.tick(0.2)
+        run = self.session._intro
+        self.assertIsNotNone(run)
+        reveal = run.reveal
+        self.assertTrue(reveal.active)
+
+        # 切焦到 V2，随后宿主只取消 V1 那一套。
+        self.window.switch_view(self.second)
+        self.session.cancel_for_surfaces(self.first)
+
+        self.assertIsNone(self.session._intro)
+        self.assertIsNone(run.reveal)
+        self.assertIsNone(run.overlay)
+        self.assertNotIn(id(self.first.plotter), self.session._plotter_overlays)
+        self.assertFalse(reveal.active)
+        self.assertEqual(self.first.plotter.iren.observers, {})
+        self.assertGreaterEqual(self.first.plotter.rendered, 1)
+        self.assertTrue(self.first.volume_session.volume.GetVisibility())
+        # V2 没有被碰过：没有观察者、没有粒子、也没有补绘。
+        self.assertEqual(self.second.plotter.iren.observers, {})
+        self.assertEqual(self.second.intro_overlay.frames, [])
+        self.assertEqual(self.second.plotter.rendered, 0)
+
+    def test_blur_to_a_3d_view_cleans_only_the_old_view(self):
+        self._assert_blur_cleans_the_old_view()
+
+    def test_blur_to_a_2d_view_cleans_only_the_old_view(self):
+        self.second.volume_session = None
+        self._assert_blur_cleans_the_old_view()
 
 
 class RevealFunctionTests(unittest.TestCase):

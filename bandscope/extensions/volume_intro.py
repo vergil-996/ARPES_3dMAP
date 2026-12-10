@@ -11,13 +11,17 @@
 到达场把「粒子落位」翻译成「体素何时点亮」：每个可见体素的到达时间取最近粒子
 的落位进度，再按距离略微延后。宿主按到达时间排序体素并维护一个指针，每帧只
 改写本帧进入淡入带的那一段，不做全数组差分。
+
+双视图定向迁移另用这里的三个纯函数：屏幕方向 → 目标相机世界方向、视口逃逸距离，
+以及来源视图「无粒子平滑长回」的纯几何到达场。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 
 #: 抽样前最多考虑的候选体素数；更大的数据体按固定步长均匀取候选，内存与耗时都有界。
@@ -46,6 +50,12 @@ MAX_REVEAL_VISIBLE = 4_000_000
 
 #: 到达场分块查询的块大小（体素）：世界坐标与查询结果只按块分配，内存有界。
 REVEAL_QUERY_CHUNK = 1_000_000
+
+#: 视口逃逸距离的安全系数：留一点余量，保证粒子真正飞出视口矩形而不是停在边缘。
+VIEWPORT_ESCAPE_SAFETY = 1.35
+
+#: 相机基底退化时回退的屏幕方向。
+FALLBACK_SCREEN_DIRECTION = (1.0, 0.0, 0.0)
 
 
 def display_positions(values, level_info) -> np.ndarray:
@@ -473,6 +483,277 @@ def build_arrival_field(
     )
 
 
+# ---------------------------------------------------------------------------
+# 双视图定向迁移：屏幕方向 → 相机世界方向、视口逃逸距离、无粒子长回到达场
+# ---------------------------------------------------------------------------
+
+
+def _unit_vector(values) -> Optional[np.ndarray]:
+    """把三元组归一化成单位向量；非有限或长度为零时返回 None。"""
+    vector = np.asarray(values, dtype=np.float64).reshape(-1)
+    if vector.size != 3 or not np.all(np.isfinite(vector)):
+        return None
+    norm = float(np.linalg.norm(vector))
+    if not np.isfinite(norm) or norm < 1e-9:
+        return None
+    return vector / norm
+
+
+def screen_vector_to_camera_world_direction(
+    screen_dx,
+    screen_dy,
+    *,
+    camera_position,
+    focal_point,
+    view_up,
+) -> Tuple[float, float, float]:
+    """把两视图中心差的 2D 屏幕向量换算成目标相机的世界方向。
+
+    ``(screen_dx, screen_dy)`` 是 Qt 屏幕坐标下的方向（x 向右、y 向下）。相机基底
+    与 VTK 一致：``forward = normalize(focal_point - camera_position)``，
+    ``right = normalize(forward × view_up)``，``up = right × forward``。屏幕向右对应
+    ``+right``、屏幕向下对应 ``-up``，因此世界方向是
+    ``normalize(dx * right - dy * up)``。
+
+    方向或相机基底退化（相机位置等于焦点、上方向与视线平行、屏幕向量为零或非有限）
+    时回退到 ``(1, 0, 0)``：调用方拿到的永远是有限单位向量，不需要再做保护。
+    """
+    forward = _unit_vector(
+        np.asarray(focal_point, dtype=np.float64) - np.asarray(camera_position, dtype=np.float64)
+    )
+    if forward is None:
+        return FALLBACK_SCREEN_DIRECTION
+    up = _unit_vector(view_up)
+    right = None if up is None else _unit_vector(np.cross(forward, up))
+    if right is None:
+        # 视线与上方向平行：换一个参考轴重建基，保持结果确定。
+        reference = (
+            np.array([0.0, 0.0, 1.0])
+            if abs(float(forward[2])) < 0.9
+            else np.array([0.0, 1.0, 0.0])
+        )
+        right = _unit_vector(np.cross(forward, reference))
+    if right is None:
+        return FALLBACK_SCREEN_DIRECTION
+    up_camera = _unit_vector(np.cross(right, forward))
+    if up_camera is None:
+        return FALLBACK_SCREEN_DIRECTION
+    try:
+        dx = float(screen_dx)
+        dy = float(screen_dy)
+    except (TypeError, ValueError):
+        return FALLBACK_SCREEN_DIRECTION
+    if not np.isfinite(dx) or not np.isfinite(dy):
+        return FALLBACK_SCREEN_DIRECTION
+    direction = _unit_vector(dx * right - dy * up_camera)
+    if direction is None:
+        return FALLBACK_SCREEN_DIRECTION
+    return (float(direction[0]), float(direction[1]), float(direction[2]))
+
+
+def viewport_escape_distance(
+    center,
+    half_diagonal,
+    *,
+    camera_position,
+    focal_point,
+    view_angle,
+    aspect,
+    parallel_projection,
+    parallel_scale,
+) -> float:
+    """估算粒子从数据体中心出发保证飞出视口矩形所需的世界距离。
+
+    视口矩形在相机深度 ``d`` 处的半高是 ``d * tan(view_angle / 2)``（``view_angle``
+    为度，与 VTK ``Camera.ViewAngle`` 一致），半宽再乘 ``aspect``；平行投影直接用
+    ``parallel_scale``。矩形中心到四角的最远距离是它的半对角线——任何方向飞出矩形
+    都至少要走这么远；再加上数据体自身的半对角线，覆盖粒子从体积边缘出发的情况，
+    最后乘安全系数 :data:`VIEWPORT_ESCAPE_SAFETY`。
+
+    相机或视口参数退化时按 ``half_diagonal`` 给出一个有限正数，调用方不需要再保护。
+    """
+    try:
+        diagonal = abs(float(half_diagonal))
+    except (TypeError, ValueError):
+        diagonal = 0.0
+    if not np.isfinite(diagonal):
+        diagonal = 0.0
+    try:
+        aspect_value = float(aspect)
+    except (TypeError, ValueError):
+        aspect_value = 1.0
+    if not np.isfinite(aspect_value) or aspect_value <= 0.0:
+        aspect_value = 1.0
+    if parallel_projection:
+        try:
+            half_height = abs(float(parallel_scale))
+        except (TypeError, ValueError):
+            half_height = 0.0
+        if not np.isfinite(half_height) or half_height <= 0.0:
+            half_height = max(2.0 * diagonal, 1.0)
+    else:
+        try:
+            angle = float(view_angle)
+        except (TypeError, ValueError):
+            angle = 30.0
+        if not np.isfinite(angle):
+            angle = 30.0
+        angle = min(170.0, max(1.0, angle))
+        camera = np.asarray(camera_position, dtype=np.float64).reshape(-1)
+        focal = np.asarray(focal_point, dtype=np.float64).reshape(-1)
+        target = np.asarray(center, dtype=np.float64).reshape(-1)
+        if target.size != 3:
+            target = np.zeros(3, dtype=np.float64)
+        forward = None
+        if camera.size == 3 and focal.size == 3:
+            forward = _unit_vector(focal - camera)
+        if forward is not None:
+            depth = float(np.dot(target - camera, forward))
+        elif camera.size == 3:
+            depth = float(np.linalg.norm(target - camera))
+        else:
+            depth = 1.0
+        if not np.isfinite(depth) or depth <= 1e-6:
+            if camera.size == 3:
+                depth = max(float(np.linalg.norm(target - camera)), 1.0)
+            else:
+                depth = 1.0
+        half_height = float(depth * np.tan(np.radians(angle) * 0.5))
+        if not np.isfinite(half_height) or half_height <= 0.0:
+            half_height = max(2.0 * diagonal, 1.0)
+    half_width = half_height * aspect_value
+    radius = float(np.hypot(half_height, half_width))
+    return float(VIEWPORT_ESCAPE_SAFETY * (radius + diagonal))
+
+
+def _regrow_spacing(spacing) -> Tuple[float, float, float]:
+    """距离变换用的体素间距：非有限或非正值回退到 1。"""
+    values = np.asarray(spacing, dtype=np.float64).reshape(-1)
+    if values.size != 3:
+        return (1.0, 1.0, 1.0)
+    result = []
+    for value in values:
+        number = float(value)
+        result.append(number if np.isfinite(number) and number > 0.0 else 1.0)
+    return (result[0], result[1], result[2])
+
+
+def _regrow_wave_rank(selected, sizes, origin, spacing, fallback_direction) -> np.ndarray:
+    """沿 ``fallback_direction`` 的线性波面名次：投影最小的最先长回。"""
+    axis = _unit_vector(fallback_direction)
+    if axis is None:
+        axis = np.array([1.0, 0.0, 0.0])
+    scale = np.asarray(spacing, dtype=np.float64)
+    offset = np.asarray(origin, dtype=np.float64).reshape(-1)
+    if offset.size != 3:
+        offset = np.zeros(3, dtype=np.float64)
+    nx, ny, nz = sizes
+    iz = selected % nz
+    iy = (selected // nz) % ny
+    ix = selected // (ny * nz)
+    coords = np.stack((ix, iy, iz), axis=1).astype(np.float64) * scale + offset
+    projection = coords @ axis
+    low = float(projection.min())
+    high = float(projection.max())
+    if not np.isfinite(low) or not np.isfinite(high) or high - low < 1e-9:
+        return np.zeros(selected.size, dtype=np.float64)
+    return (projection - low) / (high - low)
+
+
+def build_regrow_arrival_field(
+    alpha_base,
+    shape,
+    *,
+    mask_c_order,
+    start_progress,
+    end_progress,
+    width,
+    fallback_direction=None,
+    origin=(0.0, 0.0, 0.0),
+    spacing=(1.0, 1.0, 1.0),
+    visible_threshold: float = DEFAULT_REVEAL_VISIBLE_THRESHOLD,
+) -> ArrivalField:
+    """为来源视图的无粒子平滑长回构建纯几何到达场（不建 KD-Tree）。
+
+    ``mask_c_order`` 是 C 序（``[x, y, E]``）的 3D 布尔掩码，True 表示这次要长回的
+    体素。对掩码做欧氏距离变换，得到每个被掏空体素到非掏空区的距离：边界体素距离
+    最小、最先长回，中心体素最后合拢。距离按最大值归一化后映射到
+    ``[start_progress, end_progress - width]``，保证进度 ``end_progress`` 时全部体素
+    都已完全点亮。
+
+    几乎整块都被选中（没有显著内边界，例如 ``mask.all()``）时距离变换退化，改为沿
+    ``fallback_direction`` 做线性波面：投影最小的体素先长回、最大的最后。流出时把
+    ``fallback_direction`` 取成流出的反方向，长回就从粒子离开的那一侧开始。
+
+    基线不透明度不高于 ``visible_threshold`` 的暗体素按 :data:`DIM_ARRIVAL_SPAN`
+    在窗口末段均匀淡入；``alpha_base`` 是 VTK 点序的基线不透明度（与
+    :func:`build_arrival_field` 同一套约定）。
+
+    返回的 ``order`` 是 VTK 点序平铺下标，``arrival`` 与之一一对应且升序，可直接交给
+    ``VolumeReveal.bind()``。
+    """
+    base = np.asarray(alpha_base, dtype=np.float32).reshape(-1)
+    sizes = tuple(int(size) for size in shape)
+    if len(sizes) != 3 or min(sizes) <= 0 or base.size != sizes[0] * sizes[1] * sizes[2]:
+        raise ValueError("基线不透明度长度与体数据形状不一致。")
+    mask = np.asarray(mask_c_order, dtype=bool)
+    if mask.shape != sizes:
+        raise ValueError(f"长回掩码形状 {mask.shape} 与体数据形状 {sizes} 不一致。")
+    selected = np.flatnonzero(mask.reshape(-1)).astype(np.int64)
+    if selected.size == 0:
+        return ArrivalField(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32))
+    try:
+        start = float(start_progress)
+        end = float(end_progress)
+        fade_width = float(width)
+    except (TypeError, ValueError):
+        start, end, fade_width = 0.0, 1.0, 0.06
+    if not np.isfinite(start):
+        start = 0.0
+    if not np.isfinite(end):
+        end = 1.0
+    if not np.isfinite(fade_width) or fade_width <= 0.0:
+        fade_width = 0.06
+    start = min(1.0, max(0.0, start))
+    end = min(1.0, max(start, end))
+    span = max(end - start, 0.0)
+    fade_width = min(fade_width, max(span, 1e-6))
+    limit = max(start, end - fade_width)
+    order = vtk_flat_indices(selected, sizes)
+    alpha = base[order]
+    visible = alpha > float(visible_threshold)
+    dim = ~visible
+    rank = np.zeros(selected.size, dtype=np.float64)
+    if visible.any():
+        spacing_values = _regrow_spacing(spacing)
+        if not mask.all():
+            distance = distance_transform_edt(mask, sampling=spacing_values)
+            values = np.asarray(distance, dtype=np.float64).reshape(-1)[selected]
+            low = float(values.min()) if values.size else 0.0
+            peak = float(values.max()) if values.size else 0.0
+            if np.isfinite(peak) and peak - low > 1e-9:
+                rank = (values - low) / (peak - low)
+            else:
+                rank = _regrow_wave_rank(
+                    selected, sizes, origin, spacing_values, fallback_direction
+                )
+        else:
+            rank = _regrow_wave_rank(
+                selected, sizes, origin, spacing_values, fallback_direction
+            )
+    arrival = np.full(selected.size, limit, dtype=np.float64)
+    arrival[visible] = start + (limit - start) * rank[visible]
+    if dim.any():
+        dim_rank = np.linspace(0.0, 1.0, int(dim.sum()), dtype=np.float64)
+        spread = min(DIM_ARRIVAL_SPAN, max(limit - start, 0.0))
+        arrival[dim] = np.clip(limit - spread * (1.0 - dim_rank), start, limit)
+    ordering = np.argsort(arrival, kind="stable")
+    return ArrivalField(
+        np.ascontiguousarray(order[ordering], dtype=np.int64),
+        np.ascontiguousarray(arrival[ordering], dtype=np.float32),
+    )
+
+
 __all__ = [
     "DEFAULT_INTRO_FLOOR",
     "DEFAULT_INTRO_SHARPNESS",
@@ -482,8 +763,11 @@ __all__ = [
     "MAX_INTRO_CANDIDATES",
     "MAX_REVEAL_VISIBLE",
     "ArrivalField",
+    "FALLBACK_SCREEN_DIRECTION",
     "RevealCursor",
+    "VIEWPORT_ESCAPE_SAFETY",
     "build_arrival_field",
+    "build_regrow_arrival_field",
     "display_positions",
     "glide_factor",
     "intro_world_positions",
@@ -491,7 +775,9 @@ __all__ = [
     "restrict_mask_to_grid",
     "reveal_factor",
     "sample_intro_targets",
+    "screen_vector_to_camera_world_direction",
     "shifted_origin",
     "smoothstep01",
+    "viewport_escape_distance",
     "vtk_flat_indices",
 ]

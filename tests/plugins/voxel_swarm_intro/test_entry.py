@@ -64,8 +64,10 @@ class ManifestTests(unittest.TestCase):
 
         manifest = Path(__file__).resolve().parents[3] / "plugins" / "voxel_swarm_intro" / "plugin.json"
         payload = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(payload["version"], "1.6.0")
         self.assertIn("volume_intro_overlay", payload["capabilities"])
         self.assertIn("volume_transition_overlay", payload["capabilities"])
+        self.assertIn("volume_migration_overlay", payload["capabilities"])
         self.assertIn("plugin_settings", payload["capabilities"])
         verdict = compat.evaluate_compatibility(
             name=payload["name"],
