@@ -112,6 +112,7 @@
 - `bandscope/ui/view_grid.py`：`_is_floating_event` 放行 `Qt.Tool`；聚焦描边改由 `ViewCellBody` 绘制，渲染面相对画面区内缩 2px；应用级事件过滤器补了「控件已销毁」兜底（否则虚函数里的 `RuntimeError` 会被 PyQt5 转成 `qFatal` 中止整个进程，全量回归偶发崩溃）。
 - `bandscope/app/view_surfaces.py`、`view_surfaces_host.py`、`refactored_app.py`：移除 `ViewFocusRing`（`SetWindowRgn` 叠加层）与 `focus_ring` 字段，`ViewSurfaces.focused` 只记状态。
 - 可选项：`rotation_dial.py` 的 `RotationDialPanel` 与 `crop_controls.py` 的 `CropPopup` 补 `WA_TranslucentBackground` 与圆角 `paintEvent`。
+- 发布：已随 v1.26.0 发布 GitHub 与 MatElab（2026-12-10）。
 
 ## 验证记录（2026-12-08）
 
