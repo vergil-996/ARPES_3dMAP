@@ -88,7 +88,7 @@ jobs:
         shell: pwsh
         run: python scripts/release/build_plugin.py edc_waterfall --output-dir release
 
-      # 体素蜂群入场（API 5）：清单声明 requires_app >=1.25.0，只有本版宿主能加载。
+      # 体素蜂群入场（API 5）：清单声明 requires_app >=1.26.0，只有本版宿主包含迁移能力。
       - name: Build voxel swarm intro extension
         shell: pwsh
         run: python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release

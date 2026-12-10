@@ -17,12 +17,9 @@
   `volume_migration_overlay` 与 `plugin_settings`。迁移能力让插件参与平铺多视图下
   的定向迁移；未声明时宿主退回单视图退场。点集必须带每粒子落位进度 `landing`
   （见下）；`plugin_settings` 让参数设置出现在插件管理里本插件条目末尾的「设置」入口。
-- 需要包含这些能力的主程序（清单里声明为 `>=1.26.0,<2.0.0`）。更早的主程序会在
+- 需要包含这些能力的主程序（清单里声明为 `>=1.26.0,<2.0.0`；1.26.0 是首个包含
+  `volume_migration_overlay` 与 `plugin_settings` 的发布版本）。更早的主程序会在
   安装或加载时按统一兼容判定拒绝，并说明缺少哪项能力。
-- **发布前必须重新对齐 `requires_app`**：主程序 `APP_VERSION` 当前是 1.26.0，而
-  `volume_migration_overlay` 是 1.26.0 之后新增的宿主能力。发版前要把范围的下界改成
-  「首个包含 `volume_migration_overlay` 的主程序版本」；否则 1.26.0 的宿主会按统一
-  兼容判定拒绝加载本插件（这正是我们想要的行为，但版本声明必须如实反映）。
 
 ## 使用
 
@@ -112,8 +109,6 @@ python -m unittest discover -s tests/plugins/voxel_swarm_intro -t . -v
 ```
 
 清单声明 `requires_app: ">=1.26.0,<2.0.0"`。主程序 `APP_VERSION` 低于 1.26.0 时，构建会被同一套兼容判定
-拦下；这时可以显式传 `--app-version 1.26.0` 出包，但更早的主程序加载时仍会按缺少该能力拒绝。
-
-> **发版注意**：`volume_migration_overlay` 是 1.26.0 之后新增的宿主能力，本插件的
-> `requires_app` 必须在发布前重新对齐到「首个包含该能力的主程序版本」，不能继续沿用
-> 1.26.0 下界；否则 1.26.0 的宿主会因为缺少该能力拒绝加载 1.6.0 包。
+拦下；1.26.0 是首个包含本插件所需全部宿主能力（`volume_intro_overlay`、
+`volume_transition_overlay`、`volume_migration_overlay`、`plugin_settings`）的发布版本，
+更早的主程序加载时也会按缺少能力拒绝。
