@@ -26,7 +26,7 @@ ICON_SPECS = (
     ("Z 轴旋转", "ic_fluent_arrow_rotate_clockwise_regular", 16),
     ("折线路径选点", "ic_fluent_bezier_curve_square_regular", 16),
     ("裁剪", "ic_fluent_crop_regular", 16),
-    ("裁空", "ic_fluent_eraser_regular", 16),
+    ("框选范围", "ic_fluent_select_object_regular", 16),
     ("专注画布", "ic_fluent_full_screen_maximize_regular", 16),
     ("恢复多视图", "ic_fluent_full_screen_minimize_regular", 16),
     ("数据源", "ic_fluent_database_regular", 15),

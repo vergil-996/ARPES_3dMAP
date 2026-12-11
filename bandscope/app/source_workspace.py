@@ -296,9 +296,15 @@ class SourceWorkspaceMixin:
         """换源前清掉只对旧场景有效的交互对象（不改页面参数）。"""
         self._clear_enhancement_interaction()
         self._invalidate_display_statistics()
-        controller = self.__dict__.get("crop_controller")
-        if controller is not None:
-            controller.popup.hide()
+        for name in ("crop_controller", "selection_controller"):
+            controller = self.__dict__.get(name)
+            if controller is not None:
+                # 收起浮窗并停用：旧场景的草稿 / 盒框不跨源显示。
+                controller.deactivate()
+        # 两个工具都停了：工具条按钮同步置灰（不经过模式入口，避免在这里重画盒框）。
+        sync_buttons = getattr(self, "_sync_box_tool_buttons", None)
+        if callable(sync_buttons):
+            sync_buttons(getattr(self, "_box_mode", lambda: "none")())
         self._clear_axis_crop_interaction(redraw=False)
         self._reset_axis_title_interaction()
         self._clear_interactive_box()
@@ -1333,9 +1339,10 @@ class SourceWorkspaceMixin:
         blender_dialog = self.__dict__.get("_blender_project_dialog")
         if blender_dialog is not None:
             blender_dialog.export_panel.refresh_pages()
-        controller = self.__dict__.get("crop_controller")
-        if controller is not None:
-            controller.remove_page(page_id)
+        for name in ("crop_controller", "selection_controller"):
+            controller = self.__dict__.get(name)
+            if controller is not None:
+                controller.remove_page(page_id)
         self.refresh_coordinator.cancel_page(page_id)
         session = self._plugin_session()
         if session is not None:

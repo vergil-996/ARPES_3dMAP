@@ -218,6 +218,7 @@ def _host():
         add_page=lambda spec: host.pages.append(spec),
     )
     host.crop_controller = SimpleNamespace(
+        enabled=True,
         selection=None,
         popup=SimpleNamespace(hide=Mock(), set_error=Mock()),
     )
@@ -266,7 +267,8 @@ class RotatedCropTests(unittest.TestCase):
                 host.crop_controller.selection = _selection(
                     (8, 11, 9, 11), operation=operation, e_flip=True
                 )
-                host.on_cut()
+                # 操作由调用点决定（浮窗里点哪个按钮就传哪个），不再读选区自带的标记。
+                host.on_cut(operation)
                 child = host.pages[-1]
                 self.assertIsNot(child, source)
                 self.assertEqual(child.source_page_id, source.page_id)
@@ -302,7 +304,7 @@ class RotatedCropTests(unittest.TestCase):
 
         host.rotation_angle = -20.0
         host.crop_controller.selection = _selection((8, 11, 8, 11), operation="erase")
-        host.on_cut()
+        host.on_cut("erase")
         erased = host.pages[-1]
 
         host.rotation_angle = 0.0
@@ -332,7 +334,7 @@ class RotatedCropTests(unittest.TestCase):
         )
 
         host.crop_controller.selection = _selection((1, 4, 5, 7), operation="erase")
-        host.on_cut()
+        host.on_cut("erase")
         emptied = host.pages[-1]
         self.assertEqual(emptied.source_page_id, repeated.page_id)
         self.assertEqual(len(emptied.params["crop_regions"]), 4)

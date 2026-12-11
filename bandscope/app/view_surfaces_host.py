@@ -134,7 +134,6 @@ INTERACTION_ATTRS = {
 #: 宿主属性名 -> 悬浮工具条上的按钮属性名（每套工具条自建，不再是宿主单例）。
 OVERLAY_BUTTON_ATTRS = {
     "btn_tb_crop": "crop_button",
-    "btn_tb_erase": "erase_button",
     "btn_tb_export": "export_button",
 }
 

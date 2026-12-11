@@ -308,8 +308,8 @@ class RotatedDerivedPageTests(unittest.TestCase):
             self.coords, ("X", "E"), (1, 3, 0, NE - 1), ANGLE
         ))
         context = self.window._compute_render_context(axis)
-        self.window.crop_controller.activate(axis.page_id, context)
-        self.window.crop_controller.set_selection(active, notify=False)
+        self.window.selection_controller.activate(axis.page_id, context)
+        self.window.selection_controller.set_selection(active, notify=False)
         spec = self.window._build_slice_dos_spec()
         frozen = spec.params["slice_source"]["source_page"]
         self.assertEqual(frozen["rotation_angle"], ANGLE)
@@ -628,7 +628,7 @@ class RotatedDerivedPageTests(unittest.TestCase):
     def test_multi_selection_edc_comparison_and_log_recompute_each_frame(self):
         self.window.rotation_angle = ANGLE
         self.window.current_render_context = self.window._compute_render_context(self.home)
-        controller = self.window.crop_controller
+        controller = self.window.selection_controller
         controller.activate(self.home.page_id, self.window.current_render_context)
         boxes = [
             CropSelection.from_dict(selection(

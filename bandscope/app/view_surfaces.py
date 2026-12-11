@@ -61,10 +61,14 @@ class ViewInteraction:
     path_draft_artists: List[Any] = field(default_factory=list)
     # ---- 悬挂工具条与浮层（失焦记住、聚焦恢复）
     toolbar_state: Dict[str, Any] = field(default_factory=dict)
-    crop_enabled: bool = False
-    crop_operation: str = "crop"
+    #: 当前工具模式：none / crop / box_select（裁剪与框选互斥，永不同时生效）。
+    active_box_mode: str = "none"
     crop_popup_visible: bool = False
     crop_popup_position: Any = None
+    selection_popup_visible: bool = False
+    selection_popup_position: Any = None
+    #: 左键轻点待定状态：按下时的全局坐标；抬起时位移不超过阈值才算轻点。
+    box_click_press: Any = None
     # ---- Z 轴旋转预览
     rendered_rotation_angle: float = 0.0
     actor_preview_rotation_angle: Any = None

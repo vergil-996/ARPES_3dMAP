@@ -1,7 +1,7 @@
 # MatElab 更新源接入（可切换更新源）
 
 - 日期：2026-10-16
-- 状态：已实现并通过自动化回归；v1.14.0（2026-10-16）至 v1.16.0（2026-10-20）均已对真实服务器完成发布；v1.16.0 起按新约定不再做回传下载校验（上传完成、记录创建成功即结束）。界面人工验收未执行。
+- 状态：已实现并通过自动化回归；v1.14.0（2026-10-16）至 v1.16.0（2026-10-20）均已对真实服务器完成发布；v1.16.0 起按新约定不再做回传下载校验（上传完成、记录创建成功即结束）。界面人工验收未执行。第二阶段（把插件目录镜像到 MatElab 记录）由 [MatElab 插件目录](matelab-plugin-catalog.md) 承接。
 - 负责范围：主程序更新模块与发布工具，由实施任务负责集成。
 - 共享文件：`bandscope/updates/update_service.py`、`bandscope/updates/update_controller.py`、`bandscope/updates/net.py`、`bandscope/app/refactored_app.py`（版本按钮接线）、`bandscope/extensions/catalog.py`（仅确认耦合面，第一阶段不改行为）。
 - 交付物：更新源抽象与 MatElab 源实现、切换入口与登录对话框、发布脚本、自动化测试、文档更新；完成后将本计划连同材料归档并更新计划索引。
@@ -36,7 +36,7 @@
    - Token 生命周期：内存缓存 access token；收到 `'refresh'` 自动刷新；refresh 过期重新登录。凭证首次使用时弹窗询问，存 QSettings（基本混淆并在界面明示），token 不写盘。
    - 主机白名单：`net.py` 的 `ensure_https_download_url` 增加 `allowed_hosts` 参数（默认仍为 GitHub 集合）；MatElab 源放行 `eln.iphy.ac.cn` 及记录 `server` 字段指明的服务器主机。
 3. **切换入口**：QSettings 新增 `updates/source`（`github`/`matelab`，默认 `github`）；画布与版本按钮右键菜单统一使用「更新设置…」，可切换更新源、查看已保存账号、更换或清除 MatElab 账号。对话框只维护草稿，保存后统一生效；取消保留原设置。选 MatElab 但未设置账号时，首次手动检查更新会提示填写；切到 GitHub 保留 MatElab 账号。`UpdateController` 按当前源构造客户端，弹窗文案与失败提示按源区分；检查或下载期间禁止修改源与账号。
-4. **插件目录**：第一阶段 `CatalogClient` 仍走 GitHub，取不到时沿用现有「无法确认」降级；第二阶段再评估把目录镜像到 MatElab 记录。
+4. **插件目录**：第一阶段 `CatalogClient` 仍走 GitHub，取不到时沿用现有「无法确认」降级；第二阶段再评估把目录镜像到 MatElab 记录。（第二阶段已于 2026-12-10 实施，见 [MatElab 插件目录](matelab-plugin-catalog.md)。）
 5. **发布工具**：新增 `scripts/release/publish_matelab.py`，登录 → 分片上传安装包 → 创建/更新发布记录（manifest + 说明）。
 
 ## 实施顺序

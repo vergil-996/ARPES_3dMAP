@@ -9,7 +9,7 @@
 3. 父页切到已有的子页时同样播放退场（反向方向）；
 4. 显示映射滑移：换页之前捕获上一页的显示数组，过渡第 0 帧与上一页最后一帧逐像素连续，
    进度 1 时两个分量都回到新页的显示数组；
-5. 裁空（同一网格置 NaN）同样播放退场；
+5. 置空（同一网格置 NaN）同样播放退场；
 6. 交互取消、连续裁剪只播后一次、三维裁剪退化成二维页时不播、换帧取消；
 7. 每次过渡前后原始强度逐位不变；每帧耗时在预算内；自动截图至少两个时刻。
 
@@ -80,7 +80,7 @@ TOTAL_TIMEOUT_MS = 1800000
 #: 退场的截图进度点：覆盖「还在原位」与「已经散开」两个时刻。
 CAPTURE_TARGETS = (("start", 0.05), ("spread", 0.5))
 
-#: 裁剪 / 裁空用的物理范围（kx / ky / E），落在 WSe₂ 数据范围内。
+#: 裁剪 / 置空用的物理范围（kx / ky / E），落在 WSe₂ 数据范围内。
 CROP_BOUNDS = (300.0, 1200.0, 300.0, 1200.0, -1.0, 1.0)
 ERASE_BOUNDS = (600.0, 900.0, 600.0, 900.0, -0.5, 0.5)
 SECOND_CROP_BOUNDS = (400.0, 1100.0, 400.0, 1100.0, -0.8, 0.8)
@@ -379,7 +379,7 @@ def render_settled(ctx, state, *, timeout=60.0, quiet=0.8):
 def middle_bounds(ctx, fraction=0.5):
     """当前页三条轴的中间 ``fraction`` 范围（物理坐标）：裁掉当前页外围的可见体素。
 
-    后几个阶段都在「裁空页」及其派生页上再裁：固定选区可能把可见体素全包住，
+    后几个阶段都在「置空页」及其派生页上再裁：固定选区可能把可见体素全包住，
     宿主会正确地跳过（被去掉的只有 NaN），那样就测不到取消与连续裁剪。
     """
     context = ctx.window.current_render_context or {}
@@ -455,7 +455,7 @@ def crop_bounds_without_extremes(ctx, axis=2):
 
 
 def erase_bounds_around_max(ctx):
-    """把当前页所有最亮体素的包围盒（各轴向外扩一格）当作裁空范围（物理坐标）。"""
+    """把当前页所有最亮体素的包围盒（各轴向外扩一格）当作置空范围（物理坐标）。"""
     context = ctx.window.current_render_context or {}
     data = np.asarray(context.get("data"))
     if data.ndim != 3 or not bool(np.isfinite(data).any()):
@@ -489,16 +489,20 @@ def flat_bounds(ctx):
 
 
 def apply_selection(ctx, bounds, *, operation="crop"):
-    """在当前页上落一个三维选区并执行裁剪 / 裁空（走真实的 on_cut）。"""
+    """在当前页上落一个三维选区并执行裁剪 / 置空（走真实的 on_cut）。
+
+    裁剪工具只有一个「裁剪」开关：操作类型由 on_cut(operation) 决定，
+    不再通过选区上的 operation 字段切换。
+    """
     selection = CropSelection("3d", ("X", "Y", "E"), tuple(bounds), operation=operation)
     ctx.window.crop_controller.set_selection(selection)
     before = ctx.window.left_workspace.current_spec()
     before_id = getattr(before, "page_id", None)
-    ctx.window.on_cut()
+    ctx.window.on_cut(operation)
     after = ctx.window.left_workspace.current_spec()
     if after is None or getattr(after, "page_id", None) == before_id:
         record(
-            "裁剪 / 裁空创建了新页",
+            "裁剪 / 置空创建了新页",
             False,
             "on_cut 没有创建新页；_render_exact_ready="
             + str(getattr(ctx.window, "_render_exact_ready", None)),
@@ -815,10 +819,10 @@ def stage_forward_exit(ctx):
 
 def stage_erase_exit(ctx):
     def setup(c):
-        # 裁掉当前页最亮体素所在的包围盒：裁空页的归一化范围随之变化。
+        # 裁掉当前页最亮体素所在的包围盒：置空页的归一化范围随之变化。
         apply_selection(c, erase_bounds_around_max(c) or ERASE_BOUNDS, operation="erase")
 
-    return _play_stage(ctx, "erase_exit", "裁空退场", expect_reveal=False, setup=setup)
+    return _play_stage(ctx, "erase_exit", "置空退场", expect_reveal=False, setup=setup)
 
 
 def stage_cancel(ctx):

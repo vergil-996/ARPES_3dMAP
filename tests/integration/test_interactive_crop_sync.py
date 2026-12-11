@@ -66,8 +66,12 @@ class InteractiveCropSyncTests(unittest.TestCase):
         self.assertIs(selector, self.host.axis_crop_selector)
         self.assertEqual([e.text() for e in self.controller.popup.edits[:4]], ["1", "8", "2", "7"])
         self.applied.assert_not_called()
-        self.controller.popup.apply_button.click()
-        self.applied.assert_called_once()
+        # 浮窗里并排「裁剪」「置空」，点哪个就发哪个操作；没有「移除选区」。
+        self.assertFalse(hasattr(self.controller.popup, "remove_button"))
+        self.controller.popup.crop_button.click()
+        self.applied.assert_called_once_with("crop")
+        self.controller.popup.erase_button.click()
+        self.assertEqual(self.applied.call_args_list[-1].args, ("erase",))
 
     def test_numeric_edits_update_existing_box_and_keep_overflow(self):
         selector = self.host.axis_crop_selector
@@ -114,6 +118,9 @@ class InteractiveCropSyncTests(unittest.TestCase):
     def test_page_switch_restores_saved_draft_and_empty_context_removes_box(self):
         context = {"view": "1d", "x_data": np.arange(11.), "y_data": np.arange(11.)}
         self.controller.activate("b", context)
+        # activate 只恢复；工具开着时由宿主补草稿（_activate_crop_context 的同一步）。
+        self.assertIsNone(self.controller.selection)
+        self.controller.ensure_draft()
         self.spec.page_id = "b"
         self.host.current_render_context = context
         self.refresh()
@@ -133,6 +140,8 @@ class InteractiveCropSyncTests(unittest.TestCase):
         context = {"view": "2d", "data": np.ones((11, 11)),
             "slice_info": {"axis": 1}, "coords": {"X": np.arange(10., -1., -1.), "E": np.arange(11.)}}
         self.controller.activate("new", context)
+        self.assertIsNone(self.controller.selection)
+        self.controller.ensure_draft()
         self.assertEqual(self.controller.selection.bounds, (1, 9, 1, 9))
         self.spec.page_id = "new"
         self.host.current_render_context = context

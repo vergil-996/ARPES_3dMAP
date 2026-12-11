@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -12,7 +13,7 @@ from bandscope.updates.matelab_source import (
     MatelabCredentials,
     MatelabReleaseClient,
 )
-from bandscope.updates.net import UntrustedHostError
+from bandscope.updates.net import DownloadIntegrityError, UntrustedHostError
 from bandscope.updates.update_service import (
     ReleaseAssetNotFound,
     ReleaseFormatError,
@@ -48,7 +49,15 @@ INSTALLER_CPU = b"cpu installer bytes"
 INSTALLER_CPU_DIGEST = hashlib.sha256(INSTALLER_CPU).hexdigest()
 
 
-def _release_record(record_id, sn, version, *, files=None, notes=""):
+def _file_field(filename, content, *, digest=None):
+    return {
+        "hash": hashlib.sha256(content).hexdigest() if digest is None else digest,
+        "filename": filename,
+        "size": len(content),
+    }
+
+
+def _release_record(record_id, sn, version, *, files=None, notes="", plugin_files=None):
     asset_name = installer_asset_name(version, "CPU")
     file_fields = files if files is not None else [
         {
@@ -57,25 +66,28 @@ def _release_record(record_id, sn, version, *, files=None, notes=""):
             "size": len(INSTALLER_CPU),
         }
     ]
+    modules = [
+        {
+            "uid": "m1",
+            "name": "manifest",
+            "type": "richtext",
+            "data": f"<p>{{\"version\": \"{version}\", \"notes\": \"{notes}\"}}</p>",
+        },
+        {
+            "uid": "f1",
+            "name": "安装包",
+            "type": "files",
+            "data": file_fields,
+        },
+    ]
+    if plugin_files is not None:
+        modules.append({"uid": "p1", "name": "插件", "type": "files", "data": plugin_files})
     return {
         "eln_name": "BandScope发布",
         "id": record_id,
         "title": f"BandScope v{version}",
         "uid": sn,
-        "data": [
-            {
-                "uid": "m1",
-                "name": "manifest",
-                "type": "richtext",
-                "data": f"<p>{{\"version\": \"{version}\", \"notes\": \"{notes}\"}}</p>",
-            },
-            {
-                "uid": "f1",
-                "name": "安装包",
-                "type": "files",
-                "data": file_fields,
-            },
-        ],
+        "data": modules,
     }
 
 
@@ -101,6 +113,8 @@ class FakeMatelabServer:
         ]
         self.require_refresh = False
         self.download_content = INSTALLER_CPU
+        #: 按文件名返回内容的插件文件；未登记的文件仍回落到 download_content。
+        self.files = {}
 
     def opener(self, request, timeout):
         del timeout
@@ -143,7 +157,8 @@ class FakeMatelabServer:
                 return FakeResponse(json.dumps({"code": "refresh"}).encode(), url)
             return FakeResponse(json.dumps({"code": 0, "dataset": self.records}).encode(), url)
         if path == "/eln_url/eln":
-            return FakeResponse(self.download_content, url)
+            filename = parse_qs(urlparse(url).query).get("f", [""])[0]
+            return FakeResponse(self.files.get(filename, self.download_content), url)
         raise AssertionError(f"未预期的请求：{url}")
 
 
@@ -411,6 +426,180 @@ class MatelabUploadTests(unittest.TestCase):
             rb'name="' + name.encode() + rb'"\r\n\r\n([^\r]+)', body
         )
         return match.group(1).decode() if match else ""
+
+
+CATALOG_BYTES = b'{"schema": 1, "plugins": []}'
+CATALOG_SIG_BYTES = b'{"sig": "catalog"}'
+PACKAGE_NAME = "BandScope-voxel_swarm_intro-1.6.0.bsplugin"
+PACKAGE_BYTES = b"plugin package bytes"
+PACKAGE_SIG_BYTES = b'{"sig": "package"}'
+
+
+def _plugin_fields(*, catalog_digest=None):
+    return [
+        _file_field("plugins-index.json", CATALOG_BYTES, digest=catalog_digest),
+        _file_field("plugins-index.json.sig", CATALOG_SIG_BYTES),
+        _file_field(PACKAGE_NAME, PACKAGE_BYTES),
+        _file_field(PACKAGE_NAME + ".sig", PACKAGE_SIG_BYTES),
+    ]
+
+
+class MatelabCatalogTests(unittest.TestCase):
+    def _server(self, records):
+        server = FakeMatelabServer()
+        server.records = records
+        server.items = [
+            {
+                "id": record["id"],
+                "title": record["title"],
+                "sn": record["uid"],
+                "keywords": ["bandscope-release"],
+                "datetime_modify": "2026-10-01 10:00",
+            }
+            for record in records
+        ]
+        server.files = {
+            "plugins-index.json": CATALOG_BYTES,
+            "plugins-index.json.sig": CATALOG_SIG_BYTES,
+            PACKAGE_NAME: PACKAGE_BYTES,
+            PACKAGE_NAME + ".sig": PACKAGE_SIG_BYTES,
+        }
+        return server
+
+    def test_latest_release_still_lists_only_installers(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0"),
+            _release_record(102, "SN222", "1.3.0", plugin_files=_plugin_fields()),
+        ])
+        release = _client(server).fetch_latest_release()
+        self.assertEqual(str(release.version), "1.3.0")
+        self.assertEqual(
+            [asset.name for asset in release.assets],
+            [installer_asset_name("1.3.0", "CPU")],
+        )
+
+    def test_catalog_release_picks_newest_record_that_has_a_catalog(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields()),
+            _release_record(102, "SN222", "1.3.0"),
+        ])
+        release = _client(server).fetch_catalog_release()
+        self.assertEqual(str(release.version), "1.2.0")
+        names = {asset.name for asset in release.assets}
+        self.assertEqual(
+            names,
+            {
+                "plugins-index.json",
+                "plugins-index.json.sig",
+                PACKAGE_NAME,
+                PACKAGE_NAME + ".sig",
+            },
+        )
+        index = next(asset for asset in release.assets if asset.name == "plugins-index.json")
+        self.assertEqual(index.sha256, hashlib.sha256(CATALOG_BYTES).hexdigest())
+        self.assertEqual(index.size, len(CATALOG_BYTES))
+
+    def test_catalog_release_without_any_catalog_is_user_presentable(self):
+        server = self._server([_release_record(101, "SN111", "1.2.0")])
+        with self.assertRaises(UpdateError) as ctx:
+            _client(server).fetch_catalog_release()
+        self.assertIn("官方插件目录", str(ctx.exception))
+
+    def test_open_asset_returns_the_recorded_bytes(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields())
+        ])
+        client = _client(server)
+        client.fetch_catalog_release()
+        digest = hashlib.sha256(PACKAGE_BYTES).hexdigest()
+        with client.open_asset(
+            PACKAGE_NAME, expected_size=len(PACKAGE_BYTES), expected_sha256=digest
+        ) as response:
+            self.assertEqual(response.read(), PACKAGE_BYTES)
+        self.assertEqual(len([call for call in server.calls if call[0] == "/eln_url/eln"]), 1)
+
+    def test_open_asset_discovers_the_record_when_not_fetched_yet(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields())
+        ])
+        with _client(server).open_asset("plugins-index.json") as response:
+            self.assertEqual(response.read(), CATALOG_BYTES)
+
+    def test_open_asset_rejects_digest_that_differs_from_the_catalog(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields())
+        ])
+        client = _client(server)
+        client.fetch_catalog_release()
+        with self.assertRaises(DownloadIntegrityError):
+            client.open_asset(PACKAGE_NAME, expected_sha256="0" * 64)
+        self.assertEqual([call for call in server.calls if call[0] == "/eln_url/eln"], [])
+
+    def test_open_asset_rejects_a_record_without_digest(self):
+        server = self._server([
+            _release_record(
+                101, "SN111", "1.2.0", plugin_files=_plugin_fields(catalog_digest="")
+            )
+        ])
+        client = _client(server)
+        client.fetch_catalog_release()
+        with self.assertRaises(DownloadIntegrityError):
+            client.open_asset("plugins-index.json")
+
+    def test_open_asset_names_the_missing_file(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields())
+        ])
+        client = _client(server)
+        client.fetch_catalog_release()
+        with self.assertRaises(UpdateError) as ctx:
+            client.open_asset("BandScope-other-1.0.0.bsplugin")
+        self.assertIn("BandScope-other-1.0.0.bsplugin", str(ctx.exception))
+
+    def test_open_asset_rejects_a_path_like_name(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields())
+        ])
+        with self.assertRaises(ReleaseFormatError):
+            _client(server).open_asset("../plugins-index.json")
+
+    def test_concurrent_calls_share_one_session(self):
+        server = self._server([
+            _release_record(101, "SN111", "1.2.0", plugin_files=_plugin_fields())
+        ])
+        client = _client(server)
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                release = client.fetch_catalog_release()
+                with client.open_asset("plugins-index.json") as response:
+                    results.append((str(release.version), response.read()))
+            except Exception as exc:  # noqa: BLE001 - 线程里的失败要能看到
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(payload == CATALOG_BYTES for _version, payload in results))
+
+
+class MatelabPluginNamingTests(unittest.TestCase):
+    def test_names_match_the_extension_definitions(self):
+        from bandscope.extensions.catalog import CATALOG_FILENAME
+        from bandscope.extensions.plugin_manager import PLUGIN_SUFFIX
+        from bandscope.extensions.trust import SIGNATURE_SUFFIX
+        from bandscope.updates import matelab_source
+
+        self.assertEqual(matelab_source._CATALOG_FILENAME, CATALOG_FILENAME)
+        self.assertEqual(matelab_source._PLUGIN_SUFFIX, PLUGIN_SUFFIX)
+        self.assertEqual(matelab_source._SIGNATURE_SUFFIX, SIGNATURE_SUFFIX)
 
 
 if __name__ == "__main__":

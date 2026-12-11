@@ -277,8 +277,8 @@ class RotatedViewRecipeTests(unittest.TestCase):
         self.window._bind_time_interval(home, animate=False)
         self.set_angle(self.window, 30.0)
         context = self.window.current_render_context
-        self.window.crop_controller.activate(home.page_id, context)
-        self.window.crop_controller.set_selection(
+        self.window.selection_controller.activate(home.page_id, context)
+        self.window.selection_controller.set_selection(
             CropSelection(
                 "3d", ("X", "Y", "E"), (-2.0, 0.0, -3.0, -1.0, -1.0, 1.0),
             ),

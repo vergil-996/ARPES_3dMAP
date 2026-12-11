@@ -310,6 +310,9 @@ class PageDeleteHostCleanupTests(_WorkspaceFixture):
             record_snapshots.append(set(self.workspace.page_specs))
 
         analyzer.crop_controller = SimpleNamespace(remove_page=Mock(side_effect=observe_records))
+        analyzer.selection_controller = SimpleNamespace(
+            remove_page=Mock(side_effect=observe_records)
+        )
         analyzer.refresh_coordinator = SimpleNamespace(cancel_page=Mock(side_effect=observe_records))
         analyzer.plugin_session = SimpleNamespace(
             cancel_page_analysis=Mock(side_effect=observe_records),
@@ -341,6 +344,7 @@ class PageDeleteHostCleanupTests(_WorkspaceFixture):
         expected_calls = [call(page_id) for page_id in self.closed]
         for handler in (
             analyzer.crop_controller.remove_page,
+            analyzer.selection_controller.remove_page,
             analyzer.refresh_coordinator.cancel_page,
             analyzer.plugin_session.cancel_page_analysis,
             analyzer.plugin_session.invalidate_derived_page,

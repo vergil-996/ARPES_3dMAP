@@ -278,12 +278,10 @@ class CanvasToolOverlay(QFrame):
         self.rotation_panel.closed.connect(self._on_rotation_panel_closed)
         self._on_rotation_angle_presented(0.0)
 
-        # 每套工具条自建裁剪 / 裁空 / 导出按钮：宿主单例被反复 setParent 会让
-        # 旧视图的工具条丢掉这三个按钮。
+        # 每套工具条自建裁剪 / 导出按钮：宿主单例被反复 setParent 会让
+        # 旧视图的工具条丢掉这两个按钮。
         self.crop_button = ActionButton(self)
         self.crop_button.setCheckable(True)
-        self.erase_button = ActionButton(self)
-        self.erase_button.setCheckable(True)
         self.export_button = ActionButton(self)
         self.export_button.setCheckable(False)
         self.selection_button = ActionButton(self)
@@ -292,23 +290,12 @@ class CanvasToolOverlay(QFrame):
             self.selection_button, "框选范围", "ic_fluent_select_object_regular"
         )
         layout.addWidget(self.selection_button, 0, Qt.AlignHCenter)
-        for button, name, icon, hint in (
-            (
-                self.crop_button,
-                "裁剪",
-                "ic_fluent_crop_regular",
-                "开启裁剪：在画布上拖动选区；Esc 退出裁剪模式",
-            ),
-            (
-                self.erase_button,
-                "裁空",
-                "ic_fluent_eraser_regular",
-                "开启裁空：在画布上拖动选区；Esc 退出裁空模式",
-            ),
-        ):
-            self._configure_button(button, name, icon)
-            button.setToolTip(hint)
-            layout.addWidget(button, 0, Qt.AlignHCenter)
+        # 工具条只负责开启裁剪模式：裁剪与置空已合并进裁剪浮窗底部并排执行。
+        self._configure_button(self.crop_button, "裁剪", "ic_fluent_crop_regular")
+        self.crop_button.setToolTip(
+            "开启裁剪：在画布上拖动选区；浮窗里选「裁剪」或「置空」；Esc 退出裁剪模式"
+        )
+        layout.addWidget(self.crop_button, 0, Qt.AlignHCenter)
         self._configure_button(
             self.export_button, "导出结果", "ic_fluent_arrow_export_regular"
         )
@@ -468,8 +455,13 @@ class CanvasToolOverlay(QFrame):
         for panel in (self.selection_panel, self.rotation_panel):
             if panel is not exclude and panel.isVisible():
                 obstacles.append(self._global_rect(panel))
+        # 裁剪浮窗与框选浮窗都是宿主另建的顶层窗口：可见时次级栏一律避让，
+        # 免得浮窗一打开就压住正在用的旋钮 / 选区按钮。
         for widget in QApplication.topLevelWidgets():
-            if widget.objectName() == "crop_popup" and widget.isVisible():
+            if (
+                widget.objectName() in ("crop_popup", "selection_box_popup")
+                and widget.isVisible()
+            ):
                 obstacles.append(self._global_rect(widget))
         return obstacles
 
@@ -902,7 +894,6 @@ class CanvasToolOverlay(QFrame):
         """按属性名索引按钮：预设按钮用 preset_buttons 自己的键。"""
         buttons = {
             "crop_button": self.crop_button,
-            "erase_button": self.erase_button,
             "export_button": self.export_button,
             "selection_button": self.selection_button,
             "rotation_button": self.rotation_button,
@@ -1003,7 +994,11 @@ class CanvasToolOverlay(QFrame):
 
     def _event_filter(self, watched, event):
         event_type = event.type()
-        if event_type == QEvent.Show and watched.objectName() == "crop_popup":
+        if event_type == QEvent.Show and watched.objectName() in (
+            "crop_popup",
+            "selection_box_popup",
+        ):
+            # 裁剪 / 框选浮窗刚打开：下一拍按新的顶层窗口重排次级栏，给它让位。
             defer(self, 0, self.reposition)
             return super().eventFilter(watched, event)
         if watched is self:
@@ -1206,7 +1201,6 @@ class CanvasToolOverlay(QFrame):
             self.rotation_button,
             self.selection_button,
             self.crop_button,
-            self.erase_button,
             self.export_button,
             self.focus_button,
         ]

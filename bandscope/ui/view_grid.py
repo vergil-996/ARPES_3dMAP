@@ -23,7 +23,7 @@ from PyQt5.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QDrag, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QColor, QDrag, QPainter, QPainterPath, QPen, QPixmap, QWindow
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -1211,10 +1211,13 @@ class ViewGrid(QWidget):
         """
         if not self.isVisible():
             return False
-        if self._is_floating_event(watched):
-            # 菜单、提示这类浮层压在网格上方时不能吞事件。
+        if not self._is_view_event(watched):
+            # 浮窗、对话框、菜单与主窗口里浮在网格上方的控件：按下不属于任何视图。
             return False
         for point in self._pointer_candidates(watched, event):
+            if self._covered_by_other_window(point):
+                # 落点上压着别的顶层窗口：这下点击是给它的。
+                return False
             view_id = self._inactive_view_at(point)
             if view_id is None:
                 continue
@@ -1256,18 +1259,66 @@ class ViewGrid(QWidget):
         except Exception as exc:
             print(f"Inactive press action failed: {type(exc).__name__}: {exc}")
 
-    def _is_floating_event(self, watched) -> bool:
-        """事件是否来自网格所在顶层窗口之外的窗口。
+    def _is_view_event(self, watched) -> bool:
+        """按下是否落在网格自己的画面区里。
 
-        菜单、提示、对话框、工具浮窗与其它顶层窗口都可能正好盖在网格上，不能因为落点
-        重合就吞掉它们的点击——按「是不是本网格自己的窗口」判断，而不是按窗口类型枚举。
+        只有网格自己和它的子控件（单元格、渲染面、渲染面里的控件与原生窗口）由网格
+        裁决。别的顶层窗口（工具浮窗、对话框、菜单、提示）与主窗口里浮在网格上方的
+        控件（提示条等）都不属于任何视图：它们的按下要照常送达，不能因为落点正好压在
+        某个视图上就被网格吞掉。按「是不是网格自己的控件」判断，而不是按窗口类型枚举。
         """
+        if watched is self:
+            return True
         if not isinstance(watched, QWidget):
+            # 原生窗口的 QWindow 接收者没有控件链可查：只有主窗口自身窗口树里的原生
+            # 窗口属于视图；独立顶层的工具浮窗 / 菜单不是（见 _owns_native_window）。
+            return self._owns_native_window(watched)
+        return self.isAncestorOf(watched)
+
+    def _owns_native_window(self, window) -> bool:
+        """原生 QWindow 是否属于网格所在的主窗口树。
+
+        沿 QWindow 的父链往上找：窗口句柄最终挂到主窗口句柄上；顶层控件自己的句柄
+        直接以那个控件为父——只有主窗口本身或网格自己的子控件才算视图。独立顶层浮窗
+        （Qt.Tool / Qt.Popup）的句柄以浮窗自己为父，不属于任何视图，按下要照常送达。
+        """
+        main = self.window()
+        main_handle = main.windowHandle() if main is not None else None
+        seen = set()
+        current = window
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if main_handle is not None and current is main_handle:
+                return True
+            parent = current.parent()
+            if isinstance(parent, QWidget):
+                return parent is main or self.isAncestorOf(parent)
+            current = parent if isinstance(parent, QWindow) else None
+        return False
+
+    def _covered_by_other_window(self, point) -> bool:
+        """落点上此刻是否压着别的顶层窗口（浮窗、对话框、菜单）。
+
+        顶层命中测试交给平台（Windows 上是 WindowFromPoint）：被禁用的浮窗不接收点击，
+        按下会穿到下面的窗口——那时网格不能把它当成点了视图。输入穿透的浮层
+        （描边浮窗）与鼠标穿透的控件不算遮挡。
+        """
+        try:
+            window = self._top_level_at(self.mapToGlobal(QPoint(point)))
+        except (TypeError, RuntimeError):
             return False
-        window = watched.window()
-        if window is None:
+        if window is None or window is self.window():
             return False
-        return window is not self.window()
+        if window.testAttribute(Qt.WA_TransparentForMouseEvents):
+            return False
+        if window.windowFlags() & Qt.WindowTransparentForInput:
+            return False
+        return True
+
+    @staticmethod
+    def _top_level_at(global_pos):
+        """落点上的顶层窗口；测试可换成固定答案（离屏平台不做层级命中）。"""
+        return QApplication.topLevelAt(global_pos)
     # ---------------------------------------------------------------- 拖放
     def eventFilter(self, watched, event):
         try:

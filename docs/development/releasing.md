@@ -5,7 +5,7 @@
 ## 发布前检查
 
 ```powershell
-python scripts/release/check_release_version.py v1.26.0
+python scripts/release/check_release_version.py v1.26.1
 python -m unittest discover -s tests -t . -v
 python scripts/validation/verify_plugin_release_flow.py
 python scripts/release/build_plugin.py flat_band_opacity --output-dir release
@@ -39,7 +39,7 @@ python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 ```powershell
 python -m pip install pyinstaller
 python -m PyInstaller --noconfirm packaging/pyinstaller/ARPES_3dMAP.spec
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.26.0 /DBuildFlavor=CPU packaging\windows\BandScope.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.26.1 /DBuildFlavor=CPU packaging\windows\BandScope.iss
 ```
 
 NVIDIA 环境安装 `requirements-gpu-cu13.txt`，使用 `packaging/pyinstaller/ARPES_3dMAP_gpu.spec` 和 `/DBuildFlavor=NVIDIA`。CPU 与 NVIDIA 依赖建议使用独立虚拟环境。
@@ -100,20 +100,23 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 
 **发布前确认系统代理已关闭**（见「发布环境与代理切换」）；代理开启时该地址不可达，脚本会在登录或上传阶段失败。
 
-**完成判定（2026-10-20 约定）**：安装包上传完成、发布记录创建成功后，MatElab 发布即视为结束，不再从服务器下载回来复验。上传前的本地校验仍按第 3 步使用 CI `.sha256` 边车完成；上传脚本会核对服务器回传的整包 hash。GitHub 源仍按客户端逻辑做发布后只读验证。
+**完成判定（2026-10-20 约定）**：安装包上传完成、发布记录创建成功后，MatElab 发布即视为结束，不再从服务器下载回来复验。上传前的本地校验仍按第 3 步使用 CI `.sha256` 边车完成；上传脚本会核对服务器回传的整包 hash。GitHub 源仍按客户端逻辑做发布后只读验证。插件链路首次发布时例外：经客户端完整下载一个插件包并验签一次（`python scripts/validation/verify_matelab_release.py download-plugin --plugin-id <id>`），之后沿用同一约定。
 
-一次性准备：在 MatElab 上创建发布记录本（默认 `BandScope发布`）。发布脚本通过「创建空记录 + 数据更新」接口直接搭建记录结构（「manifest」「安装包」两个模块），不需要预先建模板。
+一次性准备：在 MatElab 上创建发布记录本（默认 `BandScope发布`）。发布脚本通过「创建空记录 + 数据更新」接口直接搭建记录结构（「manifest」「安装包」「插件」三个模块），不需要预先建模板。
 
 发布命令：
 
 ```powershell
-python scripts/release/publish_matelab.py --version 1.26.0 `
-    --installer CPU=release/BandScope-1.26.0-Windows-x64-CPU-Setup.exe `
-    --installer NVIDIA=release/BandScope-1.26.0-Windows-x64-NVIDIA-Setup.exe `
-    --notes release-notes.txt
+python scripts/release/publish_matelab.py --version 1.26.1 `
+    --installer CPU=release/BandScope-1.26.1-Windows-x64-CPU-Setup.exe `
+    --installer NVIDIA=release/BandScope-1.26.1-Windows-x64-NVIDIA-Setup.exe `
+    --notes release-notes.txt `
+    --catalog release/plugins-index.json
 ```
 
 凭证取 `--username/--password`、`MATELAB_USER`/`MATELAB_PASSWORD` 环境变量或交互输入。安装包按官方分片接口上传（单片 8 MiB，带整包 SHA-256），随后以 `#file{name}` 引用创建发布记录；同一版本重复发布会因记录 uid 冲突被拒绝，需先在网页端删除旧记录。
+
+官方插件目录与插件包（`--catalog`，默认从目录所在目录取包，可用 `--plugin-dir` 指定）放在同一记录的「插件」模块里。脚本上传前会校验目录与各包签名、核对目录声明的宿主版本与 `--version` 一致，并逐个比对服务器回传摘要；`--dry-run` 只做本地校验并打印清单；`--attach-plugins` 给既有记录追加「插件」模块（不重传安装包，记录已有该模块时拒绝）；`--plugins-only` 用于不带安装包的测试记录。目录字节与 GitHub Release 上的完全相同，客户端按文件名在记录里解析。
 
 实测注意（2026-10-16 首次实发）：
 
@@ -121,4 +124,4 @@ python scripts/release/publish_matelab.py --version 1.26.0 `
 - `delModule` 命令的 `name` 是字符串（官方文档误写为数组）。
 - 客户端按记录标题或关键词识别发布记录，标题固定为 `BandScope vX.Y.Z`。
 
-用户侧：从右上角齿轮进入「设置 → 应用管理 → 更新设置」，选中左侧二级页即显示内嵌面板，不再打开独立更新窗口；在同一页选择 MatElab，并可设置、更换或清除本机账号。「保存」生效后留在当前页，「取消」恢复已保存值；「检查更新」先保存当前设置再启动手动检查，主设置窗口保持打开。未设置账号时，首次手动检查更新仍会弹出 MatElab 登录等必要对话框；切换到 GitHub 会保留已保存的 MatElab 账号。凭证仅存本机（密码基本混淆），token 不落盘；检查或下载更新期间禁止编辑更新源和账号。插件目录仍固定来自 GitHub Release。
+用户侧：从右上角齿轮进入「设置 → 应用管理 → 更新设置」，选中左侧二级页即显示内嵌面板，不再打开独立更新窗口；在同一页选择 MatElab，并可设置、更换或清除本机账号。「保存」生效后留在当前页，「取消」恢复已保存值；「检查更新」先保存当前设置再启动手动检查，主设置窗口保持打开。未设置账号时，首次手动检查更新仍会弹出 MatElab 登录等必要对话框；切换到 GitHub 会保留已保存的 MatElab 账号。凭证仅存本机（密码基本混淆），token 不落盘；检查或下载更新期间禁止编辑更新源和账号。更新源同时决定官方插件目录的来源：源为 MatElab 时，目录与插件包都从 MatElab 记录的「插件」模块按文件名取；取不到（未登录、记录里没有插件模块、网络失败）时插件页显示原因并指向更新设置，不回退 GitHub，本机缓存目录仍可浏览。

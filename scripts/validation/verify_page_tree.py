@@ -212,7 +212,10 @@ def main():
 
     def step_crop():
         """用真实裁剪路径造出「主页 → 裁剪页」这一级。"""
-        selection = window.crop_controller.selection
+        # 新契约：activate() 只恢复草稿，草稿由工具开启时的 ensure_draft() 补建。
+        window.btn_tb_crop.setChecked(True)
+        selection = window.crop_controller.ensure_draft()
+        assert selection is not None, "裁剪工具开启后没有草稿"
         bounds = list(selection.bounds)
         bounds[4] = bounds[5] = (bounds[4] + bounds[5]) / 2.0
         window.crop_controller.set_selection(replace(selection, bounds=tuple(bounds)))

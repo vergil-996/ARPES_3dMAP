@@ -11,11 +11,13 @@ from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from bandscope.app.refactored_app import My3DAnalyzer
+from bandscope.app.crop_integration import CROP_BOX_KEY
+from bandscope.app.refactored_app import My3DAnalyzer, _cjk_font_file
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.crop_model import apply_selection
 from bandscope.rendering.refresh_pipeline import RenderQuality
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from tests.support.environment import requires_opengl
 
 
@@ -27,6 +29,7 @@ class CropBoxBoundsTests(unittest.TestCase):
     def setUp(self):
         self.parent = QWidget()
         self.controller = CropController(self.parent)
+        self.selection_controller = SelectionBoxController(self.parent)
         self.core = AnalyzerCore()
         self.core.coords = {"X": np.array([-2., -1., 1., 4.]),
                             "Y": np.arange(5.), "E": np.array([-3., -2., -.5, 0., .2, 1.])}
@@ -37,6 +40,7 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.analyzer.core = self.core
         self.analyzer._full_domain_spatial_shape = lambda: (4, 5, 6)
         self.analyzer.crop_controller = self.controller
+        self.analyzer.selection_controller = self.selection_controller
         self.analyzer.current_render_context = self.context
         self.analyzer._box_interacting = False
         self.analyzer._orig_volume_opacity = None
@@ -44,6 +48,19 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.flip.isChecked = lambda: self.flip.checked
         self.analyzer.timeline_bar = SimpleNamespace(switch_flip=self.flip)
         self.controller.activate("roi", self.context)
+        self.controller.enabled = True
+        self.controller.ensure_draft()
+
+    def use_selection_tool(self, count=1):
+        """切到框选工具：裁剪关、框选开，这一页补 count 个带编号的盒框。"""
+        self.controller.enabled = False
+        self.controller.popup.hide()
+        self.selection_controller.enabled = True
+        self.selection_controller.activate("roi", self.context)
+        ids = []
+        while len(self.selection_controller.entries_for_page()) < count:
+            ids.append(self.selection_controller.add_selection())
+        return ids
 
     def tearDown(self):
         self.parent.close()
@@ -116,8 +133,8 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.analyzer._can_show_interactive_box = lambda: True
         self.analyzer._dim_current_volume = Mock()
         self.analyzer._box_interacting = False
-        first = self.controller.active_selection_id
-        second = self.controller.add_selection()
+        first, second = self.use_selection_tool(2)
+        self.assertEqual(self.selection_controller.active_selection_id, second)
 
         self.analyzer._rebuild_interactive_box()
 
@@ -145,7 +162,7 @@ class CropBoxBoundsTests(unittest.TestCase):
 
         for selection_id, widget in zip((first, second), widgets):
             widget.InvokeEvent("InteractionEvent")
-            self.assertEqual(self.controller.active_selection_id, selection_id)
+            self.assertEqual(self.selection_controller.active_selection_id, selection_id)
             widget.InvokeEvent("EndInteractionEvent")
 
     def test_page_switch_and_energy_flip_preserve_outside_geometry(self):
@@ -284,7 +301,7 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.analyzer._enhancement_box_widget = enhancement_widget
         self.analyzer._can_show_interactive_box = lambda: True
         self.analyzer._box_bounds_signature = None
-        self.controller.add_selection()
+        self.use_selection_tool(2)
 
         self.analyzer._rebuild_interactive_box()
         self.assertEqual(len(self.analyzer._crop_box_widgets), 2)
@@ -308,9 +325,9 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.analyzer.plotter.clear_box_widgets.assert_not_called()
 
     def test_box_labels_follow_stable_ids_bounds_removal_and_clear(self):
-        second = self.controller.add_selection()
+        second = self.use_selection_tool(2)[-1]
         first = next(
-            selection_id for selection_id, _selection in self.controller.selections_for_page()
+            selection_id for selection_id, _selection in self.selection_controller.selections_for_page()
             if selection_id != second
         )
         box_widgets = []
@@ -346,9 +363,9 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.assertTrue(all(overlay.HasViewProp(actor) for actor in labels.values()))
         active_actor = labels[second]
         previous_position = active_actor.GetPosition()
-        active = self.controller.selection
+        active = self.selection_controller.selection
         shifted = (active.bounds[0] + 0.5, active.bounds[1] + 0.5, *active.bounds[2:])
-        self.controller.update_selection(second, replace(active, bounds=shifted))
+        self.selection_controller.update_selection(second, replace(active, bounds=shifted))
 
         self.analyzer._rebuild_interactive_box()
 
@@ -366,8 +383,34 @@ class CropBoxBoundsTests(unittest.TestCase):
         self.assertTrue(overlay.HasViewProp(enhancement_actor))
         self.assertFalse(overlay.HasViewProp(active_actor))
 
+    def test_labels_follow_the_box_name_and_the_crop_draft_has_none(self):
+        selection_id = self.use_selection_tool(1)[0]
+        overlay = vtk.vtkRenderer()
+        self.analyzer._crop_box_overlay_renderer = lambda: overlay
+        bounds = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+
+        self.analyzer._sync_crop_box_label(selection_id, bounds)
+        actor = self.analyzer._crop_box_label_actors[selection_id]
+        self.assertEqual(actor.GetInput(), f"Z{selection_id}")
+        font_file = _cjk_font_file()
+        if font_file:
+            # 中文 / 希腊字母要靠系统 CJK 字体，默认字体画不出来。
+            self.assertEqual(actor.GetTextProperty().GetFontFile(), font_file)
+
+        self.selection_controller.set_name(selection_id, "Γ点")
+        self.analyzer._sync_crop_box_label(selection_id, bounds)
+        self.assertIs(self.analyzer._crop_box_label_actors[selection_id], actor)
+        self.assertEqual(actor.GetInput(), "Γ点")
+
+        self.selection_controller.set_name(selection_id, "")
+        self.analyzer._sync_crop_box_label(selection_id, bounds)
+        self.assertEqual(actor.GetInput(), f"Z{selection_id}")
+
+        # 裁剪草稿无标号：这个键不生成任何文本 actor。
+        self.analyzer._sync_crop_box_label(CROP_BOX_KEY, bounds)
+        self.assertNotIn(CROP_BOX_KEY, self.analyzer._crop_box_label_actors)
     def test_box_drag_callback_updates_label_without_rebuilding_widget(self):
-        selection_id = self.controller.active_selection_id
+        selection_id = self.use_selection_tool(1)[0]
         overlay = vtk.vtkRenderer()
         self.analyzer._crop_box_renderer = overlay
         self.analyzer._crop_box_overlay_renderer = lambda: overlay
@@ -406,62 +449,128 @@ class CropBoxBoundsTests(unittest.TestCase):
         )
         self.assertEqual(actor.GetPosition(), synced_position)
 
-    def test_right_click_hit_tests_only_projected_box_handles(self):
-        class Renderer:
-            def SetWorldPoint(self, x, y, z, _w):
-                self.display = (x, y, z)
+    class _OrthoRenderer:
+        """正交投影替身：世界 (x, y, z) 显示在 (x, y)，屏幕深度只影响射线方向。"""
 
-            def WorldToDisplay(self):
-                pass
+        def __init__(self):
+            self.display = (0.0, 0.0, 0.0)
+            self.world = (0.0, 0.0, 0.0, 1.0)
+            self._query = (0.0, 0.0, 0.0)
 
-            def GetDisplayPoint(self):
-                return self.display
+        def SetWorldPoint(self, x, y, z, _w):
+            self.world = (x, y, z, 1.0)
 
-        renderer = Renderer()
+        def WorldToDisplay(self):
+            self.display = (self.world[0], self.world[1], 0.0)
 
-        def widget_at(point):
-            points = vtk.vtkPoints()
-            for index in range(15):
-                points.InsertNextPoint(1000.0, 1000.0, 1000.0)
-            points.SetPoint(8, *point)
+        def GetDisplayPoint(self):
+            return self.display
 
-            def get_poly_data(poly):
-                poly.SetPoints(points)
+        def SetDisplayPoint(self, x, y, z):
+            self._query = (x, y, z)
 
-            return SimpleNamespace(GetPolyData=get_poly_data)
+        def DisplayToWorld(self):
+            # 屏幕 (x, y) 沿 +z 打一条射线；z=0 是近端，z=1 是远端。
+            depth = 1000.0 if self._query[2] < 0.5 else -1000.0
+            self.world = (self._query[0], self._query[1], depth, 1.0)
 
-        interactor = SimpleNamespace()
+        def GetWorldPoint(self):
+            return self.world
+
+    def _probe_widget(self, corners, handles):
+        points = vtk.vtkPoints()
+        for corner in corners:
+            points.InsertNextPoint(*corner)
+        for handle in handles:
+            points.InsertNextPoint(*handle)
+        while points.GetNumberOfPoints() < 15:
+            points.InsertNextPoint(1.0e6, 1.0e6, 1.0e6)
+
+        def get_poly_data(poly):
+            poly.SetPoints(points)
+
+        return SimpleNamespace(GetPolyData=get_poly_data)
+
+    @staticmethod
+    def _corners(low, high):
+        """[low, high] 见方的盒框八个角（z 0..10）。"""
+        return [
+            (x, y, z)
+            for x in (low, high)
+            for y in (low, high)
+            for z in (0.0, 10.0)
+        ]
+
+    def _hit_widgets(self):
+        """三个盒框：小盒带中心手柄、大盒铺满画面、偏移盒只有盒体落在光标下。"""
+        small = self._corners(5.0, 15.0)
+        big = self._corners(0.0, 100.0)
+        shifted = [
+            (x, y, z) for x in (30.0, 70.0) for y in (70.0, 140.0) for z in (0.0, 10.0)
+        ]
+        far = [(1.0e6, 1.0e6, 1.0e6)] * 7
+        return {
+            1: self._probe_widget(small, [(10.0, 10.0, 5.0)] + far[1:]),
+            2: self._probe_widget(big, far),
+            3: self._probe_widget(shifted, far),
+        }
+
+    def _left_release(self, plotter, display_x, display_y):
+        height = plotter.height()
+        return QMouseEvent(
+            QEvent.MouseButtonRelease,
+            QPoint(int(display_x), int(height - display_y - 1)),
+            Qt.LeftButton, Qt.NoButton, Qt.NoModifier,
+        )
+
+    def test_left_click_hit_tests_handles_then_edges_then_box_body(self):
+        renderer = self._OrthoRenderer()
         plotter = SimpleNamespace(
-            interactor=interactor, renderer=renderer, height=lambda: 100
+            interactor=None, renderer=renderer, height=lambda: 100,
         )
         self.analyzer.plotter = plotter
-        self.analyzer._crop_box_widgets = {1: widget_at((20.0, 30.0, 0.0))}
-        right = QMouseEvent(
-            QEvent.MouseButtonPress, QPoint(20, 70), Qt.RightButton,
-            Qt.RightButton, Qt.NoModifier,
-        )
+        self.analyzer._crop_box_widgets = self._hit_widgets()
+        hit = lambda x, y: self.analyzer._crop_box_selection_at_event(  # noqa: E731
+            plotter, self._left_release(plotter, x, y))
 
-        self.assertEqual(self.analyzer._crop_box_selection_at_event(plotter, right), 1)
-        self.assertEqual(self.analyzer._crop_box_selection_at_event(interactor, right), 1)
-        left = QMouseEvent(
-            QEvent.MouseButtonPress, QPoint(20, 70), Qt.LeftButton,
-            Qt.LeftButton, Qt.NoModifier,
+        # 手柄优先：光标压在小盒中心手柄上，大盒的盒体也在光标下，仍选手柄所属的盒框。
+        self.assertEqual(hit(10, 10), 1)
+        # 棱边优先于盒体：大盒的上棱正好穿过光标，偏移盒只有盒体在下面。
+        self.assertEqual(hit(50, 100), 2)
+        # 只剩盒体命中：选盒体。
+        self.assertEqual(hit(50, 50), 2)
+        self.assertEqual(hit(10, 50), 2)
+        # 光标离开所有盒框：不命中。
+        self.assertIsNone(hit(150, 150))
+
+    def test_hit_test_only_answers_left_release_on_a_3d_canvas(self):
+        renderer = self._OrthoRenderer()
+        plotter = SimpleNamespace(
+            interactor=None, renderer=renderer, height=lambda: 100,
         )
-        self.assertIsNone(self.analyzer._crop_box_selection_at_event(plotter, left))
-        far = QMouseEvent(
-            QEvent.MouseButtonPress, QPoint(80, 10), Qt.RightButton,
-            Qt.RightButton, Qt.NoModifier,
+        self.analyzer.plotter = plotter
+        self.analyzer._crop_box_widgets = self._hit_widgets()
+        position = QPoint(10, 89)
+        left_press = QMouseEvent(
+            QEvent.MouseButtonPress, position, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
         )
-        self.assertIsNone(self.analyzer._crop_box_selection_at_event(plotter, far))
-        self.assertIsNone(self.analyzer._crop_box_selection_at_event(object(), right))
+        # 按下不算轻点：只有抬起时才判命中（拖动不误弹）。
+        self.assertIsNone(self.analyzer._crop_box_selection_at_event(plotter, left_press))
+        self.assertIsNone(self.analyzer._crop_box_selection_at_event(object(), self._left_release(plotter, 10, 10)))
         self.analyzer.current_render_context = {"view": "2d"}
-        self.assertIsNone(self.analyzer._crop_box_selection_at_event(plotter, right))
+        self.assertIsNone(self.analyzer._crop_box_selection_at_event(plotter, self._left_release(plotter, 10, 10)))
 
         self.analyzer.current_render_context = self.context
+        self.assertEqual(
+            self.analyzer._crop_box_selection_at_event(plotter, self._left_release(plotter, 10, 10)),
+            1,
+        )
+        # 高 DPI：事件坐标按设备像素比换算后再算抓取半径。
         plotter.devicePixelRatioF = lambda: 2.0
-        self.analyzer._crop_box_widgets = {7: widget_at((40.0, 58.0, 0.0))}
-        self.assertEqual(self.analyzer._crop_box_selection_at_event(plotter, right), 7)
-
+        self.assertEqual(
+            self.analyzer._crop_box_selection_at_event(plotter, self._left_release(plotter, 5, 5)),
+            1,
+        )
     def test_normal_coordinate_conversions_still_clamp_by_default(self):
         self.assertEqual(self.core.physical_to_logical("X", -3), 0)
         self.assertEqual(self.core.logical_to_physical("X", 4), 4)

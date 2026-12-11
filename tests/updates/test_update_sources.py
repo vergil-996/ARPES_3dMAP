@@ -63,11 +63,38 @@ class UpdateSourceSwitchTests(unittest.TestCase):
         self.assertIsInstance(controller.client, GitHubReleaseClient)
         self.assertEqual(normalize_source("unknown"), SOURCE_GITHUB)
 
-    def test_plugin_catalog_stays_on_github_after_switch(self):
+    def test_plugin_catalog_follows_the_update_source(self):
         controller, _ = self._controller()
         controller._prompt_matelab_login = Mock(return_value=None)
         controller.set_source(SOURCE_MATELAB)
+        self.assertIsInstance(controller.catalog_client.release_client, MatelabReleaseClient)
+
+        controller.set_source(SOURCE_GITHUB)
         self.assertIsInstance(controller.catalog_client.release_client, GitHubReleaseClient)
+
+    def test_source_changed_signal_fires_only_on_real_changes(self):
+        controller, _ = self._controller()
+        controller._prompt_matelab_login = Mock(return_value=None)
+        changed = []
+        controller.source_changed.connect(lambda: changed.append(controller.current_source()))
+
+        controller.set_source(SOURCE_MATELAB)
+        controller.set_source(SOURCE_MATELAB)
+        panel = self._panel(controller)
+        self._save(panel)
+        controller.set_source(SOURCE_GITHUB)
+
+        self.assertEqual(changed, [SOURCE_MATELAB, SOURCE_GITHUB])
+
+    def test_create_catalog_client_builds_a_fresh_matelab_client_each_time(self):
+        controller, _ = self._controller({SOURCE_SETTING: SOURCE_MATELAB})
+        controller._store_matelab_credentials(MatelabCredentials("user", "password"))
+
+        first = controller.create_catalog_client()
+        second = controller.create_catalog_client()
+
+        self.assertIsInstance(first.release_client, MatelabReleaseClient)
+        self.assertIsNot(first.release_client, second.release_client)
 
     def test_switch_to_matelab_persists_and_rebuilds_client(self):
         controller, settings = self._controller()

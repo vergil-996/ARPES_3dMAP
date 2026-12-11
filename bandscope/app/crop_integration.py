@@ -1,13 +1,15 @@
-"""Crop interaction wiring for the analyzer's VTK and Matplotlib canvases.
+"""裁剪 / 框选两个画布工具的接线：互斥模式、浮窗、事件过滤与二维选框。
 
-框选与裁剪 / 裁空共用选区交互；初级操作不联动展开框选次级工具栏。
+裁剪工具（crop_controller）与框选工具（selection_controller）彻底独立：两个工具永不
+同时生效，浮窗、盒框、选框与光标都跟着当前模式走；框选盒框左键轻点呼出交互浮窗，
+右键不再呼出任何范围浮窗。
 """
 import copy
+import time
 from dataclasses import replace
 
 import numpy as np
-from PyQt5.QtCore import QEvent, Qt, QTimer
-from PyQt5.QtGui import QContextMenuEvent
+from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
 
 import bandscope.ui.theme as theme
 from bandscope.core.axis_interval import nearest_index
@@ -18,10 +20,10 @@ from bandscope.ui.interactive_crop_box import CropBoxGestureCoordinator, Interac
 from bandscope.rendering.render_core import VisualEngine
 
 
-def _crop_mode_button(host, operation):
-    key = "btn_tb_erase" if operation == "erase" else "btn_tb_crop"
-    # 按钮按视图持有（主窗口上是 property）：必须走属性读取，__dict__ 拿不到。
-    return getattr(host, key, None)
+#: 裁剪草稿在盒框 / 选框字典里的键；框选编号从 1 起，不会撞上。
+CROP_BOX_KEY = 0
+#: 左键按下到抬起的最大位移（逻辑像素）：不超过它才算轻点，而不是拖动。
+BOX_CLICK_SLOP_PX = 4
 
 
 def _publish_result_page(host, spec):
@@ -32,16 +34,8 @@ def _publish_result_page(host, spec):
     return host.left_workspace.add_page(spec)
 
 
-def _show_crop_popup_on_toggle(host, operation):
-    """打开裁剪/裁空开关时直接给出范围窗口（原先只能右键呼出）。"""
-    controller = getattr(host, "crop_controller", None)
-    if controller is None or controller.selection is None:
-        return
-    controller.popup.show_near(_crop_mode_button(host, operation))
-
-
 def _request_axis_title_menu(host, owner, global_pos):
-    """裁剪模式下右键被范围窗口占用：轴标题菜单排到过滤器之外再弹。
+    """工具模式下右键由工具占用（不再呼出范围浮窗）：轴标题菜单排到过滤器之外再弹。
 
     在事件过滤器里直接 ``exec_()`` 会开出嵌套事件循环，所以只排队一次调用；
     宿主没有该能力（只填了部分属性的测试替身）时静默跳过。
@@ -52,21 +46,43 @@ def _request_axis_title_menu(host, owner, global_pos):
     QTimer.singleShot(0, lambda: show_menu(owner, global_pos))
 
 
-def _sync_crop_popup_visibility(host, context):
-    controller = getattr(host, "crop_controller", None)
-    if controller is None:
-        return
-    popup = controller.popup
-    if not controller.enabled or controller.selection is None or context is None:
-        popup.hide()
-        return
-    operation_button = _crop_mode_button(host, controller.operation)
-    operation_checked = operation_button is None or operation_button.isChecked()
-    if not operation_checked:
-        popup.hide()
-        return
-    if not popup.isVisible():
-        popup.show_near(operation_button)
+def _box_controllers(host):
+    """宿主的两个工具控制器；测试替身没装时返回 (None, None)。"""
+    state = getattr(host, "__dict__", {})
+    return state.get("crop_controller"), state.get("selection_controller")
+
+
+def _active_interaction(host):
+    """当前活动视图的 ViewInteraction；没有渲染面（测试替身）时返回 None。"""
+    surfaces = getattr(host, "__dict__", {}).get("_active_surfaces")
+    return getattr(surfaces, "interaction", None) if surfaces is not None else None
+
+
+def _box_view_geometry(host):
+    """活动视图的键与全局矩形：浮窗默认落在视图内部，位置按视图键记忆。"""
+    surfaces = getattr(host, "__dict__", {}).get("_active_surfaces")
+    if surfaces is None:
+        return None, None
+    stack = getattr(surfaces, "stack", None)
+    view_rect = None
+    if stack is not None:
+        try:
+            view_rect = stack.rect().translated(stack.mapToGlobal(QPoint(0, 0)))
+        except (AttributeError, TypeError, RuntimeError):
+            view_rect = None
+    return getattr(surfaces, "view_id", None), view_rect
+
+
+def _show_box_popup(host, controller, anchor):
+    """工具浮窗的默认落点：活动视图内部、工具条左侧。"""
+    view_key, view_rect = _box_view_geometry(host)
+    controller.popup.show_near(anchor, view_key=view_key, view_rect=view_rect)
+
+
+def _show_box_popup_at(host, controller, global_pos):
+    """在光标处呼出工具浮窗，但仍夹在活动视图内部。"""
+    view_key, view_rect = _box_view_geometry(host)
+    controller.popup.show_at(global_pos, view_key=view_key, view_rect=view_rect)
 
 
 def transition_other_context(spec, context) -> dict:
@@ -273,11 +289,164 @@ def capture_pending_transition_display(host, *, spec=None, volume_session=None) 
 
 
 class CropInteractionMixin:
-    """裁剪/裁空接线。
+    """裁剪 / 框选接线：两个工具互斥，浮窗、盒框与选框都跟着当前模式走。
 
     模块级的窗口辅助函数按宿主属性取名，不要求宿主实现额外方法——
     测试替身只提供被调用到的属性。
     """
+
+    # ------------------------------------------------------------------ 模式
+    def _box_mode(self):
+        """当前工具模式：none / crop / box_select。"""
+        crop, selection = _box_controllers(self)
+        if crop is not None and crop.enabled:
+            return "crop"
+        if selection is not None and selection.enabled:
+            return "box_select"
+        return "none"
+
+    def _crop_enabled(self):
+        """兼容旧调用点：裁剪或框选工具处于开启状态。"""
+        return self._box_mode() != "none"
+
+    def _active_box_controller(self):
+        crop, selection = _box_controllers(self)
+        mode = self._box_mode()
+        if mode == "crop":
+            return crop
+        if mode == "box_select":
+            return selection
+        return None
+
+    def _active_box_selection(self):
+        controller = self._active_box_controller()
+        return controller.selection if controller is not None else None
+
+    def _active_box_key(self):
+        """当前工具的活动盒框键：裁剪草稿是 CROP_BOX_KEY，框选是它的编号。"""
+        _crop, selection = _box_controllers(self)
+        mode = self._box_mode()
+        if mode == "crop":
+            return CROP_BOX_KEY
+        if mode == "box_select" and selection is not None:
+            return selection.active_selection_id
+        return None
+
+    def _visible_box_entries(self):
+        """当前工具要画出来的盒框：[(键, 选区, 标号)]。两个工具互斥，只会有一组。"""
+        crop, selection = _box_controllers(self)
+        mode = self._box_mode()
+        if mode == "crop":
+            if crop is not None and crop.selection is not None:
+                return [(CROP_BOX_KEY, crop.selection, "")]
+            return []
+        if mode == "box_select" and selection is not None:
+            return [
+                (entry.selection_id, entry.selection, entry.label)
+                for entry in selection.entries_for_page()
+                if entry.selection is not None
+            ]
+        return []
+
+    def _box_tool_buttons(self):
+        overlay = getattr(self, "canvas_tool_overlay", None)
+        return (
+            (getattr(self, "btn_tb_crop", None), "crop"),
+            (getattr(overlay, "selection_button", None), "box_select"),
+        )
+
+    def _box_buttons_match(self, mode):
+        for button, button_mode in self._box_tool_buttons():
+            if button is not None and button.isChecked() != (mode == button_mode):
+                return False
+        return True
+
+    def _sync_box_tool_buttons(self, mode):
+        """把两个工具按钮的勾选同步到模式；另一工具主动置灰并收起它的次级栏。"""
+        self.__dict__["_syncing_box_buttons"] = True
+        try:
+            for button, button_mode in self._box_tool_buttons():
+                if button is None or button.isChecked() == (mode == button_mode):
+                    continue
+                button.setChecked(mode == button_mode)
+        finally:
+            self.__dict__["_syncing_box_buttons"] = False
+
+    def _set_canvas_box_mode(self, mode):
+        """唯一的工具模式入口：裁剪与框选互斥，切到哪个工具就只显示哪个的浮窗与盒框。"""
+        mode = mode if mode in {"crop", "box_select"} else "none"
+        crop, selection = _box_controllers(self)
+        if crop is None or selection is None:
+            return
+        if mode == self._box_mode() and self._box_buttons_match(mode):
+            return
+        crop.enabled = mode == "crop"
+        selection.enabled = mode == "box_select"
+        if mode != "crop":
+            crop.popup.hide()
+        if mode != "box_select":
+            selection.popup.hide()
+        self._sync_box_tool_buttons(mode)
+        if mode != "none":
+            path_controller = self.__dict__.get("path_slice_controller")
+            if path_controller is not None:
+                path_controller.on_crop_toggled(True)
+            clear_enhancement = getattr(self, "_clear_enhancement_interaction", None)
+            if clear_enhancement is not None:
+                clear_enhancement()
+        if mode == "crop":
+            crop.ensure_draft()
+        elif mode == "box_select" and selection.active_selection_id is None:
+            selection.add_selection()
+        self._rebuild_box_interaction()
+        self._update_crop_cursor()
+
+    def _deactivate_canvas_box_tools(self):
+        """收起裁剪与框选两个工具（局部增强、折线路径等工具接管画布时用）。"""
+        if self._box_mode() == "none":
+            return
+        self._set_canvas_box_mode("none")
+
+    def on_toggle_interactive_box(self, checked):
+        if self.__dict__.get("_syncing_box_buttons"):
+            return
+        self._set_canvas_box_mode("crop" if checked else "none")
+        if checked:
+            # 用户打开裁剪工具：直接给出范围浮窗（裁剪 / 置空在浮窗里一键执行）。
+            crop = self.__dict__.get("crop_controller")
+            if crop is not None and crop.selection is not None:
+                _show_box_popup(self, crop, getattr(self, "btn_tb_crop", None))
+
+    def on_selection_toggled(self, checked):
+        if self.__dict__.get("_syncing_box_buttons"):
+            return
+        self._set_canvas_box_mode("box_select" if checked else "none")
+
+    def _on_new_region_requested(self):
+        selection = self.__dict__.get("selection_controller")
+        if selection is None:
+            return None
+        if self._box_mode() != "box_select":
+            # 工具没开：先开框选工具（它会补第一个盒框），这次点击不再多建一个。
+            self._set_canvas_box_mode("box_select")
+            return selection.active_selection_id
+        selection_id = selection.add_selection()
+        if selection_id is None:
+            return None
+        self._rebuild_box_interaction()
+        return selection_id
+
+    def _rebuild_box_interaction(self):
+        """按当前模式重画三维盒框与二维选框。"""
+        if self._can_show_interactive_box():
+            self._rebuild_interactive_box()
+        else:
+            self._restore_volume_opacity_if_dimmed()
+            self._clear_interactive_box()
+        self._refresh_axis_crop_interaction(
+            self.left_workspace.current_spec(), self.current_render_context
+        )
+        self.plotter.render()
 
     def _render_empty_crop(self):
         self._clear_interactive_box()
@@ -291,13 +460,10 @@ class CropInteractionMixin:
         self.ax_2d.set_axis_off()
         self.canvas_2d.draw_idle()
 
-    def _crop_enabled(self):
-        controller = self.__dict__.get("crop_controller")
-        return bool(controller is not None and controller.enabled)
-
+    # ------------------------------------------------------------------ 事件过滤与左键轻点
     def _crop_event_filter(self, watched, event):
-        controller = self.__dict__.get("crop_controller")
-        if controller is None or not controller.enabled:
+        controller = self._active_box_controller()
+        if controller is None:
             return False
         popup = controller.popup
         in_canvas = watched in (self.canvas_2d, self.plotter, self.plotter.interactor)
@@ -306,79 +472,110 @@ class CropInteractionMixin:
                 popup.hide()
                 return True
             if in_canvas:
-                button = self.btn_tb_erase if controller.operation == "erase" else self.btn_tb_crop
-                button.setChecked(False)
+                self._deactivate_canvas_box_tools()
                 return True
         if not in_canvas or controller.selection is None:
             return False
         if event.type() in (QEvent.Enter, QEvent.MouseMove):
             watched.setCursor(controller.cursor)
-        if event.type() == QEvent.MouseButtonPress and event.button() == Qt.RightButton:
-            selection_id = CropInteractionMixin._crop_selection_at_pointer(self, watched, event)
-            if selection_id is not None and CropInteractionMixin._show_crop_selection_popup(
-                    self, selection_id, event.globalPos()):
+        if event.type() == QEvent.MouseButtonPress:
+            if event.button() == Qt.LeftButton:
+                self._remember_box_click(event)
+                return False
+            if event.button() == Qt.RightButton:
+                # 右键不再呼出范围浮窗：只把轴标题菜单排到过滤器之外。
+                _request_axis_title_menu(self, watched, event.globalPos())
                 return True
-            self._show_crop_popup(event.globalPos())
-            _request_axis_title_menu(self, watched, event.globalPos())
-            return True
-        if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.RightButton:
-            return True
+        if event.type() == QEvent.MouseButtonRelease:
+            if event.button() == Qt.LeftButton:
+                self._finish_box_click(watched, event)
+                return False
+            if event.button() == Qt.RightButton:
+                return True
         if event.type() == QEvent.ContextMenu:
-            selection_id = CropInteractionMixin._crop_selection_at_pointer(self, watched, event)
-            if selection_id is not None and CropInteractionMixin._show_crop_selection_popup(
-                    self, selection_id, event.globalPos()):
-                return True
-            if not popup.isVisible():
-                self._show_crop_popup(event.globalPos())
             _request_axis_title_menu(self, watched, event.globalPos())
             return True
         return False
 
-    def _show_crop_popup(self, global_pos):
-        controller = self.crop_controller
-        if controller.selection is not None:
-            controller.popup.show_at(global_pos)
+    def _remember_box_click(self, event):
+        """记下左键按下的位置；抬起时位移不超过阈值才算轻点。"""
+        position = event.globalPos() if hasattr(event, "globalPos") else None
+        # 新一次按下：上一次轻点的「活动盒框已定」窗口作废，拖动照常激活 VTK 选中的盒框。
+        self.__dict__.pop("_box_click_settled_until", None)
+        interaction = _active_interaction(self)
+        if interaction is not None:
+            interaction.box_click_press = position
+        else:
+            self.__dict__["_pending_box_click"] = position
 
-    def _crop_selection_at_pointer(self, watched, event):
-        if watched is not self.canvas_2d:
-            hit_test = getattr(self, "_crop_box_selection_at_event", None)
-            return hit_test(watched, event) if hit_test is not None else None
-        if (event.type() == QEvent.ContextMenu
-                and event.reason() != QContextMenuEvent.Mouse):
-            return None
-        return CropInteractionMixin._axis_crop_selection_at_event(self, event)
+    def _take_box_click(self):
+        interaction = _active_interaction(self)
+        if interaction is not None:
+            press, interaction.box_click_press = interaction.box_click_press, None
+            return press
+        return self.__dict__.pop("_pending_box_click", None)
 
-    def _axis_crop_selection_at_event(self, event):
-        selectors = getattr(self, "axis_crop_selectors", None) or {}
-        if not selectors:
-            return None
-        pos = event.pos()
-        ratio_getter = getattr(self.canvas_2d, "devicePixelRatioF", None)
-        ratio = float(ratio_getter()) if ratio_getter is not None else 1.0
-        x = pos.x() * ratio
-        y = (self.canvas_2d.figure.bbox.height / ratio - pos.y()) * ratio
-        for selection_id, selector in reversed(list(selectors.items())):
-            if selector.handle_at_display(x, y) is not None:
-                return selection_id
-        return None
+    def _finish_box_click(self, watched, event):
+        """三维画布左键轻点：命中盒框（手柄 / 棱边 / 盒体）就呼出它的交互浮窗。"""
+        press = self._take_box_click()
+        if press is None or watched is self.canvas_2d:
+            # 二维选框的轻点由选框自己判定（手柄 / 边缘 / 盒内都在它的手势里）。
+            return
+        release = event.globalPos()
+        if (abs(release.x() - press.x()) > BOX_CLICK_SLOP_PX
+                or abs(release.y() - press.y()) > BOX_CLICK_SLOP_PX):
+            return
+        hit_test = getattr(self, "_crop_box_selection_at_event", None)
+        key = hit_test(watched, event) if hit_test is not None else None
+        if key is not None:
+            self._show_box_popup_for_key(key, release)
 
-    def _show_crop_selection_popup(self, selection_id, global_pos):
-        if not CropInteractionMixin._activate_crop_selection(self, selection_id):
+    def _show_box_popup_for_key(self, key, global_pos):
+        crop, selection = _box_controllers(self)
+        controller = crop if key == CROP_BOX_KEY else selection
+        if controller is None or not self._activate_crop_selection(key):
             return False
-        self.crop_controller.popup.show_at(global_pos)
+        _show_box_popup_at(self, controller, global_pos)
+        # 轻点已定：松手后 VTK 的回调只同步几何，不再把活动盒框改回它自己选中的那个。
+        self.__dict__["_box_click_settled_until"] = time.monotonic() + 0.25
         return True
 
-    def _activate_crop_context(self, spec, context):
-        controller = self.__dict__.get("crop_controller")
-        if controller is None:
+    def _on_box_clicked(self, key, event):
+        """二维盒框左键轻点：呼出这个盒框的交互浮窗。"""
+        gui_event = getattr(event, "guiEvent", None)
+        if gui_event is None or not hasattr(gui_event, "globalPos"):
+            crop, selection = _box_controllers(self)
+            controller = crop if key == CROP_BOX_KEY else selection
+            if controller is not None and self._activate_crop_selection(key):
+                _show_box_popup(self, controller, self._box_popup_anchor(key))
             return
-        controller.activate(spec.page_id if spec else None, context, e_flip=self.timeline_bar.switch_flip.isChecked())
+        self._show_box_popup_for_key(key, gui_event.globalPos())
+
+    def _box_popup_anchor(self, key):
+        if key == CROP_BOX_KEY:
+            return getattr(self, "btn_tb_crop", None)
+        overlay = getattr(self, "canvas_tool_overlay", None)
+        return getattr(overlay, "selection_button", None)
+
+    # ------------------------------------------------------------------ 页面与控制器
+    def _activate_crop_context(self, spec, context):
+        crop, selection = _box_controllers(self)
+        if crop is None or selection is None:
+            return
+        page_id = spec.page_id if spec else None
+        e_flip = self.timeline_bar.switch_flip.isChecked()
+        crop.activate(page_id, context, e_flip=e_flip)
+        selection.activate(page_id, context, e_flip=e_flip)
+        # 工具开着就保证这一页有盒框；工具关着（刚失焦 / 从没开过）绝不顺手建草稿。
+        if crop.enabled:
+            crop.ensure_draft()
+        if selection.enabled and selection.active_selection_id is None:
+            selection.add_selection()
         self._update_crop_cursor()
-        _sync_crop_popup_visibility(self, context)
 
     def _update_crop_cursor(self):
-        controller = self.crop_controller
-        active = controller.enabled and controller.selection is not None
+        controller = self._active_box_controller()
+        active = controller is not None and controller.selection is not None
         path_controller = self.__dict__.get("path_slice_controller")
         path_active = path_controller is not None and path_controller.active_source_id is not None
         for widget in (self.canvas_2d, self.plotter, self.plotter.interactor):
@@ -389,89 +586,16 @@ class CropInteractionMixin:
             else:
                 widget.unsetCursor()
 
-    def on_toggle_interactive_box(self, checked):
-        self._toggle_region_mode("crop", checked)
-
-    def on_toggle_erase(self, checked):
-        self._toggle_region_mode("erase", checked)
-
-    def _set_selection_mode(self, checked):
-        controller = self.crop_controller
-        checked = bool(checked)
-        if checked:
-            path_controller = self.__dict__.get("path_slice_controller")
-            if path_controller is not None:
-                path_controller.on_crop_toggled(True)
-            clear_enhancement = getattr(self, "_clear_enhancement_interaction", None)
-            if clear_enhancement is not None:
-                clear_enhancement()
-        else:
-            for button in (self.btn_tb_crop, self.btn_tb_erase):
-                button.blockSignals(True)
-                button.setChecked(False)
-                button.blockSignals(False)
-            controller.popup.hide()
-        controller.enabled = checked
-        if checked and self.left_workspace.current_spec() is not None and self.current_render_context is not None:
-            self._activate_crop_context(
-                self.left_workspace.current_spec(), self.current_render_context
-            )
-        if checked and self._can_show_interactive_box():
-            self._rebuild_interactive_box()
-        else:
-            self._restore_volume_opacity_if_dimmed()
-            self._clear_interactive_box()
-        self._refresh_axis_crop_interaction(
-            self.left_workspace.current_spec(), self.current_render_context
-        )
-        self._update_crop_cursor()
-        self.plotter.render()
-
-    def on_selection_toggled(self, checked):
-        self._set_selection_mode(checked)
-
-    def _on_new_region_requested(self):
-        selection_id = self.crop_controller.add_selection()
-        if selection_id is None:
-            return None
-        if self._can_show_interactive_box():
-            self._rebuild_interactive_box()
-        self._refresh_axis_crop_interaction(
-            self.left_workspace.current_spec(), self.current_render_context
-        )
-        self.plotter.render()
-        return selection_id
-
-    def _toggle_region_mode(self, operation, checked):
-        overlay = getattr(self, "canvas_tool_overlay", None)
-        selection_button = getattr(overlay, "selection_button", None)
-        if checked:
-            CropInteractionMixin._set_selection_mode(self, True)
-            other = self.btn_tb_crop if operation == "erase" else self.btn_tb_erase
-            other.blockSignals(True)
-            other.setChecked(False)
-            other.blockSignals(False)
-            self.crop_controller.set_operation(operation)
-        elif selection_button is None or not selection_button.isChecked():
-            CropInteractionMixin._set_selection_mode(self, False)
-        self.crop_controller.popup.hide()
-        if checked:
-            _show_crop_popup_on_toggle(self, operation)
-
     def _activate_crop_selection(self, selection_id):
-        controller = self.crop_controller
-        if not hasattr(controller, "activate_selection"):
+        """把某个盒框设为活动盒框：键 0 是裁剪草稿，其余是框选编号。"""
+        crop, selection = _box_controllers(self)
+        if selection_id == CROP_BOX_KEY:
+            return crop is not None and crop.selection is not None
+        if selection is None or not hasattr(selection, "activate_selection"):
             return selection_id in (None, 0)
-        if controller.active_selection_id != selection_id:
-            if not controller.activate_selection(selection_id):
-                return False
-        elif selection_id not in dict(controller.selections_for_page()):
-            return False
-        if controller.selection.operation != controller.operation:
-            controller.set_selection(
-                replace(controller.selection, operation=controller.operation), notify=False
-            )
-        return True
+        if selection.active_selection_id != selection_id:
+            return selection.activate_selection(selection_id)
+        return selection_id in dict(selection.selections_for_page())
 
     def _can_show_interactive_box(self):
         context = self.current_render_context
@@ -479,7 +603,7 @@ class CropInteractionMixin:
                     and not context.get("crop_empty") and self.left_display_stack.currentIndex() == 0)
 
     def _crop_logical_bounds(self, selection=None):
-        selection = self.crop_controller.selection if selection is None else selection
+        selection = self._active_box_selection() if selection is None else selection
         if selection is None or selection.view != "3d":
             return None
         result = []
@@ -519,19 +643,25 @@ class CropInteractionMixin:
         bounds = logical_bounds if logical_bounds is not None else self._get_full_logical_bounds()
         if bounds is None:
             return
-        controller = self.__dict__.get("crop_controller")
-        active_id = getattr(controller, "active_selection_id", None)
-        if selection_id is None and controller is not None:
-            selection_id = active_id
-        selections = (
-            dict(controller.selections_for_page())
-            if controller is not None and hasattr(controller, "selections_for_page")
-            else {}
-        )
-        selection = selections.get(selection_id)
-        if selection is None and controller is not None and selection_id == active_id:
-            selection = controller.selection
-        is_active = controller is None or selection_id == active_id
+        crop, selection_controller = _box_controllers(self)
+        if selection_id is None:
+            selection_id = self._active_box_key()
+        if selection_id == CROP_BOX_KEY:
+            controller = crop
+            active_id = CROP_BOX_KEY
+            selection = crop.selection if crop is not None else None
+        else:
+            controller = selection_controller
+            active_id = controller.active_selection_id if controller is not None else None
+            selections = (
+                dict(controller.selections_for_page())
+                if controller is not None and hasattr(controller, "selections_for_page")
+                else {}
+            )
+            selection = selections.get(selection_id)
+            if selection is None and controller is not None and selection_id == active_id:
+                selection = controller.selection
+        is_active = selection_id is None or selection_id == active_id
         if is_active:
             self.precise_logical_bounds = list(bounds)
             self.last_synced_slice_texts = self._logical_bounds_to_texts(bounds)
@@ -546,7 +676,9 @@ class CropInteractionMixin:
                 # A zero-thickness VTK handle gesture on multiple axes is not a
                 # valid slice. Keep the last valid draft instead.
                 return
-            if selection_id is not None and hasattr(controller, "update_selection"):
+            if selection_id == CROP_BOX_KEY:
+                crop.set_selection(updated, notify=False)
+            elif selection_id is not None and hasattr(controller, "update_selection"):
                 controller.update_selection(selection_id, updated, notify=False)
             elif is_active:
                 controller.set_selection(updated, notify=False)
@@ -607,8 +739,9 @@ class CropInteractionMixin:
                 )
         return changed
 
-    def _on_crop_selection_changed(self):
-        selection = self.crop_controller.selection
+    # ------------------------------------------------------------------ 盒框变化
+    def _on_box_selection_changed(self):
+        selection = self._active_box_selection()
         if selection is None:
             context = self.current_render_context
             if context is not None and context.get("view") == "3d":
@@ -620,16 +753,33 @@ class CropInteractionMixin:
             self.plotter.render()
             return
         if selection.view == "3d":
-            self.precise_logical_bounds = self._crop_logical_bounds()
+            self.precise_logical_bounds = self._crop_logical_bounds(selection)
             self._rebuild_interactive_box()
             self.plotter.render()
         else:
             self._refresh_axis_crop_interaction(self.left_workspace.current_spec(), self.current_render_context)
 
+    def _on_crop_selection_changed(self):
+        """裁剪控制器的草稿变了。"""
+        self._on_box_selection_changed()
+
+    def _on_selection_selection_changed(self):
+        """框选控制器的活动盒框变了。"""
+        self._on_box_selection_changed()
+
+    def _on_selection_entries_changed(self):
+        """框选盒框增删或改名：三维标号与二维标号都要重画。"""
+        self._rebuild_interactive_box()
+        self._refresh_axis_crop_interaction(
+            self.left_workspace.current_spec(), self.current_render_context
+        )
+        self.plotter.render()
+
     def _on_axis_crop_canvas_click(self, event):
-        # Right click now opens the numeric popup; it must never erase a draft.
+        # 二维轻点由选框自己判定；画布按下事件这里不做任何事，更不能清草稿。
         return
 
+    # ------------------------------------------------------------------ 二维选框
     def _supports_axis_crop_context(self, spec, context=None):
         context = context if context is not None else self.current_render_context
         return bool(spec and context and context.get("view") in {"2d", "1d", "1d_comparison", "waterfall"}
@@ -637,11 +787,7 @@ class CropInteractionMixin:
 
     def _refresh_axis_crop_interaction(self, spec, context):
         self._clear_axis_crop_overlay(redraw=False)
-        controller = self.crop_controller
-        if hasattr(controller, "selections_for_page"):
-            selections = list(controller.selections_for_page())
-        else:
-            selections = [(0, controller.selection)] if controller.selection is not None else []
+        entries = self._visible_box_entries()
         selectors = getattr(self, "axis_crop_selectors", None)
         if selectors is None:
             selectors = {}
@@ -651,7 +797,7 @@ class CropInteractionMixin:
             coordinator = CropBoxGestureCoordinator()
             self.axis_crop_gesture_coordinator = coordinator
         visible = self._crop_enabled() and self._supports_axis_crop_context(spec, context)
-        wanted = {selection_id for selection_id, selection in selections
+        wanted = {key for key, selection, _label in entries
                   if visible and selection is not None and selection.view != "3d"}
         for selection_id in list(selectors):
             selector = selectors[selection_id]
@@ -660,43 +806,44 @@ class CropInteractionMixin:
             if selection_id not in wanted or detached:
                 selector.dispose()
                 selectors.pop(selection_id, None)
-        for selection_id, selection in selections:
-            if selection_id not in wanted:
+        for key, selection, label in entries:
+            if key not in wanted:
                 continue
-            label = (controller.selection_label(selection_id)
-                     if hasattr(controller, "selection_label") else f"Z{selection_id}")
-            selector = selectors.get(selection_id)
+            selector = selectors.get(key)
             if selector is None:
                 selector = InteractiveCropBox(
                     self.ax_2d,
-                    lambda eclick, erelease, sid=selection_id: self._on_axis_crop_selected(
+                    lambda eclick, erelease, sid=key: self._on_axis_crop_selected(
                         eclick, erelease, selection_id=sid
                     ),
                     selection.bounds,
-                    on_activate=lambda sid=selection_id: self._activate_crop_selection(sid),
+                    on_activate=lambda sid=key: self._activate_crop_selection(sid),
+                    on_click=lambda event, sid=key: self._on_box_clicked(sid, event),
                     coordinator=coordinator,
                     label=label,
                 )
-                selectors[selection_id] = selector
+                selectors[key] = selector
             else:
                 selector.set_label(label)
                 selector.sync_bounds(selection.bounds)
         coordinator.set_selectors(selectors.values())
-        active_id = getattr(controller, "active_selection_id", None)
-        self.axis_crop_selector = selectors.get(active_id)
+        active_key = self._active_box_key()
+        self.axis_crop_selector = selectors.get(active_key)
         if self.axis_crop_selector is None and len(selectors) == 1:
             self.axis_crop_selector = next(iter(selectors.values()))
         if self.left_display_stack.currentIndex() == 1:
             self.canvas_2d.draw_idle()
 
     def _on_axis_crop_selected(self, eclick, erelease, selection_id=None):
-        controller = self.crop_controller
+        crop, selection_controller = _box_controllers(self)
         if selection_id is None:
-            selection_id = getattr(controller, "active_selection_id", None)
-        if hasattr(controller, "selections_for_page"):
-            selection = dict(controller.selections_for_page()).get(selection_id)
+            selection_id = self._active_box_key()
+        if selection_id == CROP_BOX_KEY:
+            selection = crop.selection if crop is not None else None
+        elif selection_controller is not None and hasattr(selection_controller, "selections_for_page"):
+            selection = dict(selection_controller.selections_for_page()).get(selection_id)
         else:
-            selection = controller.selection
+            selection = selection_controller.selection if selection_controller is not None else None
         if selection is None or selection.view == "3d":
             return
         values = (eclick.xdata, erelease.xdata, eclick.ydata, erelease.ydata)
@@ -707,19 +854,24 @@ class CropInteractionMixin:
             updated = replace(selection, bounds=bounds)
         except ValueError:
             return
-        if selection_id is not None and hasattr(controller, "update_selection"):
-            controller.update_selection(selection_id, updated)
-        else:
-            controller.set_selection(updated)
+        if selection_id == CROP_BOX_KEY:
+            crop.set_selection(updated)
+        elif selection_id is not None and hasattr(selection_controller, "update_selection"):
+            selection_controller.update_selection(selection_id, updated)
+        elif selection_controller is not None:
+            selection_controller.set_selection(updated)
 
-    def on_cut(self):
+    # ------------------------------------------------------------------ 执行裁剪 / 置空
+    def on_cut(self, operation="crop"):
         controller = self.crop_controller
         source = self.left_workspace.current_spec()
         selection = controller.selection
         if source is None or selection is None or source.page_kind == "control_panel":
             return
-        erasing = selection.operation == "erase"
-        action = "裁空" if erasing else "裁剪"
+        operation = "erase" if operation == "erase" else "crop"
+        erasing = operation == "erase"
+        action = "置空" if erasing else "裁剪"
+        selection = replace(selection, operation=operation)
         if not self._render_exact_ready:
             controller.popup.set_error(f"请等待当前结果计算完成后{action}。")
             return
@@ -800,7 +952,7 @@ class CropInteractionMixin:
             }
         if selection.view == "3d" and cropped.get("view") == "3d" and context.get("view") == "3d":
             # V2 默认继承 V1 的观察朝向：父视图相机快照记在一次性视图元数据里，
-            # 新页首帧取景时消费；裁剪 / 裁空都沿用同一套语义。
+            # 新页首帧取景时消费；裁剪 / 置空都沿用同一套语义。
             inherited_camera = inherit_camera_snapshot(self, context)
             if inherited_camera is not None:
                 params["inherit_camera_from"] = inherited_camera
@@ -837,7 +989,8 @@ class CropInteractionMixin:
                     print(
                         f"ROI cache invalidation skipped: {type(exc).__name__}: {exc}"
                     )
-        controller.popup.hide()
+        # 执行成功：自动退出源视图的裁剪模式（按钮置灰、浮窗与盒框收起），再发布结果页。
+        self._deactivate_canvas_box_tools()
         workspace = getattr(self, "left_workspace", None)
         uses_result_views = callable(getattr(workspace, "add_result_page", None))
         _publish_result_page(self, spec)

@@ -2,7 +2,8 @@
 
 发布脚本本体一次上传全部安装包，容易超出单个 shell 窗口的时长；本驱动把
 上传拆成每次调用一个文件，结果写入 release/.matelab-publish-<version>.json，
-最后一步再创建发布记录。仅用于本机发布，行为与 publish_matelab.py 一致。
+最后一步再创建发布记录。插件文件体积很小，用 ``plugins`` 步骤一次传完，
+``record`` 步骤会带上它们。仅用于本机发布，行为与 publish_matelab.py 一致。
 """
 import base64
 import json
@@ -164,15 +165,32 @@ def main(step):
         STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     elif step == "resume-nvidia":
         _resume_upload(session, notebook, state, budget_seconds=255)
+    elif step == "plugins":
+        from scripts.release.publish_matelab import _plugin_files, _upload_files
+
+        catalog = ROOT / "release" / "plugins-index.json"
+        if not catalog.is_file():
+            raise SystemExit(f"找不到官方插件目录：{catalog}")
+        paths = _plugin_files(catalog, catalog.parent, VERSION)
+        state["plugins"] = _upload_files(session, notebook, VERSION, paths, prefix="plugin")
+        STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"已上传 {len(state['plugins'])} 个插件文件。", flush=True)
     elif step == "record":
         uploaded = state["uploaded"]
         if len(uploaded) != 2:
             raise SystemExit(f"需要 2 个已上传安装包，当前 {len(uploaded)} 个。")
         notes = NOTES.read_text(encoding="utf-8").strip()
-        _create_release_record(session, notebook, VERSION, notes, uploaded)
+        _create_release_record(
+            session,
+            notebook,
+            VERSION,
+            notes,
+            uploaded,
+            plugin_uploads=state.get("plugins") or [],
+        )
         print(f"BandScope v{VERSION} 已发布到 MatElab 记录本「{notebook}」。", flush=True)
     else:
-        raise SystemExit(f"未知步骤 {step!r}（CPU / NVIDIA / record）")
+        raise SystemExit(f"未知步骤 {step!r}（CPU / NVIDIA / resume-nvidia / plugins / record）")
 
 
 if __name__ == "__main__":

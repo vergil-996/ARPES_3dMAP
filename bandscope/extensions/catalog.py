@@ -23,7 +23,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Protocol, Sequence, Tuple
 
 from bandscope.app_metadata import APP_NAME, APP_VERSION
 from bandscope.extensions.api import PluginError, normalize_plugin_id, normalize_plugin_version
@@ -45,7 +45,7 @@ from bandscope.extensions.trust import (
     verify_file,
 )
 from bandscope.updates import net
-from bandscope.updates.update_service import GitHubReleaseClient
+from bandscope.updates.update_service import GitHubReleaseClient, ReleaseInfo
 
 CATALOG_FILENAME = "plugins-index.json"
 CATALOG_SCHEMA = 1
@@ -470,8 +470,20 @@ class DownloadedPackage:
     verified: bool
 
 
+class CatalogSource(Protocol):
+    """目录来源协议。
+
+    更新源客户端只要能给出最新 Release 就能提供目录。实现 ``fetch_catalog_release``
+    与 ``open_asset`` 的源（如 MatElab）按**文件名**取目录与插件包：目录条目里的
+    地址只用于解析时的来源校验，不用于传输。
+    """
+
+    def fetch_latest_release(self) -> ReleaseInfo:
+        ...
+
+
 class CatalogClient:
-    """从最新 Release 取目录、下载插件包。
+    """从当前更新源取目录、下载插件包。
 
     所有下载都走 :mod:`bandscope.updates.net` 的主机白名单、大小上限与摘要校验；
     目录必须验签通过才会被解析，插件包必须与目录声明的名字、大小、摘要一致。
@@ -479,7 +491,7 @@ class CatalogClient:
 
     def __init__(
         self,
-        release_client: Optional[GitHubReleaseClient] = None,
+        release_client: Optional[CatalogSource] = None,
         *,
         timeout: int = net.DEFAULT_TIMEOUT_SECONDS,
         opener: Optional[Callable[..., object]] = None,
@@ -487,6 +499,18 @@ class CatalogClient:
         self.release_client = release_client or GitHubReleaseClient(timeout=timeout)
         self.timeout = int(timeout)
         self._opener = opener
+        #: 源若提供目录记录发现与按名取件就用它；否则退回 GitHub 的地址直取。
+        self._catalog_release_fetcher = getattr(self.release_client, "fetch_catalog_release", None)
+        self._source_opener = getattr(self.release_client, "open_asset", None)
+        if not callable(self._catalog_release_fetcher):
+            self._catalog_release_fetcher = None
+        if not callable(self._source_opener):
+            self._source_opener = None
+
+    @property
+    def source_label(self) -> str:
+        """状态行展示用的来源名称。"""
+        return str(getattr(self.release_client, "source_label", "") or "GitHub Release")
 
     def _open(self, url: str):
         return net.open_stream(
@@ -497,9 +521,30 @@ class CatalogClient:
             user_agent=f"{APP_NAME}/{APP_VERSION}",
         )
 
+    def _release_for_catalog(self):
+        """目录所在的记录：源提供专用发现时用它，否则取最新 Release。"""
+        if self._catalog_release_fetcher is not None:
+            return self._catalog_release_fetcher()
+        return self.release_client.fetch_latest_release()
+
+    def _open_asset(self, name: str, url: str, *, expected_size: int = 0, expected_sha256: str = ""):
+        """按名字向源取件；源不支持按名取件时退回目录里声明的地址。"""
+        if self._source_opener is not None:
+            return self._source_opener(
+                name, expected_size=expected_size, expected_sha256=expected_sha256
+            )
+        return self._open(url)
+
+    def _require_source_digest(self, asset, what: str) -> None:
+        """源提供的资产必须带摘要：缺摘要时 ``save_stream`` 会跳过校验。"""
+        if self._source_opener is None:
+            return
+        if not net.normalize_sha256(asset.sha256):
+            raise CatalogError(f"{what}缺少 SHA-256 摘要，已拒绝使用未验证内容。")
+
     def fetch_catalog(self, destination_dir: Optional[Path] = None) -> FetchedCatalog:
-        """取最新 Release 里的签名目录；验签失败不返回任何内容。"""
-        release = self.release_client.fetch_latest_release()
+        """取当前来源里的签名目录；验签失败不返回任何内容。"""
+        release = self._release_for_catalog()
         assets = {asset.name: asset for asset in release.assets}
         index_asset = assets.get(CATALOG_FILENAME)
         if index_asset is None:
@@ -510,11 +555,18 @@ class CatalogClient:
         signature_asset = assets.get(f"{CATALOG_FILENAME}.sig")
         if signature_asset is None:
             raise CatalogError("插件目录缺少签名文件，已拒绝使用未验证内容。")
+        self._require_source_digest(index_asset, "插件目录")
+        self._require_source_digest(signature_asset, "插件目录签名")
 
         folder = Path(destination_dir) if destination_dir else Path(tempfile.mkdtemp(prefix="bandscope-catalog-"))
         folder.mkdir(parents=True, exist_ok=True)
         index_path = folder / CATALOG_FILENAME
-        with self._open(index_asset.download_url) as stream:
+        with self._open_asset(
+            CATALOG_FILENAME,
+            index_asset.download_url,
+            expected_size=index_asset.size,
+            expected_sha256=index_asset.sha256,
+        ) as stream:
             # 目录自己也签名，所以这里只按大小与声明摘要校验，验签在下面统一做。
             net.save_stream(
                 stream, index_path,
@@ -523,7 +575,12 @@ class CatalogClient:
                 expected_sha256=index_asset.sha256,
             )
         signature_path = sidecar_path(index_path)
-        with self._open(signature_asset.download_url) as stream:
+        with self._open_asset(
+            signature_asset.name,
+            signature_asset.download_url,
+            expected_size=signature_asset.size,
+            expected_sha256=signature_asset.sha256,
+        ) as stream:
             net.save_stream(
                 stream, signature_path,
                 max_bytes=NET_SIGNATURE_LIMIT,
@@ -550,7 +607,12 @@ class CatalogClient:
         folder = Path(destination_dir)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / entry.package.name
-        with self._open(entry.package.url) as stream:
+        with self._open_asset(
+            entry.package.name,
+            entry.package.url,
+            expected_size=entry.package.size,
+            expected_sha256=entry.package.sha256,
+        ) as stream:
             path, digest = net.save_stream(
                 stream,
                 target,
@@ -563,7 +625,12 @@ class CatalogClient:
         verified = False
         if entry.signature is not None:
             signature_target = sidecar_path(path)
-            with self._open(entry.signature.url) as stream:
+            with self._open_asset(
+                entry.signature.name,
+                entry.signature.url,
+                expected_size=entry.signature.size,
+                expected_sha256=entry.signature.sha256,
+            ) as stream:
                 net.save_stream(
                     stream, signature_target,
                     max_bytes=NET_SIGNATURE_LIMIT,

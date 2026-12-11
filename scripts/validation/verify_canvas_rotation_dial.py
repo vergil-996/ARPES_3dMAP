@@ -222,7 +222,7 @@ def main():
             "source_angle": copy.deepcopy((spec.params.get("source_3d") or {}).get("rotation_angle")),
             "axes": tuple(window.ax_2d.get_xlim()) + tuple(window.ax_2d.get_ylim()),
             "selector": None if selector is None else tuple(selector.extents),
-            "selection_id": window.crop_controller.active_selection_id,
+            "selection_id": window._active_box_key(),
             "data_bounds": copy.deepcopy(context.get("data_bounds")),
         }
 
@@ -559,7 +559,7 @@ def main():
 
         overlay.selection_button.click()
         wait_for(lambda: window.axis_crop_selector is not None, "切片框选选区")
-        selection_id = window.crop_controller.active_selection_id
+        selection_id = window.selection_controller.active_selection_id
         selection_fixed = slice_fixed_snapshot(
             axis_source, lambda: window.axis_crop_selectors.get(selection_id)
         )
@@ -568,7 +568,7 @@ def main():
             "先框选后旋转两者保持可用",
             panel.isVisible()
             and overlay.selection_panel.isVisible()
-            and window.crop_controller.enabled
+            and window.selection_controller.enabled
             and window.axis_crop_selector is not None,
         )
         drag_slice_rotation(
@@ -589,55 +589,64 @@ def main():
             "先旋转后框选两者保持可用",
             panel.isVisible()
             and overlay.selection_panel.isVisible()
-            and window.crop_controller.enabled
-            and window.crop_controller.active_selection_id == selection_id,
+            and window.selection_controller.enabled
+            and window.selection_controller.active_selection_id == selection_id,
         )
         capture_composite("rotation-first-selection-second.png")
 
-        for operation, button, angle in (
-            ("crop", window.btn_tb_crop, 24.0),
-            ("erase", window.btn_tb_erase, -12.0),
-        ):
+        # 裁剪与置空已合并：工具条只有「裁剪」开关，浮窗底部并排两个按钮。
+        overlay.close_rotation_panel(commit=False)
+        if overlay.selection_button.isChecked():
+            overlay.selection_button.click()
+        window.btn_tb_crop.click()
+        wait_for(lambda: window.crop_controller.popup.isVisible(), "裁剪范围浮窗")
+        record(
+            "裁剪工具只有一个开关，浮窗固定裁剪范围并含裁剪/置空",
+            window.btn_tb_crop.isChecked()
+            and not overlay.selection_button.isChecked()
+            and window.crop_controller.enabled
+            and not window.selection_controller.enabled
+            and window.crop_controller.popup.title_label.text() == "裁剪范围"
+            and window.crop_controller.popup.crop_button.text() == "裁剪"
+            and window.crop_controller.popup.erase_button.text() == "置空"
+            and not hasattr(window.crop_controller.popup, "remove_button")
+            and not hasattr(window, "btn_tb_erase"),
+            f"crop={window.btn_tb_crop.isChecked()}, "
+            f"selection={overlay.selection_button.isChecked()}",
+        )
+        for angle, order in ((24.0, "tool-first"), (-12.0, "rotation-first")):
             overlay.close_rotation_panel(commit=False)
-            if not button.isChecked():
-                button.click()
-            wait_for(lambda: window.crop_controller.popup.isVisible(), f"{operation} 范围浮窗")
-            overlay.rotation_button.click()
+            if not window.btn_tb_crop.isChecked():
+                window.btn_tb_crop.click()
+            wait_for(lambda: window.crop_controller.popup.isVisible(), "裁剪范围浮窗")
+            if order == "tool-first":
+                overlay.rotation_button.click()
+            else:
+                window.btn_tb_crop.click()
+                overlay.rotation_button.click()
+                window.btn_tb_crop.click()
+                wait_for(lambda: window.crop_controller.popup.isVisible(), "旋转先开裁剪浮窗")
             record(
-                f"先{operation}后旋转浮窗与选框共存",
+                f"裁剪工具（{order}）与旋转浮窗共存",
                 panel.isVisible()
                 and window.crop_controller.popup.isVisible()
-                and window.crop_controller.operation == operation
                 and window.axis_crop_selector is not None,
             )
             operation_fixed = slice_fixed_snapshot(
-                axis_source, lambda: window.axis_crop_selectors.get(selection_id)
+                axis_source, lambda: window.axis_crop_selectors.get(0)
             )
-            commit_angle(angle, f"{operation} 共存精确旋转")
+            commit_angle(angle, f"裁剪共存（{order}）精确旋转")
             record(
-                f"{operation} 旋转后范围浮窗和选框几何保持",
+                f"裁剪浮窗与无编号选框几何在旋转后保持（{order}）",
                 panel.isVisible()
                 and window.crop_controller.popup.isVisible()
                 and slice_fixed_snapshot(
-                    axis_source, lambda: window.axis_crop_selectors.get(selection_id)
+                    axis_source, lambda: window.axis_crop_selectors.get(0)
                 ) == operation_fixed,
             )
-            capture_composite(f"rotation-{operation}-tool-first.png")
-
-            overlay.close_rotation_panel(commit=False)
-            button.click()
-            overlay.rotation_button.click()
-            button.click()
-            wait_for(lambda: window.crop_controller.popup.isVisible(), f"旋转先开 {operation} 浮窗")
-            record(
-                f"先旋转后{operation}浮窗与选框共存",
-                panel.isVisible()
-                and window.crop_controller.popup.isVisible()
-                and window.crop_controller.operation == operation
-                and window.axis_crop_selector is not None,
-            )
-            capture_composite(f"rotation-{operation}-rotation-first.png")
-            button.click()
+            capture_composite(f"rotation-crop-{order}.png")
+        window.btn_tb_crop.click()
+        overlay.selection_button.click()
 
         overlay.selection_button.click()
         if not panel.isVisible():
@@ -804,12 +813,13 @@ def main():
         )
         window.btn_tb_crop.click()
         wait_for(lambda: bool(window._crop_box_widgets), "三维裁剪盒")
-        crop_box_id = window.crop_controller.active_selection_id
+        # 裁剪草稿固定用键 0（无编号）；框选编号从 1 起。
+        crop_box_id = window._active_box_key()
         if not panel.isVisible():
             overlay.rotation_button.click()
         record(
             "三维裁剪盒与旋转浮窗共存",
-            crop_box_id in window._crop_box_widgets
+            crop_box_id == 0 and crop_box_id in window._crop_box_widgets
             and window.crop_controller.popup.isVisible()
             and panel.isVisible(),
         )

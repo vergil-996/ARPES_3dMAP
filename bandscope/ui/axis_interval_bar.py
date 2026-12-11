@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PyQt5.QtCore import (
     QEasingCurve,
+    QEvent,
     QPoint,
     QPointF,
     QRectF,
@@ -14,7 +15,7 @@ from PyQt5.QtCore import (
     pyqtProperty,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt5.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QApplication,
     QDoubleSpinBox,
@@ -52,7 +53,14 @@ class CoordinatePopup(QFrame):
     submitted = pyqtSignal(float)
     cancelled = pyqtSignal()
 
+    #: 离开滑条 / 浮窗后多久收起（毫秒）：要够把光标从手柄移进浮窗。
+    HIDE_DELAY_MS = 400
+    #: 光标离浮窗多近算「正在移向它」（像素）：盖住滑条与浮窗之间的空档。
+    BRIDGE = 24
+
     def __init__(self, parent=None):
+        # 挂在滑条名下（被宿主拥有）：Windows 上被拥有的窗口永远压在宿主之上，
+        # 浮窗不会在用户把光标移向它的途中被宿主或别的窗口盖住。
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
         self.setObjectName("axis_coordinate_popup")
         self.setStyleSheet(
@@ -74,16 +82,22 @@ class CoordinatePopup(QFrame):
         layout.addWidget(self.value_edit)
         self.value_edit.editingFinished.connect(self._submit)
         self.value_edit.cancelled.connect(self._cancel)
+        #: 用户真的在用浮窗（点进去 / 敲了键）：到点也不能自己收起。
+        self._interacting = False
+        for watched in (self, self.value_edit, self.value_edit.lineEdit()):
+            if watched is not None:
+                watched.installEventFilter(self)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(240)
-        self._hide_timer.timeout.connect(self.hide)
+        self._hide_timer.setInterval(self.HIDE_DELAY_MS)
+        self._hide_timer.timeout.connect(self._hide_if_idle)
 
     def present(self, slider, endpoint, global_center):
         space = slider._space
         interval = slider._interval
         if space is None or interval is None:
             return
+        self._interacting = False
         center = endpoint == "center"
         value = interval.center if center else (
             interval.low if endpoint == "low" else interval.up
@@ -121,6 +135,17 @@ class CoordinatePopup(QFrame):
         role = "中心" if center else ("下限" if endpoint == "low" else "上限")
         self.value_edit.setAccessibleName(f"{space.display_label} {role}")
         self.adjustSize()
+        self.reposition(global_center)
+        self._hide_timer.stop()
+        if layer_blocked(slider.window()):
+            # 别的顶层窗口在前：坐标浮窗不能压在它上面。
+            self.hide()
+            return
+        self.show()
+        self.raise_()
+
+    def reposition(self, global_center):
+        """按锚点挪位置；不碰输入框里的内容（用户可能正在输入）。"""
         anchor = QPoint(global_center) - QPoint(self.width() // 2, self.height() + 12)
         screen = QApplication.screenAt(global_center) or QApplication.primaryScreen()
         if screen is not None:
@@ -130,16 +155,44 @@ class CoordinatePopup(QFrame):
             if anchor.y() < available.top() + 4:
                 anchor.setY(global_center.y() + 24)
         self.move(anchor)
-        self._hide_timer.stop()
-        if layer_blocked(slider.window()):
-            # 别的顶层窗口在前：坐标浮窗不能压在它上面。
-            self.hide()
-            return
-        self.show()
-        self.raise_()
 
     def schedule_hide(self):
         self._hide_timer.start()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.MouseButtonPress, QEvent.KeyPress):
+            # 用户真的在用浮窗（点进去 / 敲了键）。
+            self._interacting = True
+        return super().eventFilter(watched, event)
+
+    def hideEvent(self, event):
+        self._interacting = False
+        super().hideEvent(event)
+
+    def _hide_if_idle(self):
+        """到点才收起：光标还在浮窗里（或正移向它）、或用户正在输入时不能收。
+
+        浮窗在用户眼皮底下消失的话，下一次点击就落到下面的视图上。被留着时下一拍
+        再问一次，光标停在浮窗边上不会无限期留着。
+        """
+        if self._holds_the_popup():
+            self._hide_timer.start()
+            return
+        self.hide()
+
+    def _holds_the_popup(self) -> bool:
+        """用户正在用浮窗，或光标在浮窗里 / 紧挨着它。"""
+        if self._interacting or self.underMouse():
+            return True
+        bridge = self.BRIDGE
+        return self.geometry().adjusted(-bridge, -bridge, bridge, bridge).contains(
+            self._cursor_pos()
+        )
+
+    @staticmethod
+    def _cursor_pos():
+        """当前光标的全局位置；测试可换成固定答案。"""
+        return QCursor.pos()
 
     def enterEvent(self, event):
         self._hide_timer.stop()
@@ -276,7 +329,7 @@ class DualRangeSlider(QWidget):
         self.lock_badge = LockBadge(self)
         self.lock_badge.clicked.connect(lambda: self.lockRequested.emit(False))
         self.lock_badge.hide()
-        self.coordinate_popup = CoordinatePopup()
+        self.coordinate_popup = CoordinatePopup(self)
         self.coordinate_popup.submitted.connect(self._commit_popup)
         self._popup_endpoint = "low"
 
@@ -443,10 +496,24 @@ class DualRangeSlider(QWidget):
             self.coordinate_popup.schedule_hide()
         super().leaveEvent(event)
 
-    def resizeEvent(self, event):
+    def changeEvent(self, event):
+        if event.type() == QEvent.EnabledChange and not self.isEnabled():
+            # 浮窗挂在滑条名下：滑条禁用时它也跟着禁用，禁用窗口不接收点击——
+            # 留着只会让点击穿到下面的视图上。
+            self.coordinate_popup.hide()
+        super().changeEvent(event)
+
+    def hideEvent(self, event):
         self.coordinate_popup.hide()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_lock_badge()
+        popup = self.coordinate_popup
+        if popup.isVisible() and self._interval is not None:
+            # 布局变了：浮窗跟着手柄挪位置，不在用户眼皮底下消失。
+            popup.reposition(self._popup_anchor(self._popup_endpoint))
 
     def _position_lock_badge(self):
         if self._interval is None:
@@ -462,12 +529,15 @@ class DualRangeSlider(QWidget):
             self.coordinate_popup.schedule_hide()
             return
         self._popup_endpoint = endpoint
+        self.coordinate_popup.present(self, endpoint, self._popup_anchor(endpoint))
+
+    def _popup_anchor(self, endpoint):
+        """浮窗锚点：目标手柄正上方（全局坐标）。"""
         if endpoint == "center":
             x = self.center_handle_center().x()
         else:
             x = self.handle_center("low" if self._interval.locked else endpoint)
-        global_center = self.mapToGlobal(QPoint(int(x), 4))
-        self.coordinate_popup.present(self, endpoint, global_center)
+        return self.mapToGlobal(QPoint(int(x), 4))
 
     def _commit_popup(self, value):
         if self._popup_endpoint == "center":

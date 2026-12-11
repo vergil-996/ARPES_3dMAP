@@ -87,7 +87,10 @@ def main():
 
     def add_second_page():
         """用薄 E 层的裁剪生成第二个结果页，翻页才有可观察的差异。"""
-        selection = window.crop_controller.selection
+        # 新契约：activate() 只恢复草稿，草稿由工具开启时的 ensure_draft() 补建。
+        window.btn_tb_crop.setChecked(True)
+        selection = window.crop_controller.ensure_draft()
+        assert selection is not None, "裁剪工具开启后没有草稿"
         bounds = list(selection.bounds)
         bounds[4] = bounds[5] = (bounds[4] + bounds[5]) / 2.0
         window.crop_controller.set_selection(replace(selection, bounds=tuple(bounds)))

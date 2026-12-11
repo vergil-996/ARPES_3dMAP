@@ -166,7 +166,7 @@ def status_text(record) -> str:
 class PluginManagerPanel(QWidget):
     """可嵌入设置窗口的插件管理面板。"""
 
-    def __init__(self, window, session, *, catalog_client=None):
+    def __init__(self, window, session, *, catalog_client=None, catalog_client_provider=None):
         # 宿主只用于提示；不是 QWidget 时（测试桩）退化成无父控件。
         super().__init__(window if isinstance(window, QWidget) else None)
         self._host_window = window
@@ -185,7 +185,12 @@ class PluginManagerPanel(QWidget):
             f" border: none; padding: 6px; }}"
         )
         # 官方目录：后台线程取，主线程更新界面；外层容器关闭时取消。
-        self.catalog_client = catalog_client or CatalogClient()
+        self.catalog_client = catalog_client
+        self._catalog_client_provider = (
+            catalog_client_provider if callable(catalog_client_provider) else None
+        )
+        if self.catalog_client is None:
+            self.catalog_client = self._resolve_catalog_client() or CatalogClient()
         self._closing = False
         self._catalog = None
         self._catalog_source = ""
@@ -198,9 +203,20 @@ class PluginManagerPanel(QWidget):
         self._catalog_thread = None
         self._download_thread = None
         self._download_dir = None
+        self._download_client = None
         self._build_ui()
         self.refresh()
         self._load_cached_catalog()
+
+    def _resolve_catalog_client(self):
+        """按当前更新源取目录客户端；provider 不可用时退回已持有的客户端。"""
+        provider = self._catalog_client_provider
+        if provider is None:
+            return self.catalog_client
+        try:
+            return provider() or self.catalog_client
+        except Exception:
+            return self.catalog_client
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -887,7 +903,7 @@ class PluginManagerPanel(QWidget):
         self._catalog_error = ""
         self.btn_catalog_refresh.setEnabled(False)
         self.catalog_status.setText("正在获取官方目录…")
-        thread = _CatalogFetchThread(self.catalog_client, self)
+        thread = _CatalogFetchThread(self._resolve_catalog_client(), self)
         thread.completed.connect(self._on_catalog_fetched)
         thread.failed.connect(self._on_catalog_failed)
         thread.finished.connect(self._on_catalog_thread_finished)
@@ -984,11 +1000,19 @@ class PluginManagerPanel(QWidget):
         self._update_catalog_status()
         self._update_catalog_buttons()
 
+    def _catalog_source_label(self) -> str:
+        """当前目录来源的展示名；替身客户端没有这个属性时留空。"""
+        return str(getattr(self._resolve_catalog_client(), "source_label", "") or "")
+
     def _update_catalog_status(self):
+        label = self._catalog_source_label()
+        source_text = f"；来源 {label}" if label else ""
         if self._catalog is None:
             text = "尚未获取官方目录。"
             if self._catalog_error:
                 text = f"无法获取官方目录：{self._catalog_error}"
+                if label == "MatElab":
+                    text += "（如未登录 MatElab，请到「设置 → 应用管理 → 更新设置」设置账号）"
             self.catalog_status.setText(text)
             return
         if self._catalog_source == CATALOG_SOURCE_NETWORK:
@@ -996,7 +1020,7 @@ class PluginManagerPanel(QWidget):
         else:
             prefix = "离线：显示上次验证通过的缓存"
         stamp = f"（{self._catalog_verified_at}）" if self._catalog_verified_at else ""
-        text = f"{prefix}{stamp}；目标宿主 {self._catalog.host_version}。"
+        text = f"{prefix}{stamp}；目标宿主 {self._catalog.host_version}{source_text}。"
         if self._catalog_error:
             text += f" {self._catalog_error}"
         self.catalog_status.setText(text)
@@ -1093,9 +1117,9 @@ class PluginManagerPanel(QWidget):
             self._download_dir = Path(tempfile.mkdtemp(prefix="bandscope-plugin-"))
         self.btn_catalog_install.setEnabled(False)
         self.catalog_status.setText(f"正在下载 {entry.package.name}…")
-        thread = _PackageDownloadThread(
-            self.catalog_client, entry, self._download_dir, self
-        )
+        client = self._resolve_catalog_client()
+        self._download_client = client
+        thread = _PackageDownloadThread(client, entry, self._download_dir, self)
         thread.progress_changed.connect(self._on_download_progress)
         thread.completed.connect(self._on_download_completed)
         thread.failed.connect(self._on_download_failed)
@@ -1117,7 +1141,8 @@ class PluginManagerPanel(QWidget):
         if not self._worker_is_current("_download_thread"):
             return
         entry = package.entry
-        source = self.catalog_client.install_source(entry, verified=package.verified)
+        client = self._download_client or self.catalog_client
+        source = client.install_source(entry, verified=package.verified)
         try:
             installed = self.manager.install(package.path, source=source)
         except PluginArchiveError as exc:
@@ -1155,6 +1180,40 @@ class PluginManagerPanel(QWidget):
         if thread is self._download_thread:
             self._download_thread = None
             self._update_catalog_buttons()
+
+    def on_source_changed(self):
+        """更新源已改变：摘掉在途线程，丢弃旧源结果，回到缓存并按需重取。"""
+        self._detach_workers()
+        self._catalog_requested = False
+        self._catalog_error = ""
+        self._catalog = None
+        self._catalog_source = ""
+        self._catalog_verified_at = ""
+        self._load_cached_catalog()
+        self.btn_catalog_refresh.setEnabled(True)
+        if self.tabs.currentIndex() == self._catalog_tab_index:
+            self._catalog_requested = True
+            self._start_catalog_fetch()
+
+    def _detach_workers(self):
+        """摘下在途的取目录与下载线程：结果信号已断开，旧源迟到的结果不会落地。"""
+        catalog_thread = self._catalog_thread
+        download_thread = self._download_thread
+        self._catalog_thread = None
+        self._download_thread = None
+        self._download_client = None
+        download_dir = self._download_dir
+        self._download_dir = None
+        if (
+            download_thread is not None
+            and download_thread in _RETIRED_WORKERS
+            and download_dir is not None
+        ):
+            _RETIRED_DOWNLOAD_DIRS[download_thread] = download_dir
+        if catalog_thread is not None:
+            self._stop_worker(catalog_thread, 0)
+        if download_thread is not None:
+            self._stop_worker(download_thread, 0)
 
     # ------------------------------------------------------------------ 生命周期
     @staticmethod

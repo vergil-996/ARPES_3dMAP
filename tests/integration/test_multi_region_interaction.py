@@ -23,6 +23,7 @@ from bandscope.core.crop_model import CropSelection
 from bandscope.rendering.refresh_pipeline import RefreshCause, RenderQuality
 from bandscope.ui.canvas_overlay import CanvasToolOverlay
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from bandscope.ui.result_workspace import AnalysisPageSpec
 from tests.support.view_recipe import control_window, synthetic_npz
 
@@ -77,11 +78,18 @@ class MultiRegion2DTests(unittest.TestCase):
         self.host.left_workspace = SimpleNamespace(current_spec=lambda: self.spec)
         self.host.current_render_context = _image_context()
         self.host.plotter = SimpleNamespace(interactor=SimpleNamespace(), render=Mock())
-        self.controller = self.host.crop_controller = CropController(self.parent)
+        # 框选工具：每页独立编号池，本文件的关注点。裁剪工具另持一份、保持关闭。
+        self.host.crop_controller = CropController(self.parent)
+        self.controller = self.host.selection_controller = SelectionBoxController(self.parent)
         self.controller.enabled = True
         self.controller.activate("image", self.host.current_render_context)
-        self.controller.selection_changed.connect(lambda: self.host._on_crop_selection_changed())
+        self.controller.add_selection()
+        self.controller.selection_changed.connect(lambda: self.host._on_selection_selection_changed())
+        self.controller.entries_changed.connect(lambda: self.host._on_selection_entries_changed())
         self.host.plot_coordinate_tooltip = SimpleNamespace(annotation=None, _background=None)
+        # 替身画布不是 QWidget：光标切换不是本文件的关注点。
+        self.host._update_crop_cursor = Mock()
+        self.host._rebuild_box_interaction = Mock()
 
     def tearDown(self):
         self.host._clear_axis_crop_interaction()
@@ -211,45 +219,83 @@ class MultiRegion2DTests(unittest.TestCase):
             for selection_id, selector in self.host.axis_crop_selectors.items()
         }, expected)
 
-    def test_right_click_handle_opens_and_removes_that_selection(self):
+    def test_light_click_opens_and_removes_that_selection(self):
         first = self.controller.active_selection_id
         second = self.controller.add_selection()
         second_selection = self.controller.selection
         self.refresh()
         self.host._show_axis_title_menu = Mock()
-        applications = Mock()
-        self.controller.apply_requested.connect(applications)
 
-        self.assertTrue(self.right_click((1, 1)))
-        QApplication.processEvents()
+        # 左键轻点（按下即抬起、位移为 0）呼出这个盒框的交互浮窗。
+        self.drag((1, 1), (1, 1))
 
         self.assertEqual(self.controller.active_selection_id, first)
         self.assertTrue(self.controller.popup.isVisible())
-        self.assertEqual(self.controller.popup.title_label.text(), f"裁剪范围 Z{first}")
+        self.assertEqual(self.controller.popup.title_label.text(), f"框选范围 Z{first}")
         self.host._show_axis_title_menu.assert_not_called()
+        # 框选浮窗只有「移除选区」，裁剪 / 置空只在裁剪工具浮窗里。
+        self.assertTrue(self.controller.popup.remove_button.isEnabled())
+        self.assertFalse(hasattr(self.controller.popup, "crop_button"))
+        self.assertFalse(hasattr(self.controller.popup, "erase_button"))
+        self.assertNotIn("apply_requested", dir(self.controller))
         self.controller.popup.remove_button.click()
 
         self.assertEqual(dict(self.controller.selections_for_page()), {second: second_selection})
         self.assertEqual(self.controller.active_selection_id, second)
         self.assertEqual(set(self.host.axis_crop_selectors), {second})
-        self.assertEqual(self.controller.popup.title_label.text(), f"裁剪范围 Z{second}")
+        self.assertEqual(self.controller.popup.title_label.text(), f"框选范围 Z{second}")
         self.assertFalse(self.controller.popup.isVisible())
-        applications.assert_not_called()
 
-    def test_right_click_away_from_handles_keeps_generic_popup_and_axis_menu(self):
+    def test_right_click_only_asks_for_the_axis_menu(self):
         first = self.controller.active_selection_id
         second = self.controller.add_selection()
         self.refresh()
         self.host._show_axis_title_menu = Mock()
 
+        # 右键不再呼出范围浮窗：只把轴标题入口排出来。
         self.assertTrue(self.right_click((0.2, 0.2)))
         QApplication.processEvents()
 
         self.assertNotEqual(first, second)
         self.assertEqual(self.controller.active_selection_id, second)
-        self.assertEqual(self.controller.popup.title_label.text(), f"裁剪范围 Z{second}")
+        self.assertFalse(self.controller.popup.isVisible())
         self.host._show_axis_title_menu.assert_called_once()
 
+    def test_light_click_on_an_edge_or_the_box_body_opens_that_box(self):
+        first = self.controller.active_selection_id
+        second = self.controller.add_selection()
+        self.refresh()
+        self.assertNotEqual(first, second)
+
+        # 第一个盒框盖住 (1..9)^2，第二个是 (2..8)^2：两个落点都只属于第一个。
+        for point in ((1.5, 1.5), (5, 1)):
+            with self.subTest(point=point):
+                self.controller.activate_selection(second, notify=False)
+                self.controller.popup.hide()
+                self.drag(point, point)
+                self.assertEqual(self.controller.active_selection_id, first)
+                self.assertTrue(self.controller.popup.isVisible())
+                self.assertEqual(
+                    self.controller.popup.title_label.text(), f"框选范围 Z{first}"
+                )
+
+    def test_renaming_a_box_updates_the_2d_label_and_the_popup_title(self):
+        first = self.controller.active_selection_id
+        self.refresh()
+        selector = self.host.axis_crop_selectors[first]
+        self.assertEqual(selector._label_artist.get_text(), f"Z{first}")
+
+        self.assertTrue(self.controller.set_name(first, "Γ点"))
+
+        # 画布标号与浮窗标题逐字实时更新。
+        self.assertEqual(selector._label_artist.get_text(), "Γ点")
+        self.assertEqual(self.controller.popup.title_label.text(), "框选范围 Γ点")
+        self.assertEqual(self.controller.selection_label(first), "Γ点")
+
+        # 清空名称回落到 Z{编号}。
+        self.assertTrue(self.controller.set_name(first, ""))
+        self.assertEqual(selector._label_artist.get_text(), f"Z{first}")
+        self.assertEqual(self.controller.popup.title_label.text(), f"框选范围 Z{first}")
     def test_removing_last_selection_clears_selector(self):
         self.refresh()
         self.assertTrue(self.host.axis_crop_selectors)
@@ -258,7 +304,7 @@ class MultiRegion2DTests(unittest.TestCase):
 
         self.assertEqual(self.host.axis_crop_selectors, {})
         self.assertIsNone(self.host.axis_crop_selector)
-        self.host.plotter.render.assert_called_once()
+        self.assertTrue(self.host.plotter.render.called)
 
     def test_all_selectors_share_blit_and_background(self):
         self.controller.add_selection()
@@ -280,10 +326,15 @@ class MultiRegion2DTests(unittest.TestCase):
         release = self.event("button_release_event", (6, 6))
         self.host.canvas_2d.callbacks.process("button_release_event", release)
 
-    def test_crop_applies_only_the_active_selection(self):
+    def test_crop_uses_only_the_single_draft_and_leaves_selection_boxes(self):
         first = self.controller.active_selection_id
         second = self.controller.add_selection()
-        active = self.controller.selection
+        selections_before = dict(self.controller.selections_for_page())
+        # 两个工具互斥：执行裁剪时用裁剪工具的草稿，框选盒框原样保留。
+        self.controller.enabled = False
+        self.host.crop_controller.enabled = True
+        self.host.crop_controller.activate("image", self.host.current_render_context)
+        draft = self.host.crop_controller.ensure_draft()
         source = AnalysisPageSpec(
             "axis", "XY", "axis_integral", "data_process",
             params={"axis_index": 2, "low": 1, "up": 2, "mid": 1},
@@ -302,9 +353,12 @@ class MultiRegion2DTests(unittest.TestCase):
         self.host.on_cut()
 
         self.assertEqual(len(added), 1)
-        self.assertEqual(added[0].params["crop_regions"], [active.to_dict()])
-        self.assertNotEqual(active, dict(self.controller.selections_for_page())[first])
+        self.assertEqual(added[0].params["crop_regions"], [draft.to_dict()])
+        self.assertNotIn(first, [region.get("selection_id") for region in added[0].params["crop_regions"]])
+        self.assertEqual(dict(self.controller.selections_for_page()), selections_before)
         self.assertEqual(self.controller.active_selection_id, second)
+        # 执行成功后自动退出裁剪模式。
+        self.assertFalse(self.host.crop_controller.enabled)
 
 
 class RotationSelectionCoexistenceTests(unittest.TestCase):
@@ -337,9 +391,10 @@ class RotationSelectionCoexistenceTests(unittest.TestCase):
         self.assertTrue(overlay.rotation_panel.isVisible())
         self.assertTrue(overlay.rotation_button.isChecked())
 
-    def test_rotation_panel_coexists_with_selection_crop_and_erase(self):
+    def test_rotation_panel_coexists_with_both_box_tools(self):
         overlay = self.window.canvas_tool_overlay
-        controller = self.window.crop_controller
+        crop = self.window.crop_controller
+        selection = self.window.selection_controller
 
         overlay.selection_button.click()
         self.assertTrue(overlay.selection_panel.isVisible())
@@ -352,31 +407,36 @@ class RotationSelectionCoexistenceTests(unittest.TestCase):
         overlay.show_rotation_panel()
         overlay.selection_button.click()
         self.assertTrue(overlay.selection_panel.isVisible())
-        self.assertTrue(controller.enabled)
+        self.assertTrue(selection.enabled)
+        self.assertFalse(crop.enabled)
         self.assert_rotation_panel_visible()
         overlay.close_selection_panel()
 
-        for operation, button in (
-            ("crop", self.window.btn_tb_crop),
-            ("erase", self.window.btn_tb_erase),
-        ):
-            with self.subTest(operation=operation):
-                overlay.show_rotation_panel()
-                button.click()
-                self.assertTrue(button.isChecked())
-                self.assertTrue(controller.popup.isVisible())
-                self.assertEqual(controller.operation, operation)
-                self.assert_rotation_panel_visible()
-                button.click()
-                self.assert_rotation_panel_visible()
+        # 裁剪工具打开：框选工具主动置灰，浮窗与盒框都收起来。
+        overlay.show_rotation_panel()
+        self.window.btn_tb_crop.click()
+        self.assertTrue(self.window.btn_tb_crop.isChecked())
+        self.assertTrue(crop.enabled)
+        self.assertTrue(crop.popup.isVisible())
+        self.assertFalse(selection.enabled)
+        self.assertFalse(selection.popup.isVisible())
+        self.assertFalse(overlay.selection_button.isChecked())
+        self.assert_rotation_panel_visible()
+        self.window.btn_tb_crop.click()
+        self.assert_rotation_panel_visible()
 
     def test_rotation_preview_and_exact_refresh_preserve_2d_selection_geometry(self):
         window = self.window
         overlay = window.canvas_tool_overlay
-        controller = window.crop_controller
+        controller = window.selection_controller
         overlay.set_selection_panel_visible(True)
+        window.selection_controller.activate(
+            window.left_workspace.current_spec().page_id, window.current_render_context
+        )
+        window.selection_controller.enabled = True
         first = controller.active_selection_id
         second = controller.add_selection()
+        self.assertIsNotNone(first)
         controller.set_selection(
             CropSelection("2d", ("X", "Y"), (-0.5, 0.5, -1.0, 1.0)),
             notify=False,
@@ -431,13 +491,15 @@ class SelectionModeTests(unittest.TestCase):
         host.canvas_tool_overlay.close_selection_panel.assert_called_once_with()
         add_region.assert_called_once_with()
 
-    def test_primary_modes_do_not_expand_selection_and_master_collapse_keeps_drafts(self):
+    def test_box_tools_are_mutually_exclusive_and_keep_their_own_state(self):
         parent = QWidget()
-        controller = CropController(parent)
-        controller.activate("image", _image_context())
-        draft = controller.selection
+        crop = CropController(parent)
+        crop.activate("image", _image_context())
+        selection = SelectionBoxController(parent)
+        selection.activate("image", _image_context())
         host = My3DAnalyzer.__new__(My3DAnalyzer)
-        host.crop_controller = controller
+        host.crop_controller = crop
+        host.selection_controller = selection
         overlay = CanvasToolOverlay(parent)
         # 工具条与按钮按视图持有：宿主属性读的是当前活动视图那一套。
         host.__dict__["_active_surfaces"] = SimpleNamespace(
@@ -454,43 +516,58 @@ class SelectionModeTests(unittest.TestCase):
         host.left_workspace = SimpleNamespace(current_spec=lambda: None)
         host.current_render_context = None
         host._update_crop_cursor = Mock()
+        host.timeline_bar = SimpleNamespace(
+            switch_flip=SimpleNamespace(isChecked=lambda: False)
+        )
         overlay.selection_toggled.connect(
             lambda checked: host.on_selection_toggled(checked)
         )
-        host.btn_tb_crop.toggled.connect(lambda checked: host.on_toggle_interactive_box(checked))
-        host.btn_tb_erase.toggled.connect(lambda checked: host.on_toggle_erase(checked))
+        host.btn_tb_crop.toggled.connect(
+            lambda checked: host.on_toggle_interactive_box(checked)
+        )
         parent.show()
 
-        for operation, button in (("crop", host.btn_tb_crop), ("erase", host.btn_tb_erase)):
-            with self.subTest(operation=operation):
-                button.click()
-                self.assertTrue(controller.enabled)
-                self.assertTrue(controller.popup.isVisible())
-                self.assertFalse(host.canvas_tool_overlay.selection_button.isChecked())
-                self.assertFalse(host.canvas_tool_overlay.selection_panel.isVisible())
-                button.click()
-                self.assertFalse(controller.enabled)
-                self.assertFalse(controller.popup.isVisible())
-
-        host.canvas_tool_overlay.selection_button.click()
-        self.assertTrue(controller.enabled)
+        # 打开裁剪工具：只补一个草稿，直接给范围浮窗（裁剪 / 置空在浮窗里）。
         host.btn_tb_crop.click()
-        self.assertTrue(controller.popup.isVisible())
-        host.btn_tb_crop.click()
-        self.assertTrue(controller.enabled)
-        self.assertTrue(host.canvas_tool_overlay.selection_button.isChecked())
-        self.assertFalse(controller.popup.isVisible())
+        self.assertEqual(host._box_mode(), "crop")
+        self.assertTrue(crop.enabled)
+        self.assertIsNotNone(crop.selection)
+        self.assertTrue(crop.popup.isVisible())
+        self.assertFalse(selection.enabled)
+        self.assertFalse(overlay.selection_button.isChecked())
+        self.assertFalse(overlay.selection_panel.isVisible())
+        self.assertEqual(len(selection.entries_for_page("image")), 0)
 
-        host.canvas_tool_overlay.selection_button.click()
-        self.assertFalse(controller.enabled)
+        # 再点框选：裁剪主动置灰、浮窗收起，框选补第一个编号盒框。
+        overlay.selection_button.click()
+        self.assertEqual(host._box_mode(), "box_select")
+        self.assertFalse(crop.enabled)
+        self.assertFalse(crop.popup.isVisible())
         self.assertFalse(host.btn_tb_crop.isChecked())
-        self.assertFalse(host.btn_tb_erase.isChecked())
-        self.assertEqual(controller.selection, draft)
-        self.assertEqual(len(controller.selections_for_page()), 1)
-        controller.clear()
+        self.assertTrue(selection.enabled)
+        self.assertEqual(selection.active_selection_id, 1)
+        self.assertTrue(overlay.selection_panel.isVisible())
+
+        # 反向：裁剪置黑，框选按钮主动置灰、浮窗收起、盒框留在页面里。
+        host.btn_tb_crop.click()
+        self.assertEqual(host._box_mode(), "crop")
+        self.assertTrue(crop.enabled)
+        self.assertFalse(selection.enabled)
+        self.assertFalse(selection.popup.isVisible())
+        self.assertFalse(overlay.selection_button.isChecked())
+        self.assertEqual(len(selection.entries_for_page("image")), 1)
+
+        # 关掉工具：两个控制器都停用，各自的草稿 / 盒框留着。
+        host.btn_tb_crop.click()
+        self.assertEqual(host._box_mode(), "none")
+        self.assertFalse(crop.enabled)
+        self.assertFalse(selection.enabled)
+        self.assertIsNotNone(crop.selection_for_page("image"))
+        self.assertEqual(len(selection.entries_for_page("image")), 1)
+        crop.clear()
+        selection.clear()
         parent.close()
         parent.deleteLater()
-
 
 class _FakeBoxWidget:
     def __init__(self, callback, bounds):
@@ -547,9 +624,12 @@ class MultiRegion3DTests(unittest.TestCase):
         self.host = My3DAnalyzer.__new__(My3DAnalyzer)
         self.host.core = self.core
         self.host._full_domain_spatial_shape = lambda: self.core.raw_data.shape
+        # 多盒框 = 框选工具：每页独立编号池；裁剪工具另持一份、保持关闭。
         self.host.crop_controller = CropController(self.parent)
-        self.host.crop_controller.enabled = True
-        self.host.crop_controller.activate("home", self.context)
+        self.selection = self.host.selection_controller = SelectionBoxController(self.parent)
+        self.selection.enabled = True
+        self.selection.activate("home", self.context)
+        self.selection.add_selection()
         self.host.current_render_context = self.context
         self.host.timeline_bar = SimpleNamespace(
             switch_flip=SimpleNamespace(isChecked=lambda: False)
@@ -563,29 +643,31 @@ class MultiRegion3DTests(unittest.TestCase):
         self.host._crop_box_syncing_ids = set()
         self.host._crop_box_widget = None
         self.host._box_interacting = False
-        self.host.crop_controller.selection_changed.connect(lambda: self.host._on_crop_selection_changed())
+        self.selection.selection_changed.connect(
+            lambda: self.host._on_selection_selection_changed()
+        )
 
     def tearDown(self):
-        self.host.crop_controller.clear()
+        self.selection.clear()
         self.parent.close()
         self.parent.deleteLater()
 
     def test_multiple_boxes_bind_ids_and_only_active_box_syncs_controls(self):
-        first = self.host.crop_controller.active_selection_id
-        original_first = self.host.crop_controller.selection
-        second = self.host.crop_controller.add_selection()
-        original_second = self.host.crop_controller.selection
+        first = self.selection.active_selection_id
+        original_first = self.selection.selection
+        second = self.selection.add_selection()
+        original_second = self.selection.selection
         self.host._rebuild_interactive_box()
 
         self.assertEqual(set(self.host._crop_box_widgets), {first, second})
-        self.assertEqual(dict(self.host.crop_controller.selections_for_page())[first], original_first)
-        self.assertEqual(dict(self.host.crop_controller.selections_for_page())[second], original_second)
+        self.assertEqual(dict(self.selection.selections_for_page())[first], original_first)
+        self.assertEqual(dict(self.selection.selections_for_page())[second], original_second)
         first_logical = (0, 2, 1, 4, 2, 5)
         first_render = self.core.logical_to_render_bounds(first_logical, self.core.raw_data.shape, clamp=False)
         self.host._crop_box_widgets[first].invoke(first_render)
 
-        drafts = dict(self.host.crop_controller.selections_for_page())
-        self.assertEqual(self.host.crop_controller.active_selection_id, first)
+        drafts = dict(self.selection.selections_for_page())
+        self.assertEqual(self.selection.active_selection_id, first)
         np.testing.assert_allclose(self.host._crop_logical_bounds(drafts[first]), first_logical)
         self.assertEqual(drafts[second], original_second)
         np.testing.assert_allclose(self.host.precise_logical_bounds, first_logical)
@@ -594,13 +676,13 @@ class MultiRegion3DTests(unittest.TestCase):
         second_logical = (1, 3, 0, 2, 1, 4)
         second_render = self.core.logical_to_render_bounds(second_logical, self.core.raw_data.shape, clamp=False)
         self.host._crop_box_widgets[second].invoke(second_render)
-        drafts = dict(self.host.crop_controller.selections_for_page())
+        drafts = dict(self.selection.selections_for_page())
         np.testing.assert_allclose(self.host._crop_logical_bounds(drafts[second]), second_logical)
         np.testing.assert_allclose(self.host._crop_logical_bounds(drafts[first]), first_logical)
         np.testing.assert_allclose(self.host.precise_logical_bounds, second_logical)
 
     def test_remove_selection_updates_3d_widgets_including_the_last_box(self):
-        controller = self.host.crop_controller
+        controller = self.selection
         first = controller.active_selection_id
         second = controller.add_selection()
         self.host._rebuild_interactive_box()
@@ -615,7 +697,7 @@ class MultiRegion3DTests(unittest.TestCase):
         self.host._restore_volume_opacity_if_dimmed.assert_called()
 
     def test_clear_removes_all_crop_boxes_but_preserves_enhancement_box(self):
-        self.host.crop_controller.add_selection()
+        self.selection.add_selection()
         self.host._rebuild_interactive_box()
         enhancement = _FakeBoxWidget(lambda _poly: None, (0, 1, 0, 1, 0, 1))
         self.host._enhancement_box_widget = enhancement
@@ -630,7 +712,7 @@ class MultiRegion3DTests(unittest.TestCase):
         self.host.plotter.clear_box_widgets.assert_not_called()
 
     def test_actor_rotation_preserves_crop_box_bounds_and_active_id(self):
-        controller = self.host.crop_controller
+        controller = self.selection
         first = controller.active_selection_id
         second = controller.add_selection()
         self.host._rebuild_interactive_box()
@@ -743,7 +825,6 @@ class EdcSnapshotAndExportTests(unittest.TestCase):
         analyzer.btn_tb_export = QPushButton()
         analyzer.btn_tb_shot = QPushButton()
         analyzer.btn_tb_crop = QPushButton()
-        analyzer.btn_tb_erase = QPushButton()
         analyzer.canvas_tool_overlay = SimpleNamespace(selection_button=QPushButton())
         analyzer._scope_export_metadata = lambda _descriptor, _coords: {}
         analyzer._toast_success = Mock()

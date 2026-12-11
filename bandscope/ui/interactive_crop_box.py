@@ -13,6 +13,10 @@ from matplotlib.widgets import RectangleSelector
 from bandscope.ui import theme
 
 
+#: 左键按下到抬起的最大位移（显示像素）：不超过它才算轻点，而不是拖动。
+CLICK_SLOP_PX = 4
+
+
 class CropBoxGestureCoordinator:
     def __init__(self):
         self._selectors = []
@@ -52,10 +56,14 @@ class CropBoxGestureCoordinator:
 
 
 class InteractiveCropBox(RectangleSelector):
-    def __init__(self, ax, onselect, bounds, on_activate=None, coordinator=None, label=None):
+    def __init__(self, ax, onselect, bounds, on_activate=None, coordinator=None, label=None,
+                 on_click=None):
         self._on_activate = on_activate
         self._gesture_coordinator = coordinator
         self._label_artist = None
+        #: 左键轻点（按下到抬起几乎没有位移）回调：呼出这个盒框的交互浮窗。
+        self._on_click = on_click
+        self._press_display = None
         super().__init__(
             ax, onselect, useblit=True, button=[1], interactive=True,
             drag_from_anywhere=True, ignore_event_outside=True, grab_range=10,
@@ -179,6 +187,7 @@ class InteractiveCropBox(RectangleSelector):
             if coordinator is not None:
                 coordinator.end_gesture(self)
             return False
+        self._press_display = (float(event.x), float(event.y))
         if self._on_activate is not None:
             self._on_activate()
         return super().press(event)
@@ -196,8 +205,19 @@ class InteractiveCropBox(RectangleSelector):
         try:
             return super().release(event)
         finally:
+            press = self._press_display
+            self._press_display = None
+            if press is not None and self._on_click is not None and self._is_light_click(press, event):
+                self._on_click(event)
             if coordinator is not None:
                 coordinator.end_gesture(self)
+
+    def _is_light_click(self, press, event):
+        """按下到抬起几乎没有位移：这是一次轻点，拖动盒框不算。"""
+        x, y = getattr(event, "x", None), getattr(event, "y", None)
+        if x is None or y is None:
+            return False
+        return float(np.hypot(float(x) - press[0], float(y) - press[1])) <= CLICK_SLOP_PX
 
     def ignore(self, event):
         ignored = super().ignore(event)

@@ -58,8 +58,10 @@ from bandscope.ui.camera_view_controls import (
     vectors_from_pose,
 )
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from bandscope.ui.day_night_switch import DayNightSwitch
 from bandscope.app.crop_integration import (
+    CROP_BOX_KEY,
     CropInteractionMixin,
     active_page_cmap,
     capture_pending_transition_display,
@@ -185,6 +187,53 @@ class QuickCloseMessageBox(QMessageBox):
             self.reject()
             return True
         return super().eventFilter(watched, event)
+
+
+def _cjk_font_file():
+    """系统里能画中文 / 希腊字母的 TrueType 字体；都找不到时返回 None（回退默认字体）。"""
+    fonts_dir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")
+    for name in ("msyh.ttc", "simhei.ttf", "msyhbd.ttc", "simsun.ttc"):
+        path = os.path.join(fonts_dir, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _world_to_display(renderer, point):
+    """世界坐标 -> 渲染窗口显示坐标（原点左下）。"""
+    renderer.SetWorldPoint(float(point[0]), float(point[1]), float(point[2]), 1.0)
+    renderer.WorldToDisplay()
+    return renderer.GetDisplayPoint()
+
+
+def _point_segment_distance(px, py, ax, ay, bx, by):
+    """显示平面上点到线段的距离。"""
+    dx, dy = bx - ax, by - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq <= 1e-12:
+        return float(np.hypot(px - ax, py - ay))
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_sq))
+    return float(np.hypot(px - (ax + t * dx), py - (ay + t * dy)))
+
+
+def _ray_aabb_entry(origin, direction, bounds):
+    """射线与轴对齐包围盒的进入参数 t（0~1 之间）；不相交返回 None。"""
+    t_min, t_max = 0.0, 1.0
+    for axis in range(3):
+        low, high = float(bounds[2 * axis]), float(bounds[2 * axis + 1])
+        o, d = float(origin[axis]), float(direction[axis])
+        if abs(d) < 1e-12:
+            if o < low or o > high:
+                return None
+            continue
+        t1, t2 = (low - o) / d, (high - o) / d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        t_min = max(t_min, t1)
+        t_max = min(t_max, t2)
+        if t_min > t_max:
+            return None
+    return t_min
 
 
 class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, ViewRecipeMixin, EnhancementInteractionMixin, EdcIntegrationMixin, CropInteractionMixin, SliceLocatorMixin, ViewSurfacesMixin, QWidget):
@@ -335,6 +384,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._init_slice_locator()
         theme.changed.connect(self._on_theme_changed)
         self.crop_controller = CropController(self)
+        self.selection_controller = SelectionBoxController(self)
         self.toast_manager = ToastManager(self)
         # 体渲染会话与相机观察者都挂在各自的渲染面上，由 _create_view_surfaces 负责。
         self.path_slice_controller = PathSliceController(self)
@@ -484,8 +534,14 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if event_type in (
             QEvent.KeyPress, QEvent.Enter, QEvent.MouseMove, QEvent.MouseButtonPress,
             QEvent.MouseButtonRelease, QEvent.ContextMenu,
-        ) and self._crop_event_filter(watched, event):
-            return True
+        ):
+            try:
+                if self._crop_event_filter(watched, event):
+                    return True
+            except Exception as exc:
+                # 应用级过滤器里的未捕获异常会被 PyQt5 转成 qFatal 中止进程：
+                # 工具交互失败只记一行，不能让整个程序退出。
+                print(f"Crop event filter failed: {type(exc).__name__}: {exc}")
         if event_type in (QEvent.WindowDeactivate, QEvent.FocusOut):
             # 失焦时结束标题拖动，避免松手事件永远收不到。
             if self._axis_title_dragging():
@@ -1051,9 +1107,6 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         crop_button = getattr(overlay, "crop_button", None)
         if crop_button is not None:
             crop_button.toggled.connect(self.on_toggle_interactive_box)
-        erase_button = getattr(overlay, "erase_button", None)
-        if erase_button is not None:
-            erase_button.toggled.connect(self.on_toggle_erase)
         export_button = getattr(overlay, "export_button", None)
         if export_button is not None:
             export_button.clicked.connect(self.export_current_result)
@@ -1114,17 +1167,26 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return
         interaction = getattr(surfaces, "interaction", None)
         overlay = getattr(surfaces, "canvas_tool_overlay", None)
-        controller = self.__dict__.get("crop_controller")
-        if interaction is not None and controller is not None:
-            interaction.crop_enabled = bool(controller.enabled)
-            interaction.crop_operation = str(controller.operation)
-            popup = getattr(controller, "popup", None)
-            if popup is not None:
-                visible = bool(popup.isVisible())
-                interaction.crop_popup_visible = visible
-                interaction.crop_popup_position = popup.pos() if visible else None
+        controllers = (
+            (self.__dict__.get("crop_controller"), "crop"),
+            (self.__dict__.get("selection_controller"), "selection"),
+        )
+        if interaction is not None:
+            interaction.active_box_mode = self._box_mode()
+            interaction.box_click_press = None
+            for controller, prefix in controllers:
+                popup = getattr(controller, "popup", None) if controller is not None else None
+                visible = bool(popup is not None and popup.isVisible())
+                setattr(interaction, f"{prefix}_popup_visible", visible)
+                setattr(interaction, f"{prefix}_popup_position", popup.pos() if visible else None)
                 if visible:
                     popup.hide()
+            # 失焦立即复位两个控制器：随后激活的新页面首帧渲染时，不能还带着旧视图的
+            # 裁剪 / 框选模式（否则会顺手给新页分配草稿盒）。
+            for controller, _prefix in controllers:
+                if controller is not None:
+                    controller.deactivate()
+            self.__dict__["_box_tools_blurred"] = True
         if overlay is None:
             return
         if interaction is not None:
@@ -1196,7 +1258,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         }
 
     def _on_view_focused(self, view_id):
-        """视图获得焦点：按这个视图记住的状态恢复裁剪模式、工具条与浮层。"""
+        """视图获得焦点：按这个视图记住的状态恢复工具模式、工具条与浮层。"""
         self.__dict__.pop("_blurred_image_state", None)
         self.__dict__.pop("_use_blurred_image_state", None)
         surfaces = self.view_surfaces(view_id) if hasattr(self, "view_surfaces") else None
@@ -1205,23 +1267,37 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         interaction = getattr(surfaces, "interaction", None)
         overlay = getattr(surfaces, "canvas_tool_overlay", None)
         bulk = bool(self.__dict__.get("_view_bulk_refresh"))
-        controller = self.__dict__.get("crop_controller")
-        if interaction is not None and controller is not None:
-            controller.operation = interaction.crop_operation
-            controller.enabled = interaction.crop_enabled
-            popup = getattr(controller, "popup", None)
-            if popup is not None and interaction.crop_popup_visible and not bulk:
-                try:
-                    position = interaction.crop_popup_position
-                    if position is not None:
-                        popup.show_at(position)
-                    else:
-                        anchor = getattr(overlay, "crop_button", None) or getattr(
-                            overlay, "erase_button", None
-                        )
-                        popup.show_near(anchor)
-                except Exception:
-                    pass
+        if interaction is not None:
+            interaction.box_click_press = None
+            if not self.__dict__.pop("_box_tools_blurred", False):
+                # 没经过失焦钩子（例如视图被直接关掉）：先复位，避免旧模式漏进新页面。
+                for name in ("crop_controller", "selection_controller"):
+                    controller = self.__dict__.get(name)
+                    if controller is not None:
+                        controller.deactivate()
+            mode = interaction.active_box_mode
+            try:
+                # 按这个视图记住的模式恢复工具；浮窗是否显示由下面的可见性决定。
+                self._set_canvas_box_mode(mode)
+            except Exception:
+                pass
+            if not bulk and mode in {"crop", "box_select"}:
+                is_crop = mode == "crop"
+                controller = self.__dict__.get(
+                    "crop_controller" if is_crop else "selection_controller"
+                )
+                popup = getattr(controller, "popup", None) if controller is not None else None
+                prefix = "crop" if is_crop else "selection"
+                if popup is not None and getattr(interaction, f"{prefix}_popup_visible", False):
+                    try:
+                        position = getattr(interaction, f"{prefix}_popup_position", None)
+                        anchor = getattr(overlay, "crop_button" if is_crop else "selection_button", None)
+                        if position is not None:
+                            popup.show_at(position, view_key=view_id)
+                        else:
+                            popup.show_near(anchor, view_key=view_id)
+                    except Exception:
+                        pass
         if overlay is not None:
             restore = getattr(overlay, "restore_state", None)
             if callable(restore) and interaction is not None:
@@ -2476,6 +2552,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def bind_all_events(self):
         self.crop_controller.apply_requested.connect(self.on_cut)
         self.crop_controller.selection_changed.connect(self._on_crop_selection_changed)
+        self.selection_controller.selection_changed.connect(self._on_selection_selection_changed)
+        self.selection_controller.entries_changed.connect(self._on_selection_entries_changed)
         self.timeline_bar.slider_time.valueChanged.connect(
             lambda value: self.on_time_slider_changed(value)
         )
@@ -3630,6 +3708,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             renderer.RemoveActor(actor)
 
     def _sync_crop_box_label(self, selection_id, bounds):
+        """三维盒框标号：裁剪草稿无标号；框选盒框用自定义名称或 Z{编号}。"""
+        if selection_id == CROP_BOX_KEY:
+            self._remove_crop_box_label(selection_id)
+            return
         renderer = self._crop_box_overlay_renderer()
         if renderer is None:
             return
@@ -3640,11 +3722,17 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             text_property = actor.GetTextProperty()
             text_property.SetFontSize(18)
             text_property.BoldOn()
+            font_file = _cjk_font_file()
+            font_family = getattr(vtk, "VTK_FONT_FILE", None)
+            if font_file and font_family is not None:
+                # 默认字体画不出中文 / 希腊字母：换成系统自带的 TrueType 字体。
+                text_property.SetFontFamily(font_family)
+                text_property.SetFontFile(font_file)
             color = theme.accent_qcolor()
             text_property.SetColor(color.redF(), color.greenF(), color.blueF())
             renderer.AddActor(actor)
             labels[selection_id] = actor
-        controller = self.__dict__.get("crop_controller")
+        controller = self.__dict__.get("selection_controller")
         selection_label = getattr(controller, "selection_label", None)
         label = selection_label(selection_id) if callable(selection_label) else f"Z{selection_id}"
         actor.SetInput(str(label))
@@ -3661,12 +3749,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if not self._can_show_interactive_box():
             return
 
-        controller = self.crop_controller
-        if hasattr(controller, "selections_for_page"):
-            selections = list(controller.selections_for_page())
-        else:
-            selections = [(0, controller.selection)] if controller.selection is not None else []
-        selections = [(selection_id, selection) for selection_id, selection in selections
+        selections = [(key, selection) for key, selection, _label in self._visible_box_entries()
                       if selection is not None and selection.view == "3d"]
         widgets = self._crop_box_widgets
         signatures = self._crop_box_signatures
@@ -3678,7 +3761,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             if selection_id not in wanted:
                 self._remove_crop_box_widget(selection_id)
 
-        active_id = getattr(controller, "active_selection_id", None)
+        active_id = self._active_box_key()
         for selection_id, selection in selections:
             bounds = (logical_bounds if logical_bounds is not None and selection_id == active_id
                       else self._crop_logical_bounds(selection))
@@ -3688,6 +3771,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             signature = tuple(round(float(value), 5) for value in box_bounds)
             box_widget = widgets.get(selection_id)
             if box_widget is not None and signature == signatures.get(selection_id):
+                # 几何没变也要刷新标号：改名后文字要立刻变。
+                self._sync_crop_box_label(selection_id, box_bounds)
                 continue
             syncing.add(selection_id)
             try:
@@ -3730,9 +3815,18 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _on_crop_box_callback(self, selection_id, poly):
         if selection_id in self._crop_box_syncing_ids:
             return
+        bounds = tuple(poly.bounds)
+        # 左键轻点刚由事件过滤器定过活动盒框：VTK 自己选中的手柄可能属于另一个盒框
+        # （嵌套盒框的手柄会重合），松手回调只同步几何，不再改活动盒框。
+        if time.monotonic() < self.__dict__.get("_box_click_settled_until", 0.0):
+            self._sync_crop_box_label(selection_id, bounds)
+            self._crop_box_signatures[selection_id] = tuple(
+                round(float(value), 5) for value in bounds
+            )
+            self._sync_slice_edits_from_render_bounds(bounds, selection_id=selection_id)
+            return
         if not self._activate_crop_selection(selection_id):
             return
-        bounds = tuple(poly.bounds)
         self._sync_crop_box_label(selection_id, bounds)
         self._crop_box_signatures[selection_id] = tuple(
             round(float(value), 5) for value in bounds
@@ -3756,9 +3850,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         widgets = self._crop_box_widgets
         legacy_widget = self._crop_box_widget
         if legacy_widget is not None and legacy_widget not in widgets.values():
-            controller = getattr(self, "crop_controller", None)
-            active_id = getattr(controller, "active_selection_id", 0)
-            widgets[active_id] = legacy_widget
+            widgets[self._active_box_key() or 0] = legacy_widget
         # 只摘这个视图自己的盒框：clear_box_widgets() 会连增强盒一起清掉。
         for selection_id in list(widgets):
             self._remove_crop_box_widget(selection_id)
@@ -3779,7 +3871,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         ):
             return None
         event_type = event.type()
-        if event_type == QEvent.MouseButtonPress:
+        if event_type == QEvent.MouseButtonRelease:
+            if event.button() != Qt.LeftButton:
+                return None
+        elif event_type == QEvent.MouseButtonPress:
             if event.button() != Qt.RightButton:
                 return None
         elif event_type == QEvent.ContextMenu:
@@ -3800,7 +3895,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         except (AttributeError, TypeError, ValueError):
             return None
 
-        closest = None
+        # 三级判定：手柄 -> 12 条棱边 -> 盒体射线；先命中哪一级就用哪一级。同一级里距离
+        # 最近的优先；距离相差不超过两个像素视为重合（嵌套盒框的中心手柄会重合），
+        # 这时取体积最小的盒框。
+        tie_px = 2.0 * pixel_ratio
+        handle_hits = []
+        edge_hits = []
+        body_hit = None
         widgets = getattr(self, "_crop_box_widgets", None) or {}
         for selection_id, widget in widgets.items():
             try:
@@ -3817,19 +3918,76 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                     renderer = getattr(self, "_crop_box_renderer", None) or getattr(plotter, "renderer", None)
                 if renderer is None:
                     continue
+                corners = [points.GetPoint(i) for i in range(min(8, points.GetNumberOfPoints()))]
+                if len(corners) < 8:
+                    continue
+                box_bounds = (
+                    min(c[0] for c in corners), max(c[0] for c in corners),
+                    min(c[1] for c in corners), max(c[1] for c in corners),
+                    min(c[2] for c in corners), max(c[2] for c in corners),
+                )
+                volume = (
+                    (box_bounds[1] - box_bounds[0])
+                    * (box_bounds[3] - box_bounds[2])
+                    * (box_bounds[5] - box_bounds[4])
+                )
                 for point_index in range(8, min(15, points.GetNumberOfPoints())):
                     point = points.GetPoint(point_index)
                     renderer.SetWorldPoint(float(point[0]), float(point[1]), float(point[2]), 1.0)
                     renderer.WorldToDisplay()
                     display = renderer.GetDisplayPoint()
                     distance = float(np.hypot(display[0] - cursor_x, display[1] - cursor_y))
-                    if distance <= self.CROP_BOX_HANDLE_GRAB_RADIUS * pixel_ratio and (
-                        closest is None or distance < closest[0]
-                    ):
-                        closest = (distance, selection_id)
+                    if distance <= self.CROP_BOX_HANDLE_GRAB_RADIUS * pixel_ratio:
+                        handle_hits.append((distance, volume, selection_id))
+                corners = [
+                    (x, y, z)
+                    for x in (box_bounds[0], box_bounds[1])
+                    for y in (box_bounds[2], box_bounds[3])
+                    for z in (box_bounds[4], box_bounds[5])
+                ]
+                for i, first in enumerate(corners):
+                    for second in corners[i + 1:]:
+                        if sum(1 for a, b in zip(first, second) if a != b) != 1:
+                            continue
+                        start = _world_to_display(renderer, first)
+                        end = _world_to_display(renderer, second)
+                        distance = _point_segment_distance(
+                            cursor_x, cursor_y, start[0], start[1], end[0], end[1]
+                        )
+                        if distance <= self.CROP_BOX_HANDLE_GRAB_RADIUS * pixel_ratio:
+                            edge_hits.append((distance, volume, selection_id))
+                renderer.SetDisplayPoint(cursor_x, cursor_y, 0.0)
+                renderer.DisplayToWorld()
+                near = renderer.GetWorldPoint()
+                renderer.SetDisplayPoint(cursor_x, cursor_y, 1.0)
+                renderer.DisplayToWorld()
+                far = renderer.GetWorldPoint()
+                if near[3] and far[3]:
+                    origin = np.asarray(near[:3], dtype=float) / float(near[3])
+                    target = np.asarray(far[:3], dtype=float) / float(far[3])
+                    entry = _ray_aabb_entry(origin, target - origin, box_bounds)
+                    if entry is not None:
+                        # 多个盒框重叠（默认第一个是整幅、后续内缩嵌套）：取体积最小的，
+                        # 内层盒面才点得中；体积相同再取射线进入点最近的。
+                        candidate = (volume, entry, selection_id)
+                        if body_hit is None or candidate[:2] < body_hit[:2]:
+                            body_hit = candidate
             except (AttributeError, IndexError, TypeError, ValueError):
                 continue
-        return closest[1] if closest is not None else None
+        for hits in (handle_hits, edge_hits):
+            picked = self._pick_box_hit(hits, tie_px)
+            if picked is not None:
+                return picked
+        return body_hit[2] if body_hit is not None else None
+
+    @staticmethod
+    def _pick_box_hit(hits, tie_px):
+        """同一级命中里选一个：距离最近的优先；距离相差不超过 tie_px 时取体积最小的。"""
+        if not hits:
+            return None
+        nearest = min(hit[0] for hit in hits)
+        tied = [hit for hit in hits if hit[0] <= nearest + tie_px]
+        return min(tied, key=lambda hit: (hit[1], hit[0], hit[2]))[2]
 
     def _find_main_volume(self):
         renderer = getattr(self.plotter, "renderer", None)
@@ -4398,7 +4556,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             if session is not None:
                 from bandscope.extensions.plugin_dialog import PluginManagerPanel
 
-                plugin_panel = PluginManagerPanel(self, session)
+                plugin_panel = PluginManagerPanel(
+                    self,
+                    session,
+                    catalog_client_provider=self.update_controller.create_catalog_client,
+                )
+                # 更新源改变后，面板要丢弃旧源的在途结果并按新源重新取目录。
+                self.update_controller.source_changed.connect(plugin_panel.on_source_changed)
             dialog = SettingsDialog(
                 self.backend_manager,
                 self.render_quality,
@@ -4438,11 +4602,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _show_curve_context_menu(self, pos):
         if self._crop_enabled():
-            # 裁剪模式下右键先把范围窗口移到光标处（原有行为），再补上处理分析与轴标题入口。
+            # 工具模式下右键不再呼出范围浮窗（改为左键轻点盒框）：只保留轴标题入口。
             self._band_context_target = None
-            global_pos = self.canvas_2d.mapToGlobal(pos)
-            self._show_crop_popup(global_pos)
-            self._show_axis_title_menu(self.canvas_2d, global_pos)
+            self._show_axis_title_menu(self.canvas_2d, self.canvas_2d.mapToGlobal(pos))
             return
         path_controller = self._path_slices()
         if path_controller is not None and path_controller.handle_context_menu(pos):
@@ -4489,9 +4651,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _show_main_context_menu(self, pos):
         if self._crop_enabled():
             self._band_context_target = None
-            global_pos = self.plotter.mapToGlobal(pos)
-            self._show_crop_popup(global_pos)
-            self._show_axis_title_menu(self.plotter, global_pos)
+            self._show_axis_title_menu(self.plotter, self.plotter.mapToGlobal(pos))
             return
         context = self.current_render_context
         band_target = (self.__dict__.get("_band_context_target")
@@ -4864,9 +5024,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         crop_button = getattr(self, "btn_tb_crop", None)
         if crop_button is not None:
             crop_button.setEnabled(has_data and active_spec is not None and active_spec.page_kind not in {"control_panel", self.PATH_SLICE_PAGE_KIND})
-        erase_button = getattr(self, "btn_tb_erase", None)
-        if erase_button is not None:
-            erase_button.setEnabled(has_data and active_spec is not None and active_spec.page_kind not in {"control_panel", self.PATH_SLICE_PAGE_KIND})
+        # 裁空不再有独立按钮：裁剪 / 置空都在裁剪浮窗里执行。
         overlay = getattr(self, "canvas_tool_overlay", None)
         selection_button = getattr(overlay, "selection_button", None)
         if selection_button is not None:
@@ -6954,6 +7112,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.canvas_tool_overlay.close_rotation_panel()
         self._clear_enhancement_interaction()
         self.crop_controller.popup.hide()
+        self.selection_controller.popup.hide()
         self._clear_axis_crop_interaction(redraw=False)
         self._reset_axis_title_interaction()
         self._clear_interactive_box()
@@ -7935,15 +8094,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     def _reset_workspace_after_load(self):
         # 只收起当前裁剪交互，不清空其它数据源尚未应用的选区草稿。
-        controller = self.__dict__.get("crop_controller")
-        if controller is not None:
-            controller.popup.hide()
-            controller.enabled = False
-            controller.selection = None
-            controller.page_id = None
+        for name in ("crop_controller", "selection_controller"):
+            controller = self.__dict__.get(name)
+            if controller is not None:
+                controller.deactivate()
         self.canvas_tool_overlay.close_selection_panel()
-        self.btn_tb_crop.setChecked(False)
-        self.btn_tb_erase.setChecked(False)
+        self._set_canvas_box_mode("none")
         self.update_ax_slider_range()
         self._sync_slice_edits_from_logical_bounds()
         self._configure_time_controls()
@@ -8401,16 +8557,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 if (
                     integral_page
                     and base.get("view") == "2d"
-                    and "crop_controller" in self.__dict__
+                    and "selection_controller" in self.__dict__
                 ):
-                    controller = self.__dict__.get("crop_controller")
+                    controller = self.__dict__.get("selection_controller")
                     selection = None
                     if controller is not None and controller.commit_edits():
-                        if hasattr(controller, "selections_for_page"):
-                            active_id = getattr(controller, "active_selection_id", None)
-                            selection = dict(controller.selections_for_page()).get(active_id)
-                        else:
-                            selection = controller.selection
+                        active_id = getattr(controller, "active_selection_id", None)
+                        selection = dict(controller.selections_for_page()).get(active_id)
                     plot_axes = base.get("plot_axes") or {}
                     expected_axes = (plot_axes.get("x_key"), plot_axes.get("y_key"))
                     if (
@@ -8516,8 +8669,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return spec
 
     def _live_selection_regions(self, spec, context):
-        """把页面上的全部交互盒框冻结成并集积分的纳入范围。"""
-        controller = self.__dict__.get("crop_controller")
+        """把页面上全部框选盒框冻结成并集积分的纳入范围。"""
+        controller = self.__dict__.get("selection_controller")
         if controller is None or context is None:
             return []
         controller.commit_edits()
@@ -9260,9 +9413,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self.axis_crop_selectors = selectors
         legacy = getattr(self, "axis_crop_selector", None)
         if legacy is not None and legacy not in selectors.values():
-            controller = getattr(self, "crop_controller", None)
-            active_id = getattr(controller, "active_selection_id", 0)
-            selectors[active_id] = legacy
+            selectors[self._active_box_key() or 0] = legacy
         for selector in selectors.values():
             try:
                 selector.dispose()

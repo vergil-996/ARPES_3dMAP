@@ -638,6 +638,85 @@ class RecipeRoundtripTests(unittest.TestCase):
         self.assertEqual(w._render_exact_ready, previous_ready)
         self.assertIs(w.current_render_context, previous_context)
 
+    def _prepare_box_tools(self):
+        """当前页准备裁剪草稿与一个已改名盒框，返回它们的归属信息。"""
+        w = self.window
+        home = w.left_workspace.current_spec()
+        context = w.current_render_context
+        crop, selection = w.crop_controller, w.selection_controller
+        crop.activate(home.page_id, context)
+        draft = CropSelection(
+            "3d", ("X", "Y", "E"), (-1.0, 0.0, -2.0, 1.0, -1.0, 1.0)
+        )
+        crop.set_selection(draft, notify=False)
+        selection.activate(home.page_id, context)
+        selection_id = selection.add_selection(context)
+        selection.set_name(selection_id, "旧源盒框")
+        return home, crop, selection, draft, selection_id
+
+    def test_new_source_clears_both_box_tools_and_keeps_their_data(self):
+        w = self.window
+        home, crop, selection, draft, selection_id = self._prepare_box_tools()
+        crop.enabled = True
+        selection.enabled = True
+
+        # 打开复现文件即新增数据源：共用的换源清理必须收起两个工具。
+        w._clear_interaction_objects()
+
+        self.assertFalse(crop.enabled)
+        self.assertFalse(selection.enabled)
+        self.assertIsNone(crop.selection)
+        self.assertIsNone(selection.selection)
+        # 只收起交互：旧源的裁剪草稿与框选盒框原样保留。
+        self.assertEqual(crop.selection_for_page(home.page_id), draft)
+        self.assertEqual(
+            [
+                (entry.selection_id, entry.name)
+                for entry in selection.entries_for_page(home.page_id)
+            ],
+            [(selection_id, "旧源盒框")],
+        )
+
+    def test_restore_deactivates_box_tools_without_leaking_boxes(self):
+        w = self.window
+        home, crop, selection, draft, _selection_id = self._prepare_box_tools()
+        path, _snapshot = self.save()
+        # 换源事务会先收起工具；这里在它之后重新点亮，单独验证复现恢复自己也会收起。
+        resumed = {}
+        begin = w._begin_source_transaction
+        prime = w._prime_loaded_data_state
+
+        def begin_then_rearm():
+            previous = begin()
+            crop.enabled = True
+            selection.enabled = True
+            return previous
+
+        def observe_tools(state_path):
+            resumed.update(crop=crop.enabled, selection=selection.enabled)
+            return prime(state_path)
+
+        w._begin_source_transaction = begin_then_rearm
+        w._prime_loaded_data_state = observe_tools
+
+        self.assertTrue(
+            w._load_view_recipe(path, confirm=False, relocate=lambda _: str(self.path))
+        )
+
+        # 复现恢复自己收起两个工具，恢复后的当前页不带任何盒框。
+        self.assertEqual(resumed, {"crop": False, "selection": False})
+        self.assertFalse(crop.enabled)
+        self.assertFalse(selection.enabled)
+        self.assertIsNone(selection.selection)
+        self.assertEqual(selection.entries_for_page(), ())
+        self.assertEqual(crop.selection_for_page(), None)
+        # 刚被换下的旧源仍保留自己的草稿与盒框。
+        self.assertEqual(crop.selection_for_page(home.page_id), draft)
+        self.assertEqual(
+            [entry.name for entry in selection.entries_for_page(home.page_id)],
+            ["旧源盒框"],
+        )
+
     def test_roi_and_ordered_crop_erase_chain_roundtrip(self):
         w = self.window
         scope = w._register_roi_scope((1, 4, 1, 5, 1, 6))
@@ -663,8 +742,8 @@ class RecipeRoundtripTests(unittest.TestCase):
         ).as_dict()
         w._bind_time_interval(home, animate=False)
         context = w.current_render_context
-        w.crop_controller.activate(home.page_id, context)
-        w.crop_controller.set_selection(
+        w.selection_controller.activate(home.page_id, context)
+        w.selection_controller.set_selection(
             CropSelection("3d", ("X", "Y", "E"), (-1.0, -0.5, -2.0, 2.0, -1.0, 1.0)),
             notify=False,
         )

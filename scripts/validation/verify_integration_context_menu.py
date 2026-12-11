@@ -483,8 +483,8 @@ def main() -> int:
             y0 + 0.75 * (y1 - y0),
         )
         window.crop_controller.set_selection(replace(selection, bounds=bounds, operation="crop"))
-        window.crop_controller.popup.apply_button.click()
-        window.btn_tb_crop.setChecked(False)
+        # 裁剪工具只有一个开关：浮窗底部「裁剪」直接执行，成功后自动退出裁剪模式。
+        window.crop_controller.popup.crop_button.click()
         wait_for(
             "EDC 矩形裁剪父页",
             lambda: len(set(window.left_workspace.page_specs) - before_ids) == 1
@@ -501,7 +501,9 @@ def main() -> int:
         pages["axis_z_crop"] = spec.page_id
         record(
             "准备 EDC 矩形裁剪父页",
-            spec.page_kind == "axis_integral_crop" and spec.source_page_id == pages["axis_z"],
+            spec.page_kind == "axis_integral_crop" and spec.source_page_id == pages["axis_z"]
+            and spec.title.startswith("裁剪 - ")
+            and not window.btn_tb_crop.isChecked() and window._box_mode() == "none",
             spec.page_id,
         )
         activate(window.left_workspace.home_page_id, step_home_slice, "3d")
@@ -553,11 +555,11 @@ def main() -> int:
             primary_ok = all(
                 button.parentWidget() is overlay
                 and overlay.selection_panel.layout().indexOf(button) < 0
-                for button in (window.btn_tb_crop, window.btn_tb_erase)
-            )
+                for button in (window.btn_tb_crop, overlay.selection_button)
+            ) and not hasattr(window, "btn_tb_erase")
             secondary = [overlay.new_region_button, overlay.edc_button, overlay.slice_dos_button]
             record(
-                "裁剪/裁空在初级栏，切片内强度积分在框选次级栏",
+                "裁剪/框选范围在初级栏且无独立裁空按钮，切片内强度积分在框选次级栏",
                 primary_ok and all(
                     button.parentWidget() is overlay.selection_panel
                     and overlay.selection_panel.layout().indexOf(button) >= 0
@@ -567,9 +569,8 @@ def main() -> int:
             )
             if not overlay.selection_button.isChecked():
                 overlay.selection_button.click()
-            if not window.btn_tb_crop.isChecked():
-                window.btn_tb_crop.click()
-            selection = window.crop_controller.selection
+            # 切片内强度积分读框选工具的活动盒框，不再借用裁剪草稿。
+            selection = window.selection_controller.selection
             if selection is None:
                 record("框选次级按钮创建切片内强度积分", False, "没有活动选区")
                 step_energy_dos()
@@ -579,7 +580,7 @@ def main() -> int:
                 x0 + 0.15 * (x1 - x0), x0 + 0.70 * (x1 - x0),
                 y0 + 0.20 * (y1 - y0), y0 + 0.80 * (y1 - y0),
             )
-            window.crop_controller.set_selection(replace(selection, bounds=bounds, operation="crop"))
+            window.selection_controller.set_selection(replace(selection, bounds=bounds))
             normal_low = 0
             normal_up = min(2, window.core.raw_data.shape[0] - 1)
             coords = window.current_render_context["coords"]["X"]
@@ -613,12 +614,11 @@ def main() -> int:
                 raise AssertionError(
                     f"X 法向区间不一致：{actual} != {(normal_low, normal_up)}"
                 )
-            window.btn_tb_crop.click()
             QTimer.singleShot(300, guarded(lambda: create(normal_low, normal_up)))
 
         def create(normal_low, normal_up):
             parent = window.left_workspace.page_specs[parent_id]
-            selection = window.crop_controller.selection
+            selection = window.selection_controller.selection
             source_coords = window.current_render_context["coords"]
             actual_range = window.axis_interval.to_indices(source_coords["X"])
             record(

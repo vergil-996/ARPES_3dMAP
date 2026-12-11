@@ -47,11 +47,13 @@ class CurrentViewTimeIntervalTests(unittest.TestCase):
         home = self.window.left_workspace.current_spec()
         self._set_range(home, 0, 0)
         context = self.window.current_render_context
-        self.window.crop_controller.activate(home.page_id, context)
+        # EDC 只读取框选工具的盒框；裁剪工具的草稿不参与。
+        controller = self.window.selection_controller
+        controller.activate(home.page_id, context)
         for index, selection in enumerate(selections):
             if index:
-                self.window.crop_controller.add_selection(context)
-            self.window.crop_controller.set_selection(selection, notify=False)
+                controller.add_selection(context)
+            controller.set_selection(selection, notify=False)
         page_id = self.window._create_edc_result_from_selections()
         self.assertIsNotNone(page_id)
         return self.window.left_workspace.current_spec()
@@ -307,8 +309,8 @@ class CurrentViewTimeIntervalTests(unittest.TestCase):
         self.window.left_workspace.add_page(axis)
         self._set_range(axis, 0, 0)
         context = self.window.current_render_context
-        self.window.crop_controller.activate(axis.page_id, context)
-        self.window.crop_controller.set_selection(
+        self.window.selection_controller.activate(axis.page_id, context)
+        self.window.selection_controller.set_selection(
             CropSelection("2d", ("X", "Y"), (-1.0, -0.5, -2.0, 2.0)),
             notify=False,
         )

@@ -16,7 +16,7 @@ from bandscope.core.axis_interval import AxisInterval
 from bandscope.core.crop_model import CropSelection
 from bandscope.core.data_scope import DataScopeDescriptor
 from bandscope.processing.compute_backends import ArrayLRUCache
-from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from tests.support.pages import make_workspace, page_spec
 from tests.support.view_recipe import control_window, synthetic_npz
 
@@ -118,13 +118,15 @@ class SelectionSliceDosTests(unittest.TestCase):
         analyzer.last_visual_page_id = self.source.page_id
         analyzer.current_render_context = analyzer._compute_render_context(self.source)
         analyzer._render_context_page_id = self.source.page_id
-        analyzer.crop_controller = CropController(self.workspace)
-        analyzer.crop_controller.activate(
+        # 切片内强度积分读框选工具的全部盒框（裁剪工具只用于裁剪 / 置空）。
+        analyzer.selection_controller = SelectionBoxController(self.workspace)
+        analyzer.selection_controller.enabled = True
+        analyzer.selection_controller.activate(
             self.source.page_id, analyzer.current_render_context
         )
-        self.active_id = analyzer.crop_controller.active_selection_id
+        self.active_id = analyzer.selection_controller.add_selection()
         self.active = CropSelection("2d", ("Y", "E"), (1.2, 2.8, 1.1, 4.2))
-        analyzer.crop_controller.update_selection(self.active_id, self.active)
+        analyzer.selection_controller.update_selection(self.active_id, self.active)
         self.persisted = []
 
         def persist_normal_range(spec=None):
@@ -154,7 +156,7 @@ class SelectionSliceDosTests(unittest.TestCase):
             self.analyzer._compute_slice_dos_for_spec(created, RAW, COORDS), expected
         )
 
-        self.analyzer.crop_controller.update_selection(
+        self.analyzer.selection_controller.update_selection(
             self.active_id, CropSelection("2d", ("Y", "E"), (0.0, 1.0, 0.0, 1.0))
         )
         self.source.params.update(low=0, up=0)
@@ -164,8 +166,9 @@ class SelectionSliceDosTests(unittest.TestCase):
         )
 
     def test_axis_page_without_an_active_selection_never_integrates_the_full_image(self):
-        self.analyzer.crop_controller.selections[self.source.page_id].clear()
-        self.analyzer.crop_controller.selection = None
+        # 这一页没有任何盒框：不能退化成整幅积分。
+        self.analyzer.selection_controller.remove_selection(self.active_id)
+        self.assertIsNone(self.analyzer.selection_controller.selection)
 
         self.assertIsNone(self.analyzer._create_slice_dos_result_from_selections())
         self.assertNotIn("slice_dos", {
@@ -176,11 +179,11 @@ class SelectionSliceDosTests(unittest.TestCase):
 
     def test_wrong_axis_or_disjoint_active_selection_is_rejected(self):
         wrong_axes = CropSelection("2d", ("X", "Y"), (0.0, 2.0, 0.0, 2.0))
-        self.analyzer.crop_controller.update_selection(self.active_id, wrong_axes)
+        self.analyzer.selection_controller.update_selection(self.active_id, wrong_axes)
         self.assertIsNone(self.analyzer._build_slice_dos_spec())
 
         disjoint = CropSelection("2d", ("Y", "E"), (100.0, 200.0, 100.0, 200.0))
-        self.analyzer.crop_controller.update_selection(self.active_id, disjoint)
+        self.analyzer.selection_controller.update_selection(self.active_id, disjoint)
         self.assertIsNone(self.analyzer._build_slice_dos_spec())
         self.assertEqual(self.analyzer._show_message.call_count, 2)
 
@@ -203,8 +206,12 @@ class SelectionSliceDosWindowTests(unittest.TestCase):
             source = window.left_workspace.current_spec()
             axis_page = window._build_canvas_axis_slice_spec(source, 0)
             window.left_workspace.add_page(axis_page)
+            # 工具开启前先接上这一页的上下文：不渲染时控制器没有草稿来源。
+            window._activate_crop_context(
+                axis_page, window._compute_render_context(axis_page)
+            )
             window.canvas_tool_overlay.selection_button.setChecked(True)
-            controller = window.crop_controller
+            controller = window.selection_controller
             selection_id = controller.active_selection_id
             self.assertIsNotNone(selection_id)
             coords = window.core.coords
@@ -261,7 +268,6 @@ class SelectionToolButtonStateTests(unittest.TestCase):
         analyzer.btn_tb_export = QPushButton()
         analyzer.btn_tb_shot = QPushButton()
         analyzer.btn_tb_crop = QPushButton()
-        analyzer.btn_tb_erase = QPushButton()
         self.slice_button = QPushButton()
         self.edc_button = QPushButton()
         analyzer.canvas_tool_overlay = type(
@@ -349,7 +355,7 @@ class VolumeSelectionSliceDosWindowTests(unittest.TestCase):
         return CropSelection("3d", ("X", "Y", "E"), tuple(bounds))
 
     def _replace_boxes(self, window, regions):
-        controller = window.crop_controller
+        controller = window.selection_controller
         page_id = window.left_workspace.current_spec().page_id
         for selection_id, _selection in list(controller.selections_for_page(page_id)):
             controller.remove_selection(selection_id)
@@ -366,7 +372,7 @@ class VolumeSelectionSliceDosWindowTests(unittest.TestCase):
         context = window._compute_render_context(home)
         self.assertEqual(context.get("view"), "3d")
         window._activate_crop_context(home, context)
-        self.assertEqual(window.crop_controller.page_id, home.page_id)
+        self.assertEqual(window.selection_controller.page_id, home.page_id)
         self._replace_boxes(window, regions)
         window._update_export_button_states()
         self.assertTrue(window.canvas_tool_overlay.slice_dos_button.isEnabled())

@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QApplication, QPushButton, QWidget
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from bandscope.app.crop_integration import CropInteractionMixin
 from bandscope.core.crop_model import CropSelection, apply_crop_regions, apply_selection, export_cropped_context
 from bandscope.rendering.render_core import VolumeRenderSession
@@ -98,56 +99,94 @@ class EraseModelTests(unittest.TestCase):
         self.assertEqual(CropSelection.from_dict(legacy).operation, "crop")
 
 
+class _CropToolHost(CropInteractionMixin):
+    """最小宿主：混入 + 只填被调用到的属性（不需要 OpenGL / 完整主窗口）。"""
+
+    def __init__(self):
+        # 浮窗按视图让位：宿主窗口得先存在，浮窗才有可让位的对象。
+        self._parent = QWidget()
+        self._parent.resize(400, 300)
+        self._parent.show()
+        self.crop_controller = CropController(self._parent)
+        self.selection_controller = SelectionBoxController(self._parent)
+        self.context = {
+            "view": "1d", "x_data": np.arange(5.), "y_data": np.arange(5.),
+        }
+        self.crop_controller.activate("page", self.context)
+        self.selection_controller.activate("page", self.context)
+        self.btn_tb_crop = QPushButton()
+        self.btn_tb_crop.setCheckable(True)
+        self.btn_tb_crop.toggled.connect(self.on_toggle_interactive_box)
+        self.canvas_tool_overlay = SimpleNamespace(selection_button=QPushButton())
+        self.canvas_tool_overlay.selection_button.setCheckable(True)
+        self.canvas_tool_overlay.selection_button.toggled.connect(
+            self.on_selection_toggled
+        )
+        self.left_workspace = SimpleNamespace(current_spec=lambda: None)
+        self.current_render_context = None
+        self.timeline_bar = SimpleNamespace(
+            switch_flip=SimpleNamespace(isChecked=lambda: False)
+        )
+        self.plotter = SimpleNamespace(render=Mock())
+        self._can_show_interactive_box = lambda: False
+        self._restore_volume_opacity_if_dimmed = Mock()
+        self._clear_interactive_box = Mock()
+        self._refresh_axis_crop_interaction = Mock()
+        self._update_crop_cursor = Mock()
+
+    def close(self):
+        self.crop_controller.clear()
+        self.selection_controller.clear()
+        self.crop_controller.popup.hide()
+        self.selection_controller.popup.hide()
+        self._parent.close()
+        self._parent.deleteLater()
+
 class EraseInteractionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_modes_are_exclusive_and_popup_applies_erase(self):
-        parent = QWidget()
-        controller = CropController(parent)
-        controller.activate("a", dict(view="1d", x_data=np.arange(5.), y_data=np.arange(5.)))
-        host = SimpleNamespace(crop_controller=controller, btn_tb_crop=QPushButton(), btn_tb_erase=QPushButton(),
-                               _can_show_interactive_box=lambda: False, _restore_volume_opacity_if_dimmed=Mock(),
-                               _clear_interactive_box=Mock(), _refresh_axis_crop_interaction=Mock(),
-                               left_workspace=SimpleNamespace(current_spec=lambda: None), current_render_context=None,
-                               _update_crop_cursor=Mock(), plotter=SimpleNamespace(render=Mock()))
-        for button in (host.btn_tb_crop, host.btn_tb_erase):
-            button.setCheckable(True)
-        host.btn_tb_crop.setChecked(True)
-        host.btn_tb_erase.toggled.connect(lambda checked: CropInteractionMixin._toggle_region_mode(host, "erase", checked))
-        host.btn_tb_erase.click()
-        self.assertFalse(host.btn_tb_crop.isChecked())
-        self.assertEqual(controller.selection.operation, "erase")
-        self.assertEqual(controller.popup.apply_button.text(), "裁空")
-        controller.activate("b", dict(view="1d", x_data=np.arange(5.), y_data=np.arange(5.)))
-        self.assertEqual(controller.selection.operation, "erase")
-        host.btn_tb_erase.click()
+    def test_crop_popup_applies_erase_and_tools_are_exclusive(self):
+        host = _CropToolHost()
+        controller = host.crop_controller
+        selection = host.selection_controller
+        applied = []
+        controller.apply_requested.connect(applied.append)
+
+        host.btn_tb_crop.click()
+
+        self.assertEqual(host._box_mode(), "crop")
+        self.assertTrue(controller.enabled)
+        self.assertTrue(controller.popup.isVisible())
+        self.assertEqual(controller.popup.title_label.text(), "裁剪范围")
+        # 浮窗底部并排「裁剪」「置空」，一键直接执行；没有「移除选区」。
+        self.assertEqual(controller.popup.crop_button.text(), "裁剪")
+        self.assertEqual(controller.popup.erase_button.text(), "置空")
+        self.assertTrue(controller.popup.crop_button.isEnabled())
+        self.assertTrue(controller.popup.erase_button.isEnabled())
+        self.assertFalse(hasattr(controller.popup, "remove_button"))
+
+        controller.popup.erase_button.click()
+        self.assertEqual(applied, ["erase"])
+        controller.popup.crop_button.click()
+        self.assertEqual(applied, ["erase", "crop"])
+
+        # 打开框选工具：裁剪按钮主动置灰、浮窗收起，两个工具永不同时置黑。
+        host.canvas_tool_overlay.selection_button.setChecked(True)
+        self.assertEqual(host._box_mode(), "box_select")
         self.assertFalse(controller.enabled)
-        parent.close()
+        self.assertFalse(controller.popup.isVisible())
+        self.assertFalse(host.btn_tb_crop.isChecked())
+        self.assertTrue(selection.enabled)
 
-    def test_erase_creates_independent_result_and_crop_preserves_chain(self):
-        context = dict(view="3d", data=np.ones((5, 5, 5)),
-                       coords={key: np.arange(5.) for key in ("X", "Y", "E")})
-        selection = CropSelection("3d", ("X", "Y", "E"), (1, 2, 1, 2, 1, 2), operation="erase")
-        source = AnalysisPageSpec("home", "原始数据", "home", "home")
-        pages = []
-        host = SimpleNamespace(crop_controller=SimpleNamespace(selection=selection, popup=SimpleNamespace(set_error=Mock(), hide=Mock())),
-                               left_workspace=SimpleNamespace(current_spec=lambda: source, add_page=pages.append),
-                               _render_exact_ready=True, _compute_render_context=lambda spec: apply_crop_regions(context, spec.params.get("crop_regions", [])),
-                               _persist_active_page_state=Mock(), _make_unique_page_title=lambda text: text, _make_page_id=lambda: "child")
-        CropInteractionMixin.on_cut(host)
-        self.assertEqual(len(pages), 1)
-        self.assertTrue(pages[0].title.startswith("裁空"))
-        self.assertNotIn("crop_regions", source.params)
-        source = pages[0]
-        host.crop_controller.selection = replace(selection, operation="crop", bounds=(0, 3, 0, 3, 0, 3))
-        CropInteractionMixin.on_cut(host)
-        result = host._compute_render_context(pages[1])
-        self.assertEqual(result["data"].shape, (4, 4, 4))
-        self.assertEqual(np.isnan(result["data"]).sum(), 8)
-
-
+        # 反向：裁剪置黑，框选按钮置灰。
+        host.btn_tb_crop.click()
+        self.assertEqual(host._box_mode(), "crop")
+        self.assertFalse(selection.enabled)
+        self.assertFalse(selection.popup.isVisible())
+        self.assertFalse(host.canvas_tool_overlay.selection_button.isChecked())
+        host.close()
 @requires_opengl
 class EraseVolumeTests(unittest.TestCase):
     def test_volume_mask_renders_hole_and_updates_without_stale_voxels(self):

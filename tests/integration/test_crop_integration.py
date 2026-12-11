@@ -758,6 +758,7 @@ class OnCutTests(unittest.TestCase):
         )
         analyzer.added = None
         analyzer.crop_controller = SimpleNamespace(
+            enabled=True,
             selection=selection,
             popup=SimpleNamespace(hide=Mock(), set_error=Mock()),
         )

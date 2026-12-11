@@ -18,8 +18,15 @@ from PyQt5.QtGui import (
     QPaintEvent,
     QPixmap,
     QWheelEvent,
+    QWindow,
 )
-from PyQt5.QtWidgets import QApplication, QDialog, QStackedWidget, QWidget
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from bandscope.ui import theme, view_grid
 from tests.support.pixels import render_unit_image
@@ -318,13 +325,15 @@ class ViewGridInteractionTests(_GridFixture):
     def test_tool_window_clicks_are_not_swallowed_by_the_grid(self):
         self.grid.set_views(entries(2), "v1")
         body = self.grid.body_rect("v2")
+        # 落点命中测试由平台做（离屏平台不做层级命中）：这里固定成「没有别的窗口压着」。
+        self.grid._top_level_at = lambda _pos: self.grid.window()
         tool = QWidget(None, Qt.Tool | Qt.FramelessWindowHint)
         self.addCleanup(tool.deleteLater)
         tool.setGeometry(QRect(self.grid.mapToGlobal(body.topLeft()), QSize(60, 40)))
         tool.show()
         QApplication.processEvents()
 
-        self.assertTrue(self.grid._is_floating_event(tool))
+        self.assertFalse(self.grid._is_view_event(tool))
         center = tool.rect().center()
         tool_event = QMouseEvent(
             QMouseEvent.MouseButtonPress,
@@ -348,7 +357,7 @@ class ViewGridInteractionTests(_GridFixture):
                 popup.setGeometry(QRect(self.grid.mapToGlobal(body.topLeft()), QSize(60, 40)))
                 popup.show()
                 QApplication.processEvents()
-                self.assertTrue(self.grid._is_floating_event(popup))
+                self.assertFalse(self.grid._is_view_event(popup))
                 popup_center = popup.rect().center()
                 popup_event = QMouseEvent(
                     QMouseEvent.MouseButtonPress,
@@ -368,6 +377,7 @@ class ViewGridInteractionTests(_GridFixture):
         plain.setGeometry(body)
         plain.show()
         QApplication.processEvents()
+        self.assertTrue(self.grid._is_view_event(plain))
         plain_center = plain.rect().center()
         plain_event = QMouseEvent(
             QMouseEvent.MouseButtonPress,
@@ -378,6 +388,84 @@ class ViewGridInteractionTests(_GridFixture):
             Qt.NoModifier,
         )
         self.assertTrue(self.grid._intercept_pointer(plain, plain_event))
+        self.assertEqual(self.clicked, ["v2"])
+
+    def test_host_overlay_above_the_grid_is_not_swallowed(self):
+        """主窗口里浮在网格上方的控件（提示条）：点它不能被当成点了下面的视图。"""
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        grid = ViewGrid(host)
+        layout.addWidget(grid)
+        clicked = []
+        grid.view_clicked.connect(clicked.append)
+        host.resize(900, 600)
+        host.show()
+        grid.set_views(entries(2), "v1")
+        QApplication.processEvents()
+
+        body = grid.body_rect("v2")
+        overlay = QWidget(host)
+        self.addCleanup(overlay.deleteLater)
+        overlay.setGeometry(QRect(grid.mapTo(host, body.topLeft()), body.size()))
+        overlay.show()
+        QApplication.processEvents()
+
+        point = overlay.rect().center()
+        event = QMouseEvent(
+            QMouseEvent.MouseButtonPress,
+            point,
+            overlay.mapToGlobal(point),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        self.assertFalse(grid._is_view_event(overlay))
+        self.assertFalse(grid._intercept_pointer(overlay, event))
+        self.assertEqual(clicked, [])
+        host.close()
+
+    def test_press_under_a_floating_window_never_focuses_the_view(self):
+        """落点上压着别的顶层窗口时，按下即使落到单元格上也不能聚焦那个视图。"""
+        self.grid.set_views(entries(2), "v1")
+        cell = self.grid._bodies["v2"]
+        point = self.center_of("v2")
+        event = QMouseEvent(
+            QMouseEvent.MouseButtonPress,
+            cell.mapFrom(self.grid, point),
+            self.grid.mapToGlobal(point),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        tool = QWidget(None, Qt.Tool | Qt.FramelessWindowHint)
+        self.addCleanup(tool.deleteLater)
+        tool.setGeometry(
+            QRect(self.grid.mapToGlobal(self.grid.body_rect("v2").topLeft()), QSize(60, 40))
+        )
+        tool.show()
+        QApplication.processEvents()
+
+        self.grid._top_level_at = lambda _pos: tool
+        self.assertFalse(self.grid._intercept_pointer(cell, event))
+        self.assertEqual(self.clicked, [])
+
+        # 输入穿透的浮层（描边浮窗）不算遮挡：照常聚焦。
+        tool.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.assertTrue(self.grid._intercept_pointer(cell, event))
+        self.assertEqual(self.clicked, ["v2"])
+
+        # 没有别的顶层窗口压着：照常聚焦。
+        self.clicked.clear()
+        self.grid._top_level_at = lambda _pos: self.grid.window()
+        self.assertTrue(self.grid._intercept_pointer(cell, event))
+        self.assertEqual(self.clicked, ["v2"])
+
+        # 平台上查不到顶层窗口时按没有遮挡处理。
+        self.clicked.clear()
+        self.grid._top_level_at = lambda _pos: None
+        self.assertTrue(self.grid._intercept_pointer(cell, event))
         self.assertEqual(self.clicked, ["v2"])
 
     def test_no_pending_without_switching(self):
@@ -1169,4 +1257,43 @@ class ViewSurfaceOwnershipTests(_GridFixture):
 
         self.assertEqual(self.grid._parked, [])
         self.assertEqual(list(self.grid._surfaces), ["v2"])
+
+
+class ViewNativeWindowOwnershipTests(_GridFixture):
+    """原生 QWindow 接收者：只有主窗口自身窗口树里的才归视图裁决。"""
+
+    def test_the_grids_own_window_handle_is_owned(self):
+        handle = self.grid.window().windowHandle()
+        self.assertIsNotNone(handle)
+        self.assertTrue(self.grid._is_view_event(handle))
+        self.assertTrue(self.grid._owns_native_window(handle))
+
+    def test_an_independent_tool_window_handle_is_never_intercepted(self):
+        self.grid.set_views(entries(2), "v1")
+        tool = QWidget(None, Qt.Tool | Qt.FramelessWindowHint)
+        self.addCleanup(tool.deleteLater)
+        tool.resize(80, 60)
+        tool.show()
+        QApplication.processEvents()
+        handle = tool.windowHandle()
+        self.assertIsNotNone(handle)
+        # 独立顶层浮窗（裁剪 / 框选范围浮窗就是这种）：按下照常送达，不能被网格吞掉。
+        self.assertFalse(self.grid._owns_native_window(handle))
+        self.assertFalse(self.grid._is_view_event(handle))
+        tool.hide()
+
+    def test_a_window_handle_parented_under_the_grid_window_is_owned(self):
+        main_handle = self.grid.window().windowHandle()
+        child = QWindow()
+        child.setParent(main_handle)
+        self.addCleanup(child.deleteLater)
+        self.assertTrue(self.grid._owns_native_window(child))
+        self.assertTrue(self.grid._is_view_event(child))
+
+    def test_a_standalone_window_without_a_parent_is_not_owned(self):
+        orphan = QWindow()
+        self.addCleanup(orphan.deleteLater)
+        self.assertFalse(self.grid._owns_native_window(orphan))
+        self.assertFalse(self.grid._is_view_event(orphan))
+
 

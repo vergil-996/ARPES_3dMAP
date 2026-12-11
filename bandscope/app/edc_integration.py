@@ -1,4 +1,4 @@
-"""Create frozen EDC curve pages from all selections on the current page."""
+"""Create frozen EDC curve pages from all box selections on the current page."""
 from __future__ import annotations
 
 import copy
@@ -130,6 +130,17 @@ def _selection_snapshot(value) -> CropSelection:
     if isinstance(value, dict):
         return CropSelection.from_dict(copy.deepcopy(value))
     raise ValueError("Invalid EDC selection snapshot.")
+
+
+def _selection_custom_name(controller, selection_id) -> str:
+    """框选盒框的自定义名称：未改名、或控制器没有名称接口时返回空串。"""
+    getter = getattr(controller, "selection_name", None)
+    if not callable(getter):
+        return ""
+    try:
+        return str(getter(selection_id) or "").strip()
+    except (AttributeError, KeyError, TypeError):
+        return ""
 
 
 def _selection_at_source_rotation(context, selection, rotation_angle):
@@ -455,12 +466,17 @@ def _time_metadata(host, spec, coords) -> dict:
 class EdcIntegrationMixin:
     def _create_edc_result_from_selections(self):
         current_spec = self.left_workspace.current_spec()
-        controller = self.__dict__.get("crop_controller")
+        # 框选工具的盒框是 EDC 的唯一来源；裁剪工具的草稿不参与。
+        controller = self.__dict__.get("selection_controller")
         if current_spec is None or controller is None:
             return None
 
         controller.commit_edits()
         snapshots = tuple(controller.selections_for_page(current_spec.page_id))
+        selection_names = {
+            str(selection_id): _selection_custom_name(controller, selection_id)
+            for selection_id, _selection in snapshots
+        }
         context = self.__dict__.get("current_render_context")
         if not snapshots or context is None or context.get("crop_empty"):
             return self._edc_selection_creation_failed()
@@ -517,7 +533,8 @@ class EdcIntegrationMixin:
                 time_metadata=time_metadata,
                 selection_index=index + 1,
             )
-            title = (
+            # 改过名的盒框用自定义名称；未改名沿用 EDC #n / 带坐标的标题。
+            title = selection_names.get(selection_id) or (
                 f"EDC #{index + 1}"
                 if len(integrated) > 1
                 else self._edc_selection_title(

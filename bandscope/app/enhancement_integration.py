@@ -402,8 +402,14 @@ class EnhancementInteractionMixin:
             self._show_message("局部增强", "请等待当前结果计算完成。")
             return
         self._commit_enhancement_controls()
-        for button in (self.btn_tb_crop, self.btn_tb_erase):
-            button.setChecked(False)
+        # 局部增强接管画布：裁剪 / 框选两个工具一并收起（按钮置灰、浮窗与盒框隐藏）。
+        deactivate = getattr(self, "_deactivate_canvas_box_tools", None)
+        if callable(deactivate):
+            deactivate()
+        else:
+            button = getattr(self, "btn_tb_crop", None)
+            if button is not None:
+                button.setChecked(False)
         self._clear_enhancement_interaction()
         state = spec.params.get(STATE_KEY)
         if state is None:

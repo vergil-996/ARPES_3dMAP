@@ -1,4 +1,9 @@
-"""Toolbar crop mode, per-page drafts and the draggable numeric range window."""
+"""裁剪工具的范围浮窗与控制器。
+
+裁剪工具每页最多一个无编号草稿，浮窗底部并排「裁剪」「置空」，点一下直接执行。
+浮窗基类 FloatingBoundsPopup 只管界面（标题行、六个数值输入、错误提示、拖动、
+让位与按视图记忆位置）；「框选工具」在 selection_box_controls 里复用它。
+"""
 from dataclasses import replace
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRectF, Qt, pyqtSignal
@@ -21,31 +26,38 @@ from bandscope.ui.floating_layer import defer, is_layer_event, is_layer_window, 
 from bandscope.ui.numeric_wheel import enable_numeric_wheel
 
 
-_USE_CACHED_E_FLIP = object()
+#: 浮窗与工具条 / 视图边缘之间留的间距。
+POPUP_MARGIN = 8
 
 
-class CropPopup(QFrame):
+class FloatingBoundsPopup(QFrame):
+    """无边框常驻浮窗：标题行 + 六个数值输入 + 错误提示 + 子类自填的操作行。
+
+    用 Qt.Tool 而不是 Qt.Popup：窗口由工具栏的开关打开，是常驻浮窗——不抢鼠标、
+    不因点击别处消失，可以一边拖选区一边改范围。位置按视图键记忆：默认落在活动
+    视图内部、工具条左侧，用户拖动过的视图沿用它自己记住的位置。
+    """
+
     edited = pyqtSignal()
-    apply_requested = pyqtSignal()
-    remove_requested = pyqtSignal()
 
     #: 标题行右端的拖动提示：整行可拖动，无边框窗口靠它表明自己是浮窗。
     DRAG_HINT_TEXT = "按住拖动"
     #: 浮窗圆角半径。
     CORNER_RADIUS = 8
+    #: 浮窗固定宽度。
+    WIDTH = 360
 
     def __init__(self, parent=None):
-        # 用 Qt.Tool 而不是 Qt.Popup：窗口由工具栏的裁剪/裁空开关打开，
-        # 是常驻浮窗——不抢鼠标、不因点击别处消失，可以一边拖选区一边改范围。
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint)
-        self.setObjectName("crop_popup")
-        self.setFixedWidth(360)
+        self.setFixedWidth(self.WIDTH)
         # 顶层透明浮窗：圆角背景由 paintEvent 抗锯齿绘制，四角不留原生方角杂点。
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.ArrowCursor)
         self._drag_offset = None
-        self._user_position = None
+        #: 视图键 -> 用户拖到的位置（按视图记忆，不跨视图串位）。
+        self._user_positions = {}
+        self._view_key = None
         #: 用户或宿主想让它显示：有别的顶层窗口在前时先收起，宿主回到前台再原样显示。
         self._desired_visible = False
         app = QApplication.instance()
@@ -55,6 +67,7 @@ class CropPopup(QFrame):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
         layout.addWidget(self._create_header())
+        self._add_extra_rows(layout)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(5)
@@ -79,19 +92,12 @@ class CropPopup(QFrame):
         self.error_label.setStyleSheet(f"color: {theme.TEXT_2};")
         self.error_label.hide()
         layout.addWidget(self.error_label)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.apply_button = QPushButton("裁剪", self)
-        self.apply_button.setFixedHeight(34)
-        theme.style_push_button(self.apply_button, "primary")
-        self.apply_button.clicked.connect(self.apply_requested)
-        actions.addWidget(self.apply_button, 1)
-        self.remove_button = QPushButton("移除选区", self)
-        self.remove_button.setFixedHeight(34)
-        theme.style_push_button(self.remove_button, "danger")
-        self.remove_button.clicked.connect(self.remove_requested)
-        actions.addWidget(self.remove_button)
-        layout.addLayout(actions)
+        self.actions_layout = QHBoxLayout()
+        self.actions_layout.setSpacing(8)
+        layout.addLayout(self.actions_layout)
+
+    def _add_extra_rows(self, layout):
+        """子类在标题行之后、数值区之前追加自己的行（默认不加）。"""
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -108,7 +114,7 @@ class CropPopup(QFrame):
         row = QHBoxLayout(header)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        self.title_label = QLabel("裁剪范围", header)
+        self.title_label = QLabel("范围", header)
         self.title_label.setStyleSheet(theme.field_label_qss())
         row.addWidget(self.title_label, 1, Qt.AlignVCenter)
         hint = QLabel(self.DRAG_HINT_TEXT, header)
@@ -118,11 +124,11 @@ class CropPopup(QFrame):
         row.addWidget(hint, 0, Qt.AlignVCenter)
         return header
 
-    def set_selection(self, selection, label=""):
-        action = "裁空" if selection and selection.operation == "erase" else "裁剪"
-        title = "裁空范围" if action == "裁空" else "裁剪范围"
-        self.title_label.setText(f"{title} {label}" if label else title)
-        self.apply_button.setText(action)
+    def set_title(self, text):
+        self.title_label.setText(str(text))
+
+    def set_bounds(self, selection):
+        """按选区刷新六个输入框的标签与数值；没有选区时全部置灰。"""
         labels = axis_labels(selection) if selection else ()
         for i, (label, edit) in enumerate(zip(self.labels, self.edits)):
             active = selection is not None and i < len(selection.bounds)
@@ -134,8 +140,6 @@ class CropPopup(QFrame):
             edit.setAccessibleName(text)
             edit.setText(format(selection.bounds[i], ".12g") if active else "—")
         self.set_error("")
-        self.apply_button.setEnabled(selection is not None)
-        self.remove_button.setEnabled(selection is not None)
 
     def set_error(self, message):
         self.error_label.setText(message)
@@ -148,6 +152,9 @@ class CropPopup(QFrame):
         except ValueError as exc:
             raise ValueError("请输入完整的数值上下限。") from exc
 
+    # ------------------------------------------------------------------
+    # 位置：屏幕夹紧、视图内约束与按视图记忆
+    # ------------------------------------------------------------------
     def _clamp_position(self, position):
         screen = (
             QApplication.screenAt(position)
@@ -160,6 +167,43 @@ class CropPopup(QFrame):
         x = max(area.left(), min(position.x(), area.right() - self.width() + 1))
         y = max(area.top(), min(position.y(), area.bottom() - self.height() + 1))
         return QPoint(x, y)
+
+    def _clamp_into(self, position, rect):
+        """尽量把浮窗夹进 rect（活动视图）；放不下时贴左 / 贴上，不越出视图。"""
+        if rect is None or rect.isEmpty():
+            return position
+        low_x = rect.left() + POPUP_MARGIN
+        high_x = rect.right() - self.width() - POPUP_MARGIN + 1
+        low_y = rect.top() + POPUP_MARGIN
+        high_y = rect.bottom() - self.height() - POPUP_MARGIN + 1
+        x = low_x if high_x < low_x else min(max(position.x(), low_x), high_x)
+        y = low_y if high_y < low_y else min(max(position.y(), low_y), high_y)
+        return QPoint(x, y)
+
+    def _default_position(self, anchor, view_rect):
+        """默认落点：活动视图内、工具条左侧；没有视图范围时退回工具条下方。"""
+        if anchor is not None:
+            anchor_origin = anchor.mapToGlobal(anchor.rect().topLeft())
+            if view_rect is not None and not view_rect.isEmpty():
+                position = QPoint(anchor_origin.x() - self.width() - POPUP_MARGIN, anchor_origin.y())
+                return self._clamp_into(position, view_rect)
+            return QPoint(
+                anchor_origin.x() + (anchor.width() - self.width()) // 2,
+                anchor_origin.y() + anchor.height() + POPUP_MARGIN,
+            )
+        if view_rect is not None and not view_rect.isEmpty():
+            center = view_rect.center()
+            return self._clamp_into(
+                QPoint(center.x() - self.width() // 2, center.y() - self.height() // 2), view_rect
+            )
+        screen = QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else None
+        center = area.center() if area is not None else QPoint(self.width(), self.height())
+        return QPoint(center.x() - self.width() // 2, center.y() - self.height() // 2)
+
+    def forget_positions(self):
+        """清掉所有视图记住的位置（换源、窗口布局重置时用）。"""
+        self._user_positions.clear()
 
     # ------------------------------------------------------------------
     # 让位：别的顶层窗口在前时不显示、不提层
@@ -198,8 +242,12 @@ class CropPopup(QFrame):
             self.show()
             self.raise_()
 
-    def show_at(self, position):
+    def show_at(self, position, *, view_key=None, view_rect=None):
+        """在指定全局位置打开；给了视图范围就先夹进视图，之后拖动记住的位置归这个视图键。"""
         self.adjustSize()
+        self._view_key = view_key
+        if view_rect is not None:
+            position = self._clamp_into(position, view_rect)
         self.move(self._clamp_position(position))
         self._desired_visible = True
         if self._layer_blocked():
@@ -210,23 +258,14 @@ class CropPopup(QFrame):
         self.show()
         self.raise_()
 
-    def show_near(self, anchor=None):
-        """在工具栏按钮正下方打开；用户拖动过则沿用上次拖到的位置。"""
+    def show_near(self, anchor=None, *, view_key=None, view_rect=None):
+        """在活动视图里、工具条左侧打开；这个视图拖动过则沿用它记住的位置。"""
         self.adjustSize()
-        if self._user_position is not None:
-            self.show_at(self._user_position)
+        remembered = self._user_positions.get(view_key)
+        if remembered is not None:
+            self.show_at(remembered, view_key=view_key)
             return
-        if anchor is not None:
-            self.show_at(
-                anchor.mapToGlobal(
-                    QPoint((anchor.width() - self.width()) // 2, anchor.height() + 8)
-                )
-            )
-            return
-        screen = QApplication.primaryScreen()
-        area = screen.availableGeometry() if screen is not None else None
-        center = area.center() if area is not None else QPoint(self.width(), self.height())
-        self.show_at(center - QPoint(self.width() // 2, self.height() // 2))
+        self.show_at(self._default_position(anchor, view_rect), view_key=view_key)
 
     # ------------------------------------------------------------------
     # 拖动：标题行与空白处按下即整窗移动，输入框等子控件照常吃自己的事件
@@ -248,7 +287,7 @@ class CropPopup(QFrame):
     def mouseReleaseEvent(self, event):
         if self._drag_offset is not None and event.button() == Qt.LeftButton:
             self._drag_offset = None
-            self._user_position = self.pos()
+            self._user_positions[self._view_key] = self.pos()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -261,184 +300,133 @@ class CropPopup(QFrame):
             super().keyPressEvent(event)
 
 
+class CropPopup(FloatingBoundsPopup):
+    """裁剪工具的范围浮窗：标题固定「裁剪范围」，底部并排「裁剪」「置空」一键执行。"""
+
+    #: 发出 "crop" 或 "erase"：点了哪个按钮就执行哪个操作。
+    apply_requested = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("crop_popup")
+        self.set_title("裁剪范围")
+        self.crop_button = QPushButton("裁剪", self)
+        self.crop_button.setFixedHeight(34)
+        theme.style_push_button(self.crop_button, "primary")
+        self.crop_button.clicked.connect(lambda: self.apply_requested.emit("crop"))
+        self.actions_layout.addWidget(self.crop_button, 1)
+        self.erase_button = QPushButton("置空", self)
+        self.erase_button.setFixedHeight(34)
+        theme.style_push_button(self.erase_button, "secondary")
+        self.erase_button.clicked.connect(lambda: self.apply_requested.emit("erase"))
+        self.actions_layout.addWidget(self.erase_button, 1)
+        self.set_selection(None)
+
+    def set_selection(self, selection):
+        self.set_bounds(selection)
+        self.crop_button.setEnabled(selection is not None)
+        self.erase_button.setEnabled(selection is not None)
+
+
+def _default_crop_selection(context, e_flip):
+    """裁剪草稿的初始范围：三维取整幅，二维内缩一成（整幅选框贴在坐标轴上不好拖）。"""
+    default = selection_for_context(context, e_flip=e_flip)
+    if default is None or default.view != "2d":
+        return default
+    bounds = []
+    for low, high in zip(default.bounds[::2], default.bounds[1::2]):
+        inset = (high - low) * 0.1
+        bounds.extend((low + inset, high - inset))
+    return replace(default, bounds=tuple(bounds))
+
+
 class CropController(QObject):
+    """裁剪工具：每页最多一个无编号草稿，浮窗里选「裁剪」或「置空」后执行。
+
+    草稿按页保存（页面重渲染时原样恢复）；工具关闭或视图失焦时 deactivate() 收起
+    浮窗并停用，但不清草稿——回到那一页再开工具，盒框还在。
+    """
+
     selection_changed = pyqtSignal()
-    apply_requested = pyqtSignal()
+    #: 发出 "crop" 或 "erase"。
+    apply_requested = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.popup = CropPopup(parent)
-        # 裁剪与裁空共用同一个十字光标；不要按操作区分光标样式。
         self.cursor = QCursor(Qt.CrossCursor)
-        self.operation = "crop"
         self.enabled = False
         self.page_id = None
         self.selection = None
-        self.selections = {}
-        self._active_selection_ids = {}
-        self._next_selection_id = 1
+        self._drafts = {}
         self._context = None
         self._e_flip = False
         self._syncing = False
         self.popup.edited.connect(self.commit_edits)
         self.popup.apply_requested.connect(self._apply)
-        self.popup.remove_requested.connect(self._remove_active_selection)
 
-    @property
-    def active_selection_id(self):
-        selection_id = self._active_selection_ids.get(self.page_id)
-        if selection_id not in self.selections.get(self.page_id, {}):
-            return None
-        return selection_id
-
-    def selections_for_page(self, page_id=None):
+    # ------------------------------------------------------------------ 读取
+    def selection_for_page(self, page_id=None):
         page_id = self.page_id if page_id is None else page_id
-        return tuple(self.selections.get(page_id, {}).items())
+        return self._drafts.get(page_id)
 
-    def selection_label(self, selection_id):
-        return f"Z{selection_id}" if selection_id is not None else ""
+    def has_draft(self, page_id=None):
+        return self.selection_for_page(page_id) is not None
 
-    def _new_selection_id(self):
-        selection_id = self._next_selection_id
-        self._next_selection_id += 1
-        return selection_id
-
-    def _default_selection(self, context, e_flip, existing_count):
-        default = selection_for_context(context, e_flip=e_flip)
-        if default is None:
-            return None
-        fraction = 0
-        if default.view == "2d":
-            fraction = .1 if not existing_count else .4 - .2 / (2 ** (existing_count - 1))
-        elif existing_count:
-            fraction = .4 - .3 / (2 ** (existing_count - 1))
-        if fraction:
-            bounds = []
-            for low, high in zip(default.bounds[::2], default.bounds[1::2]):
-                inset = (high - low) * fraction
-                bounds.extend((low + inset, high - inset))
-            default = replace(default, bounds=tuple(bounds))
-        return replace(default, operation=self.operation)
-
-    def _set_active_selection(self, selection_id, selection, *, notify=True):
-        if self.page_id is not None and selection_id is not None:
-            self._active_selection_ids[self.page_id] = selection_id
-        elif self.page_id is not None:
-            self._active_selection_ids.pop(self.page_id, None)
-        self.selection = selection
+    # ------------------------------------------------------------------ 内部
+    def _sync_popup(self):
         self._syncing = True
         try:
-            label = self.selection_label(selection_id) if selection is not None else ""
-            self.popup.set_selection(selection, label)
+            self.popup.set_selection(self.selection)
         finally:
             self._syncing = False
+
+    def _set_selection(self, selection, *, notify=True):
+        if self.page_id is not None:
+            if selection is None:
+                self._drafts.pop(self.page_id, None)
+            else:
+                self._drafts[self.page_id] = selection
+        self.selection = selection
+        self._sync_popup()
         if notify:
             self.selection_changed.emit()
 
+    # ------------------------------------------------------------------ 页面与草稿
     def activate(self, page_id, context, *, e_flip=False):
+        """切到这一页：恢复它已有的草稿；没有草稿就留空（工具开启时再生成）。"""
         if self.page_id != page_id:
             self.popup.hide()
         self.page_id = page_id
         if context is not None:
             self._context = context
         self._e_flip = e_flip
-        drafts = self.selections.get(page_id, {})
-        selection_id = self._active_selection_ids.get(page_id)
-        if selection_id not in drafts:
-            selection_id = next(iter(drafts), None)
-        saved = drafts.get(selection_id)
+        saved = self._drafts.get(page_id)
         default = selection_for_context(context, e_flip=e_flip) if context is not None else None
-        if default and saved and (saved.view, saved.axes) == (default.view, default.axes):
-            selection = reorient_volume_selection(context, saved, e_flip)
-        elif default:
-            existing_count = max(0, len(drafts) - 1) if saved is not None else len(drafts)
-            selection = self._default_selection(context, e_flip, existing_count)
-        elif saved is not None:
-            selection = saved
-        else:
-            selection = None
-        if selection is not None:
-            selection = replace(selection, operation=self.operation)
-            if selection_id is None:
-                selection_id = self._new_selection_id()
-            self.selections.setdefault(page_id, {})[selection_id] = selection
-        self._set_active_selection(selection_id, selection, notify=False)
+        if saved is not None and default is not None:
+            if (saved.view, saved.axes) != (default.view, default.axes):
+                # 页面已经换成另一种视图 / 坐标轴：旧草稿不再适用。
+                self._drafts.pop(page_id, None)
+                saved = None
+            else:
+                saved = reorient_volume_selection(context, saved, e_flip)
+        self._set_selection(saved, notify=False)
 
-    def add_selection(self, context=None, *, e_flip=_USE_CACHED_E_FLIP):
-        if context is None:
-            context = self._context
-            if e_flip is _USE_CACHED_E_FLIP:
-                e_flip = self._e_flip
-        elif e_flip is _USE_CACHED_E_FLIP:
-            e_flip = False
-        if self.page_id is None or context is None:
-            return None
-        drafts = self.selections.setdefault(self.page_id, {})
-        selection = self._default_selection(context, e_flip, len(drafts))
+    def ensure_draft(self):
+        """保证当前页有草稿；没有就按页面上下文生成一个（只在工具开启时调用）。"""
+        if self.selection is not None or self.page_id is None or self._context is None:
+            return self.selection
+        selection = _default_crop_selection(self._context, self._e_flip)
         if selection is None:
             return None
-        selection_id = self._new_selection_id()
-        drafts[selection_id] = selection
-        self._set_active_selection(selection_id, selection)
-        return selection_id
-
-    def activate_selection(self, selection_id, *, notify=True):
-        drafts = self.selections.get(self.page_id, {})
-        if selection_id not in drafts:
-            return False
-        self._set_active_selection(selection_id, drafts[selection_id], notify=notify)
-        return True
-
-    def update_selection(self, selection_id, selection, *, notify=True):
-        drafts = self.selections.get(self.page_id, {})
-        if selection_id not in drafts:
-            return False
-        drafts[selection_id] = selection
-        if selection_id == self.active_selection_id:
-            self._set_active_selection(selection_id, selection, notify=notify)
-        elif notify:
-            self.selection_changed.emit()
-        return True
-
-    def remove_selection(self, selection_id):
-        drafts = self.selections.get(self.page_id, {})
-        if selection_id not in drafts:
-            return False
-        selection_ids = list(drafts)
-        removed_index = selection_ids.index(selection_id)
-        was_active = selection_id == self.active_selection_id
-        del drafts[selection_id]
-        if was_active:
-            next_id = None
-            if removed_index < len(selection_ids) - 1:
-                next_id = selection_ids[removed_index + 1]
-            elif removed_index:
-                next_id = selection_ids[removed_index - 1]
-            self._set_active_selection(next_id, drafts.get(next_id))
-        else:
-            self.selection_changed.emit()
-        return True
-
-    def _remove_active_selection(self):
-        if self.remove_selection(self.active_selection_id):
-            self.popup.hide()
-
-    def set_operation(self, operation):
-        self.operation = operation
-        self.popup.hide()
-        if self.selection is not None:
-            self.set_selection(replace(self.selection, operation=operation), notify=False)
+        self._set_selection(selection)
+        return selection
 
     def set_selection(self, selection, *, notify=True):
-        selection_id = self.active_selection_id
-        if selection is not None and self.page_id is not None:
-            drafts = self.selections.setdefault(self.page_id, {})
-            if selection_id is None:
-                selection_id = self._new_selection_id()
-            drafts[selection_id] = selection
-        elif selection is None:
-            selection_id = None
-        self._set_active_selection(selection_id, selection, notify=notify)
+        self._set_selection(selection, notify=notify)
+
+    def update_selection(self, selection, *, notify=True):
+        self._set_selection(selection, notify=notify)
 
     def commit_edits(self):
         if self._syncing or self.selection is None:
@@ -449,25 +437,29 @@ class CropController(QObject):
             self.popup.set_error(str(exc))
             return False
         changed = selection != self.selection
-        self.set_selection(selection, notify=changed)
+        self._set_selection(selection, notify=changed)
         return True
 
-    def _apply(self):
+    def _apply(self, operation):
         if self.commit_edits():
-            self.apply_requested.emit()
+            self.apply_requested.emit(operation)
 
-    def clear(self):
+    # ------------------------------------------------------------------ 清理
+    def deactivate(self):
+        """工具关闭 / 视图失焦：收起浮窗并停用，页面草稿留着。"""
         self.popup.hide()
-        self.selections.clear()
-        self._active_selection_ids.clear()
+        self.enabled = False
+        self.page_id = None
+        self.selection = None
         self._context = None
         self._e_flip = False
-        self.page_id = None
-        self._set_active_selection(None, None, notify=False)
+        self._sync_popup()
+
+    def clear(self):
+        self.deactivate()
+        self._drafts.clear()
 
     def remove_page(self, page_id):
-        self.selections.pop(page_id, None)
-        self._active_selection_ids.pop(page_id, None)
+        self._drafts.pop(page_id, None)
         if self.page_id == page_id:
-            self.popup.hide()
-            self._set_active_selection(None, None, notify=False)
+            self.deactivate()

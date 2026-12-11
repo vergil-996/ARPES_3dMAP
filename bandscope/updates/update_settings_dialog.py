@@ -77,7 +77,7 @@ class MatelabLoginDialog(QDialog):
         hint = QLabel(
             "使用你的物质科学电子实验室账号。\n"
             "账号密码仅保存在本机，密码做基本混淆存储。\n"
-            "检查更新时会使用此账号登录。"
+            "检查更新、获取官方插件目录与下载插件包时会使用此账号登录。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {theme.TEXT_2};")
@@ -272,8 +272,11 @@ class UpdateSettingsPanel(QWidget):
         matelab = self.selected_source() == SOURCE_MATELAB
         self.account_group.setVisible(matelab)
         self.source_hint.setText(
-            "MatElab 需要所内账号。未设置账号时，手动检查更新会提示填写。"
-            if matelab else "GitHub 无需账号。已保存的 MatElab 账号会保留。"
+            "更新源同时决定安装包与官方插件目录的来源。MatElab 需要所内账号；"
+            "未设置账号时，手动检查更新会提示填写。"
+            if matelab
+            else "更新源同时决定安装包与官方插件目录的来源。GitHub 无需账号；"
+            "已保存的 MatElab 账号会保留。"
         )
 
     def _refresh_account(self):

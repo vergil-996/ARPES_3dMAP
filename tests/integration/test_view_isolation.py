@@ -11,7 +11,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from types import SimpleNamespace
 
+import numpy as np
 import vtk
+from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.app.refactored_app import My3DAnalyzer
@@ -19,6 +21,7 @@ from bandscope.app.view_integration import ViewWorkspaceController
 from bandscope.app.view_surfaces import ViewSurfaces
 from bandscope.ui import theme
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from bandscope.ui.result_workspace import ResultWorkspace
 from bandscope.ui.view_grid import MAX_VIEWS
 from tests.support.pages import HOME_ID, make_workspace, page_spec, reset_workspace_settings
@@ -64,7 +67,8 @@ class _FakeOverlay:
         self.focus_calls = []
         self.state = {"buttons": {}}
         self.crop_button = None
-        self.erase_button = None
+        #: 框选工具按钮（画布工具条不再有独立的裁空 / 置空按钮）。
+        self.selection_button = None
 
     def capture_state(self):
         self.captured.append(dict(self.state))
@@ -169,6 +173,9 @@ class InteractionPropertyTests(_AppFixture):
         host = _host(first, second)
 
         self.assertEqual(host.btn_tb_crop, "crop-a")
+        # 画布工具条不再有独立裁空按钮，宿主也不再代理它；裁剪与置空都在浮窗里。
+        self.assertTrue(hasattr(My3DAnalyzer, "btn_tb_crop"))
+        self.assertFalse(hasattr(My3DAnalyzer, "btn_tb_erase"))
         host.__dict__["_active_surfaces"] = second
         self.assertEqual(host.btn_tb_crop, "crop-b")
 
@@ -242,14 +249,20 @@ class BlurFocusTests(_AppFixture):
         self.host = _host(self.first, self.second)
         host = self.host
         host.crop_controller = CropController(self.parent)
+        host.selection_controller = SelectionBoxController(self.parent)
         host.active_page_spec = SimpleNamespace(page_id="p1")
         host.current_render_context = None
         host.left_workspace = SimpleNamespace(current_spec=lambda: None)
+        host.timeline_bar = SimpleNamespace(
+            switch_flip=SimpleNamespace(isChecked=lambda: False),
+        )
         host._persist_active_page_state = lambda: self.calls.append("persist")
         host._capture_3d_camera_position = lambda *args: self.calls.append("camera")
         host._update_export_button_states = lambda: self.calls.append("export")
         host._update_crop_cursor = lambda: None
         host._can_show_interactive_box = lambda: False
+        host._restore_volume_opacity_if_dimmed = lambda: None
+        host._clear_interactive_box = lambda: None
         host._refresh_axis_crop_interaction = lambda spec, context: None
 
     def tearDown(self):
@@ -258,8 +271,12 @@ class BlurFocusTests(_AppFixture):
 
     def test_blur_remembers_old_toolbar_state_without_persisting(self):
         host = self.host
+        context = {"view": "1d", "x_data": np.arange(5.), "y_data": np.arange(5.)}
+        host.crop_controller.activate("p1", context)
         host.crop_controller.enabled = True
-        host.crop_controller.operation = "erase"
+        host.crop_controller.ensure_draft()
+        host.crop_controller.popup.show_at(QPoint(40, 50))
+        self.assertTrue(host.crop_controller.popup.isVisible())
         exported = []
         host.timeline_bar = SimpleNamespace(
             export_state=lambda: exported.append("export") or {"rotation_angle": -7.5}
@@ -271,8 +288,19 @@ class BlurFocusTests(_AppFixture):
         self.assertEqual(self.calls, ["camera"])
         self.assertEqual(exported, ["export"])
         self.assertEqual(host.__dict__.get("_blurred_image_state"), {"rotation_angle": -7.5})
-        self.assertTrue(self.first.interaction.crop_enabled)
-        self.assertEqual(self.first.interaction.crop_operation, "erase")
+        interaction = self.first.interaction
+        # 这个视图记住自己的工具模式与浮窗显隐 / 位置，聚焦时原样恢复。
+        self.assertEqual(interaction.active_box_mode, "crop")
+        self.assertTrue(interaction.crop_popup_visible)
+        self.assertEqual(interaction.crop_popup_position, QPoint(40, 50))
+        self.assertFalse(interaction.selection_popup_visible)
+        # 失焦立即复位两个控制器：随后激活的新页面首帧不会再顺手分草稿盒。
+        self.assertFalse(host.crop_controller.enabled)
+        self.assertIsNone(host.crop_controller.page_id)
+        self.assertIsNone(host.crop_controller.selection)
+        self.assertFalse(host.crop_controller.popup.isVisible())
+        self.assertFalse(host.selection_controller.enabled)
+        self.assertIsNone(host.selection_controller.page_id)
         self.assertEqual(len(self.first.canvas_tool_overlay.captured), 1)
         self.assertEqual(self.first.canvas_tool_overlay.focus_calls, [(False, True)])
 
@@ -300,16 +328,31 @@ class BlurFocusTests(_AppFixture):
 
     def test_focus_restores_mode_toolbar_and_panels(self):
         host = self.host
-        self.second.interaction.crop_enabled = True
-        self.second.interaction.crop_operation = "erase"
-        self.second.interaction.toolbar_state = {"selection_panel": True}
+        context = {"view": "1d", "x_data": np.arange(5.), "y_data": np.arange(5.)}
+        interaction = self.second.interaction
+        interaction.active_box_mode = "crop"
+        interaction.crop_popup_visible = True
+        interaction.crop_popup_position = QPoint(30, 40)
+        interaction.toolbar_state = {"selection_panel": True}
         host.__dict__["_active_surfaces"] = self.second
+        host.crop_controller.activate("p2", context)
         host.crop_controller.enabled = False
 
         My3DAnalyzer._on_view_focused(host, "v2")
 
+        # 模式与浮窗按这个视图记住的状态恢复；草稿留到页面重新激活时再补。
+        self.assertEqual(host._box_mode(), "crop")
         self.assertTrue(host.crop_controller.enabled)
-        self.assertEqual(host.crop_controller.operation, "erase")
+        self.assertTrue(host.crop_controller.popup.isVisible())
+        self.assertEqual(host.crop_controller.popup.pos(), QPoint(30, 40))
+        self.assertFalse(host.selection_controller.enabled)
+
+        # 页面激活接上上下文：工具开着，这一页补一个无编号草稿。
+        My3DAnalyzer._activate_crop_context(
+            host, SimpleNamespace(page_id="p2"), context
+        )
+        self.assertEqual(host.crop_controller.page_id, "p2")
+        self.assertIsNotNone(host.crop_controller.selection)
         self.assertEqual(
             self.second.canvas_tool_overlay.restored,
             [({"selection_panel": True}, True)],
@@ -317,6 +360,33 @@ class BlurFocusTests(_AppFixture):
         self.assertEqual(self.second.canvas_tool_overlay.focus_calls, [(True, True)])
         self.assertIn("export", self.calls)
         self.assertIsNone(host.__dict__.get("_blurred_image_state"))
+
+    def test_focus_restores_the_selection_tool_mode(self):
+        host = self.host
+        context = {"view": "1d", "x_data": np.arange(5.), "y_data": np.arange(5.)}
+        interaction = self.second.interaction
+        interaction.active_box_mode = "box_select"
+        interaction.selection_popup_visible = True
+        interaction.selection_popup_position = QPoint(60, 70)
+        host.__dict__["_active_surfaces"] = self.second
+        host.selection_controller.activate("p2", context)
+        host.selection_controller.enabled = False
+
+        My3DAnalyzer._on_view_focused(host, "v2")
+
+        self.assertEqual(host._box_mode(), "box_select")
+        self.assertTrue(host.selection_controller.enabled)
+        self.assertFalse(host.crop_controller.enabled)
+        self.assertTrue(host.selection_controller.popup.isVisible())
+        self.assertEqual(host.selection_controller.popup.pos(), QPoint(60, 70))
+        self.assertFalse(host.crop_controller.popup.isVisible())
+
+        # 页面激活接上上下文：框选工具开着就补第一个盒框，编号池从 1 起。
+        My3DAnalyzer._activate_crop_context(
+            host, SimpleNamespace(page_id="p2"), context
+        )
+        self.assertEqual(host.selection_controller.active_selection_id, 1)
+        self.assertEqual(host.selection_controller.selection_label(1), "Z1")
 
     def test_bulk_refresh_skips_animation_and_panel_reopen(self):
         host = self.host
@@ -485,8 +555,10 @@ class SourceLoadToolbarTests(_AppFixture):
     def _make_host(self):
         host = My3DAnalyzer.__new__(My3DAnalyzer)
         host._init_view_surfaces_state()
-        host.crop_controller = SimpleNamespace(
-            enabled=False, operation="crop", popup=None
+        host.crop_controller = CropController(self.parent)
+        host.selection_controller = SelectionBoxController(self.parent)
+        host.timeline_bar = SimpleNamespace(
+            switch_flip=SimpleNamespace(isChecked=lambda: False),
         )
         host.current_render_context = None
         host._capture_3d_camera_position = lambda *args: None

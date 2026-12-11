@@ -39,6 +39,7 @@ from bandscope.extensions.trust import (
     sidecar_path,
     write_signature_sidecar,
 )
+from bandscope.updates.update_service import ReleaseAsset, ReleaseInfo, SemanticVersion
 from tests.support.plugins import test_signing_key
 
 URL = "https://github.com/vergil-996/ARPES_3dMAP/releases/download/v1.11.2/x.bsplugin"
@@ -431,6 +432,154 @@ class CatalogDownloadTests(unittest.TestCase):
         self.assertEqual(source.expected_id, entry.plugin_id)
         self.assertEqual(source.expected_version, entry.version)
         self.assertEqual(source.expected_sha256, entry.package.sha256)
+
+
+class _NamedSource:
+    """按文件名提供目录与插件包的假更新源（模拟 MatElab 记录）。"""
+
+    source_label = "MatElab"
+
+    def __init__(self, files, assets):
+        self.files = dict(files)
+        self.assets = list(assets)
+        self.opened = []
+
+    def fetch_latest_release(self):
+        raise AssertionError("提供 fetch_catalog_release 的源不应再取最新 Release")
+
+    def fetch_catalog_release(self):
+        return ReleaseInfo(
+            version=SemanticVersion.parse("1.26.0"),
+            tag_name="v1.26.0",
+            title="BandScope v1.26.0",
+            notes="",
+            page_url="",
+            published_at="",
+            assets=tuple(self.assets),
+        )
+
+    def open_asset(self, name, *, expected_size=0, expected_sha256=""):
+        self.opened.append((name, expected_size, expected_sha256))
+        if name not in self.files:
+            raise RuntimeError(f"记录里没有文件 {name}")
+        return _FakeResponse(self.files[name], f"https://eln.example/{name}")
+
+
+class CatalogNamedSourceTests(unittest.TestCase):
+    def setUp(self):
+        self._root = tempfile.TemporaryDirectory()
+        self.addCleanup(self._root.cleanup)
+        self.folder = Path(self._root.name)
+        self.key_id, self.private_key, self.trusted = test_signing_key()
+        patcher = mock.patch.object(trust_module, "TRUSTED_PLUGIN_KEYS", self.trusted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _signature(self, payload, purpose):
+        envelope = build_signature(self.private_key, payload, purpose=purpose, key_id=self.key_id)
+        return json.dumps(envelope.to_payload()).encode("utf-8")
+
+    def _prepare(self, *, index_digest=None):
+        payload = b"package-bytes"
+        name = "BandScope-flat_band_opacity-1.0.1.bsplugin"
+        sig_bytes = self._signature(payload, "plugin")
+        entry = entry_payload(
+            "1.0.1",
+            package={
+                "name": name,
+                "url": URL.replace("x.bsplugin", name),
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            },
+        )
+        entry["signature"] = {
+            "name": name + ".sig",
+            "url": URL.replace("x.bsplugin", name + ".sig"),
+            "size": len(sig_bytes),
+            "sha256": hashlib.sha256(sig_bytes).hexdigest(),
+        }
+        catalog_bytes = catalog_payload([entry]).encode("utf-8")
+        catalog_sig = self._signature(catalog_bytes, PURPOSE_CATALOG)
+        files = {
+            CATALOG_FILENAME: catalog_bytes,
+            f"{CATALOG_FILENAME}.sig": catalog_sig,
+            name: payload,
+            name + ".sig": sig_bytes,
+        }
+        assets = [
+            ReleaseAsset(
+                name=CATALOG_FILENAME,
+                download_url="https://eln.example/index",
+                size=len(catalog_bytes),
+                sha256=index_digest if index_digest is not None else hashlib.sha256(catalog_bytes).hexdigest(),
+            ),
+            ReleaseAsset(
+                name=f"{CATALOG_FILENAME}.sig",
+                download_url="https://eln.example/index.sig",
+                size=len(catalog_sig),
+                sha256=hashlib.sha256(catalog_sig).hexdigest(),
+            ),
+        ]
+        return _NamedSource(files, assets), name
+
+    def test_catalog_and_package_come_from_the_named_source(self):
+        source, name = self._prepare()
+        client = CatalogClient(source, timeout=5)
+        self.assertEqual(client.source_label, "MatElab")
+
+        fetched = client.fetch_catalog(self.folder)
+        entry = fetched.catalog.entries[0]
+        self.assertEqual(entry.plugin_id, "flat_band_opacity")
+
+        downloaded = client.download_package(entry, self.folder)
+        self.assertTrue(downloaded.verified)
+        self.assertEqual(downloaded.path.read_bytes(), b"package-bytes")
+        # 目录里的 GitHub 地址只用于解析校验；传输按文件名走源。
+        self.assertEqual(
+            [call[0] for call in source.opened],
+            [CATALOG_FILENAME, f"{CATALOG_FILENAME}.sig", name, name + ".sig"],
+        )
+
+    def test_source_asset_without_digest_is_refused(self):
+        source, _name = self._prepare(index_digest="")
+        with self.assertRaises(CatalogError) as ctx:
+            CatalogClient(source, timeout=5).fetch_catalog(self.folder)
+        self.assertIn("SHA-256", str(ctx.exception))
+
+    def test_missing_named_package_is_reported(self):
+        source, name = self._prepare()
+        client = CatalogClient(source, timeout=5)
+        entry = client.fetch_catalog(self.folder).catalog.entries[0]
+        del source.files[name]
+        with self.assertRaises(RuntimeError):
+            client.download_package(entry, self.folder)
+
+    def test_github_source_still_uses_the_catalog_urls(self):
+        payload = b"package-bytes"
+        name = "BandScope-flat_band_opacity-1.0.1.bsplugin"
+        sig_bytes = self._signature(payload, "plugin")
+        package = {
+            "name": name,
+            "url": URL.replace("x.bsplugin", name),
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        entry = entry_payload("1.0.1", package=package)
+        entry["signature"] = {
+            "name": name + ".sig",
+            "url": URL.replace("x.bsplugin", name + ".sig"),
+            "size": len(sig_bytes),
+            "sha256": hashlib.sha256(sig_bytes).hexdigest(),
+        }
+        catalog = parse_catalog(catalog_payload([entry]))
+        mapping = {
+            package["url"]: payload,
+            entry["signature"]["url"]: sig_bytes,
+        }
+        client = CatalogClient(opener=_FakeOpener(mapping), timeout=5)
+        self.assertEqual(client.source_label, "GitHub Release")
+        downloaded = client.download_package(catalog.entries[0], self.folder)
+        self.assertTrue(downloaded.verified)
 
 
 if __name__ == "__main__":

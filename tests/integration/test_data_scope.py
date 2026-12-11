@@ -282,6 +282,7 @@ class DataScopeLineageTests(unittest.TestCase):
             add_page=lambda spec: created.append(spec),
         )
         analyzer.crop_controller = SimpleNamespace(
+            enabled=True,
             selection=CropSelection("3d", ("X", "Y", "E"), (1, 3, 2, 5, 3, 6)),
             popup=SimpleNamespace(hide=lambda: None, set_error=lambda text: self.fail(text)),
         )

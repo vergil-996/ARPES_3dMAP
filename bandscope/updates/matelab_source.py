@@ -7,6 +7,11 @@
 "published_at": "…"}``；安装包作为文件字段挂在记录里，文件名遵循
 :func:`bandscope.app_metadata.installer_asset_name` 的命名。
 
+官方插件目录与插件包放在同一记录的「插件」文件模块里：``plugins-index.json``、
+``plugins-index.json.sig``、``*.bsplugin`` 与 ``*.bsplugin.sig``。客户端按**文件名**
+在记录里解析这些文件，传输一律走 MatElab；目录字节与 GitHub Release 上的完全相同
+（条目里的 URL 仍指向 GitHub），内容按目录声明的大小／摘要校验并做 Ed25519 验签。
+
 接口形状依据官方帮助文档（数据 API 接口）并对线上只读接口做过实测：
 
 - 登录 ``POST {base}/tokens``（表单），刷新 ``POST {base}/tokens/tokens_refresh``；
@@ -24,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -46,6 +52,7 @@ from bandscope.updates.net import (
     DEFAULT_TIMEOUT_SECONDS,
     DownloadIntegrityError,
     ensure_https_download_url,
+    normalize_sha256,
     save_stream,
 )
 from bandscope.updates.update_service import (
@@ -69,6 +76,23 @@ _TITLE_VERSION_PATTERN = re.compile(r"v?(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 _MANIFEST_FIELD = "manifest"
 
+#: 官方插件目录与插件包的文件名约定。这里不反向导入 ``bandscope.extensions``，
+#: 避免更新源依赖扩展层；与 ``catalog.CATALOG_FILENAME``、
+#: ``plugin_manager.PLUGIN_SUFFIX``、``trust.SIGNATURE_SUFFIX`` 的一致性由测试守住。
+_CATALOG_FILENAME = "plugins-index.json"
+_PLUGIN_SUFFIX = ".bsplugin"
+_SIGNATURE_SUFFIX = ".sig"
+
+
+def _is_plugin_file(filename) -> bool:
+    """是否为官方插件目录或插件包（含签名 sidecar）；只接受纯文件名。"""
+    name = str(filename or "")
+    if not name or Path(name).name != name:
+        return False
+    if name in (_CATALOG_FILENAME, f"{_CATALOG_FILENAME}{_SIGNATURE_SUFFIX}"):
+        return True
+    return name.endswith(_PLUGIN_SUFFIX) or name.endswith(_PLUGIN_SUFFIX + _SIGNATURE_SUFFIX)
+
 
 class MatelabAuthError(UpdateError):
     """MatElab 登录失败、凭证缺失或登录状态失效。"""
@@ -90,6 +114,18 @@ class _FileRef:
     filename: str
     sha256: str
     size: int
+
+
+@dataclass(frozen=True)
+class _ParsedRecord:
+    """一条导出记录解析后的结果：版本信息与两类文件引用。"""
+
+    version: SemanticVersion
+    title: str
+    notes: str
+    published_at: str
+    installer_refs: Tuple[Tuple[str, _FileRef], ...]
+    plugin_refs: Tuple[Tuple[str, _FileRef], ...]
 
 
 def _strip_html(text) -> str:
@@ -304,6 +340,9 @@ class MatelabReleaseClient:
     或 ``None``（未登录）。Qt 层在启动检查线程前解析好凭证再传入。
     """
 
+    #: 界面展示用的来源名称（插件目录状态行用）。
+    source_label = "MatElab"
+
     def __init__(
         self,
         credentials_provider: Callable[[], Optional[MatelabCredentials]],
@@ -327,6 +366,11 @@ class MatelabReleaseClient:
         self._session: Optional[MatelabSession] = None
         # 最近一次检查解析出的文件要素，下载时用来按新 token 重建 URL。
         self._asset_files: dict[str, _FileRef] = {}
+        #: 官方插件目录所在记录里的插件文件要素；与安装包分表，避免同名文件互相覆盖。
+        self._catalog_files: dict[str, _FileRef] = {}
+        #: 会话创建、令牌刷新与两张引用表的读写都串行化：同一个客户端可能被更新
+        #: 检查线程与插件目录线程先后或并发使用。
+        self._lock = threading.RLock()
 
     # -- 会话与主机白名单 ---------------------------------------------------
 
@@ -334,11 +378,17 @@ class MatelabReleaseClient:
         credentials = self.credentials_provider()
         if credentials is None or not credentials.username:
             raise MatelabAuthError("尚未登录 MatElab 账号。")
-        if self._session is None or self._session.credentials != credentials:
-            self._session = MatelabSession(
-                credentials, self.base_url, timeout=self.timeout, opener=self._opener
-            )
-        return self._session
+        with self._lock:
+            if self._session is None or self._session.credentials != credentials:
+                self._session = MatelabSession(
+                    credentials, self.base_url, timeout=self.timeout, opener=self._opener
+                )
+            return self._session
+
+    def _token(self) -> str:
+        """取当前访问令牌；登录与刷新串行化，避免并发请求互相覆盖。"""
+        with self._lock:
+            return self._get_session().token()
 
     def _allowed_hosts(self) -> set:
         """固定白名单：API 主机加显式配置的额外下载主机。"""
@@ -359,7 +409,8 @@ class MatelabReleaseClient:
     # -- 发布记录发现 --------------------------------------------------------
 
     def _find_notebook(self, session: MatelabSession) -> dict:
-        payload = session.api("eln_api/elns", {})
+        with self._lock:
+            payload = session.api("eln_api/elns", {})
         candidates = list(payload.get("my") or ()) + list(payload.get("share") or ())
         for entry in candidates:
             if str(entry.get("showtext") or "") == self.notebook:
@@ -372,7 +423,8 @@ class MatelabReleaseClient:
             owner_key = notebook.get("email") or notebook.get("userid")
             if owner_key:
                 payload["user"] = owner_key
-        result = session.api("eln_api/items", payload)
+        with self._lock:
+            result = session.api("eln_api/items", payload)
         items = result.get("items") or []
         releases = []
         for item in items:
@@ -390,7 +442,8 @@ class MatelabReleaseClient:
         else:
             eln_ref = {"title": self.notebook, "user": notebook.get("email") or notebook.get("userid")}
         uids = [{"eln": eln_ref, "uid": str(item.get("sn") or "")} for item in items]
-        result = session.api("eln_api/export", {"uids": uids})
+        with self._lock:
+            result = session.api("eln_api/export", {"uids": uids})
         return list(result.get("dataset") or ())
 
     # -- 记录解析 ------------------------------------------------------------
@@ -426,7 +479,8 @@ class MatelabReleaseClient:
                     return text
         return ""
 
-    def _record_release(self, record: dict, notebook: dict) -> ReleaseInfo | None:
+    def _parse_record(self, record: dict, notebook: dict) -> Optional[_ParsedRecord]:
+        """把一条导出记录拆成版本信息与安装包／插件文件引用。"""
         manifest = self._manifest(record)
         raw_version = str(manifest.get("version") or "")
         if not raw_version:
@@ -439,11 +493,12 @@ class MatelabReleaseClient:
 
         files: list = []
         _collect_file_fields(record.get("data"), files)
-        assets = []
         item_id = record.get("id")
+        installers: list = []
+        plugins: list = []
         for field in files:
             filename = str(field.get("filename") or "")
-            if _INSTALLER_PATTERN.fullmatch(filename) is None:
+            if not filename or Path(filename).name != filename:
                 continue
             ref = _FileRef(
                 eln_id=notebook.get("id"),
@@ -453,25 +508,49 @@ class MatelabReleaseClient:
                 sha256=str(field.get("hash") or ""),
                 size=max(0, int(field.get("size") or 0)),
             )
-            assets.append(
-                ReleaseAsset(
-                    name=filename,
-                    download_url=self._file_url(ref, self._get_session().token()),
-                    size=ref.size,
-                    sha256=ref.sha256,
-                )
-            )
-            self._asset_files[filename] = ref
-
-        return ReleaseInfo(
+            if _INSTALLER_PATTERN.fullmatch(filename) is not None:
+                installers.append((filename, ref))
+            elif _is_plugin_file(filename):
+                plugins.append((filename, ref))
+        return _ParsedRecord(
             version=version,
-            tag_name=f"v{version}",
             title=str(record.get("title") or f"{APP_NAME} v{version}"),
             notes=self._notes(record, manifest),
-            page_url=MATELAB_WEB_URL,
             published_at=str(manifest.get("published_at") or record.get("datetime_modify") or ""),
-            assets=tuple(assets),
+            installer_refs=tuple(installers),
+            plugin_refs=tuple(plugins),
         )
+
+    def _release_from_refs(self, parsed: _ParsedRecord, refs) -> ReleaseInfo:
+        token = self._token()
+        assets = tuple(
+            ReleaseAsset(
+                name=filename,
+                download_url=self._file_url(ref, token),
+                size=ref.size,
+                sha256=ref.sha256,
+            )
+            for filename, ref in refs
+        )
+        return ReleaseInfo(
+            version=parsed.version,
+            tag_name=f"v{parsed.version}",
+            title=parsed.title,
+            notes=parsed.notes,
+            page_url=MATELAB_WEB_URL,
+            published_at=parsed.published_at,
+            assets=assets,
+        )
+
+    def _record_release(self, record: dict, notebook: dict) -> ReleaseInfo | None:
+        """安装包视图：只收安装包，行为与接入插件目录之前一致。"""
+        parsed = self._parse_record(record, notebook)
+        if parsed is None:
+            return None
+        with self._lock:
+            for filename, ref in parsed.installer_refs:
+                self._asset_files[filename] = ref
+        return self._release_from_refs(parsed, parsed.installer_refs)
 
     # -- 下载 URL -------------------------------------------------------------
 
@@ -505,6 +584,78 @@ class MatelabReleaseClient:
             raise ReleaseFormatError("MatElab 发布记录中没有可识别的版本号。")
         return max(releases, key=lambda release: release.version)
 
+    def fetch_catalog_release(self) -> ReleaseInfo:
+        """取含官方插件目录的最高版本记录；只返回该记录里的插件文件。
+
+        没有「插件」模块的旧记录会被跳过：历史记录或补挂失败不会让客户端拿到
+        半套目录，而是明确报「没有官方插件目录」。
+        """
+        session = self._get_session()
+        notebook = self._find_notebook(session)
+        items = self._list_release_items(session, notebook)
+        records = self._export_records(session, notebook, items)
+        best: Optional[_ParsedRecord] = None
+        for record in records:
+            parsed = self._parse_record(record, notebook)
+            if parsed is None:
+                continue
+            names = {filename for filename, _ref in parsed.plugin_refs}
+            if _CATALOG_FILENAME not in names or f"{_CATALOG_FILENAME}{_SIGNATURE_SUFFIX}" not in names:
+                continue
+            if best is None or best.version < parsed.version:
+                best = parsed
+        if best is None:
+            raise UpdateError("MatElab 发布记录里没有官方插件目录（plugins-index.json）。")
+        with self._lock:
+            self._catalog_files = {filename: ref for filename, ref in best.plugin_refs}
+        return self._release_from_refs(best, best.plugin_refs)
+
+    def open_asset(self, name: str, *, expected_size: int = 0, expected_sha256: str = ""):
+        """按文件名打开插件目录所在记录里的文件；每次用当前令牌重建下载地址。
+
+        记录声明的摘要／大小与官方目录声明不一致时直接拒绝：目录才是权威，
+        记录只是传输通道。
+        """
+        filename = str(name or "")
+        if not filename or Path(filename).name != filename:
+            raise ReleaseFormatError(f"文件名无效：{name!r}")
+        with self._lock:
+            ref = self._catalog_files.get(filename)
+        if ref is None:
+            self.fetch_catalog_release()
+            with self._lock:
+                ref = self._catalog_files.get(filename)
+        if ref is None:
+            raise UpdateError(f"MatElab 发布记录里没有文件 {filename}。")
+        declared = normalize_sha256(ref.sha256)
+        if not declared:
+            raise DownloadIntegrityError(
+                f"MatElab 记录未提供 {filename} 的 SHA-256 摘要，已拒绝使用。"
+            )
+        expected_digest = normalize_sha256(expected_sha256)
+        if expected_digest and declared != expected_digest:
+            raise DownloadIntegrityError(
+                f"MatElab 记录里 {filename} 的摘要与官方目录声明不一致，已拒绝。"
+            )
+        if expected_size and ref.size and int(ref.size) != int(expected_size):
+            raise DownloadIntegrityError(
+                f"MatElab 记录里 {filename} 的大小与官方目录声明不一致，已拒绝。"
+            )
+        url = self._file_url(ref, self._token())
+        ensure_https_download_url(url, allowed_hosts=self._allowed_hosts())
+        request = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        opener = self._opener or urllib.request.urlopen
+        try:
+            response = opener(request, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            raise UpdateError(f"MatElab 更新服务返回 HTTP {exc.code}。") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise UpdateError(f"无法连接 MatElab 更新服务：{reason}") from exc
+        final_url = getattr(response, "geturl", lambda: url)()
+        ensure_https_download_url(final_url, allowed_hosts=self._allowed_hosts())
+        return response
+
     def check_for_update(self, current_version: str, flavor: str) -> UpdateCheckResult:
         current = SemanticVersion.parse(current_version)
         release = self.fetch_latest_release()
@@ -528,11 +679,11 @@ class MatelabReleaseClient:
         if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
             raise DownloadIntegrityError("MatElab 记录未提供该安装包的 SHA-256 摘要，已拒绝自动安装。")
 
-        ref = self._asset_files.get(asset.name)
+        with self._lock:
+            ref = self._asset_files.get(asset.name)
         if ref is None:
             raise UpdateError("安装包信息已过期，请重新检查更新后再下载。")
-        session = self._get_session()
-        url = self._file_url(ref, session.token())
+        url = self._file_url(ref, self._token())
         ensure_https_download_url(url, allowed_hosts=self._allowed_hosts())
 
         target_dir = Path(destination_dir) if destination_dir else update_cache_dir()

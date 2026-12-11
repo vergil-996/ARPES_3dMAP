@@ -127,7 +127,9 @@ class _Workspace:
         self.spec = spec
 
 
-class _Controller:
+class _SelectionController:
+    """框选控制器替身：只实现 EDC 用到的读取与改名接口。"""
+
     def __init__(self, selections):
         self.selections = tuple(selections)
         self.committed = False
@@ -138,12 +140,15 @@ class _Controller:
     def selections_for_page(self, page_id):
         return self.selections
 
+    def selection_name(self, selection_id):
+        return ""
+
 
 class _RotatedEdcHost(EdcIntegrationMixin):
     def __init__(self, spec, context, selections, data, coords, valid_mask, angle):
         self.left_workspace = _Workspace(spec)
         self.current_render_context = context
-        self.crop_controller = _Controller(selections)
+        self.selection_controller = _SelectionController(selections)
         self.raw_data = data
         self.coords = coords
         self.valid_mask = np.asarray(valid_mask, dtype=bool)

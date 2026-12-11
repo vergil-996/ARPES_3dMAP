@@ -495,10 +495,15 @@ def main():
             "返回第二张 XY 创建裁剪子页",
         )
         window.btn_tb_crop.click()
-        wait_for(lambda: window.crop_controller.popup.isVisible(), "XY 裁剪范围浮窗")
+        wait_for(
+            lambda: window.crop_controller.popup.isVisible()
+            and window.crop_controller.selection is not None,
+            "XY 裁剪范围浮窗",
+        )
         before_pages = set(window.left_workspace.page_specs)
         creation_angle = float(window.rotation_angle)
-        window.crop_controller.popup.apply_button.click()
+        # 裁剪 / 置空在浮窗底部一键执行：没有 apply_button。
+        window.crop_controller.popup.crop_button.click()
         wait_for(
             lambda: window.left_workspace.current_spec().page_id not in before_pages
             and window.left_workspace.current_spec().page_kind == "axis_integral_crop"

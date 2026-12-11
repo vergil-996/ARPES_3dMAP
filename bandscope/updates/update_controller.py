@@ -121,15 +121,18 @@ class InstallerDownloadThread(QThread):
 
 
 class UpdateController(QObject):
+    #: 更新源实际改变时发出；插件管理面板据此丢弃旧源的在途结果并重新取目录。
+    source_changed = pyqtSignal()
+
     def __init__(self, window, settings, parent=None):
         super().__init__(parent or window)
         self.window = window
         self.settings = settings
         self.flavor = current_build_flavor()
         self._github_client = GitHubReleaseClient()
-        # 插件目录固定从 GitHub Release 获取；MatElab 发布记录不含插件目录，
-        # 源切换不影响目录来源，目录取不到时沿用“无法确认”降级。
-        self.catalog_client = CatalogClient(self._github_client)
+        # 官方插件目录与安装包同源：源为 MatElab 时目录与插件包都从 MatElab 记录取；
+        # 取不到（未登录、记录里没有插件模块）时沿用“无法确认”降级，不回退 GitHub。
+        self.catalog_client = self.create_catalog_client()
         self.client = self._active_client()
         self._check_thread = None
         self._download_thread = None
@@ -161,6 +164,16 @@ class UpdateController(QObject):
             return MatelabReleaseClient(self._stored_matelab_credentials)
         return self._github_client
 
+    def create_catalog_client(self):
+        """按当前更新源构造官方插件目录客户端；目录来源与安装包来源一致。
+
+        每次调用都新建一个 MatElab 客户端实例：更新检查线程与插件面板各持一个，
+        不共享会话与令牌。
+        """
+        if self.current_source() == SOURCE_MATELAB:
+            return CatalogClient(MatelabReleaseClient(self._stored_matelab_credentials))
+        return CatalogClient(self._github_client)
+
     def set_source(self, source):
         source = normalize_source(source)
         if source == self.current_source():
@@ -170,6 +183,7 @@ class UpdateController(QObject):
             return
         self.settings.setValue(SOURCE_SETTING, source)
         self._reset_source_state()
+        self.source_changed.emit()
         if source == SOURCE_MATELAB and self._stored_matelab_credentials() is None:
             self._prompt_matelab_login()
 
@@ -182,6 +196,7 @@ class UpdateController(QObject):
 
     def _reset_source_state(self):
         self.client = self._active_client()
+        self.catalog_client = self.create_catalog_client()
         self._active_release = None
         self._plugin_catalog = None
         self._plugin_catalog_error = ""
@@ -219,6 +234,7 @@ class UpdateController(QObject):
         if self._updates_busy():
             self._show_settings_busy_message()
             return False
+        previous_source = self.current_source()
         self.settings.setValue(SOURCE_SETTING, panel.selected_source())
         credentials = panel.credentials()
         if credentials is None:
@@ -227,6 +243,8 @@ class UpdateController(QObject):
         else:
             self._store_matelab_credentials(credentials)
         self._reset_source_state()
+        if self.current_source() != previous_source:
+            self.source_changed.emit()
         panel.mark_saved()
         return True
 

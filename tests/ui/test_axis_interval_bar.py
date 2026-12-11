@@ -20,7 +20,8 @@ from bandscope.core.axis_interval import (
     FourthAxisDragSettings,
 )
 from bandscope.ui import theme
-from bandscope.ui.axis_interval_bar import AxisIntervalControl
+from bandscope.ui.axis_interval_bar import AxisIntervalControl, CoordinatePopup
+from bandscope.ui.floating_layer import foreign_windows, is_owned_by
 from bandscope.ui.axis_interval_controller import AxisIntervalController, IntervalEditMode
 from tests.support.pixels import render_unit_image
 
@@ -552,6 +553,76 @@ class DualIntervalMouseTests(unittest.TestCase):
                 if QColor(image.pixel(sample_x, sample_y)).lightness() > 200:
                     shell_found = True
         self.assertTrue(shell_found)
+
+    def test_popup_is_owned_by_the_slider_so_it_stays_above_the_host(self):
+        popup = self.slider.coordinate_popup
+
+        self.assertIs(popup.parentWidget(), self.slider)
+        self.assertTrue(popup.isWindow())
+        self.assertEqual(popup.windowType(), Qt.Tool)
+        self.assertTrue(is_owned_by(popup, self.control))
+
+        self.slider._show_popup("low")
+        self.assertTrue(popup.isVisible())
+        # 被宿主拥有的浮窗是应用自己的浮层：不算挡住工具条的「别的顶层窗口」。
+        self.assertEqual(foreign_windows(self.control), ())
+
+    def test_popup_stays_open_while_the_cursor_is_inside_it(self):
+        popup = self.slider.coordinate_popup
+        self.slider._show_popup("low")
+        popup.setAttribute(Qt.WA_UnderMouse, True)
+
+        popup.schedule_hide()
+        QTest.qWait(CoordinatePopup.HIDE_DELAY_MS + 80)
+
+        self.assertTrue(popup.isVisible())
+
+    def test_popup_stays_open_while_the_cursor_is_right_next_to_it(self):
+        popup = self.slider.coordinate_popup
+        self.slider._show_popup("low")
+        rect = popup.geometry()
+
+        popup._cursor_pos = lambda: QPoint(rect.right() + 20, rect.center().y())
+        self.assertTrue(popup._holds_the_popup())
+
+        popup._cursor_pos = lambda: QPoint(rect.right() + 80, rect.center().y())
+        self.assertFalse(popup._holds_the_popup())
+
+    def test_popup_stays_open_once_the_user_clicks_into_the_input(self):
+        popup = self.slider.coordinate_popup
+        self.slider._show_popup("low")
+        QTest.mouseClick(popup.value_edit, Qt.LeftButton)
+
+        popup.schedule_hide()
+        QTest.qWait(CoordinatePopup.HIDE_DELAY_MS + 80)
+
+        self.assertTrue(popup.isVisible())
+
+    def test_popup_hides_after_the_delay_when_nothing_holds_it(self):
+        popup = self.slider.coordinate_popup
+        self.slider._show_popup("low")
+
+        popup.schedule_hide()
+        QTest.qWait(CoordinatePopup.HIDE_DELAY_MS + 80)
+
+        self.assertFalse(popup.isVisible())
+
+    def test_popup_hides_when_the_slider_is_disabled_or_hidden(self):
+        popup = self.slider.coordinate_popup
+        self.slider._show_popup("low")
+        self.assertTrue(popup.isVisible())
+
+        self.slider.setEnabled(False)
+        self.assertFalse(popup.isVisible())
+
+        self.slider.setEnabled(True)
+        self.assertTrue(popup.isEnabled())
+        self.slider._show_popup("low")
+        self.assertTrue(popup.isVisible())
+
+        self.slider.hide()
+        self.assertFalse(popup.isVisible())
+        self.slider.show()
 
 
 if __name__ == "__main__":

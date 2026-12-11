@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""真实窗口验收 30° 旋转裁剪、裁空及冻结来源分析页。
+"""真实窗口验收 30° 旋转裁剪、置空及冻结来源分析页。
 
 默认读取 .local/data/WSe2_step.npz；文件缺失直接失败，不生成合成替代数据。
 使用本机 QApplication、VTK、原生旋钮、范围浮窗、工具按钮和右键菜单。自动截图
@@ -477,30 +477,58 @@ def main():
 
     def close_selection_tools(*, keep_selection=False):
         overlay = window.canvas_tool_overlay
-        popup = window.crop_controller.popup
-        if popup.isVisible():
-            for button in (window.btn_tb_crop, window.btn_tb_erase):
-                if button.isChecked():
-                    click(button, "收起范围浮窗")
-                    break
+        if window.btn_tb_crop.isChecked() and window.crop_controller.popup.isVisible():
+            click(window.btn_tb_crop, "收起裁剪浮窗")
         if not keep_selection and overlay.selection_button.isChecked():
             click(overlay.selection_button, "收起框选工具")
 
-    def open_selection(operation):
-        overlay = window.canvas_tool_overlay
-        if not overlay.selection_button.isChecked():
-            click(overlay.selection_button, "框选范围")
-        button = window.btn_tb_erase if operation == "erase" else window.btn_tb_crop
+    def open_crop_tool():
+        """裁剪工具：唯一开关 + 固定「裁剪范围」浮窗，操作在浮窗按钮上选。"""
+        button = window.btn_tb_crop
         popup = window.crop_controller.popup
         for _attempt in range(3):
             selection = window.crop_controller.selection
-            if popup.isVisible() and selection is not None and selection.operation == operation:
+            if button.isChecked() and popup.isVisible() and selection is not None:
                 return
-            click(button, "裁空" if operation == "erase" else "裁剪")
-        raise AssertionError(f"无法打开{operation}范围浮窗")
+            click(button, "裁剪")
+        raise AssertionError("无法打开裁剪范围浮窗")
 
-    def set_popup_bounds(bounds):
-        popup = window.crop_controller.popup
+    def open_box_select():
+        """框选工具：只负责多盒框几何；浮窗靠左键轻点盒框呼出。"""
+        overlay = window.canvas_tool_overlay
+        if not overlay.selection_button.isChecked():
+            click(overlay.selection_button, "框选范围")
+        controller = window.selection_controller
+        if controller.active_selection_id is None:
+            raise AssertionError("框选工具没有活动盒框")
+        return controller
+
+    def left_click_3d_box(selection_id):
+        """左键轻点三维盒框（手柄 / 棱边 / 盒体三级命中）呼出交互框。"""
+        import vtk
+
+        widget = window._crop_box_widgets[selection_id]
+        poly = vtk.vtkPolyData()
+        returned = widget.GetPolyData(poly)
+        if hasattr(returned, "GetPoints"):
+            poly = returned
+        point = poly.GetPoints().GetPoint(8)
+        renderer = widget.GetCurrentRenderer() or window._crop_box_renderer
+        renderer.SetWorldPoint(float(point[0]), float(point[1]), float(point[2]), 1.0)
+        renderer.WorldToDisplay()
+        display = renderer.GetDisplayPoint()
+        target = window.plotter.interactor
+        ratio = float(target.devicePixelRatioF()) or 1.0
+        position = QPoint(int(round(display[0] / ratio)),
+                          int(round(target.height() - display[1] / ratio)))
+        QTest.mouseClick(target, Qt.LeftButton, Qt.NoModifier, position)
+        app.processEvents()
+        if not window.selection_controller.popup.isVisible():
+            raise AssertionError("左键轻点三维框选盒没有呼出交互框")
+
+    def set_popup_bounds(bounds, controller=None):
+        controller = window.crop_controller if controller is None else controller
+        popup = controller.popup
         if not popup.isVisible():
             raise AssertionError("范围浮窗未打开")
         expected = tuple(float(format(float(value), ".12g")) for value in bounds)
@@ -518,7 +546,7 @@ def main():
                 raise AssertionError(f"范围输入框键入不一致：{edit.text()!r} != {text!r}")
             QTest.keyClick(edit, Qt.Key_Return)
             app.processEvents()
-        actual = window.crop_controller.selection.bounds
+        actual = controller.selection.bounds
         if not np.allclose(actual, expected, rtol=0.0, atol=0.0):
             raise AssertionError(f"范围输入不一致：{actual} != {expected}")
         return expected
@@ -528,9 +556,11 @@ def main():
         activate(parent_id, "3d")
         source = current_spec()
         before = set(window.left_workspace.page_specs)
-        open_selection(operation)
-        actual_bounds = set_popup_bounds(bounds)
-        click(window.crop_controller.popup.apply_button, "确认裁空" if operation == "erase" else "确认裁剪")
+        open_crop_tool()
+        actual_bounds = set_popup_bounds(bounds, window.crop_controller)
+        popup = window.crop_controller.popup
+        click(popup.erase_button if operation == "erase" else popup.crop_button,
+              "确认置空" if operation == "erase" else "确认裁剪")
         spec = wait_new_page(
             before, "home", "3d", f"30° {operation} 确认入口建页",
         )
@@ -557,6 +587,8 @@ def main():
             and len(region.get("logical_bounds") or ()) == 6
             and abs(float(context.get("rotation_angle")) - ANGLE) < 1e-9
             and not context.get("crop_empty", False)
+            and spec.title.startswith("裁剪 - " if operation == "crop" else "置空 - ")
+            and window._box_mode() == "none"
         )
         record(f"30° {operation} 写入 rotation_angle、逻辑范围与数据域", ok, operation_detail)
         register_page(f"30° {operation}", spec, parent_id, expected_angle=ANGLE)
@@ -597,7 +629,7 @@ def main():
         shape = tuple(int(np.asarray(coords[key]).size) for key in ("X", "Y", "E"))
         mask = np.zeros(shape, dtype=bool)
         captured = []
-        for _selection_id, selection in window.crop_controller.selections_for_page(spec.page_id):
+        for _selection_id, selection in window.selection_controller.selections_for_page(spec.page_id):
             if selection is None or selection.view != "3d":
                 continue
             frozen = capture_selection_geometry(context, selection, rotation_angle=angle)
@@ -714,7 +746,7 @@ def main():
             app.processEvents()
         QTest.qWait(2 * QApplication.doubleClickInterval() + 350)
         nodes = draft_nodes(source.params)
-        record("真实鼠标在裁空 XY 页落下两个路径节点", len(nodes) == 2, {
+        record("真实鼠标在置空 XY 页落下两个路径节点", len(nodes) == 2, {
             "nodes": [(node.x, node.y, node.label) for node in nodes],
             "active_source_id": controller.active_source_id,
             "parent_id": parent_id,
@@ -730,9 +762,9 @@ def main():
         record("路径草稿右键选择生成路径切片", outcome["found"], outcome)
         if not outcome["found"]:
             raise AssertionError(f"未找到路径生成菜单：{outcome}")
-        spec = wait_new_page(before, "path_slice", "path_slice", "裁空 XY 路径切片页")
+        spec = wait_new_page(before, "path_slice", "path_slice", "置空 XY 路径切片页")
         pages["path_slice"] = spec.page_id
-        register_page("裁空 XY 路径切片", spec, parent_id, expected_angle=ANGLE)
+        register_page("置空 XY 路径切片", spec, parent_id, expected_angle=ANGLE)
         reference = reference_spatial(window.left_workspace.page_specs[pages["erase"]], 0)
         model = PathSliceModel.from_params(spec.params)
         calibration = MomentumCalibration.create(
@@ -748,14 +780,14 @@ def main():
             valid_mask=np.ones(np.asarray(reference["data"]).shape, dtype=bool),
         )
         compare(
-            "路径切片由原始帧旋转与裁空结果独立取样",
+            "路径切片由原始帧旋转与置空结果独立取样",
             window.current_render_context["raw_intensity"], expected.intensity,
             rtol=3e-5, atol=3e-5,
             extra={"path_source_angle": spec.params["path_source"].get("rotation_angle")},
             production_issue=True,
         )
         capture("07-erased-xy-path.png")
-        executed.append("裁空 XY 通过真实鼠标选点和右键菜单创建路径切片并独立取样")
+        executed.append("置空 XY 通过真实鼠标选点和右键菜单创建路径切片并独立取样")
         required["path_slice"] = True
         return spec
 
@@ -791,7 +823,7 @@ def main():
             "reproduction": [
                 "加载 .local/data/WSe2_step.npz",
                 "原生 Z 轴旋钮设置 30° 并等待精确结果",
-                "在中央 X/Y/E 范围确认裁剪或裁空",
+                "在中央 X/Y/E 范围点浮窗「裁剪」或「置空」",
                 "从结果页点击画布切片或处理分析入口",
             ],
             "diagnostics": diagnostics(),
@@ -823,7 +855,8 @@ def main():
 
         attempted.add("edc")
         activate(crop_spec.page_id, "3d")
-        open_selection("crop")
+        selection_controller = open_box_select()
+        left_click_3d_box(selection_controller.active_selection_id)
         logical = crop_spec.params["crop_regions"][-1]["logical_bounds"]
         inner = (
             int(logical[0] + 0.20 * (logical[1] - logical[0])),
@@ -832,9 +865,10 @@ def main():
             int(logical[2] + 0.80 * (logical[3] - logical[2])),
             int(logical[4]), int(logical[5]),
         )
-        set_popup_bounds(_physical_bounds(window.current_render_context["coords"], inner))
+        set_popup_bounds(_physical_bounds(window.current_render_context["coords"], inner),
+                         selection_controller)
         expected_energy, expected_edc, captured_edc = _expected_curve(
-            window.current_render_context, window.crop_controller.selection,
+            window.current_render_context, selection_controller.selection,
         )
         close_selection_tools(keep_selection=True)
         before = set(window.left_workspace.page_specs)
@@ -861,7 +895,7 @@ def main():
 
         attempted.add("slice_dos")
         activate(crop_spec.page_id, "3d")
-        open_selection("crop")
+        open_box_select()
         close_selection_tools(keep_selection=True)
         # 3D 主页的切片积分按当前页全部交互盒框的并集逐帧求和；本页的盒框是
         # EDC 步骤留下的内缩盒，期望值按该盒掩膜独立复算，不再等于整页求和。
@@ -898,7 +932,7 @@ def main():
             xy_spec, _xy_parent = create_axis_slice(erase_spec.page_id, "xy")
             xz_spec, _xz_source_parent = create_axis_slice(erase_spec.page_id, "xz")
             yz_spec, _yz_parent = create_axis_slice(erase_spec.page_id, "yz")
-            executed.append("紧凑裁剪切片渲染失败后，改用非紧凑裁空页继续其余切片/派生验收；不替代失败项")
+            executed.append("紧凑裁剪切片渲染失败后，改用非紧凑置空页继续其余切片/派生验收；不替代失败项")
         required["axis_slices"] = True
         capture("05-rotated-source-yz.png")
         activate(xz_spec.page_id, "2d")
@@ -1023,7 +1057,7 @@ def main():
     finally:
         not_executed = [
             {
-                "item": "人工视觉复核：旋转裁剪、裁空、切片与分析结果图",
+                "item": "人工视觉复核：旋转裁剪、置空、切片与分析结果图",
                 "reason": "本次仅自动操作、数值断言和截图，未由人员逐张确认科研出图质量、选框/手柄可读性及布局。",
             },
             {
@@ -1038,7 +1072,7 @@ def main():
         if axis_source_fallback:
             not_executed.append({
                 "item": "30° 紧凑裁剪来源的 XY/XZ/YZ 全方向切片验收",
-                "reason": "XY 已复现生产渲染广播错误；XZ/YZ 不再对同一紧凑来源重复触发。后续切片来自非紧凑裁空页，不能记为紧凑裁剪切片通过。",
+                "reason": "XY 已复现生产渲染广播错误；XZ/YZ 不再对同一紧凑来源重复触发。后续切片来自非紧凑置空页，不能记为紧凑裁剪切片通过。",
             })
         for key in required_keys:
             if key not in attempted:

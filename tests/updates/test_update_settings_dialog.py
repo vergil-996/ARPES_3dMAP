@@ -182,6 +182,13 @@ class UpdateSettingsPanelTests(unittest.TestCase):
         self.assertFalse(panel.is_active())
         self.assertEqual(active_changed.call_args_list, [call(True), call(False)])
 
+    def test_source_hint_states_it_also_governs_the_plugin_catalog(self):
+        panel = self._panel(source=SOURCE_GITHUB)
+        self.assertIn("官方插件目录", panel.source_hint.text())
+
+        panel.source_combo.setCurrentIndex(panel.source_combo.findData(SOURCE_MATELAB))
+        self.assertIn("官方插件目录", panel.source_hint.text())
+
     def test_busy_disables_all_editing_and_check_controls_until_cleared(self):
         credentials = MatelabCredentials("user", "password")
         panel = self._panel(source=SOURCE_MATELAB, credentials=credentials)

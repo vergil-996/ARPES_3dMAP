@@ -6,7 +6,7 @@
 1. 平铺多视图下从原始 3D 页裁剪新建 V2：V2 首帧空白、相机朝向与 V1 一致且居中、
    V1 框选区被掏空并沿 V1→V2 方向流出、V2 从 V1 侧涌入点亮、V1 无粒子从边界向中心
    长回至完整基线、原始强度 sha1 不变；
-2. 平铺下从原始页裁空新建 V3：盒框外体素迁往 V3、V1 无粒子长回、V3 保持相同构图；
+2. 平铺下从原始页置空新建 V3：盒框外体素迁往 V3、V1 无粒子长回、V3 保持相同构图；
 3. 平铺下 V1 / V2 / V3 来回切焦：零误触发动画；
 4. 迁移播放中途（progress ≈ 0.3）点击另一视图 / 拖动视角 / 关视图：100 ms 内成对
    干净收尾，两端都不留掏空 / 空白残帧；
@@ -79,7 +79,7 @@ MIGRATION_TIMEOUT_S = 30.0
 #: 中断后成对收尾的时限（计划要求 100 ms）。
 CANCEL_BUDGET_S = 0.1
 
-#: 裁剪 / 裁空用的物理范围（kx / ky / E），落在 WSe₂ 数据范围内。
+#: 裁剪 / 置空用的物理范围（kx / ky / E），落在 WSe₂ 数据范围内。
 CROP_BOUNDS = (300.0, 1200.0, 300.0, 1200.0, -1.0, 1.0)
 ERASE_BOUNDS = (600.0, 900.0, 600.0, 900.0, -0.5, 0.5)
 
@@ -89,7 +89,7 @@ NOT_EXECUTED = []
 MANUAL_REVIEW = [
     "V1 流出与 V2 涌入的跨隙节奏感（延迟是否自然、空隙是否严格无泄漏）",
     "V1 无粒子长回的生长手感与起止时机",
-    "裁空（大块框外迁移）的粒子密度与观感是否清爽",
+    "置空（大块框外迁移）的粒子密度与观感是否清爽",
     "兄弟裁剪页双向互切（退场 + 吸回同屏）的清晰度与帧率体感",
 ]
 
@@ -316,7 +316,7 @@ def erase_bounds_around_max(ctx):
 
 
 def apply_selection(ctx, bounds, *, operation="crop", label="", settle=True):
-    """在当前页落一个三维选区并执行裁剪 / 裁空（走真实的 on_cut）。
+    """在当前页落一个三维选区并执行裁剪 / 置空（走真实的 on_cut）。
 
     ``settle=False`` 给双视图迁移用：迁移只有不到一秒，不能在等「渲染静默」时
     把它整段吃掉；调用方随后立刻等 ``migration_active``。
@@ -325,12 +325,13 @@ def apply_selection(ctx, bounds, *, operation="crop", label="", settle=True):
     ctx.window.crop_controller.set_selection(selection)
     before = ctx.window.left_workspace.current_spec()
     before_id = getattr(before, "page_id", None)
-    ctx.window.on_cut()
+    # 裁剪工具只有一个开关：裁剪 / 置空由 on_cut(operation) 决定。
+    ctx.window.on_cut(operation)
     after = ctx.window.left_workspace.current_spec()
     page_id = getattr(after, "page_id", None)
     created = after is not None and page_id != before_id
     record(
-        (label or "裁剪 / 裁空") + "创建了新页",
+        (label or "裁剪 / 置空") + "创建了新页",
         created,
         ""
         if created
@@ -340,7 +341,7 @@ def apply_selection(ctx, bounds, *, operation="crop", label="", settle=True):
     if not created:
         return None
     if settle and not render_settled(ctx):
-        record((label or "裁剪 / 裁空") + "首帧渲染落定", False, "渲染超时")
+        record((label or "裁剪 / 置空") + "首帧渲染落定", False, "渲染超时")
         return None
     return page_id
 
@@ -657,7 +658,7 @@ def _median(values):
 
 
 def verify_tile_migration(ctx, *, label, operation, bounds):
-    """平铺多视图：一次裁剪 / 裁空开新 3D 视图并核对双视图迁移全链路。"""
+    """平铺多视图：一次裁剪 / 置空开新 3D 视图并核对双视图迁移全链路。"""
     window = ctx.window
     before_views = list(window.left_workspace.view_order)
     before_sha1 = sha1_of(window)
@@ -819,15 +820,15 @@ def run_stage_tile_crop(ctx):
 
 
 def run_stage_tile_erase(ctx):
-    """② 平铺裁空开 V3。"""
+    """② 平铺置空开 V3。"""
     if not ctx.crop_page_id:
-        note_unexecuted("平铺裁空", "前一项裁剪没有建页，无法验证兄弟裁空")
+        note_unexecuted("平铺置空", "前一项裁剪没有建页，无法验证兄弟置空")
         return
     if not focus_page(ctx, ctx.home_page_id):
         return
     page_id = verify_tile_migration(
         ctx,
-        label="平铺裁空",
+        label="平铺置空",
         operation="erase",
         bounds=erase_bounds_around_max(ctx),
     )
@@ -1007,7 +1008,7 @@ def run_stage_zoomed(ctx):
     """⑤ 放大模式页面树：原始页 ↔ 裁剪页 ↔ 兄弟裁剪页。"""
     window = ctx.window
     if not ctx.crop_page_id or not ctx.erase_page_id:
-        note_unexecuted("放大模式页面切换", "缺少裁剪 / 裁空页面")
+        note_unexecuted("放大模式页面切换", "缺少裁剪 / 置空页面")
         return
     window._set_view_zoom(True)
     pump(ctx, 0.3)
@@ -1017,8 +1018,8 @@ def run_stage_zoomed(ctx):
     pairs = [
         (ctx.home_page_id, ctx.crop_page_id, "原始页 → 裁剪页"),
         (ctx.crop_page_id, ctx.home_page_id, "裁剪页 → 原始页"),
-        (ctx.crop_page_id, ctx.erase_page_id, "裁剪页 → 兄弟裁空页"),
-        (ctx.erase_page_id, ctx.home_page_id, "兄弟裁空页 → 原始页"),
+        (ctx.crop_page_id, ctx.erase_page_id, "裁剪页 → 兄弟置空页"),
+        (ctx.erase_page_id, ctx.home_page_id, "兄弟置空页 → 原始页"),
     ]
     for first, second, label in pairs:
         if not focus_page(ctx, first):
@@ -1236,7 +1237,7 @@ def main() -> int:
         run_stage_tile_erase(ctx)
         ctx.runs["tile_erase"] = {"page_id": ctx.erase_page_id}
     except Exception:
-        record("② 平铺裁空开 V3", False, traceback.format_exc())
+        record("② 平铺置空开 V3", False, traceback.format_exc())
     try:
         run_stage_focus(ctx)
     except Exception:

@@ -21,10 +21,13 @@ class _Workspace:
         self.added.append(spec)
 
 
-class _CropController:
-    def __init__(self, selections, events):
+class _SelectionController:
+    """框选控制器替身：只实现 EDC 用到的读取与改名接口。"""
+
+    def __init__(self, selections, events, names=None):
         self.selections = selections
         self.events = events
+        self.names = dict(names or {})
 
     def commit_edits(self):
         self.events.append("commit")
@@ -33,13 +36,16 @@ class _CropController:
         self.events.append(("selections", page_id))
         return tuple(self.selections)
 
+    def selection_name(self, selection_id):
+        return self.names.get(selection_id, "")
+
 
 class _EdcHost(EdcIntegrationMixin):
-    def __init__(self, spec, context, selections, raw_data, coords):
+    def __init__(self, spec, context, selections, raw_data, coords, names=None):
         self.left_workspace = _Workspace(spec)
         self.current_render_context = context
         self.events = []
-        self.crop_controller = _CropController(selections, self.events)
+        self.selection_controller = _SelectionController(selections, self.events, names)
         self.raw_data = raw_data
         self.coords = coords
         self.messages = []
@@ -204,7 +210,7 @@ class EdcIntegrationTests(unittest.TestCase):
         }
         return _EdcHost(spec, context, selections, self.raw_data, self.coords)
 
-    def _home_host(self, selections, *, context_data=None, data_bounds=None):
+    def _home_host(self, selections, *, context_data=None, data_bounds=None, names=None):
         spec = AnalysisPageSpec(
             "home",
             "Home",
@@ -221,7 +227,9 @@ class EdcIntegrationTests(unittest.TestCase):
         context = {"view": "3d", "data": context_data, "coords": self.coords}
         if data_bounds is not None:
             context.update(data_bounds=data_bounds, full_shape=self.raw_data.shape[:3])
-        return _EdcHost(spec, context, selections, self.raw_data, self.coords)
+        return _EdcHost(
+            spec, context, selections, self.raw_data, self.coords, names
+        )
 
     @staticmethod
     def _curves(spec):
@@ -544,6 +552,47 @@ class EdcIntegrationTests(unittest.TestCase):
         source = np.sum(self.raw_data[..., 1:3], axis=3, dtype=np.float64)
         np.testing.assert_allclose(
             curves[0]["y_data"], np.sum(source[0:2, 0:2, 0:3], axis=(0, 1))
+        )
+
+    def test_custom_box_name_becomes_the_single_curve_and_page_title(self):
+        selection = CropSelection(
+            "3d", ("X", "Y", "E"), (-1.0, -0.5, 0.0, 1.0, 0.0, 2.0)
+        )
+        host = self._home_host([(3, selection)], names={3: "Γ点 A"})
+
+        page_id = host._create_edc_result_from_selections()
+
+        self.assertIsNotNone(page_id)
+        page = host.left_workspace.added[0]
+        self.assertEqual(page.page_kind, "edc_curve")
+        curve = page.params["base_curve"]
+        # 自定义名称同时覆盖曲线标题、图例标签与单曲线页的页面标题。
+        self.assertEqual(curve["title"], "Γ点 A")
+        self.assertEqual(curve["label"], "Γ点 A")
+        self.assertEqual(page.title, "Γ点 A")
+        self.assertEqual(page.params["curve_metadata"][0]["selection_id"], "3")
+
+    def test_unnamed_boxes_keep_numbered_titles_beside_named_ones(self):
+        first = CropSelection(
+            "3d", ("X", "Y", "E"), (-1.0, -0.5, 0.0, 1.0, 0.0, 2.0)
+        )
+        second = CropSelection(
+            "3d", ("X", "Y", "E"), (0.5, 1.0, 1.0, 3.0, -2.0, -0.5)
+        )
+        host = self._home_host([(1, first), (2, second)], names={2: "区域B"})
+
+        page_id = host._create_edc_result_from_selections()
+
+        self.assertIsNotNone(page_id)
+        page = host.left_workspace.added[0]
+        self.assertEqual(page.page_kind, "curve_comparison_1d")
+        curves = self._curves(page)
+        self.assertEqual([curve["title"] for curve in curves], ["EDC #1", "区域B"])
+        self.assertEqual([curve["label"] for curve in curves], ["EDC #1", "区域B"])
+        self.assertEqual(page.title, "EDC Curves (2 selections)")
+        self.assertEqual(
+            [item["selection_id"] for item in page.params["curve_metadata"]],
+            ["1", "2"],
         )
 
     def test_single_3d_selection_freezes_standard_snapshot_and_export_metadata(self):

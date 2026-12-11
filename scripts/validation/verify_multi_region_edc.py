@@ -197,7 +197,7 @@ def _visible_renderer_texts(renderer):
 def main():
     args = _arguments()
 
-    from PyQt5.QtCore import Qt, QTimer, QPoint
+    from PyQt5.QtCore import QEvent, Qt, QTimer, QPoint
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QApplication
 
@@ -344,31 +344,46 @@ def main():
         QTest.mouseClick(button, Qt.LeftButton, Qt.NoModifier, button.rect().center())
         app.processEvents()
 
+    def type_into(edit, text):
+        """逐字符发真实按键事件（会触发 textEdited），用于中文 / 希腊字母改名。"""
+        from PyQt5.QtGui import QKeyEvent
+
+        QTest.mouseClick(edit, Qt.LeftButton, Qt.NoModifier, edit.rect().center())
+        QTest.keyClick(edit, Qt.Key_A, Qt.ControlModifier)
+        for char in text:
+            QApplication.sendEvent(edit, QKeyEvent(QEvent.KeyPress, 0, Qt.NoModifier, char))
+        app.processEvents()
+
     def validate_toolbar_placement():
         overlay = window.canvas_tool_overlay
         secondary = [overlay.new_region_button, overlay.edc_button, overlay.slice_dos_button]
         primary_ok = all(
             button.parentWidget() is overlay and overlay.selection_panel.layout().indexOf(button) < 0
-            for button in (window.btn_tb_crop, window.btn_tb_erase)
-        )
+            for button in (window.btn_tb_crop, overlay.selection_button)
+        ) and not hasattr(window, "btn_tb_erase") and not hasattr(overlay, "erase_button")
         secondary_ok = all(
             button.parentWidget() is overlay.selection_panel
             and overlay.selection_panel.layout().indexOf(button) >= 0
             for button in secondary
         )
-        record("裁剪/裁空位于画布初级栏，新增/EDC/切片积分位于框选次级栏", (
+        record("裁剪/框选范围位于画布初级栏且无独立置空按钮，新增/EDC/切片积分位于框选次级栏", (
             primary_ok and secondary_ok
             and overlay.slice_dos_button.toolTip() == "切片内强度积分"
         ), {
             "crop_parent": window.btn_tb_crop.parentWidget().objectName(),
-            "erase_parent": window.btn_tb_erase.parentWidget().objectName(),
+            "selection_parent": overlay.selection_button.parentWidget().objectName(),
+            "has_erase_button": hasattr(window, "btn_tb_erase"),
             "secondary": [button.toolTip() for button in secondary],
         })
 
     def validate_selection_labels(expected_ids, view):
-        controller = window.crop_controller
+        controller = window.selection_controller
         labels = [controller.selection_label(selection_id) for selection_id in expected_ids]
-        expected = [f"Z{selection_id}" for selection_id in expected_ids]
+        # 标号是「自定义名称或 Z{编号}」：未改名时仍是 Z{编号}。
+        expected = []
+        for selection_id in expected_ids:
+            entry = controller.entry(selection_id)
+            expected.append(entry.name or f"Z{selection_id}" if entry is not None else f"Z{selection_id}")
         if view.casefold() == "2d":
             visible = [
                 window.axis_crop_selectors[selection_id]._label_artist.get_text()
@@ -377,42 +392,48 @@ def main():
             ]
         else:
             visible = _visible_renderer_texts(getattr(window, "_crop_box_renderer", None))
-        record(f"{view} 每个选区显示稳定 Z 标号", (
+        record(f"{view} 每个选区显示自定义名称或 Z 标号", (
             labels == expected and len(set(labels)) == len(expected_ids)
             and all(label in visible for label in expected)
         ), {"selection_ids": list(expected_ids), "labels": labels, "visible_texts": visible})
 
     def capture_popup(name):
         path = args.output_dir / name
-        popup = window.crop_controller.popup
+        popup = window.selection_controller.popup
         ok = popup.isVisible() and popup.grab().save(str(path))
         artifacts.append({"name": name, "path": str(path), "saved": bool(ok),
                           "automatic_capture": True})
         record(f"自动截图选区弹窗 {name}", ok, str(path))
 
     def validate_selection_popup(selection_id):
-        controller = window.crop_controller
+        controller = window.selection_controller
         popup = controller.popup
-        selection = dict(controller.selections_for_page()).get(selection_id)
+        entry = controller.entry(selection_id)
+        selection = None if entry is None else entry.selection
         label = controller.selection_label(selection_id)
         actual = tuple(float(edit.text()) for edit in popup.edits[:len(selection.bounds)])
+        # 浮窗按 12 位有效数字显示，上下限只做近似比较。
+        bounds_match = np.allclose(actual, selection.bounds, rtol=1e-9, atol=1e-12)
         ok = (
             popup.isVisible() and controller.active_selection_id == selection_id
-            and controller.selection == selection and actual == tuple(selection.bounds)
-            and label in popup.title_label.text()
+            and controller.selection == selection and bounds_match
+            and popup.title_label.text() == f"框选范围 {label}"
+            and popup.name_edit.text() == (entry.name if entry is not None else "")
             and popup.remove_button.isVisible() and popup.remove_button.isEnabled()
+            and not hasattr(popup, "crop_button") and not hasattr(popup, "erase_button")
         )
-        record(f"右键 {label} 手柄只编辑对应选区并可移除", ok, {
+        record(f"左键轻点 {label} 盒框只编辑对应选区并可移除", ok, {
             "expected_id": selection_id,
             "active_id": controller.active_selection_id,
             "title": popup.title_label.text(),
+            "name": popup.name_edit.text(),
             "expected_bounds": selection.bounds,
             "actual_bounds": actual,
         })
         if not ok:
-            raise AssertionError(f"{label} 手柄右键弹窗不符合选区契约")
+            raise AssertionError(f"{label} 左键轻点弹窗不符合框选契约")
 
-    def right_click_2d_selection(selection_id, *, remove=False):
+    def left_click_2d_selection(selection_id, *, remove=False):
         selector = window.axis_crop_selectors[selection_id]
         x0, x1, y0, y1 = selector.extents
         pixel_x, pixel_y = window.ax_2d.transData.transform(((x0 + x1) / 2, (y0 + y1) / 2))
@@ -421,13 +442,13 @@ def main():
             int(round(pixel_x / ratio)),
             int(round((window.canvas_2d.figure.bbox.height - pixel_y) / ratio)),
         )
-        QTest.mouseClick(window.canvas_2d, Qt.RightButton, Qt.NoModifier, position)
+        QTest.mouseClick(window.canvas_2d, Qt.LeftButton, Qt.NoModifier, position)
         app.processEvents()
         validate_selection_popup(selection_id)
         capture_popup(f"popup-2d-z{selection_id}.png")
         if remove:
             before = dict(selections())
-            click(window.crop_controller.popup.remove_button, f"移除 Z{selection_id}")
+            click(window.selection_controller.popup.remove_button, f"移除 Z{selection_id}")
             after = dict(selections())
             ok = selection_id not in after and set(after) == set(before) - {selection_id}
             state["2d_remove"] = ok
@@ -436,7 +457,36 @@ def main():
                 "selectors": list(window.axis_crop_selectors),
             })
 
-    def right_click_3d_selection(selection_id, *, remove=False):
+    def right_click_2d_selection_does_not_open(selection_id):
+        """右键盒框不再呼出交互框：只收起已有浮窗，模态菜单由宿主另行处理。"""
+        selector = window.axis_crop_selectors[selection_id]
+        x0, x1, y0, y1 = selector.extents
+        pixel_x, pixel_y = window.ax_2d.transData.transform(((x0 + x1) / 2, (y0 + y1) / 2))
+        ratio = float(window.canvas_2d.devicePixelRatioF())
+        position = QPoint(
+            int(round(pixel_x / ratio)),
+            int(round((window.canvas_2d.figure.bbox.height - pixel_y) / ratio)),
+        )
+        window.selection_controller.popup.hide()
+        app.processEvents()
+
+        def close_menus():
+            from PyQt5.QtWidgets import QMenu
+
+            for widget in QApplication.topLevelWidgets():
+                if isinstance(widget, QMenu) and widget.isVisible():
+                    widget.close()
+
+        # 工具模式下右键只弹轴标题菜单（exec_ 阻塞）：排两个定时器把它关掉。
+        QTimer.singleShot(120, close_menus)
+        QTimer.singleShot(400, close_menus)
+        QTest.mouseClick(window.canvas_2d, Qt.RightButton, Qt.NoModifier, position)
+        app.processEvents()
+        QTest.qWait(500)
+        close_menus()
+        return not window.selection_controller.popup.isVisible()
+
+    def left_click_3d_selection(selection_id, *, remove=False):
         from PyQt5.QtCore import QPoint
 
         import vtk
@@ -452,14 +502,16 @@ def main():
         renderer.WorldToDisplay()
         display = renderer.GetDisplayPoint()
         target = window.plotter.interactor
-        position = QPoint(int(round(display[0])), int(round(target.height() - display[1])))
-        QTest.mouseClick(target, Qt.RightButton, Qt.NoModifier, position)
+        ratio = float(target.devicePixelRatioF()) or 1.0
+        position = QPoint(int(round(display[0] / ratio)),
+                          int(round(target.height() - display[1] / ratio)))
+        QTest.mouseClick(target, Qt.LeftButton, Qt.NoModifier, position)
         app.processEvents()
         validate_selection_popup(selection_id)
         capture_popup(f"popup-3d-z{selection_id}.png")
         if remove:
             before = dict(selections())
-            click(window.crop_controller.popup.remove_button, f"移除 Z{selection_id}")
+            click(window.selection_controller.popup.remove_button, f"移除 Z{selection_id}")
             after = dict(selections())
             ok = selection_id not in after and set(after) == set(before) - {selection_id}
             state["3d_remove"] = ok
@@ -572,8 +624,10 @@ def main():
                                "normal_range": frozen_range})
         return ok
 
-    def set_popup_bounds(bounds):
-        popup = window.crop_controller.popup
+    def set_popup_bounds(bounds, controller=None):
+        # 默认写框选工具的活动盒框；裁剪草稿显式传 crop_controller。
+        controller = window.selection_controller if controller is None else controller
+        popup = controller.popup
         if not popup.isVisible():
             raise AssertionError("范围浮窗未打开，无法输入选区")
         if len(bounds) != 4 and len(bounds) != 6:
@@ -585,13 +639,13 @@ def main():
             QTest.keyClicks(edit, format(value, ".12g"))
             QTest.keyClick(edit, Qt.Key_Return)
             app.processEvents()
-        actual = window.crop_controller.selection.bounds
+        actual = controller.selection.bounds
         if not np.allclose(actual, expected, rtol=0.0, atol=0.0):
             raise AssertionError(f"浮窗范围提交不一致：{actual} != {expected}")
         return expected
 
     def selections():
-        return tuple(window.crop_controller.selections_for_page(current_page_id()))
+        return tuple(window.selection_controller.selections_for_page(current_page_id()))
 
     def volume_opacity():
         volume = window._find_main_volume()
@@ -730,7 +784,7 @@ def main():
 
     def step_master_toggle():
         overlay = window.canvas_tool_overlay
-        controller = window.crop_controller
+        controller = window.selection_controller
         validate_toolbar_placement()
         click(overlay.selection_button, "主框选")
         first = controller.selection
@@ -749,8 +803,40 @@ def main():
             and controller.selection == first and len(selections()) == 1
             and len(window.axis_crop_selectors) == 1
         ))
+        # 工具互斥：打开裁剪时框选按钮置灰、浮窗收起、框选盒框全部隐藏。
+        click(window.btn_tb_crop, "初级裁剪")
+        crop_popup = window.crop_controller.popup
+        record("打开裁剪工具会置灰框选工具并收起其浮窗与盒框", (
+            window.btn_tb_crop.isChecked() and not overlay.selection_button.isChecked()
+            and window.crop_controller.enabled and not controller.enabled
+            and not controller.popup.isVisible()
+            and set(window.axis_crop_selectors) == {0}
+        ), {
+            "crop_checked": window.btn_tb_crop.isChecked(),
+            "selection_checked": overlay.selection_button.isChecked(),
+            "selection_popup": controller.popup.isVisible(),
+            "selectors": list(window.axis_crop_selectors),
+        })
+        record("裁剪草稿无编号且浮窗只有裁剪/置空", (
+            crop_popup.isVisible() and crop_popup.title_label.text() == "裁剪范围"
+            and window._visible_box_entries() == [(0, window.crop_controller.selection, "")]
+            and crop_popup.crop_button.text() == "裁剪"
+            and crop_popup.erase_button.text() == "置空"
+            and not hasattr(crop_popup, "remove_button")
+        ), {"entries": window._visible_box_entries(),
+            "title": crop_popup.title_label.text()})
+        click(window.btn_tb_crop, "关闭裁剪")
+        click(overlay.selection_button, "重新打开框选")
+        record("反向切回框选后裁剪按钮置灰、浮窗收起且草稿恢复", (
+            not window.btn_tb_crop.isChecked() and controller.enabled
+            and controller.selection == first and len(selections()) == 1
+            and not window.crop_controller.popup.isVisible()
+            and set(window.axis_crop_selectors) == {controller.active_selection_id}
+        ), {"selection": len(selections()),
+            "selectors": list(window.axis_crop_selectors),
+            "crop_popup": window.crop_controller.popup.isVisible()})
         validate_selection_labels([controller.active_selection_id], "2D")
-        executed.append("主框选按钮展开/收起/再展开及草稿、Z 标号保留")
+        executed.append("主框选按钮展开/收起/再展开及草稿、Z 标号保留；裁剪/框选工具互斥")
         step_2d_ready()
 
     def step_2d_ready():
@@ -759,14 +845,29 @@ def main():
         overlay = window.canvas_tool_overlay
         if not overlay.selection_button.isChecked():
             click(overlay.selection_button, "主框选")
-        click(window.btn_tb_crop, "初级裁剪")
+        controller = window.selection_controller
         regions = _regions_2d(window.core.raw_data.shape[:3])
         coords = window.current_render_context["coords"]
+        first_id = controller.active_selection_id
+        # 左键轻点盒框呼出交互框（右键不再呼出）；随后在浮窗里改数值。
+        left_click_2d_selection(first_id)
         first_bounds = set_popup_bounds(_physical_bounds(coords, regions[0])[:4])
-        first_id = window.crop_controller.active_selection_id
         click(overlay.new_region_button, "新增框选范围")
+        second_id = controller.active_selection_id
         second_bounds = set_popup_bounds(_physical_bounds(coords, regions[1])[:4])
-        second_id = window.crop_controller.active_selection_id
+        # 2D 改名实时刷新画布标号与弹窗标题（中文），清空恢复 Z{编号}。
+        type_into(controller.popup.name_edit, "区域A")
+        label_2d = window.axis_crop_selectors[second_id]._label_artist.get_text()
+        record("2D 盒框改名实时更新标号与弹窗标题", (
+            controller.popup.title_label.text() == "框选范围 区域A"
+            and label_2d == "区域A"
+        ), {"title": controller.popup.title_label.text(), "label": label_2d})
+        QTest.keyClick(controller.popup.name_edit, Qt.Key_A, Qt.ControlModifier)
+        QTest.keyClick(controller.popup.name_edit, Qt.Key_Backspace)
+        app.processEvents()
+        record("2D 清空区域名称恢复 Z{编号}",
+               window.axis_crop_selectors[second_id]._label_artist.get_text() == f"Z{second_id}",
+               {"label": window.axis_crop_selectors[second_id]._label_artist.get_text()})
         state["2d_selections"] = selections()
         validate_selection_labels([first_id, second_id], "2D")
         record("2D 次级新增范围得到两个不同选框", (
@@ -775,7 +876,9 @@ def main():
             and set(window.axis_crop_selectors) == {first_id, second_id}
         ), {"selection_ids": [first_id, second_id], "regions": regions,
             "selector_count": len(window.axis_crop_selectors)})
-        click(window.btn_tb_crop, "初级裁剪")
+        record("右键盒框不再呼出框选交互框",
+               right_click_2d_selection_does_not_open(second_id),
+               {"popup": controller.popup.isVisible(), "mode": window._box_mode()})
         capture("02-2d-two-selections.png")
 
         spec = window.left_workspace.page_specs[parent_id]
@@ -815,18 +918,19 @@ def main():
         capture("03-2d-two-curves.png")
         executed.append("2D 双曲线比较页来源、energy、简洁图例和积分强度数值核对")
         window.left_workspace.activate_page(state["2d_parent"])
-        wait_for("返回原 E(Z) 页准备裁空来源", lambda: page_ready(state["2d_parent"], "2d"),
+        wait_for("返回原 E(Z) 页准备置空来源", lambda: page_ready(state["2d_parent"], "2d"),
                  step_erase_source_start)
 
     def step_erase_source_start():
-        controller = window.crop_controller
         second_id = state["2d_selections"][-1][0]
-        if not controller.activate_selection(second_id):
-            raise AssertionError("无法重新激活第二个二维选区")
+        erase_selection = dict(state["2d_selections"])[second_id]
         state["erase_source_before"] = set(window.left_workspace.page_specs)
-        click(window.btn_tb_erase, "初级裁空")
-        click(controller.popup.apply_button, "应用裁空")
-        wait_for("二维裁空来源页", lambda: (
+        # 置空属于裁剪工具：打开「裁剪」，把草稿设成第二个二维框选范围，再点浮窗「置空」。
+        click(window.btn_tb_crop, "初级裁剪")
+        crop_controller = window.crop_controller
+        set_popup_bounds(erase_selection.bounds, crop_controller)
+        click(crop_controller.popup.erase_button, "应用置空")
+        wait_for("二维置空来源页", lambda: (
             len(set(window.left_workspace.page_specs) - state["erase_source_before"]) == 1
             and current_page_id() not in state["erase_source_before"]
             and window.left_workspace.current_spec().source_page_id == state["2d_parent"]
@@ -840,10 +944,13 @@ def main():
         regions = list(spec.params.get("crop_regions") or ())
         erased_context_data = (window.current_render_context or {}).get("data")
         erased_data = np.asarray(erased_context_data) if erased_context_data is not None else np.asarray([])
-        record("二维裁空来源冻结 erase 区域且视图含 NaN", (
+        record("二维置空来源冻结 erase 区域、标题前缀与自动退出", (
             len(regions) == 1 and regions[0].get("operation") == "erase"
             and bool(np.isnan(erased_data).any())
+            and spec.title.startswith("置空 - ")
+            and window._box_mode() == "none" and not window.btn_tb_crop.isChecked()
         ), {"page_id": spec.page_id, "page_kind": spec.page_kind,
+            "title": spec.title, "mode": window._box_mode(),
             "source_page_id": spec.source_page_id, "crop_regions": regions,
             "nan_count": int(np.isnan(erased_data).sum()) if erased_data.size else 0})
 
@@ -857,15 +964,15 @@ def main():
         overlay = window.canvas_tool_overlay
         if not overlay.selection_button.isChecked():
             click(overlay.selection_button, "主框选")
-        if not window.crop_controller.popup.isVisible():
-            if window.btn_tb_erase.isChecked():
-                click(window.btn_tb_erase, "初级裁空")
-            click(window.btn_tb_erase, "初级裁空")
+        controller = window.selection_controller
+        active_id = controller.active_selection_id
+        if not controller.popup.isVisible():
+            left_click_2d_selection(active_id)
         coords = window.current_render_context["coords"]
         set_popup_bounds(_physical_bounds(coords, state["erase_full_region"])[:4])
         state["erase_edc_before"] = set(window.left_workspace.page_specs)
         click(overlay.edc_button, "生成 EDC")
-        wait_for("二维裁空来源的单条 EDC", lambda: (
+        wait_for("二维置空来源的单条 EDC", lambda: (
             len(set(window.left_workspace.page_specs) - state["erase_edc_before"]) == 1
             and current_page_id() not in state["erase_edc_before"]
             and window.left_workspace.current_spec().page_kind == "edc_curve"
@@ -913,27 +1020,47 @@ def main():
             "max_intensity_error": float(np.nanmax(np.abs(actual_intensity - expected_intensity)))
             if actual_intensity.shape == expected_intensity.shape and actual_intensity.size else None,
         }
-        record("二维裁空来源 EDC 不重新包含已裁数据", state["erase_edc"], detail)
+        record("二维置空来源 EDC 不重新包含已裁数据", state["erase_edc"], detail)
         numeric_checks.append({"label": "2D erase-source EDC", **detail,
                                "energy_ok": energy_ok, "intensity_ok": intensity_ok,
                                "source_ok": source_ok, "cropped_data_excluded": excluded})
         capture("03b-2d-erase-source-edc.png")
-        executed.append("真实裁空来源页及单条 EDC 独立 NaN 重放数值核对")
+        executed.append("真实置空来源页及单条 EDC 独立 NaN 重放数值核对")
         window.left_workspace.activate_page(state["2d_parent"])
+        # 先只等页面就绪（后续步骤留到下面那个等待里触发，避免提前跑整条链路）。
+        wait_for("返回原 kx-ky 页", lambda: page_ready(state["2d_parent"], "2d"), lambda: None)
+        # 置空成功后已自动退出裁剪模式：回到原页要重新打开框选工具，2D 选框才会显示。
+        if window._box_mode() != "box_select":
+            click(window.canvas_tool_overlay.selection_button, "框选范围")
         wait_for("返回原 kx-ky 页验收手柄弹窗", lambda: (
             page_ready(state["2d_parent"], "2d") and len(window.axis_crop_selectors) == 2
         ), step_2d_remove)
 
     def step_2d_remove():
         second_id = state["2d_selections"][-1][0]
-        right_click_2d_selection(second_id, remove=True)
+        left_click_2d_selection(second_id, remove=True)
         wait_for("2D 选区移除后重绘", lambda: (
             len(selections()) == 1 and len(window.axis_crop_selectors) == 1
-        ), step_slice_dos_prepare)
+        ), step_2d_refill)
+
+    def step_2d_refill():
+        # 编号池按页独立：删掉 Z2 后，下一次新建复填最小空闲正整数（仍是 Z2）。
+        controller = window.selection_controller
+        removed_id = state["2d_selections"][-1][0]
+        click(window.canvas_tool_overlay.new_region_button, "新增框选范围")
+        refilled = controller.active_selection_id
+        record("删除后下一次新建复填最小空闲编号", refilled == removed_id, {
+            "removed": removed_id, "refilled": refilled,
+            "entries": [entry.selection_id for entry in controller.entries_for_page()],
+        })
+        record("复填的标签仍是 Z{编号}",
+               controller.selection_label(refilled) == f"Z{refilled}",
+               {"label": controller.selection_label(refilled)})
+        step_slice_dos_prepare()
 
     def step_slice_dos_prepare():
         first_id, _selection = selections()[0]
-        if not window.crop_controller.activate_selection(first_id):
+        if not window.selection_controller.activate_selection(first_id):
             raise AssertionError("无法激活保留的 2D 选区")
         region = state["2d_regions"][0]
         normal_range = (1, max(1, window.core.raw_data.shape[2] // 2))
@@ -968,7 +1095,11 @@ def main():
             spec, state["slice_parent"], state["slice_expected"], state["slice_normal_range"]
         )
         capture("03c-2d-selection-slice-dos.png")
-        executed.append("右键 2D 手柄核对并移除 Z 选区；次级按钮按活动框选和法向区间创建切片积分")
+        executed.append("左键轻点 2D 盒框核对并移除 Z 选区；次级按钮按活动框选和法向区间创建切片积分")
+        # 回 home 前先关掉框选：否则 home 一激活就带草稿、volume 已淡化，
+        # 后面「原始透明度 -> 淡化 -> 恢复」的对照就失去基线。
+        if window.canvas_tool_overlay.selection_button.isChecked():
+            click(window.canvas_tool_overlay.selection_button, "关闭主框选")
         window.left_workspace.activate_page(window.left_workspace.home_page_id)
         wait_for("返回 3D home", lambda: (
             current_page_id() == window.left_workspace.home_page_id
@@ -985,17 +1116,35 @@ def main():
             click(overlay.selection_button, "主框选")
         if len(selections()) != 1:
             raise AssertionError(f"返回 home 后预期保留首个交互盒，实际 {len(selections())}")
-        click(window.btn_tb_crop, "初级裁剪")
+        controller = window.selection_controller
         regions = _regions_3d(window.core.raw_data.shape[:3])
         coords = window.current_render_context["coords"]
+        first_id = controller.active_selection_id
+        left_click_3d_selection(first_id)
         first_bounds = set_popup_bounds(_physical_bounds(coords, regions[0]))
-        first_id = window.crop_controller.active_selection_id
         validate_selection_labels([first_id], "3D")
         validate_crop_widgets([first_id], "单个 3D box 原生 Enabled 与可见 renderer props")
         first_capture = capture("04-3d-first-box.png")
         click(overlay.new_region_button, "新增框选范围")
+        second_id = controller.active_selection_id
         second_bounds = set_popup_bounds(_physical_bounds(coords, regions[1]))
-        second_id = window.crop_controller.active_selection_id
+        # 改名实时刷新 3D 标号与弹窗标题（中文 + 希腊字母），清空后恢复 Z{编号}。
+        popup = controller.popup
+        type_into(popup.name_edit, "Γ点")
+        renamed_texts = _visible_renderer_texts(getattr(window, "_crop_box_renderer", None))
+        record("框选盒框改名实时更新 3D 标号与弹窗标题", (
+            popup.title_label.text() == "框选范围 Γ点"
+            and controller.selection_label(second_id) == "Γ点"
+            and "Γ点" in renamed_texts
+        ), {"title": popup.title_label.text(), "texts": renamed_texts})
+        QTest.keyClick(popup.name_edit, Qt.Key_A, Qt.ControlModifier)
+        QTest.keyClick(popup.name_edit, Qt.Key_Backspace)
+        app.processEvents()
+        record("清空区域名称恢复 Z{编号}", (
+            controller.selection_label(second_id) == f"Z{second_id}"
+            and popup.title_label.text() == f"框选范围 Z{second_id}"
+        ), {"title": popup.title_label.text(),
+            "label": controller.selection_label(second_id)})
         state["3d_selections"] = selections()
         validate_selection_labels([first_id, second_id], "3D")
         record("3D home 新增第二个交互盒并设置不同 X/Y/E", (
@@ -1035,13 +1184,12 @@ def main():
             and np.allclose(volume_opacity(), expected_dimmed, rtol=0.0, atol=1e-12)
         ), {"original": state["3d_original_opacity"], "actual": volume_opacity(),
             "expected": expected_dimmed})
-        click(window.btn_tb_crop, "初级裁剪")
         activated = []
         for selection_id in (first_id, second_id):
             active_box = window._crop_box_widgets[selection_id]
             active_box.InvokeEvent("InteractionEvent")
             app.processEvents()
-            activated.append(window.crop_controller.active_selection_id)
+            activated.append(window.selection_controller.active_selection_id)
             active_box.InvokeEvent("EndInteractionEvent")
         record("两个原生 3D widget 均可独立激活", activated == [first_id, second_id], {
             "expected": [first_id, second_id], "actual": activated,
@@ -1105,7 +1253,7 @@ def main():
     def step_3d_remove():
         ids = [selection_id for selection_id, _selection in state["3d_selections"]]
         validate_selection_labels(ids, "3D")
-        right_click_3d_selection(ids[-1], remove=True)
+        left_click_3d_selection(ids[-1], remove=True)
         wait_for("3D 选区移除后重绘", lambda: (
             len(selections()) == 1 and len(window._crop_box_widgets) == 1
         ), step_request_xz)
@@ -1123,13 +1271,15 @@ def main():
         overlay = window.canvas_tool_overlay
         if not overlay.selection_button.isChecked():
             click(overlay.selection_button, "主框选")
-        if not window.btn_tb_crop.isChecked():
-            click(window.btn_tb_crop, "初级裁剪")
+        controller = window.selection_controller
+        # 每页独立编号池：新开页面的第一个框选盒框从 Z1 起。
+        page_ids = [entry.selection_id for entry in controller.entries_for_page()]
+        record("另一页框选编号独立从 Z1 起", page_ids == [1], {"ids": page_ids})
         nx, ny, ne = window.core.raw_data.shape[:3]
         region = (1, max(2, nx // 3), 1, max(2, ny // 2), 1, max(2, ne // 2))
         coords = window.current_render_context["coords"]
+        left_click_2d_selection(controller.active_selection_id)
         set_popup_bounds(_physical_bounds_for_axes(coords, region, ("X", "E")))
-        click(window.btn_tb_crop, "关闭初级裁剪浮窗")
         state["xz_parent"] = current_page_id()
         state["xz_region"] = region
         commit_normal_interval(1, region[2], region[3])
@@ -1173,14 +1323,13 @@ def main():
         overlay = window.canvas_tool_overlay
         if not overlay.selection_button.isChecked():
             click(overlay.selection_button, "主框选")
-        if not window.btn_tb_crop.isChecked():
-            click(window.btn_tb_crop, "初级裁剪")
+        controller = window.selection_controller
         nx, ny, ne = window.core.raw_data.shape[:3]
         region = (1, max(2, nx // 2), 1, max(2, ny // 3),
                   max(1, ne // 2), ne - 2)
         coords = window.current_render_context["coords"]
+        left_click_2d_selection(controller.active_selection_id)
         set_popup_bounds(_physical_bounds_for_axes(coords, region, ("Y", "E")))
-        click(window.btn_tb_crop, "关闭初级裁剪浮窗")
         state["yz_parent"] = current_page_id()
         state["yz_region"] = region
         commit_normal_interval(0, region[0], region[1])

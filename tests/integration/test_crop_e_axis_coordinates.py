@@ -14,6 +14,7 @@ from bandscope.app.refactored_app import My3DAnalyzer
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.crop_model import CropSelection, apply_selection, export_cropped_context
 from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from bandscope.ui.result_workspace import AnalysisPageSpec
 
 
@@ -25,6 +26,8 @@ class CropEAxisCoordinateTests(unittest.TestCase):
     def setUp(self):
         self.parent = QWidget()
         self.controller = CropController(self.parent)
+        # 工具开着：页面激活时由宿主补草稿（activate 自己只恢复）。
+        self.controller.enabled = True
         self.core = AnalyzerCore()
         self.core.coords = {"X": np.arange(3.), "Y": np.arange(4.),
                             "E": np.array([-2., -1.4, -.8, -.3, -.1, 0.])}
@@ -35,7 +38,11 @@ class CropEAxisCoordinateTests(unittest.TestCase):
         self.switch.isChecked = lambda: self.switch.checked
         self.analyzer.timeline_bar = SimpleNamespace(switch_flip=self.switch)
         self.analyzer.crop_controller = self.controller
+        self.analyzer.selection_controller = SelectionBoxController(self.parent)
         self.analyzer._update_crop_cursor = Mock()
+        self.analyzer.current_render_context = None
+        # 盒框渲染不是本文件的关注点：几何与持久化走真实代码。
+        self.analyzer._rebuild_box_interaction = Mock()
 
     def tearDown(self):
         self.controller.popup.hide()
@@ -57,9 +64,13 @@ class CropEAxisCoordinateTests(unittest.TestCase):
             for operation in ("crop", "erase"):
                 with self.subTest(descending=energy[0] > energy[-1], operation=operation):
                     self.controller.clear()
-                    self.controller.set_operation(operation)
+                    # clear 会顺手关掉工具：这一步之后仍然是「工具开着」的交互。
+                    self.controller.enabled = True
                     context = self.context(1, 3)
                     self.activate(context)
+                    # 裁剪 / 置空共用同一个无编号草稿：操作只影响执行，不改几何。
+                    self.controller.set_selection(replace(
+                        self.controller.selection, operation=operation), notify=False)
                     rendered = self.analyzer._render_context_for_visual_flip(context)
                     expected = sorted(rendered["coords"]["E"][1:4][[0, -1]])
                     actual = [float(edit.text()) for edit in self.controller.popup.edits[4:6]]
@@ -144,7 +155,7 @@ class CropEAxisCoordinateTests(unittest.TestCase):
                 self.analyzer._persist_active_page_state = Mock()
                 self.analyzer._make_unique_page_title = lambda title: title
                 self.analyzer._make_page_id = lambda: "result"
-                self.analyzer.on_cut()
+                self.analyzer.on_cut(operation)
                 page = self.analyzer.left_workspace.add_page.call_args.args[0]
                 saved = page.params["crop_regions"][0]
                 self.assertFalse(saved["e_flip"])

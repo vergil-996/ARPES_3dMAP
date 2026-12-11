@@ -47,12 +47,12 @@ class CanvasToolOverlayTests(unittest.TestCase):
         parent.resize(800, 600)
         overlay = CanvasToolOverlay(parent)
         self.addCleanup(parent.deleteLater)
-        buttons = [overlay.crop_button, overlay.erase_button, overlay.export_button]
+        buttons = [overlay.crop_button, overlay.export_button]
         return parent, overlay, buttons
 
     def test_existing_actions_move_into_the_canvas_tool_group(self):
         parent, overlay, buttons = self.make_overlay()
-        crop_button, erase_button, export_button = buttons
+        crop_button, export_button = buttons
         self.assertIs(export_button.parentWidget(), overlay)
         self.assertIs(overlay.selection_button.parentWidget(), overlay)
         self.assertIs(overlay.selection_panel.parentWidget(), parent)
@@ -65,18 +65,16 @@ class CanvasToolOverlayTests(unittest.TestCase):
         self.assertTrue(overlay.selection_button.isCheckable())
         self.assertEqual(overlay.selection_button.accessibleName(), "框选范围")
         hints = {
-            "裁剪": "开启裁剪：在画布上拖动选区；Esc 退出裁剪模式",
-            "裁空": "开启裁空：在画布上拖动选区；Esc 退出裁空模式",
+            "裁剪": "开启裁剪：在画布上拖动选区；浮窗里选「裁剪」或「置空」；Esc 退出裁剪模式",
         }
         for button, name, icon, letter in (
             (crop_button, "裁剪", "ic_fluent_crop_regular", None),
-            (erase_button, "裁空", "ic_fluent_eraser_regular", None),
             (overlay.edc_button, "生成 EDC", None, "E"),
             (overlay.slice_dos_button, "切片内强度积分", None, "T"),
             (overlay.new_region_button, "新增框选范围", "ic_fluent_add_regular", None),
         ):
             expected_parent = (
-                overlay if button in (crop_button, erase_button) else overlay.selection_panel
+                overlay if button is crop_button else overlay.selection_panel
             )
             self.assertIs(button.parentWidget(), expected_parent)
             self.assertEqual(button.text(), "")
@@ -145,10 +143,9 @@ class CanvasToolOverlayTests(unittest.TestCase):
 
     def test_primary_and_secondary_actions_emit_from_real_button_clicks(self):
         _parent, overlay, buttons = self.make_overlay()
-        crop_button, erase_button, _export_button = buttons
+        crop_button, _export_button = buttons
         actions = []
         crop_button.clicked.connect(lambda: actions.append("crop"))
-        erase_button.clicked.connect(lambda: actions.append("erase"))
         overlay.edc_requested.connect(lambda: actions.append("edc"))
         overlay.slice_dos_requested.connect(lambda: actions.append("slice_dos"))
         overlay.new_region_requested.connect(lambda: actions.append("new"))
@@ -157,25 +154,48 @@ class CanvasToolOverlayTests(unittest.TestCase):
         self.assertFalse(overlay.new_region_button.isCheckable())
         for button in (
             crop_button,
-            erase_button,
             overlay.edc_button,
             overlay.slice_dos_button,
             overlay.new_region_button,
         ):
             button.click()
-        self.assertEqual(actions, ["crop", "erase", "edc", "slice_dos", "new"])
+        self.assertEqual(actions, ["crop", "edc", "slice_dos", "new"])
 
-    def test_crop_and_erase_keep_their_toggled_behavior(self):
+    def test_crop_keeps_its_toggled_behavior(self):
         _parent, overlay, buttons = self.make_overlay()
-        states = {"crop": [], "erase": []}
-        for key, button in zip(("crop", "erase"), buttons[:2]):
-            self.assertTrue(button.isCheckable())
-            button.toggled.connect(lambda checked, key=key: states[key].append(checked))
-            button.click()
-            self.assertTrue(button.isChecked())
-            button.click()
-            self.assertFalse(button.isChecked())
-        self.assertEqual(states, {"crop": [True, False], "erase": [True, False]})
+        crop_button = buttons[0]
+        self.assertIs(crop_button, overlay.crop_button)
+        self.assertTrue(crop_button.isCheckable())
+        states = []
+        crop_button.toggled.connect(states.append)
+        crop_button.click()
+        self.assertTrue(crop_button.isChecked())
+        crop_button.click()
+        self.assertFalse(crop_button.isChecked())
+        self.assertEqual(states, [True, False])
+
+    def test_toolbar_no_longer_offers_a_separate_erase_button(self):
+        _parent, overlay, _buttons = self.make_overlay()
+        overlay.install_path_button(QPushButton("折线路径切片"))
+        overlay.set_path_available(True)
+        # 裁空已并入裁剪浮窗（浮窗底部「裁剪」「置空」并排），工具条不再单独暴露。
+        self.assertFalse(hasattr(overlay, "erase_button"))
+        layout = overlay.layout()
+        names = [
+            layout.itemAt(index).widget().accessibleName()
+            for index in range(layout.count())
+            if layout.itemAt(index).widget() is not None
+        ]
+        self.assertNotIn("裁空", names)
+        self.assertNotIn(
+            "裁空",
+            [button.accessibleName() for button in overlay._density_buttons()],
+        )
+        # 少一个按钮后其余按钮自然上移：裁剪后紧跟导出，不留空行或占位控件。
+        self.assertEqual(
+            layout.indexOf(overlay.crop_button) + 1,
+            layout.indexOf(overlay.export_button),
+        )
 
     def test_overlay_uses_a_vertical_tool_group(self):
         _parent, overlay, _buttons = self.make_overlay()
@@ -205,7 +225,6 @@ class CanvasToolOverlayTests(unittest.TestCase):
         overlay.reposition()
         self.assertTrue(overlay.preset_container.isHidden())
         self.assertEqual(overlay.crop_button.height(), 22)
-        self.assertEqual(overlay.erase_button.height(), 22)
         self.assertFalse(overlay.reset_button.isHidden())
         rect = view_rect(parent, overlay)
         self.assertLessEqual(rect.y() + rect.height(), parent.height() - 12)
@@ -231,7 +250,6 @@ class CanvasToolOverlayTests(unittest.TestCase):
             overlay.path_button,
             overlay.selection_button,
             overlay.crop_button,
-            overlay.erase_button,
             overlay.export_button,
             overlay.focus_button,
         )
@@ -362,7 +380,7 @@ class CanvasToolOverlayTests(unittest.TestCase):
         self.assertLess(layout.indexOf(overlay.selection_button), layout.indexOf(overlay.crop_button))
         self.assertEqual(
             layout.indexOf(overlay.crop_button) + 1,
-            layout.indexOf(overlay.erase_button),
+            layout.indexOf(overlay.export_button),
         )
         overlay.switch_axes.click()
         overlay.switch_flip.click()
@@ -380,7 +398,7 @@ class CanvasToolOverlayTests(unittest.TestCase):
             layout.indexOf(overlay.selection_button),
         )
         self.assertLess(layout.indexOf(overlay.selection_button), layout.indexOf(overlay.crop_button))
-        self.assertLess(layout.indexOf(overlay.erase_button), layout.indexOf(overlay.export_button))
+        self.assertLess(layout.indexOf(overlay.crop_button), layout.indexOf(overlay.export_button))
 
     def test_rotation_tool_highlight_tracks_visibility_instead_of_angle(self):
         parent, overlay, _buttons = self.make_overlay()
@@ -427,10 +445,8 @@ class CanvasToolOverlayTests(unittest.TestCase):
     def _global_rect(widget):
         return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
 
-    def _assert_panels_do_not_overlap(self, overlay, crop_popup=None):
-        panels = [overlay.rotation_panel, overlay.selection_panel]
-        if crop_popup is not None:
-            panels.append(crop_popup)
+    def _assert_panels_do_not_overlap(self, overlay, *popups):
+        panels = [overlay.rotation_panel, overlay.selection_panel, *popups]
         rects = [self._global_rect(panel) for panel in panels if panel.isVisible()]
         for index, rect in enumerate(rects):
             for other in rects[index + 1:]:
@@ -532,6 +548,40 @@ class CanvasToolOverlayTests(unittest.TestCase):
         self._assert_panels_do_not_overlap(overlay, crop_popup)
         self._assert_panels_stay_on_screen(overlay)
 
+    def test_visible_panels_avoid_a_selection_box_popup_opened_later(self):
+        parent, overlay, _buttons = self.make_overlay()
+        available = QApplication.primaryScreen().availableGeometry()
+        parent.resize(min(560, available.width() - 40), min(420, available.height() - 40))
+        parent.move(available.topLeft() + QPoint(10, 10))
+        parent.show()
+        overlay.show()
+        overlay.reposition()
+        overlay.rotation_button.click()
+        selection_popup = QFrame(None, Qt.Tool | Qt.FramelessWindowHint)
+        selection_popup.setObjectName("selection_box_popup")
+        selection_popup.resize(min(180, available.width() // 5), min(140, available.height() // 4))
+        selection_popup.move(overlay.rotation_panel.pos())
+        self.addCleanup(selection_popup.deleteLater)
+
+        selection_popup.show()
+        QTest.qWait(0)
+        self.assertTrue(selection_popup.isVisible())
+        # 框选浮窗打开同样要触发重排：旋钮浮层让开它，不压在它上面接走点击。
+        self._assert_panels_do_not_overlap(overlay, selection_popup)
+
+        overlay.selection_button.click()
+        self._assert_panels_do_not_overlap(overlay, selection_popup)
+        self._assert_panels_stay_on_screen(overlay)
+
+        parent.resize(min(460, available.width()), min(320, available.height()))
+        parent.move(
+            available.right() - parent.width() + 1,
+            available.bottom() - parent.height() + 1,
+        )
+        overlay.reposition()
+        self._assert_panels_do_not_overlap(overlay, selection_popup)
+        self._assert_panels_stay_on_screen(overlay)
+
     def test_timeline_state_round_trip_drives_the_same_overlay_controls(self):
         from bandscope.ui.timeline_bar import TimelineBar
 
@@ -619,7 +669,7 @@ class CanvasToolOverlayFocusTests(unittest.TestCase):
     def test_two_overlays_own_separate_primary_buttons(self):
         _first_parent, first = self.make_overlay()
         _second_parent, second = self.make_overlay()
-        for name in ("crop_button", "erase_button", "export_button"):
+        for name in ("crop_button", "export_button"):
             self.assertIsNot(getattr(first, name), getattr(second, name))
             self.assertIs(getattr(first, name).parentWidget(), first)
             self.assertIs(getattr(second, name).parentWidget(), second)
@@ -838,7 +888,7 @@ class CanvasToolOverlayFocusTests(unittest.TestCase):
         self.assertIsNone(state["position"])
         self.assertFalse(state["selection_panel"])
         self.assertFalse(state["rotation_panel"])
-        for name in ("crop_button", "erase_button", "export_button", "selection_button",
+        for name in ("crop_button", "export_button", "selection_button",
                      "rotation_button", "switch_axes", "switch_flip", "focus_button",
                      "reset_button", "3d", "xy", "xz", "yz"):
             self.assertIn(name, state["buttons"])

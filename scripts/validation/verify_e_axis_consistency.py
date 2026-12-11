@@ -118,6 +118,15 @@ def main():
                         OutputOptions(width_mm=120, dpi=100, fmt="png"),
                         str(args.output_dir / "3d_flipped_export.png"))
         window.btn_tb_crop.setChecked(True)
+        popup = window.crop_controller.popup
+        check("裁剪工具只有一个开关，独立裁空按钮已移除",
+              [not hasattr(window, "btn_tb_erase"),
+               not hasattr(window.canvas_tool_overlay, "erase_button")],
+              [True, True])
+        check("裁剪浮窗固定标题并含裁剪/置空且无移除选区",
+              [popup.title_label.text() == "裁剪范围", popup.crop_button.text() == "裁剪",
+               popup.erase_button.text() == "置空", not hasattr(popup, "remove_button")],
+              [True, True, True, True])
         e = rendered["coords"]["E"]
         lo, hi = max(1, len(e) // 5), max(2, len(e) // 3)
         state["e_indices"] = (lo, hi)
@@ -136,10 +145,11 @@ def main():
         expected[:, :, lo:hi + 1] = True
         check("Flipped erase selects requested voxels", np.isnan(erased["data"]), expected)
         screenshot("3d_crop_fields")
-        window.btn_tb_erase.setChecked(True)
+        # 置空不再有独立开关：同一浮窗里点「置空」就执行；截取这组入口本身。
+        check("裁剪浮窗同时提供裁剪与置空入口",
+              [popup.crop_button.isVisible(), popup.erase_button.isVisible()], [True, True])
         screenshot("3d_erase_fields")
-        window.btn_tb_crop.setChecked(True)
-        window.on_cut()
+        window.on_cut("crop")
         QTimer.singleShot(1000, lambda: ready("3d", roi))
 
     def roi():
@@ -150,10 +160,14 @@ def main():
         plugin = window.plugin_session.build_context(window, rendered)
         check("Plugin ROI energy matches displayed ROI", sorted(plugin.energy.roi_range),
               sorted((axis_values(rendered, 2)[0], axis_values(rendered, 2)[-1])))
-        check("ROI crop popup matches displayed E limits", window.crop_controller.selection.bounds[4:6],
-              sorted((axis_values(rendered, 2)[0], axis_values(rendered, 2)[-1])))
+        check("裁剪成功后自动退出裁剪模式且不残留草稿",
+              [window.btn_tb_crop.isChecked(), window._box_mode() == "none",
+               window.crop_controller.selection is None,
+               window.crop_controller.popup.isVisible()],
+              [False, True, True, False])
+        check("裁剪结果页标题以「裁剪 - 」开头",
+              [window.left_workspace.current_spec().title.startswith("裁剪 - ")], [True])
         screenshot("roi_flipped")
-        window.btn_tb_crop.setChecked(False)
         from scripts.validation._common import create_axis_slice
         create_axis_slice(window, 0)
         QTimer.singleShot(1000, lambda: ready("2d", analysis))

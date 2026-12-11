@@ -16,7 +16,7 @@ from bandscope.core.axis_interval import AxisInterval
 from bandscope.core.crop_model import CropSelection
 from bandscope.core.data_scope import DataScopeDescriptor
 from bandscope.processing.compute_backends import ArrayLRUCache
-from bandscope.ui.crop_controls import CropController
+from bandscope.ui.selection_box_controls import SelectionBoxController
 from tests.support.pages import make_workspace, page_spec
 
 
@@ -242,19 +242,32 @@ class IntegrationContextMenuTests(unittest.TestCase):
 
         analyzer._append_analysis_actions.assert_called_once()
 
-    def test_2d_crop_mode_reopens_the_compact_context_menu(self):
+    def test_2d_tool_mode_right_click_only_opens_the_axis_title_menu(self):
+        """工具模式下右键被工具占用：只给轴标题入口，不再呼出范围浮窗。"""
         analyzer = My3DAnalyzer.__new__(My3DAnalyzer)
         analyzer.current_render_context = {"view": "2d"}
         analyzer.canvas_2d = QWidget()
         self.addCleanup(analyzer.canvas_2d.deleteLater)
         analyzer._crop_enabled = Mock(return_value=True)
-        analyzer._show_crop_popup = Mock()
         analyzer._show_axis_title_menu = Mock()
 
         My3DAnalyzer._show_curve_context_menu(analyzer, QPoint(1, 1))
 
-        analyzer._show_crop_popup.assert_called_once()
         analyzer._show_axis_title_menu.assert_called_once()
+        self.assertIs(analyzer._show_axis_title_menu.call_args[0][0], analyzer.canvas_2d)
+
+    def test_3d_tool_mode_right_click_only_opens_the_axis_title_menu(self):
+        analyzer = My3DAnalyzer.__new__(My3DAnalyzer)
+        analyzer.current_render_context = {"view": "3d"}
+        analyzer.plotter = QWidget()
+        self.addCleanup(analyzer.plotter.deleteLater)
+        analyzer._crop_enabled = Mock(return_value=True)
+        analyzer._show_axis_title_menu = Mock()
+
+        My3DAnalyzer._show_main_context_menu(analyzer, QPoint(1, 1))
+
+        analyzer._show_axis_title_menu.assert_called_once()
+        self.assertIs(analyzer._show_axis_title_menu.call_args[0][0], analyzer.plotter)
 
     def test_crop_mode_menu_includes_analysis_actions(self):
         analyzer = self.analyzer
@@ -375,10 +388,11 @@ class IntegrationContextMenuTests(unittest.TestCase):
         self.analyzer.current_render_context = self.analyzer._compute_render_context(source)
         parent = QWidget()
         self.addCleanup(parent.deleteLater)
-        self.analyzer.crop_controller = CropController(parent)
-        self.analyzer.crop_controller.activate(
-            source.page_id, self.analyzer.current_render_context
-        )
+        controller = SelectionBoxController(parent)
+        self.analyzer.selection_controller = controller
+        controller.activate(source.page_id, self.analyzer.current_render_context)
+        self.assertEqual(controller.add_selection(), 1)
+        controller.set_name(1, "Γ点")
 
         page_id = self.analyzer._create_edc_result_from_selections()
 

@@ -133,8 +133,12 @@ class PathSliceController:
                     self.button.setChecked(False)
             return
         if checked:
-            for name in ("btn_tb_crop", "btn_tb_erase"):
-                button = getattr(self.window, name, None)
+            # 折线路径接管画布：裁剪 / 框选两个工具一并收起。
+            deactivate = getattr(self.window, "_deactivate_canvas_box_tools", None)
+            if callable(deactivate):
+                deactivate()
+            else:
+                button = getattr(self.window, "btn_tb_crop", None)
                 if button is not None and button.isChecked():
                     button.setChecked(False)
             self.active_source_id = spec.page_id

@@ -382,12 +382,15 @@ class ViewRecipeMixin:
             session = self.__dict__.get("plugin_session")
             if session is not None:
                 session.reset_panel_state()
-            controller = self.__dict__.get("crop_controller")
-            if controller is not None:
-                # 只收起当前裁剪交互，保留其它数据源的选区草稿。
-                controller.popup.hide()
-                controller.selection = None
-                controller.page_id = None
+            for name in ("crop_controller", "selection_controller"):
+                controller = self.__dict__.get(name)
+                if controller is not None:
+                    # 只收起当前裁剪 / 框选交互，保留其它数据源的草稿与盒框。
+                    controller.deactivate()
+            # 两个工具都停了：工具条按钮同步置灰。
+            sync_buttons = getattr(self, "_sync_box_tool_buttons", None)
+            if callable(sync_buttons):
+                sync_buttons(getattr(self, "_box_mode", lambda: "none")())
             self._clear_axis_crop_interaction(redraw=False)
             self._reset_axis_title_interaction()
             self._clear_interactive_box()

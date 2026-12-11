@@ -85,7 +85,8 @@ def main():
         app.processEvents()
         window.canvas_2d.grab().save(str(args.output_dir / f"{name}_canvas.png"))
         window.grab().save(str(args.output_dir / f"{name}_window.png"))
-        window.crop_controller.popup.grab().save(str(args.output_dir / f"{name}_popup.png"))
+        window.crop_controller.popup.grab().save(
+            str(args.output_dir / f"{name}_popup.png"))
 
     def tick():
         try:
@@ -107,6 +108,14 @@ def main():
                 window.on_cut()
             elif step == 1:
                 check("collapsed slice is 2D", window.current_render_context["view"] == "2d")
+                check("crop apply exits crop mode and clears handles",
+                      not window.btn_tb_crop.isChecked()
+                      and window.crop_controller.selection is None
+                      and window.axis_crop_selector is None)
+                window.btn_tb_crop.setChecked(True)
+                app.processEvents()
+                check("reopened crop tool rebuilds the 2D selector",
+                      window.axis_crop_selector is not None)
                 box = window.axis_crop_selector
                 check("initial rectangle and handles visible", all(a.get_visible() for a in box.artists))
                 xlim, ylim = sorted(window.ax_2d.get_xlim()), sorted(window.ax_2d.get_ylim())
@@ -124,6 +133,19 @@ def main():
                 check("release keeps selector instance", window.axis_crop_selector is box)
                 check("popup follows mouse draft", np.allclose(
                     controller.popup.read_bounds(4), after))
+                # 左键轻点盒框呼出交互框（右键不再呼出）；裁剪浮窗固定标题且无移除选区。
+                controller.popup.hide()
+                app.processEvents()
+                bx0, bx1, by0, by1 = after
+                point = ((bx0 + bx1) / 2, (by0 + by1) / 2)
+                gesture(point, point)
+                check("left click inside the rectangle reopens the popup",
+                      controller.popup.isVisible())
+                check("crop popup contract",
+                      controller.popup.title_label.text() == "裁剪范围"
+                      and not hasattr(controller.popup, "remove_button")
+                      and controller.popup.crop_button.text() == "裁剪"
+                      and controller.popup.erase_button.text() == "置空")
                 app.processEvents()
                 check("nine bright handles remain painted after release", handles_painted())
                 hover = (xlim[1] - .03 * (xlim[1] - xlim[0]),
@@ -165,12 +187,20 @@ def main():
                 check("E flip retains physical rectangle", np.allclose(
                     window.axis_crop_selector.extents, state["draft"]))
                 state["source"] = window.left_workspace.current_spec().page_id
-                window.on_cut()
+                window.on_cut("crop")
             elif step == 4:
-                check("apply creates cropped result page", window.left_workspace.current_spec().page_id != state["source"])
-                check("cropped result retains active handles", window.axis_crop_selector.get_visible())
+                spec = window.left_workspace.current_spec()
+                check("apply creates cropped result page", spec.page_id != state["source"])
+                check("crop result title starts with 裁剪 -", spec.title.startswith("裁剪 - "))
+                check("cropped result auto-exits crop tool",
+                      not window.btn_tb_crop.isChecked()
+                      and window.axis_crop_selector is None
+                      and controller.selection is None)
                 snapshot("cropped")
-                window.btn_tb_erase.setChecked(True)
+                window.btn_tb_crop.setChecked(True)
+                app.processEvents()
+                check("reopened crop tool builds a draft on the cropped page",
+                      window.axis_crop_selector is not None and controller.selection is not None)
                 selection = controller.selection
                 x0, x1, y0, y1 = selection.bounds
                 controller.set_selection(replace(selection, bounds=(
@@ -179,13 +209,23 @@ def main():
                 box = window.axis_crop_selector
                 gesture((box.extents[0], box.extents[2]), (
                     x0 + .25 * (x1 - x0), y0 + .25 * (y1 - y0)))
-                check("erase mode uses same interactive handles", controller.selection.operation == "erase"
-                      and window.axis_crop_selector is box)
-                window.on_cut()
+                check("置空 lives in the crop popup and keeps the same handles",
+                      controller.popup.isVisible() and window.axis_crop_selector is box
+                      and controller.popup.erase_button.text() == "置空"
+                      and not hasattr(controller.popup, "remove_button"))
+                state["erase_before"] = spec.page_id
+                controller.popup.erase_button.click()
             else:
-                check("crop then erase leaves masked data", np.isnan(window.current_render_context["data"]).any())
+                spec = window.left_workspace.current_spec()
+                check("erase creates a new page", spec.page_id != state.get("erase_before"))
+                check("erase result title starts with 置空 -", spec.title.startswith("置空 - "))
+                check("crop then erase leaves masked data",
+                      np.isnan(window.current_render_context["data"]).any())
+                check("erase apply also exits crop mode",
+                      not window.btn_tb_crop.isChecked()
+                      and controller.selection is None
+                      and window.axis_crop_selector is None)
                 snapshot("erased")
-                window.btn_tb_erase.setChecked(False)
                 check("mode off removes rectangle", window.axis_crop_selector is None)
                 print(f"[RESULT] {len(checks)} checks passed", flush=True)
                 timer.stop()

@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
-"""复现「先裁剪、后裁空」闪退：真实窗口 + 真实鼠标拖动。
+"""复现「先裁剪、后置空」闪退：真实窗口 + 真实鼠标拖动。
+
+裁剪与置空已合并进同一个裁剪工具：工具条只有「裁剪」开关，浮窗底部并排
+「裁剪」「置空」两个按钮，点一下直接执行，成功后自动退出裁剪模式。
 
 对照实验（同一份数据，两个进程分别跑）：
-- ``--mode default``：不拖动，直接用默认（全范围）裁剪框「裁剪」再「裁空」。
+- ``--mode default``：不拖动，直接用默认（全范围）裁剪框「裁剪」再「置空」。
 - ``--mode drag``：先在 3D 交互盒的 +E 面上按下并向盒内拖动，把裁剪框拖小，
-  再「裁剪」；然后切到「裁空」，同样真实拖动后提交。
+  再「裁剪」；然后在结果页重新打开裁剪工具，同样真实拖动后点「置空」。
 
 脚本不吞异常：Qt 槽里抛出的异常会记录完整 traceback（PyQt 默认会直接终止
 进程，即用户看到的闪退），硬崩溃由 faulthandler 记录 C 栈。两种都写日志。
@@ -289,7 +292,7 @@ def save_shot(name):
 
 
 def volume_world_bounds():
-    """当前 3D 体积在渲染坐标里的包围盒；用于核对裁剪/裁空是否改变几何。"""
+    """当前 3D 体积在渲染坐标里的包围盒；用于核对裁剪/置空是否改变几何。"""
     session = WINDOW.__dict__.get("volume_session")
     volume = getattr(session, "volume", None)
     if volume is None:
@@ -379,8 +382,6 @@ def main():
     window._save_splitter_sizes = lambda *_args: None
     window.show()
 
-    crop_button = window.btn_tb_crop
-    erase_button = window.btn_tb_erase
     popup = window.crop_controller.popup
 
     # ---------------------------------------------------------------- 各步骤
@@ -395,9 +396,17 @@ def main():
 
     @step("进入裁剪模式", ready=crop_mode_ready)
     def _enter_crop():
-        crop_button.click()
-        check("裁剪开关打开", crop_button.isChecked() and window.crop_controller.enabled)
+        # 结果页会开新视图，工具按钮按活动视图实时取，不能缓存。
+        window.btn_tb_crop.click()
+        check("裁剪开关打开", window.btn_tb_crop.isChecked() and window.crop_controller.enabled)
         check("范围窗口可见", popup.isVisible())
+        check("浮窗标题固定为裁剪范围", popup.title_label.text() == "裁剪范围")
+        check("裁剪与置空在同一浮窗，且没有移除选区",
+              popup.crop_button.text() == "裁剪" and popup.erase_button.text() == "置空"
+              and not hasattr(popup, "remove_button"))
+        check("工具条不再有独立裁空按钮",
+              not hasattr(window, "btn_tb_erase")
+              and not hasattr(window.canvas_tool_overlay, "erase_button"))
         describe_context("裁剪模式初始")
 
     @step("拖动裁剪框", ready=lambda: True)
@@ -410,7 +419,7 @@ def main():
     @step("提交裁剪")
     def _apply_crop():
         state["page"] = page_id()
-        popup.apply_button.click()
+        popup.crop_button.click()
         describe_context("裁剪后")
 
     @step("裁剪结果页就绪",
@@ -419,6 +428,10 @@ def main():
         spec = window.left_workspace.current_spec()
         check("裁剪新增了结果页", spec is not None and spec.page_id != state["page"])
         check("裁剪页没有空数据", not (window.current_render_context or {}).get("crop_empty"))
+        check("裁剪页标题以「裁剪 - 」开头", spec.title.startswith("裁剪 - "))
+        check("裁剪成功后自动退出裁剪模式",
+              not window.btn_tb_crop.isChecked() and window._box_mode() == "none"
+              and not popup.isVisible())
         describe_context(f"裁剪页 {spec.page_kind}")
         log(f"[PARAMS] {spec.params.get('crop_regions')}")
         bounds = (window.current_render_context or {}).get("data_bounds")
@@ -435,40 +448,49 @@ def main():
         if window.left_display_stack.currentIndex() == 0:
             save_shot("crop-page")
 
-    @step("切到裁空模式")
+    @step("重新打开裁剪工具准备置空")
     def _enter_erase():
-        erase_button.click()
-        check("裁空开关打开", erase_button.isChecked() and window.crop_controller.enabled)
-        check("裁剪开关互斥关闭", not crop_button.isChecked())
-        check("窗口换成裁空文案", popup.apply_button.text() == "裁空")
-        describe_context("裁空模式")
+        window.btn_tb_crop.click()
+        check("裁剪工具重新打开（置空与裁剪同一浮窗）",
+              window.btn_tb_crop.isChecked() and window.crop_controller.enabled)
+        check("浮窗仍是裁剪范围并带置空入口",
+              popup.isVisible() and popup.title_label.text() == "裁剪范围"
+              and popup.erase_button.text() == "置空")
+        check("置空不需要单独的裁空开关",
+              not hasattr(window, "btn_tb_erase")
+              and not hasattr(window.canvas_tool_overlay, "erase_button"))
+        describe_context("置空模式")
         state["page"] = page_id()
 
-    @step("拖动裁空框")
+    @step("拖动置空框")
     def _drag_erase():
         if MODE != "drag":
             log("[SKIP] default 模式：使用默认裁剪框，不拖动")
             return
-        drag_and_report("裁空拖动")
+        drag_and_report("置空拖动")
 
-    @step("提交裁空")
+    @step("提交置空")
     def _apply_erase():
         state["page"] = page_id()
-        popup.apply_button.click()
+        popup.erase_button.click()
 
-    @step("裁空结果页就绪",
+    @step("置空结果页就绪",
           ready=lambda: page_id() != state["page"] and render_ready())
     def _erase_page_ready():
         spec = window.left_workspace.current_spec()
-        check("裁空新增了结果页", spec is not None and spec.page_id != state["page"])
-        describe_context(f"裁空页 {spec.page_kind}")
+        check("置空新增了结果页", spec is not None and spec.page_id != state["page"])
+        check("置空页标题以「置空 - 」开头", spec.title.startswith("置空 - "))
+        check("置空成功后同样自动退出裁剪模式",
+              not window.btn_tb_crop.isChecked() and window._box_mode() == "none"
+              and not popup.isVisible())
+        describe_context(f"置空页 {spec.page_kind}")
         log(f"[PARAMS] {spec.params.get('crop_regions')}")
         check("窗口仍然存活（未闪退）", window.isVisible())
         log(f"[RESULT] 空页标记 crop_empty={(window.current_render_context or {}).get('crop_empty')}")
         erase_bounds = volume_world_bounds()
-        log(f"[BOUNDS] 裁空页体积世界坐标 {erase_bounds}")
+        log(f"[BOUNDS] 置空页体积世界坐标 {erase_bounds}")
         if state.get("crop_bounds") and erase_bounds:
-            check(f"裁空没有移动/缩放体积 {state['crop_bounds']} -> {erase_bounds}",
+            check(f"置空没有移动/缩放体积 {state['crop_bounds']} -> {erase_bounds}",
                   all(abs(a - b) < 1e-3 for a, b in zip(state["crop_bounds"], erase_bounds)))
         if window.left_display_stack.currentIndex() == 0:
             save_shot("erase-page")

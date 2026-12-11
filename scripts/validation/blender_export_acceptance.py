@@ -91,7 +91,7 @@ def _real_snapshot(path):
     snapshot.coord_sources.update(X="file", Y="file", E="index", delay="file")
     snapshot.coord_units.update(X="Å⁻¹", Y="Å⁻¹", E=None, delay="fs")
     snapshot.source_page_title = "WSe2 帧0 弱信号与局部增强"
-    snapshot.source_desc = f"{Path(path).name} · 帧 0 · delay {delay[0]:.4g} fs · 局部增强与裁空"
+    snapshot.source_desc = f"{Path(path).name} · 帧 0 · delay {delay[0]:.4g} fs · 局部增强与置空"
     snapshot.payload["axis_titles"] = ["kx (Å⁻¹)", "ky (Å⁻¹)", "E (index)"]
     info = snapshot.payload["level_info"]
     color, alpha = channels(volume, info, "linear")
@@ -260,7 +260,7 @@ def main():
                 snapshot = _real_snapshot(args.data)
                 export_case(name, snapshot)
                 report = inspect_case(name, add_plane=True)
-                record("WSe2 弱信号、局部增强、裁空与辅助平面渲染", "PASS",
+                record("WSe2 弱信号、局部增强、置空与辅助平面渲染", "PASS",
                        f"投影误差 {report['max_projection_error_pixels']:.6f} px；平面 {report['auxiliary_plane']}")
             except Exception as exc:
                 record("WSe2 真实数据", "FAIL", f"{type(exc).__name__}: {exc}")

@@ -550,6 +550,79 @@ class CatalogDialogTests(unittest.TestCase):
         self.assertIn("离线", dialog.catalog_status.text())
         self.assertIn("1.12.0", dialog.catalog_status.text())
 
+    # -- 目录来源跟随更新源 --------------------------------------------
+    def test_catalog_client_comes_from_the_provider_after_a_source_change(self):
+        manager = self.make_manager(installed=False)
+        catalog = make_catalog([catalog_entry("1.0.1", sha="f" * 64, size=10)])
+        first = _StubClient(catalog)
+        second = _StubClient(catalog)
+        current = {"client": first}
+        panel = PluginManagerPanel(
+            _WindowStub(),
+            SimpleNamespace(manager=manager),
+            catalog_client_provider=lambda: current["client"],
+        )
+        self.addCleanup(panel.shutdown)
+        panel.tabs.setCurrentIndex(panel._catalog_tab_index)
+        self.assertTrue(self.wait_for(lambda: panel._catalog is not None))
+
+        calls = []
+        second.fetch_catalog = lambda destination_dir=None: calls.append(1) or FetchedCatalog(
+            catalog, b"p", b"s", "2026-10-06T00:00:00+00:00"
+        )
+        current["client"] = second
+        panel.on_source_changed()
+
+        self.assertTrue(self.wait_for(lambda: calls == [1]))
+        # 后台线程把结果送回主线程才算完成：等表格真的重画出来。
+        self.assertTrue(self.wait_for(lambda: panel.catalog_table.rowCount() == 1))
+
+    def test_source_change_drops_an_inflight_download(self):
+        manager = self.make_manager(installed=False)
+        catalog = make_catalog([catalog_entry("1.0.1", sha="f" * 64, size=10)])
+        client = _BlockingDownloadClient(catalog)
+        archive = self.signed_package("1.0.1")
+        payload = archive.read_bytes()
+        client.package = DownloadedPackage(
+            entry=catalog.entries[0],
+            path=archive,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            verified=True,
+        )
+        panel = self.make_dialog(manager, client)
+        self.addCleanup(client.release.set)
+
+        panel._start_package_download(catalog.entries[0])
+        self.assertTrue(client.started.wait(2))
+        self.assertIsNotNone(panel._download_thread)
+
+        panel.on_source_changed()
+
+        self.assertIsNone(panel._download_thread)
+        self.assertTrue(panel.btn_catalog_refresh.isEnabled())
+        client.release.set()
+        self.assertTrue(client.returned.wait(2))
+        self.app.processEvents()
+        # 旧源迟到的结果不会落地：登记表里仍然没有这个插件。
+        self.assertNotIn(PLUGIN_ID, read_registry(self.root).get("plugins", {}))
+
+    def test_status_line_names_the_source_and_points_to_update_settings(self):
+        manager = self.make_manager(installed=False)
+        catalog = make_catalog([catalog_entry("1.0.1", sha="f" * 64, size=10)])
+        client = _StubClient(catalog)
+        client.source_label = "MatElab"
+        dialog = self.make_dialog(manager, client)
+        dialog._catalog = catalog
+        dialog._catalog_source = plugin_dialog_module.CATALOG_SOURCE_NETWORK
+        dialog._update_catalog_status()
+        self.assertIn("来源 MatElab", dialog.catalog_status.text())
+
+        dialog._catalog = None
+        dialog._on_catalog_failed("尚未登录 MatElab 账号。")
+        text = dialog.catalog_status.text()
+        self.assertIn("尚未登录 MatElab 账号。", text)
+        self.assertIn("更新设置", text)
+
 
 if __name__ == "__main__":
     unittest.main()

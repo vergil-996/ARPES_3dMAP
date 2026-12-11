@@ -846,7 +846,7 @@ class RegionControlTests(unittest.TestCase):
         host.page_render.s_up.setValue(83)
         host.page_render._opacity_mode = "sigmoid"
         host._render_exact_ready = True
-        host.btn_tb_crop, host.btn_tb_erase = QPushButton(), QPushButton()
+        host.btn_tb_crop = QPushButton()
         host._select_control_page = Mock()
         VisualEngine._locked_data_range = (0., 35.)
         host._add_enhancement_region()

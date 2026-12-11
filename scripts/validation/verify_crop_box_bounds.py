@@ -52,6 +52,13 @@ def main():
         print("[PASS] VTK gesture and numeric bounds agree", flush=True)
         return render
 
+    def open_crop_tool():
+        """新契约：执行成功后自动退出裁剪模式并收起盒框，下一步要重新开工具才有草稿。"""
+        window.btn_tb_crop.setChecked(True)
+        selection = window.crop_controller.ensure_draft()
+        assert selection is not None, "裁剪工具开启后没有草稿"
+        return selection
+
     def tick():
         try:
             if state["settle"]:
@@ -73,6 +80,8 @@ def main():
                 assert window.left_workspace.current_spec().data_scope_id != "full"
                 state["roi"] = tuple(window.current_render_context["data_bounds"])
                 outside = tuple(v for size in state["maximum"] for v in (-size * .1, size * 1.1))
+                # 上一次裁剪已自动退出，盒框被收起；在新 ROI 页重新开工具再拖框。
+                open_crop_tool()
                 state["render"] = gesture(outside)
                 state["physical"] = window.crop_controller.selection.bounds
                 window.global_refresh()
