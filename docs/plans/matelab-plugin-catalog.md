@@ -1,7 +1,7 @@
 # MatElab 承载官方插件包，更新源同时决定官方插件目录来源
 
 - 日期：2026-12-10
-- 状态：源码与自动化测试已实施并通过受影响模块回归；真实 MatElab 上传测试、给 v1.26.0 记录补挂「插件」模块、首次经客户端完整下载插件包并验签均**未执行**（需维护者关闭代理并提供凭证）。
+- 状态：源码与自动化测试已实施并通过回归；真实 MatElab 上传（随 v1.26.1 正式记录）、记录「插件」模块与首次经客户端完整下载插件包并验签均已执行并通过（2026-12-11）。给 v1.26.0 记录补挂不再需要：v1.26.1 记录已带「插件」模块，客户端按「含官方目录的最高版本记录」取到它。真实窗口与冻结包验收未执行。
 - 负责范围：`bandscope/updates/matelab_source.py`、`bandscope/updates/update_controller.py`、`bandscope/updates/update_settings_dialog.py`、`bandscope/extensions/catalog.py`、`bandscope/extensions/plugin_dialog.py`、`bandscope/app/refactored_app.py`（设置窗口接线）、`scripts/release/publish_matelab.py`、`scripts/release/publish_matelab_driver.py`、`scripts/validation/verify_matelab_release.py` 及对应测试。
 - 共享文件：`AGENTS.md`、`README.md`、`docs/development/releasing.md`、`docs/plans/README.md`、`bandscope/app_metadata.py`。
 
@@ -34,6 +34,7 @@
 - 自动化（2026-12-10）：`tests.updates.test_matelab_source` 26 项、`tests.updates.test_update_sources` 25 项、`tests.updates.test_update_settings_dialog` 16 项、`tests.extensions.test_catalog` 33 项、`tests.extensions.test_catalog_dialog` 18 项、`tests.release.test_publish_matelab` 12 项，合并 130 项通过；全量回归结果见本记录末尾「全量回归」。
 - 发布脚本本地校验：`--dry-run` 用本机重打包并签名的 `voxel_swarm_intro` 1.6.0 目录跑通（不联网、不上传）。包与签名在 `.local/outputs/matelab-plugin-test/`（`BandScope-voxel_swarm_intro-1.6.0.bsplugin`，sha256 `7c861293…`）；正式记录本口径的测试目录在 `.local/outputs/matelab-plugin-test-official/plugins-index.json`（声明宿主 `1.26.0-test.1`，sha256 `89c21e76…`，修订号 1，仅 1 条记录）及各自 `.sig`。本机签名私钥与内置公钥 `bandscope-official-2026` 匹配。
 - 2026-12-10 补修：`--catalog` 与 `--plugin-dir` 不在同一目录时，目录与其签名改为取 `--catalog` 指定的位置（原先会从插件目录取同名文件）；`tests/release/test_publish_matelab.py` 增至 13 项并通过。
+- 2026-12-11 真实发布（v1.26.1）：`publish_matelab_driver.py` 的 `plugins` 步骤上传 22 个文件（`plugins-index.json` 与 `.sig`、目录引用的 10 个 `.bsplugin` 与 10 个 `.sig`；历史版本包按目录里的 URL 从对应 GitHub Release 取回并核对 `sha256`），服务器回传摘要逐项一致；`record` 步骤创建 `bandscope-release-1.26.1`，记录含「manifest」「安装包」「插件」三个模块。`verify_matelab_release.py plugins` 22/22 PASS；`download-plugin --plugin-id voxel_swarm_intro` 完整下载 1.6.0 并验签 `verified=True`（sha256 `5f1ce757…`）；`check` 从 1.26.0 对 CPU／NVIDIA 均发现 1.26.1。
 
 ## 全量回归
 
@@ -53,17 +54,16 @@
 | updates | 86 |
 | 合计 | 3326 |
 
+2026-12-11 v1.26.1 发布前按 CI 依赖（`.local/ci-venv`）复跑：**3372 项通过**（5 项跳过，日志 `.local/logs/ci-deps-full-1.26.1-utf8.log`），含裁剪／框选解耦新增用例；详见 [v1.26.1 发布说明](../archive/releases/v1.26.1.md)。
+
 ## 未执行与待办
 
-- 真实上传测试与脚本级端到端验证（`plugins` / `download-plugin`）：未执行。测试改在正式记录本 `BandScope发布` 里做（维护者 2026-12-10 决定）：版本 `1.26.0-test.1`、uid `bandscope-release-1.26.0-plugin-test`、`--plugins-only`。版本低于正式版，客户端取最高版本时不会选中这条没有安装包的记录；但在正式 v1.26.0 记录挂上插件之前，MatElab 用户的插件页会取到这份测试目录（只含蜂群，且按目录声明的宿主版本判为不兼容），所以验证后必须在网页端删除这条记录，或先给正式记录挂官方插件。
-- 给 v1.26.0 正式记录补挂「插件」模块（`--attach-plugins`）：未执行；`eln_api/update` 对既有记录追加模块未实测，补挂前先在测试记录上验证。
-- 「插件」模块在 `eln_api/export` 里的文件字段形状（按「安装包」模块推断为 `{hash, filename, size}`）：未实测。
 - 真实窗口验收（切源后官方插件页重取、MatElab 源下安装与重启生效）：未执行。
 - 冻结包与安装器验收：未执行。
+- 已完成（2026-12-11，随 v1.26.1）：正式记录「BandScope v1.26.1」（uid `bandscope-release-1.26.1`）的「插件」模块上传 22 个文件（目录 + `.sig`、10 个 `.bsplugin` + 10 个 `.sig`），服务器回传摘要与目录声明一致；只读 `plugins` 核对 22/22 PASS；首次经客户端完整下载 `voxel_swarm_intro` 1.6.0 并验签通过。`eln_api/export` 的文件字段形状与推断一致（`plugins` 核对能逐项取到 size／sha256）。首轮 `eln_api/export` 被服务器断开一次，重试通过。
+- 不再需要：给 v1.26.0 记录补挂「插件」模块；`--attach-plugins` 对既有记录追加模块仍未实测（本次是新建记录时直接带插件模块）。
 
 ## 下一步
 
-1. 维护者关闭代理并提供凭证后，在 `BandScope发布` 里按上面的版本与 uid 上传测试记录并跑 `plugins` / `download-plugin`；验证完在网页端删除该记录。
-2. 确认「插件」模块导出形状；如与推断不同，调整 `_collect_file_fields` 或模块命名。
-3. 用 CI 产物给 v1.26.0 记录 `--attach-plugins`，并做一次经客户端的完整插件包下载与验签。
-4. 真实窗口验收后更新本记录；全部关闭后连同材料归档到 `docs/archive/`。
+1. 真实窗口验收：切换更新源后插件页从 MatElab 重取目录，并在 MatElab 源下安装插件、重启生效；冻结包与安装器验收。
+2. 全部关闭后连同材料归档到 `docs/archive/`，并从计划索引移出。
