@@ -27,12 +27,48 @@ class RefreshCause(Enum):
 
 
 @dataclass(frozen=True)
+class RefreshTarget:
+    """一次刷新指向的目标：页面 +（可选）视图 +（可选）数据源。
+
+    纯数据对象，脱离主窗口即可单测。宿主用 _active_refresh_target() 给出
+    「此刻谁有效」，请求拿自己的 target 去匹配：页面必配；请求带 source_id
+    时必须与当前源一致；请求带 view_id 时必须与当前活动视图一致——当前已经没有
+    活动视图（view_id is None）时，带具体视图的视觉请求一律不匹配。
+    """
+
+    page_id: str
+    view_id: Optional[str] = None
+    source_id: Optional[str] = None
+
+    def matches(self, current: Optional["RefreshTarget"]) -> bool:
+        if current is None:
+            return False
+        if str(self.page_id) != str(current.page_id):
+            return False
+        if self.source_id is not None and str(self.source_id) != str(current.source_id):
+            return False
+        if self.view_id is not None:
+            if current.view_id is None or str(self.view_id) != str(current.view_id):
+                return False
+        return True
+
+
+@dataclass(frozen=True)
 class RefreshRequest:
     generation: int
     page_id: str
     cause: RefreshCause
     quality: RenderQuality
     snapshot: Mapping[str, Any] = field(default_factory=dict)
+    #: 发起时所在的视图 / 数据源；不给表示这一路不按视图 / 源判定（去噪等合成页）。
+    view_id: Optional[str] = None
+    source_id: Optional[str] = None
+
+    @property
+    def target(self) -> RefreshTarget:
+        return RefreshTarget(
+            page_id=self.page_id, view_id=self.view_id, source_id=self.source_id
+        )
 
 
 @dataclass(frozen=True)
@@ -98,6 +134,8 @@ class RefreshCoordinator(QObject):
         self._last_preview_started_at = None
         self._presented_generation: Dict[str, int] = {}
         self._latest_exact_dispatch: Dict[str, int] = {}
+        #: 被按视图 / 按源作废的在途请求代数：完成时既不呈递也不报失败。
+        self._cancelled_generations: set = set()
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -110,31 +148,35 @@ class RefreshCoordinator(QObject):
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
 
-    def make_request(self, page_id, cause, quality, snapshot=None):
+    def make_request(self, page_id, cause, quality, snapshot=None, *, view_id=None, source_id=None):
         self._generation += 1
         return self._make_request_with_generation(
-            self._generation, page_id, cause, quality, snapshot
+            self._generation, page_id, cause, quality, snapshot, view_id, source_id
         )
 
-    def make_quality_pair(self, page_id, cause, snapshot=None):
+    def make_quality_pair(self, page_id, cause, snapshot=None, *, view_id=None, source_id=None):
         """Create PREVIEW/EXACT requests for one logical UI interaction."""
         self._generation += 1
         generation = self._generation
         preview = self._make_request_with_generation(
-            generation, page_id, cause, RenderQuality.PREVIEW, snapshot
+            generation, page_id, cause, RenderQuality.PREVIEW, snapshot, view_id, source_id
         )
         exact = self._make_request_with_generation(
-            generation, page_id, cause, RenderQuality.EXACT, snapshot
+            generation, page_id, cause, RenderQuality.EXACT, snapshot, view_id, source_id
         )
         return preview, exact
 
-    def _make_request_with_generation(self, generation, page_id, cause, quality, snapshot):
+    def _make_request_with_generation(
+        self, generation, page_id, cause, quality, snapshot, view_id=None, source_id=None
+    ):
         request = RefreshRequest(
             generation=int(generation),
             page_id=str(page_id or "home"),
             cause=cause,
             quality=quality,
             snapshot=dict(snapshot or {}),
+            view_id=None if view_id is None else str(view_id),
+            source_id=None if source_id is None else str(source_id),
         )
         self._latest_generation[request.page_id] = request.generation
         self._latest_cause[request.page_id] = request.cause
@@ -210,7 +252,52 @@ class RefreshCoordinator(QObject):
         if self._pending_compute is not None and self._pending_compute[0].page_id == page_id:
             self._pending_compute = None
 
+    def cancel_view(self, view_id):
+        """视图关闭 / 换主：作废这个视图的待派发槽位与在途请求。
+
+        不带 view_id 的请求（去噪等合成页）不属于任何视图，不受影响。
+        """
+        view_id = str(view_id)
+        return self._cancel_requests(
+            lambda request: request.view_id is not None and str(request.view_id) == view_id
+        )
+
+    def cancel_source(self, source_id):
+        """切源 / 同源替换 core：作废旧源的待派发槽位与在途请求。"""
+        source_id = str(source_id)
+        return self._cancel_requests(
+            lambda request: request.source_id is not None and str(request.source_id) == source_id
+        )
+
+    def _cancel_requests(self, matches) -> int:
+        """按谓词清掉待派发槽位并作废在途请求；返回被作废的页面数。
+
+        在途请求的代数记进 _cancelled_generations：完成时既不呈递、不报失败，
+        也不发 status_changed("complete")；对应页的代数同时抬到当前计数之上，
+        旋转晚到预览一并失去资格（_latest_cause 被清掉）。
+        """
+        pages = set()
+        for slot in ("_pending_preview", "_pending_exact"):
+            request = getattr(self, slot)
+            if request is not None and matches(request):
+                setattr(self, slot, None)
+                pages.add(str(request.page_id))
+        pending_compute = self._pending_compute
+        if pending_compute is not None and matches(pending_compute[0]):
+            self._pending_compute = None
+            pages.add(str(pending_compute[0].page_id))
+        running = self._running[0] if self._running is not None else None
+        if running is not None and matches(running):
+            self._cancelled_generations.add(int(running.generation))
+            pages.add(str(running.page_id))
+        for page_id in pages:
+            self._latest_generation[page_id] = self._generation + 1
+            self._latest_cause.pop(page_id, None)
+        return len(pages)
+
     def is_current(self, request: RefreshRequest):
+        if int(getattr(request, "generation", -1)) in self._cancelled_generations:
+            return False
         return self._latest_generation.get(request.page_id) == request.generation
 
     def mark_presented(self, request: RefreshRequest):
@@ -229,6 +316,7 @@ class RefreshCoordinator(QObject):
         self._pending_preview = None
         self._pending_exact = None
         self._pending_compute = None
+        self._cancelled_generations.clear()
         self._pool.waitForDone(int(wait_ms))
 
     def _preview_delay(self, interval):
@@ -272,16 +360,20 @@ class RefreshCoordinator(QObject):
     @pyqtSlot(object, object)
     def _on_compute_finished(self, request, result):
         self._running = None
-        is_current = self.is_current(request)
+        # 先按「是否被作废」判定，再清账：作废的请求既不呈递也不报完成。
+        cancelled = int(getattr(request, "generation", -1)) in self._cancelled_generations
+        is_current = (not cancelled) and self.is_current(request)
         page_id = str(request.page_id)
         present_late_preview = bool(
             not is_current
+            and not cancelled
             and request.quality == RenderQuality.PREVIEW
             and request.cause == RefreshCause.ROTATION
             and self._latest_cause.get(page_id) == request.cause
             and request.generation > self._presented_generation.get(page_id, 0)
             and request.generation > self._latest_exact_dispatch.get(page_id, 0)
         )
+        self._cancelled_generations.discard(int(getattr(request, "generation", -1)))
         if is_current or present_late_preview:
             self.result_ready.emit(request, result)
             self.mark_presented(request)
@@ -292,7 +384,10 @@ class RefreshCoordinator(QObject):
     @pyqtSlot(object, object)
     def _on_compute_failed(self, request, exc):
         self._running = None
-        if self.is_current(request):
+        cancelled = int(getattr(request, "generation", -1)) in self._cancelled_generations
+        is_current = (not cancelled) and self.is_current(request)
+        self._cancelled_generations.discard(int(getattr(request, "generation", -1)))
+        if is_current:
             self.failed.emit(request, str(exc))
         self._start_pending_compute()
 

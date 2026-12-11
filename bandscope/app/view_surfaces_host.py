@@ -487,10 +487,25 @@ class ViewSurfacesMixin:
         if callable(rebind) and surfaces is not None:
             rebind(surfaces.canvas_tool_overlay)
 
+    def _cancel_refresh_for_view(self, view_id):
+        """视图没了：这个视图在途的刷新与后台统计一并作废。
+
+        晚到结果既不会画进停靠 / 复用的渲染面，也不会向别的页面发起刷新。
+        """
+        coordinator = self.__dict__.get("refresh_coordinator")
+        cancel = getattr(coordinator, "cancel_view", None)
+        if callable(cancel):
+            cancel(view_id)
+        for name in ("_invalidate_enhancement_roi", "_invalidate_display_statistics"):
+            hook = getattr(self, name, None)
+            if callable(hook):
+                hook()
+
     def _destroy_view_surfaces(self, view_id):
         surfaces = self.__dict__["_view_surfaces"].pop(view_id, None)
         if surfaces is None:
             return
+        self._cancel_refresh_for_view(view_id)
         registry = self.__dict__["_view_surfaces"]
         self._reset_view_interaction(surfaces, self)
         self._hide_view_toolbar(surfaces)

@@ -3,6 +3,7 @@
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -742,6 +743,168 @@ class _WorkspaceFixture(unittest.TestCase):
         for page_id in first_import_pages:
             self.assertIsNotNone(manager.owner_of(page_id))
 
+
+    def test_page_and_source_roundtrips_share_one_page_selection_record(self):
+        """两源三页往返：色阶、框选与活动框来自同一份页级选区记录。"""
+        window = self.window
+        workspace = window.left_workspace
+        controller = window.selection_controller
+        record = controller.page_selections
+        sliders = (
+            window.page_render.s_low,
+            window.page_render.s_gamma,
+            window.page_render.s_up,
+        )
+
+        def set_levels(levels):
+            for slider, value in zip(sliders, levels):
+                slider.setValue(value)
+            window.page_render.s_cmap_low.setValue(levels[0] * 10)
+            window.page_render.s_cmap_high.setValue(levels[2] * 10)
+
+        def current_levels():
+            return tuple(float(value) for value in window._get_display_levels())
+
+        def inset(selection, fraction):
+            bounds = []
+            for low, high in zip(selection.bounds[::2], selection.bounds[1::2]):
+                pad = (high - low) * fraction
+                bounds.extend((low + pad, high - pad))
+            return replace(selection, bounds=tuple(bounds))
+
+        def add_box(page_id, name, fraction):
+            """在当前页用框选工具新建一个盒框，再给它改名、换一个范围。"""
+            context = window.current_render_context
+            controller.activate(page_id, context)
+            selection_id = controller.add_selection(context)
+            current = dict(controller.selections_for_page())[selection_id]
+            controller.update_selection(selection_id, inset(current, fraction))
+            controller.set_name(selection_id, name)
+            return selection_id
+
+        def snapshot(page_id):
+            return tuple(
+                (entry.selection_id, entry.name, entry.selection)
+                for entry in record.entries_for_page(page_id)
+            )
+
+        def rename_active_box(text):
+            """走浮窗的区域名称输入框给当前活动框改名。"""
+            edit = controller.popup.name_edit
+            edit.setText(text)
+            edit.textEdited.emit(text)
+
+        # 1. 甲的原始页、甲的派生页、乙的原始页：三页各有自己的色阶与 Z1、Z2。
+        first_id = self.load_first()
+        first_home = workspace.home_page_id
+        set_levels((11, 61, 81))
+        self.assertEqual(add_box(first_home, "甲原-1", .10), 1)
+        self.assertEqual(add_box(first_home, "甲原-2", .20), 2)
+        self.assertTrue(controller.activate_selection(1, notify=False))
+
+        derived = window._build_axis_integral_spec()
+        workspace.add_page(derived)
+        set_levels((21, 71, 91))
+        self.assertEqual(add_box(derived.page_id, "甲派-1", .15), 1)
+        self.assertEqual(add_box(derived.page_id, "甲派-2", .25), 2)
+        self.assertEqual(add_box(derived.page_id, "甲派-3", .30), 3)
+        self.assertTrue(controller.activate_selection(2, notify=False))
+
+        self.assertTrue(window.load_data(str(self.second_path)))
+        second_id = window.source_manager.active_id
+        second_home = workspace.home_page_id
+        set_levels((31, 66, 86))
+        self.assertEqual(add_box(second_home, "乙-1", .12), 1)
+        self.assertEqual(add_box(second_home, "乙-2", .22), 2)
+
+        first_home_boxes = snapshot(first_home)
+        derived_boxes = snapshot(derived.page_id)
+        second_home_boxes = snapshot(second_home)
+        self.assertEqual([box[0] for box in first_home_boxes], [1, 2])
+        self.assertEqual([box[0] for box in derived_boxes], [1, 2, 3])
+        self.assertEqual([box[0] for box in second_home_boxes], [1, 2])
+        # 同号框的名称和范围在三页上各不相同。
+        self.assertEqual(
+            [box[1] for box in (*first_home_boxes, *derived_boxes, *second_home_boxes)],
+            ["甲原-1", "甲原-2", "甲派-1", "甲派-2", "甲派-3", "乙-1", "乙-2"],
+        )
+        self.assertEqual(
+            len({box[2].bounds for box in (*first_home_boxes, *derived_boxes, *second_home_boxes)}),
+            7,
+        )
+
+        # 2. 甲派生页 → 甲原始页 → 甲派生页；切到乙给 Z2 改名，再切回甲。
+        self.assertTrue(window.activate_source(first_id))
+        self.assertEqual(workspace.current_page_id, derived.page_id)
+        workspace.activate_page(first_home)
+        workspace.activate_page(derived.page_id)
+        self.assertTrue(window.activate_source(second_id))
+        self.assertEqual(controller.page_id, second_home)
+        self.assertEqual(controller.active_selection_id, 2)
+        rename_active_box("乙-2 改名")
+        self.assertTrue(window.activate_source(first_id))
+
+        self.assertEqual(workspace.current_page_id, derived.page_id)
+        self.assertEqual(current_levels(), (21, 71, 91))
+        self.assertEqual(snapshot(derived.page_id), derived_boxes)
+        self.assertEqual(controller.active_selection_id, 2)
+        self.assertEqual(
+            controller.selection, record.entry(derived.page_id, 2).selection
+        )
+
+        # 3. 工具改名只落到这一页；数据对象改后台页不影响当前页的绑定。
+        rename_active_box("甲派-2 改名")
+        self.assertEqual(record.entry(derived.page_id, 2).name, "甲派-2 改名")
+        self.assertEqual(record.entry(first_home, 2).name, "甲原-2")
+        self.assertEqual(record.entry(second_home, 2).name, "乙-2 改名")
+
+        moved = inset(record.entry(second_home, 2).selection, .35)
+        self.assertTrue(record.replace_selection(second_home, 2, moved))
+        self.assertEqual(controller.active_selection_id, 2)
+        self.assertEqual(
+            controller.selection, record.entry(derived.page_id, 2).selection
+        )
+        self.assertEqual(controller.popup.title_label.text(), "框选范围 甲派-2 改名")
+        self.assertEqual(controller.popup.name_edit.text(), "甲派-2 改名")
+
+        # 4. 切到甲原始页和乙页：界面显示的仍是同一份记录；关掉后台源只清乙。
+        workspace.activate_page(first_home)
+        self.assertEqual(current_levels(), (11, 61, 81))
+        self.assertEqual(snapshot(first_home), first_home_boxes)
+        self.assertEqual(controller.active_selection_id, 1)
+
+        self.assertTrue(window.activate_source(second_id))
+        self.assertEqual(workspace.current_page_id, second_home)
+        self.assertEqual(current_levels(), (31, 66, 86))
+        self.assertEqual(controller.page_id, second_home)
+        self.assertEqual(controller.active_selection_id, 2)
+        self.assertEqual(controller.popup.title_label.text(), "框选范围 乙-2 改名")
+        self.assertEqual(controller.popup.name_edit.text(), "乙-2 改名")
+        self.assertEqual(controller.selection.bounds, moved.bounds)
+        self.assertEqual(snapshot(second_home)[1][2], moved)
+        # 真实渲染链路还会带着真实上下文再激活一次：视图与坐标轴没变，盒框不能被整页清掉。
+        controller.activate(second_home, window.current_render_context)
+        self.assertEqual(controller.selection.bounds, moved.bounds)
+        self.assertEqual(controller.popup.title_label.text(), "框选范围 乙-2 改名")
+
+        self.assertTrue(window.activate_source(first_id))
+        workspace.activate_page(derived.page_id)
+        renamed_derived_boxes = tuple(
+            (selection_id, "甲派-2 改名" if selection_id == 2 else name, selection)
+            for selection_id, name, selection in derived_boxes
+        )
+        self.assertEqual(current_levels(), (21, 71, 91))
+        self.assertEqual(snapshot(derived.page_id), renamed_derived_boxes)
+        self.assertEqual(controller.active_selection_id, 2)
+        controller.activate(derived.page_id, window.current_render_context)
+        self.assertEqual(snapshot(derived.page_id), renamed_derived_boxes)
+        self.assertEqual(controller.active_selection_id, 2)
+
+        self.assertTrue(window.close_source(second_id))
+        self.assertEqual(record.entries_for_page(second_home), ())
+        self.assertIsNone(record.active_id(second_home))
+        self.assertEqual(snapshot(first_home), first_home_boxes)
+        self.assertEqual(snapshot(derived.page_id), renamed_derived_boxes)
 
 if __name__ == "__main__":
     unittest.main()

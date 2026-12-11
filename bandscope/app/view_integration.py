@@ -76,6 +76,8 @@ class ViewWorkspaceController:
         """树 / 分组拖到右侧：普通页直接建视图，分组页先切到它所属的数据源。"""
         workspace = self.workspace
         spec = workspace.page_by_id(page_id)
+        # 用户自己动手了：正在排队的批量重渲染立刻让位，不再把焦点抢回旧队列。
+        self.cancel_bulk_refresh()
         if spec is None:
             return
         if spec.group_id is None:
@@ -155,6 +157,8 @@ class ViewWorkspaceController:
         """点哪个视图就控制哪个：先给旧活动视图留快照，再切活动视图。"""
         workspace = self.workspace
         previous = workspace.active_view_id
+        # 用户点选优先于批量队列：立刻中止，后续定时回调不再抢回焦点。
+        self.cancel_bulk_refresh()
         if previous is not None and previous != view_id:
             # 双视图迁移在点另一个视图时立刻成对收尾：快照必须拍收尾后的稳定画面，
             # 用户也不该看着旧动画继续播完（快照本身可能要几百毫秒）才移焦。
@@ -265,6 +269,7 @@ class ViewWorkspaceController:
             self._cover_timer.stop()
         except RuntimeError:
             pass
+        self.cancel_bulk_refresh()
 
     def _on_view_activated(self, _view_id):
         """活动视图换了：网格已经收起实时画布，这里等宿主把新页面渲染完再放回新格。"""
@@ -294,13 +299,35 @@ class ViewWorkspaceController:
             self.shutdown()
 
     # ------------------------------------------------------------------ 全量重渲染
+    def cancel_bulk_refresh(self):
+        """立刻中止批量重渲染：停表、清队列、复位批量态。
+
+        用户点选 / 拖入、切源与关闭时调用；此后不会再有定时回调把焦点切回
+        队列里的视图或旧的 _refresh_restore。
+        """
+        # 控制器可能只被部分构造（测试用 __new__ 直接调方法）：没有定时器就当没有队列。
+        timer = getattr(self, "_refresh_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        self._refresh_queue = []
+        self._refresh_restore = None
+        self._refreshing = False
+        self._refresh_deadline = 0.0
+        self._set_bulk_refresh(False)
+
     def refresh_all_views(self):
         """全局原因（换源 / 换后端 / 换主题）后把所有视图都重渲染一遍。
 
-        逐个激活、等宿主渲染完再换下一个，最后回到原来的活动视图。
+        逐个激活、等宿主渲染完再换下一个，最后回到原来的活动视图。新的一轮
+        覆盖旧的一轮：先把旧队列彻底停掉，避免旧 _refresh_restore 之后抢焦点。
         """
         workspace = self.workspace
-        if self._refreshing or len(workspace.view_order) < 2:
+        if self._refreshing:
+            self.cancel_bulk_refresh()
+        if len(workspace.view_order) < 2:
             return
         self._refreshing = True
         self._set_bulk_refresh(True)
@@ -346,6 +373,15 @@ class ViewWorkspaceController:
             pass
 
     def _poll_refresh(self):
+        if not getattr(self, "_refreshing", False):
+            # 队列已被中止（用户交互 / 切源 / 关闭）：已排队的回调直接作废。
+            timer = getattr(self, "_refresh_timer", None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
+            return
         try:
             if not self._exact_ready() and time.monotonic() < self._refresh_deadline:
                 return

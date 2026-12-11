@@ -1,0 +1,351 @@
+# -*- coding: utf-8 -*-
+"""无弹窗定向 1D 导出入口（衔接方向 C 的目标寻址与只读来源视图）。
+
+按 (source_id, page_id) 定向导出 1D 曲线结果页的数据文件与出版图：永不切源、
+不抢焦点、不弹窗；失败一律返回带稳定错误码的 Result1DExportOutcome，成功与
+失败结果都可直接 json.dumps()。
+"""
+from __future__ import annotations
+
+import datetime
+import os
+import uuid
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional
+
+from bandscope.app.analysis_operations import resolve_target, runtime_for
+from bandscope.core.result_1d import (
+    CURVE_1D_PAGE_KINDS,
+    build_1d_data_export_payload,
+    build_1d_publication_payload,
+)
+from bandscope.exporting import tabular_export
+from bandscope.processing.edc_operation import EdcOperationError
+
+# ---------------------------------------------------------------- 稳定错误码
+SOURCE_NOT_FOUND = "source_not_found"
+SOURCE_CLOSING = "source_closing"
+PAGE_NOT_FOUND = "page_not_found"
+SOURCE_PAGE_MISMATCH = "source_page_mismatch"
+UNSUPPORTED_PAGE_KIND = "unsupported_page_kind"
+UNSUPPORTED_FORMAT = "unsupported_format"
+EMPTY_RESULT = "empty_result"
+EXPORT_NOT_ALLOWED = "export_not_allowed"
+SOURCE_UNAVAILABLE = "source_unavailable"
+RENDER_FAILED = "render_failed"
+IO_ERROR = "io_error"
+
+DATA_FORMATS = ("mat", "npz", "csv", "txt")
+FIGURE_FORMATS = ("png", "pdf", "svg", "ai")
+
+#: 冻结快照页：上下文不读数据源，离线后仍可导出。
+_FROZEN_PAGE_KINDS = frozenset({"curve_comparison_1d", "log_curve", "plugin_curve"})
+
+
+@dataclass(frozen=True)
+class Result1DExportRequest:
+    """一次定向 1D 导出请求。
+
+    source_id / page_id 的寻址规则与方向 C 一致：都为空指当前源当前页，只给
+    page_id 时按页面归属反查数据源。
+    """
+
+    source_id: Optional[str] = None
+    page_id: Optional[str] = None
+    output_path: str = ""
+    kind: str = "data"
+    fmt: Optional[str] = None
+    display_e_flip: Optional[bool] = None
+    style_id: Optional[str] = None
+    overrides: Optional[Mapping[str, Any]] = None
+    output_options: Optional[Any] = None
+    presentation: Optional[Any] = None
+
+
+@dataclass(frozen=True)
+class Result1DExportOutcome:
+    """导出结果：成功带模型摘要，失败带稳定错误码；永不弹窗。"""
+
+    ok: bool
+    source_id: Optional[str] = None
+    page_id: Optional[str] = None
+    page_kind: Optional[str] = None
+    kind: str = "data"
+    fmt: Optional[str] = None
+    output_path: Optional[str] = None
+    model_summary: Optional[dict] = None
+    error_code: Optional[str] = None
+    error_message: str = ""
+
+    def to_dict(self) -> dict:
+        """纯 JSON 可序列化字典，供程序调用与后续 MCP 工具直接返回。"""
+        return {
+            "ok": bool(self.ok),
+            "source_id": self.source_id,
+            "page_id": self.page_id,
+            "page_kind": self.page_kind,
+            "kind": self.kind,
+            "fmt": self.fmt,
+            "output_path": self.output_path,
+            "model_summary": self.model_summary,
+            "error_code": self.error_code,
+            "error_message": self.error_message,
+        }
+
+
+class _ExportFailure(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ------------------------------------------------------------------ 统一入口
+def export_1d_result(host, request: Optional[Result1DExportRequest] = None):
+    """对指定数据源与页面的 1D 结果页执行无弹窗导出。"""
+    request = request or Result1DExportRequest()
+    target = None
+    try:
+        target = resolve_target(host, request)
+        spec = target.spec
+        page_kind = str(getattr(spec, "page_kind", "") or "")
+        if page_kind not in CURVE_1D_PAGE_KINDS:
+            raise _ExportFailure(
+                UNSUPPORTED_PAGE_KIND, f"页面类型 {page_kind} 不是 1D 曲线结果页。"
+            )
+        fmt = _resolve_format(request)
+        path = str(request.output_path or "")
+        if not path:
+            raise _ExportFailure(IO_ERROR, "没有给出导出路径。")
+
+        runtime = runtime_for(host, target)
+        context = _compute_context(runtime, spec)
+        if context is None:
+            raise _ExportFailure(SOURCE_UNAVAILABLE, "目标页的 1D 上下文不可用。")
+        if context.get("crop_empty"):
+            raise _ExportFailure(EMPTY_RESULT, "当前裁剪范围内没有有效数据。")
+
+        model = _build_model(host, runtime, target, context, request)
+        if request.kind == "data":
+            _write_data(model, fmt, path)
+        else:
+            _write_figure(target, model, fmt, path, request)
+        return Result1DExportOutcome(
+            ok=True,
+            source_id=target.source_id,
+            page_id=str(spec.page_id),
+            page_kind=page_kind,
+            kind=request.kind,
+            fmt=fmt,
+            output_path=path,
+            model_summary=model.to_summary_dict(),
+        )
+    except EdcOperationError as exc:
+        return _failed(target, request, exc.code, exc.message)
+    except _ExportFailure as exc:
+        return _failed(target, request, exc.code, exc.message)
+    except OSError as exc:
+        return _failed(target, request, IO_ERROR, str(exc) or "写文件失败。")
+    except Exception as exc:  # 兜底：永不弹窗，转成稳定错误码
+        code = RENDER_FAILED if request.kind == "figure" else SOURCE_UNAVAILABLE
+        return _failed(target, request, code, str(exc) or "导出失败。")
+
+
+def _failed(target, request, code, message) -> Result1DExportOutcome:
+    spec = getattr(target, "spec", None)
+    return Result1DExportOutcome(
+        ok=False,
+        source_id=getattr(target, "source_id", None),
+        page_id=str(spec.page_id) if spec is not None else None,
+        page_kind=str(getattr(spec, "page_kind", "") or "") or None,
+        kind=str(request.kind or "data"),
+        fmt=request.fmt,
+        output_path=request.output_path or None,
+        error_code=code,
+        error_message=str(message or ""),
+    )
+
+
+# ------------------------------------------------------------------ 目标与上下文
+def _resolve_format(request) -> str:
+    kind = str(request.kind or "").lower()
+    if kind not in {"data", "figure"}:
+        raise _ExportFailure(UNSUPPORTED_FORMAT, f"不支持的导出种类：{request.kind}")
+    fmt = str(request.fmt or "").lower().lstrip(".")
+    if not fmt:
+        fmt = os.path.splitext(str(request.output_path or ""))[1].lstrip(".").lower()
+    allowed = DATA_FORMATS if kind == "data" else FIGURE_FORMATS
+    if fmt not in allowed:
+        raise _ExportFailure(
+            UNSUPPORTED_FORMAT, f"{kind} 导出不支持 {fmt or '未知'} 格式。"
+        )
+    return fmt
+
+
+def _compute_context(runtime, spec):
+    try:
+        return runtime._compute_render_context(spec)
+    except Exception as exc:
+        raise _ExportFailure(
+            SOURCE_UNAVAILABLE, str(exc) or "目标页的 1D 上下文不可用。"
+        ) from exc
+
+
+def _is_frozen_page(spec) -> bool:
+    kind = str(getattr(spec, "page_kind", "") or "")
+    params = getattr(spec, "params", None) or {}
+    if kind in _FROZEN_PAGE_KINDS:
+        return True
+    return kind == "edc_curve" and params.get("base_curve") is not None
+
+
+def _coords_for(runtime) -> dict:
+    core = getattr(runtime, "core", None)
+    coords = getattr(core, "coords", None)
+    return dict(coords) if isinstance(coords, Mapping) else {}
+
+
+def _call(runtime, name, *args):
+    method = getattr(runtime, name, None)
+    if not callable(method):
+        return None
+    try:
+        return method(*args)
+    except Exception:
+        return None
+
+
+def _persisted_flip(spec) -> bool:
+    """该页落盘的翻转态；没有落盘记录时缺省 False。"""
+    params = getattr(spec, "params", None) or {}
+    control_state = params.get("control_state")
+    if not isinstance(control_state, Mapping):
+        return False
+    for holder in (
+        control_state,
+        control_state.get("image"),
+        control_state.get("timeline"),
+    ):
+        if not isinstance(holder, Mapping):
+            continue
+        for key in ("e_flip", "switch_flip", "display_e_flip"):
+            if key in holder:
+                try:
+                    return bool(holder[key])
+                except (TypeError, ValueError):
+                    continue
+    return False
+
+
+def _resolve_flip(host, target, request) -> bool:
+    if request.display_e_flip is not None:
+        return bool(request.display_e_flip)
+    if target.session is None or (target.is_active_source and target.is_current_page):
+        bar = host.__dict__.get("timeline_bar")
+        switch = getattr(bar, "switch_flip", None)
+        if switch is not None:
+            try:
+                return bool(switch.isChecked())
+            except Exception:
+                return False
+        return False
+    return _persisted_flip(target.spec)
+
+
+def _build_model(host, runtime, target, context, request):
+    spec = target.spec
+    params = dict(getattr(spec, "params", None) or {})
+    frozen = _is_frozen_page(spec)
+    coords = {} if frozen else _coords_for(runtime)
+    time_metadata = (
+        {} if frozen else (_call(runtime, "_1d_time_metadata", spec, coords) or {})
+    )
+    scope = params.get("source_scope_metadata")
+    if scope is None and not frozen:
+        scope = _call(
+            runtime,
+            "_scope_export_metadata",
+            _call(runtime, "_scope_for_spec", spec),
+            coords,
+        )
+    builder = getattr(runtime, "_result_1d_model_for_context", None)
+    if builder is None:
+        raise _ExportFailure(SOURCE_UNAVAILABLE, "宿主不支持 1D 结果模型。")
+    try:
+        return builder(
+            context,
+            spec,
+            display_e_flip=_resolve_flip(host, target, request),
+            time_metadata=time_metadata,
+            scope_metadata=scope,
+        )
+    except (TypeError, ValueError) as exc:
+        raise _ExportFailure(
+            SOURCE_UNAVAILABLE, str(exc) or "1D 结果模型不可用。"
+        ) from exc
+
+
+# ------------------------------------------------------------------ 落盘
+def _write_data(model, fmt, path) -> None:
+    if not model.exportable_data:
+        raise _ExportFailure(EXPORT_NOT_ALLOWED, "该页面不允许导出叠加曲线数据。")
+    if fmt in {"csv", "txt"} and not model.allow_tabular:
+        raise _ExportFailure(UNSUPPORTED_FORMAT, "多曲线页不支持文本／表格导出。")
+    export_data, primary_x_key = build_1d_data_export_payload(model)
+    try:
+        tabular_export.save_dict_to_path(path, export_data, primary_x_key=primary_x_key)
+    except OSError as exc:
+        raise _ExportFailure(IO_ERROR, str(exc) or "写文件失败。") from exc
+    except ValueError as exc:
+        raise _ExportFailure(UNSUPPORTED_FORMAT, str(exc)) from exc
+
+
+def _write_figure(target, model, fmt, path, request) -> None:
+    from bandscope.exporting.publication_models import (
+        DEFAULT_STYLE_ID,
+        OutputOptions,
+        PublicationSnapshot,
+        resolve_style,
+    )
+    from bandscope.exporting.publication_export import render_and_save
+
+    try:
+        payload = build_1d_publication_payload(model)
+    except ValueError as exc:
+        raise _ExportFailure(EMPTY_RESULT, str(exc)) from exc
+
+    spec = target.spec
+    snapshot = PublicationSnapshot(
+        snapshot_id=uuid.uuid4().hex,
+        source_page_id=str(spec.page_id),
+        source_page_title=str(spec.title),
+        page_kind=str(spec.page_kind),
+        view=model.view,
+        view_family="1d",
+        captured_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        cmap_name="magma",
+        levels_params=(10.0, 50.0, 90.0),
+        locked_range=None,
+        coords={},
+        coord_sources={},
+        coord_units={},
+        source_desc="",
+        source_session_id=target.source_id,
+    )
+    snapshot.payload = payload
+    options = request.output_options or OutputOptions()
+    options = options.with_updates(fmt=fmt)
+    style = resolve_style("1d", request.style_id or DEFAULT_STYLE_ID["1d"])
+    try:
+        render_and_save(
+            snapshot,
+            style,
+            dict(request.overrides or {}),
+            options,
+            path,
+            presentation=request.presentation,
+        )
+    except OSError as exc:
+        raise _ExportFailure(IO_ERROR, str(exc) or "写文件失败。") from exc
+    except Exception as exc:
+        raise _ExportFailure(RENDER_FAILED, str(exc) or "出版图渲染失败。") from exc

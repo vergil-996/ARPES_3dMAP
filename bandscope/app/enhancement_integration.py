@@ -605,6 +605,8 @@ class EnhancementInteractionMixin:
             )
             self._enhancement_roi_job = token
             self._enhancement_roi_task = task
+            # 记下发起时的刷新目标：切页 / 关视图 / 切源之后晚到的结果一律作废。
+            self._enhancement_roi_target = self._current_refresh_target()
             self._enhancement_roi_timer.start()
             self._enhancement_roi_pool.start(task)
             self._render_exact_ready = False
@@ -637,6 +639,11 @@ class EnhancementInteractionMixin:
             self._enhancement_roi_job = None
             self._enhancement_roi_task = None
             return
+        if not self._refresh_target_still_current(self.__dict__.get("_enhancement_roi_target")):
+            # 发起后切了页 / 关了视图 / 换了源：不写缓存，也不向当前页发起刷新。
+            self._enhancement_roi_job = None
+            self._enhancement_roi_task = None
+            return
         self._enhancement_roi_job = None
         self._enhancement_roi_task = None
         if outcome[0] == "error":
@@ -650,10 +657,25 @@ class EnhancementInteractionMixin:
         if callable(request):
             request(RefreshCause.DENOISE, RenderQuality.EXACT, immediate=True)
 
+    def _current_refresh_target(self):
+        """发起后台任务那一刻的刷新目标；宿主没有该能力（裸替身）时为 None。"""
+        getter = getattr(self, "_active_refresh_target", None)
+        return getter() if callable(getter) else None
+
+    def _refresh_target_still_current(self, target) -> bool:
+        """None 表示发起时无法判定目标（裸替身）：按「仍然有效」处理。"""
+        if target is None:
+            return True
+        getter = getattr(self, "_active_refresh_target", None)
+        if not callable(getter):
+            return True
+        return bool(target.matches(getter()))
+
     def _invalidate_enhancement_roi(self):
         self._enhancement_roi_token = int(self.__dict__.get("_enhancement_roi_token", 0)) + 1
         self._enhancement_roi_job = None
         self._enhancement_roi_task = None
+        self._enhancement_roi_target = None
         lock = self.__dict__.get("_enhancement_roi_lock")
         if lock is not None:
             with lock:
@@ -747,6 +769,8 @@ class EnhancementInteractionMixin:
         self._display_stats_pending_signature = None
         self._display_stats_task = _DisplayStatsTask(self, token, signature, requests)
         self._display_stats_job = token
+        # 同上：显示统计也按发起时的目标判定，晚到结果不触发他页刷新。
+        self._display_stats_target = self._current_refresh_target()
         self._display_stats_timer.start()
         self._display_stats_pool.start(self._display_stats_task)
         self._render_exact_ready = False
@@ -767,6 +791,14 @@ class EnhancementInteractionMixin:
         token, signature, outcome = pending
         if self.__dict__.get("_display_stats_job") != token:
             return
+        if not self._refresh_target_still_current(self.__dict__.get("_display_stats_target")):
+            # 发起后切了页 / 关了视图 / 换了源：丢弃结果，不向当前页发起刷新。
+            self._display_stats_job = None
+            self._display_stats_task = None
+            timer = self.__dict__.get("_display_stats_timer")
+            if timer is not None:
+                timer.stop()
+            return
         timer = self.__dict__.get("_display_stats_timer")
         if timer is not None:
             timer.stop()
@@ -782,6 +814,7 @@ class EnhancementInteractionMixin:
         self._display_stats_token = int(self.__dict__.get("_display_stats_token", 0)) + 1
         self._display_stats_job = None
         self._display_stats_task = None
+        self._display_stats_target = None
         self._display_stats_signature = None
         self._display_stats_pending_signature = None
         lock = self.__dict__.get("_display_stats_lock")

@@ -15,11 +15,13 @@ import copy
 import os
 import re
 import uuid
+from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 from bandscope.exporting.curve_presentation import source_revision
 from bandscope.core.crop_model import waterfall_offsets
+from bandscope.core.result_1d import build_1d_publication_payload, build_result_1d_model
 from bandscope.core.display_style import is_independent
 from bandscope.rendering.path_slice import axis_edges, matching_colorbar, segment_rgba
 
@@ -273,9 +275,9 @@ def capture_snapshot(window) -> PublicationSnapshot:
     elif view == "path_slice":
         _freeze_path_slice(window, snapshot, render_context)
     elif view == "1d":
-        _freeze_1d(window, snapshot, render_context)
+        _freeze_1d(window, snapshot, render_context, spec)
     elif view == "1d_comparison":
-        _freeze_1d_comparison(window, snapshot, render_context)
+        _freeze_1d_comparison(window, snapshot, render_context, spec)
     elif view == "waterfall":
         _freeze_waterfall(window, snapshot, render_context)
     else:
@@ -603,68 +605,50 @@ def _ascending_xy(x_data, y_data):
     return x, y
 
 
-def _freeze_1d(window, snapshot: PublicationSnapshot, render_context) -> None:
-    x, y = _ascending_xy(render_context["x_data"], render_context["y_data"])
-    if x.size == 0 or not np.any(np.isfinite(y)):
-        raise ExportError("曲线数据为空或全部无效，不能生成科学图片。")
-    if render_context.get("x_axis_key") == "delay":
-        xlabel = window._axis_label_text("delay")
-    else:
-        xlabel = _resolve_xlabel(
-            render_context.get("xlabel", ""), snapshot.coords,
-            snapshot.coord_sources, snapshot.coord_units,
+def _result_1d_model(window, snapshot: PublicationSnapshot, render_context, spec=None):
+    """1D 结果页的唯一模型：优先用该页冻结的坐标来源，否则用当前快照的坐标元数据。"""
+    if spec is None:
+        spec = SimpleNamespace(
+            page_id=snapshot.source_page_id,
+            title=snapshot.source_page_title,
+            page_kind=snapshot.page_kind,
+            params={},
         )
-    snapshot.payload = {
-        "curve": {"x": x, "y": y, "label": None, "curve_id": "main",
-                  "source_title": snapshot.source_page_title, "is_base": True, "palette_slot": 0},
-        "title": str(render_context.get("title") or snapshot.source_page_title),
-        "xlabel": xlabel,
-        "ylabel": str(render_context.get("ylabel") or "Intensity (a.u.)"),
-        "flip_axis": (
-            "x"
-            if bool(render_context.get("display_e_flip"))
-            and _context_xlabel_axis_key(render_context.get("xlabel", "")) == "E"
-            else None
-        ),
-    }
-
-
-def _freeze_1d_comparison(window, snapshot: PublicationSnapshot, render_context) -> None:
-    curves = []
-    for index, curve in enumerate(render_context.get("curves", [])):
-        x, y = _ascending_xy(curve.get("x_data"), curve.get("y_data"))
-        if x.size == 0:
-            continue
-        curves.append(
-            {
-                "x": x,
-                "y": y,
-                "label": str(curve.get("label") or curve.get("source_title") or f"Curve {len(curves) + 1}"),
-                "curve_id": str(curve.get("curve_id") or f"legacy:{index}"),
-                "source_title": str(curve.get("source_title") or snapshot.source_page_title),
-                "is_base": bool(curve.get("is_base", index == 0)),
-                "palette_slot": int(curve.get("palette_slot", index)),
-            }
-        )
-    if not curves:
-        raise ExportError("比较页没有可导出的曲线。")
-    xlabel = _resolve_xlabel(
-        render_context.get("xlabel", ""), snapshot.coords,
-        snapshot.coord_sources, snapshot.coord_units,
+    core = getattr(window, "core", None)
+    return build_result_1d_model(
+        spec,
+        render_context,
+        coord_sources=render_context.get("source_coord_sources") or snapshot.coord_sources,
+        coord_units=render_context.get("source_coord_units") or snapshot.coord_units,
+        axis_assignment=getattr(core, "axis_assignment", None),
+        display_e_flip=bool(render_context.get("display_e_flip")),
     )
-    snapshot.payload = {
-        "curves": curves,
-        "title": str(render_context.get("title") or snapshot.source_page_title),
-        "xlabel": xlabel,
-        "ylabel": str(render_context.get("ylabel") or "Intensity (a.u.)"),
-        "comparison_kind": render_context.get("comparison_kind"),
-        "flip_axis": (
-            "x"
-            if bool(render_context.get("display_e_flip"))
-            and render_context.get("comparison_kind") in {"energy_dos", "edc_curve"}
-            else None
-        ),
-    }
+
+
+def _freeze_1d(window, snapshot: PublicationSnapshot, render_context, spec=None) -> None:
+    context = (
+        render_context if render_context.get("view") == "1d"
+        else dict(render_context, view="1d")
+    )
+    model = _result_1d_model(window, snapshot, context, spec)
+    try:
+        snapshot.payload = build_1d_publication_payload(model)
+    except ValueError as exc:
+        raise ExportError(str(exc)) from exc
+
+
+def _freeze_1d_comparison(
+    window, snapshot: PublicationSnapshot, render_context, spec=None
+) -> None:
+    context = (
+        render_context if render_context.get("view") == "1d_comparison"
+        else dict(render_context, view="1d_comparison")
+    )
+    model = _result_1d_model(window, snapshot, context, spec)
+    try:
+        snapshot.payload = build_1d_publication_payload(model)
+    except ValueError as exc:
+        raise ExportError(str(exc)) from exc
 
 
 def _freeze_waterfall(window, snapshot: PublicationSnapshot, render_context) -> None:

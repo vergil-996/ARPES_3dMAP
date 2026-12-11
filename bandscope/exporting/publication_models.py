@@ -18,7 +18,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from bandscope.core.axis_units import resolve_axis_unit
+from bandscope.core.axis_units import axis_label, resolve_axis_unit
 
 STYLE_SCHEMA_VERSION = 1
 SETTINGS_PREFIX = "publication_export/v1"
@@ -455,39 +455,8 @@ def overrides_signature(overrides: Mapping[str, Any]) -> Tuple:
 # 坐标来源与单位：诚实的轴标签
 # ---------------------------------------------------------------------------
 
-# axis_key → (基础名, index 回退名)
-_AXIS_BASE_NAMES = {
-    "X": ("kx", "kx (index)"),
-    "Y": ("ky", "ky (index)"),
-    "E": ("E", "E (index)"),
-    "delay": ("Delay", "Delay (index)"),
-}
-
-
-def axis_label(
-    axis_key: str,
-    source: str,
-    unit: Optional[str] = None,
-    *,
-    name: Optional[str] = None,
-    use_time_default: bool = True,
-) -> str:
-    """按坐标来源生成轴标签。
-
-    - source == "file" 且有显式单位元数据 → "kx (Å⁻¹)" 形式；
-    - source == "file" 但无单位 → 只写 "kx"/"E"；时间轴例外，缺单位按 fs；
-    - 其它（索引回退）→ 中性 index 标签，绝不编造 eV/Å⁻¹/fs。
-    """
-    base, index_name = _AXIS_BASE_NAMES.get(axis_key, (str(axis_key), f"{axis_key} (index)"))
-    if name is not None and str(name).strip():
-        base = str(name).strip()
-        index_name = f"{base} (index)"
-    if source != "file":
-        return index_name
-    unit = resolve_axis_unit(axis_key if use_time_default else "scan", unit)
-    if unit:
-        return f"{base} ({unit})"
-    return base
+# ``axis_label`` 的实现已下沉到 ``bandscope.core.axis_units``（零 Qt、且不让 core 反向依赖
+# exporting）；这里只做同名重导出，旧的导入路径与行为保持不变。
 
 
 def intensity_label_for(page_kind: str, normalized: bool = False) -> str:

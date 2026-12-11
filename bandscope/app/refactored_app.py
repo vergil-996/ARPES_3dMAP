@@ -85,6 +85,14 @@ from bandscope.core.crop_model import (
 from bandscope.core.analyzer_core import AnalyzerCore
 from bandscope.core.axis_interval import AxisInterval, AxisSpace, nearest_index
 from bandscope.core.axis_units import resolve_axis_unit
+from bandscope.core.result_1d import (
+    SOURCE_KIND_AXIS_KEYS,
+    Result1DModel,
+    ascending_xy,
+    build_1d_data_export_payload,
+    build_result_1d_model,
+)
+from bandscope.exporting import tabular_export
 from bandscope.ui.axis_interval_controller import AxisIntervalController, IntervalEditMode
 from bandscope.ui.blank_control_page import BlankControlPage
 from bandscope.core.data_trans import convert as convert_mat_to_npz
@@ -108,7 +116,7 @@ from bandscope.extensions.derived_host import (
     synthetic_source_spec_from_params,
 )
 from bandscope.extensions.plugin_host import PluginSession
-from bandscope.rendering.refresh_pipeline import ComputeJob, ComputeResult, RefreshCause, RefreshCoordinator, RenderQuality
+from bandscope.rendering.refresh_pipeline import ComputeJob, ComputeResult, RefreshCause, RefreshCoordinator, RefreshTarget, RenderQuality
 from bandscope.rendering.render_core import VisualEngine, VolumeRenderSession
 from bandscope.ui.result_workspace import (
     AnalysisPageSpec,
@@ -1813,6 +1821,61 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         # 没有页面（未加载 / 空工作区）时的占位键：不要复用任何真实页面 ID。
         return f"__no_page__:{self._source_cache_namespace()}"
 
+    def _active_refresh_view_id(self):
+        """(活动视图 id, 工作区是否管视图)。
+
+        测试替身的工作区没有视图概念（没有 view_order）时返回 (None, False)：这种
+        宿主不参与视图判定，也不会因为「没有活动视图」而拒绝渲染。
+        """
+        workspace = self.__dict__.get("left_workspace")
+        if workspace is None or not hasattr(workspace, "view_order"):
+            return None, False
+        return getattr(workspace, "active_view_id", None), True
+
+    def _active_source_id(self):
+        """当前源标识：命名空间 + 原始数组身份。
+
+        同时覆盖切源（命名空间变）与同源定标 / 重设轴替换 core（数组身份变）。
+        """
+        raw = self.__dict__.get("original_raw_data")
+        identity = id(raw) if raw is not None else "none"
+        return f"{self._source_cache_namespace()}:{identity}"
+
+    def _active_refresh_target(self):
+        """此刻仍然有效的刷新目标：当前页 + 活动视图 + 当前源。"""
+        view_id, known = self._active_refresh_view_id()
+        return RefreshTarget(
+            page_id=self._active_refresh_page_id(),
+            view_id=view_id if known else None,
+            source_id=self._active_source_id(),
+        )
+
+    def _refresh_target_is_current(self, request):
+        """晚到结果先验目标：页面 / 视图 / 源任一对不上就作废。"""
+        target = getattr(request, "target", None)
+        current = self._active_refresh_target()
+        if target is None:
+            return str(request.page_id) == str(current.page_id)
+        return target.matches(current)
+
+    def _has_active_view_for_refresh(self):
+        """工作区管视图时必须还有活动视图：最后一个视图关掉后渲染面是停靠隐藏的。"""
+        view_id, known = self._active_refresh_view_id()
+        return (not known) or view_id is not None
+
+    def _schedule_denoise_followup_refresh(self):
+        """去噪完成后的延迟重绘：记下发起时的源，触发时已切源或已无有效视图就静默放弃。"""
+        source_id = self._active_source_id()
+
+        def followup():
+            if self._active_source_id() != source_id:
+                return
+            if not self._has_active_view_for_refresh():
+                return
+            self.request_refresh(RefreshCause.DENOISE, RenderQuality.EXACT, immediate=True)
+
+        QTimer.singleShot(0, followup)
+
     def _adaptive_preview_interval_ms(self):
         """Preview 定时器不短于上一帧耗时，拖动时不会堆积待处理事件。"""
         last = float(self.__dict__.get("_last_render_ms", 0.0))
@@ -1842,14 +1905,21 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if self.__dict__.get("_source_pending_id"):
             # 新数据源准备途中：登记会话后由提交事务统一触发一次刷新。
             return
+        if not self._has_active_view_for_refresh():
+            # 最后一个视图已关闭：渲染面停靠隐藏，视觉页刷新不派发也不渲染。
+            return
         self._capture_3d_camera_position()
         page_id = self._active_refresh_page_id()
+        view_id, _known = self._active_refresh_view_id()
+        source_id = self._active_source_id()
         if cause not in {RefreshCause.DISPLAY_MAPPING, RefreshCause.TRANSFER_FUNCTION, RefreshCause.OVERLAY}:
             self._render_context_page_id = None
         values = dict(snapshot or {})
         values.setdefault("rotation_angle", float(self.rotation_angle))
         if interactive:
-            preview, exact = self.refresh_coordinator.make_quality_pair(page_id, cause, values)
+            preview, exact = self.refresh_coordinator.make_quality_pair(
+                page_id, cause, values, view_id=view_id, source_id=source_id
+            )
             self._render_exact_ready = False
             self._update_export_button_states()
             self.refresh_coordinator.schedule_interactive(
@@ -1859,7 +1929,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             )
             return
 
-        request = self.refresh_coordinator.make_request(page_id, cause, quality, values)
+        request = self.refresh_coordinator.make_request(
+            page_id, cause, quality, values, view_id=view_id, source_id=source_id
+        )
         if quality == RenderQuality.PREVIEW:
             self._render_exact_ready = False
             self._update_export_button_states()
@@ -2014,6 +2086,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         spec = self.left_workspace.current_spec() or self.left_workspace.home_spec()
         if spec is None or request.page_id != spec.page_id:
             return
+        if not self._has_active_view_for_refresh() or not self._refresh_target_is_current(request):
+            # 视图已关 / 已换主 / 已切源：这一帧没有有效目标，不画进停靠画布。
+            return
         self.rotation_angle = round(float(request.snapshot.get("rotation_angle", self.rotation_angle)), 2)
         if request.cause == RefreshCause.ROTATION and request.quality == RenderQuality.PREVIEW:
             # Keep one preview representation throughout a wheel gesture.  A
@@ -2148,14 +2223,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                     or bool(request.snapshot.get("roi_commit"))
                 )
             ):
-                QTimer.singleShot(
-                    0,
-                    lambda: self.request_refresh(
-                        RefreshCause.DENOISE,
-                        RenderQuality.EXACT,
-                        immediate=True,
-                    ),
-                )
+                self._schedule_denoise_followup_refresh()
             return
 
         if is_global_denoise:
@@ -2190,14 +2258,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             # The coordinator emits the denoise job's "complete" status after
             # this slot returns.  Queue the dependent page refresh so its own
             # computing/complete status remains authoritative.
-            QTimer.singleShot(
-                0,
-                lambda: self.request_refresh(
-                    RefreshCause.DENOISE,
-                    RenderQuality.EXACT,
-                    immediate=True,
-                ),
-            )
+            self._schedule_denoise_followup_refresh()
+            return
+
+        if not self._refresh_target_is_current(request):
+            # 页面 / 视图 / 源已经变了：晚到结果不写缓存、不渲染、不改状态栏。
             return
 
         display_cache = result.metadata.get("display_cache")
@@ -2258,6 +2323,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         ):
             return
 
+        if not is_lazy_scope_denoise and not is_global_denoise:
+            # 普通页面刷新：目标已失效的失败回调不改新页的精确帧状态与状态栏。
+            if not self._refresh_target_is_current(request):
+                return
+
         if is_lazy_scope_denoise:
             failed_scope_id = str(request.snapshot.get("scope_id", ""))
             signature = str(request.snapshot.get("denoise_signature", ""))
@@ -2294,10 +2364,23 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.refreshFailed.emit(request, str(message))
         print(f"Refresh failed ({request.page_id}): {message}")
 
+    def _background_jobs_block_exact_refresh(self):
+        """增强 ROI / 显示统计仍在途、且仍指向当前目标时，精确帧才算「还在算」。"""
+        current = self._active_refresh_target()
+        for job_key, target_key in (
+            ("_enhancement_roi_job", "_enhancement_roi_target"),
+            ("_display_stats_job", "_display_stats_target"),
+        ):
+            if self.__dict__.get(job_key) is None:
+                continue
+            target = self.__dict__.get(target_key)
+            if target is None or target.matches(current):
+                return True
+        return False
+
     def _finish_ui_refresh(self, request, backend):
         if request.quality == RenderQuality.EXACT:
-            if (self.__dict__.get("_enhancement_roi_job") is None
-                    and self.__dict__.get("_display_stats_job") is None):
+            if not self._background_jobs_block_exact_refresh():
                 self._render_exact_ready = True
                 self._update_render_status("complete", backend)
             else:
@@ -4257,6 +4340,15 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             base_title,
         )
 
+    def _freeze_coord_metadata(self, spec, context):
+        """把该页冻结的坐标来源／单位写进上下文：离线后仍用同一诚实轴标签。"""
+        params = getattr(spec, "params", None) or {}
+        for key in ("source_coord_sources", "source_coord_units"):
+            value = params.get(key)
+            if value is not None:
+                context[key] = copy.deepcopy(value)
+        return context
+
     def _curve_kind_for_spec(self, spec):
         if spec is None:
             return None
@@ -4300,6 +4392,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             result["palette_slot"] = int(snapshot["palette_slot"])
         if isinstance(snapshot.get("is_base"), bool):
             result["is_base"] = snapshot["is_base"]
+        if snapshot.get("x_axis_key"):
+            result["x_axis_key"] = str(snapshot["x_axis_key"])
         if snapshot.get("recipe_id"):
             result["recipe_id"] = str(snapshot["recipe_id"])
         for key in ("provenance_error", "source_path"):
@@ -4488,6 +4582,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                     "source_title": spec.title,
                     "label": spec.title,
                     "xlabel": context.get("xlabel") or "",
+                    "x_axis_key": context.get("x_axis_key"),
                     "x_data": context.get("x_data"),
                     "y_data": context.get("y_data"),
                 }
@@ -4530,7 +4625,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "base_curve": copy.deepcopy(base_curve),
             "overlay_curves": [copy.deepcopy(curve) for curve in log_curves[1:]],
         }
-        for key in ("curve_metadata", "source_scope_metadata", "source_rotation_angle"):
+        for key in (
+            "curve_metadata",
+            "source_scope_metadata",
+            "source_rotation_angle",
+            "source_coord_sources",
+            "source_coord_units",
+        ):
             if key in spec.params:
                 log_params[key] = copy.deepcopy(spec.params[key])
         if spec.page_kind != self.LOG_1D_PAGE_KIND and self._edc_time_recomputable(spec):
@@ -4722,30 +4823,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
     @staticmethod
     def _sanitize_save_path(path, selected_filter=""):
-        root, ext = os.path.splitext(path)
-        ext = ext.lower()
-        filter_lower = (selected_filter or "").lower()
-
-        if "txt" in filter_lower:
-            desired = ".txt"
-        elif "csv" in filter_lower:
-            desired = ".csv"
-        elif "npz" in filter_lower:
-            desired = ".npz"
-        elif "png" in filter_lower:
-            desired = ".png"
-        elif "pdf" in filter_lower:
-            desired = ".pdf"
-        elif "svg" in filter_lower:
-            desired = ".svg"
-        elif "*.ai" in filter_lower or "illustrator" in filter_lower:
-            desired = ".ai"
-        else:
-            desired = ".mat"
-
-        if ext == desired:
-            return path
-        return root + desired
+        return tabular_export.sanitize_save_path(path, selected_filter)
 
     def _choose_export_path(self, title, default_name):
         filters = "MATLAB Files (*.mat);;NumPy Files (*.npz)"
@@ -4761,186 +4839,41 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return ""
         return self._sanitize_save_path(path, selected_filter)
 
+    # 零 Qt 的数据／表格写出已抽到 bandscope.exporting.tabular_export；
+    # 这里保留原静态方法名做转发，既有调用与测试零破坏。
     @staticmethod
-    def _save_dict_to_path(path, data_dict):
-        lower = path.lower()
-        if lower.endswith(".npz"):
-            serializable = {
-                key: np.asarray(value)
-                for key, value in data_dict.items()
-                if value is not None
-            }
-            np.savez(path, **serializable)
-            return
-        if lower.endswith((".txt", ".csv")):
-            My3DAnalyzer._save_tabular_to_path(path, data_dict)
-            return
-
-        serializable = {}
-        for key, value in data_dict.items():
-            if value is None:
-                continue
-            serializable[key] = np.asarray(value)
-        savemat(path, serializable)
+    def _save_dict_to_path(path, data_dict, *, primary_x_key=None):
+        tabular_export.save_dict_to_path(path, data_dict, primary_x_key=primary_x_key)
 
     @staticmethod
     def _format_cell(value):
-        if isinstance(value, (int, np.integer)):
-            return str(int(value))
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return str(value)
-        if np.isnan(number):
-            return ""
-        if np.isinf(number):
-            return "inf" if number > 0 else "-inf"
-        return f"{number:.8g}"
+        return tabular_export.format_cell(value)
 
     @staticmethod
     def _format_comment_value(value):
-        arr = np.asarray(value)
-        if arr.ndim == 0:
-            return My3DAnalyzer._format_cell(arr.item())
-        flat = arr.reshape(-1)
-        if flat.size <= 6:
-            return "[" + ", ".join(My3DAnalyzer._format_cell(v) for v in flat) + "]"
-        return f"[{flat.size} values]"
+        return tabular_export.format_comment_value(value)
 
     @staticmethod
     def _match_1d_axis(export_data, length, prefer, exclude=()):
-        for key in prefer:
-            if key in exclude:
-                continue
-            value = export_data.get(key)
-            if value is None:
-                continue
-            arr = np.asarray(value)
-            if arr.ndim == 1 and arr.shape[0] == length:
-                return key, arr
-        for key, value in export_data.items():
-            if key in exclude:
-                continue
-            arr = np.asarray(value)
-            if arr.ndim == 1 and arr.shape[0] == length:
-                return key, arr
-        return None, None
+        return tabular_export.match_1d_axis(export_data, length, prefer, exclude)
 
     @staticmethod
     def _find_tabular_primary(export_data):
-        matrix = None
-        curve = None
-        for key in ("sample", "intensity"):
-            value = export_data.get(key)
-            if value is None:
-                continue
-            arr = np.asarray(value)
-            if arr.ndim == 2 and matrix is None:
-                matrix = arr
-            elif arr.ndim == 1 and curve is None:
-                curve = arr
-        if matrix is not None:
-            return "matrix", matrix
-        if curve is not None:
-            return "curve", curve
-        return None, None
+        return tabular_export.find_tabular_primary(export_data)
 
     @staticmethod
     def _write_curve(path, export_data, curve, x_key, x_arr):
-        is_csv = path.lower().endswith(".csv")
-        length = curve.shape[0]
-        sep = "," if is_csv else "\t"
-        lines = []
-
-        if not is_csv:
-            for key, value in export_data.items():
-                if key in (x_key, "intensity", "sample"):
-                    continue
-                arr = np.asarray(value)
-                if arr.ndim == 0 or (arr.ndim == 1 and arr.size <= 6):
-                    lines.append(
-                        f"# {key} = {My3DAnalyzer._format_comment_value(value)}"
-                    )
-            lines.append(f"# {x_key or 'index'}{sep}intensity")
-        else:
-            lines.append(f"{x_key or 'index'},intensity")
-
-        for i in range(length):
-            x_cell = (
-                My3DAnalyzer._format_cell(x_arr[i]) if x_arr is not None else str(i)
-            )
-            y_cell = My3DAnalyzer._format_cell(curve[i])
-            lines.append(f"{x_cell}{sep}{y_cell}")
-
-        with open(path, "w", encoding="utf-8", newline="") as handle:
-            handle.write("\n".join(lines) + "\n")
+        tabular_export.write_curve(path, export_data, curve, x_key, x_arr)
 
     @staticmethod
     def _write_matrix(path, export_data, matrix, row_key, row_arr, col_key, col_arr):
-        is_csv = path.lower().endswith(".csv")
-        n_rows, n_cols = matrix.shape
-        sep = "," if is_csv else "\t"
-        lines = []
-
-        if not is_csv:
-            lines.append(
-                f"# rows = {row_key or 'index'} ({n_rows}), "
-                f"columns = {col_key or 'index'} ({n_cols})"
-            )
-            for key, value in export_data.items():
-                if key in (row_key, col_key, "sample", "intensity"):
-                    continue
-                arr = np.asarray(value)
-                if arr.ndim == 0 or (arr.ndim == 1 and arr.size <= 6):
-                    lines.append(
-                        f"# {key} = {My3DAnalyzer._format_comment_value(value)}"
-                    )
-
-        col_cells = [
-            My3DAnalyzer._format_cell(c)
-            for c in (col_arr if col_arr is not None else range(n_cols))
-        ]
-        corner = f"{row_key or 'index'} / {col_key or 'index'}"
-        lines.append(sep.join([corner] + col_cells))
-
-        for r in range(n_rows):
-            row_cell = (
-                My3DAnalyzer._format_cell(row_arr[r])
-                if row_arr is not None
-                else str(r)
-            )
-            cells = [row_cell] + [
-                My3DAnalyzer._format_cell(matrix[r, c]) for c in range(n_cols)
-            ]
-            lines.append(sep.join(cells))
-
-        with open(path, "w", encoding="utf-8", newline="") as handle:
-            handle.write("\n".join(lines) + "\n")
+        tabular_export.write_matrix(
+            path, export_data, matrix, row_key, row_arr, col_key, col_arr
+        )
 
     @staticmethod
-    def _save_tabular_to_path(path, export_data):
-        kind, primary = My3DAnalyzer._find_tabular_primary(export_data)
-        if kind == "curve":
-            x_key, x_arr = My3DAnalyzer._match_1d_axis(
-                export_data, primary.shape[0], ("time", "E", "k", "kx", "ky")
-            )
-            My3DAnalyzer._write_curve(path, export_data, primary, x_key, x_arr)
-            return
-        if kind == "matrix":
-            row_key, row_arr = My3DAnalyzer._match_1d_axis(
-                export_data, primary.shape[0], ("k", "kx", "ky", "E", "time")
-            )
-            col_key, col_arr = My3DAnalyzer._match_1d_axis(
-                export_data,
-                primary.shape[1],
-                ("E", "ky", "kx", "k", "time"),
-                exclude=(row_key,),
-            )
-            My3DAnalyzer._write_matrix(
-                path, export_data, primary, row_key, row_arr, col_key, col_arr
-            )
-            return
-        raise ValueError("导出数据中不包含可写为文本/表格的一维曲线或二维矩阵。")
+    def _save_tabular_to_path(path, export_data, *, primary_x_key=None):
+        tabular_export.save_tabular_to_path(path, export_data, primary_x_key=primary_x_key)
 
     def _scope_export_metadata(self, descriptor, coords):
         if descriptor is None or descriptor.is_full:
@@ -4992,10 +4925,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         )
 
     def _can_export_edc_log(self, spec):
+        """带真实曲线的对数页不需要活动数据源；空桩（无曲线）不算。"""
         return bool(
             spec is not None
             and spec.page_kind == self.LOG_1D_PAGE_KIND
-            and spec.params.get("comparison_kind") == "edc_curve"
             and self._normalize_curve_snapshot(spec.params.get("base_curve")) is not None
         )
 
@@ -5962,6 +5895,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 "y_data": np.nansum(context["data"], axis=0, dtype=np.float64),
                 "title": f"Energy DOS ({axis_label}{crop_suffix})",
                 "xlabel": "Energy (eV)",
+                "x_axis_key": "E",
                 "plot_axes": plot_axes,
                 "plot_logical_bounds": plot_bounds,
             }
@@ -5982,11 +5916,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 energy_axis = energy_axis[slices[2]]
                 clipped = True
         if descriptor is not None and not descriptor.is_full:
+            # ROI 作用域：只给作用域内的能量坐标与强度，不在 ROI 外捏造零值平台。
             compact_intensity = np.nansum(
                 np.asarray(data_3d), axis=(0, 1), dtype=np.float64
             )
-            intensity = np.zeros(descriptor.full_shape[2], dtype=np.float64)
-            intensity[descriptor.spatial_slices[2]] = compact_intensity
+            energy_axis = energy_axis[descriptor.spatial_slices[2]]
+            intensity = compact_intensity
         elif data_bounds is not None:
             e_low, e_up = (int(value) for value in data_bounds[4:6])
             energy_axis = energy_axis[e_low:e_up + 1]
@@ -5999,6 +5934,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "y_data": intensity,
             "title": f"Energy DOS ({'Clipped, ' if clipped else ''}T={delay_text})",
             "xlabel": "Energy (eV)",
+            "x_axis_key": "E",
         }
 
     def _get_energy_dos_context(self, spec, raw_data, coords):
@@ -6023,6 +5959,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 "y_data": np.sum(source_context["data"], axis=0),
                 "title": f"Energy DOS ({axis_label}{crop_suffix})",
                 "xlabel": "Energy (eV)",
+                "x_axis_key": "E",
                 "plot_axes": plot_axes,
                 "plot_logical_bounds": plot_bounds,
             }
@@ -6041,13 +5978,14 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 energy_axis = energy_axis[slices[2]]
                 clipped = True
         if descriptor is not None and not descriptor.is_full:
+            # ROI 作用域：只给作用域内的能量坐标与强度，画面、出版图与数据文件同域同点数。
             compact_intensity = np.sum(
                 np.asarray(data_3d),
                 axis=(0, 1),
                 dtype=np.float32,
             )
-            intensity = np.zeros(descriptor.full_shape[2], dtype=np.float32)
-            intensity[descriptor.spatial_slices[2]] = compact_intensity
+            energy_axis = energy_axis[descriptor.spatial_slices[2]]
+            intensity = compact_intensity
         else:
             intensity = np.sum(data_3d, axis=(0, 1))
         delay_text = self._current_delay_text(t_low)
@@ -6059,6 +5997,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "y_data": intensity,
             "title": f"Energy DOS ({'Clipped, ' if clipped else ''}T={delay_text})",
             "xlabel": "Energy (eV)",
+            "x_axis_key": "E",
         }
 
     def _edc_curve_title(self, params):
@@ -6101,22 +6040,28 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if y_low > y_up:
             y_low, y_up = y_up, y_low
 
+        e_slice = slice(None)
         if descriptor is not None and not descriptor.is_full:
+            # ROI 作用域：只给作用域内的能量坐标与强度，不在 ROI 外捏造零值平台。
             local_x = descriptor.local_range(0, x_low, x_up)
             local_y = descriptor.local_range(1, y_low, y_up)
-            intensity = np.zeros(descriptor.full_shape[2], dtype=np.float64)
+            e_slice = descriptor.spatial_slices[2]
             if local_x is not None and local_y is not None:
                 selected_cube = source_data[
                     local_x[0] : local_x[1] + 1,
                     local_y[0] : local_y[1] + 1,
                     :,
                 ]
-                compact_intensity = np.sum(selected_cube, axis=(0, 1))
-                intensity[descriptor.spatial_slices[2]] = compact_intensity
+                intensity = np.sum(selected_cube, axis=(0, 1))
+            else:
+                intensity = np.zeros(
+                    len(range(*e_slice.indices(descriptor.full_shape[2]))),
+                    dtype=np.float64,
+                )
         else:
             selected_cube = source_data[x_low:x_up + 1, y_low:y_up + 1, :]
             intensity = np.sum(selected_cube, axis=(0, 1))
-        energy_axis = np.asarray(coords["E"], dtype=np.float64)
+        energy_axis = np.asarray(coords["E"], dtype=np.float64)[e_slice]
 
         t_low, t_up = self._time_indices_for_spec(source_spec)
         return {
@@ -6125,6 +6070,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "y_data": intensity,
             "title": self._edc_curve_title(params),
             "xlabel": "Energy (eV)",
+            "x_axis_key": "E",
             "crop_rect": {
                 "x_low": x_low,
                 "x_up": x_up,
@@ -6165,6 +6111,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "y_data": snapshot["y_data"],
             "title": spec.title or snapshot["title"],
             "xlabel": snapshot.get("xlabel") or "Energy (eV)",
+            "x_axis_key": snapshot.get("x_axis_key") or "E",
             "ylabel": "Intensity (a.u.)",
         }
         metadata = next(
@@ -6180,7 +6127,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             context.update(copy.deepcopy(metadata))
         if dynamic is not None:
             context["curve_metadata"] = copy.deepcopy(metadata_items)
-        return context
+        return self._freeze_coord_metadata(spec, context)
 
     def _get_curve_comparison_context(self, spec):
         comparison_kind = self._curve_kind_for_spec(spec)
@@ -6224,9 +6171,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "x_match_policy": spec.params.get("x_match_policy", "shared"),
             "curves": curves,
         }
+        if base_curve.get("x_axis_key"):
+            context["x_axis_key"] = str(base_curve["x_axis_key"])
         if dynamic is not None:
             context["curve_metadata"] = copy.deepcopy(dynamic["curve_metadata"])
-        return context
+        return self._freeze_coord_metadata(spec, context)
 
     def _get_log_curve_context(self, spec):
         dynamic = self._recompute_edc_time_curves(spec)
@@ -6269,6 +6218,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 "y_data": curve["y_data"],
                 "title": spec.title,
                 "xlabel": curve.get("xlabel") or "",
+                # 保留曲线身份：冻结元数据（index_bounds 等）按 curve_id 找回。
+                "curve_id": curve.get("curve_id"),
                 "ylabel": "log10(Intensity) (a.u.)",
                 "x_match_policy": spec.params.get("x_match_policy", "shared"),
             }
@@ -6282,9 +6233,18 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 "x_match_policy": spec.params.get("x_match_policy", "shared"),
                 "curves": curves,
             }
+        # 对数变换不丢源曲线语义：多条 EDC 取对数后仍按能量轴判定翻转。
+        source_kind = spec.params.get("comparison_kind")
+        if source_kind:
+            context["source_curve_kind"] = str(source_kind)
+        x_axis_key = base_curve.get("x_axis_key") or SOURCE_KIND_AXIS_KEYS.get(
+            str(source_kind)
+        )
+        if x_axis_key:
+            context["x_axis_key"] = str(x_axis_key)
         if dynamic is not None:
             context["curve_metadata"] = copy.deepcopy(dynamic["curve_metadata"])
-        return context
+        return self._freeze_coord_metadata(spec, context)
 
     def _get_plugin_curve_context(self, spec):
         """插件分析结果页：数据完全来自结果快照，不重算、不依赖当前数据。
@@ -6294,7 +6254,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         snapshot = self._normalize_curve_snapshot(spec.params.get("base_curve"))
         if snapshot is None:
             return None
-        return {
+        context = {
             "view": "1d",
             "x_data": snapshot["x_data"],
             "y_data": snapshot["y_data"],
@@ -6303,6 +6263,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             "ylabel": "Intensity (a.u.)",
             "plugin_analysis": dict(spec.params.get("plugin_analysis") or {}),
         }
+        if snapshot.get("x_axis_key"):
+            context["x_axis_key"] = str(snapshot["x_axis_key"])
+        return self._freeze_coord_metadata(spec, context)
 
     @staticmethod
     def _compute_axis_second_derivative(
@@ -6933,19 +6896,6 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.fig.subplots_adjust(left=left, right=right, bottom=bottom, top=top)
 
     @staticmethod
-    def _ascending_curve_data(x_data, y_data):
-        x_values = np.asarray(x_data)
-        y_values = np.asarray(y_data)
-        if (
-            x_values.size > 1
-            and y_values.size == x_values.size
-            and float(x_values.reshape(-1)[0]) > float(x_values.reshape(-1)[-1])
-        ):
-            x_values = np.flip(x_values, axis=0)
-            y_values = np.flip(y_values, axis=0)
-        return x_values, y_values
-
-    @staticmethod
     def _set_plot_axis_inverted(axes, which, inverted):
         """按目标方向设置已自动缩放的轴，重复调用不改变方向。"""
         if which == "x":
@@ -6980,9 +6930,51 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.ax_2d.tick_params(colors=theme.TEXT_2, labelsize=9)
         return display_title
 
-    def _render_1d_plot(self, context):
+    def _result_1d_model_for_context(self, context, spec=None, **kwargs):
+        """1D 上下文的唯一规范模型；已是模型时原样返回（轻量调用传 dict 也可）。"""
+        if isinstance(context, Result1DModel):
+            return context
+        if not isinstance(context, dict) or context.get("view") not in {
+            "1d", "1d_comparison",
+        }:
+            return None
+        if spec is None:
+            workspace = self.__dict__.get("left_workspace")
+            getter = getattr(workspace, "current_spec", None)
+            spec = getter() if callable(getter) else None
+        core = self.__dict__.get("core")
+        params = dict(getattr(spec, "params", None) or {})
+        # 该页冻结的坐标来源优先于当前活动源；两者都没有时回退原标签。
+        sources = context.get("source_coord_sources") or params.get(
+            "source_coord_sources"
+        )
+        units = context.get("source_coord_units") or params.get("source_coord_units")
+        if sources is None:
+            sources = (
+                dict(getattr(core, "coord_sources", {}) or {})
+                if core is not None else None
+            )
+            units = (
+                dict(getattr(core, "coord_units", {}) or {})
+                if core is not None else None
+            )
+        kwargs.setdefault("display_e_flip", bool(context.get("display_e_flip")))
+        return build_result_1d_model(
+            spec,
+            context,
+            coord_sources=sources,
+            coord_units=units,
+            axis_assignment=getattr(core, "axis_assignment", None),
+            **kwargs,
+        )
+
+    def _render_1d_plot(self, context, spec=None):
+        model = self._result_1d_model_for_context(context, spec)
+        if model is None or not model.curves:
+            return
         VisualEngine.clear_2d_colorbar(self.ax_2d)
-        x_data, y_data = self._ascending_curve_data(context["x_data"], context["y_data"])
+        curve = model.curves[0]
+        x_data, y_data = ascending_xy(curve.x_raw, curve.y_raw)
         line = getattr(self.ax_2d, "_arpes_line", None)
         can_update = (
             line is not None
@@ -7001,32 +6993,28 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self.ax_2d.clear()
             line, = self.ax_2d.plot(x_data, y_data, color=theme.ACCENT, linewidth=2)
         self.ax_2d._arpes_line = line
-        display_title = self._style_1d_axes(context, ylabel=context.get("ylabel", "Intensity (a.u.)"))
+        display_title = self._style_1d_axes(
+            {"title": model.title, "xlabel": model.xlabel}, ylabel=model.ylabel
+        )
         self.ax_2d.margins(x=0.02, y=0.08)
-        flip_x = bool(
-            context.get("display_e_flip")
-            and "energy" in str(context.get("xlabel", "")).lower()
-        )
         # E 轴翻转只换显示方向：曲线数据和坐标不动，刻度跟着一起镜像。
-        self._set_plot_axis_inverted(self.ax_2d, "x", flip_x)
-        self._apply_1d_plot_layout(
-            compact_title=display_title != str(context["title"])
-        )
+        self._set_plot_axis_inverted(self.ax_2d, "x", model.flip_x)
+        self._apply_1d_plot_layout(compact_title=display_title != str(model.title))
         self.canvas_2d.draw_idle()
 
-    def _render_1d_comparison_plot(self, context):
+    def _render_1d_comparison_plot(self, context, spec=None):
+        model = self._result_1d_model_for_context(context, spec)
+        if model is None:
+            return
         VisualEngine.clear_2d_colorbar(self.ax_2d)
         self.ax_2d.clear()
         self.ax_2d._arpes_line = None
 
         colors = theme.CURVE_PALETTE
         linestyles = ["-", "--", "-.", ":"]
-        for idx, curve in enumerate(context.get("curves", [])):
-            x_data, y_data = self._ascending_curve_data(
-                np.asarray(curve["x_data"], dtype=np.float64),
-                np.asarray(curve["y_data"], dtype=np.float64),
-            )
-            label = curve.get("label") or curve.get("source_title") or f"Curve {idx + 1}"
+        for idx, curve in enumerate(model.curves):
+            x_data, y_data = ascending_xy(curve.x_raw, curve.y_raw)
+            label = curve.label or f"Curve {idx + 1}"
             if idx == 0:
                 label = f"基准 - {label}"
             self.ax_2d.plot(
@@ -7039,18 +7027,14 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             )
 
         self._style_1d_axes(
-            context,
-            ylabel=context.get("ylabel", "Intensity (a.u.)"),
+            {"title": model.title, "xlabel": model.xlabel}, ylabel=model.ylabel
         )
         legend = self.ax_2d.legend(facecolor=theme.BG_3, edgecolor=theme.BORDER_HEX, fontsize=8)
         if legend is not None:
             for text in legend.get_texts():
                 text.set_color(theme.TEXT_1)
         self.ax_2d.margins(x=0.02, y=0.08)
-        if context.get("display_e_flip") and context.get("comparison_kind") in {
-            "energy_dos", "edc_curve"
-        }:
-            self._set_plot_axis_inverted(self.ax_2d, "x", True)
+        self._set_plot_axis_inverted(self.ax_2d, "x", model.flip_x)
         self._apply_1d_plot_layout(compact_title=False)
         self.canvas_2d.draw()
 
@@ -7105,6 +7089,35 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._apply_1d_plot_layout(compact_title=False)
         self.canvas_2d.draw()
 
+    def _page_activation_switched_view(self) -> bool:
+        """这次页面激活是否伴随视图切换（已经走过失焦钩子）。"""
+        workspace = self.__dict__.get("left_workspace")
+        return bool(getattr(workspace, "activation_view_switched", False))
+
+    def _exit_box_tools_for_page_switch(self):
+        """同一个视图换到另一页：裁剪 / 框选工具自动退回 none。
+
+        不走 _set_canvas_box_mode（它会重画盒框并多渲染一次）：只停用两个控制器、
+        收起浮窗、同步按钮置灰，并把这个视图记住的工具模式与浮窗显隐复位；旧页已
+        保存的选区条目留在 PageSelections 里不动。
+        """
+        for name in ("crop_controller", "selection_controller"):
+            controller = self.__dict__.get(name)
+            if controller is not None:
+                controller.deactivate()
+        sync_buttons = getattr(self, "_sync_box_tool_buttons", None)
+        if callable(sync_buttons):
+            sync_buttons("none")
+        surfaces = self.__dict__.get("_active_surfaces")
+        interaction = getattr(surfaces, "interaction", None) if surfaces is not None else None
+        if interaction is None:
+            return
+        interaction.active_box_mode = "none"
+        interaction.box_click_press = None
+        for prefix in ("crop", "selection"):
+            setattr(interaction, f"{prefix}_popup_visible", False)
+            setattr(interaction, f"{prefix}_popup_position", None)
+
     def global_refresh(self):
         self.request_refresh(RefreshCause.PAGE_ACTIVATION, RenderQuality.EXACT, immediate=True)
 
@@ -7119,6 +7132,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         previous_page_id = self.active_page_spec.page_id if self.active_page_spec is not None else None
         if previous_page_id is not None and previous_page_id != page_id:
             self.refresh_coordinator.cancel_page(previous_page_id)
+        # 增强 ROI 与显示统计都按发起时的目标算：切页后一律作废，晚到结果既不向
+        # 新页发起刷新，也不把新页的精确帧卡在「还在算」。
+        self._invalidate_enhancement_roi()
+        self._invalidate_display_statistics()
         # 旧页面要按它失焦前那套工具条的状态落盘（见 _capture_control_state）。
         self.__dict__["_use_blurred_image_state"] = True
         self._persist_active_page_state()
@@ -7134,6 +7151,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         path_controller = self._path_slices()
         if path_controller is not None:
             path_controller.on_page_activated(spec)
+        if (
+            previous_page_id is not None
+            and previous_page_id != page_id
+            and not self._page_activation_switched_view()
+        ):
+            self._exit_box_tools_for_page_switch()
         self._activate_crop_context(spec, None)
         if spec.page_kind != "control_panel":
             self.last_visual_page_id = spec.page_id
@@ -10018,9 +10041,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             if render_context["view"] == "waterfall":
                 self._render_waterfall_plot(render_context)
             elif render_context["view"] == "1d_comparison":
-                self._render_1d_comparison_plot(render_context)
+                self._render_1d_comparison_plot(render_context, spec)
             else:
-                self._render_1d_plot(render_context)
+                self._render_1d_plot(render_context, spec)
 
         if render_context["view"] == "3d":
             if self._can_show_interactive_box():
@@ -10240,82 +10263,74 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             context["export_data"],
         )
 
-    def _build_slice_dos_export_payload(self, spec, raw_data, coords):
-        export_data = {
-            "intensity": np.asarray(
-                self._compute_slice_dos_for_spec(spec, raw_data, coords),
-                dtype=np.float32,
-            ),
-        }
+    def _1d_time_metadata(self, spec, coords):
+        """1D 导出的时间／扫描元数据：键名与既有各页型保持一致。"""
+        if not coords:
+            return {}
+        delay = coords.get("delay")
+        if delay is None or len(delay) == 0:
+            return {}
         assignment = getattr(self.__dict__.get("core"), "axis_assignment", None)
         if assignment is not None and assignment.has_scan and not assignment.is_time:
-            export_data.update(self._time_interval_export_metadata(spec, coords))
-        else:
-            export_data["time"] = np.asarray(coords["delay"], dtype=np.float32)
-        return "Save slice-integrated intensity", "slice_dos.mat", export_data
+            return self._time_interval_export_metadata(spec, coords)
+        if getattr(spec, "page_kind", None) == "energy_dos":
+            t_low, t_up = self._time_indices_for_spec(spec)
+            if t_up > t_low:
+                return {
+                    "time_range": np.asarray(
+                        [delay[t_low], delay[t_up]], dtype=np.float64
+                    )
+                }
+            return {"time": np.asarray([delay[t_low]], dtype=np.float64)}
+        return {}
 
-    @staticmethod
-    def _edc_export_metadata(export_data, context, suffix=""):
-        for key in ("kx_range", "ky_range", "energy_range"):
-            if context.get(key) is not None:
-                export_data[key + suffix] = np.asarray(context[key], dtype=np.float32)
-        if context.get("index_bounds") is not None:
-            export_data["index_bounds" + suffix] = np.asarray(
-                context["index_bounds"], dtype=np.int32
-            ).reshape(-1)
-        if context.get("crop_rect") is not None:
-            export_data["crop_rect" + suffix] = My3DAnalyzer._crop_rect_export_array(
-                context["crop_rect"]
+    def _build_1d_export_payload(
+        self, spec, context, *, title=None, default_name=None,
+        time_metadata=None, export_extras=None,
+    ):
+        """1D 数据导出的唯一入口：上下文 → Result1DModel → 载荷。"""
+        try:
+            model = self._result_1d_model_for_context(
+                context,
+                spec,
+                time_metadata=time_metadata,
+                export_extras=export_extras,
+                default_export_name=default_name,
+                export_dialog_title=title,
             )
-        for key, dtype in (
-            ("source_t_range", np.float32),
-            ("source_t_indices", np.int32),
-            ("source_t_index", np.int32),
-            ("source_t_value", np.float32),
-        ):
-            if context.get(key) is not None:
-                export_data[key + suffix] = np.asarray(context[key], dtype=dtype).reshape(
-                    1 if key in {"source_t_index", "source_t_value"} else -1
-                )
+        except (TypeError, ValueError) as exc:
+            self._show_message("无法导出", str(exc), QMessageBox.Information)
+            return None
+        if model is None or not model.exportable_data:
+            return None
+        export_data, primary_x_key = build_1d_data_export_payload(model)
+        self._export_primary_x_key = primary_x_key
+        return model.export_dialog_title, model.default_export_name, export_data
 
-    @staticmethod
-    def _edc_export_source_rotation(export_data, spec):
-        if spec.params.get("source_rotation_angle") is not None:
-            export_data["source_rotation_angle"] = np.asarray(
-                [float(spec.params["source_rotation_angle"])], dtype=np.float32
-            )
+    def _build_slice_dos_export_payload(self, spec, raw_data, coords):
+        context = self._get_slice_dos_context(spec, raw_data, coords)
+        if context is None:
+            return None
+        return self._build_1d_export_payload(
+            spec,
+            context,
+            title="Save slice-integrated intensity",
+            default_name="slice_dos.mat",
+            time_metadata=self._1d_time_metadata(spec, coords),
+        )
 
     def _build_snapshot_edc_export_payload(self, spec, context):
-        export_data = {
-            "E": np.asarray(context["x_data"], dtype=np.float32),
-            "intensity": np.asarray(context["y_data"], dtype=np.float32),
-        }
-        self._edc_export_metadata(export_data, context)
-        self._edc_export_source_rotation(export_data, spec)
-        return "Save EDC curve result", "edc_curve.mat", export_data
+        return self._build_1d_export_payload(
+            spec, context, title="Save EDC curve result", default_name="edc_curve.mat"
+        )
 
     def _build_frozen_edc_curves_export_payload(self, spec, context, title):
-        metadata_by_id = {
-            item.get("curve_id"): item
-            for item in context.get(
-                "curve_metadata", spec.params.get("curve_metadata", ())
-            )
-            if isinstance(item, dict)
-        }
-        curves = context.get("curves")
-        if curves is None:
-            base_curve = self._normalize_curve_snapshot(spec.params.get("base_curve")) or {}
-            base_curve.update(x_data=context["x_data"], y_data=context["y_data"])
-            curves = [base_curve]
-        export_data = {}
-        for index, curve in enumerate(curves, 1):
-            export_data[f"E_{index}"] = np.asarray(curve["x_data"], dtype=np.float32)
-            export_data[f"intensity_{index}"] = np.asarray(curve["y_data"], dtype=np.float32)
-            metadata = metadata_by_id.get(curve.get("curve_id"))
-            if metadata:
-                self._edc_export_metadata(export_data, metadata, suffix=f"_{index}")
-        self._edc_export_source_rotation(export_data, spec)
-        return title, self._sanitize_filename_component(spec.title) + ".mat", export_data
+        return self._build_1d_export_payload(
+            spec,
+            context,
+            title=title,
+            default_name=self._sanitize_filename_component(spec.title) + ".mat",
+        )
 
     def _build_curve_comparison_export_payload(self, spec):
         if not self._can_export_curve_comparison(spec):
@@ -10328,6 +10343,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         )
 
     def _build_edc_log_export_payload(self, spec):
+        """带真实曲线的对数页：按屏幕展示的对数曲线导出，不再回退成原始页。"""
+        if self._normalize_curve_snapshot(spec.params.get("base_curve")) is None:
+            return None
         context = self._get_log_curve_context(spec)
         if context is None:
             return None
@@ -10339,33 +10357,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         context = self._get_edc_curve_context(spec, raw_data, coords)
         if context is None:
             return None
-        if spec.params.get("base_curve") is not None:
-            return self._build_snapshot_edc_export_payload(spec, context)
-        descriptor = raw_data.descriptor if isinstance(raw_data, ScopedDataVolume) else None
-        e_slice = (
-            descriptor.spatial_slices[2]
-            if descriptor is not None
-            and len(context["x_data"]) == descriptor.full_shape[2]
-            else slice(None)
+        return self._build_1d_export_payload(
+            spec,
+            context,
+            title="Save EDC curve result",
+            default_name="edc_curve.mat",
+            time_metadata=self._1d_time_metadata(spec, coords),
         )
-        export_data = {
-            "E": np.asarray(context["x_data"][e_slice], dtype=np.float32),
-            "intensity": np.asarray(context["y_data"][e_slice], dtype=np.float32),
-            "kx_range": np.asarray(context["kx_range"], dtype=np.float32),
-            "ky_range": np.asarray(context["ky_range"], dtype=np.float32),
-            "crop_rect": self._crop_rect_export_array(context["crop_rect"]),
-        }
-        assignment = getattr(self.__dict__.get("core"), "axis_assignment", None)
-        if assignment is not None and assignment.has_scan and not assignment.is_time:
-            export_data.update(self._time_interval_export_metadata(spec, coords))
-        else:
-            export_data.update({
-                "source_t_range": np.asarray(context["source_t_range"], dtype=np.float32),
-                "source_t_indices": np.asarray(context["source_t_indices"], dtype=np.int32),
-                "source_t_index": np.asarray([context["source_t_index"]], dtype=np.int32),
-                "source_t_value": np.asarray([context["source_t_value"]], dtype=np.float32),
-            })
-        return "Save EDC curve result", "edc_curve.mat", export_data
 
     def _build_derived_export_payload(self, spec, raw_data, coords):
         """派生结果页的数值导出：原始坐标排列的曲线族 + 来源元数据。
@@ -10544,32 +10542,19 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         context = self._get_energy_dos_context(spec, raw_data, coords)
         if context is None:
             return None
-        descriptor = raw_data.descriptor if isinstance(raw_data, ScopedDataVolume) else None
-        e_slice = (
-            descriptor.spatial_slices[2]
-            if descriptor is not None
-            and len(context["x_data"]) == descriptor.full_shape[2]
-            else slice(None)
-        )
-        export_data = {
-            "E": np.asarray(context["x_data"][e_slice], dtype=np.float32),
-            "intensity": np.asarray(context["y_data"][e_slice], dtype=np.float32),
-        }
-        t_low, t_up = self._time_indices_for_spec(spec)
-        assignment = getattr(self.__dict__.get("core"), "axis_assignment", None)
-        if assignment is not None and assignment.has_scan and not assignment.is_time:
-            export_data.update(self._time_interval_export_metadata(spec, coords))
-        elif t_up > t_low:
-            export_data["time_range"] = np.asarray(
-                [coords["delay"][t_low], coords["delay"][t_up]], dtype=np.float32
-            )
-        else:
-            export_data["time"] = np.asarray([coords["delay"][t_low]], dtype=np.float32)
+        extras = None
         if "clip_ranges" in spec.params:
-            export_data["clip_ranges"] = np.asarray(
-                spec.params["clip_ranges"], dtype=np.float32
-            )
-        return "Save Energy-DOS result", "energy_dos.mat", export_data
+            extras = {
+                "clip_ranges": np.asarray(spec.params["clip_ranges"], dtype=np.float64)
+            }
+        return self._build_1d_export_payload(
+            spec,
+            context,
+            title="Save Energy-DOS result",
+            default_name="energy_dos.mat",
+            time_metadata=self._1d_time_metadata(spec, coords),
+            export_extras=extras,
+        )
 
     def _crop_export_metadata(self, spec, context, coords):
         """Small scientific metadata for cropped exports; arrays stay cropped."""
@@ -10625,11 +10610,21 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return metadata
 
     def _build_export_payload(self, spec, raw_data, coords):
+        self._export_primary_x_key = None
         if spec.params.get("crop_regions"):
             context = self._compute_render_context(spec)
             if context is None or context.get("crop_empty"):
                 self._show_message("无法导出", "当前裁剪范围内没有有效数据。", QMessageBox.Information)
                 return None
+            if context.get("view") in {"1d", "1d_comparison"}:
+                # 裁剪／裁空后的 1D 页同样走模型：键名、范围与冻结元数据不丢。
+                return self._build_1d_export_payload(
+                    spec,
+                    context,
+                    title="导出裁剪结果",
+                    default_name=self._sanitize_filename_component(spec.title) + ".mat",
+                    time_metadata=self._1d_time_metadata(spec, coords),
+                )
             payload = export_cropped_context(context)
             for key, value in self._crop_export_metadata(spec, context, coords).items():
                 payload.setdefault(key, value)
@@ -10644,8 +10639,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return self._build_slice_dos_export_payload(spec, raw_data, coords)
         elif spec.page_kind == "edc_curve":
             return self._build_edc_export_payload(spec, raw_data, coords)
-        elif (spec.page_kind == self.LOG_1D_PAGE_KIND
-              and spec.params.get("comparison_kind") == "edc_curve"):
+        elif spec.page_kind == self.LOG_1D_PAGE_KIND:
             return self._build_edc_log_export_payload(spec)
         elif spec.page_kind == self.PATH_SLICE_PAGE_KIND:
             context = self._compute_render_context(spec)
@@ -10660,30 +10654,33 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return self._build_energy_dos_export_payload(spec, raw_data, coords)
 
     def _build_plugin_curve_export_payload(self, spec):
-        """插件分析结果导出：复用宿主已有的 1D 曲线导出路径。"""
+        """插件分析结果导出：走与其它 1D 页相同的模型路径。"""
         snapshot = self._normalize_curve_snapshot(spec.params.get("base_curve"))
         if snapshot is None:
             self._show_message("无法导出", "该插件结果页没有可用的曲线数据。", QMessageBox.Information)
             return None
-        x_data = np.asarray(snapshot["x_data"], dtype=np.float64)
-        y_data = np.asarray(snapshot["y_data"], dtype=np.float64)
-        # 键名用坐标轴自己的名字：文本导出会据此写表头，npz/mat 也能看出是哪条轴。
-        x_key = str(snapshot.get("xlabel") or "").split(" ")[0].strip() or "x"
-        export_data = {
-            x_key: np.asarray(x_data, dtype=np.float32),
-            "intensity": np.asarray(y_data, dtype=np.float32),
+        context = self._get_plugin_curve_context(spec)
+        if context is None:
+            return None
+        core = self.__dict__.get("core")
+        extras = {
             "x_label": np.asarray([str(snapshot.get("xlabel") or "")]),
             "source_title": np.asarray([str(snapshot.get("source_title") or "")]),
         }
-        core = self.__dict__.get("core")
-        export_data.update(self._time_interval_export_metadata(
-            spec, getattr(core, "coords", {}) or {}
-        ))
         analysis = dict(spec.params.get("plugin_analysis") or {})
         for key in ("plugin_id", "plugin_version", "snapshot_id", "data_generation", "scope_id"):
             if key in analysis:
-                export_data[key] = np.asarray([analysis[key]])
-        return "导出分析结果", f"{self._sanitize_filename_component(spec.title)}.mat", export_data
+                extras[key] = np.asarray([analysis[key]])
+        return self._build_1d_export_payload(
+            spec,
+            context,
+            title="导出分析结果",
+            default_name=f"{self._sanitize_filename_component(spec.title)}.mat",
+            time_metadata=self._time_interval_export_metadata(
+                spec, getattr(core, "coords", {}) or {}
+            ),
+            export_extras=extras,
+        )
 
     def export_current_result(self):
         spec = self.left_workspace.current_spec()
@@ -10733,7 +10730,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
         path = self._choose_export_path(title, default_name)
         if path:
-            self._save_dict_to_path(path, export_data)
+            self._save_dict_to_path(
+                path,
+                export_data,
+                primary_x_key=self.__dict__.get("_export_primary_x_key"),
+            )
             self._toast_success("数据已导出", os.path.basename(path))
 
 

@@ -41,6 +41,7 @@ class ExportPayloadTests(unittest.TestCase):
     def test_edc_payload_keeps_frame_metadata_and_crop_order(self):
         analyzer = My3DAnalyzer.__new__(My3DAnalyzer)
         analyzer._get_edc_curve_context = lambda _spec, _raw, _coords: {
+            "view": "1d",
             "x_data": np.asarray([1.0, 2.0, 3.0]),
             "y_data": np.asarray([4.0, 5.0, 6.0]),
             "kx_range": (-1.0, 1.0),
@@ -102,8 +103,8 @@ class ExportPayloadTests(unittest.TestCase):
         }
         analyzer._choose_export_path = lambda _title, _name: "result.npz"
         saved = {}
-        analyzer._save_dict_to_path = lambda path, data: saved.update(
-            {"path": path, "data": data}
+        analyzer._save_dict_to_path = lambda path, data, **kwargs: saved.update(
+            {"path": path, "data": data, "primary_x_key": kwargs.get("primary_x_key")}
         )
 
         analyzer.export_current_result()

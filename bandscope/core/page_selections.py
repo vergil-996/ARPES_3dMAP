@@ -1,0 +1,157 @@
+"""按页保存的框选条目与活动编号。
+
+纯数据对象：不导入 Qt，也不持有渲染面，调用方凭 ``page_id`` 就能读写某一页的
+框选。同一主窗口里打开的各数据源共用一个实例，页面 ID 全局唯一，因此切页、切源
+都不需要搬运数据；删页或关闭所属源时按页清理即可。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Dict, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class SelectionBoxEntry:
+    """一个框选盒框：页内编号、自定义名称（空串表示未改名）与几何。"""
+
+    selection_id: int
+    name: str
+    selection: Any
+
+    @property
+    def label(self) -> str:
+        """画布标号与弹窗标题用：自定义名称优先，未改名时是 Z{编号}。"""
+        return self.name or f"Z{self.selection_id}"
+
+
+class PageSelections:
+    """页级框选记录：每页独立的编号池、条目与活动编号。
+
+    ``page_id`` 为 ``None`` 表示"当前没有页面"：读出空集合与空活动编号，写入一律
+    拒绝。条目按创建顺序保存；删除后空出的编号由下一次新建复填（页内最小的空闲
+    正整数）。
+    """
+
+    def __init__(self) -> None:
+        self._entries: Dict[Any, Dict[int, SelectionBoxEntry]] = {}
+        self._active_ids: Dict[Any, int] = {}
+
+    # ------------------------------------------------------------------ 读取
+    def page_ids(self) -> Tuple[Any, ...]:
+        """当前登记着框选的页面 ID。"""
+        return tuple(self._entries)
+
+    def entries_for_page(self, page_id) -> Tuple[SelectionBoxEntry, ...]:
+        """这一页的全部盒框，按创建顺序；空页读出空元组。"""
+        if page_id is None:
+            return ()
+        return tuple(self._entries.get(page_id, {}).values())
+
+    def selections_for_page(self, page_id) -> Tuple[Tuple[int, Any], ...]:
+        """``(页内编号, 几何)`` 对：与控制器的读取口径一致，下游消费方直接用。"""
+        return tuple(
+            (entry.selection_id, entry.selection) for entry in self.entries_for_page(page_id)
+        )
+
+    def entry(self, page_id, selection_id) -> Optional[SelectionBoxEntry]:
+        """这一页的某个盒框；页面或编号不存在时是 ``None``。"""
+        if page_id is None or selection_id is None:
+            return None
+        return self._entries.get(page_id, {}).get(selection_id)
+
+    def active_id(self, page_id) -> Optional[int]:
+        """这一页的活动编号；空页（编号不在条目里）时是 ``None``。"""
+        if page_id is None:
+            return None
+        selection_id = self._active_ids.get(page_id)
+        return selection_id if selection_id in self._entries.get(page_id, {}) else None
+
+    # ------------------------------------------------------------------ 写入
+    def next_id(self, page_id) -> int:
+        """这一页编号池里最小的空闲正整数：删除后空出的编号由下一次新建复填。"""
+        used = self._entries.get(page_id, {}) if page_id is not None else {}
+        selection_id = 1
+        while selection_id in used:
+            selection_id += 1
+        return selection_id
+
+    def add(self, page_id, selection, *, name="") -> Optional[int]:
+        """新增一个盒框并设为活动框；返回页内编号（没有页面时返回 ``None``）。"""
+        if page_id is None:
+            return None
+        entries = self._entries.setdefault(page_id, {})
+        selection_id = self.next_id(page_id)
+        entries[selection_id] = SelectionBoxEntry(
+            selection_id, str(name or "").strip(), selection
+        )
+        self._active_ids[page_id] = selection_id
+        return selection_id
+
+    def replace_selection(self, page_id, selection_id, selection) -> bool:
+        """替换某个盒框的几何；页面或编号不存在时返回 ``False``。"""
+        entry = self.entry(page_id, selection_id)
+        if entry is None:
+            return False
+        self._entries[page_id][selection_id] = replace(entry, selection=selection)
+        return True
+
+    def rename(self, page_id, selection_id, name) -> bool:
+        """改区域名称；空串表示恢复默认的 Z{编号}。
+
+        名称没变或盒框不存在时返回 ``False``（与界面上的"没有变化"一致）。
+        """
+        entry = self.entry(page_id, selection_id)
+        if entry is None:
+            return False
+        name = str(name).strip()
+        if entry.name == name:
+            return False
+        self._entries[page_id][selection_id] = replace(entry, name=name)
+        return True
+
+    def set_active(self, page_id, selection_id) -> bool:
+        """把某个盒框设为活动框；``None`` 取消活动编号，编号不存在时返回 ``False``。"""
+        if page_id is None:
+            return False
+        if selection_id is None:
+            self._active_ids.pop(page_id, None)
+            return True
+        if self.entry(page_id, selection_id) is None:
+            return False
+        self._active_ids[page_id] = selection_id
+        return True
+
+    def remove(self, page_id, selection_id) -> bool:
+        """删除一个盒框；删掉的若是活动框，就近接替（先后面、没有再前面）。"""
+        entries = self._entries.get(page_id, {}) if page_id is not None else {}
+        if selection_id not in entries:
+            return False
+        selection_ids = list(entries)
+        removed_index = selection_ids.index(selection_id)
+        was_active = selection_id == self.active_id(page_id)
+        del entries[selection_id]
+        if was_active:
+            next_id = None
+            if removed_index < len(selection_ids) - 1:
+                next_id = selection_ids[removed_index + 1]
+            elif removed_index:
+                next_id = selection_ids[removed_index - 1]
+            if next_id is None:
+                self._active_ids.pop(page_id, None)
+            else:
+                self._active_ids[page_id] = next_id
+        if not entries:
+            self._entries.pop(page_id, None)
+        return True
+
+    def clear_page(self, page_id) -> None:
+        """清掉一页的全部盒框与活动编号；其它页原样保留。"""
+        if page_id is None:
+            return
+        self._entries.pop(page_id, None)
+        self._active_ids.pop(page_id, None)
+
+    def clear(self) -> None:
+        """清掉全部页面的盒框与活动编号。"""
+        self._entries.clear()
+        self._active_ids.clear()

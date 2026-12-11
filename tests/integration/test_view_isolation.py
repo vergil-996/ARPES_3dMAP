@@ -14,11 +14,18 @@ from types import SimpleNamespace
 import numpy as np
 import vtk
 from PyQt5.QtCore import QPoint
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QToolButton, QWidget
 
+from bandscope.app.crop_integration import CropInteractionMixin
+from bandscope.app.enhancement_integration import EnhancementInteractionMixin
 from bandscope.app.refactored_app import My3DAnalyzer
 from bandscope.app.view_integration import ViewWorkspaceController
 from bandscope.app.view_surfaces import ViewSurfaces
+from bandscope.app.view_surfaces_host import (
+    ViewSurfacesMixin,
+    install_interaction_properties,
+    install_surface_properties,
+)
 from bandscope.ui import theme
 from bandscope.ui.crop_controls import CropController
 from bandscope.ui.selection_box_controls import SelectionBoxController
@@ -69,6 +76,8 @@ class _FakeOverlay:
         self.crop_button = None
         #: 框选工具按钮（画布工具条不再有独立的裁空 / 置空按钮）。
         self.selection_button = None
+        #: 页面激活时宿主会收起旋转面板 / 框选次级栏。
+        self.closed_panels = []
 
     def capture_state(self):
         self.captured.append(dict(self.state))
@@ -79,6 +88,12 @@ class _FakeOverlay:
 
     def set_focused(self, focused, *, animate=True):
         self.focus_calls.append((bool(focused), bool(animate)))
+
+    def close_rotation_panel(self):
+        self.closed_panels.append("rotation")
+
+    def close_selection_panel(self):
+        self.closed_panels.append("selection")
 
     def raise_(self):
         pass
@@ -602,6 +617,224 @@ class SourceLoadToolbarTests(_AppFixture):
         focus_calls = surfaces.canvas_tool_overlay.focus_calls
         self.assertIn((False, False), focus_calls)  # 停靠时收起过
         self.assertEqual(focus_calls[-1], (True, True))  # 接手后重新聚焦
+
+
+class _PageActivationHost(ViewSurfacesMixin, CropInteractionMixin, EnhancementInteractionMixin):
+    """页面激活链路用到的宿主方法原样搬过来。
+
+    不继承 QObject：``My3DAnalyzer.__new__`` 没有构造 C++ 对象，信号绑定会被静默
+    丢弃，缺属性还会抛 RuntimeError；这里用普通类 + 真实 mixin，信号照常可用。
+    """
+
+    PATH_SLICE_PAGE_KIND = My3DAnalyzer.PATH_SLICE_PAGE_KIND
+
+    on_result_page_activated = My3DAnalyzer.on_result_page_activated
+    global_refresh = My3DAnalyzer.global_refresh
+    _on_view_about_to_blur = My3DAnalyzer._on_view_about_to_blur
+    _on_view_focused = My3DAnalyzer._on_view_focused
+    _cancel_view_volume_animations = My3DAnalyzer._cancel_view_volume_animations
+    _view_zoom_grid = My3DAnalyzer._view_zoom_grid
+    _view_is_zoomed = My3DAnalyzer._view_is_zoomed
+    _capture_blurred_zoom_source = My3DAnalyzer._capture_blurred_zoom_source
+    _page_activation_switched_view = My3DAnalyzer._page_activation_switched_view
+    _exit_box_tools_for_page_switch = My3DAnalyzer._exit_box_tools_for_page_switch
+
+
+install_surface_properties(_PageActivationHost)
+install_interaction_properties(_PageActivationHost)
+
+
+class PageActivationHostTests(_AppFixture):
+    """页面树直接激活另一页：宿主侧四步时序、各视图的工具归属与旧页落盘状态。"""
+
+    def setUp(self):
+        reset_workspace_settings()
+        self.parent = QWidget()
+        self.persisted = []
+        self.cancelled = []
+        self.created = []
+        self.host = self._make_host()
+        self.workspace = ResultWorkspace(
+            QWidget(),
+            surface_factory=self.host._surfaces_for_view,
+            surface_destroyer=self.host._destroy_view_surfaces,
+            surface_activator=self.host._activate_view_surfaces,
+        )
+        self.host.left_workspace = self.workspace
+        self.workspace.page_activated.connect(self.host.on_result_page_activated)
+        self.workspace.set_home_page(
+            page_spec(HOME_ID, "原始视图", "home", closeable=False)
+        )
+        self.workspace.add_page(page_spec("p1", "A 组", source_page_id=HOME_ID))
+        self.workspace.add_page(page_spec("p2", "B 组", source_page_id=HOME_ID))
+        self.controller = ViewWorkspaceController(
+            self.host, self.workspace, snapshot_provider=lambda: None
+        )
+
+    def tearDown(self):
+        self.controller.shutdown()
+        self.workspace.hide()
+        self.workspace.deleteLater()
+        self.parent.close()
+        self.parent.deleteLater()
+
+    def _make_host(self):
+        host = _PageActivationHost()
+        host._init_view_surfaces_state()
+        host.active_page_spec = None
+        host.crop_controller = CropController(self.parent)
+        host.selection_controller = SelectionBoxController(self.parent)
+        host.current_render_context = None
+        host.last_visual_page_id = None
+        host._render_exact_ready = True
+        # 底条按「此刻活动的是哪一套渲染面」导出：失焦时导出的就是旧视图的状态。
+        host.timeline_bar = SimpleNamespace(
+            switch_flip=SimpleNamespace(isChecked=lambda: False),
+            export_state=lambda: {
+                "view_id": getattr(host.__dict__.get("_active_surfaces"), "view_id", None)
+            },
+        )
+        host.refresh_coordinator = SimpleNamespace(
+            cancel_page=lambda page_id: self.cancelled.append(page_id)
+        )
+        host._capture_3d_camera_position = lambda *args: None
+        host._update_export_button_states = lambda: None
+        host._update_crop_cursor = lambda: None
+        host._can_show_interactive_box = lambda: False
+        host._restore_volume_opacity_if_dimmed = lambda: None
+        host._clear_interactive_box = lambda: None
+        host._refresh_axis_crop_interaction = lambda spec, context: None
+        host._clear_enhancement_interaction = lambda: None
+        host._clear_axis_crop_interaction = lambda redraw=False: None
+        host._reset_axis_title_interaction = lambda: None
+        host._sync_controls_from_page = lambda spec: None
+        host._bind_axis_interval = lambda spec, animate=True: None
+        host._bind_time_interval = lambda spec: None
+        host._arm_page_transition = lambda spec: None
+        host._request_scope_denoise_if_needed = lambda spec: None
+        host._update_screenshot_tooltip = lambda: None
+        host._sync_view_zoom_tools = lambda: None
+        host._path_slices = lambda: None
+        host._plugin_session = lambda: None
+        host.global_refresh = lambda: None
+        host._persist_active_page_state = lambda: self.persisted.append(
+            (
+                bool(host.__dict__.get("_use_blurred_image_state")),
+                host.__dict__.get("_blurred_image_state"),
+            )
+        )
+
+        def create(view_id=None):
+            overlay = _FakeOverlay()
+            overlay.crop_button = QToolButton()
+            overlay.crop_button.setCheckable(True)
+            overlay.selection_button = QToolButton()
+            overlay.selection_button.setCheckable(True)
+            surfaces = ViewSurfaces(
+                view_id=view_id,
+                stack=QWidget(),
+                plotter=_CanvasPlotter(),
+                fig=None,
+                canvas_2d=None,
+                ax_2d=None,
+                blank=None,
+                volume_session=None,
+                canvas_tool_overlay=overlay,
+            )
+            self.created.append(surfaces)
+            host.__dict__["_view_surfaces"][view_id] = surfaces
+            return surfaces
+
+        host._create_view_surfaces = create
+        return host
+
+    @staticmethod
+    def _context():
+        return {"view": "1d", "x_data": np.arange(5.), "y_data": np.arange(5.)}
+
+    def test_tree_activation_of_an_open_view_keeps_each_views_tools(self):
+        host, workspace = self.host, self.workspace
+        first = workspace.open_view_for_page("p1")
+        second = workspace.open_view_for_page("p2")
+        # V2 当前开着裁剪工具并摆出浮窗：失焦时它会记住这份模式。
+        host.crop_controller.activate("p2", self._context())
+        host._set_canvas_box_mode("crop")
+        host.crop_controller.popup.show_at(QPoint(30, 40))
+        self.assertEqual(host._box_mode(), "crop")
+        # 切到 V1：V2 记住 crop + 浮窗位置，V1 接着开框选工具。
+        workspace.activate_view(first)
+        host.selection_controller.activate("p1", self._context())
+        host._set_canvas_box_mode("box_select")
+        host.selection_controller.popup.show_at(QPoint(60, 70))
+        self.assertEqual(host._box_mode(), "box_select")
+        self.persisted.clear()
+
+        order = []
+        workspace.view_deactivating.connect(lambda view_id: order.append(("deactivate", view_id)))
+        workspace.page_activated.connect(lambda page_id: order.append(("page", page_id)))
+        workspace.view_activated.connect(lambda view_id: order.append(("activate", view_id)))
+        original = workspace._surface_activator
+
+        def record_surfaces(view_id):
+            order.append(("surfaces", view_id))
+            return original(view_id)
+
+        workspace._surface_activator = record_surfaces
+        workspace.activate_page("p2")
+
+        self.assertEqual(
+            order,
+            [
+                ("deactivate", first),
+                ("surfaces", second),
+                ("page", "p2"),
+                ("activate", second),
+            ],
+        )
+        # 旧页按 V1 失焦前记下的工具条状态落盘（没有被 V2 覆盖）。
+        self.assertEqual(self.persisted[-1][0], True)
+        self.assertEqual(self.persisted[-1][1], {"view_id": first})
+        # V2 聚焦后恢复自己的工具模式与浮窗（没有被页面激活关掉）。
+        self.assertEqual(host._box_mode(), "crop")
+        self.assertTrue(host.crop_controller.popup.isVisible())
+        self.assertEqual(host.crop_controller.popup.pos(), QPoint(30, 40))
+        self.assertFalse(host.selection_controller.enabled)
+        # V1 仍记得自己失焦前的模式。
+        self.assertEqual(host.view_surfaces(first).interaction.active_box_mode, "box_select")
+
+    def test_same_view_page_switch_exits_the_box_tools_and_keeps_saved_selections(self):
+        host, workspace = self.host, self.workspace
+        workspace.activate_page("p1")
+        view_id = workspace.active_view_id
+        host.selection_controller.activate("p1", self._context())
+        host._set_canvas_box_mode("box_select")
+        host.selection_controller.popup.show_at(QPoint(10, 20))
+        self.assertEqual(host._box_mode(), "box_select")
+        saved = host.selection_controller.entries_for_page("p1")
+        self.assertEqual(len(saved), 1)
+        self.assertFalse(workspace.activation_view_switched)
+
+        # p2 没有独立视图：同一个视图换到另一页。
+        workspace.activate_page("p2")
+
+        self.assertFalse(workspace.activation_view_switched)
+        self.assertEqual(host._box_mode(), "none")
+        self.assertFalse(host.selection_controller.enabled)
+        self.assertFalse(host.crop_controller.enabled)
+        self.assertFalse(host.selection_controller.popup.isVisible())
+        self.assertFalse(host.crop_controller.popup.isVisible())
+        overlay = host.canvas_tool_overlay
+        self.assertFalse(overlay.crop_button.isChecked())
+        self.assertFalse(overlay.selection_button.isChecked())
+        # 不给新页自动建草稿 / 框选；旧页已保存的选区条目完整保留。
+        self.assertEqual(host.selection_controller.entries_for_page("p2"), ())
+        self.assertIsNone(host.crop_controller.selection)
+        self.assertEqual(host.selection_controller.entries_for_page("p1"), saved)
+        # 同一个视图记住的模式与浮窗显隐也一并复位。
+        interaction = host.view_surfaces(view_id).interaction
+        self.assertEqual(interaction.active_box_mode, "none")
+        self.assertFalse(interaction.selection_popup_visible)
+        self.assertFalse(interaction.crop_popup_visible)
 
 
 if __name__ == "__main__":

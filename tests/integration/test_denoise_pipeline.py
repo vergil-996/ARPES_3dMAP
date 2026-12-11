@@ -162,7 +162,7 @@ class _RefreshCoordinatorStub:
         self.submitted = []
         self.cancelled = []
 
-    def make_request(self, page_id, cause, quality, snapshot=None):
+    def make_request(self, page_id, cause, quality, snapshot=None, *, view_id=None, source_id=None):
         self.generation += 1
         return RefreshRequest(
             self.generation,
@@ -170,6 +170,8 @@ class _RefreshCoordinatorStub:
             cause,
             quality,
             dict(snapshot or {}),
+            view_id,
+            source_id,
         )
 
     def submit_compute(self, request, work):
@@ -177,6 +179,12 @@ class _RefreshCoordinatorStub:
 
     def cancel_page(self, page_id):
         self.cancelled.append(page_id)
+
+    def cancel_view(self, view_id):
+        self.cancelled.append(("view", view_id))
+
+    def cancel_source(self, source_id):
+        self.cancelled.append(("source", source_id))
 
 
 class _BackendManagerStub:
@@ -234,6 +242,12 @@ class _AnalyzerHarness:
     _global_denoise_page_id = My3DAnalyzer._global_denoise_page_id
     _on_refresh_result = My3DAnalyzer._on_refresh_result
     _on_refresh_failed = My3DAnalyzer._on_refresh_failed
+    _active_refresh_view_id = My3DAnalyzer._active_refresh_view_id
+    _active_source_id = My3DAnalyzer._active_source_id
+    _active_refresh_target = My3DAnalyzer._active_refresh_target
+    _refresh_target_is_current = My3DAnalyzer._refresh_target_is_current
+    _has_active_view_for_refresh = My3DAnalyzer._has_active_view_for_refresh
+    _schedule_denoise_followup_refresh = My3DAnalyzer._schedule_denoise_followup_refresh
     _normalize_denoise_methods = staticmethod(My3DAnalyzer._normalize_denoise_methods)
     _denoise_signature = staticmethod(My3DAnalyzer._denoise_signature)
     _copy_state = staticmethod(My3DAnalyzer._copy_state)

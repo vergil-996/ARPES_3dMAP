@@ -274,6 +274,17 @@ class SourceWorkspaceMixin:
     # ------------------------------------------------------------------
     def _invalidate_pending_tasks(self):
         """切源使显示预览与未完成去噪失效；配置保留，切回按需重算。"""
+        # 按源标识作废在途刷新（切源与同源换 core 都覆盖），并停掉正在排队的批量
+        # 重渲染：之后的定时回调不能再把焦点抢回旧源或旧视图。
+        cancel_source = getattr(self.refresh_coordinator, "cancel_source", None)
+        if callable(cancel_source):
+            cancel_source(self._active_source_id())
+        controller = self.__dict__.get("view_controller")
+        cancel_bulk = getattr(controller, "cancel_bulk_refresh", None)
+        if callable(cancel_bulk):
+            cancel_bulk()
+        self._invalidate_enhancement_roi()
+        self._invalidate_display_statistics()
         spec = self.__dict__.get("active_page_spec")
         page_id = getattr(spec, "page_id", None)
         if page_id:
@@ -295,6 +306,7 @@ class SourceWorkspaceMixin:
     def _clear_interaction_objects(self):
         """换源前清掉只对旧场景有效的交互对象（不改页面参数）。"""
         self._clear_enhancement_interaction()
+        self._invalidate_enhancement_roi()
         self._invalidate_display_statistics()
         for name in ("crop_controller", "selection_controller"):
             controller = self.__dict__.get(name)
@@ -1572,8 +1584,19 @@ class SourceWorkspaceMixin:
             return
         manager.register_page(manager.active_id, page_id)
         session = manager.active()
-        if session is not None:
+        # 后台静默加页（不切当前页）只登记归属，不把切回时的目标页改成它。
+        if session is not None and self.__dict__.get(
+            "_register_page_keeps_target", True
+        ):
             session.target_page_id = page_id
+
+    def _add_page_inactive_to_active_session(self, spec):
+        """把结果页静默登记进当前活动源：登记归属，但不改变切回时的目标页。"""
+        self.__dict__["_register_page_keeps_target"] = False
+        try:
+            return self.left_workspace.add_page_inactive(spec)
+        finally:
+            self.__dict__.pop("_register_page_keeps_target", None)
 
     # ------------------------------------------------------------------
     # 非活动会话的页面登记（后台分析完成时用）

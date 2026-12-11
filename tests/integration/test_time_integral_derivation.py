@@ -226,8 +226,9 @@ class CurrentViewTimeIntervalTests(unittest.TestCase):
         _title, _name, exported = self.window._build_edc_log_export_payload(log_spec)
         expected = np.log10(self._expected_edc(log_spec.params["curve_metadata"][0], 2))
         np.testing.assert_allclose(exported["intensity_1"], expected, rtol=1e-6, atol=1e-6)
+        # 1D 坐标与强度统一按 float64 写出（不再 float32 截断，与画面／出版图逐点一致）。
         np.testing.assert_array_equal(
-            exported["E_1"], np.asarray(context["x_data"], dtype=np.float32)
+            exported["E_1"], np.asarray(context["x_data"], dtype=np.float64)
         )
         np.testing.assert_array_equal(exported["source_t_indices_1"], [2, 2])
         np.testing.assert_array_equal(

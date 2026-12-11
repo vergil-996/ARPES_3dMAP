@@ -167,8 +167,18 @@ class _RotatedEdcHost(EdcIntegrationMixin):
             int(spec.params.get("source_t_up", 0)),
         )
 
+    def _angle_for_spec(self, spec):
+        """来源页显式给出的冻结角度优先，否则用窗口实时角度。
+
+        与宿主的 ``_rotation_angle_for_spec`` 同一契约：EDC 时间重算把冻结角度写进
+        来源页参数，不再临时改写窗口的实时角度。
+        """
+        angle = (spec.params or {}).get("source_rotation_angle")
+        return float(self.rotation_angle if angle is None else angle)
+
     def _source_context(self, spec):
         low, up = self._time_indices_for_spec(spec)
+        angle = self._angle_for_spec(spec)
         if isinstance(self.raw_data, ScopedDataVolume):
             compact = self.raw_data.time_integral(low, up)
             source = np.zeros(self.raw_data.shape[:3], dtype=np.float64)
@@ -177,7 +187,7 @@ class _RotatedEdcHost(EdcIntegrationMixin):
             source = np.sum(
                 self.raw_data[..., low:up + 1], axis=3, dtype=np.float64
             )
-        rotated = _rotated_frame(source, self.rotation_angle)
+        rotated = _rotated_frame(source, angle)
         for x, y, energy, frame in self.erased_voxels:
             if low <= frame <= up:
                 rotated[x, y, energy] = np.nan
@@ -186,11 +196,11 @@ class _RotatedEdcHost(EdcIntegrationMixin):
             "data": rotated,
             "coords": self.coords,
             "valid_mask": self.valid_mask.copy(),
-            "rotation_angle": self.rotation_angle,
+            "rotation_angle": angle,
         }
 
     def _compute_render_context(self, spec):
-        self.compute_angles.append(self.rotation_angle)
+        self.compute_angles.append(self._angle_for_spec(spec))
         return self._source_context(spec)
 
     def _get_display_state_for_spec(self, spec):
@@ -209,7 +219,7 @@ class _RotatedEdcHost(EdcIntegrationMixin):
         )
 
     def _get_3d_source_context_for_axis(self, spec, raw_data):
-        self.compute_angles.append(self.rotation_angle)
+        self.compute_angles.append(self._angle_for_spec(spec))
         return self._source_context(spec)
 
     def _axis_plot_info(self, axis_index):

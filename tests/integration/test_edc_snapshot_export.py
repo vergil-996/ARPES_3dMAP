@@ -239,18 +239,18 @@ class EdcSnapshotExportTests(unittest.TestCase):
         analyzer = My3DAnalyzer.__new__(My3DAnalyzer)
         sentinel = ("Save Energy-DOS result", "energy_dos.mat", {})
         analyzer._build_energy_dos_export_payload = Mock(return_value=sentinel)
-        for spec in (
-            AnalysisPageSpec("dos", "DOS", "energy_dos", "data_process"),
-            AnalysisPageSpec(
-                "dos-log",
-                "DOS log",
-                My3DAnalyzer.LOG_1D_PAGE_KIND,
-                "data_process",
-                params={"comparison_kind": "energy_dos"},
-            ),
-        ):
-            with self.subTest(page_kind=spec.page_kind):
-                self.assertIs(analyzer._build_export_payload(spec, "raw", "coords"), sentinel)
+        dos = AnalysisPageSpec("dos", "DOS", "energy_dos", "data_process")
+        self.assertIs(analyzer._build_export_payload(dos, "raw", "coords"), sentinel)
+        # 无曲线的退化对数桩不再回退成 Energy DOS：带 base_curve 的真实对数页才导出，
+        # 且导出的是屏幕展示的对数曲线（见下一个用例）。
+        degenerate_log = AnalysisPageSpec(
+            "dos-log",
+            "DOS log",
+            My3DAnalyzer.LOG_1D_PAGE_KIND,
+            "data_process",
+            params={"comparison_kind": "energy_dos"},
+        )
+        self.assertIsNone(analyzer._build_export_payload(degenerate_log, "raw", "coords"))
         other_comparison = AnalysisPageSpec(
             "dos-comparison",
             "DOS comparison",
@@ -259,7 +259,43 @@ class EdcSnapshotExportTests(unittest.TestCase):
             params={"comparison_kind": "energy_dos"},
         )
         self.assertIsNone(analyzer._build_export_payload(other_comparison, "raw", "coords"))
-        self.assertEqual(analyzer._build_energy_dos_export_payload.call_count, 2)
+        self.assertEqual(analyzer._build_energy_dos_export_payload.call_count, 1)
+
+    def test_non_edc_log_page_with_curve_exports_log_values(self):
+        spec = AnalysisPageSpec(
+            "dos-log",
+            "DOS log",
+            My3DAnalyzer.LOG_1D_PAGE_KIND,
+            "data_process",
+            params={
+                "comparison_kind": "energy_dos",
+                "base_curve": {
+                    "curve_kind": "energy_dos",
+                    "curve_id": "a",
+                    "title": "DOS",
+                    "source_title": "DOS",
+                    "label": "DOS",
+                    "xlabel": "Energy (eV)",
+                    "x_data": [0.0, -1.0],
+                    "y_data": [0.301, 0.602],
+                },
+                "source_scope_metadata": _frozen_scope(),
+            },
+        )
+        analyzer = self._analyzer(spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "dos-log.npz")
+            analyzer._choose_export_path = lambda _title, _name: path
+            analyzer.export_current_result()
+            exported = self._load_export(path)
+        np.testing.assert_allclose(exported["E"].reshape(-1), [0.0, -1.0])
+        np.testing.assert_allclose(exported["intensity"].reshape(-1), [0.301, 0.602])
+        self._assert_frozen_scope(exported)
+        analyzer._build_energy_dos_export_payload = Mock(
+            side_effect=AssertionError("A real log page must not be recomputed as Energy DOS")
+        )
+        analyzer._scope_for_spec.assert_not_called()
+        analyzer._get_display_state_for_spec.assert_not_called()
 
 
 if __name__ == "__main__":

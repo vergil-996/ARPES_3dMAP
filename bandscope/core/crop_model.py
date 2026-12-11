@@ -4,6 +4,7 @@ from dataclasses import dataclass, asdict, replace
 import numpy as np
 
 from bandscope.core.axis_mapping import interpolate_axis
+from bandscope.core.result_1d import resolve_1d_export_key
 from bandscope.core.rotation_geometry import creation_xy_coordinates, xy_canvas_mask
 
 
@@ -956,8 +957,14 @@ def export_cropped_context(context):
                   "intensity": np.asarray(context.get("raw_curves", context["curves"])),
                   "normalized_intensity": np.asarray(context["curves"]), "curve_offsets": waterfall_offsets(context)}
     elif view == "1d":
-        key = "E" if "energy" in str(context.get("xlabel", "")).lower() else "time"
+        key = resolve_1d_export_key(context)
         result = {key: np.asarray(context["x_data"]), "intensity": np.asarray(context["y_data"])}
+    elif view == "1d_comparison" and context.get("x_match_policy") == "per_curve":
+        key = resolve_1d_export_key(context)
+        result = {}
+        for index, curve in enumerate(context.get("curves") or (), 1):
+            result[f"{key}_{index}"] = np.asarray(curve["x_data"])
+            result[f"intensity_{index}"] = np.asarray(curve["y_data"])
     else:
         raise ValueError("比较页暂不支持数据导出。")
     result["crop_range"] = np.asarray(context.get("crop_bounds", ()), dtype=float)

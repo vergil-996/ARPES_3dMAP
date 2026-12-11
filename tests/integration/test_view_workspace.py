@@ -268,6 +268,63 @@ class ViewSurfaceOrderTests(unittest.TestCase):
 
         self.assertEqual(self.seen[-1], [self.workspace.active_view_id])
 
+    def test_tree_activation_of_an_open_view_follows_the_four_step_order(self):
+        first = self.workspace.open_view_for_page("p1")
+        second = self.workspace.open_view_for_page("p2")
+        self.workspace.activate_view(first)
+        order = []
+        self.workspace._surface_activator = lambda view_id: order.append(("surfaces", view_id))
+        self.workspace.view_deactivating.connect(
+            lambda view_id: order.append(("deactivate", view_id))
+        )
+        self.workspace.page_activated.connect(
+            lambda page_id: order.append(("page", page_id))
+        )
+        self.workspace.view_activated.connect(
+            lambda view_id: order.append(("activate", view_id))
+        )
+
+        # 页面树点击 / 数字键：直接激活已经有独立视图的页面。
+        self.workspace.activate_page("p2")
+
+        self.assertEqual(
+            order,
+            [
+                ("deactivate", first),
+                ("surfaces", second),
+                ("page", "p2"),
+                ("activate", second),
+            ],
+        )
+        # 只发一次聚焦通知，且这次激活伴随视图切换。
+        self.assertEqual([item for item in order if item[0] == "activate"], [("activate", second)])
+        self.assertTrue(self.workspace.activation_view_switched)
+
+    def test_same_view_rebind_reports_no_view_switch(self):
+        view_id = self.workspace.view_order[0]
+        order = []
+        self.workspace._surface_activator = lambda vid: order.append(("surfaces", vid))
+        self.workspace.view_deactivating.connect(
+            lambda vid: order.append(("deactivate", vid))
+        )
+        self.workspace.view_activated.connect(lambda vid: order.append(("activate", vid)))
+
+        # p2 没有独立视图：同一个视图换到另一页。
+        self.workspace.activate_page("p2")
+
+        self.assertEqual(order, [])
+        self.assertEqual(self.workspace.active_view_id, view_id)
+        self.assertEqual(self.workspace.views[view_id].page_id, "p2")
+        self.assertFalse(self.workspace.activation_view_switched)
+
+    def test_activating_a_view_reports_a_view_switch(self):
+        first = self.workspace.open_view_for_page("p1")
+        self.workspace.open_view_for_page("p2")
+
+        self.workspace.activate_view(first)
+
+        self.assertTrue(self.workspace.activation_view_switched)
+
     def test_reopening_the_current_page_switches_surfaces_without_page_activation(self):
         view_id = self.workspace.view_order[0]
         self.workspace.close_view(view_id)

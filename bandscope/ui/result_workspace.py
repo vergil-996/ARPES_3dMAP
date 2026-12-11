@@ -201,6 +201,11 @@ class ResultWorkspace(QWidget):
         self.view_order: List[str] = []
         self.active_view_id: Optional[str] = None
         self._view_rebind_enabled = True
+        #: activate_view() 先切渲染面再激活页面：页面激活那一刻已经发生过视图切换。
+        self._pending_view_switch = False
+        #: 最近一次 activate_page() 是否伴随视图切换（已发出 view_deactivating）。
+        #: 宿主据此区分「同视图重绑到另一页」与「切到另一个视图」。
+        self.activation_view_switched = False
         # 第二期：每个视图自己的渲染面由宿主提供；没有工厂时退回单一画布。
         self._surface_factory = surface_factory
         self._surface_destroyer = surface_destroyer
@@ -593,7 +598,6 @@ class ResultWorkspace(QWidget):
         local_pages = {page.page_id: page for page in pages}
         self.page_specs = {**group_pages, **local_pages}
         self._drop_views_for_missing_pages()
-        self.source_tree_changed.emit()
         self.home_page_id = state.get("home") if state.get("home") in local_pages else None
         self._tab_order = [
             page_id
@@ -619,7 +623,12 @@ class ResultWorkspace(QWidget):
         self.page_tree.restore_navigation_state(state.get("navigation") or {})
         if self.current_page_id is not None:
             self.page_tree.set_current_page(self.current_page_id)
-        self._sync_view_binding(self.current_page_id)
+        activated_view_id = self._sync_view_binding(self.current_page_id)
+        if activated_view_id is not None:
+            self.view_activated.emit(activated_view_id)
+        # 整棵树换入完成、当前页与视图绑定都落定之后才通知重渲染：提前发会让
+        # 批量重渲染按旧绑定排队，之后把焦点抢回已经不存在的视图。
+        self.source_tree_changed.emit()
         return self.current_spec()
 
     def detach_source_state(self) -> dict:
@@ -832,6 +841,9 @@ class ResultWorkspace(QWidget):
         self.page_tree.set_current_page(self.current_page_id)
 
     def activate_page(self, page_id: str):
+        # 先取走标记：页面不存在时也要清掉，免得下一次激活被误判成视图切换。
+        view_switched = self._pending_view_switch
+        self._pending_view_switch = False
         if page_id not in self.page_specs:
             return
 
@@ -844,10 +856,15 @@ class ResultWorkspace(QWidget):
         self.activation_history = [pid for pid in self.activation_history if pid != page_id]
         self.activation_history.append(page_id)
 
-        self._sync_view_binding(page_id)
+        # 失焦钩子与渲染面切换必须在页面激活之前；view_activated 留到页面激活之后，
+        # 与 activate_view() 严格同序：失焦 → 切渲染面 → 页面激活 → 聚焦。
+        activated_view_id = self._sync_view_binding(page_id)
+        self.activation_view_switched = bool(view_switched or activated_view_id is not None)
         self._refresh_navigation_layout()
         self._scroll_active_page_into_view()
         self.page_activated.emit(page_id)
+        if activated_view_id is not None:
+            self.view_activated.emit(activated_view_id)
 
     # ------------------------------------------------------------------
     # 视图
@@ -923,6 +940,7 @@ class ResultWorkspace(QWidget):
             # 这一帧就画在上一个视图的画布上——新视图空白，上一个视图被换成别的页面。
             # 页面激活链路里不会再切渲染面（活动视图已经在这里定好）。
             self._activate_view_surfaces(view_id)
+            self._pending_view_switch = True
             self.activate_page(record.page_id)
             self.view_activated.emit(view_id)
             return True
@@ -1033,10 +1051,14 @@ class ResultWorkspace(QWidget):
         self.view_grid.apply_theme()
 
     def _sync_view_binding(self, page_id):
-        """页面激活时同步视图绑定：已有视图→激活；否则重绑活动视图或新建。"""
+        """页面激活时同步视图绑定：已有视图→激活；否则重绑活动视图或新建。
+
+        失焦钩子与渲染面切换在这里发出（页面激活之前）；需要补发的 view_activated
+        以返回值交给调用方，在 page_activated 之后发出。没有视图切换时返回 None。
+        """
         if page_id is None or page_id not in self.page_specs:
             self._refresh_view_grid()
-            return
+            return None
         existing = self.view_for_page(page_id)
         previous = self.active_view_id
         if existing is not None:
@@ -1053,7 +1075,8 @@ class ResultWorkspace(QWidget):
         if self.active_view_id != previous and self.active_view_id is not None:
             self._emit_view_deactivating(previous)
             self._activate_view_surfaces(self.active_view_id)
-            self.view_activated.emit(self.active_view_id)
+            return self.active_view_id
+        return None
 
     def _rebind_view(self, view_id, page_id):
         record = self.views.get(view_id)
@@ -1248,7 +1271,10 @@ class ResultWorkspace(QWidget):
         self._drop_views_for_missing_pages()
 
         if not current_removed:
-            self._sync_view_binding(self.current_page_id)
+            # 当前页没动：这里不会发 page_activated，视图换主时照常补发一次聚焦通知。
+            activated_view_id = self._sync_view_binding(self.current_page_id)
+            if activated_view_id is not None:
+                self.view_activated.emit(activated_view_id)
             self._refresh_navigation_layout()
             self.page_tree.set_current_page(self.current_page_id)
             return

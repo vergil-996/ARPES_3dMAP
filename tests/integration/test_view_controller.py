@@ -194,6 +194,58 @@ class ControllerClickTests(_ControllerFixture):
         self.assertEqual(self.workspace.view_for_page("p2"), None)
 
 
+class ControllerBulkRefreshTests(_ControllerFixture):
+    """批量重渲染被用户交互 / 关闭打断：立刻中止，之后不再抢回焦点。"""
+
+    def _start_queue(self):
+        self.workspace.open_view_for_page("p2")
+        self.host._render_exact_ready = False
+        self.workspace.source_tree_changed.emit()
+        self.assertTrue(self.controller._refreshing)
+        self.assertTrue(self.host.__dict__["_view_bulk_refresh"])
+        self.assertTrue(self.controller._refresh_timer.isActive())
+        return self.workspace.active_view_id
+
+    def test_clicking_a_view_cancels_the_queue_and_never_steals_focus_back(self):
+        queued = self._start_queue()
+        other = next(view_id for view_id in self.workspace.view_order if view_id != queued)
+
+        self.controller.on_view_clicked(other)
+
+        self.assertFalse(self.controller._refreshing)
+        self.assertFalse(self.host.__dict__["_view_bulk_refresh"])
+        self.assertEqual(self.controller._refresh_queue, [])
+        self.assertIsNone(self.controller._refresh_restore)
+        self.assertFalse(self.controller._refresh_timer.isActive())
+        self.assertEqual(self.workspace.active_view_id, other)
+
+        # 排队的定时回调不会再把焦点切回队列视图或旧的恢复目标。
+        self.host._render_exact_ready = True
+        self.controller._poll_refresh()
+        self.assertEqual(self.workspace.active_view_id, other)
+
+    def test_dropping_a_page_cancels_the_queue(self):
+        self._start_queue()
+
+        self.controller.on_page_drop_requested("p3")
+
+        self.assertFalse(self.controller._refreshing)
+        self.assertFalse(self.host.__dict__["_view_bulk_refresh"])
+        self.assertIsNone(self.controller._refresh_restore)
+        self.assertEqual(self.workspace.current_page_id, "p3")
+
+    def test_shutdown_stops_both_timers_and_resets_the_bulk_state(self):
+        self._start_queue()
+
+        self.controller.shutdown()
+
+        self.assertFalse(self.controller._cover_timer.isActive())
+        self.assertFalse(self.controller._refresh_timer.isActive())
+        self.assertFalse(self.controller._refreshing)
+        self.assertFalse(self.host.__dict__["_view_bulk_refresh"])
+        self.assertEqual(self.controller._refresh_queue, [])
+
+
 class ControllerSnapshotTests(_ControllerFixture):
     def test_snapshot_is_captured_while_an_exact_frame_is_pending(self):
         view_id = self.workspace.active_view_id
