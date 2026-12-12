@@ -4,7 +4,7 @@ BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工
 
 > 本项目 GUI 基于 [ChinaIceF/PyQt-SiliconUI](https://github.com/ChinaIceF/PyQt-SiliconUI) 开源项目修改而来。
 
-**开发版 · AI 助手与 MCP**　打开数据后点击顶部「AI 助手」。内置 DeepSeek 和外部 MCP 客户端都可以新建独立视图、调整画面、操作控件、框选、切片、去噪、分析和导出。可以试试“新建一个视图，只把新图的色带换成 inferno”。详见[配置与操作说明](docs/development/agent.md)。此功能尚未随正式安装包发布。
+**开发版 · Agent 与 MCP**　打开数据后点击顶部「Agent」。内置 DeepSeek 和外部 MCP 客户端都可以新建独立视图、调整画面、操作控件、框选、切片、去噪、分析和导出。可以试试“新建一个视图，只把新图的色带换成 inferno”。详见[配置与操作说明](docs/development/agent.md)。此功能尚未随正式安装包发布。
 
 **开发版 · 插件热加载**　到「设置 → 应用管理 → 插件管理 → 开发中」，从文件夹加载已审阅的可信插件。保存源码后点「重载」即可试用新版本，关闭主窗口后失效。Python 代码拥有当前用户的权限，操作前请阅读[开发说明](docs/development/plugins.md)。
 

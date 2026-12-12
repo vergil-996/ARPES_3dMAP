@@ -2,7 +2,9 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from bandscope.agent.deepseek import Settings, Turn, complete
+from bandscope.agent.deepseek import (
+    OUTPUT_TOKENS, SUMMARY_INSTRUCTION, SUMMARY_PREFIX, Settings, Turn, list_models, stream,
+)
 from bandscope.agent.mcp import Protocol
 from bandscope.agent.tools import TOOLS, Rejected
 
@@ -13,11 +15,33 @@ def tool_call():
                                                         "arguments": "{}"}}]}}]}
 
 
+def echo(config, body, timeout, on_delta):
+    return body
+
+
+def answer(text, **usage):
+    return {"choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": usage}
+
+
+class _Response:
+    status = 200
+
+    def __init__(self, lines=(), payload=b"{}"):
+        self.lines = lines
+        self.payload = payload
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def read(self, size=-1):
+        return self.payload
+
+
 class DeepSeekTests(unittest.TestCase):
     def test_settings_not_in_request_body(self):
         settings = Settings("fixture-only-token")
         turn = Turn(settings, TOOLS, "hello")
-        reply = turn.request(lambda config, body, timeout: body)
+        reply = turn.request(transport=echo)
         self.assertNotIn(settings.key, repr(settings) + str(reply))
         self.assertEqual((reply["model"], reply["reasoning_effort"]), ("deepseek-flash", "max"))
         self.assertEqual(reply["thinking"]["type"], "enabled")
@@ -25,32 +49,229 @@ class DeepSeekTests(unittest.TestCase):
         session = Mock()
         session.call.return_value = {"ok": True}
         turn.execute_next(session)
-        followup = turn.request(lambda config, body, timeout: body)
+        followup = turn.request(transport=echo)
         self.assertEqual(followup["messages"][-2]["reasoning_content"], "fixture")
         self.assertEqual(followup["messages"][-1]["role"], "tool")
         self.assertEqual(turn.receive({"choices": [{"message": {"content": "hi"}}]}), "hi")
+
+    def test_effort_levels(self):
+        for effort, thinking in (("off", "disabled"), ("low", "enabled"),
+                                 ("high", "enabled"), ("max", "enabled")):
+            body = Turn(Settings("test"), {}, "hello", effort=effort).request(transport=echo)
+            self.assertEqual(body["thinking"]["type"], thinking)
+            self.assertEqual(body.get("reasoning_effort"), None if effort == "off" else effort)
+        local = Turn(Settings("", "http://localhost:8211"), {}, "hello", effort="low").request(transport=echo)
+        self.assertNotIn("thinking", local)
+
+    def test_stream_assembles_reply(self):
+        lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"1",'
+            b'"function":{"name":"get_workspace","arguments":"{"}}]}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],'
+            b'"usage":{"total_tokens":7}}\n',
+            b"data: [DONE]\n",
+        ]
+        deltas = []
+        with patch("http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.return_value = _Response(lines)
+            reply = stream(Settings("test"), {}, 1, lambda *args: deltas.append(args))
+        message = reply["choices"][0]["message"]
+        self.assertEqual(message["tool_calls"][0]["function"], {"name": "get_workspace", "arguments": "{}"})
+        self.assertEqual((message["content"], message["reasoning_content"]), ("hi", "think"))
+        self.assertEqual((reply["usage"]["total_tokens"], reply["choices"][0]["finish_reason"]), (7, "stop"))
+        self.assertEqual(deltas, [("reasoning_content", "think"), ("content", "hi")])
+        method, path, body = connect.return_value.request.call_args[0][:3]
+        self.assertEqual((method, path), ("POST", "/chat/completions"))
+        self.assertTrue(json.loads(body)["stream"])
+
+    def test_stream_without_delta_callback(self):
+        lines = [b'data: {"choices":[{"delta":{"content":"hi"}}]}\n', b"data: [DONE]\n"]
+        with patch("http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.return_value = _Response(lines)
+            reply = stream(Settings("test"), {}, 1)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "hi")
+
+    def test_stream_over_local_http(self):
+        import http.server
+        import threading
+
+        chunks = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],'
+            b'"usage":{"total_tokens":5}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        deltas = []
+        reply = stream(Settings("", f"http://127.0.0.1:{server.server_port}"), {"messages": []}, 5,
+                       lambda *args: deltas.append(args))
+        message = reply["choices"][0]["message"]
+        self.assertEqual((message["content"], message["reasoning_content"]), ("hi", "think"))
+        self.assertEqual(reply["usage"]["total_tokens"], 5)
+        self.assertEqual(deltas, [("reasoning_content", "think"), ("content", "hi")])
+
+    def test_list_models(self):
+        payload = json.dumps({"data": [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"},
+                                       {"object": "model"}]}).encode()
+        with patch("http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.return_value = _Response(payload=payload)
+            ids = list_models("test", "https://api.deepseek.com")
+        self.assertEqual(ids, ["deepseek-flash", "deepseek-v4-pro"])
+        self.assertEqual(connect.return_value.request.call_args[0][:2], ("GET", "/models"))
 
     def test_no_redirect_or_echoed_error(self):
         with patch("http.client.HTTPSConnection") as connect:
             response = connect.return_value.getresponse.return_value
             response.status = 307
             with self.assertRaisesRegex(Rejected, "HTTP 307"):
-                complete(Settings("test"), {}, 1)
+                stream(Settings("test"), {}, 1, lambda *args: None)
             connect.assert_called_once()
             response.read.assert_not_called()
             connect.return_value.close.assert_called_once()
 
-    def test_budget_and_invalid_service(self):
+    def test_invalid_service_and_limits(self):
         for endpoint in ["http://somewhere.invalid", "https://user:x@localhost", "file:///tmp"]:
             with self.assertRaises(Rejected):
                 Settings("test", endpoint).url()
-        for opts in [dict(steps=0), dict(seconds=-1), dict(budget=0)]:
-            with self.assertRaises(Rejected):
+        for opts in [dict(steps=-1), dict(seconds=0), dict(budget=-1), dict(context=1000),
+                     dict(context=99_000_000)]:
+            with self.assertRaisesRegex(Rejected, "invalid_limits"):
                 Turn(Settings("test"), TOOLS, "test", **opts).request(Mock())
         turn = Turn(Settings("", "http://localhost:8211"), {}, "test")
-        self.assertNotIn("tools", turn.request(lambda config, body, timeout: body))
+        self.assertNotIn("tools", turn.request(transport=echo))
         with self.assertRaises(Rejected):
             turn.receive(tool_call())
+
+    def test_no_step_or_token_limit_by_default(self):
+        turn = Turn(Settings("test"), {}, "hello")
+        for _ in range(40):
+            turn.request(transport=echo)
+        self.assertIsNone(turn.remaining)
+        self.assertIsNone(turn.budget)
+        self.assertEqual(turn.receive(answer("hi", total_tokens=10_000_000)), "hi")
+        turn.request(transport=echo)
+
+    def test_explicit_limits_still_stop_the_turn(self):
+        limited = Turn(Settings("test"), {}, "hello", steps=2)
+        limited.request(transport=echo)
+        limited.request(transport=echo)
+        with self.assertRaisesRegex(Rejected, "step_limit"):
+            limited.request(transport=echo)
+        budget = Turn(Settings("test"), {}, "hello", budget=10)
+        with self.assertRaisesRegex(Rejected, "budget_exceeded"):
+            budget.receive(answer("hi", total_tokens=10))
+        tight = Turn(Settings("test"), {}, "hello", budget=300)
+        self.assertEqual(tight.request(transport=echo)["max_tokens"], 300)
+
+    def test_usage_sets_context_size_and_output_room(self):
+        turn = Turn(Settings("test"), {}, "hello", context=100_000)
+        self.assertEqual(turn.request(transport=echo)["max_tokens"], OUTPUT_TOKENS)
+        turn.receive(answer("hi", prompt_tokens=900, completion_tokens=20, total_tokens=920))
+        self.assertEqual((turn.used, turn.tokens), (920, 920))
+        turn.used = 99_990
+        with self.assertRaisesRegex(Rejected, "context_exceeded"):
+            turn.request(transport=echo)
+
+    def test_compaction_summarizes_older_messages(self):
+        history = [{"role": "user", "content": "旧问题"}, {"role": "assistant", "content": "旧回答"}]
+        bodies = []
+
+        def transport(settings, body, timeout, on_delta):
+            bodies.append(json.loads(json.dumps(body)))
+            if body["messages"][0]["content"] == SUMMARY_INSTRUCTION:
+                return {"choices": [{"message": {"content": "摘要内容"}}], "usage": {"total_tokens": 5}}
+            return answer("新回答", prompt_tokens=10, completion_tokens=2, total_tokens=12)
+
+        events = []
+        turn = Turn(Settings("test"), {}, "新问题" * 2000, history=history, context=8000,
+                    on_compact=lambda *event: events.append(event))
+        turn.messages.insert(len(turn.messages) - 1, {"role": "user", "content": "填充" * 8000})
+        self.assertEqual(turn.receive(turn.request(transport=transport)), "新回答")
+        self.assertEqual(events, [(3, True)])
+        self.assertEqual([m["content"] for m in bodies[0]["messages"][1:]], ["旧问题", "旧回答", "填充" * 8000,
+                                                                           "请把以上历史压缩成摘要。"])
+        self.assertNotIn("tools", bodies[0])
+        sent = bodies[1]["messages"]
+        self.assertEqual(sent[1]["content"], SUMMARY_PREFIX + "\n摘要内容")
+        self.assertEqual(sent[-1]["content"], "新问题" * 2000)
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(turn.tokens, 17)
+
+    def test_compaction_drops_whole_tool_groups_from_the_current_turn(self):
+        turn = Turn(Settings("test"), {}, "问题", context=8000)
+        for call_id in ("1", "2"):
+            turn.messages += [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call_id, "type": "function",
+                     "function": {"name": "get_workspace", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": "结果" * 3000},
+            ]
+        turn.request(transport=echo)
+        self.assertEqual([m["role"] for m in turn.messages],
+                         ["system", "user", "user", "assistant", "tool"])
+        self.assertEqual(turn.messages[-1]["tool_call_id"], "2")
+
+    def test_compaction_falls_back_when_summary_fails(self):
+        bodies = []
+
+        def transport(settings, body, timeout, on_delta):
+            bodies.append(json.loads(json.dumps(body)))
+            if body["messages"][0]["content"] == SUMMARY_INSTRUCTION:
+                raise Rejected("HTTP 500")
+            return answer("ok")
+
+        events = []
+        turn = Turn(Settings("test"), {}, "新问题" * 2000, context=8000,
+                    history=[{"role": "user", "content": "旧" * 9000}],
+                    on_compact=lambda *event: events.append(event))
+        self.assertEqual(turn.receive(turn.request(transport=transport)), "ok")
+        self.assertEqual(events, [(1, False)])
+        self.assertIn("已省略", bodies[1]["messages"][1]["content"])
+        self.assertEqual(bodies[1]["messages"][-1]["content"], "新问题" * 2000)
+
+    def test_compaction_drops_oversized_current_turn_but_keeps_the_question(self):
+        def transport(settings, body, timeout, on_delta):
+            if body["messages"][0]["content"] == SUMMARY_INSTRUCTION:
+                return {"choices": [{"message": {"content": "摘要"}}]}
+            return answer("ok")
+
+        turn = Turn(Settings("test"), {}, "问题", context=8000)
+        turn.messages += [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "get_workspace", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "结果" * 9000},
+        ]
+        turn.request(transport=transport)
+        self.assertEqual([m["role"] for m in turn.messages], ["system", "user", "user"])
+        self.assertEqual(turn.messages[-1]["content"], "问题")
+
+    def test_question_larger_than_the_window_is_rejected(self):
+        turn = Turn(Settings("test"), {}, "问题" * 9000, context=8000)
+        with self.assertRaisesRegex(Rejected, "context_exceeded"):
+            turn.request(transport=echo)
 
     def test_invalid_arguments(self):
         for args in [{"code": "example"}, {"source_id": "abc"}]:

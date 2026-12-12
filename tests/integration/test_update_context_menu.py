@@ -183,14 +183,14 @@ class SettingsWindowTests(unittest.TestCase):
         nav = dialog.navigation
         self.assertEqual(
             [nav.topLevelItem(index).text(0) for index in range(nav.topLevelItemCount())],
-            ["计算与显示", "应用管理"],
+            ["计算与显示", "应用管理", "Agent"],
         )
         page_titles = [
             nav.topLevelItem(category).child(page).text(0)
             for category in range(nav.topLevelItemCount())
             for page in range(nav.topLevelItem(category).childCount())
         ]
-        self.assertEqual(page_titles, ["计算后端", "3D渲染质量", "插件管理", "更新设置"])
+        self.assertEqual(page_titles, ["计算后端", "3D渲染质量", "插件管理", "更新设置", "Agent"])
         self.assertFalse(any("去噪" in title for title in page_titles))
 
         pipeline = window.page_render.denoise_pipeline

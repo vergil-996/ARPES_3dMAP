@@ -886,8 +886,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.theme_switch.set_theme(theme.current_theme(), animate=False)
         self.theme_switch.theme_requested.connect(self._set_theme)
         row.addWidget(self.theme_switch)
-        self.btn_agent = _make_tb_btn("AI 助手", "quiet", 74)
-        self.btn_agent.setToolTip("分析助手和本机 MCP 连接")
+        self.btn_agent = _make_tb_btn("Agent", "quiet", 74)
+        self.btn_agent.setToolTip("Agent 对话与本机 MCP 连接")
         self.btn_agent.clicked.connect(self.open_agent)
         row.addWidget(self.btn_agent)
 
@@ -4654,6 +4654,17 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._publish_result_page(new_spec)
         return True
 
+    @property
+    def agent_config(self):
+        """Agent providers, limits and sessions, shared by the chat window and the settings page."""
+        config = self.__dict__.get("_agent_config")
+        if config is None:
+            from bandscope.ui.agent_config import AgentConfig
+
+            config = AgentConfig(self.settings, parent=self)
+            self._agent_config = config
+        return config
+
     def open_agent(self):
         from bandscope.ui.agent_dialog import AgentDialog
 
@@ -4678,12 +4689,17 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 )
                 # 更新源改变后，面板要丢弃旧源的在途结果并按新源重新取目录。
                 self.update_controller.source_changed.connect(plugin_panel.on_source_changed)
+            from bandscope.ui.agent_settings import AgentSettingsPanel
+
+            agent_panel = AgentSettingsPanel(
+                self.agent_config, lambda: self.__dict__.get("agent_dialog"))
             dialog = SettingsDialog(
                 self.backend_manager,
                 self.render_quality,
                 self,
                 plugin_panel=plugin_panel,
                 update_panel=self.update_controller.create_settings_panel(),
+                agent_panel=agent_panel,
             )
             self.settings_dialog = dialog
             dialog.backend_changed.connect(self.on_backend_mode_changed)

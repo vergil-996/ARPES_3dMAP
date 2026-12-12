@@ -238,8 +238,8 @@ def widgets(session, args):
     for token, c, info in _inventory(w):
         if key != token:
             continue
-        if session.mode != "assist" and (info["area"] in ("toolbar", "menu", "dialog", "command")
-                                         or c is w.canvas_tool_overlay.export_button):
+        if session.mode == "auto" and (info["area"] in ("toolbar", "menu", "dialog", "command")
+                                       or c is w.canvas_tool_overlay.export_button):
             if not session.confirm or not session.confirm("operate_control", dict(args, widget=info)):
                 raise Rejected("declined")
             session._check()

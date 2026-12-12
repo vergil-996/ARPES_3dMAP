@@ -14,7 +14,7 @@ class SettingsDialog(QDialog):
     quality_changed = pyqtSignal(dict)
 
     def __init__(self, backend, quality, parent=None, *,
-                 plugin_panel=None, update_panel=None):
+                 plugin_panel=None, update_panel=None, agent_panel=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
         self.resize(1040, 680)
@@ -76,6 +76,15 @@ class SettingsDialog(QDialog):
         )
         update_page.addWidget(self.updates)
         update_page.addStretch(1)
+
+        # Kept last so the existing category order stays as other windows expect it.
+        agent = self._category("Agent")
+        agent_page = self._page(agent, "Agent", key="agent")
+        self.agent = agent_panel or self._unavailable_panel(
+            "Agent 设置不可用：Agent 配置未能初始化。"
+        )
+        agent_page.addWidget(self.agent)
+        agent_page.addStretch(1)
         self.backend.currentTextChanged.connect(self.backend_changed)
         self.navigation.expandAll()
         self.navigation.currentItemChanged.connect(self._select_page)

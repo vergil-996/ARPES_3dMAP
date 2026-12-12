@@ -9,6 +9,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 from bandscope.app.agent_operations import AgentSession
+from tests.support.agent import isolated_agent
 from tests.support.view_recipe import control_window, synthetic_npz
 
 
@@ -152,12 +153,11 @@ class AgentControls(unittest.TestCase):
         self.assertEqual(self.set_control("denoise", [])["value"], [])
 
     def test_live_widget_scope_and_dispatch(self):
-        with patch("bandscope.ui.agent_dialog.ProfileStore", autospec=True) as store:
-            store.return_value.load.return_value = None
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated_agent(self.w, tmp)
             self.w.open_agent()
-        self.w.agent_dialog.key.setText("secret")
         items = self.call("inspect_controls", section="widgets")["controls"]
-        self.assertNotIn("AI 助手", str(items))
+        self.assertNotIn("Agent", str(items))
         self.set_control("widget.unknown", "click", error="unknown_control")
         load = next(k for k, d in items.items() if d.get("label") == "打开数据")
         self.set_control(load, "click", error="declined")

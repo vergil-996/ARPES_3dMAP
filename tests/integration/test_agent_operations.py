@@ -41,7 +41,7 @@ class AgentOperations(unittest.TestCase):
                 self.expected = [params["base_curve"], *params["overlay_curves"]]
                 w.left_workspace.activate_page(self.pid)
         self.focus = w.left_workspace.current_spec().page_id
-        self.session = AgentSession(w, [self.sid], self.root, mode="auto")
+        self.session = AgentSession(w, [self.sid], self.root, mode="always")
         self.target = dict(source_id=self.sid, page_id=self.pid)
         self.page = self.call("describe_page", self.target)
         self.args = dict(**self.target, revision=self.page["revision"], request_id="preview")
@@ -103,13 +103,23 @@ class AgentOperations(unittest.TestCase):
                          ["error_code"], "stale_target")
 
     def test_grants_and_declines(self):
-        ask = AgentSession(self.window, [self.sid], mode="assist", confirm=lambda *args: False)
+        ask = AgentSession(self.window, [self.sid], mode="ask", confirm=lambda *args: False)
         self.assertEqual(ask.call("get_workspace", {})["error_code"], "declined")
         self.assertNotIn("export_1d", ask.available())
+        result = self.call("run_selection_edc", dict(self.args, register=True, request_id="page"))
+        target = dict(source_id=self.sid, page_id=result["result_page_id"])
+        page = self.call("describe_page", target)
+        params = dict(**target, revision=page["revision"], request_id="pdf",
+                      fmt="pdf", kind="figure", filename="test.pdf")
         semi = AgentSession(self.window, [self.sid], self.root)
         self.assertTrue(semi.call("describe_page", self.target)["ok"])
-        params = dict(self.args, fmt="pdf", kind="figure", filename="test.pdf")
         self.assertEqual(semi.call("export_1d", params)["error_code"], "declined")
         self.assertFalse((self.root/"test.pdf").exists())
+        always = AgentSession(self.window, [self.sid], self.root, mode="always")
+        self.assertTrue(always.call("export_1d", params)["ok"])
+        self.assertTrue((self.root/"test.pdf").exists())
+        always.update([self.sid], self.root, "auto")
+        self.assertEqual(always.call("export_1d", dict(params, request_id="again", filename="more.pdf"))
+                         ["error_code"], "declined")
         self.assertEqual(self.session.call("describe_page", dict(self.target, source_id="untrusted"))
                          ["error_code"], "not_authorized")

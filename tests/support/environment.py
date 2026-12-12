@@ -21,6 +21,9 @@ def isolate_runtime():
     _sandbox = TemporaryDirectory(prefix="bandscope-tests-")
     atexit.register(_sandbox.cleanup)
     os.environ["BANDSCOPE_EXTENSION_ROOT"] = str(Path(_sandbox.name) / "extensions")
+    # Agent sessions and saved providers must never touch the user's own copies.
+    os.environ["BANDSCOPE_AGENT_HOME"] = str(Path(_sandbox.name) / "agent")
+    os.environ["BANDSCOPE_AGENT_CREDENTIAL_PREFIX"] = "BandScopeTests/" + Path(_sandbox.name).name + "/ModelAPI"
 
     from bandscope.app.qt_bootstrap import configure_qt_high_dpi, configure_qt_plugin_path
     configure_qt_high_dpi()

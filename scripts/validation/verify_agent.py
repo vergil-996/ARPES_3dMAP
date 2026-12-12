@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from unittest.mock import patch
 from pathlib import Path
 
 
@@ -66,7 +65,10 @@ def main():
     import tests  # isolated settings, before QApplication
     from PyQt5.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
+    from tests.support.agent import MemoryStore, isolated_agent
     from tests.support.view_recipe import control_window, synthetic_npz
+    from bandscope.agent.credentials import Provider, ProviderStore
+    from bandscope.agent.deepseek import ENDPOINT, MODEL
     from bandscope.core.crop_model import CropSelection
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -86,21 +88,23 @@ def main():
                         window.selection_controller.page_selections.add(pid, box)
             focus = window.left_workspace.current_page_id
             # Validation must never read or overwrite a user's saved provider.
-            with patch("bandscope.ui.agent_dialog.ProfileStore", autospec=True) as store:
-                store.return_value.load.return_value = None
-                window.open_agent()
+            store = MemoryStore()
+            config = isolated_agent(window, tmp, store=store)
+            window.open_agent()
             panel = window.agent_dialog
-            panel.key.setText(key)
-            panel.sources.item(0).setCheckState(2)
+            if key:
+                store.save(Provider(ProviderStore.new_id(), "DeepSeek", ENDPOINT, MODEL, key))
+                config.reload()
+            panel.sources.add(first)
             panel.mode.setCurrentIndex(2)
             panel._set_folder(tmp)
             records = []
             report = panel._report
 
-            def capture(name, params, result):
+            def capture(name, params, result, origin="agent"):
                 records.append((name, result.get("error_code", "ok")))
                 print(records[-1], flush=True)
-                report(name, params, result)
+                report(name, params, result, origin)
             panel._report = capture
             if args.live or args.live_views:
                 panel.prompt.setPlainText(
@@ -108,12 +112,11 @@ def main():
                     if args.live_views else
                     "先列出工作区。使用第一个数据源主页两个选区，创建一张EDC结果页，"
                     "将结果以 sample.csv 和 sample.pdf 导出到已授权目录。保持当前焦点，简短报告结果。")
-                panel.tabs.setCurrentIndex(0)
                 panel.start()
             else:
                 panel._confirm = lambda text: True
                 panel._enable()
-                config = json.loads(panel.config.toPlainText())["mcpServers"]["bandscope"]
+                config = json.loads(panel.external_state()[1])["mcpServers"]["bandscope"]
                 if args.bridge_exe:
                     config["command"] = str(args.bridge_exe.resolve())
                     config["args"] = config["args"][-2:]
@@ -130,7 +133,7 @@ def main():
                 time.sleep(.01)
             assert not process or process.returncode == 0
             if args.live or args.live_views:
-                assert panel.history and panel.history[-1]["role"] == "assistant"
+                assert panel.current.messages and panel.current.messages[-1]["role"] == "assistant"
             if args.live_views:
                 ws = window.left_workspace
                 assert len(ws.view_order) == 2 and ws.current_page_id != focus

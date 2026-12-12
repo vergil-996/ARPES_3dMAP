@@ -12,7 +12,7 @@ py -3.12 -m venv .venv
 
 主程序位于 `bandscope/`，无需 `pip install -e .`。直接启动入口负责 Qt 初始化顺序；应用图标依据源码或冻结目录解析。
 
-## AI 助手与 MCP
+## Agent 与 MCP
 
 离线回归覆盖工具校验、三个权限级别、模型替身、保存与恢复 API 配置、双源 EDC、CSV / PDF 和真实 stdio 子进程。自动化测试和联调脚本使用凭据存储替身，不读写真实用户配置。外部 SDK 和 DeepSeek 联调是可选的手动验收，只发送合成数据摘要。详见[联调说明](agent.md)。
 

@@ -22,6 +22,9 @@ from bandscope.core.result_1d import CURVE_1D_PAGE_KINDS
 from bandscope.processing.edc_operation import AXIS_PAGE_KINDS, EdcOperationError
 
 
+MODES = ("ask", "auto", "always")
+
+
 def _digest(value):
     def convert(obj):
         if isinstance(obj, np.ndarray):
@@ -41,19 +44,23 @@ def _axis(core, key):
 class AgentSession:
     """One grant, scoped to explicitly selected sources and one output directory."""
 
-    def __init__(self, window, sources, directory=None, *, mode="semi", confirm=None):
-        if mode not in ("assist", "semi", "auto"):
+    def __init__(self, window, sources, directory=None, *, mode="auto", confirm=None):
+        if mode not in MODES:
             raise ValueError("Unknown permission level")
         self.window = window
-        self.sources = frozenset(sources)
-        self.directory = Path(directory).resolve(strict=True) if directory else None
-        self.mode = mode
         self.confirm = confirm
         self.active = True
         self.history = {}
         self.busy = False
         self.copied_curve = None
         self.cancelled = lambda: False
+        self.update(sources, directory, mode)
+
+    def update(self, sources, directory, mode):
+        """Apply a changed grant to the live session; the next call already sees it."""
+        self.sources = frozenset(sources)
+        self.directory = Path(directory).resolve(strict=True) if directory else None
+        self.mode = mode
 
     def revoke(self):
         self.active = False
@@ -87,8 +94,8 @@ class AgentSession:
                 return failure("not_authorized")
             if name == "export_1d":
                 self._destination(args)
-            if (self.mode == "assist" or (name == "export_1d" and self.mode == "semi")
-                    or args.get("action") == "delete_page"):
+            if self.mode == "ask" or (self.mode == "auto" and
+                                      (name == "export_1d" or args.get("action") == "delete_page")):
                 if not self.confirm or not self.confirm(name, args):
                     return failure("declined")
             self._check()

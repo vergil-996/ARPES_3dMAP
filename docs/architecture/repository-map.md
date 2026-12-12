@@ -2,12 +2,12 @@
 
 Agent 化的目标架构和后续目录分工见 [Agent 设计](agent-integration.md)与[分阶段实施计划](../plans/agent-roadmap.md)。
 
-## AI 助手与外部工具
+## Agent 与外部工具
 
-- `bandscope/agent/` 的 `tools` 声明四个工具及参数约束，`deepseek` 处理模型请求和工具循环，`credentials` 通过 Windows 凭据管理器读写模型配置，`mcp` 处理 MCP 协议。四者不导入 Qt。
+- `bandscope/agent/` 的 `tools` 声明工具及参数约束，`deepseek` 处理流式模型请求、模型列表、工具循环和上下文压缩，`credentials` 通过 Windows 凭据管理器读写多个提供商配置，`sessions` 负责会话模型、落盘和可重放历史，`mcp` 处理 MCP 协议。五者不导入 Qt。
 - `bandscope/app/agent_operations.py` 按窗口和授权范围解析来源、校验版本、去重、调用分析与导出服务。`bandscope/app/mcp_bridge.py` 通过本地 IPC 连接窗口与 stdio 子进程，`start.py --agent-mcp` 在加载 GUI 前分流。
 - `bandscope/app/agent_workspace.py` 对接页面、视图和结果创建，`agent_controls.py` 处理科学参数和物理坐标，`agent_widgets.py` 枚举当前窗口允许操作的 Qt 控件、插件分析入口与画布手势。相关测试见 `tests/integration/test_agent_controls.py`。
-- `bandscope/ui/agent_dialog.py` 管理任务面板、API 配置的保存与删除、数据源和目录授权、外部连接。主窗口仅提供入口与关闭清理。操作说明见[助手与 MCP](../development/agent.md)。
+- `bandscope/ui/agent_dialog.py` 是三栏对话窗口（左侧会话历史、中间对话与输入、右侧可折叠的工具调用历史）；`agent_config.py` 是窗口级配置（提供商、限制、导出目录、会话存储）；`agent_settings.py` 是并入总设置窗口的 Agent 设置页（模型服务、授权与限制、外部 MCP）；`agent_common.py` 是两者共用的小控件与提示文案。主窗口提供入口、窗口级配置和关闭清理。操作说明见[助手与 MCP](../development/agent.md)。
 
 ## 主程序
 
@@ -17,7 +17,7 @@ Agent 化的目标架构和后续目录分工见 [Agent 设计](agent-integratio
 | `bandscope/core/` | `analyzer_core` 数据加载；`source_session` 数据源会话与页面归属；`axis_assignment` 源级原始维度、坐标候选与扫描类型分配；`axis_mapping` 坐标映射；`axis_units` 坐标单位约定与诚实轴标签（时间轴缺省 fs）；`result_1d` 零 Qt 的 1D 曲线结果规范模型（曲线值对象、唯一标签／升序／翻转判据、数据与出版载荷组装）；`data_trans` 格式转换；`data_scope` 数据域；`crop_model` 裁剪模型；`page_selections` 按页保存的框选条目与活动编号（纯数据，不依赖 Qt）；`path_slice` 路径节点、分段参数与选择状态；`display_style` 独立／兼容显示样式、完整强度范围、可编辑不透明度点列与页面质量契约；`opacity_curve` 有序点列、PCHIP／直线曲段系数、垂直阶跃与精确拆分；`view_recipe` schema 6 复现文件与旧版迁移；`blender_recipe` Blender 配套配置、来源分组与显示覆写契约 |
 | `bandscope/processing/` | `compute_backends` 计算后端；`denoise_config` 参数；`denoise_engines` 去噪算法；`display_transfer`／`gpu_display` CPU 参考与 CUDA 颜色／透明度映射；`local_enhancement` 后台统计缓存与区域通道；`edc` 选区物理坐标到绝对 X／Y／E 索引的换算、ROI 交集与逐选区 XY 强度积分；`edc_operation` 零 Qt 的选区 EDC 操作：来源掩膜、轴裁剪重放、逐框积分、结果与稳定错误码契约、JSON 摘要；`momentum_calibration` 基于零基逻辑两点的 Kx/Ky 统一距离定标、可选 K0 同步归零及 `set_momentum_zero` 仅平移当前轴；`energy_calibration` 以 E1–E2 为目标间距、可选 E0 同步归零（未选时沿用 E1）及 `set_energy_zero` 仅平移当前非均匀或均匀能量轴，结果只读；`path_slice` 动量标定、双线性取样、增厚平均与分段原始强度缓存 |
 | `bandscope/rendering/` | `render_core` 显示及体渲染；`refresh_pipeline` 刷新、任务和缓存失效协调；`path_slice` 分段 E–k 绘制、标注、色条与 k 视口；`volume_intro` 入场叠加层（立方体／点精灵、与体渲染同色带） |
-| `bandscope/ui/` | 控制页面、`settings_dialog` 分级应用设置、`axis_assignment_dialog` 原始维度、扫描类型、扫描滑块与 Kx/Ky、能量两点定标入口、`momentum_calibration_dialog` XY 切片两点选择、图上 K0 零点选点、距离校验及定标／仅零点应用／保存信号、`energy_calibration_dialog` 默认 XZ／可切 YZ、垂直翻转、E1/E2 水平虚线与图外拖动手柄、图上 E0 零点选线、目标能量间距定标／仅零点应用／保存信号；两种定标窗口的切片均通过 `CalibrationSliceSlider` 复用 `DualRangeSlider` 的黑白双端、整体拖动与合拢锁徽章，不显示长度输入框，figure 只含一个 axes 且不添加 colorbar；`levels_controls` 累计直方图与输入／输出色阶控件、`colormap_selector` 输出色带标题行与带渐变色样的可滚动菜单、`opacity_controls` 可编辑不透明度控制点曲线、底轨加点与插值开关兼容接入、`opacity_interpolation_switch` 扭曲三角函数曲线／三段折线图标、纵深导槽与切换动画、相机与裁剪控件、画布工具条与 `rotation_dial` 旋转旋钮、`floating_layer` 画布浮窗让位规则、数值滚轮、扫描区间、路径选段底条、数据源切换器、结果工作区、`day_night_switch` 昼夜动画开关、深浅主题、弹层与提示 |
+| `bandscope/ui/` | 控制页面、`settings_dialog` 分级应用设置（含 Agent 页）、`axis_assignment_dialog` 原始维度、扫描类型、扫描滑块与 Kx/Ky、能量两点定标入口、`momentum_calibration_dialog` XY 切片两点选择、图上 K0 零点选点、距离校验及定标／仅零点应用／保存信号、`energy_calibration_dialog` 默认 XZ／可切 YZ、垂直翻转、E1/E2 水平虚线与图外拖动手柄、图上 E0 零点选线、目标能量间距定标／仅零点应用／保存信号；两种定标窗口的切片均通过 `CalibrationSliceSlider` 复用 `DualRangeSlider` 的黑白双端、整体拖动与合拢锁徽章，不显示长度输入框，figure 只含一个 axes 且不添加 colorbar；`levels_controls` 累计直方图与输入／输出色阶控件、`colormap_selector` 输出色带标题行与带渐变色样的可滚动菜单、`opacity_controls` 可编辑不透明度控制点曲线、底轨加点与插值开关兼容接入、`opacity_interpolation_switch` 扭曲三角函数曲线／三段折线图标、纵深导槽与切换动画、相机与裁剪控件、画布工具条与 `rotation_dial` 旋转旋钮、`floating_layer` 画布浮窗让位规则、数值滚轮、扫描区间、路径选段底条、数据源切换器、结果工作区、`day_night_switch` 昼夜动画开关、深浅主题、弹层与提示 |
 | `bandscope/exporting/` | `publication_models` 数据契约（`axis_label` 由 `core.axis_units` 重导出）；`publication_export` 快照；`tabular_export` 零 Qt 的 `.mat`/`.npz`/`.csv`/`.txt` 原子写出与显式主坐标键；`publication_renderers` 出图；`publication_dialog` 图片导出交互；`calibrated_source` 定标后完整数据体、坐标与扫描元数据的 NPZ／MAT 导出；`blender_scene` 纯数据转换；`blender_materials` 八种薄板材质注册表与参数校验；`blender_volume` 两种数据体外观、体积系数与参数契约；`blender_texts` 十种文本样式、字体资源与统一字高契约；`blender_project` schema 13 工程契约与回读（兼容 schema 7–12）；`blender_batch` 跨源精确冻结；`blender_export`／`blender_jobs` 外部进程及导出／更新事务；`blender_script` Blender 独立场景、八材质节点、十种文本、数据体混合材质、三组灯光与检查；`blender_panel`／`blender_project_dialog` 独立导出与编辑界面 |
 | `bandscope/extensions/` | `api` 插件协议；`ui` 公共界面组件；`plugin_manager` 安装加载与实例交接，`sandbox` 核对可信源码修订，`sandbox_panel` 管理开发目录与会话内热加载；`plugin_host` 宿主接入（含会话内同 ID 实例替换）；`derived_host` 派生结果协调；`volume_intro` 入场目标体素抽样与场景坐标换算；`plugin_dialog` 管理界面；`plugin_settings_dialog` 单个插件的设置对话框 |
 | `bandscope/updates/` | `update_service` 网络及安装包校验；`update_controller` 更新交互；`update_settings_dialog` 更新源与账号设置草稿；`sources` 更新源抽象；`matelab_source` MatElab 更新源 |
