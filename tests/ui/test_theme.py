@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 
+from PyQt5 import sip
 from PyQt5.QtGui import QPalette
 from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QPushButton, QSlider, QWidget
 from siui.components.combobox_ import SiCapsuleComboBox
@@ -37,6 +38,17 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(light.getRgb()[:3], (27, 31, 37))
         self.assertAlmostEqual(light.alphaF(), 0.35, places=2)
         self.assertEqual(theme.token_color("BG_1").name().upper(), theme.BG_1)
+
+    def test_skips_children_deleted_during_parent_restyle(self):
+        root = QWidget()
+        old = QLabel("old", root)
+        retained = QLabel("other", root)
+        calls = []
+        root.apply_theme = lambda: sip.delete(old)
+        retained.apply_theme = lambda: calls.append("other")
+        theme.apply_widget_theme(root)
+        self.assertTrue(sip.isdeleted(old))
+        self.assertEqual(calls, ["other"])
 
     def test_existing_widgets_are_restyled_without_reconstruction(self):
         root = QWidget()

@@ -602,6 +602,9 @@ class PluginRecord:
     #: 加载时登记表的配置修订与内容摘要，供健康回报核对。
     started_revision: int = -1
     started_digest: str = ""
+    #: 开发记录只在本窗口生效，path 留空，源码目录不写入登记表。
+    origin: str = "installed"
+    source_dir: str = ""
 
     @property
     def ready(self) -> bool:

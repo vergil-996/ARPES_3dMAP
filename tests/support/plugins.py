@@ -50,6 +50,17 @@ def manifest_payload(plugin_id: str = PLUGIN_ID, **overrides) -> dict:
     return payload
 
 
+def make_source_plugin(directory, *, manifest=None, entry=DEFAULT_ENTRY_SOURCE):
+    """独立源码目录，允许测试在两次交接之间原位修改文件。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "plugin.json").write_text(
+        json.dumps(manifest if manifest is not None else manifest_payload()), encoding="utf-8"
+    )
+    (directory / "entry.py").write_text(entry, encoding="utf-8")
+    return directory
+
+
 def make_plugin_archive(
     path,
     *,

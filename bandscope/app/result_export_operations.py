@@ -10,8 +10,12 @@ from __future__ import annotations
 import datetime
 import os
 import uuid
+import tempfile
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
+
+import numpy as np
 
 from bandscope.app.analysis_operations import resolve_target, runtime_for
 from bandscope.core.result_1d import (
@@ -60,6 +64,7 @@ class Result1DExportRequest:
     overrides: Optional[Mapping[str, Any]] = None
     output_options: Optional[Any] = None
     presentation: Optional[Any] = None
+    shared_energy_csv: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,7 +132,12 @@ def export_1d_result(host, request: Optional[Result1DExportRequest] = None):
 
         model = _build_model(host, runtime, target, context, request)
         if request.kind == "data":
-            _write_data(model, fmt, path)
+            if (request.shared_energy_csv and fmt == "csv" and model.source_curve_kind == "edc_curve"
+                    and model.page_kind == "curve_comparison_1d"
+                    and len(model.curves) > 1):
+                _write_shared_energy_csv(model, path)
+            else:
+                _write_data(model, fmt, path)
         else:
             _write_figure(target, model, fmt, path, request)
         return Result1DExportOutcome(
@@ -286,6 +296,21 @@ def _build_model(host, runtime, target, context, request):
 
 
 # ------------------------------------------------------------------ 落盘
+def _write_shared_energy_csv(model, path):
+    """One intensity column per box, without interpolation or display flipping."""
+    curves = model.curves
+    energy = curves[0].x_raw
+    if not model.exportable_data or not all(np.array_equal(c.x_raw, energy) for c in curves):
+        raise _ExportFailure(UNSUPPORTED_FORMAT, "多条 EDC 的能量轴不一致。")
+    header = ["E"] + [f"intensity_{i+1}" for i in range(len(curves))]
+    dest = Path(path)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+        candidate = Path(folder) / "edc.csv"
+        np.savetxt(candidate, np.column_stack([energy, *(c.y_raw for c in curves)]),
+                   delimiter=",", header=",".join(header), comments="")
+        os.replace(candidate, dest)
+
+
 def _write_data(model, fmt, path) -> None:
     if not model.exportable_data:
         raise _ExportFailure(EXPORT_NOT_ALLOWED, "该页面不允许导出叠加曲线数据。")

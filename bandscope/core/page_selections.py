@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Tuple
 
@@ -35,6 +36,23 @@ class PageSelections:
     def __init__(self) -> None:
         self._entries: Dict[Any, Dict[int, SelectionBoxEntry]] = {}
         self._active_ids: Dict[Any, int] = {}
+        self._sequence = 0
+        self._last_addition = {}
+
+    def copy_page(self, source, destination):
+        """复制到新页面，保留中间有空缺的编号和当前活动框。"""
+        if destination is None or destination in self._entries:
+            raise ValueError("Expected a new page")
+        if self._entries.get(source):
+            self._entries[destination] = deepcopy(self._entries[source])
+            if source in self._active_ids:
+                self._active_ids[destination] = self._active_ids[source]
+            self._sequence += 1
+            self._last_addition[destination] = self._sequence
+
+    def creation_revision(self, page_id) -> int:
+        """Distinguish a redrawn box even if its number and bounds were reused."""
+        return self._last_addition.get(page_id, 0)
 
     # ------------------------------------------------------------------ 读取
     def page_ids(self) -> Tuple[Any, ...]:
@@ -84,6 +102,8 @@ class PageSelections:
         entries[selection_id] = SelectionBoxEntry(
             selection_id, str(name or "").strip(), selection
         )
+        self._sequence += 1
+        self._last_addition[page_id] = self._sequence
         self._active_ids[page_id] = selection_id
         return selection_id
 
@@ -150,8 +170,10 @@ class PageSelections:
             return
         self._entries.pop(page_id, None)
         self._active_ids.pop(page_id, None)
+        self._last_addition.pop(page_id, None)
 
     def clear(self) -> None:
         """清掉全部页面的盒框与活动编号。"""
         self._entries.clear()
         self._active_ids.clear()
+        self._last_addition.clear()

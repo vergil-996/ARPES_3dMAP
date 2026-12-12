@@ -51,6 +51,7 @@ from bandscope.extensions.api import (
     AnalysisUnavailable,
     EnergyAxisSpec,
     PluginContext,
+    PluginError,
     PluginHostV2,
     PluginHostV3,
     PluginHostV5,
@@ -531,6 +532,9 @@ class _InstanceSlot:
     sealed: bool = False
 
 
+_UNLOAD = object()
+
+
 @dataclass
 class InstanceReplacement:
     """一次实例替换的进度（宿主内部入口 :meth:`PluginSession.replace_instance` 的返回值）。"""
@@ -584,6 +588,8 @@ class PluginSession:
         self._retired: Dict[str, _InstanceSlot] = {}
         #: 等待旧任务退出的替换（按插件 ID）。
         self._replacements: Dict[str, InstanceReplacement] = {}
+        self._unloading = set()
+        self._closing = False
         self._replace_timer: Optional[QTimer] = None
         #: task_id -> 提交它的实例标识。
         self._task_owners: Dict[str, str] = {}
@@ -617,20 +623,35 @@ class PluginSession:
 
     def shutdown(self) -> None:
         """实例释放只由 PluginManager 的统一入口执行，恰好一次。"""
+        if self._closing:
+            return
+        self._closing = True
         self._stop_replace_timer()
         self._replacements.clear()
+        self._unloading.clear()
+        for slot in self._slots.values():
+            slot.sealed = True
         self.cancel_all_overlays()
         self._cards.clear()
         self._analysis_cards.clear()
         self._settings_panels.clear()
         self._snapshots.clear()
         self._analysis_runner.shutdown()
+        self._finish_shutdown()
+
+    def _finish_shutdown(self):
+        # 有界等待超时后仍在运行的工作函数可能还会相对导入。等它真正退出后
+        # 再在 GUI 线程释放实例及模块，绝不在工作线程拆 Qt 面板。
+        if any(self._analysis_runner.owner_active(slot.token) for slot in self._slots.values()):
+            QTimer.singleShot(100, self._finish_shutdown)
+            return
         # 仍在退出的旧实例：先摘下记录再释放，仍然恰好一次。
         for plugin_id, slot in list(self._retired.items()):
             self.manager.retire_instance(plugin_id, slot.instance)
             self.manager.release_retired(slot.instance)
         self._retired.clear()
         self._slots.clear()
+        self._hosts.clear()
         self._task_owners.clear()
         self._card_tokens.clear()
         self._settings_panel_tokens.clear()
@@ -692,7 +713,7 @@ class PluginSession:
         """``(状态, 可展示的原因)``：running / replacing / exiting / not_running。"""
         key = str(plugin_id or "")
         if key in self._replacements:
-            return "replacing", "插件正在替换实例。"
+            return "replacing", "正在等待分析任务退出，随后卸载。" if key in self._unloading else "插件正在替换实例。"
         if key in self._retired:
             return "exiting", "插件仍在退出：上一个分析任务还没有结束。"
         record = self.manager.record(key)
@@ -1648,6 +1669,41 @@ class PluginSession:
     # ------------------------------------------------------------------
     # 实例替换（宿主内部入口）
     # ------------------------------------------------------------------
+    def load_sandbox_plugin(self, directory, *, confirm=None):
+        """首次试载。面板失败仍保留记录，允许用户修复目录后重试。"""
+        if self._closing:
+            raise PluginError("插件会话已关闭。")
+        record = self.manager.load_sandbox(directory, confirm=confirm)
+        result = InstanceReplacement(record.plugin_id)
+        self._activate_instance(result, record)
+        self.request_refresh(immediate=True)
+        return result
+
+    def _sandbox_target(self, plugin_id):
+        if self._closing:
+            raise PluginError("插件会话已关闭。")
+        record = self.manager.sandbox_record(plugin_id)
+        if record.plugin_id in self._replacements or record.plugin_id in self._retired:
+            raise PluginError("上一个实例仍在退出，请等任务结束后再操作。")
+        return record
+
+    def reload_plugin(self, plugin_id, *, confirm=None, timeout_ms=INSTANCE_REPLACE_TIMEOUT_MS):
+        record = self._sandbox_target(plugin_id)
+        revision = self.manager.prepare_sandbox(
+            record.source_dir, confirm=confirm, replacing=record.plugin_id)
+        return self.replace_instance(record.plugin_id, lambda: self.manager.sandbox_candidate(revision),
+                                     timeout_ms=timeout_ms)
+
+    def unload_plugin(self, plugin_id, *, timeout_ms=INSTANCE_REPLACE_TIMEOUT_MS):
+        record = self._sandbox_target(plugin_id)
+        return self.replace_instance(record.plugin_id, _UNLOAD, timeout_ms=timeout_ms)
+
+    def _remove_development_record(self, key):
+        self._unloading.discard(key)
+        self._failed.pop(key, None)
+        self.manager.unload(key)
+        self.request_refresh(immediate=True)
+
     def replace_instance(self, plugin_id, candidate, *, timeout_ms=INSTANCE_REPLACE_TIMEOUT_MS) -> InstanceReplacement:
         """用同 ID 的候选实例接替旧实例；返回这次替换的进度。
 
@@ -1667,7 +1723,10 @@ class PluginSession:
                 key, state="rejected",
                 message=f"插件「{key}」正在替换实例，请等这次替换结束后再试。",
             )
-        if candidate is None or not (
+        if candidate is _UNLOAD:
+            self.manager.sandbox_record(key)
+            self._unloading.add(key)
+        elif candidate is None or not (
             callable(candidate) or callable(getattr(candidate, "create_panel", None))
         ):
             return InstanceReplacement(
@@ -1715,14 +1774,23 @@ class PluginSession:
                         f"插件「{key}」仍在退出：上一个分析任务没有结束，暂不替换；"
                         "等它结束后可以重试。"
                     )
+                    if key in self._unloading:
+                        replacement.message = f"插件「{key}」卸载等待超时，任务结束后将自动清理。"
                     self._failed[key] = replacement.message
                     self.notify(replacement.message, level="warning")
             elif not active:
                 # 没有等待中的替换：任务已退出，按所有者收尾并释放旧实例。
                 self._retired.pop(key, None)
                 self._teardown_instance(key, slot)
+                if key in self._unloading:
+                    self._remove_development_record(key)
+                    continue
                 self._failed.pop(key, None)
-                self.manager.mark_not_running(key, "上一个实例已退出并释放，等待重新挂载。")
+                record = self.manager.record(key)
+                reason = getattr(record, "load_error", "") or "上一个实例已退出并释放，等待重新挂载。"
+                self.manager.mark_not_running(key, reason)
+                if getattr(record, "origin", "") == "sandbox":
+                    self.request_refresh(immediate=True)
         if not self._retired and not self._replacements:
             self._stop_replace_timer()
 
@@ -1754,6 +1822,10 @@ class PluginSession:
             replacement.state = "failed"
             replacement.message = f"插件「{key}」没有登记记录。"
             return
+        if replacement.candidate is _UNLOAD:
+            self._remove_development_record(key)
+            replacement.state = "completed"
+            return
         try:
             instance = self._build_candidate(replacement.candidate)
         except Exception as exc:
@@ -1772,24 +1844,45 @@ class PluginSession:
             replacement.state = "failed"
             replacement.message = self._failed.get(key, "")
             return
+        self._activate_instance(replacement, record)
+        if record.origin == "sandbox":
+            self.request_refresh(immediate=True)
+
+    def _activate_instance(self, replacement, record):
+        key = record.plugin_id
+        instance = record.instance
         new_slot = _InstanceSlot(key, uuid.uuid4().hex, instance)
         self._slots[key] = new_slot
         self._hosts[key] = _HostBridge(self, key, new_slot.token)
         self._failed.pop(key, None)
+        self._derived.invalidate_plugin(key)
         page_render = self._page_render if self._page_render is not None else self._analysis_page()
-        message = self._mount_record(record, page_render, analysis_visible=self._analysis_cards_visible)
+        message = ""
+        if not self._derived.is_derived_plugin(record):
+            message = self._mount_record(record, page_render, analysis_visible=self._analysis_cards_visible)
+        if not message:
+            try:
+                instance.on_context_changed(self._context)
+            except Exception as exc:
+                message = f"上下文交接失败：{type(exc).__name__}: {exc}"
+                if record.origin != "sandbox":
+                    self._failed[key] = message
+                    message = ""
         if message:
             # 挂载中途失败：回收新实例已创建的资源，本会话记为未运行并保留原因。
-            self._teardown_instance(key, new_slot)
-            self.manager.mark_not_running(key, f"本会话未运行：{message}")
+            new_slot.sealed = True
+            self._analysis_runner.cancel_owner(key, new_slot.token)
+            if self._analysis_runner.owner_active(new_slot.token):
+                record.load_error = message
+                self._retired[key] = new_slot
+                self._start_replace_timer()
+            else:
+                self._teardown_instance(key, new_slot)
+                self.manager.mark_not_running(key, f"本会话未运行：{message}")
             self._failed[key] = message
             replacement.state = "failed"
             replacement.message = message
             return
-        try:
-            instance.on_context_changed(self._context)
-        except Exception as exc:
-            self._failed[key] = f"上下文交接失败：{type(exc).__name__}: {exc}"
         replacement.state = "completed"
         replacement.new_token = new_slot.token
 
@@ -1815,6 +1908,9 @@ class PluginSession:
                 continue
             self.manager.retire_instance(key, leftover)
             self.manager.release_retired(leftover)
+        if getattr(record, "origin", "") == "sandbox":
+            self.manager.clear_sandbox_modules(key)
+            self.request_refresh(immediate=True)
         self.manager.mark_not_running(key, f"本会话未运行：{message}")
         self._failed[key] = message
 
@@ -1851,6 +1947,11 @@ class PluginSession:
             self._finish_volume_migration(completed=False)
         # 派生动作与派生页缓存失效；已生成的分析结果页保留。
         self._derived.invalidate_plugin(key)
+        # 保留任务所有者标记，直到晚到信号被过滤；立即释放大数组和参数。
+        for task_id, owner in self._task_owners.items():
+            if owner == token:
+                self._snapshots.pop(task_id, None)
+                self._recipe_submissions.pop(task_id, None)
         # 句柄与归属。
         bridge = self._hosts.get(key)
         if bridge is not None and bridge.instance_token == token:
@@ -1860,6 +1961,8 @@ class PluginSession:
         # 记录与释放：恰好一次。
         self.manager.retire_instance(key, instance)
         self.manager.release_retired(instance)
+        if getattr(self.manager.record(key), "origin", "") == "sandbox":
+            self.manager.clear_sandbox_modules(key)
 
     # ------------------------------------------------------------------
     # 能力 6：体数据入场叠加层（API 5）

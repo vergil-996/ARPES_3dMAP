@@ -187,10 +187,10 @@ def main() -> int:
         window.open_plugin_manager() is plugin_panel and window.settings_dialog is settings,
     )
     check(
-        "插件管理包含已安装与官方插件两个页签",
-        plugin_panel.tabs.count() == 2
+        "插件管理包含已安装、官方插件与开发中三个页签",
+        plugin_panel.tabs.count() == 3
         and [plugin_panel.tabs.tabText(i) for i in range(plugin_panel.tabs.count())]
-        == ["已安装", "官方插件"],
+        == ["已安装", "官方插件", "开发中"],
     )
     check(
         "已安装列表末尾提供设置入口列",

@@ -112,6 +112,8 @@ def evaluate_upgrade(
     apis = tuple(target_apis) if target_apis is not None else None
 
     for record in manager.plugins():
+        if getattr(record, "origin", "installed") != "installed":
+            continue
         if record.pending_removal or not record.enabled:
             # 用户已经决定不用它，不参与升级影响评估。
             continue

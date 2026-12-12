@@ -35,6 +35,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from bandscope.extensions.sandbox_panel import SandboxPanel
 from bandscope.ui.file_dialogs import RememberingFileDialog as QFileDialog
 import bandscope.ui.theme as theme
 from bandscope.extensions.catalog import (
@@ -241,10 +242,14 @@ class PluginManagerPanel(QWidget):
         )
         self.tabs.addTab(self._build_installed_tab(), "已安装")
         self._catalog_tab_index = self.tabs.addTab(self._build_catalog_tab(), "官方插件")
+        self.sandbox_tab = SandboxPanel(self)
+        self.tabs.addTab(self.sandbox_tab, "开发中")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
-        buttons = QGridLayout()
+        self.installed_buttons = QWidget()
+        buttons = QGridLayout(self.installed_buttons)
+        buttons.setContentsMargins(0, 0, 0, 0)
         buttons.setHorizontalSpacing(8)
         buttons.setVerticalSpacing(8)
         self.btn_install = self._button("安装插件…", "secondary", self.on_install)
@@ -262,7 +267,7 @@ class PluginManagerPanel(QWidget):
             self.btn_relaunch,
         )):
             buttons.addWidget(button, index // 3, index % 3)
-        layout.addLayout(buttons)
+        layout.addWidget(self.installed_buttons)
 
     def _close_window(self):
         self.window().close()
@@ -415,7 +420,7 @@ class PluginManagerPanel(QWidget):
             kind, reason = lifecycle(str(record.plugin_id))
             if kind in ("replacing", "exiting"):
                 return (True, False, reason)
-        if self.manager.registry_error:
+        if self.manager.registry_error and getattr(record, "origin", "") != "sandbox":
             return (True, False, "插件登记表异常，当前只读。")
         if record.unconfirmed_reason:
             return (True, False, f"条目无法确认（只读）：{record.unconfirmed_reason}")
@@ -524,7 +529,8 @@ class PluginManagerPanel(QWidget):
     # ------------------------------------------------------------------ 数据
     def refresh(self, *, select=None):
         previous = self._selected_plugin_id()
-        records = self.manager.plugins()
+        records = [r for r in self.manager.plugins() if getattr(r, "origin", "installed") == "installed"]
+        self.sandbox_tab.refresh()
         self.table.blockSignals(True)
         self._clear_settings_buttons()
         self.table.setRowCount(len(records))
@@ -689,6 +695,9 @@ class PluginManagerPanel(QWidget):
             return
 
         existing = self.manager.record(manifest.plugin_id)
+        if getattr(existing, "origin", "") == "sandbox":
+            self._report("插件 ID 冲突", "请先在「开发中」卸载同 ID 的开发插件。")
+            return
         if existing is not None and existing.pending_removal:
             if not self._confirm_cancel_uninstall(manifest):
                 return
@@ -897,6 +906,9 @@ class PluginManagerPanel(QWidget):
 
     def _on_tab_changed(self, index):
         """打开官方页时后台取一次目录。"""
+        development = self.tabs.widget(index) is self.sandbox_tab
+        self.installed_buttons.setVisible(not development)
+        self.location_label.setVisible(not development)
         if index != self._catalog_tab_index or self._catalog_requested:
             return
         self._catalog_requested = True
@@ -958,14 +970,16 @@ class PluginManagerPanel(QWidget):
             self.btn_catalog_refresh.setEnabled(True)
 
     def _installed_record(self, plugin_id):
-        return self.manager.record(plugin_id)
+        record = self.manager.record(plugin_id)
+        return record if getattr(record, "origin", "installed") == "installed" else None
 
     def _render_catalog(self):
         """按目录与已安装状态重画官方页表格与说明。"""
         catalog = self._catalog
         rows = []
         if catalog is not None:
-            installed = {record.plugin_id: record for record in self.manager.plugins()}
+            installed = {record.plugin_id: record for record in self.manager.plugins()
+                         if getattr(record, "origin", "installed") == "installed"}
             plugin_ids = sorted({entry.plugin_id for entry in catalog.entries} | set(installed))
             for plugin_id in plugin_ids:
                 record = installed.get(plugin_id)
@@ -1090,6 +1104,9 @@ class PluginManagerPanel(QWidget):
         plugin_id, match, record = row
         entry = match.entry
         if entry is None or not match.can_install:
+            return
+        if getattr(self.manager.record(plugin_id), "origin", "") == "sandbox":
+            self._report("插件 ID 冲突", "请先在「开发中」卸载同 ID 的开发插件。")
             return
         if not self._confirm_catalog_install(entry, record):
             return

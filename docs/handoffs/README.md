@@ -8,6 +8,7 @@
 
 | 事项与适用范围 | 需要继续确认的内容 | 状态主记录 |
 | --- | --- | --- |
+| Agent 阶段 4 · 可信源码插件热加载 | 开发页签人工视觉复核与发行环境验收 | [插件沙箱通道与会话内热加载](../plans/plugin-sandbox-hot-reload.md) |
 | 裁剪工具与框选工具解耦（v1.26.1 已发布 GitHub 与 MatElab，2026-12-11） | 维护者人工视觉复核（标号可读性、浮窗观感、鼠标手感）、150% 分数 DPI、冻结包与安装器验收；四个被 `MAX_VIEWS = 6` 挡住的实窗脚本可在建页前关一个非活动视图后跑完 | [裁剪与框选解耦](../plans/crop-and-selection-decoupling.md) |
 | MatElab 承载官方插件目录（v1.26.1 已发布 GitHub 与 MatElab，2026-12-11） | 真实窗口：切换更新源后官方插件页重取、MatElab 源下安装与重启生效；`--attach-plugins` 对既有记录追加模块未实测；冻结包与安装器验收 | [MatElab 插件目录](../plans/matelab-plugin-catalog.md) |
 | 能量两点定标、独立 K0／E0 零点与定标窗口统一（原功能 v1.23.0 已发布；独立零点与「仅应用零点」已随 v1.24.0 发布 GitHub 与 MatElab） | 新零点的 WSe₂ 真实数据与维护者视觉／手感复核；仅应用零点的 NPZ／MAT 实窗保存回读；冻结包与安装器验收 | [能量与动量定标](energy-calibration-2026-11-26.md) |

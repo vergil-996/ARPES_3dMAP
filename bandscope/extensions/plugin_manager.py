@@ -11,8 +11,8 @@
 - 安装根固定在 ``%LOCALAPPDATA%\\BandScope\\extensions``，与主程序安装目录分开。
   主程序升级会清理 ``{app}\\_internal``，扩展不能放在那里，也不能随 dist 混入
   基础包。
-- 运行时只从该根目录下**明确安装并启用**的扩展加载；源码树不会被当成已安装
-  插件，扩展目录也不会被加进 ``sys.path``。
+- 启动时只加载该根目录下明确安装并启用的扩展。用户确认后的开发插件从临时
+  副本加载，不写登记表，也不把扩展目录加进 ``sys.path``。
 - **期望配置与当前会话分离**：安装、启用/停用和卸载请求只改登记表里下次启动
   的期望配置；当前会话已加载的实例在退出前保持不变，由统一入口恰好释放一次。
 """
@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import types
 import uuid
 import zipfile
@@ -32,6 +33,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from bandscope.app_metadata import APP_VERSION
+from bandscope.extensions.sandbox import SourceRevision, TrustDeclined, read_revision
 from bandscope.extensions.api import (
     Plugin,
     PluginCompatibilityError,
@@ -305,6 +307,7 @@ def install_package(
     app_version: str = APP_VERSION,
     root: Optional[Path] = None,
     source: Optional[InstallSource] = None,
+    reserved_ids=(),
 ) -> InstallOutcome:
     """校验并安装一个扩展包；返回安装结果。安装后需要重启才生效。
 
@@ -318,9 +321,6 @@ def install_package(
     request = source or InstallSource()
     package_path = Path(path)
     store = PluginStore(Path(root) if root is not None else extension_root())
-    schema_error = store.ensure_schema()
-    if schema_error:
-        raise PluginError(schema_error)
     package_sha256 = _sha256_file(package_path)
     if request.expected_sha256 and package_sha256 != request.expected_sha256.strip().lower():
         raise PluginError(
@@ -331,6 +331,11 @@ def install_package(
     with _open_archive(package_path) as archive:
         members = _validated_members(archive)
         manifest, prefix = _read_manifest(archive, members)
+        if manifest.plugin_id in reserved_ids:
+            raise PluginError(f"请先卸载同 ID 的开发插件「{manifest.plugin_id}」。")
+        schema_error = store.ensure_schema()
+        if schema_error:
+            raise PluginError(schema_error)
         if request.expected_id and manifest.plugin_id != request.expected_id:
             raise PluginError(
                 f"插件包内的 id 是 {manifest.plugin_id}，与来源声明的 "
@@ -489,9 +494,9 @@ def _load_package_module(module_name: str, package_dir: Path, entry_module: str)
     return module
 
 
-def instantiate_plugin(manifest: PluginManifest, package_dir: Path) -> Plugin:
+def instantiate_plugin(manifest: PluginManifest, package_dir: Path, *, module_name=None) -> Plugin:
     """按清单加载并实例化插件；调用方负责先做兼容性检查。"""
-    module_name = f"_bandscope_plugin_{manifest.plugin_id}"
+    module_name = module_name or f"_bandscope_plugin_{manifest.plugin_id}"
     module = _load_package_module(module_name, package_dir, manifest.entry_module)
     factory = getattr(module, manifest.entry_object, None)
     if factory is None:
@@ -506,10 +511,10 @@ def instantiate_plugin(manifest: PluginManifest, package_dir: Path) -> Plugin:
     return instance
 
 
-def forget_plugin_modules(plugin_id: str) -> None:
+def forget_plugin_modules(plugin_id: str, *, module_name=None) -> None:
     """卸载后清掉本插件留下的模块，避免下次安装复用到旧代码。"""
-    prefix = f"_bandscope_plugin_{plugin_id}"
-    for name in [key for key in sys.modules if key == prefix or key.startswith(prefix + ".")]:
+    prefix = module_name or f"_bandscope_plugin_{plugin_id}"
+    for name in [key for key in tuple(sys.modules) if key == prefix or key.startswith(prefix + ".")]:
         sys.modules.pop(name, None)
 
 
@@ -539,6 +544,8 @@ class PluginManager:
         self._notes: List[str] = []
         self._lease = None
         self._shutdown_done = False
+        self._sandbox_session = uuid.uuid4().hex
+        self._sandbox_modules = {}
 
     # -- 生命周期 -------------------------------------------------------
     def startup(self) -> None:
@@ -592,7 +599,7 @@ class PluginManager:
 
     def scan(self) -> Dict[str, PluginRecord]:
         """按登记表建立会话记录并加载期望运行的插件。"""
-        self.records = {}
+        self.records = {k: r for k, r in self.records.items() if r.origin == "sandbox"}
         if self.registry_error:
             return dict(self.records)
         state = self.store.read_state()
@@ -600,6 +607,9 @@ class PluginManager:
             self.registry_error = state.error
             return dict(self.records)
         for plugin_id, entry in sorted(state.entries.items()):
+            if plugin_id in self.records:
+                self._notes.append(f"开发插件「{plugin_id}」与登记表冲突，请卸载开发插件后重启。")
+                continue
             record = self._record_from_entry(entry)
             self.records[plugin_id] = record
             if not entry.valid:
@@ -696,7 +706,7 @@ class PluginManager:
     def mark_healthy(self, plugin_id: str) -> None:
         """实例化与面板初始化全部成功后调用，更新成功/回退历史。"""
         record = self.records.get(plugin_id)
-        if record is None or not record.running or record.instance is None:
+        if record is None or record.origin == "sandbox" or not record.running or record.instance is None:
             return
         outcome = self.store.mark_healthy(
             record.plugin_id,
@@ -716,7 +726,7 @@ class PluginManager:
     def report_init_failure(self, record: PluginRecord, message: str) -> None:
         """面板创建或挂载失败：记录失败候选并立即释放实例。"""
         record.load_error = message
-        if record.running:
+        if record.running and record.origin == "installed":
             self.store.record_failed(
                 record.plugin_id,
                 version=record.running_version,
@@ -731,6 +741,8 @@ class PluginManager:
                 "message": message,
             }
         self._release_record(record)
+        if record.origin == "sandbox":
+            self.clear_sandbox_modules(record.plugin_id)
 
     def shutdown(self) -> None:
         """统一释放入口：每个实例的 ``release()`` 恰好调用一次。"""
@@ -742,6 +754,8 @@ class PluginManager:
         for instance in list(self._retired):
             self._release_instance(instance)
         self._retired = []
+        for key in tuple(self._sandbox_modules):
+            self.clear_sandbox_modules(key)
         lease = self._lease
         self._lease = None
         if lease is not None:
@@ -817,16 +831,111 @@ class PluginManager:
         record.running = False
         record.load_error = str(reason or "")
 
+    # -- 可信源码。用户确认后复核修订；插件始终从私有快照导入。 ------------
+    def _require_installed_channel(self, key):
+        record = self.record(key)
+        if record is not None and record.origin == "sandbox":
+            raise PluginError(f"请先卸载同 ID 的开发插件「{key}」。")
+
+    def sandbox_record(self, plugin_id):
+        record = self.record(plugin_id)
+        if record is None or record.origin != "sandbox":
+            raise PluginError(f"「{plugin_id}」不是本窗口的开发插件。")
+        return record
+
+    def _read_source(self, directory):
+        revision, files = read_revision(directory, app_version=self.app_version,
+                                        max_files=MAX_ENTRY_COUNT, max_bytes=MAX_ARCHIVE_BYTES)
+        try:
+            check_package_dependencies(revision.directory)
+        except OSError as exc:
+            raise PluginError(f"无法检查插件依赖：{exc}") from exc
+        return revision, files
+
+    def prepare_sandbox(self, package_dir, *, confirm, replacing=None) -> SourceRevision:
+        if self._shutdown_done:
+            raise PluginError("插件会话已关闭。")
+        revision = self._read_source(package_dir)[0]
+        key = revision.manifest.plugin_id
+        record = self.record(key)
+        if replacing is None:
+            if record is not None:
+                raise PluginError(f"插件 ID「{key}」已被已安装或开发插件占用。")
+        elif key != replacing or self.sandbox_record(key).source_dir != str(revision.directory):
+            raise PluginError("重载必须使用原目录和相同的插件 ID。")
+        if not callable(confirm) or confirm(revision) is not True:
+            raise TrustDeclined("未确认信任此版本，未执行插件源码。")
+        if self._shutdown_done or self.record(key) is not record:
+            raise PluginError("确认期间插件记录已变化，请重试。")
+        if self._read_source(revision.directory)[0] != revision:
+            raise PluginError("确认期间源码已变化，请重新审阅并加载。")
+        return revision
+
+    def _instantiate_sandbox(self, revision):
+        current, files = self._read_source(revision.directory)
+        if current != revision or self._shutdown_done:
+            raise PluginError("源码修订或会话已变化，请重新确认。")
+        key = revision.manifest.plugin_id
+        if key in self._sandbox_modules:
+            raise PluginError("旧开发实例尚未释放。")
+        prefix = f"_bandscope_sandbox_{self._sandbox_session}_{key}_{uuid.uuid4().hex}"
+        try:
+            temp = tempfile.TemporaryDirectory(prefix="bandscope-dev-", ignore_cleanup_errors=True)
+            self._sandbox_modules[key] = (prefix, temp)
+            root = Path(temp.name)
+            for name, data in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            check_package_dependencies(root)
+            return instantiate_plugin(revision.manifest, root, module_name=prefix)
+        except (Exception, SystemExit) as exc:
+            self.clear_sandbox_modules(key)
+            raise PluginError(f"加载开发插件失败：{type(exc).__name__}: {exc}") from exc
+
+    def load_sandbox(self, package_dir, *, confirm=None) -> PluginRecord:
+        revision = self.prepare_sandbox(package_dir, confirm=confirm)
+        manifest = revision.manifest
+        instance = self._instantiate_sandbox(revision)
+        record = PluginRecord(
+            plugin_id=manifest.plugin_id, version=manifest.version, manifest=manifest,
+            origin="sandbox", source_dir=str(revision.directory), instance=instance,
+            running=True, running_version=manifest.version, started_digest=revision.digest,
+        )
+        self.records[record.plugin_id] = record
+        return record
+
+    def sandbox_candidate(self, revision):
+        record = self.sandbox_record(revision.manifest.plugin_id)
+        instance = self._instantiate_sandbox(revision)
+        record.version = revision.manifest.version
+        record.started_digest = revision.digest
+        return instance
+
+    def clear_sandbox_modules(self, key):
+        owned = self._sandbox_modules.pop(key, None)
+        if owned:
+            prefix, temp = owned
+            forget_plugin_modules(key, module_name=prefix)
+            temp.cleanup()
+
+    def unload(self, plugin_id):
+        record = self.sandbox_record(plugin_id)
+        self._release_record(record)
+        self.clear_sandbox_modules(record.plugin_id)
+        del self.records[record.plugin_id]
+
     # -- 期望配置操作（只改登记表，不动当前会话效果） ---------------------
     def install(self, path, *, source: Optional[InstallSource] = None) -> PluginManifest:
         """安装/更新扩展包；登记候选版本，当前会话实例不受影响。"""
-        outcome = install_package(
-            path, app_version=self.app_version, root=self.root, source=source
-        )
+        reserved = {key for key, rec in self.records.items() if rec.origin == "sandbox"}
+        outcome = install_package(path, app_version=self.app_version, root=self.root,
+                                  source=source, reserved_ids=reserved)
         self._sync_record_after_install(outcome)
         return outcome.manifest
 
     def _sync_record_after_install(self, outcome: InstallOutcome) -> None:
+        self._require_installed_channel(outcome.manifest.plugin_id)
         state = self.store.read_state()
         entry = state.entries.get(outcome.manifest.plugin_id)
         if entry is None or not entry.valid:
@@ -850,6 +959,7 @@ class PluginManager:
     def set_enabled(self, plugin_id: str, enabled: bool) -> None:
         """改写期望启用状态；当前会话已加载的实例不受影响。"""
         plugin_id = normalize_plugin_id(plugin_id)
+        self._require_installed_channel(plugin_id)
         self.store.set_desired_enabled(plugin_id, enabled)
         record = self.records.get(plugin_id)
         if record is None:
@@ -862,6 +972,7 @@ class PluginManager:
     def note_removal(self, plugin_id: str) -> None:
         """记录卸载请求；下次启动时删除，当前会话效果保持不变。"""
         plugin_id = normalize_plugin_id(plugin_id)
+        self._require_installed_channel(plugin_id)
         self.store.request_uninstall(plugin_id)
         record = self.records.get(plugin_id)
         if record is not None:
@@ -870,6 +981,7 @@ class PluginManager:
     def request_restore(self, plugin_id: str) -> None:
         """登记“恢复上一版本”；重启时复核兼容后再执行。"""
         plugin_id = normalize_plugin_id(plugin_id)
+        self._require_installed_channel(plugin_id)
         self.store.request_restore(plugin_id)
         record = self.records.get(plugin_id)
         if record is not None:
@@ -878,6 +990,7 @@ class PluginManager:
     def retry_load(self, plugin_id: str) -> None:
         """登记“重试加载”：清除失败候选，下次启动重新尝试。"""
         plugin_id = normalize_plugin_id(plugin_id)
+        self._require_installed_channel(plugin_id)
         self.store.retry_load(plugin_id)
         record = self.records.get(plugin_id)
         if record is not None:
@@ -903,7 +1016,7 @@ class PluginManager:
         停用、加载失败或内容缺失的记录没有会话内清单，但升级评估仍要知道它声明
         的兼容范围；这里直接从内容目录读 ``plugin.json``，读到什么算什么。
         """
-        if record is None:
+        if record is None or record.origin != "installed":
             return None
         if not record.path:
             return record.manifest

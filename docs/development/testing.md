@@ -12,11 +12,20 @@ py -3.12 -m venv .venv
 
 主程序位于 `bandscope/`，无需 `pip install -e .`。直接启动入口负责 Qt 初始化顺序；应用图标依据源码或冻结目录解析。
 
+## AI 助手与 MCP
+
+离线回归覆盖工具校验、三个权限级别、模型替身、保存与恢复 API 配置、双源 EDC、CSV / PDF 和真实 stdio 子进程。自动化测试和联调脚本使用凭据存储替身，不读写真实用户配置。外部 SDK 和 DeepSeek 联调是可选的手动验收，只发送合成数据摘要。详见[联调说明](agent.md)。
+
+```powershell
+python -m unittest tests.agent.test_clients tests.integration.test_agent_clients tests.integration.test_agent_operations tests.integration.test_agent_controls tests.core.test_page_selections tests.processing.test_edc_operation tests.integration.test_edc_analysis_operation tests.integration.test_result_1d_export_operations -v
+```
+
 ## 自动化回归
 
 ```powershell
 python -m unittest discover -s tests -t . -v
 python -m unittest discover -s tests/extensions -t . -v
+python -m unittest tests.extensions.test_plugin_sandbox tests.integration.test_plugin_sandbox_flow tests.integration.test_plugin_management_entry tests.integration.test_update_context_menu tests.ui.test_theme -v
 python -m unittest tests.core.test_axis_mapping -v
 python -m unittest tests.core.test_axis_assignment tests.ui.test_axis_assignment_dialog tests.integration.test_axis_assignment -v
 python -m unittest tests.processing.test_momentum_calibration tests.core.test_momentum_calibration tests.ui.test_momentum_calibration_dialog tests.exporting.test_calibrated_source tests.integration.test_momentum_calibration tests.integration.test_axis_assignment -v
@@ -73,6 +82,7 @@ python scripts/validation/verify_multi_source_workspaces.py
 python scripts/validation/verify_plugin_management.py
 python scripts/validation/verify_plugin_release_flow.py
 python scripts/validation/verify_plugin_instance_replacement.py
+python -m scripts.validation.verify_plugin_sandbox
 python scripts/validation/verify_integration_context_menu.py .local/data/WSe2_step.npz
 python scripts/validation/verify_derived_waterfall.py .local/data/<数据>.npz
 python scripts/validation/verify_path_slice.py .local/data/WSe2_step.npz
@@ -118,7 +128,9 @@ EDC 数值验收覆盖 3D 主页、E 轴积分的 kx–ky 页及 XZ／YZ 页：k
 
 `verify_integration_context_menu.py` 使用真实 `QMenu` 验证「视图右键 → 处理分析」，覆盖「能级态密度」「二阶导」两个内置动作与 EDC 插件动作、非法父页和深浅主题，并检查页面树入口与 `Ctrl+2` 已消失。每个菜单都断言不含 `builtin:edc_curve` 和 `builtin:slice_dos`；切片内强度积分另从框选次级工具按钮真实创建，核对活动选区、法向双端区间和逐帧数值，不能再用静态数据检查一个已经移除的菜单项。脚本在右键前激活目标父页，再操作 2D／3D 视图的真实菜单；真实桌面验收必须实际创建结果，核对父页、数值／冻结参数、创建后选中和插件面板，不能用直接调用 `_on_page_create_requested()` 的集成测试代替菜单与视觉验收。
 
-`verify_plugin_management.py` 用真实构建的插件包驱动「设置 → 应用管理 → 插件管理／更新设置」内嵌页，检查选中二级页直接显示、两个页签、条目末尾的设置入口列与原有操作、更新设置保存／取消／检查更新控件及滚动可达性，以及深浅主题和窄窗布局；截图对象为主设置窗口，不再按独立插件管理或更新设置窗口验收。另加 `--volume` 单独用默认 WSe₂ 验证真实三维标准／精细采样距离（均需要 OpenGL 与桌面环境）；`verify_plugin_release_flow.py` 不需要窗口，用临时测试密钥把「打包 → 签名 → 生成目录 → 验签 → 官方来源安装」整条链路跑一遍，不联网也不发布任何内容。`verify_plugin_instance_replacement.py` 在真实窗口里由宿主内部入口 `PluginSession.replace_instance` 替换单个插件实例：积分分析的旧结果页保留与晚到信号只清理自己的记录、不响应取消时的超时与重试、双视图迁移中替换后两端恢复与第二个插件继续可用，并核对替换不切页、不切焦、不写登记表。默认读取 `.local/data/WSe2_step.npz`，输出 `.local/outputs/plugin-instance-replacement/`；报告分项记录实际执行与未执行内容。冻结包链路另用 `scripts/validation/verify_frozen_plugin_flow.py <可执行文件>`；Blender 冻结验收覆盖导出、回读、显示编辑与原位更新，并检查五种 Matplotlib／DejaVu 字体资源随包可用、十种文本已打包且保持独立。`blender_dialog_acceptance.py --multi` 重复加载同一文件并跨两个数据源导出，同时检查统一薄层预设、默认开启的十种文本预设、材质与布局设置区移除及八块默认橙色薄板的实际产物。`blender_recipe_acceptance.py` 使用默认 WSe₂ 数据和真实 Blender 进程检查同源两页配套导出、显示覆写原位更新、独立配置加载、强制选源次数、逐页数值与导出草稿恢复；报告和截图输出到 `.local/outputs/blender-recipe-acceptance/`。`blender_project_roundtrip.py` 检查多视图只生成一组共享预设与文本、后续纯数据视图沿 +X 无重叠排列、关闭开关后的文本／字体／灯组缺席、目录搬移、Append 及原位更新后的文本保护。`blender_volume_lighting.py` 对比自发光与柔和受光，检查实际体积系数连接、三灯链接、开关灯、移动灯、多页、Append、手调后原位更新及 WSe₂ 128／256 采样图像和耗时。`blender_material_acceptance.py` 逐个重开并渲染八种薄板材质，另覆盖统一预设、混合材质、两种内部验收布局、数据漫透射采样与纯数据照明、透射滤色、多页独立灯光和 Append 后灯光链接；它和冻结包、人工视觉复核分开记录。`verify_derived_waterfall.py` 会把真实构建的 `edc_waterfall` 插件装进隔离扩展根，再用真实窗口验证视图右键的创建动作、冻结空间来源、逐页时间区间、采样复算、E 翻转前后屏幕/出版图/数值导出一致以及「插件设置」的两个操作。
+`python -m scripts.validation.verify_plugin_sandbox` 在隔离的原生窗口中使用体素蜂群和平带增强的临时副本，验证信任提示、重载期间的设置窗口与动画收尾、卡片替换、卸载及登记表不变。默认加载 `.local/data/WSe2_step.npz`，报告和截图写入 `.local/outputs/plugin-sandbox/`。脚本自动批准的范围限于本次创建的仓库示例副本。
+
+`verify_plugin_management.py` 用真实构建的插件包驱动「设置 → 应用管理 → 插件管理／更新设置」内嵌页，检查选中二级页直接显示、三个页签、条目末尾的设置入口列与原有操作、更新设置保存／取消／检查更新控件及滚动可达性，以及深浅主题和窄窗布局；截图对象为主设置窗口，不再按独立插件管理或更新设置窗口验收。另加 `--volume` 单独用默认 WSe₂ 验证真实三维标准／精细采样距离（均需要 OpenGL 与桌面环境）；`verify_plugin_release_flow.py` 不需要窗口，用临时测试密钥把「打包 → 签名 → 生成目录 → 验签 → 官方来源安装」整条链路跑一遍，不联网也不发布任何内容。`verify_plugin_instance_replacement.py` 在真实窗口里由宿主内部入口 `PluginSession.replace_instance` 替换单个插件实例：积分分析的旧结果页保留与晚到信号只清理自己的记录、不响应取消时的超时与重试、双视图迁移中替换后两端恢复与第二个插件继续可用，并核对替换不切页、不切焦、不写登记表。默认读取 `.local/data/WSe2_step.npz`，输出 `.local/outputs/plugin-instance-replacement/`；报告分项记录实际执行与未执行内容。冻结包链路另用 `scripts/validation/verify_frozen_plugin_flow.py <可执行文件>`；Blender 冻结验收覆盖导出、回读、显示编辑与原位更新，并检查五种 Matplotlib／DejaVu 字体资源随包可用、十种文本已打包且保持独立。`blender_dialog_acceptance.py --multi` 重复加载同一文件并跨两个数据源导出，同时检查统一薄层预设、默认开启的十种文本预设、材质与布局设置区移除及八块默认橙色薄板的实际产物。`blender_recipe_acceptance.py` 使用默认 WSe₂ 数据和真实 Blender 进程检查同源两页配套导出、显示覆写原位更新、独立配置加载、强制选源次数、逐页数值与导出草稿恢复；报告和截图输出到 `.local/outputs/blender-recipe-acceptance/`。`blender_project_roundtrip.py` 检查多视图只生成一组共享预设与文本、后续纯数据视图沿 +X 无重叠排列、关闭开关后的文本／字体／灯组缺席、目录搬移、Append 及原位更新后的文本保护。`blender_volume_lighting.py` 对比自发光与柔和受光，检查实际体积系数连接、三灯链接、开关灯、移动灯、多页、Append、手调后原位更新及 WSe₂ 128／256 采样图像和耗时。`blender_material_acceptance.py` 逐个重开并渲染八种薄板材质，另覆盖统一预设、混合材质、两种内部验收布局、数据漫透射采样与纯数据照明、透射滤色、多页独立灯光和 Append 后灯光链接；它和冻结包、人工视觉复核分开记录。`verify_derived_waterfall.py` 会把真实构建的 `edc_waterfall` 插件装进隔离扩展根，再用真实窗口验证视图右键的创建动作、冻结空间来源、逐页时间区间、采样复算、E 翻转前后屏幕/出版图/数值导出一致以及「插件设置」的两个操作。
 
 使用 `--output-dir <目录>` 指定输出。冒烟脚本另支持 `--size 1280x800`、`--hold`。数据探查和指定控件截图分别使用 `scripts/diagnostics/probe_frame_ranges.py` 与 `scripts/diagnostics/_verify_settled_grab.py`，同样传入 NPZ 路径。
 

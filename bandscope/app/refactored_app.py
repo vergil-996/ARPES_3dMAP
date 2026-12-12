@@ -886,6 +886,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.theme_switch.set_theme(theme.current_theme(), animate=False)
         self.theme_switch.theme_requested.connect(self._set_theme)
         row.addWidget(self.theme_switch)
+        self.btn_agent = _make_tb_btn("AI 助手", "quiet", 74)
+        self.btn_agent.setToolTip("分析助手和本机 MCP 连接")
+        self.btn_agent.clicked.connect(self.open_agent)
+        row.addWidget(self.btn_agent)
 
         self.btn_tb_shot = _make_tb_btn("截图样式", "secondary", 92)
         self.btn_tb_shot.setToolTip("选择截图样式并预览导出（仅影响截图，不改变左侧视图）")
@@ -4649,6 +4653,16 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._seed_control_state_for_spec(new_spec)
         self._publish_result_page(new_spec)
         return True
+
+    def open_agent(self):
+        from bandscope.ui.agent_dialog import AgentDialog
+
+        if self.__dict__.get("agent_dialog") is None:
+            self.agent_dialog = AgentDialog(self)
+        self.agent_dialog.refresh_sources()
+        self.agent_dialog.showNormal()
+        self.agent_dialog.raise_()
+        self.agent_dialog.activateWindow()
 
     def open_settings(self):
         if self.settings_dialog is None:
@@ -8896,7 +8910,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             trailing = copy.deepcopy(list(regions))
         return recovered, trailing
 
-    def _build_second_derivative_spec(self):
+    def _build_second_derivative_spec(self, *, derivative_axis=None):
         current_spec = self.left_workspace.current_spec()
         if current_spec is None:
             return None
@@ -8905,7 +8919,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             crop_slice_info, crop_tail = self._crop_regions_for_derivative(current_spec)
             slice_info = current_spec.params.get("home_slice_info", self.home_slice_info) or crop_slice_info
             if slice_info is None:
-                derivative_axis = self._ask_second_derivative_axis()
+                if derivative_axis is None:
+                    derivative_axis = self._ask_second_derivative_axis()
                 if derivative_axis is None:
                     return None
                 spec_params = {
@@ -10150,6 +10165,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             manager.unregister_page(page_id)
 
     def closeEvent(self, event):
+        if self.__dict__.get("agent_dialog") is not None:
+            self.agent_dialog.reject()
         settings_dialog = self.settings_dialog
         if settings_dialog is not None:
             self.settings_dialog = None
@@ -10176,7 +10193,16 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         if session is not None:
             # 让插件拿到 release()：卡片没卸下来、外部资源没关都会拖住进程退出。
             session.shutdown()
+        self.view_controller.shutdown()
         self._teardown_camera_view_bindings()
+        # 多视图包含已停靠的渲染面。在 Qt 销毁原生窗口前释放每个 VTK
+        # 上下文，避免退出时由析构函数对失效的窗口调用 wglMakeCurrent。
+        for surfaces in (*self._view_surfaces.values(), *self._surface_pool):
+            try:
+                surfaces.plotter.close()
+            except RuntimeError:
+                # 嵌入控件已被 Qt 回收。
+                continue
         super().closeEvent(event)
 
     def _bind_view_path_slice(self, surfaces):
@@ -10199,7 +10225,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def _teardown_camera_view_bindings(self):
         """窗口关闭时清掉「视角」新增的计时器与各渲染面上的 VTK 观察器。"""
         self._stop_camera_view_sync_timer()
-        for surfaces in list(self.__dict__.get("_view_surfaces", {}).values()):
+        for surfaces in (*self.__dict__.get("_view_surfaces", {}).values(),
+                         *self.__dict__.get("_surface_pool", ())):
             interactor = getattr(surfaces.plotter, "iren", None)
             if interactor is None:
                 continue

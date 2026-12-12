@@ -525,7 +525,7 @@ class PluginSettingsEntryTests(unittest.TestCase):
 
         self.assertEqual(
             [panel.tabs.tabText(index) for index in range(panel.tabs.count())],
-            ["已安装", "官方插件"],
+            ["已安装", "官方插件", "开发中"],
         )
         self.assertEqual(panel.table.columnCount(), 4)
         self.assertEqual(panel.table.horizontalHeaderItem(SETTINGS_COLUMN).text(), "设置")

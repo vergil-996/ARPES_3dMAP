@@ -10,7 +10,8 @@ import sys
 import weakref
 from pathlib import Path
 
-from PyQt5.QtCore import QMargins, QObject
+from PyQt5 import sip
+from PyQt5.QtCore import QMargins
 from PyQt5.QtGui import QColor, QFont, QPalette
 
 
@@ -824,9 +825,10 @@ def _retranslate_style(style):
 def apply_widget_theme(root):
     from PyQt5.QtWidgets import QPushButton, QWidget
 
-    widgets = [root, *root.findChildren(QObject)]
+    # 父控件换肤可能重建子控件，快照中的旧 Qt 对象此时已被销毁。
+    widgets = [root, *root.findChildren(QWidget)]
     for widget in widgets:
-        if not hasattr(widget, "setStyleSheet"):
+        if sip.isdeleted(widget):
             continue
         original_palette = widget.palette()
         palette = QPalette(original_palette)
@@ -849,6 +851,8 @@ def apply_widget_theme(root):
         apply_theme = getattr(widget, "apply_theme", None)
         if callable(apply_theme):
             apply_theme()
+            if sip.isdeleted(widget):
+                continue
         icon_name = widget.property("fluentIconName") if hasattr(widget, "property") else None
         if icon_name and hasattr(widget, "setIcon"):
             widget.setIcon(fluent_icon(
@@ -876,6 +880,8 @@ def set_theme(name, *, notify=True):
         if app is not None:
             top_level = set(app.topLevelWidgets())
             for widget in top_level:
+                if sip.isdeleted(widget):
+                    continue
                 ancestor = widget.parentWidget()
                 nested = False
                 while ancestor is not None:

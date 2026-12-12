@@ -1,42 +1,45 @@
 # 插件沙箱通道与会话内热加载（阶段 0）
 
-- 日期：2026-12-07
-- 状态：设计完成，待实施；未改代码、未跑测试、未做窗口验收。
+- 日期：2026-12-07 起草，2026-12-12 衔接方向 E 与 Agent 化计划。
+- 状态：2026-12-12 已在开发版实现可信目录手动加载、重载与卸载。真实窗口验收通过，维护者视觉复核与正式发行环境验收待办。
 - 本文是该事项唯一状态主记录。
-- 上游：2026-12-07 的 Agent 化可行性评估确定方向为「插件和模型调用的宿主 API」；阶段 0 是「创造模式」（模型生成插件 → 加载 → 验证 → 迭代）的前置能力。
+- 归属：[Agent 化计划](agent-roadmap.md)阶段 4。本文沿用“阶段 0”指完整插件开发的前置工作。[方向 E](plugin-instance-lifecycle.md)已实现单实例交接，本专项复用其生命周期。
 
 ## 目标
 
 让插件在**本次会话内**从源码目录加载、卸载、重载：不重启主程序、不写登记表、不改已安装通道的签名 / 摘要 / 回滚语义。沙箱插件与已安装插件走同一套清单解析、兼容判定与能力白名单，只是来源不同、生命周期由会话管理。
 
+这里的“沙箱”只表示会话内独立登记。导入源码会在 BandScope 进程执行 Python，界面须提示用户审阅并明确选择可信版本。模型生成的未信任草稿按 [Agent 设计](../architecture/agent-integration.md)处理，不得通过这个入口自动导入、测试或重载。
+
 ## 维护者决定
 
 - 2026-12-07：确认方向为「插件和模型调用的宿主 API」；先写阶段 0 计划文档，暂不实施。
+- 2026-12-12：维护者要求开始 Agent 阶段 4，并同意用体素蜂群插件验收。
 
 ## 负责范围与接口约定
 
 | 范围 | 归属 | 说明 |
 |---|---|---|
 | 记录来源字段 | `bandscope/extensions/api.py`（`PluginRecord`） | 新增 `origin`（`installed` / `sandbox`）与 `source_dir`（沙箱绝对路径）；不改 `api_version`、能力集合与 `Plugin` 抽象方法 |
-| 模块命名空间 | `bandscope/extensions/plugin_manager.py` | `instantiate_plugin` / `_load_package_module` / `forget_plugin_modules` 增加命名空间参数；已安装保持 `_bandscope_plugin_<id>`，沙箱用 `_bandscope_sandbox_<id>` |
-| 沙箱加载与卸载 | `bandscope/extensions/plugin_manager.py` | 新增 `load_sandbox(package_dir)`、`unload(plugin_id)`；沙箱记录不触发 `mark_healthy` / `report_init_failure` 的登记表写入 |
+| 模块命名空间 | `bandscope/extensions/plugin_manager.py` | 已安装保持 `_bandscope_plugin_<id>`，开发插件按窗口、插件和加载批次区分模块名 |
+| 沙箱加载与卸载 | `bandscope/extensions/plugin_manager.py` | 新增 `load_sandbox(package_dir, confirm=...)`、`unload(plugin_id)`；沙箱记录不触发 `mark_healthy` / `report_init_failure` 的登记表写入 |
 | 会话内卸载 / 重载 | `bandscope/extensions/plugin_host.py`（`PluginSession`） | 新增 `load_sandbox_plugin` / `unload_plugin` / `reload_plugin`；按插件 id 清理卡片、设置面板、宿主句柄、快照、派生缓存与运行期错误 |
-| 退役任务过滤 | `bandscope/extensions/plugin_host.py` | 卸载时记下该插件未结束任务的 `task_id`；晚到回调只清快照，不回调新实例、不建结果页 |
+| 退役任务过滤 | `bandscope/extensions/plugin_host.py`、`analysis_host.py` | 复用方向 E 的实例标识、按所有者取消和晚到信号过滤 |
 | 界面 | `bandscope/extensions/plugin_dialog.py` | 新增「开发中」页签：从文件夹加载、重载、卸载、来源目录与状态；已安装页签逻辑不改 |
-| 主窗口 | `bandscope/app/refactored_app.py` | 预期无需改动：会话已通过 `window.page_render` 挂卡片；若需要再补最小接入 |
+| 主窗口 | `bandscope/app/refactored_app.py` | 复用 `window.page_render` 挂卡片 |
 | 插件契约与文档 | `docs/development/plugins.md`、`docs/development/testing.md`、`docs/architecture/repository-map.md` | 沙箱一节、`release()` 契约、测试与验收命令 |
 | 测试 | `tests/extensions/`、`tests/integration/`、`tests/support/plugins.py` | 合成数据；目录型插件构造器放共享测试辅助 |
 | 打包 / CI | 无预期改动 | 沙箱从用户目录加载，不进基础包；spec 里的 `assert_no_extension_sources` 保持不变 |
 
-共享文件：按协作约定，主窗口、公开插件 API、依赖列表、打包配置与 CI 由集成任务统筹。本阶段会改 `api.py`（只加 `PluginRecord` 字段，不改协议）与 `plugin_dialog.py`，实施前先向集成任务交代接口需求。
+共享改动仅在记录、插件管理和换肤处接入。`sandbox.py` 负责目录修订，`sandbox_panel.py` 负责开发页签。`bandscope/ui/theme.py` 只遍历仍存活的 QWidget，避免重载后换肤访问旧布局或文本对象。主窗口无需新增热加载接口。
 
 ### 接口约定
 
 - 不新增 `api_version`、不新增能力、不改 `Plugin` 抽象方法、不改登记表 schema、不改默认值存储。
 - 沙箱加载仍执行：`PluginManifest.from_mapping` → `manifest.check_compatibility(app_version)` → 实例化；能力仍按 `capabilities` 收窄。
-- 沙箱不做内容摘要校验、不写登记表、不参与 `last_good` / `previous_good` / 失败候选、不受其他实例的会话租约影响。
-- id 冲突：沙箱 id 不得与任何已安装 id 相同（`PluginManager.records` 以 id 为键，`_sync_record_after_install` 会就地改记录）。冲突时拒绝并给出可展示原因。
-- 沙箱记录的 `path` 保持为空，`source_dir` 存绝对路径，避免 `installed_manifest()`（`plugin_manager.py:837`）与升级评估把沙箱目录当成安装内容。
+- 开发目录不走已安装包的摘要校验，不写登记表，不参与 `last_good` / `previous_good` / 失败候选，不受其他实例的会话租约影响。每次试载须对应用户选定的源码修订，内容改变后不能沿用旧确认。
+- id 冲突：同一窗口的开发记录与已安装记录不能占用同一 id。加载前检查现有记录，正式安装前也要检查活动开发记录，冲突时提示先卸载开发实例，避免 `_sync_record_after_install` 就地改写开发记录。登记表不可读时仅能核对本会话已知记录，恢复后先重新核对冲突。
+- 沙箱记录的 `path` 保持为空，`source_dir` 存绝对路径，避免 `installed_manifest()` 与升级评估把沙箱目录当成安装内容。
 - 沙箱实例的 `release()` 恰好调用一次，之后宿主不再持有引用。
 - 沙箱状态只在本次会话有效，重启即消失；「提升为已安装」仍走现有安装事务（打包 → 摘要 → 登记表 → 重启生效）。
 
@@ -44,35 +47,29 @@
 
 1. **记录与命名空间**（`api.py` / `plugin_manager.py`）
    - `PluginRecord` 增加 `origin: str = "installed"` 与 `source_dir: str = ""`。
-   - `instantiate_plugin(manifest, package_dir, *, namespace="plugin")`；模块名用 `f"_bandscope_{namespace}_{id}"`；`forget_plugin_modules(plugin_id, *, namespace="plugin")`。
-   - 沙箱加载同样禁止写字节码（`sys.dont_write_bytecode`），保持源码目录干净。
+   - `instantiate_plugin` 和 `forget_plugin_modules` 支持显式模块前缀，沿用 `_load_package_module` 的 `module_name` 参数。开发模块使用 `_bandscope_sandbox_<session>_<id>_<generation>`，只清理这一前缀及子模块。
+   - `read_revision` 读取并散列相对路径与内容，忽略字节码和版本库。`confirm(revision)` 必须显式同意，确认后和实际导入前复核。实例从私有临时副本加载，延迟导入不受源目录后续修改影响。
 
 2. **沙箱加载与卸载**（`plugin_manager.py`）
-   - `load_sandbox(package_dir)`：目录与 `plugin.json` 存在性检查 → 清单解析 → id 冲突检查 → 兼容判定 → 实例化 → 写入 `records[id]`（`origin="sandbox"`、`source_dir` 绝对路径、`running=True`、`running_version=manifest.version`）。
+   - `load_sandbox(package_dir, confirm=...)`：检查目录和 `plugin.json`、清单、id 冲突、兼容性及依赖副本。用户确认可信源码后才实例化并写入 `records[id]`（`origin="sandbox"`、`source_dir` 绝对路径、`running=True`、`running_version=manifest.version`）。
    - 失败一律转成 `PluginError`（消息可直接展示），不记录到登记表。
-   - `unload(plugin_id)`：`_release_record`（`:747`）+ `forget_plugin_modules`（`:509`，按记录的命名空间）+ 从 `records` 移除。
-   - `mark_healthy`（`:694`）与 `report_init_failure`（`:714`）对沙箱记录直接返回，失败原因只留在会话诊断里。
+   - `unload(plugin_id)`：宿主完成实例退役后清理模块并移除开发记录。不得再次释放已由 `release_retired` 释放的实例。
+   - `mark_healthy` 与 `report_init_failure` 对沙箱记录直接返回，失败原因只留在会话诊断里。
    - `load_sandbox` / `unload` 不依赖 `scan()` 与 `PluginStore`：登记表异常（`registry_error` 非空、`scan()` 返回空记录）时沙箱仍可用。
 
 3. **会话内卸载 / 重载**（`plugin_host.py`）
-   - `unload_plugin(plugin_id)` 的顺序：
-     1. 取消分析任务 `cancel_plugin`（`analysis_host.py:131`），把该插件未结束任务的 `task_id` 记入退役集合，并等任务真正结束（轮询 `busy_reason`，有界超时；不杀线程）。
-     2. 若当前入场 / 过渡属于该插件（`_IntroRun.plugin_id` / `_TransitionRun.plugin_id`）则取消并恢复体素。
-     3. 摘卡片：`window.page_render.remove_extension_card(plugin_id)`（`page_render_control.py:240`），清 `_cards` / `_analysis_cards`。
-     4. 释放设置面板 `PluginSession.release_settings_panel(plugin_id)`；调用方先关闭该插件的设置对话框。
-     5. 清 `_hosts[plugin_id]`、`_failed[plugin_id]` 与该插件任务的 `_snapshots` 条目。
-     6. 派生：清 `_actions_cache`；按 `spec.params[DERIVED_PLUGIN_KEY] == plugin_id`（`derived_host.py:46`）找派生页并逐页 `invalidate_page`，让新实例重算。已生成的分析结果页按现行约定保留、不重算。
-     7. `manager.unload(plugin_id)`。
-   - `reload_plugin(plugin_id)` = 卸载 + 重新加载（沙箱从 `source_dir`；已安装仍走摘要复核）+ 重新建面板并挂载 + `notify_context(current_context())` 让新实例拿到当前上下文。失败时沙箱记录标失败并提示，不写登记表。
-   - 挂载按插件粒度：把 `PluginSession.mount_cards` 与 `PluginSession.mount_analysis_cards` 里「建面板 + 挂卡片」抽成 `_mount_record(record)` 复用；沙箱记录不走 `mark_healthy` / `report_init_failure`。
-   - 退役任务：`PluginSession.on_analysis_succeeded` / `on_analysis_failed` / `on_analysis_cancelled` 遇到退役 `task_id` 只清快照与提交记录，不回调插件、不建页——`_notify_plugin_task` 现在按 id 取当前实例，旧任务的回调会打到新实例上。
+   - 首次加载复用 `PluginSession._mount_record`，按能力挂载面板并送入当前上下文。初始化错误只影响本次开发记录。
+   - 重载前检查同一目录的清单、id、兼容性、依赖与用户信任。预检失败时旧实例继续运行。确认后由 `replace_instance(plugin_id, candidate)` 接收新命名空间下的候选构造方法，`poll_replacements` 跟踪进度。不要先删除交接所需的会话记录。
+   - 卸载复用方向 E 的停止接收请求、`cancel_owner`、`owner_active` 与 `_teardown_instance` 逻辑，任务退出后只收尾、不创建候选。超时保持旧入口关闭，等待实际退出后再清理。卸载、重试和关窗不得重复调用 `release()`。
+   - 沿用按实例标识过滤旧回调、关闭设置窗口、移除面板、收尾入场／过渡／双视图迁移、清理派生缓存的规则。已生成的数值结果页保留。清模块要等该实例完全退出，候选构造失败也要清理本次导入的模块。
+   - 若旧实例已退役而新实例构造或挂载失败，显示“未运行”和失败原因，保留开发目录供修正后重试。已安装插件仍走原有流程。
 
 4. **界面**（`plugin_dialog.py`）
-   - 新增第三个页签「开发中」：按钮「从文件夹加载…」（目录选择，记住上次目录）、「重载」、「卸载」；列：名称 / 版本 / 状态 / 来源目录。状态文案独立于 `status_text()`（`:139`），例如「运行中（沙箱，仅本次会话）」「未加载：<原因>」。
+   - 新增第三个页签「开发中」，提供「从文件夹加载…」「重载」「卸载」按钮，记住上次目录。显示名称、版本、状态、来源目录和进程内执行提示。状态文案独立于 `status_text()`，例如「运行中（仅本次会话）」「未加载：<原因>」。
    - `manager.plugins()` 仍返回全部会话记录；已安装页签按 `origin == "installed"` 过滤，「开发中」页签只显示 `origin == "sandbox"`。
-   - 重载 / 卸载前关闭该插件的设置对话框（`_settings_dialogs.pop(id)` + `dialog.close()`，`:484-494` 的按插件版本）。
+   - 设置对话框复用宿主已有的实例归属登记与关闭逻辑。替换或退出期间禁用重复操作，显示等待、超时和可重试状态。
    - 登记表异常（只读模式）不阻止沙箱加载：沙箱不读写登记表，相关提示只出现在已安装页签。
-   - 其他 `manager.plugins()` 消费者不需要按来源过滤：`_plugin_effect_signature`（`refactored_app.py`）在 `instance is None` 时跳过、`export_state()` 有兜底；`_notify_plugin_load_issues`（同文件）只在启动时提示一次，那时还没有沙箱记录。
+   - 区分展示运行效果与修改安装状态的入口。运行效果按实例是否可用判断，安装、升级评估和来源验证只处理已安装记录。
 
 5. **文档**
    - `docs/development/plugins.md`：新增「沙箱（会话内）加载」一节（入口、生命周期、与已安装通道的区别、id 冲突规则）；插件契约补三条：`release()` 之后不再被调用；不得在模块外留全局状态、后台线程、`atexit`、连到宿主的信号；长任务必须响应 `CancelToken`，否则宿主拒绝重载。
@@ -84,30 +81,44 @@
 
 | 项目 | 标准 | 状态 |
 |---|---|---|
-| 沙箱加载（单元） | 合法目录可加载并 `ready`；清单缺字段、id 与已安装冲突、`api_version` 不在支持集合、能力不被支持、入口对象不是 `Plugin`、入口模块导入抛异常——各自给出可展示原因，且不影响其他插件 | 未执行 |
-| 不写登记表 | 加载 / 重载 / 卸载 / 失败后登记表文件字节不变，无 `last_good` / `failed` 变动 | 未执行 |
-| 登记表异常 | `registry_error` 非空（只读模式）时沙箱仍可加载 / 重载 / 卸载，且不触碰登记表 | 未执行 |
-| 模块隔离 | 沙箱与已安装同 id 不会共存；卸载后 `sys.modules` 无该命名空间残留；源码目录不产生 `__pycache__` | 未执行 |
-| 面板生命周期 | 加载后面板出现在对应页；重载后旧面板移除、新面板出现且只有一份；卸载后面板消失；设置对话框在重载前关闭 | 未执行 |
-| 任务与动画 | 有未结束分析任务时重载：任务被取消、旧回调不打到新实例、不建结果页；入场 / 过渡属于该插件时被取消并恢复体素 | 未执行 |
-| 派生页 | 重载后该插件的派生页按新实例重算；卸载后动作菜单不再出现该插件动作；已生成的分析结果页保留 | 未执行 |
-| 回归 | `tests/extensions`、`tests/plugins`、相关 `tests/integration` 与全量回归通过 | 未执行 |
-| 真实窗口验收 | `scripts/validation/verify_plugin_sandbox.py`（默认 `.local/data/WSe2_step.npz`）：加载 → 面板出现 → 改源码 → 重载 → 面板更新 → 卸载 → 面板消失，输出 `report.json` 与截图到 `.local/outputs/plugin-sandbox/` | 未执行 |
-| 人工视觉复核 | 维护者复核「开发中」页签在深浅主题与窄窗下的布局 | 未执行 |
+| 沙箱加载（单元） | 合法目录可加载并 `ready`；清单缺字段、id 与已安装冲突、`api_version` 不在支持集合、能力不被支持、入口对象不是 `Plugin`、入口模块导入抛异常——各自给出可展示原因，且不影响其他插件 | 通过 |
+| 试载授权与冲突 | 用户拒绝试载或源码修订已变化时不导入。先试载再安装同 id 时提示冲突，开发实例和正式登记表保持原样 | 通过 |
+| 失败与重试 | 预检失败保留旧实例，交接后挂载失败标记未运行。修复后可重新加载，旧模块和失败候选均无残留 | 通过 |
+| 不写登记表 | 加载 / 重载 / 卸载 / 失败后登记表文件字节不变，无 `last_good` / `failed` 变动 | 通过 |
+| 登记表异常 | `registry_error` 非空（只读模式）时沙箱仍可加载 / 重载 / 卸载，且不触碰登记表 | 通过 |
+| 模块隔离 | 沙箱与已安装同 id 不会共存；卸载后 `sys.modules` 无该命名空间残留；源码目录不产生 `__pycache__` | 通过 |
+| 面板生命周期 | 加载后面板出现在对应页；重载后旧面板移除、新面板出现且只有一份；卸载后面板消失；设置对话框在重载前关闭 | 通过 |
+| 任务与动画 | 仅取消目标实例任务，超时可重试。旧回调不能通知新实例或建页。入场、过渡和双视图迁移收尾后恢复各自画布 | 通过 |
+| 派生页 | 重载后该插件的派生页按新实例重算；卸载后动作菜单不再出现该插件动作；已生成的分析结果页保留 | 通过 |
+| 回归 | `tests/extensions`、`tests/plugins`、相关 `tests/integration` 与全量回归通过 | 定向通过，全量见下文 |
+| 真实窗口验收 | `scripts/validation/verify_plugin_sandbox.py`（默认 `.local/data/WSe2_step.npz`）：加载 → 面板出现 → 改源码 → 重载 → 面板更新 → 卸载 → 面板消失，输出 `report.json` 与截图到 `.local/outputs/plugin-sandbox/` | 通过 |
+| 人工视觉复核 | 维护者复核「开发中」页签在深浅主题与窄窗下的布局 | 待维护者复核 |
 
 ## 验证命令
 
 ```powershell
 python -m unittest tests.extensions.test_plugin_sandbox -v
 python -m unittest tests.integration.test_plugin_sandbox_flow -v
+python -m unittest tests.extensions.test_plugin_instance_replacement -v
 python -m unittest discover -s tests/extensions -t . -v
 python -m unittest discover -s tests/plugins -t . -v
 python -m unittest tests.integration.test_plugin_analysis_flow tests.integration.test_plugin_derived_flow tests.integration.test_plugin_management_entry tests.extensions.test_plugin_lifecycle tests.extensions.test_plugin_manager -v
 python -m unittest discover -s tests -t . -v
-python scripts/validation/verify_plugin_sandbox.py .local/data/WSe2_step.npz
+python -m unittest tests.integration.test_update_context_menu tests.ui.test_theme -v
+python -m scripts.validation.verify_plugin_sandbox
+python -m scripts.validation.verify_plugin_management
+python -m scripts.validation.verify_plugin_release_flow
+python -m scripts.validation.verify_frozen_plugin_flow .local/sandbox-dist/BandScope/BandScope.exe
 ```
 
-其中 `tests.extensions.test_plugin_sandbox`、`tests.integration.test_plugin_sandbox_flow` 与 `scripts/validation/verify_plugin_sandbox.py` 是本阶段要新建的，当前还不存在；其余命令现在即可运行。
+## 2026-12-12 验证记录
+
+- 扩展 548 项、插件 185 项通过。最终定向回归 65 项通过，覆盖拒绝授权、等待旧任务期间修订变化被拒绝、跨窗口隔离、重载前后的失败恢复、启动过程中提交任务后失败、卸载超时、数值结果保留、设置入口与主题。计数有重合。
+- 全量命令运行 3570 项，跳过 5 项，失败 15 项。其中 14 项与 `895b4bc` 的对照失败名完全一致。另 1 项 `test_navigation_and_global_preferences` 在测试进程启动时仍期待两个页签，更新为三个页签后定向复跑通过。换肤修复后另跑 `tests/ui` 686 项，8 项失败均在原有 14 项内。未再次从头运行全套。日志见 `.local/logs/sandbox-{full,latest,ui,extensions2,plugins}.log`。
+- Windows 原生窗口使用 WSe₂ 数据与体素蜂群、平带增强的临时副本。修复换肤后连续两次通过 26 项检查，包括默认拒绝、修改设置文字、入场与双视图迁移中重载、置空过渡中卸载、独立卡片替换、登记表不变。原插件未改。`verify_plugin_management` 原生窗口另通过 69 项。已检查浅色、深色窄窗、重载设置和双视图恢复截图。截图与报告在 `.local/outputs/plugin-sandbox/`，含 `03-dark-narrow.png`、`06-reloaded.png` 和 `report.json`。
+
+- 独立工作目录构建了 Windows CPU 开发包。已比对八个改动模块的包内字节码、名称和行号与当前源码的编译结果。用临时测试扩展在冻结进程里建立独立 `PluginSession`，加载体素蜂群副本、打开设置、修改副本、重载并验证新文字、卸载，均通过。该检查使用测试窗口替身，冻结包的真实交互尚待维护者复核。见 `.local/logs/sandbox-clean.log` 和 `.local/logs/sandbox-frozen-swarm.log`。
+- 已单独构建体素蜂群 `.bsplugin`，临时密钥下的签名、目录、安装和篡改拒绝检查通过。冻结包另通过正式安装通道的启动加载、更新、失败候选、恢复与卸载验证，见 `.local/logs/sandbox-clean-frozen.log`。未签发安装器或发布产物。
 
 ## 不做的事
 
@@ -120,17 +131,12 @@ python scripts/validation/verify_plugin_sandbox.py .local/data/WSe2_step.npz
 
 ## 风险与待确认
 
-- **并行改动与行号**：2026-12-07 写计划时，工作树上有另一任务的未提交改动，涉及 `bandscope/extensions/plugin_host.py`、`bandscope/extensions/volume_intro.py`、`bandscope/rendering/render_core.py`、`bandscope/app/refactored_app.py`、`bandscope/app/crop_integration.py`、`bandscope/core/crop_model.py` 与 `plugins/voxel_swarm_intro/`（体数据过渡的显示映射滑移，写计划时合计约 +466 行，之后仍在增加）。因此本文对 `plugin_host.py` 与 `refactored_app.py` 只引用方法名、不写行号；其余文件的行号按当时工作树记录，实施前需按方法名重新定位。本阶段不改 `volume_intro.py`、`render_core.py`、`crop_integration.py`、`crop_model.py` 与示例插件，但会改 `plugin_host.py`（并可能碰 `refactored_app.py`），实施前须与该任务及集成任务确认合并顺序。本计划的编写只新增本文件并改 `docs/plans/README.md`，没有触碰上述任何源码。
-- **等待任务结束**：宿主不杀线程（`analysis_host.py:11-12`）。不响应 `CancelToken` 的插件会让重载一直等，需要有界超时并拒绝重载；超时值待定，建议与 `AnalysisTaskRunner.shutdown` 的 `wait_ms`（2000）一致。
-- **插件自身的资源泄漏**：`sys.modules` 清理只能清模块；模块外注册的对象（线程、`atexit`、连到宿主的信号、VTK 观察者）宿主无法回收，只能靠契约、文档与验收脚本检查。
-- **Qt 对象生命周期**：卡片用 `deleteLater` 移除；旧面板若仍被插件模块引用，可能在事件循环里晚到访问，需要 `release()` 契约与「退役实例不再被宿主调用」共同保证。
-- **多窗口**：各窗口独立加载沙箱插件、互不影响（不写登记表）；同一目录被两个窗口同时加载是否允许，待确认（建议允许）。
-- **目录依赖检查**：已安装包用 `check_package_dependencies`（`plugin_manager.py:383`）拦宿主依赖副本；沙箱源码目录是否复用同一检查，实施时确认。
-- **工作量**：5–10 人日（按现有测试与验收密度估算，非实测）。
+- **任务不响应取消。** 沿用 [`PluginSession.replace_instance`](../../bandscope/extensions/plugin_host.py) 的有界等待和重试行为。超时后不能强杀宿主线程，也不能清掉仍在执行的模块。
+- **插件自行持有的资源。** 清理 `sys.modules` 无法替代 `release()`。验收时检查后台线程、宿主信号、定时器、延迟销毁的 Qt 对象与 VTK 观察者。
+- **多窗口。** 两个独立管理器可从同一目录载入不同修订。一方清理不影响另一方的延迟导入。插件自行保存的默认值仍按 ID 共享。
+- **目录依赖。** `check_package_dependencies` 同时检查源码与临时副本。进程内 Python 没有系统权限隔离，用户应审阅本次运行的完整目录。
 
 ## 下一步
 
-1. 维护者确认本计划的接口约定与「不做的事」。
-2. 实施：按「记录与命名空间 → 沙箱加载与卸载 → 会话内卸载 / 重载 → 界面 → 文档与测试」顺序推进，每步补自动化。
-3. 跑定向与全量回归，再做真实窗口验收与人工视觉复核。
-4. 全部闭环后把本计划与材料归档到 `docs/archive/`；有剩余事项时由交接入口指向本记录。
+1. 维护者复核深浅主题、窄窗下的开发页签与信任提示。正式发行时复核签名安装包，完成后归档本记录。
+2. Agent 阶段 5 依照[总体计划](agent-roadmap.md)推进声明式工具，继续保留用户对源码执行的明确授权。

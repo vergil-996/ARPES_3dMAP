@@ -1,0 +1,63 @@
+"""MCP tools protocol. A connection gets no tools until the user pairs it."""
+import json
+
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+class Protocol:
+    def __init__(self, pair, report):
+        self.pair = pair
+        self.report = report
+        self.session = None
+        self.ready = False
+
+    def receive(self, message):
+        if not isinstance(message, dict):
+            message = {}
+        base = {"jsonrpc": "2.0", "id": message.get("id")}
+
+        def error(code, text):
+            return dict(base, error={"code": code, "message": text})
+
+        method = message.get("method")
+        params = message.get("params", {})
+        if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return error(-32600, "Invalid request")
+        if "id" not in message:
+            if self.session and method == "notifications/initialized":
+                self.ready = True
+            return None
+        if not isinstance(params, dict):
+            return error(-32602, "Invalid parameters")
+        if method == "initialize" and self.session is None:
+            info = params.get("clientInfo")
+            if not isinstance(info, dict):
+                return error(-32602, "Missing clientInfo")
+            self.session = self.pair(str(info.get("name", "MCP"))[:80])
+            if not self.session:
+                return error(-32001, "Pairing declined")
+            requested = params.get("protocolVersion")
+            result = {"protocolVersion": requested if requested in VERSIONS else VERSIONS[0],
+                      "capabilities": {"tools": {"listChanged": False}},
+                      "serverInfo": {"name": "bandscope", "version": "1.0"}}
+        elif method == "ping":
+            result = {}
+        elif not self.ready or not self.session.active:
+            return error(-32002, "Not paired")
+        elif method == "tools/list":
+            result = {"tools": [{"name": key, "description": t.description, "inputSchema": t.schema()}
+                                for key, t in self.session.available().items()]}
+        elif method == "tools/call":
+            name = params.get("name")
+            if not isinstance(name, str) or name not in self.session.available():
+                return error(-32602, "Unknown tool")
+            args = params.get("arguments", {})
+            data = self.session.call(name, args)
+            self.report(name, args, data)
+            result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                      "isError": not data["ok"]}
+            if not data["ok"] and data.get("error_code") == "invalid_arguments":
+                return error(-32602, "Invalid tool arguments")
+        else:
+            return error(-32601, "Method not found")
+        return dict(base, result=result)
