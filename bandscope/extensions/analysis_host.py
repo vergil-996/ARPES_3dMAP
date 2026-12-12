@@ -16,7 +16,7 @@ from __future__ import annotations
 import queue
 import threading
 import uuid
-from typing import Callable, Dict, Mapping, Optional
+from typing import Callable, Dict, List, Mapping, Optional
 
 from PyQt5.QtCore import QObject, pyqtSignal
 
@@ -30,14 +30,20 @@ from bandscope.extensions.api import (
 
 
 class _Task:
-    __slots__ = ("handle", "work", "snapshot", "params", "token")
+    __slots__ = ("handle", "work", "snapshot", "params", "token", "owner", "started", "done")
 
-    def __init__(self, handle, work, snapshot, params, token):
+    def __init__(self, handle, work, snapshot, params, token, owner=""):
         self.handle = handle
         self.work = work
         self.snapshot = snapshot
         self.params = params
         self.token = token
+        #: 提交它的实例标识（宿主内部）；空串表示不按实例归属。
+        self.owner = str(owner or "")
+        #: 工作线程取到它之后置位；未置位时取消可以直接出队。
+        self.started = False
+        #: 已经结束（成功、失败、取消或被摘走）；保证信号只发一次。
+        self.done = False
 
 
 class AnalysisTaskRunner(QObject):
@@ -60,6 +66,10 @@ class AnalysisTaskRunner(QObject):
         #: plugin_id -> handle，表示该插件有一个未结束（排队或运行中）的任务。
         self._unfinished: Dict[str, AnalysisTaskHandle] = {}
         self._tokens: Dict[str, CancelToken] = {}
+        #: task_id -> 提交它的实例标识。
+        self._owners: Dict[str, str] = {}
+        #: task_id -> 任务本体（按所有者摘走排队任务时要用）。
+        self._tasks: Dict[str, _Task] = {}
         self._closing = False
         self._thread: Optional[threading.Thread] = None
 
@@ -86,8 +96,13 @@ class AnalysisTaskRunner(QObject):
         *,
         title: str = "",
         params: Optional[Mapping] = None,
+        owner: str = "",
     ) -> Optional[AnalysisTaskHandle]:
-        """登记并排队一次分析；忙碌时提示用户并返回 None。"""
+        """登记并排队一次分析；忙碌时提示用户并返回 None。
+
+        ``owner`` 是提交它的实例标识（宿主内部）：替换实例时按它判断哪些任务属于
+        正在退出的旧实例，空串表示不按实例归属。
+        """
         reason = self.busy_reason(plugin_id)
         if reason:
             self.busy.emit(plugin_id, reason)
@@ -100,14 +115,15 @@ class AnalysisTaskRunner(QObject):
             title=str(title or ""),
         )
         token = CancelToken()
+        task = _Task(handle, work, snapshot, dict(params or {}), token, owner)
         with self._lock:
             if self._closing:
                 return None
             self._unfinished[plugin_id] = handle
             self._tokens[handle.task_id] = token
-        self._queue.put(
-            _Task(handle, work, snapshot, dict(params or {}), token)
-        )
+            self._owners[handle.task_id] = task.owner
+            self._tasks[handle.task_id] = task
+        self._queue.put(task)
         self._ensure_worker()
         return handle
 
@@ -134,6 +150,52 @@ class AnalysisTaskRunner(QObject):
 
     def cancel_all(self) -> int:
         return self._cancel_where(lambda _handle: True)
+
+    def cancel_owner(self, plugin_id: str, owner: str) -> int:
+        """取消某个实例名下的未结束任务；还没开始的直接出队并立刻回报取消。
+
+        替换实例时用：排队中的任务不再占用这个插件的名额，也不等别的插件先跑完；
+        正在执行的任务仍然只在插件自己的检查点上退出。返回登记了取消的任务数。
+        """
+        key = str(plugin_id)
+        owner_key = str(owner or "")
+        if not owner_key:
+            return 0
+        tokens: List[CancelToken] = []
+        dequeued: List[_Task] = []
+        with self._lock:
+            for handle in list(self._unfinished.values()):
+                if handle.plugin_id != key:
+                    continue
+                task = self._tasks.get(handle.task_id)
+                if task is None or task.done or task.owner != owner_key:
+                    continue
+                task.token.cancel()
+                if task.started:
+                    tokens.append(task.token)
+                elif self._finish_locked(task):
+                    dequeued.append(task)
+        for task in dequeued:
+            self._emit_cancelled(task, "分析任务已取消。")
+        return len(tokens) + len(dequeued)
+
+    def owner_active(self, owner: str) -> bool:
+        """该实例名下是否还有未结束的任务；别的插件的任务不影响这个判定。"""
+        key = str(owner or "")
+        if not key:
+            return False
+        with self._lock:
+            return any(task.owner == key and not task.done for task in self._tasks.values())
+
+    def owner_task_ids(self, owner: str) -> List[str]:
+        """该实例名下未结束任务的 ``task_id``（诊断与测试用）。"""
+        key = str(owner or "")
+        with self._lock:
+            return [
+                task.handle.task_id
+                for task in self._tasks.values()
+                if task.owner == key and not task.done
+            ]
 
     def _cancel_where(self, predicate) -> int:
         """按句柄筛选出未结束任务的取消令牌；令牌一置位，排队任务就不会执行。"""
@@ -162,32 +224,49 @@ class AnalysisTaskRunner(QObject):
             task = self._queue.get()
             if task is None:
                 return
+            with self._lock:
+                task.started = True
+                retired = task.done
+            if retired:
+                # 替换实例时已被按所有者摘走：不再执行，也不再补发信号。
+                continue
             if task.token.cancelled:
                 # 排队期间已被取消：不执行工作函数，直接回报。
-                self._finish(task)
-                self._emit_cancelled(task, "分析任务已取消。")
+                if self._finish(task):
+                    self._emit_cancelled(task, "分析任务已取消。")
                 continue
             try:
                 result = task.work(task.snapshot, dict(task.params), task.token)
             except AnalysisCancelled:
-                self._finish(task)
-                self._emit_cancelled(task, "分析任务已取消。")
+                if self._finish(task):
+                    self._emit_cancelled(task, "分析任务已取消。")
             except Exception as exc:
-                self._finish(task)
-                self._emit_failed(task, f"{type(exc).__name__}: {exc}")
+                if self._finish(task):
+                    self._emit_failed(task, f"{type(exc).__name__}: {exc}")
             else:
                 cancelled = task.token.cancelled
-                self._finish(task)
+                if not self._finish(task):
+                    continue
                 if cancelled:
                     self._emit_cancelled(task, "分析任务已取消。")
                 else:
                     self._emit_succeeded(task, result)
 
-    def _finish(self, task: _Task) -> None:
+    def _finish(self, task: _Task) -> bool:
+        """标记任务结束并摘掉登记；返回这次调用是否真的结束了它。"""
         with self._lock:
-            if self._unfinished.get(task.handle.plugin_id) == task.handle:
-                self._unfinished.pop(task.handle.plugin_id, None)
-            self._tokens.pop(task.handle.task_id, None)
+            return self._finish_locked(task)
+
+    def _finish_locked(self, task: _Task) -> bool:
+        if task.done:
+            return False
+        task.done = True
+        if self._unfinished.get(task.handle.plugin_id) == task.handle:
+            self._unfinished.pop(task.handle.plugin_id, None)
+        self._tokens.pop(task.handle.task_id, None)
+        self._owners.pop(task.handle.task_id, None)
+        self._tasks.pop(task.handle.task_id, None)
+        return True
 
     # -- 回调（信号只在没进入关闭流程时发出） -----------------------------
     def _emit_succeeded(self, task, result) -> None:

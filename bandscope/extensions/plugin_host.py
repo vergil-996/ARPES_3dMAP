@@ -20,12 +20,13 @@ from __future__ import annotations
 import time
 import uuid
 import copy
+import weakref
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional
 
 import numpy as np
-from PyQt5.QtCore import QObject, QTimer, pyqtSlot
+from PyQt5.QtCore import QCoreApplication, QObject, QTimer, pyqtSlot
 
 from bandscope.extensions.analysis_host import AnalysisTaskRunner
 from bandscope.extensions.api import (
@@ -85,28 +86,49 @@ EFFECT_CAUSE_LABEL = "plugin"
 #: 结果页里记录插件分析来源的参数键。
 ANALYSIS_PARAMS_KEY = "plugin_analysis"
 
+#: 替换实例时等待目标任务退出的上限（毫秒）。沿用热加载专项的有界取消约定：与
+#: ``AnalysisTaskRunner.shutdown`` 的 ``wait_ms`` 一致，宿主不杀线程，超时只报告。
+INSTANCE_REPLACE_TIMEOUT_MS = 2000
+
+#: 轮询目标任务是否退出的间隔（毫秒）；等待期间界面保持响应。
+INSTANCE_REPLACE_POLL_MS = 20
+
 
 class _HostBridge(PluginHostV5):
     """交给插件的宿主句柄；只暴露协议允许的动作。
 
-    每个插件拿到的句柄绑定自己的 ``plugin_id``：分析任务的排队与限制是按插件
-    计的，句柄必须知道它在替谁提交。
+    每个插件拿到的句柄绑定自己的 ``plugin_id`` 与挂载时的实例标识：分析任务的排队
+    与限制按插件计，句柄必须知道它在替谁提交；替换实例后旧句柄不再能操作宿主。
     """
 
     api_version = 4
 
-    def __init__(self, session: "PluginSession", plugin_id: str = ""):
+    def __init__(self, session: "PluginSession", plugin_id: str = "", instance_token: str = ""):
         self._session = session
         self._plugin_id = str(plugin_id or "")
+        self._instance_token = str(instance_token or "")
+
+    @property
+    def instance_token(self) -> str:
+        """挂载时分配的实例标识（宿主内部；插件不应依赖它）。"""
+        return self._instance_token
+
+    def _live(self) -> bool:
+        """这个句柄是不是仍属于该插件当前可操作宿主的实例。"""
+        return self._session._token_is_live(self._plugin_id, self._instance_token)
 
     # -- v1 -------------------------------------------------------------
     def context(self) -> PluginContext:
         return self._session.current_context()
 
     def request_refresh(self, *, immediate: bool = False) -> None:
+        if not self._live():
+            return
         self._session.request_refresh(immediate=immediate)
 
     def notify(self, message: str, *, level: str = "info") -> None:
+        if not self._live():
+            return
         self._session.notify(message, level=level)
 
     # -- v2 -------------------------------------------------------------
@@ -114,11 +136,16 @@ class _HostBridge(PluginHostV5):
         return self._session.capture_analysis_input(self._plugin_id)
 
     def submit_analysis(self, snapshot, work, *, title="", params=None):
+        if not self._live():
+            return None
         return self._session.submit_analysis(
-            self._plugin_id, snapshot, work, title=title, params=params
+            self._plugin_id, snapshot, work, title=title, params=params,
+            owner=self._instance_token,
         )
 
     def cancel_analysis(self, handle) -> None:
+        if not self._live():
+            return
         self._session.cancel_analysis(handle)
 
     # -- v3 -------------------------------------------------------------
@@ -126,16 +153,22 @@ class _HostBridge(PluginHostV5):
         return self._session.derived_defaults(self._plugin_id)
 
     def set_defaults(self, values) -> None:
+        if not self._live():
+            return
         self._session.save_derived_defaults(self._plugin_id, values)
 
     def current_derived_page(self):
         return self._session.current_derived_page(self._plugin_id)
 
     def update_current_derived_page(self, params) -> bool:
+        if not self._live():
+            return False
         return self._session.update_current_derived_page(self._plugin_id, params)
 
     # -- v4 -------------------------------------------------------------
     def replay_volume_intro(self) -> bool:
+        if not self._live():
+            return False
         return self._session.replay_volume_intro(self._plugin_id)
 
 
@@ -487,6 +520,32 @@ class _MigrationRun:
         return self.target_voxel_index_in
 
 
+@dataclass
+class _InstanceSlot:
+    """一次挂载的实例归属；标识只在宿主内部使用，插件拿不到。"""
+
+    plugin_id: str
+    token: str
+    instance: object
+    #: 替换开始后封口：旧入口不再能操作宿主，晚到信号按失效边界丢弃。
+    sealed: bool = False
+
+
+@dataclass
+class InstanceReplacement:
+    """一次实例替换的进度（宿主内部入口 :meth:`PluginSession.replace_instance` 的返回值）。"""
+
+    plugin_id: str
+    #: ``pending``（等旧任务退出）/ ``completed`` / ``timeout`` / ``failed`` / ``rejected``。
+    state: str = "pending"
+    message: str = ""
+    old_token: str = ""
+    new_token: str = ""
+    #: 等待旧任务退出的截止时刻（``time.monotonic()``）。
+    deadline: float = 0.0
+    candidate: object = None
+
+
 class PluginSession:
     """一个主窗口对应一个会话。"""
 
@@ -519,6 +578,25 @@ class PluginSession:
         self._analysis_cards: Dict[str, object] = {}
         self._settings_panels: Dict[str, object] = {}
         self._failed: Dict[str, str] = {}
+        #: 每次挂载的实例归属（按插件 ID）；句柄、任务、卡片与设置面板都按它核对所有者。
+        self._slots: Dict[str, _InstanceSlot] = {}
+        #: 已封口、等待任务退出的旧实例（按插件 ID）。
+        self._retired: Dict[str, _InstanceSlot] = {}
+        #: 等待旧任务退出的替换（按插件 ID）。
+        self._replacements: Dict[str, InstanceReplacement] = {}
+        self._replace_timer: Optional[QTimer] = None
+        #: task_id -> 提交它的实例标识。
+        self._task_owners: Dict[str, str] = {}
+        #: plugin_id -> 卡片所属的实例标识。
+        self._card_tokens: Dict[str, str] = {}
+        #: plugin_id -> 设置面板所属的实例标识。
+        self._settings_panel_tokens: Dict[str, str] = {}
+        #: 打开着的设置对话框（弱引用）：``id(对话框) -> (plugin_id, 弱引用)``。
+        self._settings_dialogs: Dict[int, tuple] = {}
+        #: 最近一次挂卡片用的外观页；替换实例时沿用它。
+        self._page_render = None
+        #: 分析卡片当前的显隐目标；替换后新卡片沿用。
+        self._analysis_cards_visible = False
         # 派生结果（API 3）：冻结来源、同步计算、默认值与结果页归属都由它协调。
         self._derived = DerivedPageController(self)
         # 分析任务：快照只留在宿主手里，结果页也由宿主创建。
@@ -539,22 +617,95 @@ class PluginSession:
 
     def shutdown(self) -> None:
         """实例释放只由 PluginManager 的统一入口执行，恰好一次。"""
+        self._stop_replace_timer()
+        self._replacements.clear()
         self.cancel_all_overlays()
         self._cards.clear()
         self._analysis_cards.clear()
         self._settings_panels.clear()
         self._snapshots.clear()
         self._analysis_runner.shutdown()
+        # 仍在退出的旧实例：先摘下记录再释放，仍然恰好一次。
+        for plugin_id, slot in list(self._retired.items()):
+            self.manager.retire_instance(plugin_id, slot.instance)
+            self.manager.release_retired(slot.instance)
+        self._retired.clear()
+        self._slots.clear()
+        self._task_owners.clear()
+        self._card_tokens.clear()
+        self._settings_panel_tokens.clear()
+        self._settings_dialogs.clear()
         self.manager.shutdown()
 
     def host_for(self, plugin_id: str) -> _HostBridge:
-        """按插件取宿主句柄；句柄知道自己在替哪个插件提交分析任务。"""
+        """按插件取宿主句柄；句柄知道自己在替哪个实例提交分析任务。"""
         key = str(plugin_id or "")
+        if not key:
+            return self.host
+        slot = self._slot_for(key)
+        token = slot.token if slot is not None else ""
         bridge = self._hosts.get(key)
-        if bridge is None:
-            bridge = _HostBridge(self, key)
+        if bridge is None or bridge.instance_token != token:
+            bridge = _HostBridge(self, key, token)
             self._hosts[key] = bridge
         return bridge
+
+    # ------------------------------------------------------------------
+    # 实例归属
+    # ------------------------------------------------------------------
+    def _slot_for(self, plugin_id: str) -> Optional[_InstanceSlot]:
+        """该插件记录上当前实例的归属；没有运行实例时返回 None。
+
+        记录上的实例换了对象（不是经替换入口）就重新分配标识：标识跟的是「这一次挂载」。
+        """
+        key = str(plugin_id or "")
+        record = self.manager.record(key)
+        instance = getattr(record, "instance", None) if record is not None else None
+        if instance is None:
+            return None
+        slot = self._slots.get(key)
+        if slot is None or slot.instance is not instance:
+            slot = _InstanceSlot(key, uuid.uuid4().hex, instance)
+            self._slots[key] = slot
+        return slot
+
+    def _current_token(self, plugin_id: str) -> str:
+        """该插件当前可操作宿主的实例标识；封口或未运行时为空串。"""
+        key = str(plugin_id or "")
+        slot = self._slot_for(key)
+        if slot is None or slot.sealed:
+            return ""
+        return slot.token
+
+    def _token_is_live(self, plugin_id: str, token: str) -> bool:
+        """句柄 / 任务 / 面板的所有者是不是该插件当前可操作宿主的实例。"""
+        key = str(plugin_id or "")
+        if not key:
+            return True  # 默认句柄不绑定实例。
+        return bool(token) and self._current_token(key) == token
+
+    def instance_token(self, plugin_id: str) -> str:
+        """该插件当前实例的标识（宿主内部；没有可操作实例时为空串）。"""
+        return self._current_token(str(plugin_id or ""))
+
+    def plugin_lifecycle(self, plugin_id: str) -> tuple:
+        """``(状态, 可展示的原因)``：running / replacing / exiting / not_running。"""
+        key = str(plugin_id or "")
+        if key in self._replacements:
+            return "replacing", "插件正在替换实例。"
+        if key in self._retired:
+            return "exiting", "插件仍在退出：上一个分析任务还没有结束。"
+        record = self.manager.record(key)
+        if record is None or record.instance is None:
+            return "not_running", str(getattr(record, "load_error", "") or "插件当前没有加载。")
+        return "running", ""
+
+    def record_is_open(self, record) -> bool:
+        """这条记录是不是一个可操作宿主的已加载实例（替换 / 退出期间不算）。"""
+        if record is None or not getattr(record, "ready", False):
+            return False
+        key = str(record.plugin_id)
+        return key not in self._replacements and key not in self._retired
 
     # ------------------------------------------------------------------
     # 能力 1：上下文
@@ -747,6 +898,7 @@ class PluginSession:
         面板创建或挂载失败时立即释放实例并记录失败候选，等重启后由用户
         「重试加载」或「恢复上一版本」。
         """
+        self._page_render = page_render
         for record in self.manager.ready_plugins():
             if record.plugin_id in self._cards:
                 continue
@@ -757,27 +909,61 @@ class PluginSession:
             if self._derived.is_derived_plugin(record):
                 # 派生结果插件（API 3）的面板只出现在插件管理里，不挂 3D 卡片。
                 continue
-            try:
-                panel = record.instance.create_panel(self.host_for(record.plugin_id))
-            except Exception as exc:
-                message = f"面板创建失败：{type(exc).__name__}: {exc}"
+            message = self._mount_record(record, page_render, analysis_visible=False)
+            if message:
                 self._failed[record.plugin_id] = message
                 self.manager.report_init_failure(record, message)
-                continue
-            if panel is None:
-                # 返回无面板是合法插件，允许成功。
+            else:
                 self.manager.mark_healthy(record.plugin_id)
-                continue
-            title = str(getattr(record.manifest, "name", "") or record.plugin_id)
-            try:
-                card = page_render.mount_extension_card(record.plugin_id, title, panel)
-            except Exception as exc:
-                message = f"面板挂载失败：{type(exc).__name__}: {exc}"
-                self._failed[record.plugin_id] = message
-                self.manager.report_init_failure(record, message)
-                continue
-            self._cards[record.plugin_id] = card
-            self.manager.mark_healthy(record.plugin_id)
+
+    def _mount_record(self, record, page_render, *, analysis_visible: bool) -> str:
+        """给一条已加载的记录建面板并挂卡片；成功返回空串，失败返回可展示的原因。
+
+        面板按能力只挂一份：分析插件挂分析卡片（只在二维结果页显示），派生结果插件
+        只在插件管理里出现，其余挂外观卡片。挂载失败时回收挂了一半的卡片与面板。
+        """
+        plugin_id = record.plugin_id
+        analysis = self.is_analysis_plugin(record)
+        prefix = "分析" if analysis else ""
+        try:
+            panel = record.instance.create_panel(self.host_for(plugin_id))
+        except Exception as exc:
+            return f"{prefix}面板创建失败：{type(exc).__name__}: {exc}"
+        if panel is None:
+            # 返回无面板是合法插件，允许成功。
+            return ""
+        title = str(getattr(record.manifest, "name", "") or plugin_id)
+        try:
+            card = page_render.mount_extension_card(plugin_id, title, panel)
+            if analysis:
+                page_render.set_extension_card_visible(
+                    plugin_id, bool(analysis_visible), animate=False
+                )
+        except Exception as exc:
+            self._remove_mounted_card(page_render, plugin_id)
+            self._discard_panel(panel)
+            return f"{prefix}面板挂载失败：{type(exc).__name__}: {exc}"
+        if analysis:
+            self._analysis_cards[plugin_id] = card
+        else:
+            self._cards[plugin_id] = card
+        self._card_tokens[plugin_id] = self._current_token(plugin_id)
+        return ""
+
+    @staticmethod
+    def _remove_mounted_card(page_render, plugin_id: str) -> None:
+        try:
+            page_render.remove_extension_card(str(plugin_id))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _discard_panel(panel) -> None:
+        try:
+            panel.setParent(None)
+            panel.deleteLater()
+        except Exception:
+            pass
 
     def set_cards_visible(self, visible: bool, *, animate: bool = True) -> None:
         for plugin_id, card in self._cards.items():
@@ -1045,17 +1231,29 @@ class PluginSession:
                 raise AnalysisUnavailable(f"无法冻结原始数据来源：{exc}") from exc
         return snapshot
 
-    def submit_analysis(self, plugin_id, snapshot, work, *, title="", params=None):
-        """提交一次后台分析；忙碌时提示用户并返回 None。"""
+    def submit_analysis(self, plugin_id, snapshot, work, *, title="", params=None, owner=None):
+        """提交一次后台分析；忙碌时提示用户并返回 None。
+
+        ``owner`` 是提交它的实例标识：句柄总是带上自己的标识，封口后的旧句柄直接被
+        拒绝；宿主内部不带标识的调用按当前实例登记。
+        """
+        key = str(plugin_id or "")
+        if owner is None:
+            token = self._current_token(key)
+        else:
+            token = str(owner or "")
+            if not self._token_is_live(key, token):
+                return None
         if not isinstance(snapshot, AnalysisInput2D):
             self.notify("分析快照无效，请重新抓取后再提交。", level="warning")
             return None
         handle = self._analysis_runner.submit(
-            str(plugin_id or ""), snapshot, work, title=title, params=params
+            key, snapshot, work, title=title, params=params, owner=token
         )
         if handle is not None:
             self._snapshots[handle.task_id] = snapshot
             self.__dict__.setdefault("_recipe_submissions", {})[handle.task_id] = copy.deepcopy(dict(params or {}))
+            self.__dict__.setdefault("_task_owners", {})[handle.task_id] = token
         return handle
 
     def cancel_analysis(self, handle) -> None:
@@ -1069,21 +1267,45 @@ class PluginSession:
     def on_analysis_busy(self, plugin_id, reason) -> None:
         self.notify(f"插件「{plugin_id}」暂时不能提交分析：{reason}", level="warning")
 
+    def _begin_task_callback(self, handle):
+        """三种任务信号的统一入口：取走任务自己的记录并核对归属。
+
+        返回 ``(快照, 提交参数, 所有者标识, 是否已失效)``。失效信号只清理它自己的
+        快照与提交记录，不建页、不报错、不写诊断、不通知插件。
+        """
+        task_id = str(getattr(handle, "task_id", "") or "")
+        snapshot = self._snapshots.pop(task_id, None)
+        submitted = self.__dict__.setdefault("_recipe_submissions", {}).pop(task_id, {})
+        owner = self.__dict__.setdefault("_task_owners", {}).pop(task_id, None)
+        plugin_id = str(getattr(handle, "plugin_id", "") or "")
+        stale = owner is not None and owner != self._current_token(plugin_id)
+        return snapshot, submitted, owner, stale
+
     def on_analysis_failed(self, handle, message) -> None:
-        self._snapshots.pop(getattr(handle, "task_id", ""), None)
-        self.__dict__.get("_recipe_submissions", {}).pop(getattr(handle, "task_id", ""), None)
+        _snapshot, _submitted, owner, stale = self._begin_task_callback(handle)
+        if stale:
+            return
+        self._fail_task(handle, message, owner)
+
+    def _fail_task(self, handle, message, owner) -> None:
         self._failed[str(getattr(handle, "plugin_id", ""))] = f"分析失败：{message}"
         self.notify(f"分析任务失败：{message}", level="error")
-        self._notify_plugin_task(handle, "failed", message)
+        self._notify_plugin_task(handle, "failed", message, owner=owner)
 
     def on_analysis_cancelled(self, handle, reason) -> None:
-        self._snapshots.pop(getattr(handle, "task_id", ""), None)
-        self.__dict__.get("_recipe_submissions", {}).pop(getattr(handle, "task_id", ""), None)
-        self._notify_plugin_task(handle, "cancelled", reason)
+        _snapshot, _submitted, owner, stale = self._begin_task_callback(handle)
+        if stale:
+            return
+        self._notify_plugin_task(handle, "cancelled", reason, owner=owner)
 
-    def _notify_plugin_task(self, handle, status: str, detail: str = "") -> None:
-        """把任务结束通知回插件；插件回调出错不影响别的插件。"""
+    def _notify_plugin_task(self, handle, status: str, detail: str = "", *, owner=None) -> None:
+        """把任务结束通知回插件；插件回调出错不影响别的插件。
+
+        带所有者标识时再核对一次：失效实例的信号不会打到接替它的新实例上。
+        """
         plugin_id = str(getattr(handle, "plugin_id", ""))
+        if owner is not None and not self._token_is_live(plugin_id, owner):
+            return
         record = self.manager.record(plugin_id)
         instance = getattr(record, "instance", None) if record is not None else None
         if instance is None:
@@ -1094,25 +1316,24 @@ class PluginSession:
             self._failed[plugin_id] = f"分析回调失败：{type(exc).__name__}: {exc}"
 
     def on_analysis_succeeded(self, handle, curve) -> None:
-        """主线程收结果：校验 → 核对来源 → 建结果页（不切换当前页）。"""
-        snapshot = self._snapshots.pop(getattr(handle, "task_id", ""), None)
-        submitted = self.__dict__.get("_recipe_submissions", {}).pop(getattr(handle, "task_id", ""), {})
-        if snapshot is None:
+        """主线程收结果：核对归属 → 校验 → 核对来源 → 建结果页（不切换当前页）。"""
+        snapshot, submitted, owner, stale = self._begin_task_callback(handle)
+        if stale or snapshot is None:
             return
         try:
             validated = validate_analysis_curve(curve)
         except AnalysisResultError as exc:
-            self.on_analysis_failed(handle, str(exc))
+            self._fail_task(handle, str(exc), owner)
             return
         window = self.window
         if self._result_is_stale(snapshot):
-            self._notify_plugin_task(handle, "cancelled", "数据已更新，结果已作废。")
+            self._notify_plugin_task(handle, "cancelled", "数据已更新，结果已作废。", owner=owner)
             return
         manager = self._source_manager(window)
         owner = manager.session_for_page(snapshot.page_id) if manager is not None else None
         if manager is not None and owner is None:
             # 来源页所属的数据源已关闭：结果没有归属，直接丢弃。
-            self._notify_plugin_task(handle, "cancelled", "来源页已关闭，结果已丢弃。")
+            self._notify_plugin_task(handle, "cancelled", "来源页已关闭，结果已丢弃。", owner=owner)
             return
         if owner is not None and not manager.is_active(owner.session_id):
             # 结果登记回提交时所属的工作区；用户正在看别的数据就不抢焦点。
@@ -1121,7 +1342,7 @@ class PluginSession:
             source_spec = window.left_workspace.page_by_id(snapshot.page_id)
         if source_spec is None:
             # 来源页已关闭：结果没有归属，直接丢弃。
-            self._notify_plugin_task(handle, "cancelled", "来源页已关闭，结果已丢弃。")
+            self._notify_plugin_task(handle, "cancelled", "来源页已关闭，结果已丢弃。", owner=owner)
             return
         title = validated.title or f"{snapshot.page_title} 分析曲线"
         params = {
@@ -1162,9 +1383,9 @@ class PluginSession:
             )
         except Exception as exc:
             self._failed[snapshot.plugin_id] = f"结果页创建失败：{type(exc).__name__}: {exc}"
-            self._notify_plugin_task(handle, "failed", "结果页创建失败。")
+            self._notify_plugin_task(handle, "failed", "结果页创建失败。", owner=owner)
             return
-        self._notify_plugin_task(handle, "succeeded")
+        self._notify_plugin_task(handle, "succeeded", owner=owner)
 
     def _plugin_version(self, plugin_id: str) -> str:
         record = self.manager.record(plugin_id)
@@ -1252,7 +1473,7 @@ class PluginSession:
         return [
             record.plugin_id
             for record in self.manager.ready_plugins()
-            if self._derived.is_settings_plugin(record)
+            if self._derived.is_settings_plugin(record) and self.record_is_open(record)
         ]
 
     def create_settings_panel(self, plugin_id: str):
@@ -1261,6 +1482,10 @@ class PluginSession:
         existing = self._settings_panels.get(key)
         if existing is not None:
             return existing
+        kind, reason = self.plugin_lifecycle(key)
+        if kind != "running":
+            self._failed[key] = reason
+            return None
         record = self.manager.record(key)
         instance = getattr(record, "instance", None) if record is not None else None
         if instance is None:
@@ -1272,13 +1497,73 @@ class PluginSession:
             return None
         if panel is not None:
             self._settings_panels[key] = panel
+            self._settings_panel_tokens[key] = self._current_token(key)
         return panel
 
-    def release_settings_panel(self, plugin_id: str) -> None:
-        self._settings_panels.pop(str(plugin_id), None)
+    def release_settings_panel(self, plugin_id: str, *, panel=None) -> None:
+        """释放设置面板；给出 ``panel`` 时只摘它自己。
+
+        旧窗口的延迟关闭事件按插件 ID 找面板：没有这层核对，它会摘掉新实例的面板。
+        """
+        key = str(plugin_id)
+        current = self._settings_panels.get(key)
+        if current is None:
+            return
+        if panel is not None and current is not panel:
+            return
+        self._settings_panels.pop(key, None)
+        self._settings_panel_tokens.pop(key, None)
+
+    def settings_panel_is_current(self, plugin_id: str, panel) -> bool:
+        """这个面板是不是仍登记在该插件当前实例名下（所有者校验）。"""
+        return panel is not None and self._settings_panels.get(str(plugin_id)) is panel
+
+    def register_settings_dialog(self, dialog) -> None:
+        """登记一个打开着的设置对话框（弱引用）；替换实例时按所有者关闭。"""
+        try:
+            reference = weakref.ref(dialog)
+        except TypeError:
+            return
+        self._settings_dialogs[id(dialog)] = (
+            str(getattr(dialog, "plugin_id", "") or ""), reference
+        )
+
+    def unregister_settings_dialog(self, dialog) -> None:
+        self._settings_dialogs.pop(id(dialog), None)
+
+    def _close_settings_dialogs_for(self, plugin_id: str, panel) -> None:
+        """关闭属于该插件（且面板就是 ``panel``）的设置对话框。
+
+        没有给出面板时只关面板已不在登记里的旧窗口：当前实例的窗口不动。
+        """
+        registered = self._settings_panels.get(str(plugin_id))
+        for key, (owner_id, reference) in list(self._settings_dialogs.items()):
+            dialog = reference()
+            if dialog is None:
+                self._settings_dialogs.pop(key, None)
+                continue
+            if owner_id != plugin_id:
+                continue
+            current = getattr(dialog, "panel", None)
+            if callable(current):
+                current = current()
+            if panel is not None:
+                if current is not panel:
+                    continue
+            elif registered is not None and current is registered:
+                continue
+            try:
+                dialog.close()
+            except RuntimeError:
+                self._settings_dialogs.pop(key, None)
+            except Exception:
+                pass
 
     def plugin_settings_state(self, plugin_id: str) -> Dict[str, object]:
-        """插件当前设置状态；面板未创建或插件未加载时返回空字典。"""
+        """插件当前设置状态；面板未创建、插件未加载或正在替换时返回空字典。"""
+        kind, _reason = self.plugin_lifecycle(str(plugin_id))
+        if kind != "running":
+            return {}
         record = self.manager.record(str(plugin_id))
         instance = getattr(record, "instance", None) if record is not None else None
         if instance is None:
@@ -1293,6 +1578,10 @@ class PluginSession:
     def restore_plugin_settings(self, plugin_id: str) -> None:
         """把保存的默认值灌回插件实例；面板在 create_settings_panel 时按它构建。"""
         key = str(plugin_id)
+        kind, reason = self.plugin_lifecycle(key)
+        if kind != "running":
+            self._failed[key] = reason
+            return
         record = self.manager.record(key)
         instance = getattr(record, "instance", None) if record is not None else None
         if instance is None:
@@ -1308,6 +1597,9 @@ class PluginSession:
         返回 ``(是否提交, 可展示的消息)``；其他页面保留各自参数。
         """
         key = str(plugin_id)
+        kind, reason = self.plugin_lifecycle(key)
+        if kind != "running":
+            return False, reason
         state = self.plugin_settings_state(key)
         return self._derived.apply_params_to_current_page(key, state)
 
@@ -1316,36 +1608,21 @@ class PluginSession:
     # ------------------------------------------------------------------
     def mount_analysis_cards(self, page_render) -> None:
         """把分析面板挂到外观页的通用扩展卡片位；单卡失败不影响其他插件。"""
+        self._page_render = page_render
         for record in self.manager.ready_plugins():
             if record.plugin_id in self._analysis_cards:
                 continue
             if not self.is_analysis_plugin(record):
                 continue
-            try:
-                panel = record.instance.create_panel(self.host_for(record.plugin_id))
-            except Exception as exc:
-                message = f"分析面板创建失败：{type(exc).__name__}: {exc}"
+            message = self._mount_record(record, page_render, analysis_visible=False)
+            if message:
                 self._failed[record.plugin_id] = message
                 self.manager.report_init_failure(record, message)
-                continue
-            if panel is None:
+            else:
                 self.manager.mark_healthy(record.plugin_id)
-                continue
-            title = str(getattr(record.manifest, "name", "") or record.plugin_id)
-            try:
-                card = page_render.mount_extension_card(record.plugin_id, title, panel)
-                page_render.set_extension_card_visible(
-                    record.plugin_id, False, animate=False
-                )
-            except Exception as exc:
-                message = f"分析面板挂载失败：{type(exc).__name__}: {exc}"
-                self._failed[record.plugin_id] = message
-                self.manager.report_init_failure(record, message)
-                continue
-            self._analysis_cards[record.plugin_id] = card
-            self.manager.mark_healthy(record.plugin_id)
 
     def set_analysis_cards_visible(self, visible: bool, *, animate: bool = True) -> None:
+        self._analysis_cards_visible = bool(visible)
         page_render = self._analysis_page()
         if page_render is None:
             return
@@ -1359,7 +1636,230 @@ class PluginSession:
         return list(self._analysis_cards)
 
     def _analysis_page(self):
-        return getattr(self.window, "page_render", None)
+        window = self.window
+        try:
+            return getattr(window, "page_render", None)
+        except RuntimeError:
+            # 测试替身是未构造 QWidget 的裸 __new__ 实例：未知属性会触发 sip
+            # RuntimeError，只从实例 __dict__ 取。
+            payload = getattr(window, "__dict__", None)
+            return payload.get("page_render") if isinstance(payload, dict) else None
+
+    # ------------------------------------------------------------------
+    # 实例替换（宿主内部入口）
+    # ------------------------------------------------------------------
+    def replace_instance(self, plugin_id, candidate, *, timeout_ms=INSTANCE_REPLACE_TIMEOUT_MS) -> InstanceReplacement:
+        """用同 ID 的候选实例接替旧实例；返回这次替换的进度。
+
+        ``candidate`` 是一个已通过兼容性检查的插件实例，或一个返回该实例的构造方法。
+        替换分四步：封住旧入口并登记失效边界 → 请求取消并只等待目标实例正在执行的
+        工作 → 按所有者释放资源并对旧实例调用一次 ``release()`` → 给新实例建独立句柄、
+        按能力挂一份面板并送入当前上下文。等待期间界面保持响应；超时只报告该插件仍在
+        退出，旧实例留着安全收尾，等任务真正结束后可以重试。
+        """
+        key = str(plugin_id or "")
+        record = self.manager.record(key)
+        if record is None:
+            return InstanceReplacement(key, state="rejected", message=f"插件「{key}」没有登记记录。")
+        if key in self._replacements:
+            # 重复请求：既不重复释放，也不产生第二份面板。
+            return InstanceReplacement(
+                key, state="rejected",
+                message=f"插件「{key}」正在替换实例，请等这次替换结束后再试。",
+            )
+        if candidate is None or not (
+            callable(candidate) or callable(getattr(candidate, "create_panel", None))
+        ):
+            return InstanceReplacement(
+                key, state="rejected", message="候选实例无效：需要插件实例或构造方法。",
+            )
+        slot = self._slot_for(key)
+        retired = self._retired.get(key)
+        if slot is not None and retired is not None and slot is not retired:
+            return InstanceReplacement(
+                key, state="rejected", message=f"插件「{key}」上一次替换还没有收尾。",
+            )
+        if slot is not None and retired is None:
+            # 先登记失效边界，再请求取消：之后的信号、句柄与面板都按这个标识作废。
+            slot.sealed = True
+            self._retired[key] = slot
+            self._analysis_runner.cancel_owner(key, slot.token)
+        # 记录上还挂着同一个已封口的旧实例就是超时后的重试：再等它一次，不重复取消。
+        waiting = retired if retired is not None else slot
+        replacement = InstanceReplacement(
+            plugin_id=key,
+            old_token=waiting.token if waiting is not None else "",
+            candidate=candidate,
+            deadline=time.monotonic() + max(0, int(timeout_ms)) / 1000.0,
+        )
+        if waiting is not None and self._analysis_runner.owner_active(waiting.token):
+            self._replacements[key] = replacement
+            self._start_replace_timer()
+            return replacement
+        self._finish_replacement(replacement)
+        return replacement
+
+    def poll_replacements(self) -> None:
+        """推进替换与旧实例收尾（定时器与测试都走这里）。"""
+        now = time.monotonic()
+        for key, slot in list(self._retired.items()):
+            active = self._analysis_runner.owner_active(slot.token)
+            replacement = self._replacements.get(key)
+            if replacement is not None:
+                if not active:
+                    self._finish_replacement(replacement)
+                elif now >= replacement.deadline:
+                    self._replacements.pop(key, None)
+                    replacement.state = "timeout"
+                    replacement.message = (
+                        f"插件「{key}」仍在退出：上一个分析任务没有结束，暂不替换；"
+                        "等它结束后可以重试。"
+                    )
+                    self._failed[key] = replacement.message
+                    self.notify(replacement.message, level="warning")
+            elif not active:
+                # 没有等待中的替换：任务已退出，按所有者收尾并释放旧实例。
+                self._retired.pop(key, None)
+                self._teardown_instance(key, slot)
+                self._failed.pop(key, None)
+                self.manager.mark_not_running(key, "上一个实例已退出并释放，等待重新挂载。")
+        if not self._retired and not self._replacements:
+            self._stop_replace_timer()
+
+    def _start_replace_timer(self) -> None:
+        if self._replace_timer is None:
+            if QCoreApplication.instance() is None:
+                return  # 没有事件循环：等调用方自己轮询 poll_replacements()。
+            timer = QTimer()
+            timer.setInterval(INSTANCE_REPLACE_POLL_MS)
+            timer.timeout.connect(self.poll_replacements)
+            self._replace_timer = timer
+        if not self._replace_timer.isActive():
+            self._replace_timer.start()
+
+    def _stop_replace_timer(self) -> None:
+        timer = self._replace_timer
+        if timer is not None:
+            timer.stop()
+
+    def _finish_replacement(self, replacement: InstanceReplacement) -> None:
+        """旧任务已退出：按所有者释放旧实例，再挂载候选实例。"""
+        key = replacement.plugin_id
+        self._replacements.pop(key, None)
+        slot = self._retired.pop(key, None)
+        if slot is not None:
+            self._teardown_instance(key, slot)
+        record = self.manager.record(key)
+        if record is None:
+            replacement.state = "failed"
+            replacement.message = f"插件「{key}」没有登记记录。"
+            return
+        try:
+            instance = self._build_candidate(replacement.candidate)
+        except Exception as exc:
+            self._fail_candidate(key, None, f"候选实例构造失败：{type(exc).__name__}: {exc}")
+            replacement.state = "failed"
+            replacement.message = self._failed.get(key, "")
+            return
+        if not getattr(instance, "plugin_id", ""):
+            instance.plugin_id = key
+        if getattr(instance, "manifest", None) is None:
+            instance.manifest = record.manifest
+        try:
+            self.manager.adopt_instance(key, instance, manifest=getattr(instance, "manifest", None))
+        except Exception as exc:
+            self._fail_candidate(key, instance, f"候选实例挂载失败：{type(exc).__name__}: {exc}")
+            replacement.state = "failed"
+            replacement.message = self._failed.get(key, "")
+            return
+        new_slot = _InstanceSlot(key, uuid.uuid4().hex, instance)
+        self._slots[key] = new_slot
+        self._hosts[key] = _HostBridge(self, key, new_slot.token)
+        self._failed.pop(key, None)
+        page_render = self._page_render if self._page_render is not None else self._analysis_page()
+        message = self._mount_record(record, page_render, analysis_visible=self._analysis_cards_visible)
+        if message:
+            # 挂载中途失败：回收新实例已创建的资源，本会话记为未运行并保留原因。
+            self._teardown_instance(key, new_slot)
+            self.manager.mark_not_running(key, f"本会话未运行：{message}")
+            self._failed[key] = message
+            replacement.state = "failed"
+            replacement.message = message
+            return
+        try:
+            instance.on_context_changed(self._context)
+        except Exception as exc:
+            self._failed[key] = f"上下文交接失败：{type(exc).__name__}: {exc}"
+        replacement.state = "completed"
+        replacement.new_token = new_slot.token
+
+    @staticmethod
+    def _build_candidate(candidate):
+        """候选可以是实例本身，也可以是返回实例的构造方法。"""
+        if callable(getattr(candidate, "create_panel", None)):
+            return candidate
+        if callable(candidate):
+            instance = candidate()
+            if callable(getattr(instance, "create_panel", None)):
+                return instance
+            raise TypeError("构造方法没有返回插件实例。")
+        raise TypeError("候选实例无效：需要插件实例或构造方法。")
+
+    def _fail_candidate(self, plugin_id: str, instance, message: str) -> None:
+        """候选没挂上：释放它（恰好一次），把插件记为本会话未运行并保留原因。"""
+        key = str(plugin_id)
+        record = self.manager.record(key)
+        foreign = getattr(record, "instance", None) if record is not None else None
+        for leftover in (instance, foreign):
+            if leftover is None:
+                continue
+            self.manager.retire_instance(key, leftover)
+            self.manager.release_retired(leftover)
+        self.manager.mark_not_running(key, f"本会话未运行：{message}")
+        self._failed[key] = message
+
+    def _teardown_instance(self, plugin_id: str, slot: _InstanceSlot) -> None:
+        """按所有者释放一个实例占用的宿主资源，然后对它调用一次 ``release()``。
+
+        卡片、设置窗口、叠加层与派生缓存都按实例标识摘除；已生成的分析结果页保留。
+        """
+        key = str(plugin_id)
+        instance = slot.instance
+        token = slot.token
+        # 外观与分析卡片：只摘属于这个实例的那一张。
+        if self._card_tokens.get(key) == token:
+            page_render = self._page_render if self._page_render is not None else self._analysis_page()
+            if page_render is not None:
+                self._remove_mounted_card(page_render, key)
+            self._cards.pop(key, None)
+            self._analysis_cards.pop(key, None)
+            self._card_tokens.pop(key, None)
+        # 设置面板与窗口：先把面板从登记里摘掉，旧窗口的延迟关闭事件就摘不掉新面板。
+        panel = None
+        if self._settings_panel_tokens.get(key) == token:
+            panel = self._settings_panels.pop(key, None)
+            self._settings_panel_tokens.pop(key, None)
+        self._close_settings_dialogs_for(key, panel)
+        if panel is not None:
+            self._discard_panel(panel)
+        # 入场 / 过渡 / 双视图迁移：复用各自的收尾逻辑（停表、撤观察者、恢复体素、清叠加层）。
+        if self._intro is not None and self._intro.instance is instance:
+            self._finish_volume_intro(completed=False)
+        if self._transition is not None and self._transition.instance is instance:
+            self._finish_volume_transition(completed=False)
+        if self._migration is not None and self._migration.instance is instance:
+            self._finish_volume_migration(completed=False)
+        # 派生动作与派生页缓存失效；已生成的分析结果页保留。
+        self._derived.invalidate_plugin(key)
+        # 句柄与归属。
+        bridge = self._hosts.get(key)
+        if bridge is not None and bridge.instance_token == token:
+            self._hosts.pop(key, None)
+        if self._slots.get(key) is slot:
+            self._slots.pop(key, None)
+        # 记录与释放：恰好一次。
+        self.manager.retire_instance(key, instance)
+        self.manager.release_retired(instance)
 
     # ------------------------------------------------------------------
     # 能力 6：体数据入场叠加层（API 5）
@@ -1380,11 +1880,11 @@ class PluginSession:
         """本次入场的插件：指定了 ID 就必须是它，否则取第一个声明该能力的。"""
         if plugin_id:
             record = self.manager.record(str(plugin_id))
-            if record is not None and record.ready and self.is_intro_plugin(record):
+            if self.record_is_open(record) and self.is_intro_plugin(record):
                 return record
             return None
         for record in self.manager.ready_plugins():
-            if self.is_intro_plugin(record):
+            if self.is_intro_plugin(record) and self.record_is_open(record):
                 return record
         return None
 
@@ -2037,11 +2537,11 @@ class PluginSession:
         """本次过渡的插件：指定了 ID 就必须是它，否则取第一个声明该能力的。"""
         if plugin_id:
             record = self.manager.record(str(plugin_id))
-            if record is not None and record.ready and self.is_transition_plugin(record):
+            if self.record_is_open(record) and self.is_transition_plugin(record):
                 return record
             return None
         for record in self.manager.ready_plugins():
-            if self.is_transition_plugin(record):
+            if self.is_transition_plugin(record) and self.record_is_open(record):
                 return record
         return None
 
@@ -3271,11 +3771,11 @@ class PluginSession:
         """本次迁移的插件：指定了 ID 就必须是它，否则取第一个声明该能力的。"""
         if plugin_id:
             record = self.manager.record(str(plugin_id))
-            if record is not None and record.ready and self.is_migration_plugin(record):
+            if self.record_is_open(record) and self.is_migration_plugin(record):
                 return record
             return None
         for record in self.manager.ready_plugins():
-            if self.is_migration_plugin(record):
+            if self.is_migration_plugin(record) and self.record_is_open(record):
                 return record
         return None
 

@@ -27,6 +27,9 @@ from PyQt5.QtWidgets import (
 
 import bandscope.ui.theme as theme
 
+#: 窗口属于已被替换的旧实例时的统一说明。
+STALE_TEXT = "此设置窗口属于已被替换的旧实例，操作已忽略；请重新打开设置。"
+
 #: 「保存为新建默认值」成功后的统一说明；不绑定具体插件的结果页类型。
 SAVED_TEXT = (
     "已保存为默认值（按插件 ID 写入本机设置）；之后新建的页面立即使用它，"
@@ -56,6 +59,12 @@ class PluginSettingsDialog(QDialog):
         label = str(title or self.plugin_id)
         self.setWindowTitle(f"插件设置 — {label}（{self.plugin_id}）")
         self._build_ui(label, bool(derived))
+        register = getattr(session, "register_settings_dialog", None)
+        if callable(register):
+            try:
+                register(self)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self, label, derived):
@@ -150,8 +159,21 @@ class PluginSettingsDialog(QDialog):
         if self.isVisible():
             self._grow_to_fit(self.status)
 
+    def _owned(self) -> bool:
+        """这个窗口的面板是不是仍登记在宿主名下（被替换的旧实例窗口不再能操作）。"""
+        check = getattr(self.session, "settings_panel_is_current", None)
+        if not callable(check):
+            return True
+        try:
+            return bool(check(self.plugin_id, self._panel))
+        except Exception:
+            return False
+
     def on_save(self):
         """「保存为新建默认值」：插件当前设置 → 宿主 QSettings（按插件 ID）。"""
+        if not self._owned():
+            self.set_status(STALE_TEXT)
+            return
         state = self.session.plugin_settings_state(self.plugin_id)
         self.session.save_derived_defaults(self.plugin_id, state)
         self.set_status(SAVED_TEXT)
@@ -159,6 +181,9 @@ class PluginSettingsDialog(QDialog):
 
     def on_apply(self):
         """「应用到当前结果页」：先用当前设置算一遍，通过后才提交到当前页。"""
+        if not self._owned():
+            self.set_status(STALE_TEXT)
+            return
         ok, message = self.session.apply_settings_to_current_page(self.plugin_id)
         self.set_status(message)
         self._report("已应用" if ok else "未应用", message, warning=not ok)
@@ -175,23 +200,51 @@ class PluginSettingsDialog(QDialog):
         return self._panel
 
     def _release(self):
-        """释放面板并通知宿主面板把自己从对话框表里摘掉；可重复调用。"""
+        """释放面板并通知宿主面板把自己从对话框表里摘掉；可重复调用。
+
+        两处都按身份核对而不是只按插件 ID：旧窗口的延迟关闭事件因此摘不掉新实例的
+        面板，也忘不掉新窗口。
+        """
         if self._released:
             return
         self._released = True
         panel = self._panel
         self._panel = None
-        try:
-            self.session.release_settings_panel(self.plugin_id)
-        except Exception:
-            pass
         if panel is not None:
-            panel.setParent(None)
-            panel.deleteLater()
+            release = getattr(self.session, "release_settings_panel", None)
+            if callable(release):
+                try:
+                    release(self.plugin_id, panel=panel)
+                except TypeError:
+                    # 旧替身只有按插件 ID 的签名。
+                    try:
+                        release(self.plugin_id)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        unregister = getattr(self.session, "unregister_settings_dialog", None)
+        if callable(unregister):
+            try:
+                unregister(self)
+            except Exception:
+                pass
+        if panel is not None:
+            try:
+                panel.setParent(None)
+                panel.deleteLater()
+            except RuntimeError:
+                # 宿主替换实例时已经回收过这个面板。
+                pass
         forget = getattr(self._owner, "_forget_settings_dialog", None)
         if callable(forget):
             try:
-                forget(self.plugin_id)
+                forget(self.plugin_id, self)
+            except TypeError:
+                try:
+                    forget(self.plugin_id)
+                except Exception:
+                    pass
             except Exception:
                 pass
         self.deleteLater()

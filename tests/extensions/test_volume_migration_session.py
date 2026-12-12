@@ -116,6 +116,22 @@ class Plugin(Plugin):
 """
 
 
+
+
+def _with_release_log(source):
+    """给入口源码加上按实例记录 ``release()`` 的类属性。"""
+    return source.replace(
+        "class Plugin(Plugin):\n",
+        "class Plugin(Plugin):\n    RELEASES = []\n\n",
+        1,
+    ).replace(
+        "    def create_panel(self, host):\n        return None\n",
+        "    def create_panel(self, host):\n        return None\n\n"
+        "    def release(self):\n        type(self).RELEASES.append(self)\n",
+        1,
+    )
+
+
 class MigrationSessionTestCase(unittest.TestCase):
     """装一个合成迁移插件，用两个真实体渲染会话搭出双视图宿主。"""
 
@@ -582,6 +598,69 @@ class VoxelLimitTests(MigrationSessionTestCase):
         self.assertIsNone(self.session_out._reveal)
         self.assertEqual(self.plugin.started, [])
         self.assertEqual(self.surfaces_out.intro_overlay.frames, [])
+
+
+class ReplacementTests(MigrationSessionTestCase):
+    """迁移中触发替换：两端体素恢复、观察者与定时器清理，旧实例恰好释放一次。"""
+
+    entry = _with_release_log(_ENTRY_TEMPLATE.format(points=240, duration=1.0))
+
+    def test_replacement_during_migration_restores_both_views(self):
+        started, _geometry = self.start()
+        self.assertTrue(started)
+        self.tick(0.2)
+        old = self.plugin
+        new = type(old)()
+        self.assertTrue(self.session.migration_active)
+
+        replacement = self.session.replace_instance(PLUGIN_ID, new)
+
+        self.assertEqual(replacement.state, "completed")
+        self.assertIs(self.manager.record(PLUGIN_ID).instance, new)
+        self.assertIsNone(self.session._migration)
+        self.assertFalse(self.session.migration_active)
+        self.assertIsNone(self.session_out._reveal)
+        self.assertIsNone(self.session_in._reveal)
+        self.assertEqual(self.plotter_out.iren.observers, {})
+        self.assertEqual(self.plotter_in.iren.observers, {})
+        timer = self.session._migration_timer
+        self.assertTrue(timer is None or not timer.isActive())
+        self.assertTrue(self.session_out.volume.GetVisibility())
+        self.assertTrue(self.session_in.volume.GetVisibility())
+        self.assertIsNone(self.session.migration_reveal_stats())
+        self.assertEqual(
+            sorted(old.finished), [("migrate_in", False), ("migrate_out", False)]
+        )
+        self.assertEqual(new.finished, [])
+        self.assertEqual(type(old).RELEASES, [old])
+
+        # 新实例可以重新开始一次迁移。
+        started_again, _geometry_again = self.start()
+        self.assertTrue(started_again)
+        self.assertIs(self.session._migration.instance, new)
+
+    def test_replacement_stops_a_running_migration_timer(self):
+        started = self.session.begin_volume_migration(self.geometry())
+        self.assertTrue(started)
+        timer = self.session._migration_timer
+        self.assertTrue(timer.isActive())
+        old = self.plugin
+        new = type(old)()
+
+        replacement = self.session.replace_instance(PLUGIN_ID, new)
+
+        self.assertEqual(replacement.state, "completed")
+        self.assertFalse(timer.isActive())
+        self.assertIsNone(self.session._migration)
+        self.assertIsNone(self.session_out._reveal)
+        self.assertIsNone(self.session_in._reveal)
+        self.assertEqual(self.plotter_out.iren.observers, {})
+        self.assertEqual(self.plotter_in.iren.observers, {})
+        self.assertEqual(
+            sorted(old.finished), [("migrate_in", False), ("migrate_out", False)]
+        )
+        self.assertEqual(type(old).RELEASES, [old])
+
 
 
 if __name__ == "__main__":

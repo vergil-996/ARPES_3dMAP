@@ -526,6 +526,8 @@ class PluginManager:
         self.root = Path(root) if root is not None else extension_root()
         self.store = PluginStore(self.root)
         self.records: Dict[str, PluginRecord] = {}
+        #: 已从记录上摘下、等待任务退出后释放的实例；只经 ``release_retired`` 释放。
+        self._retired: List[Plugin] = []
         #: 登记表损坏 / schema 未知时的诊断；非空即只读模式。
         self.registry_error = ""
         #: 启动时是否有其它活跃会话（决定卸载与清理是否被推迟）。
@@ -737,6 +739,9 @@ class PluginManager:
         self._shutdown_done = True
         for record in self.records.values():
             self._release_record(record)
+        for instance in list(self._retired):
+            self._release_instance(instance)
+        self._retired = []
         lease = self._lease
         self._lease = None
         if lease is not None:
@@ -749,10 +754,68 @@ class PluginManager:
         record.instance = None
         record.running = False
         if instance is not None:
-            try:
-                instance.release()
-            except Exception:
-                pass
+            PluginManager._release_instance(instance)
+
+    @staticmethod
+    def _release_instance(instance) -> None:
+        try:
+            instance.release()
+        except Exception:
+            pass
+
+    # -- 会话内实例交接（替换同 ID 的实例；不写登记表） -------------------
+    def retire_instance(self, plugin_id: str, instance) -> None:
+        """把一个实例从会话记录上摘下来，交给调用方等它的任务退出后释放。
+
+        记录上挂的正是它时清空记录（``running`` 置假）；摘下来的实例记入退役表，
+        之后只能通过 :meth:`release_retired` 释放，恰好一次。
+        """
+        if instance is None:
+            return
+        record = self.records.get(str(plugin_id))
+        if record is not None and record.instance is instance:
+            record.instance = None
+            record.running = False
+        if not any(candidate is instance for candidate in self._retired):
+            self._retired.append(instance)
+
+    def release_retired(self, instance) -> bool:
+        """释放一个已摘下的实例；返回是否真的释放（重复调用返回 False）。"""
+        if instance is None:
+            return False
+        for index, candidate in enumerate(self._retired):
+            if candidate is instance:
+                self._retired.pop(index)
+                self._release_instance(instance)
+                return True
+        return False
+
+    def adopt_instance(self, plugin_id: str, instance, *, manifest=None) -> None:
+        """把候选实例挂到记录上；旧实例必须已经摘下。不写登记表。"""
+        record = self.records.get(str(plugin_id))
+        if record is None:
+            raise PluginError(f"插件「{plugin_id}」没有会话记录，无法挂载实例。")
+        if instance is None:
+            raise PluginError("候选实例为空。")
+        if record.instance is not None:
+            raise PluginError(f"插件「{plugin_id}」的旧实例还没有摘下，不能挂载新实例。")
+        record.instance = instance
+        record.running = True
+        if manifest is not None:
+            record.manifest = manifest
+        version = str(getattr(record.manifest, "version", "") or "")
+        if version:
+            record.running_version = version
+        record.load_error = ""
+
+    def mark_not_running(self, plugin_id: str, reason: str) -> None:
+        """把插件记为本会话未运行并保留原因；不写登记表。"""
+        record = self.records.get(str(plugin_id))
+        if record is None:
+            return
+        record.instance = None
+        record.running = False
+        record.load_error = str(reason or "")
 
     # -- 期望配置操作（只改登记表，不动当前会话效果） ---------------------
     def install(self, path, *, source: Optional[InstallSource] = None) -> PluginManifest:

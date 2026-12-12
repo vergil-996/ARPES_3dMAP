@@ -410,6 +410,11 @@ class PluginManagerPanel(QWidget):
         capabilities = set(getattr(manifest, "capabilities", ()) or ())
         if CAPABILITY_PLUGIN_SETTINGS not in capabilities:
             return (False, False, "")
+        lifecycle = getattr(self.session, "plugin_lifecycle", None)
+        if callable(lifecycle):
+            kind, reason = lifecycle(str(record.plugin_id))
+            if kind in ("replacing", "exiting"):
+                return (True, False, reason)
         if self.manager.registry_error:
             return (True, False, "插件登记表异常，当前只读。")
         if record.unconfirmed_reason:
@@ -497,8 +502,15 @@ class PluginManagerPanel(QWidget):
         dialog.show()
         return dialog
 
-    def _forget_settings_dialog(self, plugin_id):
-        self._settings_dialogs.pop(str(plugin_id), None)
+    def _forget_settings_dialog(self, plugin_id, dialog=None):
+        """摘掉该插件的设置对话框；给出 ``dialog`` 时只摘它自己。
+
+        旧窗口的延迟关闭事件按插件 ID 找窗口：没有这层核对，它会把新窗口从表里忘掉。
+        """
+        key = str(plugin_id)
+        if dialog is not None and self._settings_dialogs.get(key) is not dialog:
+            return
+        self._settings_dialogs.pop(key, None)
 
     def _close_settings_dialogs(self):
         """关闭全部插件设置对话框并释放面板；可重复调用。"""

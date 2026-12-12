@@ -203,6 +203,39 @@ class PluginDerivedFlowTests(unittest.TestCase):
         }
 
     # ------------------------------------------------------------------ 用例
+    def test_replacement_invalidates_derived_cache_and_uses_the_new_instance(self):
+        self.create_derived_page()
+        specs = self.derived_specs()
+        self.assertEqual(len(specs), 1)
+        page_id = specs[0].page_id
+        # 创建时已经算过一次：结果在缓存里。
+        self.assertIn(page_id, self.session._derived._cache)
+        record = self.manager.record("edc_waterfall")
+        old = record.instance
+        new = type(old)()
+        calls = []
+        original = new.compute_derived_result
+
+        def counting(source):
+            calls.append(source.source.source_page_id)
+            return original(source)
+
+        new.compute_derived_result = counting
+
+        replacement = self.session.replace_instance("edc_waterfall", new)
+
+        self.assertEqual(replacement.state, "completed")
+        self.assertIs(record.instance, new)
+        # 该插件的派生页缓存失效；派生页按新实例重算。
+        self.assertNotIn(page_id, self.session._derived._cache)
+        context = self.session.derived_render_context(specs[0])
+        self.assertEqual(context["view"], "waterfall")
+        self.assertEqual(calls, [SOURCE_PAGE_ID])
+        self.assertIn(page_id, self.session._derived._cache)
+        # 动作菜单重新向新实例查询。
+        actions = list(self.analyzer._integration_actions_for_parent(SOURCE_PAGE_ID))
+        self.assertIn(("edc_waterfall:create", "EDC瀑布图", 20.0), actions)
+
     def test_action_registration_and_page_creation(self):
         actions = list(self.analyzer._integration_actions_for_parent(SOURCE_PAGE_ID))
         self.assertEqual(actions, [

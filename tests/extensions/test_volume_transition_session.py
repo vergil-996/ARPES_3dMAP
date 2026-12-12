@@ -157,6 +157,22 @@ def entry_source(*, points=300, duration=2.0, frame=None, alpha="None"):
     return _ENTRY_TEMPLATE.format(points=points, duration=duration, frame=body)
 
 
+
+
+def _with_release_log(source):
+    """给入口源码加上按实例记录 ``release()`` 的类属性。"""
+    return source.replace(
+        "class Plugin(Plugin):\n",
+        "class Plugin(Plugin):\n    RELEASES = []\n\n",
+        1,
+    ).replace(
+        "    def create_panel(self, host):\n        return None\n",
+        "    def create_panel(self, host):\n        return None\n\n"
+        "    def release(self):\n        type(self).RELEASES.append(self)\n",
+        1,
+    )
+
+
 class _SlowOverlay(FakeOverlay):
     """每帧绘制都要花时间：用推进假时钟代替真的等待。"""
 
@@ -1128,6 +1144,60 @@ class AutoAndBothTransitionTests(TransitionSessionTestCase):
         self.assertIsNone(self.session._transition)
         self.assertEqual(self.plugin.finished, [False, False])
         self.assert_single_component()
+
+
+class ReplacementTests(TransitionSessionTestCase):
+    """单视图过渡中触发替换：走同一条退出路径，旧实例恰好释放一次。"""
+
+    entry = _with_release_log(entry_source())
+
+    def test_replacement_during_transition_restores_the_volume(self):
+        self.assertTrue(self.begin_enter())
+        self.tick(0.3)
+        old = self.plugin
+        new = type(old)()
+        self.assertTrue(self.session.transition_active)
+        self.assertIsNotNone(self.volume_session._reveal)
+
+        replacement = self.session.replace_instance(PLUGIN_ID, new)
+
+        self.assertEqual(replacement.state, "completed")
+        self.assertIs(self.manager.record(PLUGIN_ID).instance, new)
+        self.assertIsNone(self.session._transition)
+        self.assertFalse(self.session.transition_active)
+        self.assertIsNone(self.volume_session._reveal)
+        self.assertFalse(self.overlay.active)
+        timer = self.session._transition_timer
+        self.assertTrue(timer is None or not timer.isActive())
+        self.assertTrue(self.volume_session.volume.GetVisibility())
+        self.assertEqual(old.finished, [False])
+        self.assertEqual(new.finished, [])
+        self.assertEqual(type(old).RELEASES, [old])
+
+        # 新实例可以重新播放一次过渡。
+        self.assertTrue(self.begin_exit())
+        self.assertIs(self.session._transition.instance, new)
+
+    def test_replacement_stops_a_running_transition_timer(self):
+        self.set_current(self.full_context)
+        self.assertTrue(
+            self.session.begin_volume_transition("enter", self.cropped_context)
+        )
+        timer = self.session._transition_timer
+        self.assertTrue(timer.isActive())
+        old = self.plugin
+        new = type(old)()
+
+        replacement = self.session.replace_instance(PLUGIN_ID, new)
+
+        self.assertEqual(replacement.state, "completed")
+        self.assertFalse(timer.isActive())
+        self.assertIsNone(self.session._transition)
+        self.assertIsNone(self.volume_session._reveal)
+        self.assertFalse(self.overlay.active)
+        self.assertEqual(old.finished, [False])
+        self.assertEqual(type(old).RELEASES, [old])
+
 
 
 if __name__ == "__main__":

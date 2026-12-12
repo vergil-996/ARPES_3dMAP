@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -22,6 +23,7 @@ from PyQt5.QtWidgets import QApplication
 
 from bandscope.app.refactored_app import My3DAnalyzer
 from bandscope.app_metadata import APP_VERSION
+from bandscope.extensions.api import AnalysisCurve1D
 from bandscope.extensions.plugin_host import PluginSession
 from bandscope.extensions.plugin_manager import PluginManager, install_package
 from bandscope.ui.page_render_control import RenderControlPage
@@ -137,6 +139,8 @@ class PluginAnalysisFlowTests(unittest.TestCase):
         page.set_extension_card_visible = set_visible_and_capture
         self.analyzer.page_render = page
         self.session.mount_analysis_cards(page)
+        #: 按挂载顺序记下 ``(plugin_id, 面板)``；替换实例后新面板也记在这里。
+        self.mounted_panels = panels
         return dict(panels)
 
     def test_analysis_cards_start_hidden_and_follow_2d_visibility(self):
@@ -227,6 +231,72 @@ class PluginAnalysisFlowTests(unittest.TestCase):
         self.assertEqual(mounted, [])
         self.assertEqual(self.session.card_ids(), [])
         self.assertIn("integral_demo", self.mount_panels())
+
+    def test_replacement_keeps_results_and_late_old_signal_creates_nothing(self):
+        panels = self.mount_panels()
+        panels["integral_demo"].on_run()
+        self.assertTrue(self.wait_for_result())
+        self.assertEqual(len(self.result_specs()), 1)
+        record = self.manager.record("integral_demo")
+        old = record.instance
+        new = type(old)()
+        callbacks = []
+        new.on_analysis_finished = (
+            lambda handle, status, detail="": callbacks.append(status)
+        )
+        old_bridge = self.session.host_for("integral_demo")
+
+        # 旧实例的任务已经算完，信号还排在主线程的队列里。
+        finished = threading.Event()
+
+        def work(snapshot, params, cancel):
+            try:
+                return AnalysisCurve1D(
+                    x=np.asarray(snapshot.y, dtype=float),
+                    y=np.asarray(snapshot.data, dtype=float).sum(axis=0),
+                    title="旧任务",
+                )
+            finally:
+                finished.set()
+
+        handle = old_bridge.submit_analysis(
+            old_bridge.capture_analysis_input(), work, title="旧任务"
+        )
+        self.assertIsNotNone(handle)
+        self.assertTrue(finished.wait(5))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.session._analysis_runner.owner_active(
+            old_bridge.instance_token
+        ):
+            time.sleep(0.005)
+
+        replacement = self.session.replace_instance("integral_demo", new)
+
+        self.assertEqual(replacement.state, "completed")
+        self.assertIs(record.instance, new)
+        self.assertEqual(self.session.analysis_card_ids(), ["integral_demo"])
+        self.assertEqual(len(self.session._analysis_cards), 1)
+        # 晚到信号只清理它自己的记录：不建页、不回调新实例。
+        self.assertTrue(self.wait_for(lambda: self.session._snapshots == {}))
+        self.assertEqual(len(self.result_specs()), 1)
+        self.assertEqual(callbacks, [])
+
+        # 新面板端到端再跑一次，结果登记到来源页。
+        new_panel = self.mounted_panels[-1][1]
+        new_panel.on_run()
+        self.assertTrue(self.wait_for(lambda: len(self.result_specs()) == 2))
+        self.assertEqual(self.result_specs()[1].source_page_id, SOURCE_PAGE_ID)
+        self.assertEqual(callbacks, ["succeeded"])
+
+        # 原有结果页仍在，且仍可展示与导出。
+        spec = self.result_specs()[0]
+        context = self.analyzer._get_plugin_curve_context(spec)
+        np.testing.assert_array_equal(
+            np.asarray(context["y_data"]), SOURCE_DATA.sum(axis=0)
+        )
+        title, default_name, payload = self.analyzer._build_plugin_curve_export_payload(spec)
+        self.assertTrue(default_name.endswith(".mat"))
+        np.testing.assert_allclose(payload["intensity"], SOURCE_DATA.sum(axis=0).astype(np.float32))
 
     def test_result_survives_plugin_shutdown(self):
         panels = self.mount_panels()

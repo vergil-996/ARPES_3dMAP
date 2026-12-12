@@ -254,6 +254,30 @@ class PluginSettingsDialogTests(unittest.TestCase):
         self.assertIn("不是该插件的派生结果页", text)
         self.assertIn("不是该插件的派生结果页", dialog.status.text())
 
+    def test_forget_only_removes_the_dialog_it_is_given(self):
+        panel, _window, _session, _plugin = self.make_panel()
+        first = panel.open_plugin_settings(PLUGIN_ID)
+        # 旧窗口的延迟关闭事件：按插件 ID 找窗口时不能把新窗口忘掉。
+        panel._settings_dialogs[PLUGIN_ID] = object()
+        panel._forget_settings_dialog(PLUGIN_ID, first)
+        self.assertIn(PLUGIN_ID, panel._settings_dialogs)
+        panel._settings_dialogs[PLUGIN_ID] = first
+        panel._forget_settings_dialog(PLUGIN_ID, first)
+        self.assertNotIn(PLUGIN_ID, panel._settings_dialogs)
+
+    def test_entry_is_disabled_while_the_instance_is_being_replaced(self):
+        record = _record()
+        panel, _window, session, _plugin = self.make_panel(records=(record,))
+        session.plugin_lifecycle = (
+            lambda plugin_id: ("exiting", "插件仍在退出：上一个分析任务还没有结束。")
+        )
+
+        visible, enabled, reason = panel._settings_entry_state(record)
+
+        self.assertTrue(visible)
+        self.assertFalse(enabled)
+        self.assertIn("仍在退出", reason)
+
     def test_apply_button_only_exists_for_derived_plugins(self):
         records = (
             _record(),

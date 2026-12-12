@@ -227,6 +227,13 @@ class DerivedPageController:
         return "plugin_settings" in capabilities
 
     def _instance(self, plugin_id: str):
+        lifecycle = getattr(self.session, "plugin_lifecycle", None)
+        if callable(lifecycle):
+            kind, reason = lifecycle(str(plugin_id))
+            if kind != "running":
+                raise DerivedSourceUnavailable(
+                    reason or f"插件「{plugin_id}」当前没有加载，无法创建或重算派生结果。"
+                )
         record = self.session.manager.record(str(plugin_id))
         instance = getattr(record, "instance", None) if record is not None else None
         if instance is None:
@@ -239,8 +246,12 @@ class DerivedPageController:
     def integration_actions(self) -> List[Tuple[str, str, float]]:
         """收集已加载插件注册的动作：``(稳定键, 展示文本, 排序权重)``。"""
         actions: List[Tuple[str, str, float]] = []
+        open_records = getattr(self.session, "record_is_open", None)
         for record in self.session.manager.ready_plugins():
             if not self.is_derived_plugin(record):
+                continue
+            if callable(open_records) and not open_records(record):
+                # 替换 / 退出期间不提供新动作。
                 continue
             try:
                 declared = list(record.instance.integration_actions() or ())
@@ -296,6 +307,7 @@ class DerivedPageController:
                 "key": self._cache_key(page_id, source, params),
                 "context": self._context_from_result(source, input2d, validated),
                 "notified": False,
+                "plugin_id": str(source.plugin_id),
             }
             remember = getattr(window, "_remember_derived_recipe", None)
             if remember is not None:
@@ -539,6 +551,7 @@ class DerivedPageController:
             "key": key,
             "context": context,
             "notified": False,
+            "plugin_id": str(source.plugin_id),
         }
         remember = getattr(self.window, "_remember_derived_recipe", None)
         if remember is not None:
@@ -591,6 +604,17 @@ class DerivedPageController:
         """换数据文件后所有冻结来源与缓存一律作废。"""
         self._cache.clear()
         self._actions_cache = None
+
+    def invalidate_plugin(self, plugin_id: str) -> None:
+        """按插件作废派生动作与派生页缓存；已生成的分析结果页不在这里。
+
+        替换实例时用：动作菜单重新向新实例查询，派生页按新实例重算。
+        """
+        key = str(plugin_id)
+        self._actions_cache = None
+        for page_id, entry in list(self._cache.items()):
+            if str(entry.get("plugin_id") or "") == key:
+                self._cache.pop(page_id, None)
 
     # ------------------------------------------------------------------
     # 默认值与当前结果页

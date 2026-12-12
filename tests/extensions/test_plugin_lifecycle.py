@@ -108,6 +108,37 @@ class ReleaseOnceTests(LifecycleTestCase):
 
         self.assertEqual(self._release_count(log), 1)
 
+    def test_replacement_releases_each_instance_exactly_once(self):
+        from PyQt5.QtWidgets import QApplication
+
+        from bandscope.app.qt_bootstrap import configure_qt_plugin_path
+
+        configure_qt_plugin_path()
+        QApplication.instance() or QApplication([])
+
+        log = Path(self._root.name) / "release.log"
+        self._install_release_logging(log)
+        manager = self.make_manager()
+        manager.startup()
+        record = manager.record(PLUGIN_ID)
+        self.assertTrue(record.ready, record.load_error)
+
+        session = PluginSession(SimpleNamespace(toast_manager=None), manager=manager)
+        self.addCleanup(session.shutdown)
+        old = record.instance
+        registry = self.root / "registry.json"
+        before = registry.read_bytes()
+
+        # 连续两次替换：每个被换下的实例恰好释放一次。
+        self.assertEqual(session.replace_instance(PLUGIN_ID, type(old)()).state, "completed")
+        self.assertEqual(session.replace_instance(PLUGIN_ID, type(old)()).state, "completed")
+        self.assertEqual(self._release_count(log), 2)
+
+        session.shutdown()
+        self.assertEqual(self._release_count(log), 3)
+        # 会话内替换不写登记表。
+        self.assertEqual(registry.read_bytes(), before)
+
     def test_panel_failure_releases_the_created_instance(self):
         from PyQt5.QtWidgets import QApplication
 
