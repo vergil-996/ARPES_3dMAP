@@ -388,7 +388,9 @@ class LateSignalTests(ReplacementTestCase):
         self.assertEqual(replacement.state, "completed")
         self.assertEqual(len(self.window.created_pages), 1)
         # 信号投递后只清理它自己的快照与提交记录。
-        self.assertTrue(self.pump(lambda: self.session._snapshots == {}))
+        self.assertTrue(self.pump(
+            lambda: self.session._snapshots == {} and self.session._task_owners == {}
+        ))
         self.assertEqual(len(self.window.created_pages), 1)
         self.assertEqual(old.finished, [("succeeded", "")])
         self.assertEqual(new.finished, [])
