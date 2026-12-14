@@ -7,21 +7,39 @@ import os
 import re
 import secrets
 import tempfile
+import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
+from bandscope.agent.grants import REAL, SEND, checked, default_scopes, missing_scopes
 from bandscope.agent.recovery import fingerprint, operation_key
-from bandscope.agent.tools import TOOLS, TARGET, Rejected, failure, invalid, is_write
+from bandscope.agent.runs import RunLog, StepRecord, status_of
+from bandscope.agent.tasks import TaskRegistry
+from bandscope.agent.tools import (
+    TOOLS, TARGET, LIBRARY_TOOLS, Rejected, catalog_digest, failure, invalid, is_write, required_scopes,
+)
 from bandscope.app.agent_memory import TaskMemory, remember, stale
 from bandscope.app.agent_workspace import create_result, manage_view
 from bandscope.ui.view_grid import MAX_VIEWS
 from bandscope.app.analysis_operations import (
     EdcAnalysisRequest, resolve_target, run_selection_edc, runtime_for,
 )
-from bandscope.app.result_export_operations import Result1DExportRequest, display_flip_for_target, export_1d_result
+from bandscope.app.plugin_result_pages import (
+    CURVES_PAGE_KIND,
+    MAP_PAGE_KIND,
+    normalize_curves,
+    normalize_map,
+)
+from bandscope.app.result_export_operations import (
+    MapExportRequest,
+    Result1DExportRequest,
+    display_flip_for_target,
+    export_1d_result,
+    export_map_result,
+)
 from bandscope.core.axis_units import axis_label
 from bandscope.core.result_1d import CURVE_1D_PAGE_KINDS
 from bandscope.processing.edc_operation import AXIS_PAGE_KINDS, EdcOperationError
@@ -50,11 +68,80 @@ def _axis(core, key):
             "range": [float(finite.min()), float(finite.max())] if finite.size else None}
 
 
+def _plugin_result_axes(spec):
+    """插件结果页自己声明的轴：坐标、单位与物理量都来自冻结快照。
+
+    这类页面不重算、不读当前数据；描述它们时借用活动数据源的 X/Y/E 会把
+    坐标和单位说错，因此单独给出 honest 的两条轴。
+    """
+    kind = str(getattr(spec, "page_kind", "") or "")
+    params = dict(getattr(spec, "params", None) or {})
+    if kind == CURVES_PAGE_KIND:
+        snapshot = normalize_curves(params)
+        if snapshot is None:
+            return None
+        x = np.asarray(snapshot["x"], dtype=np.float64)
+        values = np.concatenate(
+            [np.asarray(item["y_data"], dtype=np.float64) for item in snapshot["series"]]
+        )
+        finite = values[np.isfinite(values)]
+        return {
+            "x": {"label": snapshot["xlabel"], "count": int(x.size), "source": "declared",
+                  "unit": None, "descending": bool(x.size and x[0] > x[-1]),
+                  "range": [float(x.min()), float(x.max())]},
+            "y": {"label": snapshot["ylabel"], "count": int(finite.size), "source": "declared",
+                  "unit": None, "descending": False,
+                  "range": ([float(finite.min()), float(finite.max())]
+                            if finite.size else None)},
+        }
+    if kind == MAP_PAGE_KIND:
+        snapshot = normalize_map(params)
+        if snapshot is None:
+            return None
+        x = np.asarray(snapshot["x"], dtype=np.float64)
+        y = np.asarray(snapshot["y"], dtype=np.float64)
+        data = np.asarray(snapshot["data"], dtype=np.float64)
+        finite = data[np.isfinite(data)]
+        return {
+            "X": {"label": snapshot["xlabel"], "count": int(x.size), "source": "declared",
+                  "unit": snapshot["x_unit"] or None, "descending": bool(x[0] > x[-1]),
+                  "range": [float(x.min()), float(x.max())]},
+            "Y": {"label": snapshot["ylabel"], "count": int(y.size), "source": "declared",
+                  "unit": snapshot["y_unit"] or None, "descending": bool(y[0] > y[-1]),
+                  "range": [float(y.min()), float(y.max())]},
+            "value": {"label": snapshot["value_label"], "count": int(finite.size),
+                      "source": "declared", "unit": snapshot["value_unit"] or None,
+                      "descending": False,
+                      "range": ([float(finite.min()), float(finite.max())]
+                                if finite.size else None)},
+        }
+    return None
+
+
+def _artifacts(name, args, receipt):
+    """What a step produced: opaque page, file, image and measurement references."""
+    items = []
+    if receipt.get("result_page_id"):
+        items.append(("page", str(receipt["result_page_id"])[:128]))
+    elif receipt.get("page_id") and (name == "create_result" or
+                                     (name == "manage_view" and args.get("action") == "new")):
+        items.append(("page", str(receipt["page_id"])[:128]))
+    for page in receipt.get("new_page_ids") or ():
+        items.append(("page_unverified", str(page)[:128]))
+    if receipt.get("filename"):
+        items.append(("file", str(receipt["filename"])[:128]))
+    if receipt.get("image_id"):
+        items.append(("image", str(receipt["image_id"])[:128]))
+    if receipt.get("result_id"):
+        items.append(("measurement", str(receipt["result_id"])[:128]))
+    return tuple(items)
+
+
 class AgentSession:
     """One grant, scoped to explicitly selected sources and one output directory."""
 
     def __init__(self, window, sources, directory=None, *, mode="auto", confirm=None, approve_image=None,
-                 memory=None, show_preview=None):
+                 memory=None, show_preview=None, goal="", scopes=None, extra_scopes=()):
         if mode not in MODES:
             raise ValueError("Unknown permission level")
         self.window = window
@@ -72,6 +159,12 @@ class AgentSession:
         self.cancelled = lambda: False
         self.local = memory is not None
         self._epoch = 0
+        self._fixed_scopes = None if scopes is None else checked(scopes)
+        self._extra_scopes = checked(extra_scopes)
+        self._depth = 0
+        self.flow_runs = {}
+        self.runs = RunLog("run-" + secrets.token_hex(8), goal=goal, catalog=catalog_digest())
+        self.tasks = TaskRegistry()
         self.update(sources, directory, mode)
         window.__dict__.setdefault("_analysis_grants", weakref.WeakSet()).add(self)
         if self.local:
@@ -79,6 +172,14 @@ class AgentSession:
 
     def update(self, sources, directory, mode):
         """Apply a changed grant to the live session; the next call already sees it."""
+        self._reset()
+        self.sources = frozenset(sources)
+        self.directory = Path(directory).resolve(strict=True) if directory else None
+        self.mode = mode
+        self._note_grant()
+
+    def _reset(self):
+        """Invalidate what the previous grant produced, including its running tasks."""
         self._epoch += 1
         if hasattr(self, "memory"):
             self.memory.clear()
@@ -87,11 +188,28 @@ class AgentSession:
         self.results.clear()
         self.copied_curve = None
         self._image_bytes = 0
-        self.sources = frozenset(sources)
-        self.directory = Path(directory).resolve(strict=True) if directory else None
-        self.mode = mode
         self._plots.clear()
         self._outgoing.clear()
+        self.flow_runs.clear()
+        self.tasks.cancel_all()
+        # A grant is one making task: its synthetic test budget starts over with it.
+        self.synthetic_tests = 0
+        self.task_results = {}
+
+    def _note_grant(self):
+        granted = default_scopes(self.sources, self.directory, self.approve_image) | self._extra_scopes
+        self.scopes = self._fixed_scopes if self._fixed_scopes is not None else granted
+        self.runs.grant(self._epoch, sources=sorted(self.sources), has_directory=self.directory is not None,
+                        mode=self.mode, scopes=self.scopes)
+
+    def set_scopes(self, scopes):
+        """Change the granted authorizations. Each one is checked on its own from now on."""
+        fixed = checked(scopes)
+        if fixed == self.scopes:
+            return
+        self._fixed_scopes = fixed
+        self._reset()
+        self._note_grant()
 
     def revoke(self, *, end_turn=False):
         self.active = False
@@ -103,10 +221,14 @@ class AgentSession:
         self.copied_curve = None
         self._plots.clear()
         self._outgoing.clear()
+        self.tasks.cancel_all()
+        if not self.runs.ended:
+            self.runs.end("turn_ended" if end_turn else "revoked")
 
     def available(self):
         tools = {k: v for k, v in TOOLS.items()
-                 if self.active and (self.directory or k != "export_1d")
+                 if self.active and not missing_scopes(self.scopes, v.scopes)
+                 and (self.directory or k not in ("export_1d", "export_map"))
                  and (self.approve_image or k != "observe_plot")}
         if self.local and "observe_plot" in tools:
             tool = tools["observe_plot"]
@@ -120,10 +242,60 @@ class AgentSession:
             raise Rejected("revoked")
 
     def call(self, name, args):
-        if self.busy:
-            return failure("busy")
-        self.busy = True
-        self._started = self._epoch
+        """Host entry shared by the built-in assistant and MCP. Every step is recorded."""
+        # A request that arrives while a step is running is refused; a flow uses step().
+        started, epoch, trace = time.time(), self._epoch, {"executed": False}
+        if self._depth:
+            result = failure("busy")
+        else:
+            self._depth += 1
+            try:
+                result = self._call(name, args, trace)
+            finally:
+                self._depth -= 1
+        self._record(name, args, result, started, epoch, trace)
+        return result
+
+    def step(self, name, args):
+        """One step of a flow the host is already running; it shares the outer call's guard."""
+        started, epoch, trace = time.time(), self._epoch, {"executed": False}
+        self._depth += 1
+        try:
+            result = self._call(name, args, trace)
+        finally:
+            self._depth -= 1
+        self._record(name, args, result, started, epoch, trace)
+        return result
+
+    def _record(self, name, args, result, started, epoch, trace):
+        try:
+            tool = TOOLS.get(name) if isinstance(name, str) else None
+            call = args if isinstance(args, dict) else {}
+            receipt = result if isinstance(result, dict) else {}
+            key = call.get("request_id")
+            executed = receipt.get("executed", trace["executed"])
+            self.runs.record(StepRecord(
+                step_id=str(key)[:128] if isinstance(key, str) and key else self.runs.next_step_id(),
+                tool=str(name)[:64], tool_version=tool.version if tool else 0,
+                params_digest=_digest([name, {k: v for k, v in call.items() if k != "request_id"}]),
+                target=(str(call.get("source_id", ""))[:128], str(call.get("page_id", ""))[:128]),
+                revision=str(call.get("revision") or receipt.get("revision") or "")[:64],
+                scopes=tuple(sorted(required_scopes(name, call))) if tool else (),
+                grant_epoch=epoch, status=status_of(bool(receipt.get("ok")), executed), executed=executed,
+                artifacts=_artifacts(name, call, receipt), error_code=str(receipt.get("error_code", ""))[:64],
+                started=started, ended=time.time()))
+        except Exception:
+            # A record must never fail a step; count the gap instead.
+            self.runs.unrecorded += 1
+
+    def _call(self, name, args, trace):
+        # Only the outermost call owns the re-entrancy guard; a flow runs its steps inside it.
+        outer = self._depth == 1
+        if outer:
+            if self.busy:
+                return failure("busy")
+            self.busy = True
+            self._started = self._epoch
         writing = False
         try:
             self._check()
@@ -131,7 +303,12 @@ class AgentSession:
             if name not in tools:
                 return failure("not_authorized")
             tools[name].validate(args)
-            if name != "get_workspace" and args["source_id"] not in self.sources:
+            missing = missing_scopes(self.scopes, required_scopes(name, args))
+            if missing:
+                if missing == (SEND,):
+                    return failure("image_declined")
+                return failure("not_authorized", missing_scopes=list(missing))
+            if "source_id" in args and args["source_id"] not in self.sources:
                 return failure("not_authorized")
             if "revision" in args and not re.fullmatch(r"[0-9a-f]{24}", args["revision"]):
                 raise stale("invalid_revision", "先调用 describe_page，下一批使用真实 revision，禁止占位符。",
@@ -153,13 +330,14 @@ class AgentSession:
             if write and step in self.memory.writes:
                 return failure("repeated_operation", executed=False, next_action="已核对原结果，请继续下一步。")
             destination = None
-            if name == "export_1d":
+            if name in ("export_1d", "export_map"):
                 destination = self._destination(args)
             # Images and scientific submissions need the rendered plot or measured values
             # on the approval card. Ask once, when those are available.
             sends_image = name == "observe_plot" or (name == "preview" and args.get("image"))
             if (self.mode == "ask" and not sends_image and name != "commit_result") or (
-                    self.mode == "auto" and (name == "export_1d" or args.get("action") == "delete_page")):
+                    self.mode == "auto" and (name in ("export_1d", "export_map")
+                                              or args.get("action") == "delete_page")):
                 locked = None
                 if write and "revision" not in args:
                     locked = self._execute("describe_page", args)
@@ -168,17 +346,19 @@ class AgentSession:
                 if locked:
                     self.recheck(locked)
             self._check()
-            if write:
+            if write and "source_id" in args:
                 source = self.window.source_manager.get(args["source_id"])
                 if source is None:
                     return failure("source_not_found", executed=False)
                 original_pages = set(source.page_ids)
                 writing = True
+            trace["executed"] = True
             result = self._execute(name, args)
             self._check()
             if key and result["ok"]:
                 self.history[key] = (_digest([name, args]), result)
-                if write and (self.local or name == "commit_result"):
+                if write and "page_id" in args and name not in LIBRARY_TOOLS and (
+                        self.local or name == "commit_result"):
                     self.memory.completed(step, name, args, result, destination)
             return result
         except Rejected as exc:
@@ -192,13 +372,19 @@ class AgentSession:
             if writing:
                 self.memory.uncertain = True
                 source = self.window.source_manager.get(args["source_id"])
-                created = sorted(set(source.page_ids) - original_pages) if source else []
+                created = (sorted(set(source.page_ids) - original_pages)
+                           if source and "source_id" in args else [])
                 return failure("write_unknown", executed=None, requires_user=True,
                                new_page_ids=created, destination_exists=bool(destination and destination.exists()),
                                next_action="无法确认写入结果，请核对工作区或导出目录，禁止换编号重试。")
             return failure("io_error" if isinstance(exc, OSError) else "operation_failed")
         finally:
-            self.busy = False
+            if outer:
+                self.busy = False
+
+    def library(self):
+        """The window's personal plugin library, or None when the host has none."""
+        return self.window.__dict__.get("_personal_library")
 
     def _workspace(self):
         manager = self.window.source_manager
@@ -208,6 +394,8 @@ class AgentSession:
             sid = source.session_id
             if sid not in self.sources or manager.is_closing(sid):
                 continue
+            if missing_scopes(self.scopes, (REAL,)):
+                break  # Without the real-run grant the workspace lists nothing.
             pages = []
             for pid in source.page_ids:
                 target = resolve_target(self.window, EdcAnalysisRequest(sid, pid))
@@ -227,6 +415,10 @@ class AgentSession:
         params = spec.params or {}
         selectors = self.window.selection_controller.page_selections
         axes = {k: _axis(core, k) for k in ("X", "Y", "E", "delay") if k in core.coords}
+        # 冻结的插件结果页有自己的坐标、单位与物理量：不借用当前数据源的轴。
+        declared_axes = _plugin_result_axes(spec)
+        if declared_axes is not None:
+            axes = declared_axes
         interval = params.get("time_interval") or {}
         interval = {k: float(interval[k]) for k in ("low", "up") if k in interval}
         actions = ["manage_view"]
@@ -235,16 +427,20 @@ class AgentSession:
         if spec.page_kind == "home" or spec.page_kind in AXIS_PAGE_KINDS:
             actions.extend(("run_selection_edc", "measure", "preview", "commit_result"))
         if self.approve_image and (spec.page_kind == "home" or spec.page_kind in AXIS_PAGE_KINDS
-                                   or spec.page_kind in CURVE_1D_PAGE_KINDS):
+                                   or spec.page_kind in CURVE_1D_PAGE_KINDS
+                                   or spec.page_kind == MAP_PAGE_KIND):
             actions.append("observe_plot")
         if self.directory and spec.page_kind in CURVE_1D_PAGE_KINDS:
             actions.append("export_1d")
+        if self.directory and spec.page_kind == MAP_PAGE_KIND:
+            actions.append("export_map")
         # Exclude transient view and widget state.
         state = {k: v for k, v in params.items() if k not in ("control_state", "camera")}
         parts = dict(
             target=(target.source_id, spec.page_id), instance=(id(target.session), id(core), id(core.raw_data)),
             scan=_digest([interval, runtime._time_indices_for_spec(spec)]),
-            axes=_digest([{k: core.coords[k] for k in axes}, axes, display_flip_for_target(self.window, target)]),
+            axes=_digest([{k: core.coords.get(k) for k in axes}, axes,
+                          display_flip_for_target(self.window, target)]),
             selections=_digest([selectors.creation_revision(spec.page_id), list(entries.values())]),
             page=_digest([spec.page_kind, spec.data_scope_id,
                           self.window._session_denoise_generation(target.session),
@@ -259,6 +455,18 @@ class AgentSession:
                     **(dict(measured=measured, source_page_id=spec.source_page_id) if measured else {}))
 
     def _execute(self, name, args):
+        if name in LIBRARY_TOOLS:
+            from bandscope.app.agent_flows import library_call
+            return library_call(self, name, args)
+        if name == "task_status":
+            self.tasks.reap()
+            status = self.tasks.query(args["task_id"])
+            if status is None:
+                return failure("unknown_task", task_id=str(args["task_id"])[:64], executed=False)
+            return dict(ok=True, **status, result=self.task_results.get(str(args["task_id"])))
+        if name == "task_stop":
+            return dict(ok=self.tasks.cancel(args["task_id"]), task_id=str(args["task_id"])[:64],
+                        executed=False)
         if name == "get_workspace":
             return self._workspace()
         sid, pid = args["source_id"], args["page_id"]
@@ -287,6 +495,8 @@ class AgentSession:
             return analysis_call(self, target, name, page, args)
         if name == "export_1d":
             return self._export(args)
+        if name == "export_map":
+            return self._export_map(args)
         ids = args.get("selection_ids", list(entries))
         if not ids or not set(ids).issubset(entries):
             raise Rejected("invalid_selection" if ids else "no_selections")
@@ -326,6 +536,8 @@ class AgentSession:
     def _observe(self, target, page, args):
         from bandscope.rendering.agent_plot import render_plot
 
+        if str(getattr(target.spec, "page_kind", "")) in (CURVES_PAGE_KIND, MAP_PAGE_KIND):
+            return self._observe_plugin_result(target, page, args)
         previous, redrawn, origin = self.panel(page, args)
         runtime = runtime_for(self.window, target)
         if origin is None:
@@ -337,6 +549,43 @@ class AgentSession:
         png, panels, metadata = render_plot(
             context, page, args, previous, flip=display_flip_for_target(self.window, target))
         return self.approve_plot(page, png, panels, metadata, redrawn, origin=origin)
+
+    def _observe_plugin_result(self, target, page, args):
+        """冻结的插件结果页：离屏重绘同一份快照（曲线组或多曲线 / 二维网格）。"""
+        from bandscope.app.plugin_result_pages import (
+            curves_publication_payload,
+            map_publication_payload,
+        )
+        from bandscope.exporting.plugin_result_figures import render_curves_png, render_map_png
+
+        if args.get("indices") is not None or args.get("plane") is not None or args.get("region") is not None:
+            raise invalid("region", "冻结的插件结果页不支持切片或圈选，直接取整图即可")
+        if "image_id" in args:
+            reference = self._plots.get(args["image_id"])
+            if not reference and self.local:
+                reference = self.memory.plots.get(fingerprint(args["image_id"]))
+            if not reference or reference[0] != page["revision"]:
+                raise stale("image_expired", "图片引用已过期，重新核对原页后取整图。",
+                            decision=False, field="image_id")
+        spec = target.spec
+        params = dict(getattr(spec, "params", None) or {})
+        if spec.page_kind == CURVES_PAGE_KIND:
+            snapshot = normalize_curves(params)
+            if snapshot is None:
+                raise Rejected("empty_plot")
+            png = render_curves_png(curves_publication_payload(spec.title, snapshot))
+            metadata = {"curve_count": int(snapshot["curve_count"])}
+        else:
+            snapshot = normalize_map(params)
+            if snapshot is None:
+                raise Rejected("empty_plot")
+            png = render_map_png(map_publication_payload(snapshot))
+            metadata = {
+                "shape": [int(value) for value in snapshot["point_count"]],
+                "value_label": snapshot["value_label"],
+                "value_unit": snapshot["value_unit"],
+            }
+        return self.approve_plot(page, png, (), metadata)
 
     def recheck(self, page):
         self._check()
@@ -383,6 +632,29 @@ class AgentSession:
         if image is None:
             raise Rejected("revoked")
         return image
+
+    def _export_map(self, args):
+        dest = self._destination(args)
+        if os.path.lexists(dest):
+            raise Rejected("file_exists")
+        # Publish a completed sibling without an overwrite race.
+        with tempfile.TemporaryDirectory(dir=self.directory) as folder:
+            tmp = Path(folder) / dest.name
+            outcome = export_map_result(self.window, MapExportRequest(
+                source_id=args["source_id"], page_id=args["page_id"], output_path=str(tmp),
+                kind=args["kind"], fmt=args["fmt"]))
+            if not outcome.ok:
+                return failure(outcome.error_code)
+            self._check()
+            if dest != self._destination(args):
+                raise Rejected("invalid_destination")
+            if os.name == "nt":
+                os.rename(tmp, dest)
+            else:
+                os.link(tmp, dest)
+        return dict(ok=True, page_id=args["page_id"], filename=dest.name, fmt=args["fmt"],
+                    shape=list(outcome.shape) if outcome.shape is not None else None,
+                    value_label=outcome.value_label)
 
     def _destination(self, args):
         name = args["filename"]

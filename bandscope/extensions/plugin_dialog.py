@@ -35,6 +35,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from bandscope.extensions.personal_panel import PersonalPanel
 from bandscope.extensions.sandbox_panel import SandboxPanel
 from bandscope.ui.file_dialogs import RememberingFileDialog as QFileDialog
 import bandscope.ui.theme as theme
@@ -244,6 +245,9 @@ class PluginManagerPanel(QWidget):
         self._catalog_tab_index = self.tabs.addTab(self._build_catalog_tab(), "官方插件")
         self.sandbox_tab = SandboxPanel(self)
         self.tabs.addTab(self.sandbox_tab, "开发中")
+        # 个人插件是独立的修订库：不经过 PluginManager / PluginStore，也不参与启动加载。
+        self.personal_tab = PersonalPanel(self, window=self._host_window)
+        self.tabs.addTab(self.personal_tab, "个人插件")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -531,6 +535,7 @@ class PluginManagerPanel(QWidget):
         previous = self._selected_plugin_id()
         records = [r for r in self.manager.plugins() if getattr(r, "origin", "installed") == "installed"]
         self.sandbox_tab.refresh()
+        self.personal_tab.refresh()
         self.table.blockSignals(True)
         self._clear_settings_buttons()
         self.table.setRowCount(len(records))
@@ -905,10 +910,13 @@ class PluginManagerPanel(QWidget):
         self._render_catalog()
 
     def _on_tab_changed(self, index):
-        """打开官方页时后台取一次目录。"""
-        development = self.tabs.widget(index) is self.sandbox_tab
-        self.installed_buttons.setVisible(not development)
-        self.location_label.setVisible(not development)
+        """打开官方页时后台取一次目录；开发中与个人插件页不显示安装操作。"""
+        page = self.tabs.widget(index)
+        own_actions = page is not self.sandbox_tab and page is not self.personal_tab
+        self.installed_buttons.setVisible(own_actions)
+        self.location_label.setVisible(own_actions)
+        if page is self.personal_tab:
+            self.personal_tab.refresh()
         if index != self._catalog_tab_index or self._catalog_requested:
             return
         self._catalog_requested = True
@@ -1291,6 +1299,7 @@ class PluginManagerPanel(QWidget):
             shutil.rmtree(download_dir, ignore_errors=True)
         self._catalog_requested = False
         self._close_settings_dialogs()
+        self.personal_tab.shutdown()
         self.btn_catalog_refresh.setEnabled(True)
 
     # ------------------------------------------------------------------ 事件

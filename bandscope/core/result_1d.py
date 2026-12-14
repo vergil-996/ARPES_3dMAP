@@ -28,6 +28,7 @@ CURVE_1D_PAGE_KINDS = frozenset(
         "energy_dos",
         "slice_dos",
         "plugin_curve",
+        "plugin_curves",
     }
 )
 
@@ -62,6 +63,8 @@ _INT_METADATA_KEYS = frozenset(
 #: 导出布局。
 LAYOUT_SINGLE = "single"
 LAYOUT_INDEXED = "indexed"
+#: 通用曲线组：共用一条横坐标，每条曲线一列（与多选区 EDC 的索引布局无关）。
+LAYOUT_CURVES = "curves"
 LAYOUT_UNSUPPORTED = "unsupported"
 
 _DEFAULT_EXPORT_TITLES = {
@@ -71,6 +74,7 @@ _DEFAULT_EXPORT_TITLES = {
     "energy_dos": ("Save Energy-DOS result", "energy_dos.mat"),
     "slice_dos": ("Save slice-integrated intensity", "slice_dos.mat"),
     "plugin_curve": ("导出分析结果", "plugin_curve.mat"),
+    "plugin_curves": ("导出曲线组结果", "plugin_curves.mat"),
 }
 
 _ENERGY_LABEL_RE = re.compile(r"^e(\s*\(.*\))?$")
@@ -279,13 +283,17 @@ def build_result_1d_model(
     title = str(context.get("title") or getattr(spec, "title", "") or "")
     source_kind = _source_curve_kind(context, spec)
     x_axis_key = resolve_1d_axis_key(context, spec=spec)
-    xlabel = resolve_1d_xlabel(
-        x_axis_key,
-        context.get("xlabel", ""),
-        coord_sources=coord_sources,
-        coord_units=coord_units,
-        axis_assignment=axis_assignment,
-    )
+    if context.get("declared_axis_labels"):
+        # 冻结快照页自己声明轴名：不按当前数据源的坐标元数据改写。
+        xlabel = str(context.get("xlabel") or "")
+    else:
+        xlabel = resolve_1d_xlabel(
+            x_axis_key,
+            context.get("xlabel", ""),
+            coord_sources=coord_sources,
+            coord_units=coord_units,
+            axis_assignment=axis_assignment,
+        )
     ylabel = str(context.get("ylabel") or "Intensity (a.u.)")
     flip_x = should_flip_1d_x(x_axis_key, display_e_flip=display_e_flip)
 
@@ -304,6 +312,7 @@ def build_result_1d_model(
 
     layout = _export_layout(page_kind, source_kind, params, context, curves)
     exportable = layout != LAYOUT_UNSUPPORTED
+    tabular = layout in {LAYOUT_SINGLE, LAYOUT_CURVES}
     dialog_title, default_name = _DEFAULT_EXPORT_TITLES.get(
         page_kind, ("导出 1D 曲线结果", f"{page_kind or 'result_1d'}.mat")
     )
@@ -345,7 +354,7 @@ def build_result_1d_model(
         flip_x=flip_x,
         curves=curves,
         exportable_data=exportable,
-        allow_tabular=layout == LAYOUT_SINGLE,
+        allow_tabular=tabular,
         export_layout=layout,
         export_dialog_title=str(export_dialog_title or dialog_title),
         default_export_name=str(default_export_name or default_name),
@@ -366,6 +375,20 @@ def build_1d_data_export_payload(model: Result1DModel) -> Tuple[dict, Optional[s
         export_data[primary_x_key] = np.array(curve.x_raw, dtype=np.float64, copy=True)
         export_data["intensity"] = np.array(curve.y_raw, dtype=np.float64, copy=True)
         _write_curve_metadata(export_data, curve.metadata, "")
+    elif model.export_layout == LAYOUT_CURVES:
+        # 首列横坐标，其余每条曲线一列；原始排列与 NaN 原样写出。
+        primary_x_key = model.x_export_key
+        export_data[primary_x_key] = np.array(
+            model.curves[0].x_raw, dtype=np.float64, copy=True
+        )
+        export_data["curves"] = np.vstack(
+            [np.array(curve.y_raw, dtype=np.float64, copy=True) for curve in model.curves]
+        )
+        export_data["curve_labels"] = np.asarray(
+            [str(curve.label) for curve in model.curves]
+        )
+        for index, curve in enumerate(model.curves, 1):
+            _write_curve_metadata(export_data, curve.metadata, f"_{index}")
     else:
         for index, curve in enumerate(model.curves, 1):
             export_data[f"{model.x_export_key}_{index}"] = np.array(
@@ -570,6 +593,10 @@ def _curve_series(curve, index, *, metadata_by_id, title, single) -> CurveSeries
 def _export_layout(page_kind, source_kind, params, context, curves) -> str:
     if not curves:
         return LAYOUT_UNSUPPORTED
+    if page_kind == "plugin_curves" or source_kind == "plugin_curves":
+        # 通用曲线组走自己的布局：共用一条横坐标，每条曲线一列。
+        # 多选区 EDC 的索引布局（E_i / intensity_i）不适用于这里。
+        return LAYOUT_CURVES if _shared_x(curves) else LAYOUT_UNSUPPORTED
     policy = str(
         context.get("x_match_policy") or params.get("x_match_policy") or "shared"
     )
@@ -584,6 +611,15 @@ def _export_layout(page_kind, source_kind, params, context, curves) -> str:
     if page_kind == "log_curve" and len(curves) == 1:
         return LAYOUT_SINGLE
     return LAYOUT_UNSUPPORTED
+
+
+def _shared_x(curves) -> bool:
+    """曲线组共用同一条横坐标：逐点完全相等才允许按列导出。"""
+    first = np.asarray(curves[0].x_raw, dtype=np.float64)
+    return all(
+        np.array_equal(np.asarray(curve.x_raw, dtype=np.float64), first)
+        for curve in curves
+    )
 
 
 def _metadata_array(key, value):

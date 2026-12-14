@@ -722,6 +722,8 @@ class VisualEngine:
     """渲染与绘图引擎，负责所有 3D 和 2D 的视觉呈现"""
 
     COLORBAR_TITLE = "Intensity"
+    #: 数值色条上显示的物理量；数据源声明了量名与单位时由主窗口改写。
+    COLORBAR_LABEL = "Intensity"
 
     # 色带锁定状态。_last_data_range 记录最近一次渲染实际使用的数据范围
     # (data_min, data_max)；_locked_data_range 非空时，_level_info 不再按
@@ -848,7 +850,8 @@ class VisualEngine:
     def _apply_3d_colorbar_ticks(plotter, level_info, *, normalized=False):
         try:
             scalar_bar = plotter.scalar_bars[VisualEngine.COLORBAR_TITLE]
-            scalar_bar.SetTitle("")
+            scalar_bar.SetTitle("" if VisualEngine.COLORBAR_LABEL == VisualEngine.COLORBAR_TITLE
+                                else VisualEngine.COLORBAR_LABEL)
             scalar_bar.SetDrawTickLabels(not normalized)
             scalar_bar.SetDrawAnnotations(normalized)
             if normalized:
@@ -975,7 +978,7 @@ class VisualEngine:
         ticks = VisualEngine._level_ticks(level_info)
         colorbar.set_ticks(ticks)
         colorbar.set_ticklabels([VisualEngine._format_level_tick(tick) for tick in ticks])
-        colorbar.set_label(VisualEngine.COLORBAR_TITLE, color=theme.TEXT_1)
+        colorbar.set_label(VisualEngine.COLORBAR_LABEL, color=theme.TEXT_1)
         colorbar.ax.tick_params(colors=theme.TEXT_2)
         colorbar.ax.yaxis.label.set_color(theme.TEXT_1)
         for tick_label in colorbar.ax.get_yticklabels():

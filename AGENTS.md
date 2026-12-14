@@ -29,7 +29,7 @@
 
 ## 发布流程
 
-1. 改版本号（引用点见 [构建与发布](docs/development/releasing.md)）、写 README 更新段落，跑全量回归后提交；推送 `vX.Y.Z` 标签触发 CI。GitHub 推送与标签需要代理开启；本机 `git` 不读系统代理，需显式 `-c http.proxy=… -c https.proxy=…`。
+1. 改版本号（引用点见 [构建与发布](docs/development/releasing.md)）、写 README 更新段落，跑发布链路预检（版本核对、编译、签名密钥、插件流程）后提交；完整回归由 CI 在标签上执行，发布准备阶段不在本机重复全量回归。推送 `vX.Y.Z` 标签触发 CI。GitHub 推送与标签需要代理开启；本机 `git` 不读系统代理，需显式 `-c http.proxy=… -c https.proxy=…`。
 2. CI（test → 插件 → 构建 → release）产出两个签名安装包及 `.sha256`、插件包和 `plugins-index.json`。**对外发布只用 CI 产物**，本机打包（无签名、哈希不一致）仅限开发验证；GitHub 与 MatElab 两个源发同一份文件（安装包、插件包与 `plugins-index.json`）。
 3. 下载安装包并按 `.sha256` 边车校验后再分发。
 4. **等待维护者关闭代理**：MatElab 走所内直连，代理开启时无法访问。此步骤必须显式等待，不能在代理仍开启时尝试发布，也不能自行切换代理。

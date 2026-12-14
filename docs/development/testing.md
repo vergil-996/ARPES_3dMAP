@@ -22,13 +22,22 @@ python -m unittest tests.agent.test_plot_transport tests.integration.test_agent_
 python -m unittest tests.agent.test_recovery tests.agent.test_sessions tests.processing.test_scientific_analysis tests.integration.test_agent_science -v
 python -m unittest tests.agent.test_export tests.agent.test_sessions tests.agent.test_clients tests.agent.test_recovery tests.agent.test_plot_transport -v
 python -m unittest tests.ui.test_agent_dialog_sessions tests.ui.test_agent_dialog_export tests.ui.test_agent_dialog_composer tests.ui.test_agent_pet -v
+python -m unittest tests.agent.test_grants tests.agent.test_runs tests.agent.test_tasks tests.agent.test_personal tests.agent.test_flows tests.agent.test_worker_output tests.integration.test_agent_reference_task tests.integration.test_agent_flows tests.integration.test_agent_worker tests.integration.test_plugin_results tests.ui.test_plugin_result_pages tests.integration.test_agent_volume tests.integration.test_agent_volume_action tests.integration.test_volume_source tests.integration.test_volume_results -v
 ```
+
+参考任务用两份合成数据在 A 上取两个选区、用户保持查看 B，分别经内置助手替身与真实 stdio MCP 客户端运行，并与不依赖 BandScope 的独立计算比对；扰动场景覆盖确认期间换页、改选区、撤权、重复请求、失败后只补做一步以及断连重连。个人库与流程插件的测试覆盖草稿与可用版本、写入失败保留上一可用版本、被流程引用的修订不可删除、换数据重选来源与目录后重跑、只补做失败步骤、写入结果不明时先核对产物、两条流程各用所绑定的算法版本、单独升级与回退，以及两端看到同一份目录；算法版本用不执行 Python 的固定动作替身。
+
+`python -m scripts.validation.verify_agent_isolation` 是运行隔离的补充验证（固定合成输入，逐项记录文件、凭据、子进程、网络、取消、超时、内存、崩溃、输出检查与资源回收，并给出宿主正向对照）。它通过 `bandscope/agent/sandbox.py` 启动受限进程，也就是应用执行算法时用的同一套启动器。网络限制未证明、出现失败项或出现新的未证明项时退出码为 1，不写 verdict，生成代码执行保持关闭；通过时写出 `%LOCALAPPDATA%\BandScope\isolation\verdict.json`，应用只认平台、冻结状态、Python 版本和应用版本都相同的 verdict。证据与结论见[阶段 2C 交付记录](../plans/agent-plugin-creation-stage2c.md)。
+
+`tests/integration/test_agent_volume.py` 与 `tests/integration/test_agent_volume_action.py` 用真实受限进程覆盖体积算法：按声明的轴分块、邻域、逐块核对坐标与形状、整批与分块一致、四维结果与参考帧、资源估算与超限拒绝、后台任务与停止回收、另存后自动打开成独立数据源并逐点核对。`tests/integration/test_volume_source.py` 与 `tests/integration/test_volume_results.py` 只测宿主两个模块：授权体积的轴角色、等长维度与顺序交换、降序坐标、非时间扫描；另存时不覆盖、读回核对、磁盘不足与取消不留文件、打开失败后只重试打开。`tests/integration/test_plugin_results.py` 与 `tests/ui/test_plugin_result_pages.py` 覆盖曲线组与二维结果页的登记、预览和导出。这些测试都不依赖本机 verdict，也不读实验文件；没有 AppContainer 的机器整类跳过。
+
+`tests/integration/test_agent_worker.py` 用真实受限进程和合成数据覆盖算法插件：二维页面的声明输入、结果与宿主独立计算一致、异常与超时与契约违约的分类、错误形状与非单调坐标被拒、缺失值的往返、只有通过合成测试的修订才成为默认版本、未测试修订与无效参数与单位不符在读取页面前被拦、确认后才读取页面数据、拒绝时无读取无产物、流程接收结果页编号并导出。测试不依赖本机 verdict，也不读实验文件；没有 AppContainer 的机器整类跳过。
 
 会话导出只读合成会话，不读本机会话文件；`scripts/diagnostics/agent_session_report.py` 用标准库汇总导出包或会话 JSON。
 
 本地运行 `python -m scripts.validation.verify_agent_science` 会打开隔离的原生窗口，按默认 WSe₂ 数据形状核对固定框的 25 帧和第 97 层，输出到 `.local/outputs/agent-science/`。脚本不调用外部模型，也不对候选作晶体学判断。
 
-仅在 Windows 用 `python -m scripts.validation.probe_agent_isolation --staged` 做隔离原型检查。脚本把解释器与数值依赖复制到一次性目录，仅授予临时 AppContainer 对副本的读取和执行权限，关闭时清理。检查使用固定合成输入，不接收代码或实验文件。任何未通过项均不允许开启模型代码执行。
+仅在 Windows 用 `python -m scripts.validation.probe_agent_isolation --staged` 做隔离原型检查。脚本把解释器与数值依赖复制到一次性目录，仅授予临时 AppContainer 对副本的读取和执行权限，关闭时清理；启动走 `bandscope/agent/sandbox.py`。检查使用固定合成输入，不接收代码或实验文件。任何未通过项均不允许开启模型代码执行。
 
 真实模型联调另行授权，产生服务费用，禁止纳入 CI。下列脚本只接受内置合成题，默认以不回显方式索取密钥。显式加 `--saved-active` 时仅使用当前保存的官方 DeepSeek Flash 配置。每道题新建隔离窗口。用于比较的 `--control` 组省去故障注入。
 

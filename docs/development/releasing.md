@@ -6,14 +6,18 @@
 
 ```powershell
 python scripts/release/check_release_version.py v1.27.0
-python -m unittest discover -s tests -t . -v
+python -m compileall -q bandscope plugins scripts tests start.py plugin_api.py theme.py ui_controls.py
 python scripts/validation/verify_plugin_release_flow.py
 python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 ```
 
-版本号示例应与 `bandscope/app_metadata.py` 一致。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
+签名密钥核对见下文「插件签名密钥」第 4 步。版本号示例应与 `bandscope/app_metadata.py` 一致。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
 
-本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（见 `tests/ui/test_momentum_calibration_dialog.py` 的 `click_tolerance`），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
+**发布准备阶段不在本机跑全量回归，完整回归由 CI 在标签上执行**（2026-12-14 约定）。发布准备只改版本号、README、发布说明与安装器脚本默认值，与标签提交几乎相同；本机依赖比 CI 旧，“本机全绿”证明力弱；历史上卡住发布的失败（v1.22.2 插件目录内容冲突、v1.23.0 依赖版本断言、v1.24.0 像素容差、v1.27.0 首次标签的 `test_stdio`）都是 CI 才发现的。开发完成后的全量回归仍然要跑，见[测试指南](testing.md)；测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
+
+插件目录的内容冲突（同一 id/version 换了内容）只能在 CI 发现：本机重打包的摘要与线上目录不同（见下文「本机与线上的摘要口径」），在本机做 `--merge` 试聚合会把未改动的插件误判成内容被替换。插件源码改了就提升插件版本。
+
+开发阶段的本机全量回归不能替代 CI：本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（见 `tests/ui/test_momentum_calibration_dialog.py` 的 `click_tolerance`），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
 
 ## 插件签名密钥
 

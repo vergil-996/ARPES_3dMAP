@@ -20,13 +20,15 @@ from PyQt5.QtGui import (
     QColor, QDesktopServices, QFontMetrics, QPainter, QPen, QPixmap, QStandardItem, QStandardItemModel,
 )
 from PyQt5.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
+    QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea,
     QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from bandscope.agent import export
 from bandscope.agent.deepseek import ENDPOINT, Turn, list_models
+from bandscope.agent.flows import FlowError, draft_from_calls
 from bandscope.agent.sessions import (
     MAX_PROMPTS, MAX_PROMPT_TEXT, Session, auto_title, clean_history, tool_entry,
 )
@@ -40,6 +42,7 @@ from bandscope.ui.agent_common import (
     _note, _plot_label, _request, format_tokens, measurement_text,
 )
 from bandscope.ui.agent_export_dialog import ExportDialog
+from bandscope.ui.agent_flow_dialog import FlowDraftDialog, flow_error_text
 from bandscope.ui.agent_pet import AgentPet, activity_state
 from bandscope.ui.ui_controls import ChevronComboBox
 
@@ -185,6 +188,7 @@ class AgentDialog(QDialog):
         self._turn_stats = {"calls": 0, "failures": 0, "images": 0}
         self._memory = TaskMemory()
         self._scope = None
+        self._flow_dialog = None
         self.current = None
         self.sources = set()
         self.bridge = WindowBridge(
@@ -264,8 +268,11 @@ class AgentDialog(QDialog):
         layout.setSpacing(8)
         head = QHBoxLayout()
         head.addStretch(1)
+        self.make_flow = _button("保存为流程", self.save_flow, "quiet")
+        self.make_flow.setToolTip("把最近一个有工具调用的一回合里成功的步骤整理成带参数的流程草稿")
         self.tools_toggle = _button("工具调用", self._toggle_tools, "quiet")
         self.gear = _icon_button("ic_fluent_settings_regular", "Agent 设置", self._open_settings)
+        head.addWidget(self.make_flow)
         head.addWidget(self.tools_toggle)
         head.addWidget(self.gear)
         layout.addLayout(head)
@@ -339,6 +346,14 @@ class AgentDialog(QDialog):
             self.mode.addItem(title, value)
             self.mode.setItemData(self.mode.count() - 1, tip, Qt.ToolTipRole)
         self.mode.setCurrentIndex(1)
+        self.draft = QCheckBox("允许制作草稿")
+        self.draft.setToolTip("勾选后，本轮内置助手与外部 MCP 的会话可保存和校验流程草稿；"
+                              "制作草稿不读取实验数据。")
+        self.draft.setStyleSheet(f"QCheckBox {{ color: {theme.TEXT_2}; font-size: 11px; spacing: 4px; }}")
+        self.synthetic = QCheckBox("允许合成测试")
+        self.synthetic.setToolTip("勾选后，本轮助手与外部 MCP 的会话可用声明里的合成样例试跑算法；"
+                                  "不读取实验数据。")
+        self.synthetic.setStyleSheet(self.draft.styleSheet())
         self.go = _icon_button("ic_fluent_send_regular", "发送 (Enter)", self._send_or_stop, "primary")
         self.usage = _ContextRing()
         for combo in (self.model, self.effort, self.mode):
@@ -347,6 +362,8 @@ class AgentDialog(QDialog):
         row.addWidget(self.model)
         row.addWidget(self.effort)
         row.addWidget(self.mode)
+        row.addWidget(self.draft)
+        row.addWidget(self.synthetic)
         row.addStretch(1)
         row.addWidget(self.usage)
         row.addWidget(self.go)
@@ -357,6 +374,8 @@ class AgentDialog(QDialog):
         self.model.lineEdit().editingFinished.connect(self._model_chosen)
         self.effort.currentIndexChanged.connect(self._effort_changed)
         self.mode.currentIndexChanged.connect(self._grant_changed)
+        self.draft.toggled.connect(self._grant_changed)
+        self.synthetic.toggled.connect(self._grant_changed)
         return page
 
     def _tool_panel(self):
@@ -697,6 +716,58 @@ class AgentDialog(QDialog):
             self._turn_stats["failures"] += 0 if data["ok"] else 1
         self._emit_activity()
 
+    # --------------------------------------------------------------- 制作流程
+
+    def _last_calls(self):
+        """最近一个有工具调用的一回合里成功的调用；没有时返回空列表。"""
+        entries = self.current.entries if self.current is not None else []
+        turns = [entry.get("turn") for entry in entries
+                 if entry.get("kind") == "tool" and isinstance(entry.get("turn"), int)]
+        if not turns:
+            return []
+        latest = max(turns)
+        calls = []
+        for entry in entries:
+            if entry.get("kind") != "tool" or entry.get("turn") != latest:
+                continue
+            result = entry.get("result")
+            if isinstance(result, dict) and result.get("ok"):
+                calls.append({"name": entry.get("name"), "args": entry.get("args") or {},
+                              "result": result})
+        return calls
+
+    def save_flow(self):
+        """把成功的一回合交给审阅对话框，变成一条带参数的流程草稿。"""
+        if self.turn is not None:
+            self._flow_note("当前回合还没有结束，等它停下来再保存为流程。")
+            return None
+        library = self.host.__dict__.get("_personal_library")
+        if library is None:
+            self._flow_note("此窗口没有个人插件库，暂时不能保存流程。")
+            return None
+        calls = self._last_calls()
+        if not calls:
+            self._flow_note("最近一回合没有成功的工具调用，先完成一次分析再保存。")
+            return None
+        try:
+            draft = draft_from_calls(calls, name=self.current.title if self.current else "")
+        except FlowError as exc:
+            self._flow_note("无法把这一回合保存为流程：" + flow_error_text(exc))
+            return None
+        dialog = FlowDraftDialog(draft, library, self, on_result=self._flow_saved)
+        self._flow_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _flow_saved(self, result):
+        state = "已发布" if result.get("published") else "已保存草案"
+        self._flow_note(f"流程 {result.get('plugin_id')} v{result.get('version')} {state}。"
+                        "在插件管理的「个人插件」页可以改默认版本或运行。")
+
+    def _flow_note(self, text):
+        self._record({"kind": "notice", "text": text})
+        self._save_current()
+
     # ------------------------------------------------------------------- service
 
     def _config_changed(self):
@@ -929,7 +1000,8 @@ class AgentDialog(QDialog):
 
     def _grant_scope(self, settings):
         return (self.current.id, self.config.active_id, settings.endpoint, settings.model,
-                frozenset(self.sources), self.config.directory, self.mode.currentData(), self.config.chat_only)
+                frozenset(self.sources), self.config.directory, self.mode.currentData(),
+                self.draft.isChecked(), self.synthetic.isChecked(), self.config.chat_only)
 
     def _show_preview(self, png, receipt):
         if png is not None:
@@ -939,14 +1011,16 @@ class AgentDialog(QDialog):
             self._add(_plot_label(pixmap))
         self._add(_line(measurement_text(receipt)))
 
-    def _grant(self, actor, *, settings=None, client=None):
+    def _grant(self, actor, *, settings=None, client=None, goal=""):
         recipient = None
         if settings and settings.supports_plot():
             recipient = f"{settings.endpoint} · {settings.model}"
         elif client is not None:
             recipient = f"外部 MCP（自报名称 {client}，可能转发给其他服务）"
         return AgentSession(self.host, self.sources, self.config.directory,
-                            mode=self.mode.currentData(),
+                            mode=self.mode.currentData(), goal=goal,
+                            extra_scopes=({"draft"} if self.draft.isChecked() else set())
+                            | ({"synthetic"} if self.synthetic.isChecked() else set()),
                             confirm=lambda name, args: self._approve(actor, name, args),
                             memory=self._memory if actor == "Agent" else None,
                             show_preview=self._show_preview,
@@ -1054,6 +1128,7 @@ class AgentDialog(QDialog):
                               "QPushButton:hover, QPushButton:focus { border-color: transparent; }")
         theme.set_button_icon(self.go, "ic_fluent_stop_regular" if running else "ic_fluent_send_regular",
                               16, on_accent=not running)
+        self.make_flow.setEnabled(not running)
         for widget in (self.sessions, self.fresh, self.search):
             widget.setEnabled(not running)
         self._render_sessions()
@@ -1206,7 +1281,7 @@ class AgentDialog(QDialog):
                 self._memory.writes.clear()
                 self._memory.uncertain = False
             verified = self._memory.verify(self.host.source_manager, self.config.directory)
-            self.session = self._grant("Agent", settings=settings)
+            self.session = self._grant("Agent", settings=settings, goal=prompt)
             focus = None
             if not self.config.chat_only and self.host.source_manager.active_id in self.sources:
                 focus = {"source_id": self.host.source_manager.active_id,
@@ -1355,6 +1430,8 @@ class AgentDialog(QDialog):
         self._memory.plots.clear()
         self._memory.versions.clear()
         if self.turn:
+            if self.session:
+                self.session.runs.end("cancelled")
             self._stop_code = "cancelled"
             self._record({"kind": "notice", "text": "已停止后续操作，已发出的请求仍可能计费。",
                           "code": "cancelled"})
@@ -1467,6 +1544,12 @@ class AgentDialog(QDialog):
 
     def done(self, code):
         self.cancel()
+        dialog, self._flow_dialog = self._flow_dialog, None
+        if dialog is not None:
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass
         self._memory.clear()
         self._scope = None
         self._disconnect()

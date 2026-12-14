@@ -519,13 +519,13 @@ class PluginSettingsEntryTests(unittest.TestCase):
         )
         return panel.table.cellWidget(row, SETTINGS_COLUMN)
 
-    def test_manager_keeps_only_installed_and_catalog_tabs(self):
+    def test_manager_keeps_installed_catalog_sandbox_and_personal_tabs(self):
         install_fake(self.root, PLUGIN_ID)
         panel, _session = self._panel(self._manager())
 
         self.assertEqual(
             [panel.tabs.tabText(index) for index in range(panel.tabs.count())],
-            ["已安装", "官方插件", "开发中"],
+            ["已安装", "官方插件", "开发中", "个人插件"],
         )
         self.assertEqual(panel.table.columnCount(), 4)
         self.assertEqual(panel.table.horizontalHeaderItem(SETTINGS_COLUMN).text(), "设置")

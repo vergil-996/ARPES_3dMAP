@@ -3,7 +3,7 @@
 本索引只列尚待设计或实施的工作；按任务选择对应计划，不批量读取本目录。
 
 - [BandScope Agent 化分阶段实施计划](agent-roadmap.md) · [产品与架构设计](../architecture/agent-integration.md)
-- [BandScope 插件制作模式分阶段实施计划](agent-plugin-creation.md)（Agent 制作流程插件和算法插件、个人插件库、三维与四维数据处理）
+- [BandScope 插件制作模式分阶段实施计划](agent-plugin-creation.md)（Agent 制作流程插件和算法插件、个人插件库、三维与四维数据处理；阶段 1 已实施（2026-12-14），待验收，状态见[阶段 1 交付记录](agent-plugin-creation-stage1.md)；阶段 2 已实施（2026-12-14），待验收，其中 2C 源码环境已通过、冻结包未验证，状态见[阶段 2 交付记录](agent-plugin-creation-stage2.md)与[阶段 2C 交付记录](agent-plugin-creation-stage2c.md)；阶段 3 已实施（2026-12-14，源码环境；冻结包未验证，真实实验数据未使用），状态见[阶段 3 交付记录](agent-plugin-creation-stage3.md)；阶段 4（4A 曲线组与二维图、4B 三维四维另存并打开）已实施，状态见[阶段 4 交付记录](agent-plugin-creation-stage4.md)；阶段 5（跨帧联合计算）已实施，界面面板未做，状态见[阶段 5 交付记录](agent-plugin-creation-stage5.md)；阶段 6（集成验收）在源码环境、合成数据下完成，冻结包与原生窗口验收未做，状态见[阶段 6 交付记录](agent-plugin-creation-stage6.md)）
 - [Agent 通用科研分析优化计划](agent-scientific-analysis.md)（模型识图、[工具调用失败后的恢复](agent-scientific-analysis.md#p0-工具调用失败后的恢复)、只读探索、选区验证、一次性科研编程）
 - [Agent 会话导出（内部测试反馈用）](agent-session-export.md)（已实施（2026-12-13），改动未提交；会话右键菜单加「导出…」，导出所选会话的脱敏压缩包；条目补时间与轮次、每轮元数据、通知错误码；定向回归 179 项通过，真实窗口导出与人工检查未执行，状态见主记录）
 - [BandScope 解耦总计划](decoupling-roadmap.md)（A–E 五个方向及后续子计划入口）

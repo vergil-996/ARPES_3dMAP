@@ -408,12 +408,16 @@ class AgentClients(unittest.TestCase):
         self.assertIsNone(proc.poll())
         self.spin(lambda: not p.bridge.socket.bytesToWrite())
         time.sleep(.12)
+        expected = set(p.bridge.protocol.session.available())
         p._disconnect()
         stdout, stderr = proc.communicate(timeout=5)
         self.assertEqual(proc.returncode, 0, stderr[-300:])
         replies = [json.loads(line) for line in stdout.splitlines()]
+        # The catalog follows the grant: drafting and synthetic-test tools stay out until allowed.
         from bandscope.agent.tools import TOOLS
-        self.assertEqual({t["name"] for t in replies[1]["result"]["tools"]}, set(TOOLS))
+        offered = {t["name"] for t in replies[1]["result"]["tools"]}
+        self.assertEqual(offered, set(TOOLS) - {"save_draft", "validate_draft", "test_algorithm"})
+        self.assertEqual(offered, expected)
         self.assertIn("revision", replies[2]["result"]["content"][0]["text"])
         self.assertEqual(p.tools_toggle.text(), "工具调用 (1)")
         self.assertEqual(p.current.entries[0]["origin"], "mcp")

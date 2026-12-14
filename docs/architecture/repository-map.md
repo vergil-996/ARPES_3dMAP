@@ -4,8 +4,10 @@ Agent 化的目标架构和后续目录分工见 [Agent 设计](agent-integratio
 
 ## Agent 与外部工具
 
-- `bandscope/agent/` 的 `tools` 声明工具及参数约束，`deepseek` 处理流式模型请求、模型列表、工具循环和上下文压缩，`credentials` 通过 Windows 凭据管理器读写多个提供商配置，`sessions` 负责会话模型、落盘和可重放历史，`export` 把单个会话脱敏、截断后组装成可发送的压缩包（纯标准库，不读凭据与设置），`mcp` 处理 MCP 协议。六者不导入 Qt。
-- `bandscope/app/agent_operations.py` 按窗口和授权范围解析来源、校验版本、去重、调用分析与导出服务。`bandscope/app/mcp_bridge.py` 通过本地 IPC 连接窗口与 stdio 子进程，`start.py --agent-mcp` 在加载 GUI 前分流。
+- `bandscope/agent/` 的 `tools` 声明工具及参数约束（含版本与所需授权），`deepseek` 处理流式模型请求、模型列表、工具循环和上下文压缩，`credentials` 通过 Windows 凭据管理器读写多个提供商配置，`sessions` 负责会话模型、落盘和可重放历史，`export` 把单个会话脱敏、截断后组装成可发送的压缩包（纯标准库，不读凭据与设置），`mcp` 处理 MCP 协议，`grants` 定义五类相互独立的授权（编辑草稿、合成测试、真实运行、对外发送、写入目录）及其检查，`runs` 记录一次运行的步骤编号、参数摘要、产物与失败原因，`tasks` 登记可查询、可停止、可超时回收的长任务，`flows` 声明流程与算法契约并做静态检查、参数绑定、从成功任务生成草稿和升级绑定，`personal` 是本地个人插件库（不可变修订、草稿与可用版本、默认版本、被流程引用的修订受保护），`worker_output` 是受限进程结果文件进入宿主的唯一检查口，`sandbox` 把解释器与数值依赖复制到一次性目录，只授予临时 AppContainer 对副本的读取和执行权限，并在 Job Object（内存、进程数、期限）里启动一个受限进程。十三者不导入 Qt。
+- `bandscope/app/agent_operations.py` 按窗口和授权范围解析来源、逐项检查授权、校验版本、去重、调用分析与导出服务，并为每一步写入执行记录。`bandscope/app/agent_flows.py` 执行个人库动作：列出、查询、保存草稿、静态校验、合成测试、运行流程（试算、确认运行、只补做失败步骤、写入结果不明时先核对产物）；算法步骤只有在环境通过隔离验证、修订通过合成测试、用户确认之后才读取页面数据并执行，单独运行算法条目仍然拒绝。`bandscope/app/plugin_results.py` 把校验过的算法输出登记成对应种类的结果页；`plugin_result_pages.py`（零 Qt）校验曲线组与二维快照并给出上下文与导出载荷；`agent_volume.py` 按声明的轴分块执行体积算法、估算资源并装配；`volume_source.py` 按数据源自己的轴角色给出授权体积；`volume_results.py` 把体积结果另存为新 NPZ（临时文件、读回核对、不覆盖提交）并打开成独立数据源。`bandscope/exporting/plugin_result_figures.py` 画曲线组与二维结果的出版图和预览图。
+
+`bandscope/app/agent_worker.py` 是宿主一侧：按页面声明读取二维输入、核对绑定轴的参数单位、写入工作目录、启动受限进程、用 `worker_output` 校验结果并读回曲线；`isolation_passed()` 只认与当前环境完全相同的 verdict。`bandscope/app/mcp_bridge.py` 通过本地 IPC 连接窗口与 stdio 子进程，`start.py --agent-mcp` 在加载 GUI 前分流。
 - `bandscope/rendering/agent_plot.py` 从页面数据生成无窗口内容的图片，处理分层、指点、叠框、局部放大与坐标回映。`AgentSession` 按工具授权级别管理图片发送，维护图像引用并限制每张图只发送一次。两种传输只在发出时组装图片块。识图实测入口为 `scripts/validation/verify_agent_vision.py` 和 `scripts/validation/verify_agent_mcp_vision.py`。
 - `bandscope/app/agent_workspace.py` 对接页面、视图和结果创建，`agent_controls.py` 处理科学参数和物理坐标，`agent_widgets.py` 枚举当前窗口允许操作的 Qt 控件、插件分析入口与画布手势。相关测试见 `tests/integration/test_agent_controls.py`。
 - `bandscope/agent/recovery.py` 校验整批调用编号，按调用返回纠错信息并限制重试。`bandscope/app/agent_memory.py` 只在同一对话的内存中保存有限的几何描述、版本依据和已写入结果标识。

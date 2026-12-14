@@ -92,6 +92,17 @@ from bandscope.core.result_1d import (
     build_1d_data_export_payload,
     build_result_1d_model,
 )
+from bandscope.app.plugin_result_pages import (
+    CURVES_PAGE_KIND,
+    MAP_PAGE_KIND,
+    MAP_VIEW,
+    curves_context,
+    map_context,
+    map_data_payload,
+    normalize_curves,
+    normalize_map,
+    value_label_text,
+)
 from bandscope.exporting import tabular_export
 from bandscope.ui.axis_interval_controller import AxisIntervalController, IntervalEditMode
 from bandscope.ui.blank_control_page import BlankControlPage
@@ -253,6 +264,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     LOG_1D_PAGE_KIND = "log_curve"
     #: 插件分析结果页：数据完全来自结果快照，不重算、不参与体积后台计算。
     PLUGIN_CURVE_PAGE_KIND = "plugin_curve"
+    #: 插件曲线组结果页：共用一条横坐标，每条曲线自己的标签。
+    PLUGIN_CURVES_PAGE_KIND = CURVES_PAGE_KIND
+    #: 插件二维结果页：自己的两条坐标轴、轴名与物理量（色条标题）。
+    PLUGIN_MAP_PAGE_KIND = MAP_PAGE_KIND
     #: 插件派生结果页（API 3）：冻结来源 + 插件同步计算，宿主负责绘图与导出。
     PLUGIN_DERIVED_PAGE_KIND = DERIVED_PAGE_KIND
     PATH_SLICE_PAGE_KIND = "path_slice"
@@ -283,6 +298,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def __init__(self):
         super().__init__()
         self.settings = QSettings("ARPES", "ARPES_3dMAP")
+        # The personal plugin library is read on demand; creating it touches no file.
+        from bandscope.agent.personal import PersonalLibrary
+        self._personal_library = PersonalLibrary()
         theme.initialize_theme(self.settings.value("ui/theme", "light", type=str))
         theme.apply_app_font()
         theme.apply_siui_palette()  # 必须先于任何 SiUI 控件创建
@@ -515,6 +533,15 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return True
 
     def eventFilter(self, watched, event):
+        try:
+            return self._filter_event(watched, event)
+        except Exception as exc:
+            # 应用级过滤器里的未捕获异常会被 PyQt5 转成 qFatal 中止进程：
+            # 只记一行，事件按「不处理」返回。
+            print(f"Window event filter failed: {type(exc).__name__}: {exc}")
+            return False
+
+    def _filter_event(self, watched, event):
         event_type = event.type()
         if event_type == QEvent.Resize:
             if watched is getattr(self, "left_display_stack", None):
@@ -581,7 +608,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         except RuntimeError:
             # 用 __new__ 造的替身没有 QWidget 部分：按宿主就是自己判断。
             host = self
-        return watched.window() is host
+        try:
+            return watched.window() is host
+        except Exception:
+            # 控件的 Python 属性可能遮蔽 window()（例如把宿主窗口存成 self.window）：
+            # 这类事件按「不属于主窗口」处理，不能从这里抛出去。
+            return False
 
     @staticmethod
     def _number_shortcut_index(event):
@@ -2475,13 +2507,69 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         结果属于提交任务时的来源页与快照。来源页所在的数据源不是当前活动源时，
         结果登记回那份工作区（切回去就能看到），不打断用户当前查看的数据。
         """
+        return self._add_plugin_snapshot_page(
+            title=title,
+            source_page_id=source_page_id,
+            source_title=source_title,
+            data_scope_id=data_scope_id,
+            params=params,
+            page_kind=self.PLUGIN_CURVE_PAGE_KIND,
+        )
+
+    def add_plugin_curves_page(self, *, title, source_page_id, source_title, data_scope_id, params):
+        """插件曲线组结果页：先校验快照，合格才登记；不合格返回 None。
+
+        params = {"plugin_analysis": {...},
+                  "curves": {"xlabel": str, "ylabel": str,
+                             "series": [{"label": str, "x_data": [...], "y_data": [...]}, ...]}}
+        数据只来自快照：不重算、不依赖当前数据；NaN 是声明过的缺失点。
+        """
+        if normalize_curves(params) is None:
+            return None
+        return self._add_plugin_snapshot_page(
+            title=title,
+            source_page_id=source_page_id,
+            source_title=source_title,
+            data_scope_id=data_scope_id,
+            params=params,
+            page_kind=self.PLUGIN_CURVES_PAGE_KIND,
+        )
+
+    def add_plugin_map_page(self, *, title, source_page_id, source_title, data_scope_id, params):
+        """插件二维结果页：先校验形状与坐标，合格才登记；不合格返回 None。
+
+        params = {"plugin_analysis": {...},
+                  "map": {"x": [...], "y": [...], "data": [[...], ...],
+                          "xlabel": str, "ylabel": str, "value_label": str,
+                          "value_unit": str, "x_unit": str, "y_unit": str}}
+        data.shape 必须等于 (len(x), len(y))；不拼接、不截断、不补齐。
+        """
+        if normalize_map(params) is None:
+            return None
+        return self._add_plugin_snapshot_page(
+            title=title,
+            source_page_id=source_page_id,
+            source_title=source_title,
+            data_scope_id=data_scope_id,
+            params=params,
+            page_kind=self.PLUGIN_MAP_PAGE_KIND,
+        )
+
+    def _add_plugin_snapshot_page(
+        self, *, title, source_page_id, source_title, data_scope_id, params, page_kind
+    ):
+        """冻结快照结果页的唯一登记入口：唯一标题、挂在来源页下、不切换当前页。
+
+        来源页所在的数据源不是当前活动源时，结果登记回那份工作区（切回去就能
+        看到），不打断用户当前查看的数据。
+        """
         manager = self.__dict__.get("source_manager")
         owner = self._session_for_page(source_page_id) if manager is not None else None
         if owner is not None and not manager.is_active(owner.session_id):
             spec = self._add_page_to_session(
                 owner,
                 title=title,
-                page_kind=self.PLUGIN_CURVE_PAGE_KIND,
+                page_kind=page_kind,
                 source_module="plugin_analysis",
                 source_page_id=source_page_id,
                 source_title=source_title,
@@ -2498,7 +2586,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         spec = AnalysisPageSpec(
             page_id=self._make_page_id(),
             title=self._make_unique_page_title(title),
-            page_kind=self.PLUGIN_CURVE_PAGE_KIND,
+            page_kind=page_kind,
             source_module="plugin_analysis",
             source_page_id=source_page_id,
             source_title=source_title,
@@ -6303,6 +6391,20 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             context["x_axis_key"] = str(snapshot["x_axis_key"])
         return self._freeze_coord_metadata(spec, context)
 
+    def _get_plugin_curves_context(self, spec):
+        """插件曲线组结果页：上下文只来自登记时的快照，各自带标签。"""
+        snapshot = normalize_curves(spec.params)
+        if snapshot is None:
+            return None
+        return curves_context(spec.title, snapshot)
+
+    def _get_plugin_map_context(self, spec):
+        """插件二维结果页：自己的坐标、轴名与物理量，不读当前数据源。"""
+        snapshot = normalize_map(spec.params)
+        if snapshot is None:
+            return None
+        return map_context(spec.title, snapshot)
+
     @staticmethod
     def _compute_axis_second_derivative(
         data,
@@ -6874,7 +6976,21 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             raise ValueError("插件系统未初始化，无法计算派生结果。")
         return session.derived_render_context(spec)
 
+    def _value_label_for_spec(self, spec) -> str:
+        """色条上显示的物理量：数据源声明了量名与单位时用它，否则是默认的强度。"""
+        try:
+            manager = self.__dict__.get("source_manager")
+            session = self._session_for_page(spec.page_id) if manager is not None else None
+            if session is not None and not manager.is_active(session.session_id):
+                core = (session.state or {}).get("core")
+            else:
+                core = self.__dict__.get("core")
+            return str(getattr(core, "quantity_label", "") or "") or VisualEngine.COLORBAR_TITLE
+        except Exception:
+            return VisualEngine.COLORBAR_TITLE
+
     def _compute_base_render_context(self, spec):
+        VisualEngine.COLORBAR_LABEL = self._value_label_for_spec(spec)
         if spec.page_kind == "control_panel":
             return {"view": "config"}
         if spec.page_kind == self.COMPARISON_PAGE_KIND:
@@ -6883,6 +6999,10 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return self._get_log_curve_context(spec)
         if spec.page_kind == self.PLUGIN_CURVE_PAGE_KIND:
             return self._get_plugin_curve_context(spec)
+        if spec.page_kind == self.PLUGIN_CURVES_PAGE_KIND:
+            return self._get_plugin_curves_context(spec)
+        if spec.page_kind == self.PLUGIN_MAP_PAGE_KIND:
+            return self._get_plugin_map_context(spec)
         if spec.page_kind == "edc_curve" and spec.params.get("base_curve") is not None:
             return self._get_edc_curve_context(spec, None, None)
 
@@ -7051,7 +7171,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         for idx, curve in enumerate(model.curves):
             x_data, y_data = ascending_xy(curve.x_raw, curve.y_raw)
             label = curve.label or f"Curve {idx + 1}"
-            if idx == 0:
+            # 比较页把第一条当基准；插件曲线组里每条都是独立结果，不贴基准前缀。
+            if idx == 0 and not context.get("curve_group"):
                 label = f"基准 - {label}"
             self.ax_2d.plot(
                 x_data,
@@ -7073,6 +7194,69 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self._set_plot_axis_inverted(self.ax_2d, "x", model.flip_x)
         self._apply_1d_plot_layout(compact_title=False)
         self.canvas_2d.draw()
+
+    def _render_plugin_map_plot(self, context, spec=None):
+        """插件二维结果页：自己的坐标轴、轴名与色条（物理量及其单位）。
+
+        NaN 是声明过的缺失点：画布上留空，不当作零值。色条标题取自页面的
+        value_label / value_unit，没有声明时不会默认写成「强度」。
+        """
+        from bandscope.exporting.publication_renderers import build_display_cmap, compute_level_info
+        from bandscope.rendering.path_slice import axis_edges
+
+        VisualEngine.clear_2d_colorbar(self.ax_2d)
+        self.ax_2d.clear()
+        self.ax_2d._arpes_line = None
+        VisualEngine.reset_2d_axis_labels(self.ax_2d)
+        self.ax_2d.set_facecolor(theme.CANVAS_BG)
+        for spine in self.ax_2d.spines.values():
+            spine.set_color(theme.BORDER_HEX)
+        self.ax_2d.set_axisbelow(True)
+        self.ax_2d.grid(False)
+
+        data = np.asarray(context["data"], dtype=np.float64)
+        x = np.asarray(context["x"], dtype=np.float64)
+        y = np.asarray(context["y"], dtype=np.float64)
+        self.ax_2d.set_title(
+            str(context["title"]), color=theme.TEXT_1, fontsize=11, pad=12,
+            fontfamily=theme.MPL_FONT_FAMILIES,
+        )
+        self.ax_2d.set_xlabel(
+            str(context["xlabel"]), color=theme.TEXT_1, fontfamily=theme.MPL_FONT_FAMILIES
+        )
+        self.ax_2d.set_ylabel(
+            str(context["ylabel"]), color=theme.TEXT_1, fontfamily=theme.MPL_FONT_FAMILIES
+        )
+        self.ax_2d.tick_params(colors=theme.TEXT_2, labelsize=9)
+        finite = data[np.isfinite(data)]
+        if not finite.size or x.size < 2 or y.size < 2:
+            self.canvas_2d.draw_idle()
+            return
+        level_info = compute_level_info(data, self._get_display_levels())
+        cmap = build_display_cmap(self.page_render.get_selected_cmap(), level_info)
+        # data[x_index, y_index]：pcolormesh 的 C[i, j] 对应 (Y[i], X[j])，因此转置。
+        mesh = self.ax_2d.pcolormesh(
+            axis_edges(x), axis_edges(y), data.T, shading="flat", cmap=cmap,
+            vmin=float(level_info["black_value"]), vmax=float(level_info["white_value"]),
+        )
+        self.ax_2d.set_xlim(float(x[0]), float(x[-1]))
+        self.ax_2d.set_ylim(float(y[0]), float(y[-1]))
+        colorbar_ax = self.ax_2d.inset_axes([1.02, 0.0, 0.04, 1.0])
+        colorbar_ax._arpes_colorbar_axis = True
+        colorbar = self.fig.colorbar(mesh, cax=colorbar_ax)
+        colorbar.set_label(
+            value_label_text(
+                {"value_label": context["value_label"], "value_unit": context["value_unit"]}
+            ),
+            color=theme.TEXT_1,
+            fontfamily=theme.MPL_FONT_FAMILIES,
+            fontsize=9,
+        )
+        colorbar.ax.tick_params(colors=theme.TEXT_2, labelsize=8)
+        self.ax_2d._arpes_colorbar = colorbar
+        self.ax_2d._arpes_colorbar_ax = colorbar_ax
+        self._apply_1d_plot_layout(compact_title=False)
+        self.canvas_2d.draw_idle()
 
     def _render_waterfall_plot(self, context):
         VisualEngine.clear_2d_colorbar(self.ax_2d)
@@ -10044,6 +10228,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self.left_display_stack.setCurrentIndex(1)
             self._clear_interactive_box()
             self._path_slices().render(spec, render_context)
+        elif render_context["view"] == MAP_VIEW:
+            # 冻结的二维结果：自己的坐标轴、轴名与色条，不带切片交互。
+            self.left_display_stack.setCurrentIndex(1)
+            self._clear_interactive_box()
+            self._plugin_render_context(render_context)
+            self._render_plugin_map_plot(render_context, spec)
         elif render_context["view"] == "2d":
             self.left_display_stack.setCurrentIndex(1)
             self._clear_interactive_box()
@@ -10699,6 +10889,11 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             return self._build_second_derivative_export_payload(spec, raw_data, coords)
         elif spec.page_kind == self.PLUGIN_CURVE_PAGE_KIND:
             return self._build_plugin_curve_export_payload(spec)
+        elif spec.page_kind == self.PLUGIN_CURVES_PAGE_KIND:
+            return self._build_plugin_curves_export_payload(spec)
+        elif spec.page_kind == self.PLUGIN_MAP_PAGE_KIND:
+            return self._build_plugin_map_export_payload(spec)
+
         else:
             return self._build_energy_dos_export_payload(spec, raw_data, coords)
 
@@ -10731,6 +10926,37 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             export_extras=extras,
         )
 
+    def _build_plugin_curves_export_payload(self, spec):
+        """插件曲线组导出：通用曲线组布局，不是多选区 EDC 的专用接口。"""
+        context = self._get_plugin_curves_context(spec)
+        if context is None:
+            self._show_message("无法导出", "该插件结果页没有可用的曲线组快照。", QMessageBox.Information)
+            return None
+        snapshot = normalize_curves(spec.params) or {}
+        extras = {"x_label": np.asarray([str(snapshot.get("xlabel") or "")])}
+        analysis = dict(spec.params.get("plugin_analysis") or {})
+        for key in ("plugin_id", "plugin_version", "snapshot_id", "data_generation", "scope_id"):
+            if key in analysis:
+                extras[key] = np.asarray([analysis[key]])
+        return self._build_1d_export_payload(
+            spec,
+            context,
+            title="导出曲线组结果",
+            default_name=f"{self._sanitize_filename_component(spec.title)}.mat",
+            export_extras=extras,
+        )
+
+    def _build_plugin_map_export_payload(self, spec):
+        """插件二维结果导出：首行 y、首列 x 的网格；物理量由页面声明。"""
+        snapshot = normalize_map(spec.params)
+        if snapshot is None:
+            self._show_message("无法导出", "该二维结果页没有可用的快照。", QMessageBox.Information)
+            return None
+        payload, primary_x_key = map_data_payload(snapshot)
+        self._export_primary_x_key = primary_x_key
+        name = f"{self._sanitize_filename_component(spec.title)}.mat"
+        return "导出二维结果", name, payload
+
     def export_current_result(self):
         spec = self.left_workspace.current_spec()
         if spec is None or spec.page_kind == "control_panel":
@@ -10740,6 +10966,12 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             (spec.page_kind == "edc_curve" and spec.params.get("base_curve"))
             or comparison_export
             or self._can_export_edc_log(spec)
+            # 插件结果页是冻结快照：换数据或关掉来源页后仍可导出。
+            or spec.page_kind in (
+                self.PLUGIN_CURVE_PAGE_KIND,
+                self.PLUGIN_CURVES_PAGE_KIND,
+                self.PLUGIN_MAP_PAGE_KIND,
+            )
         )
         if self.core.raw_data is None and not snapshot_export:
             return
@@ -10773,12 +11005,27 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
                 self._scope_export_metadata(self._scope_for_spec(spec), coords)
             )
         self._export_allow_tabular = (
-            spec.page_kind != self.COMPARISON_PAGE_KIND
-            and My3DAnalyzer._find_tabular_primary(export_data)[0] is not None
+            # 插件曲线组与二维网格有自己的精确表格写出。
+            spec.page_kind in (self.PLUGIN_CURVES_PAGE_KIND, self.PLUGIN_MAP_PAGE_KIND)
+            or (
+                spec.page_kind != self.COMPARISON_PAGE_KIND
+                and My3DAnalyzer._find_tabular_primary(export_data)[0] is not None
+            )
         )
 
         path = self._choose_export_path(title, default_name)
         if path:
+            if (spec.page_kind in (self.PLUGIN_CURVES_PAGE_KIND, self.PLUGIN_MAP_PAGE_KIND)
+                    and str(path).lower().endswith((".csv", ".txt"))):
+                # 冻结快照的精确表格：逐点写回，NaN 仍是 nan。
+                from bandscope.app.result_export_operations import write_snapshot_table
+                try:
+                    write_snapshot_table(spec, path)
+                except Exception as exc:
+                    self._show_message("无法导出", str(exc), QMessageBox.Warning)
+                    return
+                self._toast_success("数据已导出", os.path.basename(path))
+                return
             self._save_dict_to_path(
                 path,
                 export_data,
