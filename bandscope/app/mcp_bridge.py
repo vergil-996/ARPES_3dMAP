@@ -178,4 +178,13 @@ def main(name):
     relay.closed.connect(app.quit)
     sock.readyRead.connect(respond)
     threading.Thread(target=read_input, daemon=True).start()
-    return app.exec_()
+    code = app.exec_()
+    # The reader thread stays blocked in os.read() until the parent closes stdin,
+    # which can be after this adapter quits. Leaving it alive would make the
+    # interpreter shutdown race with the thread and abort with 0xC0000409 on
+    # Windows, so flush what the host must see and skip finalization entirely.
+    try:
+        outgoing.flush()
+    except (OSError, ValueError):
+        pass
+    os._exit(code)
