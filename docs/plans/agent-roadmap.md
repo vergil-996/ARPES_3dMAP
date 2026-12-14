@@ -1,6 +1,6 @@
 # BandScope Agent 化分阶段实施计划
 
-2026-12-12 · 阶段 1–4 已接入开发版，阶段 5–7 待实施。本文维护总体进度，长期设计和权限矩阵见 [Agent 设计](../architecture/agent-integration.md)，当前行为以[使用说明](../development/agent.md)为准。
+2026-12-12 · 阶段 1–4 已随 v1.27.0 发布，阶段 5–7 待实施。本文维护总体进度，长期设计和权限矩阵见 [Agent 设计](../architecture/agent-integration.md)，当前行为以[使用说明](../development/agent.md)为准。
 
 ## 已定方向
 
@@ -139,3 +139,10 @@ python -m unittest discover -s tests -t . -v
 - 未做真实服务联调、真实窗口人工验收和冻结包启动；`verify_agent.py` 的 `--live`、`--live-views`、`--mcp-python` 三种模式只随接口更新，未执行。
 
 阶段 4 的实现与待复核项见[可信源码热加载专项](plugin-sandbox-hot-reload.md)。下一阶段是将分析保存为可修改的声明式工具。
+
+## 发布 · v1.27.0（2026-12-14）
+
+- Agent 阶段 1–4（工具面、外部 MCP、内置助手与设置、看图与只读测量、会话历史与导出、悬浮灯珠、插件开发热加载）与方向 A–E 解耦随 v1.27.0 发布 GitHub 与 MatElab；发布说明、三轮 CI 记录与产物校验见 [v1.27.0 发布说明](../archive/releases/v1.27.0.md)。
+- 发布前 CI 暴露并修复两处问题：stdio 适配子进程退出时解释器 finalize 与守护读线程竞争（改为返回前显式 flush 后 `os._exit`），以及实例交接晚到信号用例只等快照清空、早于 `_task_owners` 清理的断言时序。
+- 未执行：真实服务联调（`--live` / `--live-views` / `--mcp-python` 与识图盲测）、真实窗口人工验收、150% 分数 DPI 独立实跑、冻结安装包与安装器的人工安装验收。阶段 5–7 仍未实施。
+
