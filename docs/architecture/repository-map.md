@@ -4,10 +4,13 @@ Agent 化的目标架构和后续目录分工见 [Agent 设计](agent-integratio
 
 ## Agent 与外部工具
 
-- `bandscope/agent/` 的 `tools` 声明工具及参数约束，`deepseek` 处理流式模型请求、模型列表、工具循环和上下文压缩，`credentials` 通过 Windows 凭据管理器读写多个提供商配置，`sessions` 负责会话模型、落盘和可重放历史，`mcp` 处理 MCP 协议。五者不导入 Qt。
+- `bandscope/agent/` 的 `tools` 声明工具及参数约束，`deepseek` 处理流式模型请求、模型列表、工具循环和上下文压缩，`credentials` 通过 Windows 凭据管理器读写多个提供商配置，`sessions` 负责会话模型、落盘和可重放历史，`export` 把单个会话脱敏、截断后组装成可发送的压缩包（纯标准库，不读凭据与设置），`mcp` 处理 MCP 协议。六者不导入 Qt。
 - `bandscope/app/agent_operations.py` 按窗口和授权范围解析来源、校验版本、去重、调用分析与导出服务。`bandscope/app/mcp_bridge.py` 通过本地 IPC 连接窗口与 stdio 子进程，`start.py --agent-mcp` 在加载 GUI 前分流。
+- `bandscope/rendering/agent_plot.py` 从页面数据生成无窗口内容的图片，处理分层、指点、叠框、局部放大与坐标回映。`AgentSession` 按工具授权级别管理图片发送，维护图像引用并限制每张图只发送一次。两种传输只在发出时组装图片块。识图实测入口为 `scripts/validation/verify_agent_vision.py` 和 `scripts/validation/verify_agent_mcp_vision.py`。
 - `bandscope/app/agent_workspace.py` 对接页面、视图和结果创建，`agent_controls.py` 处理科学参数和物理坐标，`agent_widgets.py` 枚举当前窗口允许操作的 Qt 控件、插件分析入口与画布手势。相关测试见 `tests/integration/test_agent_controls.py`。
-- `bandscope/ui/agent_dialog.py` 是三栏对话窗口（左侧会话历史、中间对话与输入、右侧可折叠的工具调用历史）；`agent_config.py` 是窗口级配置（提供商、限制、导出目录、会话存储）；`agent_settings.py` 是并入总设置窗口的 Agent 设置页（模型服务、授权与限制、外部 MCP）；`agent_common.py` 是两者共用的小控件与提示文案。主窗口提供入口、窗口级配置和关闭清理。操作说明见[助手与 MCP](../development/agent.md)。
+- `bandscope/agent/recovery.py` 校验整批调用编号，按调用返回纠错信息并限制重试。`bandscope/app/agent_memory.py` 只在同一对话的内存中保存有限的几何描述、版本依据和已写入结果标识。
+- `bandscope/app/agent_analysis.py` 绑定来源、管理临时结果及确认提交，`bandscope/processing/scientific_analysis.py` 在工作线程按实际范围试算。页面登记复用 `analysis_operations.register_analysis_page`。测试样例在 `tests/support/agent_science.py`，本地验收与可选模型对照见[开发与测试](../development/testing.md#agent-与-mcp)。
+- `bandscope/ui/agent_dialog.py` 是三栏对话窗口（左侧会话历史、中间对话与输入、右侧可折叠的工具调用历史）；`agent_config.py` 是窗口级配置（提供商、限制、导出目录、会话存储）；`agent_settings.py` 是并入总设置窗口的 Agent 设置页（模型服务、授权与限制、外部 MCP）；`agent_common.py` 是两者共用的小控件与提示文案；`agent_export_dialog.py` 是导出单个会话前的预览与确认；`agent_pet.py` 是窗口收起后的悬浮灯珠（最小化折叠、球心状态灯、倾斜的上下文环、悬停上浮与按下下沉、拖动与右键隐藏）和顶部栏上的同款状态标记。主窗口提供入口、窗口级配置和关闭清理。操作说明见[助手与 MCP](../development/agent.md)。
 
 ## 主程序
 

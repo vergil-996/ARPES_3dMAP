@@ -8,6 +8,7 @@
 
 | 事项与适用范围 | 需要继续确认的内容 | 状态主记录 |
 | --- | --- | --- |
+| Agent 找价带顶失败（2026-12-12 复盘，未定论；同一模型下内置 agent 选错能量层） | 归因归类与反事实评测（Q1–Q7）；目前只有单一会话轨迹与数值证据，对照实验未做 | [Agent 找价带顶失败](agent-vbm-slice-gap-2026-12-12.md) |
 | Agent 阶段 4 · 可信源码插件热加载 | 开发页签人工视觉复核与发行环境验收 | [插件沙箱通道与会话内热加载](../plans/plugin-sandbox-hot-reload.md) |
 | 裁剪工具与框选工具解耦（v1.26.1 已发布 GitHub 与 MatElab，2026-12-11） | 维护者人工视觉复核（标号可读性、浮窗观感、鼠标手感）、150% 分数 DPI、冻结包与安装器验收；四个被 `MAX_VIEWS = 6` 挡住的实窗脚本可在建页前关一个非活动视图后跑完 | [裁剪与框选解耦](../plans/crop-and-selection-decoupling.md) |
 | MatElab 承载官方插件目录（v1.26.1 已发布 GitHub 与 MatElab，2026-12-11） | 真实窗口：切换更新源后官方插件页重取、MatElab 源下安装与重启生效；`--attach-plugins` 对既有记录追加模块未实测；冻结包与安装器验收 | [MatElab 插件目录](../plans/matelab-plugin-catalog.md) |

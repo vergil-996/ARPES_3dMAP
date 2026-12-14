@@ -22,7 +22,7 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     import tests  # isolated settings, before QApplication
-    from PyQt5.QtCore import QTimer
+    from PyQt5.QtCore import QPoint, QTimer
     from PyQt5.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
     from tests.support.agent import MemoryStore, isolated_agent
@@ -59,8 +59,9 @@ def main():
                 panel.grab().save(str(args.out / "01-unconfigured.png"))
 
                 store.save(Provider(ProviderStore.new_id(), "DeepSeek", ENDPOINT, MODEL, "snapshot-only"))
+                store.save(Provider(ProviderStore.new_id(), "本机", "http://localhost:11434/v1", "qwen", ""))
                 config.reload()
-                spin(app, lambda: panel.model.count() == 2)
+                spin(app, lambda: panel.model.count() == 7)
                 panel.grab().save(str(args.out / "02-empty.png"))
 
                 panel.prompt.setPlainText("把当前页的色带改成 inferno，并告诉我能量轴范围。")
@@ -111,6 +112,28 @@ def main():
                 panel._pick_sources()
                 app.processEvents()
                 panel.grab().save(str(args.out / "06-sessions.png"))
+
+                def grab_popup(opener, name):
+                    opener()
+                    spin(app, lambda: QApplication.activePopupWidget() is not None)
+                    popup = QApplication.activePopupWidget()
+                    popup.grab().save(str(args.out / name))
+                    popup.close()
+                    app.processEvents()
+
+                grab_popup(panel.model.showPopup, "08-model-menu.png")
+                grab_popup(panel.effort.showPopup, "09-effort-menu.png")
+
+                def snap_session_menu():
+                    menu = QApplication.activePopupWidget()
+                    if menu is not None:
+                        menu.grab().save(str(args.out / "10-session-menu.png"))
+                        menu.close()
+
+                row = min(1, panel.sessions.count() - 1)
+                QTimer.singleShot(150, snap_session_menu)
+                panel._session_menu(panel.sessions.visualItemRect(panel.sessions.item(row)).center())
+                app.processEvents()
 
                 panel._open_settings()
                 settings = window.settings_dialog

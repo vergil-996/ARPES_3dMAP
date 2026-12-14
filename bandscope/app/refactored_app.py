@@ -4670,6 +4670,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
 
         if self.__dict__.get("agent_dialog") is None:
             self.agent_dialog = AgentDialog(self)
+            from bandscope.ui.agent_pet import attach_state_mark
+
+            attach_state_mark(self.btn_agent, self.agent_dialog)
         self.agent_dialog.refresh_sources()
         self.agent_dialog.showNormal()
         self.agent_dialog.raise_()
@@ -5744,12 +5747,13 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return np.sum(raw_data[slices[0], slices[1], slices[2], :], axis=(0, 1, 2))
 
     def _get_slice_dos_context(self, spec, raw_data, coords):
+        frozen = spec.params.get("measured_scan")
         assignment = getattr(self.__dict__.get("core"), "axis_assignment", None)
         is_time = assignment is None or assignment.is_time
         scan_name = "Time" if is_time else assignment.display_scan_name
         return {
             "view": "1d",
-            "x_data": coords["delay"],
+            "x_data": frozen["x"] if frozen is not None else coords["delay"],
             "y_data": self._compute_slice_dos_for_spec(spec, raw_data, coords),
             "title": f"Slice Integrated Intensity vs {scan_name}",
             "xlabel": self._axis_label_text("delay"),
@@ -5757,6 +5761,8 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         }
 
     def _compute_slice_dos_for_spec(self, spec, raw_data, coords):
+        if "measured_scan" in spec.params:
+            return spec.params["measured_scan"]["y"]
         source = spec.params.get("slice_source")
         if source is None:
             return self._compute_slice_dos(

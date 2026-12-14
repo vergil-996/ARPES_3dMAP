@@ -8,10 +8,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QTextCursor
+from PyQt5.QtGui import QContextMenuEvent, QTextCursor
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
-    QApplication, QLabel, QPlainTextEdit, QPushButton, QTextBrowser, QToolButton, QWidget,
+    QApplication, QLabel, QMenu, QPlainTextEdit, QPushButton, QTextBrowser, QToolButton, QWidget,
 )
 
 from bandscope.agent import deepseek
@@ -50,6 +50,29 @@ def tool_reply(name, args, call_id="1"):
 
 def titles(list_widget):
     return [list_widget.item(row).text() for row in range(list_widget.count())]
+
+
+def model_row(dialog, provider_id, model):
+    """Row of one model in the grouped model list; provider captions carry no (provider, model)."""
+    return next(i for i in range(dialog.model.count())
+                if dialog.model.itemData(i) == (provider_id, model))
+
+
+def session_menu(dialog, title):
+    """Right-click the session row with this title; its menu actions, or None when none opens."""
+    row = next((i for i in range(dialog.sessions.count())
+                if dialog.sessions.item(i).text() == title), None)
+    if row is None:
+        return None
+    dialog.resize(1180, 760)
+    QApplication.instance().processEvents()
+    viewport = dialog.sessions.viewport()
+    pos = dialog.sessions.visualItemRect(dialog.sessions.item(row)).center()
+    opened = []
+    with patch.object(QMenu, "exec_", lambda self, *args: opened.append(self)):
+        QApplication.sendEvent(viewport, QContextMenuEvent(QContextMenuEvent.Mouse, pos,
+                                                           viewport.mapToGlobal(pos)))
+    return opened[-1].actions() if opened else None
 
 
 class AgentClients(unittest.TestCase):
@@ -143,11 +166,11 @@ class AgentClients(unittest.TestCase):
         self.assertEqual(active, providers[0].id)
         self.assertEqual(titles(page.list), ["● DeepSeek", "本机"])
         p._config_changed()
-        p.provider.setCurrentIndex(p.provider.findData(providers[1].id))
-        p._provider_chosen()
+        self.spin(lambda: p.config.models.get(providers[1].id) is not None)
+        p.model.activated[int].emit(model_row(p, providers[1].id, "qwen"))
         self.assertEqual(p._settings(), Settings("", "http://localhost:11434/v1", "qwen"))
         self.assertFalse(p.effort.isEnabled())
-        self.assertTrue(p.provider.isEnabled())
+        self.assertEqual(p.model.currentText(), "qwen")
         page.list.setCurrentRow(0)
         page._confirm = lambda text: False
         page._delete()
@@ -182,7 +205,7 @@ class AgentClients(unittest.TestCase):
         self.assertIn("保存失败", page.notice.text())
         self.assertNotIn("fixture-only", page.notice.text() + page.key.text())
         self.assertEqual(p._settings(), Settings("fixture-only", ENDPOINT, MODEL))
-        self.assertEqual(p.provider.currentText(), "临时服务")
+        self.assertEqual(p.model.itemText(0), "临时服务")
         with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
             p.prompt.setPlainText("hello")
             p.start()
@@ -214,7 +237,8 @@ class AgentClients(unittest.TestCase):
     def test_model_list_and_settings_page(self):
         self.configure()
         p = self.panel
-        self.spin(lambda: p.model.count() == 2)
+        self.spin(lambda: p.model.count() == 3)
+        self.assertEqual([p.model.itemText(i) for i in range(3)], ["DeepSeek", MODEL, "alternate"])
         self.assertEqual(p.model.currentText(), MODEL)
         p.gear.click()
         self.assertTrue(self.window.settings_dialog.select_page("agent"))
@@ -263,7 +287,7 @@ class AgentClients(unittest.TestCase):
         self.assertEqual(titles(p.sessions), ["新对话", "第二个问题", "第一个问题"])
         self.assertEqual(p.current.entries, [])
         self.assertNotIn("第一个问题", feed_text(p))
-        self.assertFalse(p.rename.isEnabled())
+        self.assertIsNone(session_menu(p, "新对话"))  # 还没有保存的对话没有右键菜单
         p.search.setText("第一个")
         self.assertEqual(titles(p.sessions), ["第一个问题"])
         p.search.clear()
@@ -271,13 +295,13 @@ class AgentClients(unittest.TestCase):
         self.assertEqual(p.current.title, "第一个问题")
         self.assertIn("第一个问题", feed_text(p))
         with patch("bandscope.ui.agent_dialog.QInputDialog.getText", return_value=("改名了", True)):
-            p.rename.click()
-        self.assertEqual(titles(p.sessions), ["改名了", "第二个问题"])
+            session_menu(p, "第一个问题")[0].trigger()
+        self.assertEqual(titles(p.sessions), ["第二个问题", "改名了"])
         p._confirm = lambda text: False
-        p.remove.click()
+        session_menu(p, "改名了")[2].trigger()
         self.assertEqual(len(titles(p.sessions)), 2)
         p._confirm = lambda text: True
-        p.remove.click()
+        session_menu(p, "改名了")[2].trigger()
         self.assertEqual(titles(p.sessions), ["第二个问题"])
         self.assertIn("第二个问题", feed_text(p))
         p.close()
@@ -330,8 +354,9 @@ class AgentClients(unittest.TestCase):
                          ["第一问", "ok", "第二问"])
         self.assertTrue(seen[2][3]["content"].startswith('{"ok": true'))
         self.assertNotIn("reasoning_content", json.dumps(seen[2]))
-        self.assertIn("上下文 42 / 1M", p.usage.text())
-        self.assertIn("本会话累计 84 tokens", p.usage.text())
+        self.assertIn("上下文 42 / 1M", p.usage.toolTip())
+        self.assertIn("本会话累计 84 tokens", p.usage.toolTip())
+        self.assertEqual(p.usage.label, "<1%")
 
     def test_compaction_runs_inside_a_turn_and_is_announced(self):
         self.configure()
@@ -476,6 +501,20 @@ class AgentClients(unittest.TestCase):
         self.assertEqual([e["approved"] for e in p.current.entries if e["kind"] == "approval"],
                          [True, False, False])
 
+    def test_budget_stop_shows_verified_artifacts_once(self):
+        self.configure()
+        panel = self.panel
+        panel.prompt.setPlainText("核对结果")
+        with patch("bandscope.agent.deepseek.Turn.request", return_value={"choices": []}):
+            panel.start()
+            panel.turn.summary.extend([dict(ok=True, verified=True, result_page_id="kept-page")] * 2)
+            panel.turn.deadline = 0
+            panel._poll()
+        self.assertIsNone(panel.turn)
+        notice = panel.current.entries[-1]["text"]
+        self.assertEqual(notice.count("kept-page"), 1)
+        self.assertIn("继续", notice)
+
     def test_closing_during_inline_approval_ends_the_turn(self):
         self.configure()
         p = self.panel
@@ -528,6 +567,8 @@ class AgentClients(unittest.TestCase):
             self.assertEqual(session.mode, "ask")
             p.effort.setCurrentIndex(1)
             self.assertEqual(turn.effort, "low")
+            p.effort.setCurrentIndex(4)
+            self.assertEqual(turn.effort, "xhigh")
             p.model.setCurrentText("alternate")
             p.model.lineEdit().editingFinished.emit()
             self.assertEqual(turn.settings.model, "alternate")

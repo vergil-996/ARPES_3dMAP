@@ -46,7 +46,7 @@
 | `render_core.py:633` 附近 | 2D 正式绘制使用 spline16 插值 | 科研模板应显式说明插值选择，不能把平滑包装成分辨率提升 |
 | `refactored_app.py:5109`、`:7023` | 已有统一结果 context 和按 view 分发的绘制流程 | 可作为导出数据适配的起点，但需排除读取控件和修改状态的副作用 |
 | `refresh_pipeline.py` | 已区分 PREVIEW/EXACT，并带 generation、page_id | 导出必须绑定同一数据版本的完整结果，不能碰巧导出交互降采样帧 |
-| `plot_coordinate_tooltip.py` | 鼠标提示本身是 Matplotlib annotation | 仅排除 Qt 状态条还不够；导出要按白名单创建科学图元 |
+| `plot_coordinate_tooltip.py` | 鼠标提示本身是 Matplotlib annotation | 仅排除 Qt 状态条还不够；导出要按白名单创建图片中的图元 |
 | `analyzer_core.py:102` 附近、README 示例说明 | 缺失坐标时回退到 arange；示例缺少 E 坐标却显示 eV | 必须保留坐标来源和单位可信度；不能仅凭数组数值猜单位 |
 
 仓库 `docs/images/main-3d-plot.png` 确实包含右上角状态条。当前 `on_screenshot()` 的 3D 分支调用 VTK 截图，单凭代码不能断言它一定会包含兄弟 Qt 覆盖层；该示例也可能来自窗口捕获。实现时应实际复现各分支，不能把示例图片当作当前所有导出路径的执行证据。
@@ -154,7 +154,7 @@ Nature 官方指南给出单栏 89 mm、双栏 183 mm 的参考宽度，普通�
 - 原始计数只有来源明确时才写 counts；一般未标定强度可写 `Intensity (a.u.)`；真正归一化的数据写 `Normalized intensity`；导数图按实际计算量命名。
 - 若上下限截断数据，用端点标记或导出说明表达。色条隐藏不等于取消色阶锁定。
 - 3D 色条解释输入标量的颜色映射；体渲染最终像素还受透明度和视线累计影响，不应把像素亮度当作该点强度。
-- 对极小值、大数量级和负数自动选择有效精度，去除无意义的负零；公共科学计数指数只显示一次且为它预留位置。常量数据不能为美观生成看似具有变化的多级真实刻度；保留既有明确的显示范围，必要时显示单个有效值。全无效数据明确提示不能生成科学图片。
+- 对极小值、大数量级和负数自动选择有效精度，去除无意义的负零；公共科学计数指数只显示一次且为它预留位置。常量数据不能为美观生成看似具有变化的多级真实刻度；保留既有明确的显示范围，必要时显示单个有效值。全无效数据明确提示不能生成图片。
 
 ### 四类边框分别控制
 
@@ -226,7 +226,7 @@ PublicationSnapshot  +  ExportStyle  +  ExportOptions
 
 GUI 线程读取控件和相机；数值 worker 只接收冻结输入。不能把读取 Qt 状态并修改缓存的 `_compute_render_context()` 整体丢入 worker。第一步在 GUI 线程验证独立 VTK 场景，之后依据耗时和驱动实测决定分步执行或经过验证的专用进程/渲染线程；不能让主线程和 worker 共享同一个 OpenGL 场景。Matplotlib 使用独立 Figure/Agg、显式样式参数和受控串行渲染，不修改全局 rcParams 或全局 PyVista theme。
 
-3D 第一版做原生目标像素尺寸的高质量 PNG，色条与文字也由独立场景生成。TIFF 或体渲染图层与矢量注释层组合留给后续。禁止承诺体渲染能无损成为纯矢量；普通“嵌入 PNG 的 PDF”也不能称为矢量科学图。
+3D 第一版做原生目标像素尺寸的高质量 PNG，色条与文字也由独立场景生成。TIFF 或体渲染图层与矢量注释层组合留给后续。禁止承诺体渲染能无损成为纯矢量；普通“嵌入 PNG 的 PDF”也不能称为矢量图片。
 
 2D 强度图在 PDF/SVG 中可以是栅格热图 + 矢量坐标、文字和色条，1D 曲线保留矢量。字体应嵌入或保持可编辑文本，检查 Å、负号、上下标。已确认 Matplotlib 支持这些导出参数；PyVista 提供 off-screen 和按 window_size/scale 导出能力，实际可用版本以环境为准。[Matplotlib savefig](https://matplotlib.org/stable/api/_as_gen/matplotlib.figure.Figure.savefig.html)、[PyVista screenshot](https://docs.pyvista.org/api/plotting/_autosummary/pyvista.plotter.screenshot)
 

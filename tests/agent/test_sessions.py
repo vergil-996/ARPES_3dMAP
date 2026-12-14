@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from bandscope.agent.sessions import (
-    Session, SessionStore, auto_title, clean_history, clean_message, default_root, replayable,
+    MAX_PROMPT_TEXT, Session, SessionStore, auto_title, clean_history, clean_message, default_root, replayable,
     tool_entry,
 )
 
@@ -135,6 +135,74 @@ class SessionStoreTests(unittest.TestCase):
         result = self.store.load(session.id).entries[0]["result"]
         self.assertEqual(result["truncated"], True)
         self.assertGreater(result["bytes"], 400_000)
+
+    def test_optional_observation_fields_round_trip(self):
+        turn = {"index": 0, "started": 1.0, "ended": 2.0, "actor": "agent", "endpoint_host": "api.deepseek.com",
+                "model": "deepseek-flash", "effort": "high", "prompt_fingerprint": "0" * 16,
+                "tools": ["describe_page"], "tool_fingerprint": "1" * 16, "context_window": 1_000_000,
+                "steps_limit": 0, "budget": 0, "chat_only": False, "grant_mode": "auto", "source_count": 2,
+                "requests": [{"started": 1.0, "ended": 1.5, "prompt_tokens": 10, "completion_tokens": 2,
+                              "total_tokens": 12, "finish_reason": "tool_calls", "tool_calls": 1, "images": 0,
+                              "error": ""}],
+                "compactions": [{"time": 1.2, "replaced": 3, "summarized": True, "summary_tokens": 5}],
+                "tool_calls": 1, "tool_failures": 0, "images_approved": 1, "stop_code": "", "recovery_rounds": 0,
+                "tokens": 12, "context_tokens": 12}
+        session = Session(title="观察", entries=[
+            {"kind": "user", "text": "问题", "time": 5.0, "turn": 0},
+            {"kind": "notice", "text": "已停止", "code": "HTTP 429", "time": 6.0, "turn": 1},
+            {"kind": "approval", "name": "observe_plot", "args": {}, "approved": True, "actor": "agent",
+             "recipient": "https://api.deepseek.com · deepseek-flash", "time": 7.0, "turn": 1},
+            tool_entry("describe_page", {"page_id": "p"}, {"ok": True, "kind": "3d"}, "3d", "agent", 8.0,
+                       call_id="call_1", duration=0.1234, turn=1),
+            tool_entry("get_workspace", {}, {"ok": True, "sources": []}, "0 个数据源", "mcp", 9.0, client="测试客户端"),
+        ], turns=[turn], prompts={"0" * 16: "系统提示"})
+        self.store.save(session)
+        loaded = self.store.load(session.id)
+        self.assertEqual(loaded.entries, session.entries)
+        self.assertEqual(loaded.turns, [turn])
+        self.assertEqual(loaded.prompts, {"0" * 16: "系统提示"})
+        self.assertEqual(loaded.entries[3]["duration"], 0.123)
+        self.assertNotIn("turn", loaded.entries[4])
+
+    def test_ill_formed_optional_fields_are_dropped_not_the_entry(self):
+        session = Session(title="脏字段", entries=[
+            {"kind": "user", "text": "问题", "time": "now", "turn": -1},
+            {"kind": "notice", "text": "通知", "code": 7, "time": float("nan")},
+            {"kind": "tool", "name": "get_workspace", "args": {}, "result": {"ok": True}, "summary": "",
+             "origin": "mcp", "time": 1.0, "call_id": 5, "duration": -1, "turn": True, "client": "x" * 200},
+            {"kind": "approval", "name": "export_1d", "args": {}, "approved": False, "actor": "root",
+             "recipient": "r" * 500, "time": 1.0, "turn": 1.5},
+        ], turns=[{"index": -1, "model": 5, "tools": "x", "requests": "y", "unknown": 1}, "text",
+                  {"index": 0, "model": "m", "requests": [{"total_tokens": 3, "bogus": 1}, 5], "budget": None}],
+            prompts={"0" * 16: "提示", "zz": "坏键", "1" * 16: "x" * (MAX_PROMPT_TEXT + 1)})
+        # A hand-edited file may hold values a normal save refuses.
+        (self.root / (session.id + ".json")).write_text(json.dumps(session.to_dict(), allow_nan=True),
+                                                       encoding="utf-8")
+        loaded = self.store.load(session.id)
+        self.assertEqual(loaded.entries, [
+            {"kind": "user", "text": "问题"},
+            {"kind": "notice", "text": "通知"},
+            {"kind": "tool", "name": "get_workspace", "args": {}, "result": {"ok": True}, "summary": "",
+             "origin": "mcp", "time": 1.0},
+            {"kind": "approval", "name": "export_1d", "args": {}, "approved": False, "time": 1.0},
+        ])
+        self.assertEqual(loaded.turns, [{"index": 0, "model": "m", "requests": [{"total_tokens": 3}], "budget": None}])
+        self.assertEqual(loaded.prompts, {"0" * 16: "提示"})
+
+    def test_only_a_few_prompts_are_kept(self):
+        session = Session(title="多提示")
+        data = session.to_dict()
+        data["prompts"] = {f"{index:016x}": f"提示{index}" for index in range(12)}
+        (self.root / (session.id + ".json")).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(len(self.store.load(session.id).prompts), 8)
+
+    def test_files_written_before_turn_records_still_load(self):
+        session = Session(title="旧", entries=[{"kind": "user", "text": "问题"}])
+        data = session.to_dict()
+        del data["turns"], data["prompts"]
+        (self.root / (session.id + ".json")).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        loaded = self.store.load(session.id)
+        self.assertEqual((loaded.turns, loaded.prompts, loaded.entries), ([], {}, session.entries))
 
     def test_default_root_follows_the_environment(self):
         import os

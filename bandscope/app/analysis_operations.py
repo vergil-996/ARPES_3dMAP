@@ -682,7 +682,8 @@ def _seed_from_source_page(host, spec, source_spec) -> None:
         defer_range_locks(spec.params["local_enhancement"])
 
 
-def _register_result(host, request: EdcAnalysisRequest, target: _Target, result):
+def register_analysis_page(host, request: EdcAnalysisRequest, target: _Target, result):
+    """Register a frozen page under its resolved source, without borrowing another page's focus."""
     params = copy.deepcopy(result.page_params)
     if target.session is not None and not target.is_active_source:
         adder = getattr(host, "_add_page_to_session", None)
@@ -759,7 +760,7 @@ def run_selection_edc(host, request: Optional[EdcAnalysisRequest] = None) -> Edc
         )
         result_page_id, activated = None, False
         if request.register:
-            result_page_id, activated = _register_result(host, request, target, result)
+            result_page_id, activated = register_analysis_page(host, request, target, result)
         return EdcAnalysisOutcome(
             ok=True,
             source_id=target.source_id,

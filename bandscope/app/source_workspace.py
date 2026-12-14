@@ -1305,6 +1305,12 @@ class SourceWorkspaceMixin:
         is_active = manager.is_active(session_id)
         manager.mark_closing(session_id)
         try:
+            for grant in list(self.__dict__.get("_analysis_grants", ())):
+                if session_id in grant.sources:
+                    grant.revoke()
+            agent = self.__dict__.get("agent_dialog")
+            if agent is not None and session_id in agent.sources:
+                agent._toggle_source(session_id, False)
             # 先驱逐只属于它的缓存，此时会话对象还在管理器里。
             self._drop_session_cache_entries(session_id)
             if is_active:

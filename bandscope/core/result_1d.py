@@ -414,7 +414,7 @@ def build_1d_publication_payload(model: Result1DModel) -> dict:
     flip_axis = "x" if model.flip_x else None
     if model.view == "1d":
         if not curves or not np.any(np.isfinite(curves[0]["y"])):
-            raise ValueError("曲线数据为空或全部无效，不能生成科学图片。")
+            raise ValueError("曲线数据为空或全部无效，不能生成图片。")
         return {
             "curve": curves[0],
             "title": model.title,

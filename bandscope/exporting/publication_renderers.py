@@ -982,7 +982,7 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
 
     img = np.asarray(snapshot.payload["image"], dtype=np.float64)
     if img.size == 0 or not np.any(np.isfinite(img)):
-        raise RenderError("数据为空或全部无效，不能生成科学图片。")
+        raise RenderError("数据为空或全部无效，不能生成图片。")
     ext = [float(v) for v in snapshot.payload["extent"]]
     level_info = snapshot.payload["level_info"]
     cmap = build_display_cmap(snapshot.cmap_name, level_info)
@@ -1672,7 +1672,7 @@ def render_3d(snapshot, style, overrides, options, dpi: int) -> Figure:
 
     volume = np.asarray(snapshot.payload["volume"], dtype=np.float32)
     if volume.size == 0 or not np.any(np.isfinite(volume)):
-        raise RenderError("数据为空或全部无效，不能生成科学图片。")
+        raise RenderError("数据为空或全部无效，不能生成图片。")
     level_info = snapshot.payload["level_info"]
     cmap = build_display_cmap(snapshot.cmap_name, level_info)
     data_range = actual_data_range(volume)

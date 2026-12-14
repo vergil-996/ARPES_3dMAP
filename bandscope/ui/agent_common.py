@@ -1,7 +1,8 @@
 """Small widgets and messages shared by the agent chat window and its settings page."""
 from __future__ import annotations
 
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, QUrl, pyqtSignal
+from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QTextBrowser,
     QToolButton, QVBoxLayout, QWidget,
@@ -11,6 +12,16 @@ from bandscope.agent.tools import Rejected
 from bandscope.ui import theme
 
 _HINTS = {
+    "unpaired_calls": "工具编号缺失或重复，本批没有执行。",
+    "recovery_limit": "自动纠错已暂停，请核对目标和参数。",
+    "decision_required": "需要确认实际范围或判据后再提交。",
+    "not_executed": "前置步骤未完成，已跳过。",
+    "write_unknown": "无法确认是否已经写入，请先核对结果页或文件。",
+    "result_missing": "先前的结果已变或不存在，请核对原目标。",
+    "result_expired": "临时结果已失效，请重新核对页面并试算。",
+    "measurement_limit": "测量超过计算或内存上限，请缩小数据范围。",
+    "empty_source": "取样范围内没有有效数据。",
+    "no_scan": "没有可用的扫描维度。",
     "view_limit": "已打开六个视图。关闭一格后即可继续，原页面仍保留。",
     "view_not_open": "此页面当前没有打开的视图。",
     "inactive_source": "请先切换到目标数据源。",
@@ -20,6 +31,10 @@ _HINTS = {
     "protected_page": "不能通过 Agent 删除来源主页或受保护的页面。",
     "stale_target": "来源或选区已经改变。请核对页面后重新发起分析。",
     "declined": "你已拒绝本次操作。",
+    "image_declined": "未发送图片，本轮不再取图。",
+    "empty_plot": "所选范围没有可显示的有效样本。",
+    "invalid_plot_axis": "图区坐标缺失、重复或非单调，无法可靠定位。请检查坐标轴。",
+    "plot_limit": "已达到图片数量或大小上限，请缩小范围或新开一轮。",
     "not_authorized": "请核对可见来源及导出目录。",
     "no_selections": "请先在来源页框选区域。",
     "file_exists": "该文件已存在，请选择新文件名。",
@@ -121,12 +136,52 @@ def _style_form(form):
             item.widget().setStyleSheet(theme.field_label_qss())
 
 
+def measurement_text(receipt):
+    """Show the measured quantities separately from any interpretation supplied by a model."""
+    meta, axes = receipt["measured"], receipt["axes"]
+    lines = []
+    if "artifact" in receipt:
+        artifact = receipt["artifact"]
+        title = "逐帧积分曲线" if artifact == "slice_dos" else artifact[-2:].upper() + " 切片"
+        lines.append(f"待确认 · 在原数据源登记一张{title}")
+        lines.append("模型给出的判据 · " + " ".join(receipt["criterion"].split()))
+    lines.append(f"来源 {receipt['source_id']} · 页面 {receipt['page_id']}")
+    limits = []
+    for key, (lo, hi) in meta["indices"].items():
+        label = axes[key]["label"]
+        start, end = meta["coordinates"][key]
+        limits.append(f"{label} {start:.6g} 至 {end:.6g}（索引 {lo}–{hi}）")
+    lines.append("实测范围 · " + "，".join(limits))
+    low, high = meta["frames"]
+    lines.append(f"扫描索引 {low}–{high} · 旋转 {meta['rotation']:.5g}° · 含两端")
+    if len(meta["boxes"]) > 1:
+        a, b = meta["roi_axes"]
+        boxes = "，".join(f"{a} {i}–{j} / {b} {k}–{l}" for i, j, k, l in meta["boxes"])
+        lines.append("多框并集（索引） · " + boxes)
+    if meta["operation"] == "scan":
+        checks = "，".join(f"{v['coordinate']:.6g} → {v['total']:.6g}" if v["valid"]
+                          else f"{v['coordinate']:.6g} → 无有效点" for v in meta["checks"])
+        lines.append(f"{axes['delay']['label']} → 抽查积分 · {checks}")
+    else:
+        lines.append(f"有效样本 {meta['valid']} · 总和 {meta['total']:.6g} · 均值 {meta['mean']:.6g}")
+    if meta.get("candidates"):
+        lines.append("青色标记为局部极值候选，物理归属待确认")
+    if meta.get("background"):
+        background = meta["background"]
+        value = f"{background['mean']:.6g}" if background["valid"] else "无有效点"
+        lines.append(f"{''.join(meta['roi_axes'])} 外圈背景 · 宽 {background['width']} 格 · 均值 {value}")
+    return "\n".join(lines)
+
+
 def _mono(text):
     body = QPlainTextEdit(text)
     body.setReadOnly(True)
     body.setMaximumHeight(180)
     body.setLineWrapMode(QPlainTextEdit.WidgetWidth)
-    body.setStyleSheet(f"QPlainTextEdit {{ font-family: {theme.FONT_MONO}; font-size: 11px; }}")
+    # Inside the block: declarations appended after it are ignored.
+    body.setStyleSheet(f"QPlainTextEdit {{ font-family: {theme.FONT_MONO}; font-size: 11px;"
+                       " selection-background-color: palette(highlight);"
+                       " selection-color: palette(highlighted-text); }")
     return body
 
 
@@ -162,12 +217,39 @@ class _Markdown(QTextBrowser):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.setStyleSheet("background: transparent; border: none;")
+        # The application sheet paints selections in BG_4, the colour of the surface behind the reply.
+        self.setStyleSheet("background: transparent; border: none;"
+                           " selection-background-color: palette(highlight);"
+                           " selection-color: palette(highlighted-text);")
         self.viewport().setAutoFillBackground(False)
+        # Qt gives a read-only browser an arrow; selectable text should show the I-beam. The browser
+        # puts its own arrow back when a link is left, on focus-out and when a link is opened.
+        self.viewport().setCursor(Qt.IBeamCursor)
+        self.highlighted[QUrl].connect(self._sync_cursor)
+
+    def _sync_cursor(self, link):
+        self.viewport().setCursor(Qt.PointingHandCursor if not link.isEmpty() else Qt.IBeamCursor)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.viewport().setCursor(Qt.IBeamCursor)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.viewport().setCursor(Qt.PointingHandCursor if self.anchorAt(event.pos()) else Qt.IBeamCursor)
 
     def render(self):
+        cursor = self.textCursor()
+        anchor, position, selected = cursor.anchor(), cursor.position(), cursor.hasSelection()
         self.setMarkdown(self.text)
         self._fit()
+        if selected:
+            # Streaming only appends, so the selected positions still stand for the same text.
+            last = max(0, self.document().characterCount() - 1)
+            restored = self.textCursor()
+            restored.setPosition(min(anchor, last))
+            restored.setPosition(min(position, last), QTextCursor.KeepAnchor)
+            self.setTextCursor(restored)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -207,12 +289,19 @@ class _Fold(QWidget):
         self.body.setVisible(open_)
 
 
+def _plot_label(pixmap, *, max_height=360):
+    image = QLabel()
+    image.setAlignment(Qt.AlignCenter)
+    image.setPixmap(pixmap.scaled(440, max_height, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    return image
+
+
 class _Approval(QFrame):
     """Inline grant request. The turn waits until one of its buttons is pressed."""
 
     decided = pyqtSignal(bool)
 
-    def __init__(self, title, detail):
+    def __init__(self, title, detail, *, preview=None):
         super().__init__()
         self.approved = False
         self.setObjectName("approval")
@@ -225,7 +314,11 @@ class _Approval(QFrame):
         head = QLabel(title)
         head.setStyleSheet(theme.card_title_qss())
         layout.addWidget(head)
-        layout.addWidget(_mono(detail))
+        if preview is None:
+            layout.addWidget(_mono(detail))
+        else:
+            layout.addWidget(_note(detail))
+            layout.addWidget(_plot_label(preview, max_height=300))
         row = QHBoxLayout()
         row.setSpacing(6)
         self.allow = _button("允许", lambda: self._decide(True), "primary")
@@ -248,6 +341,8 @@ class _Approval(QFrame):
             self._settle("已取消")
 
     def _settle(self, text):
+        self.allow.setEnabled(False)
+        self.deny.setEnabled(False)
         self.allow.hide()
         self.deny.hide()
         self.result.setText(text)
@@ -259,9 +354,11 @@ def _bubble(text):
     label.setWordWrap(True)
     label.setTextFormat(Qt.PlainText)
     label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    label.setFixedWidth(min(440, label.fontMetrics().horizontalAdvance(text) + 26))
+    label.setCursor(Qt.IBeamCursor)
     label.setStyleSheet(f"background: {theme.BG_4}; color: {theme.TEXT_1};"
                         f" border-radius: {theme.R_L}px; padding: 8px 12px;")
+    # The layout sizes the label by its own hint, which already includes the real padding.
+    label.setMaximumWidth(440)
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 0)
     row.addStretch(1)

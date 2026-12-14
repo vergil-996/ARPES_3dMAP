@@ -1,9 +1,9 @@
 """Conversation sessions on disk: model history, transcript entries and usage.
 
-A session keeps two lists. ``messages`` is what later turns replay to the model
-and only ever holds a sequence a Chat Completions service accepts. ``entries``
-is the visible transcript (user, reply, reasoning, tool call, notice) and is never
-trimmed by context compaction. Files are plain JSON under the user profile.
+A session keeps the replayable ``messages``, the visible ``entries`` (user, reply,
+reasoning, tool call, notice, approval) that context compaction never trims, one
+``turns`` observation per finished turn and the system prompts those turns used.
+Files are plain JSON under the user profile.
 """
 from __future__ import annotations
 
@@ -24,6 +24,11 @@ _KINDS = ("user", "assistant", "reasoning", "tool", "notice", "approval")
 _MAX_FILE = 16 * 1024 * 1024
 _MAX_TEXT = 2 * 1024 * 1024
 _MAX_RESULT = 400 * 1024
+#: Distinct system prompts one session keeps, and the size of each.
+MAX_PROMPTS = 8
+MAX_PROMPT_TEXT = 16 * 1024
+_FINGERPRINT = re.compile(r"[0-9a-f]{16}")
+_MAX_LIST = 1000
 
 
 def default_root() -> Path:
@@ -84,12 +89,27 @@ def replayable(messages):
         if calls:
             ids = [call["id"] for call in calls]
             results = messages[index + 1:index + 1 + len(ids)]
-            if len(results) < len(ids) or any(
-                    result["role"] != "tool" or result["tool_call_id"] != call_id
-                    for result, call_id in zip(results, ids)):
+            if len(set(ids)) != len(ids):
                 break
-            out.append(message)
-            out.extend(results)
+            paired = 0
+            for result, call_id in zip(results, ids):
+                if result["role"] != "tool" or result["tool_call_id"] != call_id:
+                    break
+                paired += 1
+            safe = []
+            for call, result in zip(calls[:paired], results):
+                try:
+                    body = json.loads(result["content"])
+                except (ValueError, RecursionError):
+                    body = None
+                if isinstance(body, dict) and body.get("ok") is False:
+                    call = dict(call, function=dict(call["function"], arguments="{}"))
+                safe.append(call)
+            if safe:
+                out.append(dict(message, tool_calls=safe))
+                out.extend(results[:paired])
+            if paired != len(ids):
+                break
             index += 1 + len(ids)
             continue
         if message["role"] == "tool" or (message["role"] == "assistant" and not message["content"].strip()):
@@ -130,15 +150,61 @@ def _jsonable(value):
     return _finite(json.loads(json.dumps(value, default=_plain, allow_nan=True)))
 
 
-def tool_entry(name, args, result, summary="", origin="agent", time=0.0):
-    """Transcript entry for one tool call; oversized results keep only their size."""
+def jsonable(value):
+    """Plain JSON value for anything a session may hold, safe to redact and to dump."""
+    return _jsonable(value)
+
+
+def _add(clean, key, value):
+    """Keep an optional field only when it is present and well formed."""
+    if value is not None:
+        clean[key] = value
+
+
+def _stamp(value):
+    """A finite number, or None when the field is absent or unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _seconds(value):
+    """A positive duration in seconds, rounded to milliseconds, or None."""
+    seconds = _stamp(value)
+    return round(seconds, 3) if seconds is not None and seconds > 0 else None
+
+
+def _index(value):
+    """A non-negative whole number, or None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _short(value, limit):
+    """A non-empty string within the limit, or None."""
+    return value if isinstance(value, str) and 0 < len(value) <= limit else None
+
+
+def tool_entry(name, args, result, summary="", origin="agent", time=0.0, *,
+               call_id="", duration=0.0, turn=None, client=""):
+    """Transcript entry for one tool call; oversized results keep only their size.
+
+    The keyword-only fields are optional observations: call_id pairs the call with
+    the model's request, duration is the wall time of the call, turn is the index
+    of the turn it belongs to and client names an external MCP caller.
+    """
     safe = _jsonable(result)
     size = len(json.dumps(safe, ensure_ascii=False).encode())
     if size > _MAX_RESULT:
         safe = {"truncated": True, "bytes": size}
-    return {"kind": "tool", "name": name, "args": _jsonable(args), "result": safe,
-            "summary": summary, "origin": origin if origin in ("agent", "mcp") else "agent",
-            "time": time}
+    origin = origin if origin in ("agent", "mcp") else "agent"
+    entry = {"kind": "tool", "name": name, "args": _jsonable(args) if result.get("ok", True) else {}, "result": safe,
+             "summary": summary, "origin": origin, "time": time}
+    _add(entry, "call_id", _short(call_id, 200))
+    _add(entry, "duration", _seconds(duration))
+    _add(entry, "turn", _index(turn))
+    if origin == "mcp":
+        _add(entry, "client", _short(client, 80))
+    return entry
 
 
 def _entry(entry):
@@ -147,7 +213,14 @@ def _entry(entry):
     kind = entry["kind"]
     if kind in ("user", "assistant", "reasoning", "notice"):
         text = entry.get("text")
-        return {"kind": kind, "text": text} if isinstance(text, str) and len(text) <= _MAX_TEXT else None
+        if not isinstance(text, str) or len(text) > _MAX_TEXT:
+            return None
+        clean = {"kind": kind, "text": text}
+        if kind == "notice":
+            _add(clean, "code", _short(entry.get("code"), 64))
+        _add(clean, "time", _stamp(entry.get("time")))
+        _add(clean, "turn", _index(entry.get("turn")))
+        return clean
     if not isinstance(entry.get("name"), str) or not entry["name"]:
         return None
     try:
@@ -157,18 +230,105 @@ def _entry(entry):
     if kind == "approval":
         if not isinstance(entry.get("approved"), bool):
             return None
-        return {"kind": kind, "name": entry["name"], "args": args, "approved": entry["approved"]}
+        clean = {"kind": kind, "name": entry["name"], "args": args, "approved": entry["approved"]}
+        _add(clean, "actor", entry.get("actor") if entry.get("actor") in ("agent", "mcp") else None)
+        _add(clean, "recipient", _short(entry.get("recipient"), 120))
+        _add(clean, "time", _stamp(entry.get("time")))
+        _add(clean, "turn", _index(entry.get("turn")))
+        return clean
     try:
         result = json.loads(json.dumps(entry.get("result", {}), allow_nan=False))
     except (TypeError, ValueError, RecursionError):
         return None
     if len(json.dumps(result, ensure_ascii=False).encode()) > _MAX_RESULT:
         result = {"truncated": True, "bytes": len(json.dumps(result, ensure_ascii=False).encode())}
+    if isinstance(result, dict) and result.get("ok") is False:
+        args = {}
     stamp = entry.get("time")
-    return {"kind": "tool", "name": entry["name"], "args": args, "result": result,
-            "summary": entry.get("summary") if isinstance(entry.get("summary"), str) else "",
-            "origin": entry.get("origin") if entry.get("origin") in ("agent", "mcp") else "agent",
-            "time": stamp if isinstance(stamp, (int, float)) else 0.0}
+    origin = entry.get("origin") if entry.get("origin") in ("agent", "mcp") else "agent"
+    clean = {"kind": "tool", "name": entry["name"], "args": args, "result": result,
+             "summary": entry.get("summary") if isinstance(entry.get("summary"), str) else "",
+             "origin": origin, "time": stamp if isinstance(stamp, (int, float)) else 0.0}
+    _add(clean, "call_id", _short(entry.get("call_id"), 200))
+    _add(clean, "duration", _seconds(entry.get("duration")))
+    if origin == "mcp":
+        _add(clean, "client", _short(entry.get("client"), 80))
+    _add(clean, "turn", _index(entry.get("turn")))
+    return clean
+
+
+def _count(value):
+    return _index(value) is not None
+
+
+def _within(limit):
+    return lambda value: isinstance(value, str) and len(value) <= limit
+
+
+def _is_finite(value):
+    return _stamp(value) is not None
+
+
+_REQUEST_FIELDS = {"started": _is_finite, "ended": _is_finite, "prompt_tokens": _count,
+                   "completion_tokens": _count, "total_tokens": _count, "tool_calls": _count,
+                   "images": _count, "finish_reason": _within(32), "error": _within(64)}
+_COMPACTION_FIELDS = {"time": _is_finite, "replaced": _count, "summarized": lambda v: isinstance(v, bool),
+                      "summary_tokens": _count}
+_TURN_FIELDS = {
+    "index": _count, "started": _is_finite, "ended": _is_finite, "actor": _within(16),
+    "endpoint_host": _within(120), "model": _within(120), "effort": _within(16),
+    "prompt_fingerprint": _within(64), "tool_fingerprint": _within(64),
+    "context_window": _count, "steps_limit": _count, "budget": lambda v: v is None or _count(v),
+    "chat_only": lambda v: isinstance(v, bool), "grant_mode": _within(16), "source_count": _count,
+    "tool_calls": _count, "tool_failures": _count, "images_approved": _count,
+    "stop_code": _within(64), "recovery_rounds": _count, "tokens": _count, "context_tokens": _count,
+}
+
+
+def _records(value, fields):
+    """A bounded list of small records that keep only their known, well-formed fields."""
+    if not isinstance(value, list):
+        return None
+    clean = []
+    for item in value[:_MAX_LIST]:
+        if isinstance(item, dict):
+            clean.append({key: item[key] for key, rule in fields.items() if key in item and rule(item[key])})
+    return clean
+
+
+def _turn(value):
+    """One turn record: unknown keys and ill-formed fields are dropped, the rest is kept."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        value = json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    clean = {}
+    for key, item in value.items():
+        if key in ("requests", "compactions"):
+            records = _records(item, _REQUEST_FIELDS if key == "requests" else _COMPACTION_FIELDS)
+            if records is not None:
+                clean[key] = records
+        elif key == "tools":
+            if isinstance(item, list) and all(_within(64)(name) for name in item[:64]):
+                clean[key] = item[:64]
+        elif key in _TURN_FIELDS and _TURN_FIELDS[key](item):
+            clean[key] = item
+    return clean or None
+
+
+def _prompts(value):
+    """The few system prompts a session keeps, by fingerprint; anything else is dropped."""
+    if not isinstance(value, dict):
+        return {}
+    clean = {}
+    for key, text in value.items():
+        if len(clean) >= MAX_PROMPTS:
+            break
+        if _FINGERPRINT.fullmatch(key) and isinstance(text, str) and len(text) <= MAX_PROMPT_TEXT:
+            clean[key] = text
+    return clean
 
 
 @dataclass
@@ -181,12 +341,15 @@ class Session:
     context_tokens: int = 0   # prompt plus completion of the latest request
     messages: list = field(default_factory=list)
     entries: list = field(default_factory=list)
+    turns: list = field(default_factory=list)    # one observation record per finished turn
+    prompts: dict = field(default_factory=dict)  # system prompt text by fingerprint
     saved: bool = False
 
     def to_dict(self):
         return {"version": VERSION, "id": self.id, "title": self.title, "created": self.created,
                 "updated": self.updated, "tokens": self.tokens, "context_tokens": self.context_tokens,
-                "messages": self.messages, "entries": self.entries}
+                "messages": self.messages, "entries": self.entries, "turns": self.turns,
+                "prompts": self.prompts}
 
     @classmethod
     def from_dict(cls, data, session_id):
@@ -205,6 +368,10 @@ class Session:
         raw = data.get("entries")
         entries = [_entry(entry) for entry in raw] if isinstance(raw, list) else []
         session.entries = [entry for entry in entries if entry is not None]
+        raw = data.get("turns")
+        turns = [_turn(turn) for turn in raw] if isinstance(raw, list) else []
+        session.turns = [turn for turn in turns if turn is not None]
+        session.prompts = _prompts(data.get("prompts"))
         session.saved = True
         return session
 

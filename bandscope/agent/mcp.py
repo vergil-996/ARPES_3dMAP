@@ -1,4 +1,5 @@
 """MCP tools protocol. A connection gets no tools until the user pairs it."""
+import base64
 import json
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -10,6 +11,7 @@ class Protocol:
         self.report = report
         self.session = None
         self.ready = False
+        self.client = ""
 
     def receive(self, message):
         if not isinstance(message, dict):
@@ -33,7 +35,8 @@ class Protocol:
             info = params.get("clientInfo")
             if not isinstance(info, dict):
                 return error(-32602, "Missing clientInfo")
-            self.session = self.pair(str(info.get("name", "MCP"))[:80])
+            self.client = str(info.get("name", "MCP"))[:80]
+            self.session = self.pair(self.client)
             if not self.session:
                 return error(-32001, "Pairing declined")
             requested = params.get("protocolVersion")
@@ -53,11 +56,17 @@ class Protocol:
                 return error(-32602, "Unknown tool")
             args = params.get("arguments", {})
             data = self.session.call(name, args)
-            self.report(name, args, data)
+            self.report(name, args if data["ok"] else {}, data)
             result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                       "isError": not data["ok"]}
+            if name in ("observe_plot", "preview") and data.get("image_id"):
+                image = self.session.take_image(data["image_id"])
+                result["content"].append({"type": "image", "mimeType": "image/png",
+                                          "data": base64.b64encode(image).decode("ascii")})
             if not data["ok"] and data.get("error_code") == "invalid_arguments":
-                return error(-32602, "Invalid tool arguments")
+                response = error(-32602, "Invalid tool arguments")
+                response["error"]["data"] = data
+                return response
         else:
             return error(-32601, "Method not found")
         return dict(base, result=result)

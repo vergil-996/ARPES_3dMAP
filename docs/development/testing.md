@@ -14,11 +14,38 @@ py -3.12 -m venv .venv
 
 ## Agent 与 MCP
 
-离线回归覆盖工具校验、三个权限级别、模型替身、保存与恢复 API 配置、双源 EDC、CSV / PDF 和真实 stdio 子进程。自动化测试和联调脚本使用凭据存储替身，不读写真实用户配置。外部 SDK 和 DeepSeek 联调是可选的手动验收，只发送合成数据摘要。详见[联调说明](agent.md)。
+离线回归覆盖工具校验、三个权限级别、模型替身、保存与恢复 API 配置、双源 EDC、CSV / PDF 和真实 stdio 子进程。自动化测试使用凭据存储替身，不读写真实用户配置。外部 SDK 和 DeepSeek 联调是可选的手动验收，只发送合成数据摘要或在显式开启识图联调时发送合成图。详见[联调说明](agent.md)。
 
 ```powershell
 python -m unittest tests.agent.test_clients tests.integration.test_agent_clients tests.integration.test_agent_operations tests.integration.test_agent_controls tests.core.test_page_selections tests.processing.test_edc_operation tests.integration.test_edc_analysis_operation tests.integration.test_result_1d_export_operations -v
+python -m unittest tests.agent.test_plot_transport tests.integration.test_agent_vision -v
+python -m unittest tests.agent.test_recovery tests.agent.test_sessions tests.processing.test_scientific_analysis tests.integration.test_agent_science -v
+python -m unittest tests.agent.test_export tests.agent.test_sessions tests.agent.test_clients tests.agent.test_recovery tests.agent.test_plot_transport -v
+python -m unittest tests.ui.test_agent_dialog_sessions tests.ui.test_agent_dialog_export tests.ui.test_agent_dialog_composer tests.ui.test_agent_pet -v
 ```
+
+会话导出只读合成会话，不读本机会话文件；`scripts/diagnostics/agent_session_report.py` 用标准库汇总导出包或会话 JSON。
+
+本地运行 `python -m scripts.validation.verify_agent_science` 会打开隔离的原生窗口，按默认 WSe₂ 数据形状核对固定框的 25 帧和第 97 层，输出到 `.local/outputs/agent-science/`。脚本不调用外部模型，也不对候选作晶体学判断。
+
+仅在 Windows 用 `python -m scripts.validation.probe_agent_isolation --staged` 做隔离原型检查。脚本把解释器与数值依赖复制到一次性目录，仅授予临时 AppContainer 对副本的读取和执行权限，关闭时清理。检查使用固定合成输入，不接收代码或实验文件。任何未通过项均不允许开启模型代码执行。
+
+真实模型联调另行授权，产生服务费用，禁止纳入 CI。下列脚本只接受内置合成题，默认以不回显方式索取密钥。显式加 `--saved-active` 时仅使用当前保存的官方 DeepSeek Flash 配置。每道题新建隔离窗口。用于比较的 `--control` 组省去故障注入。
+
+```powershell
+python -m scripts.validation.verify_agent_recovery --live --case layers --repeats 10
+python -m scripts.validation.verify_agent_recovery --live --case expired --repeats 10
+python -m scripts.validation.verify_agent_recovery --live --case dos --repeats 10
+python -m scripts.validation.verify_scientific_tasks --live --variant numeric --holdout 0 --repeats 3
+python -m scripts.validation.verify_agent_transfer --live --repeats 3
+python -m scripts.validation.verify_agent_mcp_vision --mcp-python .local/agent-client/Scripts/python.exe --live
+```
+
+科研任务分扫描、选层、歧义三题。为了分开评估定位和交付，各组统一保留 `scan`、`map`、预览与提交入口，`baseline` 因此不是老版本客户端。其余配置为 `global`、`visual`、`numeric`、`combined`、`guided`、`selfcheck`。参数与结果解释见[专项记录](../plans/agent-scientific-analysis.md)。
+
+通用性另用[随机迁移题](../../scripts/validation/verify_agent_transfer.py)检查。脚本运行时抽取新种子，轮换三个轴的角色。给模型默认提示与工作区工具，只读运行。以独立计算的精确数值、无写入尝试、无残留评分。用 `--seed` 复现先前结果，重复使用旧种子应标成复测。正式程序不导入题卡、评分器或领域提示。
+
+[MCP 识图联调](../../scripts/validation/verify_agent_mcp_vision.py)使用[独立 SDK 环境](agent.md)的 Python。去掉 `--live` 时只用固定的偏离目标点核对传输。在线模式把客户端收到并与本机授权逐字节核对的合成 PNG 交给模型，再经同一客户端复看返回位置并抽查数值。模型凭据只留在联调的宿主进程中。
 
 ## 自动化回归
 

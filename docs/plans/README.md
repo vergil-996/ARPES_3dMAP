@@ -3,6 +3,8 @@
 本索引只列尚待设计或实施的工作；按任务选择对应计划，不批量读取本目录。
 
 - [BandScope Agent 化分阶段实施计划](agent-roadmap.md) · [产品与架构设计](../architecture/agent-integration.md)
+- [Agent 通用科研分析优化计划](agent-scientific-analysis.md)（模型识图、[工具调用失败后的恢复](agent-scientific-analysis.md#p0-工具调用失败后的恢复)、只读探索、选区验证、一次性科研编程）
+- [Agent 会话导出（内部测试反馈用）](agent-session-export.md)（已实施（2026-12-13），改动未提交；会话右键菜单加「导出…」，导出所选会话的脱敏压缩包；条目补时间与轮次、每轮元数据、通知错误码；定向回归 179 项通过，真实窗口导出与人工检查未执行，状态见主记录）
 - [BandScope 解耦总计划](decoupling-roadmap.md)（A–E 五个方向及后续子计划入口）
 - [方向 A · 数据源与页面状态恢复](source-page-state.md)
 - [方向 B · 视图切换与刷新](view-switching-and-refresh.md)（已实施（2026-12-11），改动未提交；`activate_page` / `activate_view` 统一四步切换时序、同视图切页自动退出裁剪/框选工具、`RefreshTarget` 与协调器按视图/源取消、晚到缓存写入/失败回调/增强异步通道收口、批量重渲染中止；定向与全量回归通过，真实窗口验收未执行，状态见主记录）

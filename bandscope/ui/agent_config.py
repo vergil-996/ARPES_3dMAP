@@ -177,6 +177,19 @@ class AgentConfig(QObject):
             self.directory = path
             self.changed.emit()
 
+    # -------------------------------------------------------------------- export
+
+    def export_directory(self):
+        """Where the last session record was written; empty until one is."""
+        if self._settings is None:
+            return ""
+        value = self._settings.value(f"{_GROUP}/export_dir", "")
+        return value if isinstance(value, str) else ""
+
+    def set_export_directory(self, path):
+        if self._settings is not None and path:
+            self._settings.setValue(f"{_GROUP}/export_dir", path)
+
     def remaining(self, used):
         """Token budget left for one turn of a session, 0 meaning no limit."""
         return max(0, self.session_tokens - used) if self.session_tokens else 0

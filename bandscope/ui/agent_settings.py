@@ -287,7 +287,8 @@ class AgentSettingsPanel(QWidget):
         box.addLayout(form)
         box.addWidget(_note("上下文长度默认 1,000,000 tokens，接近上限时自动压缩较早的对话。"
                             "单轮请求上限和单会话最大 token 默认为不限，与主流 coding agent 相同。"
-                            "「始终授权」下不再询问，导出的文件会直接写入所选目录。"))
+                            "「始终授权」会直接向模型或已配对的 MCP 客户端发送授权数据源的图片，"
+                            "并将导出文件写入所选目录。登记科研结果仍需确认。"))
         self.context.valueChanged.connect(self._limits_changed)
         self.steps.valueChanged.connect(self._limits_changed)
         self.session_tokens.valueChanged.connect(self._limits_changed)

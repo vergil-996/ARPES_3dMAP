@@ -3,10 +3,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bandscope.agent.deepseek import (
-    OUTPUT_TOKENS, SUMMARY_INSTRUCTION, SUMMARY_PREFIX, Settings, Turn, list_models, stream,
+    DEFAULT_CONTEXT, OUTPUT_TOKENS, SUMMARY_INSTRUCTION, SUMMARY_PREFIX, Settings, Turn, list_models, stream,
 )
 from bandscope.agent.mcp import Protocol
-from bandscope.agent.tools import TOOLS, Rejected
+from bandscope.agent.recovery import fingerprint
+from bandscope.agent.sessions import clean_history, tool_entry
+from bandscope.agent.tools import TOOLS, Rejected, failure
 
 
 def tool_call():
@@ -55,8 +57,8 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(turn.receive({"choices": [{"message": {"content": "hi"}}]}), "hi")
 
     def test_effort_levels(self):
-        for effort, thinking in (("off", "disabled"), ("low", "enabled"),
-                                 ("high", "enabled"), ("max", "enabled")):
+        for effort, thinking in (("off", "disabled"), ("low", "enabled"), ("medium", "enabled"),
+                                 ("high", "enabled"), ("xhigh", "enabled"), ("max", "enabled")):
             body = Turn(Settings("test"), {}, "hello", effort=effort).request(transport=echo)
             self.assertEqual(body["thinking"]["type"], thinking)
             self.assertEqual(body.get("reasoning_effort"), None if effort == "off" else effort)
@@ -305,3 +307,84 @@ class MCPTests(unittest.TestCase):
         self.assertTrue(json.loads(payload)["ok"])
         session.active = False
         self.assertIn("error", call("tools/list"))
+
+
+class TurnObservationTests(unittest.TestCase):
+    """What a finished turn reports for the session record; no request changes because of it."""
+
+    def test_report_describes_the_turn_without_secrets(self):
+        turn = Turn(Settings("fixture-only-token"), TOOLS, "hello", effort="high", steps=5, budget=1000)
+        turn.request(transport=echo)
+        self.assertEqual(turn.receive(answer("hi", prompt_tokens=900, completion_tokens=20, total_tokens=920)), "hi")
+        report = turn.report()
+        self.assertEqual((report["model"], report["endpoint_host"], report["effort"]),
+                         ("deepseek-flash", "api.deepseek.com", "high"))
+        self.assertEqual(report["prompt_fingerprint"], fingerprint(turn.instruction)[:16])
+        self.assertEqual(report["tools"], sorted(TOOLS))
+        self.assertEqual((report["steps_limit"], report["budget"], report["context_window"]),
+                         (5, 1000, DEFAULT_CONTEXT))
+        self.assertEqual(len(report["requests"]), 1)
+        request = report["requests"][0]
+        self.assertEqual((request["prompt_tokens"], request["completion_tokens"], request["total_tokens"],
+                          request["finish_reason"], request["tool_calls"], request["images"], request["error"]),
+                         (900, 20, 920, "stop", 0, 0, ""))
+        self.assertGreaterEqual(request["ended"], request["started"])
+        self.assertNotIn("fixture-only-token", json.dumps(report, ensure_ascii=False))
+        self.assertNotIn("fixture-only-token", turn.instruction)
+
+    def test_failed_request_keeps_its_code_and_is_recorded(self):
+        turn = Turn(Settings("test"), {}, "hello", steps=1)
+        turn.request(transport=echo)
+        with self.assertRaisesRegex(Rejected, "step_limit"):
+            turn.request(transport=echo)
+        self.assertEqual([item["error"] for item in turn.requests], ["", "step_limit"])
+
+    def test_truncated_reply_records_its_finish_reason(self):
+        turn = Turn(Settings("test"), {}, "hello")
+        turn.request(transport=echo)
+        with self.assertRaisesRegex(Rejected, "incomplete_response"):
+            turn.receive({"choices": [{"message": {"content": "…"}, "finish_reason": "length"}]})
+        self.assertEqual((turn.requests[-1]["error"], turn.requests[-1]["finish_reason"]),
+                         ("incomplete_response", "length"))
+
+    def test_reply_without_a_request_is_not_recorded(self):
+        turn = Turn(Settings("test"), {}, "hello")
+        self.assertEqual(turn.receive(answer("hi")), "hi")
+        self.assertEqual(turn.requests, [])
+
+    def test_compaction_is_observed(self):
+        def transport(settings, body, timeout, on_delta):
+            if body["messages"][0]["content"] == SUMMARY_INSTRUCTION:
+                return {"choices": [{"message": {"content": "摘要内容"}}], "usage": {"total_tokens": 5}}
+            return answer("新回答", prompt_tokens=10, completion_tokens=2, total_tokens=12)
+
+        turn = Turn(Settings("test"), {}, "新问题" * 2000, context=8000,
+                    history=[{"role": "user", "content": "旧问题"}, {"role": "assistant", "content": "旧回答"}])
+        turn.messages.insert(len(turn.messages) - 1, {"role": "user", "content": "填充" * 8000})
+        self.assertEqual(turn.receive(turn.request(transport=transport)), "新回答")
+        report = turn.report()
+        self.assertEqual(len(report["requests"]), 1)
+        self.assertEqual([(item["replaced"], item["summarized"], item["summary_tokens"])
+                          for item in report["compactions"]], [(3, True, 5)])
+        self.assertEqual(report["tokens"], 17)
+
+    def test_last_call_id_and_failed_arguments_stay_out_of_the_record(self):
+        turn = Turn(Settings("fixture"), TOOLS, "继续")
+        session = Mock()
+        session.call.side_effect = [dict(ok=True, sources=[]),
+                                    failure("stale_target", field="page_id", reason="unverified_target")]
+        turn.receive({"choices": [{"message": {"role": "assistant", "tool_calls": [
+            {"id": "call_a", "type": "function", "function": {"name": "get_workspace", "arguments": "{}"}},
+            {"id": "call_b", "type": "function", "function": {"name": "describe_page", "arguments": json.dumps(
+                {"source_id": "secret-source", "page_id": "p"})}}]}}]})
+        self.assertEqual(turn.last_call_id, "")
+        self.assertEqual(turn.execute_next(session)[2]["ok"], True)
+        self.assertEqual(turn.last_call_id, "call_a")
+        name, args, result = turn.execute_next(session)
+        self.assertEqual((turn.last_call_id, name, args, result["error_code"]),
+                         ("call_b", "describe_page", {}, "stale_target"))
+        history = json.dumps(clean_history(turn.messages[1:]), ensure_ascii=False)
+        self.assertNotIn("secret-source", history)
+        entry = tool_entry(name, args, result, call_id=turn.last_call_id, turn=0)
+        self.assertEqual((entry["args"], entry["call_id"], entry["turn"]), ({}, "call_b", 0))
+        self.assertNotIn("secret-source", json.dumps(entry, ensure_ascii=False))

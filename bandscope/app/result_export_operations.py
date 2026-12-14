@@ -250,6 +250,10 @@ def _persisted_flip(spec) -> bool:
 def _resolve_flip(host, target, request) -> bool:
     if request.display_e_flip is not None:
         return bool(request.display_e_flip)
+    return display_flip_for_target(host, target)
+
+
+def display_flip_for_target(host, target) -> bool:
     if target.session is None or (target.is_active_source and target.is_current_page):
         bar = host.__dict__.get("timeline_bar")
         switch = getattr(bar, "switch_flip", None)
