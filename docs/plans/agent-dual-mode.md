@@ -1,6 +1,6 @@
 # BandScope Agent 总体实施计划
 
-2026-12-14 · 已实施，待发布（2026-12-15） · [计划索引](README.md) · [上一版插件制作计划](agent-plugin-creation.md)
+2026-12-14 · 已实施，已随 v1.28.0 发布 GitHub 与 MatElab（2026-12-15） · [计划索引](README.md) · [上一版插件制作计划](agent-plugin-creation.md)
 
 本计划是后续实施与验收的主记录。与[原路线图](agent-roadmap.md)、[原设计](../architecture/agent-integration.md)和旧插件计划冲突的产品、授权和工具范围以本计划为准。旧记录仅证明其当时验证过的内容。本文件描述目标行为，已于 2026-12-14 至 15 实施；验收记录、已知限制与未执行项见 7.4，第八节是实施时采用的跨模块契约。
 
@@ -433,6 +433,8 @@ Agent 完成一次制作后，在对话中展示插件卡片。
 - 已知不足：路径选择卡在模型未标推荐项时不会补推荐。
 
 **冻结包开发验证。** PyInstaller 构建成功（`.local/dist-validation/BandScope/BandScope.exe`），`verify_frozen_plugin_flow.py` 11 项全过。
+
+**发布。** 已随 v1.28.0 发布 GitHub 与 MatElab（2026-12-15），标签 `5c32e19`，CI run 49445107147，发布记录见[发布说明](../archive/releases/v1.28.0.md)。
 
 **未执行项。** 干净 CPU 与 NVIDIA 独立安装环境验收；安装器构建；冻结包内的 Agent 窗口操作；人工视觉复核、150% DPI、鼠标手感与科研出图判断；识图与 MCP 真实联调。真实实验数据从不发送给模型。
 

@@ -8,7 +8,7 @@
 
 | 事项与适用范围 | 需要继续确认的内容 | 状态主记录 |
 | --- | --- | --- |
-| BandScope Agent 双模式、Skill 与插件制作（2026-12-14；阶段 8 清理中） | 原生窗口、真实模型与冻结包验收；各阶段状态与未执行项以主记录为准 | [BandScope Agent 总体实施计划](../plans/agent-dual-mode.md) |
+| BandScope Agent 双模式、Skill 与插件制作（v1.28.0 已发布 GitHub 与 MatElab，2026-12-15） | 干净 CPU 与 NVIDIA 独立安装环境验收、安装器构建、冻结包内 Agent 窗口操作、维护者人工视觉复核与真实模型未通过案例；各阶段状态与未执行项以主记录为准 | [BandScope Agent 总体实施计划](../plans/agent-dual-mode.md) |
 | Agent 找价带顶失败（2026-12-12 复盘，未定论；同一模型下内置 agent 选错能量层） | 归因归类与反事实评测（Q1–Q7）；目前只有单一会话轨迹与数值证据，对照实验未做 | [Agent 找价带顶失败](agent-vbm-slice-gap-2026-12-12.md) |
 | ~~Agent 阶段 4 · 可信源码插件热加载~~（已由 [BandScope Agent 总体实施计划](../plans/agent-dual-mode.md) 取代） | 旧「开发中」页签已下线；原人工视觉与发行环境验收并入新计划阶段 8，状态以新主记录为准 | ~~[插件沙箱通道与会话内热加载](../plans/plugin-sandbox-hot-reload.md)~~（历史记录） |
 | 裁剪工具与框选工具解耦（v1.26.1 已发布 GitHub 与 MatElab，2026-12-11） | 维护者人工视觉复核（标号可读性、浮窗观感、鼠标手感）、150% 分数 DPI、冻结包与安装器验收；四个被 `MAX_VIEWS = 6` 挡住的实窗脚本可在建页前关一个非活动视图后跑完 | [裁剪与框选解耦](../plans/crop-and-selection-decoupling.md) |
