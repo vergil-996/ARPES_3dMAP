@@ -268,3 +268,10 @@ flowchart TB
     - **同源 in-place core 替换（含页面几何重映射与撤销）记为待办 CCR**：v1 的 `AnalyzerCore.copy_with_*` + `app/source_workspace._install_momentum_calibration` 语义在 2.0 暂不迁移；若维护者要求与 v1 完全一致的同源替换体验，需新增契约方法并由 R0 统一实施（Wave 4/5 评估）。R7 必须在交接报告里写明这一偏差。
     - **定标对话框迁入插件后必须吃快照数据**：`bandscope/ui/momentum_calibration_dialog.py` / `energy_calibration_dialog.py` 依赖 `AnalyzerCore`，插件经契约拿不到 core；R7 在 `bandscope/builtin/calibration/**` 内承接时必须改为从 `DataSnapshot`（`array` + `axes`）取数，保留全部既有交互与数值行为（切片滑条、E1/E2 手柄、目标间距与单位、「仅应用零点」）。
     - **定标后导出**：`exporting/calibrated_source.py` 的 `build_calibrated_source_payload(core)` 需要 `AnalyzerCore`；若无法从快照重建 core，R7 在自己目录内按同一载荷字段写出 NPZ/MAT（与 `tests/exporting/test_calibrated_source.py` 断言的载荷一致），不得改共享库。
+
+36. **Wave 3 派发前补充裁定：数据源加载的契约入口（2026-12-16）**：
+    - **不把 `load_source` 提升进冻结契约**（§8 第 23/28 条维持不变：数据服务的 `load_source` / `unload_source` / 轴重设 / 绘制比例等仍是非契约方法，插件经服务代理调用一律 `not_authorized`）。
+    - **由 `builtin.data` 注册外壳命令 `builtin.data.load_source`**（handler 形参 `(path, *, display_name=None, activate=True)`，返回 `SourceReceipt`）：插件与 Agent 经契约方法 `shell.execute_command("builtin.data.load_source", path=…)` 加载 NPZ/MAT；命令在数据插件激活时注册，并订阅 `kernel.plugin_activated` / `kernel.plugin_reloaded` 在外壳实例变化后补注册，句柄一律 `ctx.track()`。
+    - **回执口径**：`execute_command` 只要 handler 不抛异常就返回 `ok=True`，真实结果在 `CommandReceipt.result`（`SourceReceipt`）里，调用方必须检查 `receipt.result.ok` / `code`。
+    - **信任面说明**：命令表是公开面，任何插件都能加载任意路径的数据文件（只读加载，不写用户数据）；若维护者要求收紧，应改为按调用方授权的命令（Wave 4/5 评估）。
+    - **「打开数据」界面层归 `R4B-DataUI`**：核销矩阵第 3 行划给 `builtin.data` 的 `ui/file_dialogs.py`、`axis_assignment_dialog.py`、`drawing_ratio_dialog.py` 在 Wave 1 未交付，由补充角色 `R4B-DataUI` 在 Wave 3 补齐（独占 `bandscope/builtin/data/**` 的界面层，不得改服务语义，不得放定标按钮）。

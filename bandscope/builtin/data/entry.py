@@ -5,11 +5,15 @@ from typing import Any, Dict, Mapping, Optional
 
 from bandscope.builtin.data.compute_service import LocalComputeService
 from bandscope.builtin.data.service import DataService
+from bandscope.contracts.data import SourceReceipt
 from bandscope.contracts.plugin import BandScopePlugin, PluginContext
 from bandscope.contracts.services import (
     CORE_COMPUTE,
     CORE_DATA,
+    CORE_SHELL,
     CORE_WORKSPACE,
+    EVENT_KERNEL_PLUGIN_ACTIVATED,
+    EVENT_KERNEL_PLUGIN_RELOADED,
     EVENT_WORKSPACE_PAGE_CREATED,
     EVENT_WORKSPACE_PAGE_DELETED,
     EVENT_WORKSPACE_SOURCE_CHANGED,
@@ -21,6 +25,10 @@ from bandscope.contracts.services import (
 
 PLUGIN_ID = "builtin.data"
 PLUGIN_VERSION = "2.0.0"
+
+#: 经外壳命令表暴露的「加载数据源」命令（§8 第 36 条）：
+#: ``load_source`` 不是冻结契约方法，插件与 Agent 只能经契约方法 ``shell.execute_command`` 调用。
+COMMAND_LOAD_SOURCE = "builtin.data.load_source"
 
 
 class DataComputePlugin(BandScopePlugin):
@@ -101,6 +109,44 @@ class DataComputePlugin(BandScopePlugin):
             "schema_version": 1,
             "backend_mode": str(compute.backend_mode()),
         }
+        # 命令注册失败不得影响服务注册：外壳缺失时由内核生命周期事件补注册。
+        self._ensure_load_command()
+        try:
+            ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_plugin_event)
+            ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_plugin_event)
+        except Exception:
+            pass
+
+    def _on_kernel_plugin_event(self, _payload: Any = None) -> None:
+        self._ensure_load_command()
+
+    def _ensure_load_command(self) -> None:
+        """在当前外壳实例的命令表上注册「加载数据源」（已注册或外壳不可用时静默跳过）。"""
+        ctx, data = self._ctx, self._data
+        if ctx is None or data is None:
+            return
+        try:
+            shell = ctx.get_service(CORE_SHELL, required=False)
+        except Exception:
+            return
+        if shell is None:
+            return
+
+        def _load_source(path=None, *, display_name=None, activate=True, **_kwargs):
+            if path is None or not str(path).strip():
+                return SourceReceipt(False, "invalid_params", "load_source 需要 path 参数。")
+            return data.load_source(
+                str(path), display_name=display_name, activate=bool(activate)
+            )
+
+        try:
+            disposable = shell.register_command(COMMAND_LOAD_SOURCE, "加载数据源", _load_source)
+        except Exception:
+            return
+        try:
+            ctx.track(disposable)
+        except Exception:
+            pass
 
     def deactivate(self) -> None:
         compute, data = self._compute, self._data
