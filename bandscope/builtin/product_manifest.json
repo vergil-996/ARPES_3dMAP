@@ -3,7 +3,7 @@
   "product": "BandScope",
   "contracts_version": "2.0-rc1",
   "target_app_version": "2.0.0",
-  "note": "随附插件清单：Wave 1/2 已落地的 10 个插件 status=implemented，其余条目仍为 planned（Wave 3–4 交付）；checksum 在 Wave 5 打包阶段补齐。",
+  "note": "随附插件清单：Wave 1/2 已落地的 10 个插件 status=implemented；Wave 3 的 4 个插件（能谱分析、定标、配方持久化、导出）为 in_progress；Agent 2.0 仍为 planned（Wave 4）。checksum 在 Wave 5 打包阶段补齐。",
   "core_services": [
     {
       "service_id": "core.shell",
@@ -193,7 +193,7 @@
       "id": "builtin.spectral_analysis",
       "directory": "spectral_analysis",
       "title": "能谱分析",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R7-SpectralCalib",
       "provides_services": []
@@ -202,7 +202,7 @@
       "id": "builtin.calibration",
       "directory": "calibration",
       "title": "动量与能量定标",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R7-SpectralCalib",
       "provides_services": []
@@ -211,7 +211,7 @@
       "id": "builtin.persistence",
       "directory": "persistence",
       "title": "配方持久化",
-      "status": "planned",
+      "status": "in_progress",
       "required": true,
       "owner": "R8-PersistenceExport",
       "provides_services": [
@@ -226,7 +226,7 @@
       "id": "builtin.export",
       "directory": "export",
       "title": "导出",
-      "status": "planned",
+      "status": "in_progress",
       "required": true,
       "owner": "R8-PersistenceExport",
       "provides_services": [

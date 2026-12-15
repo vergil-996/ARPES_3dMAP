@@ -229,8 +229,14 @@ class CropSelectionRealKernelTests(unittest.TestCase):
             for entry in real_manifest["bundled_plugins"]:
                 if entry["id"] in keep:
                     manifest["bundled_plugins"].append(dict(entry))
-                elif entry["status"] == "planned":
-                    manifest["bundled_plugins"].append(dict(entry))
+                else:
+                    # 未复制的条目一律按 planned 登记：只用于满足核心服务默认提供者校验，
+                    # 也不会被静态发现当成可加载插件（其目录不在临时 builtin 根下）。
+                    # 不能沿用真实状态——真实清单里的 in_progress 条目若被丢掉，
+                    # core.persistence / core.export 的默认提供者校验会以 manifest_invalid 失败。
+                    item = dict(entry)
+                    item["status"] = "planned"
+                    manifest["bundled_plugins"].append(item)
             manifest_path = tmp / "product_manifest.json"
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             data_root = tmp / "data"

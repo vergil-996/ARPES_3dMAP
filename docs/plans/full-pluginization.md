@@ -145,8 +145,8 @@ flowchart TB
 | Gate 0 基线固化 | 已完成（2026-12-16） | `R0-Integrator` | **`8302f03becb3`**（`6433d55` + 86 项并行会话改动：56 改 + 30 新增） | 提交前人工核对（无留档）：`compileall` 通过、差异未含密钥、无其他会话在改该工作区；`plugins/band_reconstruct/`（仅 `__pycache__`）已清理；分段基线回归 11 目录 **4480 项全绿**（日志 `.local/logs/v2-gate0/`）；科学分析合成数值基线 26 项写入 `.local/outputs/v2-baseline/`（`scripts/validation/v2_numeric_baseline.py`，`--compare` 可复核） | `tests/plugins/band_reconstruct/` 同为仅含 `__pycache__` 的残留目录，不在本次授权清理范围；回归与基线提交并行、部分目录在提交后完成，全部在同一工作树内容上运行；数值基线在提交后重新采集以记录基线 SHA |
 | Wave 0 契约冻结与静态守护 | 已完成（2026-12-16） | `R0-Integrator` | **`6f717b27d92d`**（Wave 0 checkpoint，第四轮独立审查 PASS） | `bandscope/contracts/` 10 个模块（`2.0-rc1`）、`bandscope/builtin/product_manifest.json`（15 个随附插件全部 `planned`）、`tests/architecture/test_pluginization_invariants.py` 50 项中 47 项通过、3 项按设计跳过（内核目录尚未建立 1 项、Wave 5 严格模式门禁 2 项） | 三轮独立对抗审查均判 FAIL：首轮 2 阻断 + 8 主要（契约缺口与相对导入层级错误），第二轮 2 阻断 + 4 主要（`from .. import X` 未展开、探测器漏别名与查表、缺 `health_check()`），第三轮 1 阻断 + 2 主要（绝对 `from X import Y` 未展开、§8 第 18 条夸大、契约层 Qt 隔离漏判）。三轮意见均已返工；第四轮独立对抗审查判定 **PASS**（无阻断缺陷），其列出的非阻断改进（契约层动态导入漏判、§8 引用错误、通配导入、getattr 形式动态导入）已在提交前修掉 |
 | Wave 1 微内核与基础服务 | 已完成（2026-12-16） | `R1`–`R5` + `R0` | **`d7be8e084744`**（Wave 1 checkpoint，第六轮独立审查 PASS） | 五个随附插件交付（自测：内核 79 / 外壳 90 / 工作区 32 / 数据 51 / 画布 56）；跨插件接线完成；垂直切片冒烟 29 项全通过（九步全覆盖，含三种核心提供者崩溃回退、纯契约插件停用零残留与热重载恢复，以及六组越权攻击回归）；`tests/builtin` 229、`tests/kernel` 82、守护 53、数值基线 26 全绿 | Merge Gate 1 三轮独立审查均判 FAIL：首轮 4 阻断 + 5 主要、第二轮 3 阻断（代理泄漏原始注册表、页型回调拿到宿主上下文、工作区停用后残留视图）、第三轮 2 阻断（外壳把宿主上下文与原始服务递给插件、槽位与设置页工厂收到 `ctx=None`），三轮均已返工；第四轮返工完成（§8 第 26 条七条裁定），第四轮独立复审仍判 FAIL（1 阻断：`open_settings()` 把活的设置对话框交给插件，可被替换确认处理器并点按钮切换核心提供者），第五轮返工完成（§8 第 27 条五条裁定 + 24 类插件可见对象的系统排查清单）；第五轮独立复审确认上一轮阻断已修好，但判定 FAIL（2 阻断：非 `kernel.*` 契约事件仍可伪造并触发破坏性处理、`core.data` 非契约破坏性方法可被任意插件调用），第六轮返工完成（§8 第 28 条五条裁定 + 逐方法排查清单），**第六轮独立复审判定 PASS**；遗留加固项见 §8 第 29 条；`healthy=false` 属预期（persistence / export / agent 仍 `planned`） |
-| Wave 2 显示/去噪/原图工具 | 已完成（2026-12-16） | `R6A`–`R6C` + `R0` | **本提交**（Wave 2 checkpoint，第四轮独立审查 PASS；SHA 在 Wave 3 派发前置提交写回） | 五个随附插件交付（显示控制与去噪、裁剪与框选、局部增强、切片）；`update_page_params` / `refresh_view` / `capture_view_snapshot`、`ext.source_transforms` + `SourceTransformProvider`、`capture_view_data(include_source_transforms=)`（§8 第 31–33 条）；门禁四模块 49 项、垂直切片 29 项、两个纯外部去噪探针通过；分段全量回归 14 目录 **5051 项全绿**（`architecture` 3 项设计内跳过，`.local/logs/v2-gate2-round4/`）、数值基线 26 项 OK | Merge Gate 2 四轮独立审查：首轮 FAIL（7 阻断）→ 补 `capture_view_snapshot` 与 `ext.source_transforms`（§8 第 32 条）；第二轮返工后复审 FAIL（BF-1 去噪 pending 回退原始数据、NB-1 分块与数组不一致、NB-2 就地改写页面参数活字典）；第三轮定点修复后复审 FAIL（B1 改参数后再次提交造成二次去噪，最大偏差 0.61）；第四轮返工（§8 第 33 条）后**第四轮独立复审判定 PASS**；7 条非阻断项见 `.local/outputs/wave2_open_items.md` |
-| Wave 3 分析/定标/配方/导出 | 未开始 | `R7`–`R8` + `R0` | — | — | 依赖 Wave 2 |
+| Wave 2 显示/去噪/原图工具 | 已完成（2026-12-16） | `R6A`–`R6C` + `R0` | **`836e699661148`**（Wave 2 checkpoint，第四轮独立审查 PASS） | 五个随附插件交付（显示控制与去噪、裁剪与框选、局部增强、切片）；`update_page_params` / `refresh_view` / `capture_view_snapshot`、`ext.source_transforms` + `SourceTransformProvider`、`capture_view_data(include_source_transforms=)`（§8 第 31–33 条）；门禁四模块 49 项、垂直切片 29 项、两个纯外部去噪探针通过；分段全量回归 14 目录 **5051 项全绿**（`architecture` 3 项设计内跳过，`.local/logs/v2-gate2-round4/`）、数值基线 26 项 OK | Merge Gate 2 四轮独立审查：首轮 FAIL（7 阻断）→ 补 `capture_view_snapshot` 与 `ext.source_transforms`（§8 第 32 条）；第二轮返工后复审 FAIL（BF-1 去噪 pending 回退原始数据、NB-1 分块与数组不一致、NB-2 就地改写页面参数活字典）；第三轮定点修复后复审 FAIL（B1 改参数后再次提交造成二次去噪，最大偏差 0.61）；第四轮返工（§8 第 33 条）后**第四轮独立复审判定 PASS**；7 条非阻断项见 `.local/outputs/wave2_open_items.md` |
+| Wave 3 分析/定标/配方/导出 | 进行中（2026-12-16 派发） | `R7`–`R8` + `R0` | 基线 `836e699661148`（Wave 2 checkpoint） | — | 任务书 `.local/outputs/wave3_briefs.md`；四个插件清单条目置 `in_progress` |
 | Wave 4 Agent 2.0 与官方插件 | 未开始 | `R9`–`R10` + `R0` | — | — | 依赖 Wave 3 |
 | Wave 5 清理/打包/CI 2.0 | 未开始 | `R0-Integrator` | — | — | 依赖 Wave 4 |
 | Wave 6 独立黑盒与发行验收 | 未开始 | `R11-IndependentQA` | — | — | 依赖 Wave 5 |
@@ -154,8 +154,12 @@ flowchart TB
 ## 7. 下一步
 
 1. ~~Wave 0 独立对抗审查通过后本地提交 checkpoint~~（已完成：`6f717b27d92d`，契约 `2.0-rc1` 冻结）。
-2. 依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 1 的 5 名角色 Agent（`R1-Kernel`、`R2-Shell`、`R3-Workspace`、`R4-DataCompute`、`R5-Canvas`），基线 SHA 取 `6f717b27d92d`；派发前置（测试替身 `tests/support/plugin2_harness.py`、包入口、清单 `in_progress` 状态）见本提交。
-3. Merge Gate 1：垂直切片端到端冒烟 + 核心提供者崩溃回退演练 + 独立对抗审查。
+2. ~~依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 1 的 5 名角色 Agent（`R1-Kernel`、`R2-Shell`、`R3-Workspace`、`R4-DataCompute`、`R5-Canvas`）~~（已完成；checkpoint `d7be8e084744`）。
+3. ~~Merge Gate 1：垂直切片端到端冒烟 + 核心提供者崩溃回退演练 + 独立对抗审查~~（已完成；六轮独立审查后第六轮 PASS）。
+4. ~~并行派发 Wave 2 的 3 名角色 Agent（`R6A-DisplayDenoise`、`R6B-CropSelection`、`R6C-EnhancementSlicing`）+ R0 集成~~（已完成；checkpoint `836e699661148`）。
+5. ~~Merge Gate 2：全量回归 + 独立对抗审查~~（已完成；四轮独立审查后第四轮 PASS，裁定见 §8 第 31–33 条）。
+6. 依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 3 的 2 名角色 Agent（`R7-SpectralCalib`、`R8-PersistenceExport`），基线 SHA 取 `836e699661148`；派发前置（清单 `in_progress` 状态）见本提交，任务书见 `.local/outputs/wave3_briefs.md`。
+7. Merge Gate 3：全部 1D/2D/3D 数值等价对比 + 旧 Schema 1–7 迁移与缺插件无损往返 + Blender 回读 + 独立对抗审查。
 
 ---
 
@@ -250,3 +254,17 @@ flowchart TB
     - **该参数对所有口径生效**：`source_raw` 与 `displayed_current` / `page_raw` 都按 `include_source_transforms` 决定是否应用 `ext.source_transforms`；传 `False` 时快照元数据不含 `applied_transforms`。
     - **去噪缓存语义不变**：缓存始终是「对原始体单次应用已提交签名」的结果，视图侧按已提交签名替换快照数组（BF-1 修复）；因此输入口径必须与缓存口径一致。
     - **未变换抓取不是通用逃生口**：只有源级变换自身的计算输入可以用 `False`；页型提供者、工具上下文、导出与 Agent 工具一律用默认 `True`，否则会绕过用户已应用的去噪。
+
+34. **Merge Gate 2 收口后、Wave 3 派发前的补充裁定（2026-12-16）**：
+    - **缺插件占位页不改契约/内核/工作区/画布**：由 `builtin.persistence` 经现有 `ext.page_types` 动态贡献与缺失 `page_kind` **同名**的占位页型实现，页面记录原样保留原始 `page_kind` / `params` / `provenance`；插件装回时撤掉占位，真实页型自动接管（无页面身份切换）。运行时停用同样补占位（订阅 `kernel.plugin_deactivated` / `kernel.plugin_activated`）。
+    - **占位页型只读**：展示缺失插件 ID、原始页型与参数摘要；`export_formats=()`；不得改页面记录或调用写方法。
+    - **导出必须拒绝**：页型当前只有占位页型时，`IExportService.export_page` 返回 `plugin_provider_missing`，零静默降级。
+    - **重新保存必须无损**：缺插件页面写回读取时保留的原始载荷，不得用占位页型的 `serialize_page` 覆盖。
+    - **核销矩阵贡献不得缺项**：Wave 3 必须按 `full-pluginization-inventory.md` 第 11–14 行贡献全部锚点与 Agent 工具（`anchor:tool.edc`、`anchor:tool.slice_dos`、`anchor:ctx.analysis_submenu`、`anchor:ctx.curve_ops`、`anchor:ctx.recipe`、`anchor:tb.export`、`anchor:tb.blender` 等），确需延后的必须显式记录。
+    - **旧模块物理迁移归 R0**：核销矩阵的「迁入 `builtin.xxx`」= 在角色独占目录内承接职责；`bandscope/app/**`、`bandscope/exporting/**` 等旧文件的移动、删除与全局导入调整由 R0 在集成阶段统一完成。
+
+35. **Wave 3 派发前补充裁定：定标的落地方式（2026-12-16）**：
+    - **定标不新增契约方法，以「定标后派生数据源」落地**：冻结契约的 `IDataService` 只有 `capture_view_data` / `list_axes` / `register_derived_volume` / `health_check`；数据服务里的 `reassign_axes` / `coordinate_candidates` / `reset_axes` / `get_assignment` 等**不是契约方法**，插件经服务代理调用会被默认拒绝（`not_authorized`）。R7 的流程定为：经 `capture_view_data(scope="source_raw")` 取原始体与轴（强度不变）→ 用共享纯库 `processing/momentum_calibration.py` / `processing/energy_calibration.py` 计算定标后坐标与单位（数值口径与 v1 一致）→ 组装 `Volume3D` / `Volume4D` + `NumericVolumeResult` → `data.register_derived_volume(result, activate=…)` 得到**定标后的独立数据源**（原数据源保持不变；派生体载荷会写出各轴坐标与单位并回读）。页面几何按新数据源重建。
+    - **同源 in-place core 替换（含页面几何重映射与撤销）记为待办 CCR**：v1 的 `AnalyzerCore.copy_with_*` + `app/source_workspace._install_momentum_calibration` 语义在 2.0 暂不迁移；若维护者要求与 v1 完全一致的同源替换体验，需新增契约方法并由 R0 统一实施（Wave 4/5 评估）。R7 必须在交接报告里写明这一偏差。
+    - **定标对话框迁入插件后必须吃快照数据**：`bandscope/ui/momentum_calibration_dialog.py` / `energy_calibration_dialog.py` 依赖 `AnalyzerCore`，插件经契约拿不到 core；R7 在 `bandscope/builtin/calibration/**` 内承接时必须改为从 `DataSnapshot`（`array` + `axes`）取数，保留全部既有交互与数值行为（切片滑条、E1/E2 手柄、目标间距与单位、「仅应用零点」）。
+    - **定标后导出**：`exporting/calibrated_source.py` 的 `build_calibrated_source_payload(core)` 需要 `AnalyzerCore`；若无法从快照重建 core，R7 在自己目录内按同一载荷字段写出 NPZ/MAT（与 `tests/exporting/test_calibrated_source.py` 断言的载荷一致），不得改共享库。
