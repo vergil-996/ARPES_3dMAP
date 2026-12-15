@@ -1,0 +1,61 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.persistence",
+  "name": "配方持久化",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:PersistencePlugin",
+  "description": "View Recipe Schema 8 存取、Schema 1–7 确定性迁移、缺失插件无损占位页与右键配方菜单。",
+  "author": "BandScope",
+  "provides_services": [
+    {
+      "service_id": "core.persistence",
+      "version": "2.0",
+      "role": "core_provider"
+    }
+  ],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "canvas.context_menu"
+    ],
+    "page_types": [],
+    "canvas_tools": [],
+    "exporters": [],
+    "agent_tools": [
+      "builtin.persistence:save_recipe",
+      "builtin.persistence:load_recipe"
+    ],
+    "settings_pages": [],
+    "volume_display_hooks": [],
+    "shell_regions": [],
+    "canvas_test_surfaces": []
+  },
+  "permissions": [
+    "workspace_read",
+    "workspace_write"
+  ],
+  "selftest": {}
+}

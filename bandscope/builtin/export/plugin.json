@@ -1,0 +1,64 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.export",
+  "name": "导出",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:ExportPlugin",
+  "description": "core.export 导出服务、表格/出版图/Blender 导出器、顶栏与工具条导出入口与 Agent 工具。",
+  "author": "BandScope",
+  "provides_services": [
+    {
+      "service_id": "core.export",
+      "version": "2.0",
+      "role": "core_provider"
+    }
+  ],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "top_toolbar.right",
+      "canvas.floating_toolbar",
+      "canvas.context_menu"
+    ],
+    "page_types": [],
+    "canvas_tools": [],
+    "exporters": [
+      "builtin.export.tabular",
+      "builtin.export.publication",
+      "builtin.export.calibrated",
+      "builtin.export.blender_project"
+    ],
+    "agent_tools": [
+      "builtin.export:export_page",
+      "builtin.export:list_formats",
+      "builtin.export:export_blender_recipe"
+    ],
+    "settings_pages": [],
+    "volume_display_hooks": [],
+    "shell_regions": [],
+    "canvas_test_surfaces": []
+  },
+  "permissions": [
+    "read_data",
+    "file_write"
+  ],
+  "selftest": {}
+}

@@ -478,6 +478,30 @@ class WorkspacePageTests(WorkspaceFixture):
         self.assertEqual(self.ws.active_source_id(), "A")
 
 
+    def test_activate_attach_and_open_reject_pages_without_registered_provider(self):
+        """页型提供者缺失（插件停用且没有占位页型）时三个入口都不得静默成功（§8 第 37 条）。"""
+        self.add_source("A")
+        page = self.make_page("test:child", source_id="A", title="子页")
+        page_plugin = self.env.provider_instance._plugin
+        for provider, disposable in zip(self.env.providers, page_plugin.disposables):
+            if provider.page_kind == "test:child":
+                disposable.release()
+
+        activated = self.ws.activate_page(page.page_id)
+        self.assertFalse(activated.ok)
+        self.assertEqual(activated.code, ErrorCode.PLUGIN_PROVIDER_MISSING.value)
+
+        empty = self.ws.open_empty_view(activate=False)
+        self.assertTrue(empty.ok, empty.message)
+        attached = self.ws.attach_page_to_view(empty.view_id, page.page_id)
+        self.assertFalse(attached.ok)
+        self.assertEqual(attached.code, ErrorCode.PLUGIN_PROVIDER_MISSING.value)
+
+        opened = self.ws.open_page_in_new_view(page.page_id)
+        self.assertFalse(opened.ok)
+        self.assertEqual(opened.code, ErrorCode.PLUGIN_PROVIDER_MISSING.value)
+
+
 class WorkspaceViewTests(WorkspaceFixture):
     def test_open_empty_view_level1_and_fill_to_six_limit(self):
         first = self.ws.open_empty_view(activate=True)

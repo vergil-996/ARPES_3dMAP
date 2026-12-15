@@ -265,13 +265,14 @@ class Wave1VerticalSliceTests(_SliceCase):
         payload = last_json_line(result.stdout)
         self.assertTrue(payload["ok"], payload)
         self.assertFalse(payload["safe_mode"], payload)
-        # Wave 1 阶段 persistence / export / agent 仍是 planned，健康态为 false 属预期。
-        self.assertFalse(payload["healthy"], payload)
+        # Wave 3 起 persistence / export 已落地并激活，只剩可选的 core.agent 待 Wave 4。
+        self.assertTrue(payload["healthy"], payload)
         self.assertTrue(WAVE1_PLUGINS.issubset(set(payload["activated"])), payload)
         self.assertTrue(
-            {"core.persistence", "core.export", "core.agent"}.issubset(set(payload["pending_core"])),
+            {"builtin.spectral_analysis", "builtin.calibration", "builtin.persistence", "builtin.export"}.issubset(set(payload["activated"])),
             payload,
         )
+        self.assertEqual(set(payload["pending_core"]), {"core.agent"}, payload)
         self.assertEqual(payload["quarantined"], [])
         self.assertFalse((smoke_data / "kernel" / "boot_sentinel.json").exists())
         self.assertEqual(list(smoke_root.rglob("*.tmp")), [])
@@ -279,10 +280,14 @@ class Wave1VerticalSliceTests(_SliceCase):
         runtime, receipt = self.boot_real_runtime()
         self.assertTrue(receipt.ok, receipt.to_dict())
         self.assertFalse(receipt.safe_mode, receipt.to_dict())
-        self.assertFalse(receipt.healthy, receipt.to_dict())
+        self.assertTrue(receipt.healthy, receipt.to_dict())
         self.assertTrue(WAVE1_PLUGINS.issubset(set(receipt.activated)), receipt.to_dict())
+        self.assertTrue(
+            {"builtin.spectral_analysis", "builtin.calibration", "builtin.persistence", "builtin.export"}.issubset(set(receipt.activated)),
+            receipt.to_dict(),
+        )
         pending = set(receipt.pending_core)
-        self.assertTrue({"core.persistence", "core.export", "core.agent"}.issubset(pending))
+        self.assertEqual(pending, {"core.agent"})
 
         statuses = {item["service_id"]: item for item in runtime.core_service_status()}
         for service_id in WAVE1_CORE_SERVICES:
@@ -293,8 +298,10 @@ class Wave1VerticalSliceTests(_SliceCase):
                 impl = runtime.services.lookup(service_id)
                 self.assertIsNotNone(impl, service_id)
                 self.assertTrue(impl.health_check(), service_id)
-        for service_id in ("core.persistence", "core.export", "core.agent"):
-            self.assertFalse(statuses[service_id]["active"], statuses[service_id])
+        for service_id in ("core.persistence", "core.export"):
+            self.assertTrue(statuses[service_id]["active"], statuses[service_id])
+            self.assertTrue(statuses[service_id]["healthy"], statuses[service_id])
+        self.assertFalse(statuses["core.agent"]["active"], statuses["core.agent"])
 
         self.assertIsNone(runtime.services.lookup("kernel.provider_policy"))
         status_service = runtime.services.lookup("kernel.provider_status")
@@ -791,10 +798,19 @@ class Wave1VerticalSliceTests(_SliceCase):
         self.assertEqual(controller.disposed, 1)
         self.assertTrue(controller.layer.released)
         self.assertNotIn(view_id, canvas.attached_views())
-        self.assertNotIn(
-            EXTERNAL_PAGE_KIND,
-            [getattr(p, "page_kind", "") for p in runtime.extensions.contributions(EXT_PAGE_TYPES)],
-        )
+        # Wave 3 §8 第 34 条：插件停用后由 builtin.persistence 补同名只读占位页型；
+        # 真实提供者必须已移除，占位页型不得声明导出格式、不得复制、不得要求数据源。
+        placeholders = [
+            provider
+            for provider in runtime.extensions.contributions(EXT_PAGE_TYPES)
+            if getattr(provider, "page_kind", "") == EXTERNAL_PAGE_KIND
+        ]
+        self.assertEqual(len(placeholders), 1, [getattr(p, "page_kind", "") for p in placeholders])
+        placeholder = placeholders[0]
+        self.assertEqual(tuple(getattr(placeholder, "export_formats", ())), ())
+        self.assertEqual(str(getattr(placeholder, "surface_kind", "")), "custom_widget")
+        self.assertFalse(bool(getattr(placeholder, "requires_source", True)))
+        self.assertFalse(bool(getattr(placeholder, "can_duplicate", True)))
         self.assertNotIn(
             EXTERNAL_SLOT_ITEM,
             [getattr(item, "item_id", "") for item in runtime.extensions.contributions(EXT_UI_SLOTS)],

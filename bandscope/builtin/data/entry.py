@@ -12,6 +12,8 @@ from bandscope.contracts.services import (
     CORE_DATA,
     CORE_SHELL,
     CORE_WORKSPACE,
+    EVENT_DATA_SOURCE_LOADED,
+    EVENT_DATA_SOURCE_UNLOADED,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
     EVENT_WORKSPACE_PAGE_CREATED,
@@ -54,6 +56,8 @@ class DataComputePlugin(BandScopePlugin):
         self._ctx: Optional[PluginContext] = None
         self._data: Optional[DataService] = None
         self._compute: Optional[LocalComputeService] = None
+        self._ui_controller: Optional[Any] = None
+        self._ui_token: str = ""
         self._state = {
             "schema_version": 1,
             "backend_mode": self._fixed_backend_mode,
@@ -66,6 +70,10 @@ class DataComputePlugin(BandScopePlugin):
     @property
     def compute_service(self) -> Optional[LocalComputeService]:
         return self._compute
+
+    @property
+    def ui_controller(self) -> Optional[Any]:
+        return self._ui_controller
 
     def activate(self, ctx: PluginContext) -> None:
         settings = ctx.settings_store()
@@ -116,6 +124,54 @@ class DataComputePlugin(BandScopePlugin):
             ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_plugin_event)
         except Exception:
             pass
+        # 界面层失败不得影响 core.data / core.compute 服务注册。
+        self._install_ui(ctx, data)
+
+    def _install_ui(self, ctx: PluginContext, data: DataService) -> None:
+        """注册数据源界面层：顶栏打开数据、切换器、轴分配与绘制比例入口。"""
+        try:
+            from bandscope.builtin.data import ui_bridge
+            from bandscope.builtin.data.ui_controller import DataUiController
+            from bandscope.contracts.services import EXT_UI_SLOTS
+
+            controller = DataUiController(
+                data,
+                workspace_provider=lambda: ctx.get_service(CORE_WORKSPACE, required=False),
+                shell_provider=lambda: ctx.get_service(CORE_SHELL, required=False),
+                plugin_id=PLUGIN_ID,
+            )
+            token = str(getattr(ctx, "instance_token", "") or "")
+            ui_bridge.register_controller(token, controller)
+            self._ui_controller = controller
+            self._ui_token = token
+            for contribution in ui_bridge.build_slot_contributions():
+                ctx.contribute(EXT_UI_SLOTS, contribution)
+            ctx.subscribe(EVENT_DATA_SOURCE_LOADED, controller._on_sources_event)
+            ctx.subscribe(EVENT_DATA_SOURCE_UNLOADED, controller._on_sources_event)
+            ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, controller._on_sources_event)
+        except Exception:
+            try:
+                ctx.logger.exception("注册数据插件界面贡献失败")
+            except Exception:
+                pass
+
+    def _teardown_ui(self) -> None:
+        controller = self._ui_controller
+        token = self._ui_token
+        self._ui_controller = None
+        self._ui_token = ""
+        if controller is not None:
+            try:
+                controller.close()
+            except Exception:
+                pass
+        if token:
+            try:
+                from bandscope.builtin.data import ui_bridge
+
+                ui_bridge.unregister_controller(token)
+            except Exception:
+                pass
 
     def _on_kernel_plugin_event(self, _payload: Any = None) -> None:
         self._ensure_load_command()
@@ -149,6 +205,7 @@ class DataComputePlugin(BandScopePlugin):
             pass
 
     def deactivate(self) -> None:
+        self._teardown_ui()
         compute, data = self._compute, self._data
         self._compute = None
         self._data = None

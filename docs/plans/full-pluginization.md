@@ -146,7 +146,7 @@ flowchart TB
 | Wave 0 契约冻结与静态守护 | 已完成（2026-12-16） | `R0-Integrator` | **`6f717b27d92d`**（Wave 0 checkpoint，第四轮独立审查 PASS） | `bandscope/contracts/` 10 个模块（`2.0-rc1`）、`bandscope/builtin/product_manifest.json`（15 个随附插件全部 `planned`）、`tests/architecture/test_pluginization_invariants.py` 50 项中 47 项通过、3 项按设计跳过（内核目录尚未建立 1 项、Wave 5 严格模式门禁 2 项） | 三轮独立对抗审查均判 FAIL：首轮 2 阻断 + 8 主要（契约缺口与相对导入层级错误），第二轮 2 阻断 + 4 主要（`from .. import X` 未展开、探测器漏别名与查表、缺 `health_check()`），第三轮 1 阻断 + 2 主要（绝对 `from X import Y` 未展开、§8 第 18 条夸大、契约层 Qt 隔离漏判）。三轮意见均已返工；第四轮独立对抗审查判定 **PASS**（无阻断缺陷），其列出的非阻断改进（契约层动态导入漏判、§8 引用错误、通配导入、getattr 形式动态导入）已在提交前修掉 |
 | Wave 1 微内核与基础服务 | 已完成（2026-12-16） | `R1`–`R5` + `R0` | **`d7be8e084744`**（Wave 1 checkpoint，第六轮独立审查 PASS） | 五个随附插件交付（自测：内核 79 / 外壳 90 / 工作区 32 / 数据 51 / 画布 56）；跨插件接线完成；垂直切片冒烟 29 项全通过（九步全覆盖，含三种核心提供者崩溃回退、纯契约插件停用零残留与热重载恢复，以及六组越权攻击回归）；`tests/builtin` 229、`tests/kernel` 82、守护 53、数值基线 26 全绿 | Merge Gate 1 三轮独立审查均判 FAIL：首轮 4 阻断 + 5 主要、第二轮 3 阻断（代理泄漏原始注册表、页型回调拿到宿主上下文、工作区停用后残留视图）、第三轮 2 阻断（外壳把宿主上下文与原始服务递给插件、槽位与设置页工厂收到 `ctx=None`），三轮均已返工；第四轮返工完成（§8 第 26 条七条裁定），第四轮独立复审仍判 FAIL（1 阻断：`open_settings()` 把活的设置对话框交给插件，可被替换确认处理器并点按钮切换核心提供者），第五轮返工完成（§8 第 27 条五条裁定 + 24 类插件可见对象的系统排查清单）；第五轮独立复审确认上一轮阻断已修好，但判定 FAIL（2 阻断：非 `kernel.*` 契约事件仍可伪造并触发破坏性处理、`core.data` 非契约破坏性方法可被任意插件调用），第六轮返工完成（§8 第 28 条五条裁定 + 逐方法排查清单），**第六轮独立复审判定 PASS**；遗留加固项见 §8 第 29 条；`healthy=false` 属预期（persistence / export / agent 仍 `planned`） |
 | Wave 2 显示/去噪/原图工具 | 已完成（2026-12-16） | `R6A`–`R6C` + `R0` | **`836e699661148`**（Wave 2 checkpoint，第四轮独立审查 PASS） | 五个随附插件交付（显示控制与去噪、裁剪与框选、局部增强、切片）；`update_page_params` / `refresh_view` / `capture_view_snapshot`、`ext.source_transforms` + `SourceTransformProvider`、`capture_view_data(include_source_transforms=)`（§8 第 31–33 条）；门禁四模块 49 项、垂直切片 29 项、两个纯外部去噪探针通过；分段全量回归 14 目录 **5051 项全绿**（`architecture` 3 项设计内跳过，`.local/logs/v2-gate2-round4/`）、数值基线 26 项 OK | Merge Gate 2 四轮独立审查：首轮 FAIL（7 阻断）→ 补 `capture_view_snapshot` 与 `ext.source_transforms`（§8 第 32 条）；第二轮返工后复审 FAIL（BF-1 去噪 pending 回退原始数据、NB-1 分块与数组不一致、NB-2 就地改写页面参数活字典）；第三轮定点修复后复审 FAIL（B1 改参数后再次提交造成二次去噪，最大偏差 0.61）；第四轮返工（§8 第 33 条）后**第四轮独立复审判定 PASS**；7 条非阻断项见 `.local/outputs/wave2_open_items.md` |
-| Wave 3 分析/定标/配方/导出 | 进行中（2026-12-16 派发） | `R7`–`R8` + `R0` | 基线 `836e699661148`（Wave 2 checkpoint） | — | 任务书 `.local/outputs/wave3_briefs.md`；四个插件清单条目置 `in_progress` |
+| Wave 3 分析/定标/配方/导出 | 已完成（2026-12-16） | `R7`–`R8` + `R4B` + `R0` | **本提交**（Wave 3 checkpoint，第二轮独立审查 PASS；SHA 在 Wave 4 派发前置提交写回） | 四个随附插件交付（能谱分析、定标、配方持久化、导出）+ 数据源界面层（打开数据 / 轴分配 / 绘制比例）；`core.persistence` 与 `core.export` 落地（Schema 8 + 迁移 + 缺插件同名占位页型、4 个导出器、Blender 真实编排与回读）；`builtin.data.load_source` 外壳命令与 §8 第 34–37 条裁定；集成 52 项、`tests/builtin` 451、`tests/kernel` 82、`tests/core` 273、守护 53（3 跳过）、数值基线 26 全绿；分段全量回归 14 目录 **5118 项全绿**（`.local/logs/v2-gate3-round2/`） | Merge Gate 3 两轮独立审查：首轮 FAIL（5 阻断：配方往返视图引用悬空、持久化热重载丢占位页型、选区 ROI EDC 未迁移、内置页型导不出出版图、Blender 编排与 `recipe_export` 为占位）→ 返工 + R0 工作区修正（页型无提供者时 `activate_page` / `attach_page_to_view` / `open_page_in_new_view` 返回 `plugin_provider_missing`）→ **第二轮判定 PASS**（独立探针复现 B1–B5 修复、热重载零残留、清单 15 插件 / 14 implemented 一致）；遗留限制见 `.local/outputs/wave3_open_items.md`（真实 `.blend` 未执行、失败载入的数据源无法回滚、3D 出版图显式拒绝、占位页 owner 归属、3D 二阶导未迁移、定标走派生源等） |
 | Wave 4 Agent 2.0 与官方插件 | 未开始 | `R9`–`R10` + `R0` | — | — | 依赖 Wave 3 |
 | Wave 5 清理/打包/CI 2.0 | 未开始 | `R0-Integrator` | — | — | 依赖 Wave 4 |
 | Wave 6 独立黑盒与发行验收 | 未开始 | `R11-IndependentQA` | — | — | 依赖 Wave 5 |
@@ -158,8 +158,10 @@ flowchart TB
 3. ~~Merge Gate 1：垂直切片端到端冒烟 + 核心提供者崩溃回退演练 + 独立对抗审查~~（已完成；六轮独立审查后第六轮 PASS）。
 4. ~~并行派发 Wave 2 的 3 名角色 Agent（`R6A-DisplayDenoise`、`R6B-CropSelection`、`R6C-EnhancementSlicing`）+ R0 集成~~（已完成；checkpoint `836e699661148`）。
 5. ~~Merge Gate 2：全量回归 + 独立对抗审查~~（已完成；四轮独立审查后第四轮 PASS，裁定见 §8 第 31–33 条）。
-6. 依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 3 的 2 名角色 Agent（`R7-SpectralCalib`、`R8-PersistenceExport`），基线 SHA 取 `836e699661148`；派发前置（清单 `in_progress` 状态）见本提交，任务书见 `.local/outputs/wave3_briefs.md`。
-7. Merge Gate 3：全部 1D/2D/3D 数值等价对比 + 旧 Schema 1–7 迁移与缺插件无损往返 + Blender 回读 + 独立对抗审查。
+6. ~~依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 3 的角色 Agent（`R7-SpectralCalib`、`R8-PersistenceExport`，R0 另补 `R4B-DataUI` 承接数据源界面层）~~（已完成；checkpoint 见 §6）。
+7. ~~Merge Gate 3：全部 1D/2D/3D 数值等价对比 + 旧 Schema 1–7 迁移与缺插件无损往返 + Blender 回读 + 独立对抗审查~~（已完成；首轮 FAIL 5 阻断 → 返工 → 第二轮 PASS，裁定见 §8 第 34–37 条）。
+8. 依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 4 的 2 名角色 Agent（`R9-AgentMaker`、`R10-OfficialPlugins`），任务书见 `.local/outputs/wave4_briefs.md`；BandScope 应用内 Agent 的实测模型固定 `deepseek-flash`。
+9. Merge Gate 4：离屏交互自测宿主（按钮点击 + 2D 拖点 + 3D 射线选点 + 热重载恢复）+ 4 个官方插件打包/验签/安装/运行/卸载 + 旧 `<2.0.0` 包准确拦截 + 独立对抗审查。
 
 ---
 
@@ -275,3 +277,13 @@ flowchart TB
     - **回执口径**：`execute_command` 只要 handler 不抛异常就返回 `ok=True`，真实结果在 `CommandReceipt.result`（`SourceReceipt`）里，调用方必须检查 `receipt.result.ok` / `code`。
     - **信任面说明**：命令表是公开面，任何插件都能加载任意路径的数据文件（只读加载，不写用户数据）；若维护者要求收紧，应改为按调用方授权的命令（Wave 4/5 评估）。
     - **「打开数据」界面层归 `R4B-DataUI`**：核销矩阵第 3 行划给 `builtin.data` 的 `ui/file_dialogs.py`、`axis_assignment_dialog.py`、`drawing_ratio_dialog.py` 在 Wave 1 未交付，由补充角色 `R4B-DataUI` 在 Wave 3 补齐（独占 `bandscope/builtin/data/**` 的界面层，不得改服务语义，不得放定标按钮）。
+
+37. **Merge Gate 3 首轮独立审查后的补充裁定（2026-12-16）**：
+    - **配方视图引用必须自洽**：Schema 8 保存出的 `views[].page_id` 与 `extra.target_page_id` 必须与同一文档 `pages[].page_id` 处于同一 ID 空间，`validate_recipe_schema8` 必须拒绝悬空引用；往返（load→save→load）必须保住页面集合、视图绑定、slot、缩放与焦点（阻断项 B1）。
+    - **持久化插件自身激活/热重载必须重建缺插件占位页型**（阻断项 B2）；`activate_page` 不得在没有任何提供者时报成功。
+    - **EDC 与切片积分必须走选区**：单选区生成 `edc_curve`、多选区生成 `curve_comparison_1d`（`x_match_policy="per_curve"`），无选区按旧 `NO_SELECTIONS` 语义报错；`slice_dos` 用盒框并集掩膜；必须复用 `processing/edc.py` 与 `processing/edc_operation.py`（阻断项 B3）。
+    - **出版图导出分工**：页型在 `export_formats` 中声明其真正支持的 `png` / `pdf` / `svg` 并经 `export_payload` 用共享纯库产出 figure 载荷（R7 负责 1D/2D 结果页型）；导出服务与无弹窗定向导出必须走页型声明与载荷、不得另起渲染通道，未声明即 `unsupported_format`（R8 负责通路）（阻断项 B4）。
+    - **Blender 编排与 `recipe_export` 必须真实承接**：单页/多页/批量导出、工程创建与更新、Schema 7–13 回读与校验要有真实调用链（不依赖 Blender 进程的部分必须可测）；顶栏 Blender 入口必须能打开面板并启动导出；图+配方旁车经契约服务 `core.persistence.save_recipe` 或 `exporting/recipe_export.py` 纯函数承接（阻断项 B5）。真实 `.blend` 生成在本机无 Blender 时如实标注未执行。
+    - **Schema 8 保留数据源绝对路径是设计所需**（配方要经 `shell.execute_command("builtin.data.load_source", path=…)` 恢复数据源）；旧 `ViewRecipeDocument.dumps` 只对旧 schema 剥离 `path`。
+    - **定标导出载荷字段偏差接受为已知限制**：2.0 定标走快照口径，拿不到 `axis_assignment.coord_keys` 与 `coordinate_candidates`，扫描坐标键按 `scan_kind` 推断为 `time/angle/temperature/scan`，不保留旧文件自定义键名（如 `stage`）；数值与轴单位一致，2.0 加载器可回读。§8 第 35 条最后一条的「与旧测试载荷字段一致」按此口径解释。
+    - **导出服务不得吞异常**：`provider.export_payload` 抛出的非契约异常必须映射为显式错误回执，不得静默降级到通用导出器。

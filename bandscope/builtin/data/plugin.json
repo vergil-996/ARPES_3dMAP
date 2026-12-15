@@ -27,7 +27,14 @@
       "optional": true
     }
   ],
-  "contributes": {},
+  "contributes": {
+    "ui_slots": [
+      "anchor:tb.open_data",
+      "anchor:tb.source_switcher",
+      "builtin.data:axis_assignment",
+      "builtin.data:drawing_ratio"
+    ]
+  },
   "permissions": [
     "read_data",
     "compute"

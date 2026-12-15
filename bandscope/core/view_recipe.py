@@ -523,6 +523,9 @@ class ViewRecipeDocument:
     def validate(self):
         d = _object(self.data, "复现文件")
         version = d.get("schema_version")
+        if version == 8 and d.get("format") in (None, FORMAT):
+            self.data = validate_recipe_schema8(d)
+            return self
         if d.get("format") != FORMAT or type(version) is not int or version not in set(range(1, SCHEMA_VERSION + 1)):
             raise RecipeError("不是受支持的 BandScope 视图复现文件版本。")
         page_kinds = LEGACY_PAGE_KINDS if version < TIME_PAGE_SCHEMA_VERSION else PAGE_KINDS
@@ -616,8 +619,11 @@ class ViewRecipeDocument:
     def dumps(self):
         self.validate()
         document = copy.deepcopy(self.data)
-        for source in document.get("sources", {}).values():
-            source.pop("path", None)
+        # 旧版 Schema 1–7 的复现文件不保留原始数据路径；Schema 8 专门保留绝对
+        # path 以便恢复时经内置数据加载命令重新加载来源（设计所需）。
+        if document.get("schema_version") != RECIPE_SCHEMA_VERSION:
+            for source in document.get("sources", {}).values():
+                source.pop("path", None)
         return json.dumps(plain(document), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
 
     @classmethod
@@ -641,3 +647,262 @@ class ViewRecipeDocument:
 
 def sidecar_path(image_path):
     return str(image_path) + ".bsview.json"
+
+
+# ===========================================================================
+# Recipe Schema 8（2.0 插件架构）
+# ===========================================================================
+
+#: Schema 8 容器版本；与 bandscope.contracts.persistence.RECIPE_SCHEMA_VERSION 一致。
+RECIPE_SCHEMA_VERSION = 8
+
+#: 旧版配方页型到 2.0 命名空间页型的确定性迁移表。
+_LEGACY_TO_V2_PAGE_KIND = {
+    "home": "builtin:home",
+    "axis_integral": "builtin:axis_integral",
+    "axis_integral_crop": "builtin:axis_integral_crop",
+    "slice_dos": "builtin:slice_dos",
+    "energy_dos": "builtin:energy_dos",
+    "edc_curve": "builtin:edc_curve",
+    "second_derivative": "builtin:second_derivative",
+    "curve_comparison_1d": "builtin:curve_comparison_1d",
+    "log_curve": "builtin:log_curve",
+    "plugin_curve": "builtin:generic_curve",
+    "plugin_curves": "builtin:generic_curves",
+    "plugin_derived": "builtin:generic_map2d",
+    "plugin_map": "builtin:generic_map2d",
+    "path_slice": "builtin:path_slice",
+}
+
+_LEGACY_TO_V2_OWNER = {
+    "builtin:home": "builtin.display_controls",
+    "builtin:axis_integral": "builtin.slicing",
+    "builtin:axis_integral_crop": "builtin.slicing",
+    "builtin:path_slice": "builtin.slicing",
+    "builtin:slice_dos": "builtin.spectral_analysis",
+    "builtin:energy_dos": "builtin.spectral_analysis",
+    "builtin:edc_curve": "builtin.spectral_analysis",
+    "builtin:second_derivative": "builtin.spectral_analysis",
+    "builtin:curve_comparison_1d": "builtin.spectral_analysis",
+    "builtin:log_curve": "builtin.spectral_analysis",
+    "builtin:generic_curve": "builtin.spectral_analysis",
+    "builtin:generic_curves": "builtin.spectral_analysis",
+    "builtin:generic_map2d": "builtin.spectral_analysis",
+}
+
+_SCHEMA8_PAGE_FIELDS = (
+    "page_id", "parent_page_id", "page_kind", "owner_plugin_id",
+    "plugin_version", "plugin_schema_version", "title",
+    "display_state", "payload", "provenance",
+)
+
+
+def legacy_page_kind_to_v2(page_kind):
+    """把旧版页型名确定性映射为 2.0 命名空间页型；未知值原样保留。"""
+    text = str(page_kind or "")
+    return _LEGACY_TO_V2_PAGE_KIND.get(text, text)
+
+
+def validate_recipe_schema8(document):
+    """校验并规范化 Schema 8 配方容器（RecipeSchema8 的数据形态）。"""
+    d = _object(copy.deepcopy(document), "复现文件")
+    fmt = d.get("format")
+    if fmt is not None and fmt != FORMAT:
+        raise RecipeError("不是受支持的 BandScope 视图复现文件格式。")
+    version = d.get("schema_version")
+    if type(version) is not int or version != RECIPE_SCHEMA_VERSION:
+        raise RecipeError("不是受支持的 BandScope 视图复现文件版本。")
+    pages = d.get("pages")
+    if not isinstance(pages, list):
+        raise RecipeError("页面列表必须是数组。")
+    normalized_pages = []
+    page_ids = set()
+    for raw_page in pages:
+        page = _object(raw_page, "页面")
+        page_id = page.get("page_id")
+        if not isinstance(page_id, str) or not page_id or page_id in page_ids:
+            raise RecipeError("页面 ID 为空或重复。")
+        page_kind = page.get("page_kind")
+        if not isinstance(page_kind, str) or not page_kind.strip():
+            raise RecipeError("页面类型为空。")
+        parent = page.get("parent_page_id")
+        if parent is not None and not isinstance(parent, str):
+            raise RecipeError("父页面 ID 类型无效。")
+        owner = page.get("owner_plugin_id", "")
+        if not isinstance(owner, str):
+            raise RecipeError("页面所属插件类型无效。")
+        plugin_version = page.get("plugin_version", "")
+        if not isinstance(plugin_version, str):
+            raise RecipeError("插件版本类型无效。")
+        plugin_schema = page.get("plugin_schema_version", 1)
+        if type(plugin_schema) is not int or plugin_schema < 1:
+            raise RecipeError("插件页面模式版本无效。")
+        title = page.get("title", "")
+        if not isinstance(title, str):
+            raise RecipeError("页面标题类型无效。")
+        payload = _object(page.get("payload", {}), "页面载荷")
+        display_state = _object(page.get("display_state", {}), "页面显示状态")
+        provenance = _object(page.get("provenance", {}), "页面来源")
+        normalized = copy.deepcopy(page)
+        normalized.update(
+            page_id=page_id,
+            parent_page_id=parent,
+            page_kind=page_kind,
+            owner_plugin_id=owner,
+            plugin_version=plugin_version,
+            plugin_schema_version=plugin_schema,
+            title=title,
+            payload=payload,
+            display_state=display_state,
+            provenance=provenance,
+        )
+        normalized_pages.append(normalized)
+        page_ids.add(page_id)
+    for page in normalized_pages:
+        parent = page.get("parent_page_id")
+        if parent is not None and parent not in page_ids:
+            raise RecipeError("父页面引用不存在的页面。")
+    raw_sources = d.get("sources", [])
+    if raw_sources is None:
+        raw_sources = []
+    if not isinstance(raw_sources, list):
+        raise RecipeError("数据来源必须是数组。")
+    sources = []
+    for item in raw_sources:
+        sources.append(copy.deepcopy(_object(item, "数据来源")))
+    raw_views = d.get("views", [])
+    if raw_views is None:
+        raw_views = []
+    if not isinstance(raw_views, list):
+        raise RecipeError("视图列表必须是数组。")
+    views = []
+    for item in raw_views:
+        view = _object(item, "视图")
+        state = view.get("view_state", "bound")
+        if state == "empty":
+            # 未绑定空视图槽不得写入配方；读取时容错跳过。
+            continue
+        if state != "bound":
+            raise RecipeError("视图状态无效。")
+        view_page_id = view.get("page_id")
+        if not isinstance(view_page_id, str) or not view_page_id:
+            raise RecipeError("视图缺少绑定页面 ID。")
+        if view_page_id not in page_ids:
+            raise RecipeError("视图引用不存在的页面。")
+        normalized_view = copy.deepcopy(view)
+        normalized_view["view_state"] = "bound"
+        normalized_view["page_id"] = view_page_id
+        views.append(normalized_view)
+    extra = _object(d.get("extra", {}) or {}, "扩展信息")
+    target_page_id = extra.get("target_page_id")
+    if target_page_id is not None:
+        if not isinstance(target_page_id, str) or not target_page_id:
+            raise RecipeError("目标页面 ID 类型无效。")
+        if target_page_id not in page_ids:
+            raise RecipeError("目标页面引用不存在的页面。")
+    app_version = d.get("app_version", "")
+    if not isinstance(app_version, str):
+        app_version = ""
+    result = {key: copy.deepcopy(value) for key, value in d.items() if key not in {
+        "format", "schema_version", "app_version", "pages", "sources", "views", "extra",
+    }}
+    result.update(
+        format=FORMAT,
+        schema_version=RECIPE_SCHEMA_VERSION,
+        app_version=app_version,
+        pages=normalized_pages,
+        sources=sources,
+        views=views,
+        extra=extra,
+    )
+    plain(result)
+    return result
+
+
+def _schema8_from_legacy(legacy, original_schema):
+    primary = legacy["primary_source_id"]
+    pages = []
+    for page in legacy["pages"]:
+        kind = legacy_page_kind_to_v2(page.get("page_kind"))
+        residual = {
+            key: copy.deepcopy(value)
+            for key, value in page.items()
+            if key not in {"page_id", "page_kind", "params", "title"}
+        }
+        provenance = {
+            "source_id": primary,
+            "legacy_page_fields": residual,
+            "migrated_from_schema": int(legacy.get("schema_version") or 7),
+        }
+        pages.append({
+            "page_id": str(page["page_id"]),
+            "parent_page_id": page.get("source_page_id") or page.get("parent_page_id"),
+            "page_kind": kind,
+            "owner_plugin_id": _LEGACY_TO_V2_OWNER.get(kind, ""),
+            "plugin_version": "",
+            "plugin_schema_version": 1,
+            "title": str(page.get("title") or ""),
+            "display_state": {},
+            "payload": copy.deepcopy(page.get("params") or {}),
+            "provenance": provenance,
+        })
+    sources = []
+    for source_id, source in (legacy.get("sources") or {}).items():
+        record = copy.deepcopy(source)
+        if isinstance(record, dict):
+            record.setdefault("source_id", source_id)
+        sources.append(record)
+    # Schema 8 视图容器不保留旧版单视口的相机/显示细节，但目标页与焦点必须映射到
+    # 新容器：旧版只有一个当前页面，迁移为一个 slot 0 的已绑定聚焦视图；旧版
+    # target_page_id / home_page_id 同时写入 extra 供运行时与后续迁移使用。
+    page_ids = {str(page["page_id"]) for page in pages}
+    legacy_target = str(legacy.get("target_page_id") or "")
+    if legacy_target not in page_ids:
+        legacy_target = str(legacy.get("home_page_id") or "")
+    if legacy_target not in page_ids and pages:
+        legacy_target = str(pages[0]["page_id"])
+    views = []
+    if legacy_target:
+        views.append({
+            "view_id": "migrated-view-1",
+            "slot_index": 0,
+            "view_state": "bound",
+            "page_id": legacy_target,
+            "source_id": primary,
+            "is_focused": True,
+            "is_zoomed": False,
+        })
+    extra = {
+        "migrated_from_schema": int(original_schema or 7),
+        "legacy_document": plain(copy.deepcopy(legacy)),
+    }
+    if legacy_target:
+        extra["target_page_id"] = legacy_target
+    legacy_home = legacy.get("home_page_id")
+    if isinstance(legacy_home, str) and legacy_home in page_ids:
+        extra["home_page_id"] = legacy_home
+    document = {
+        "format": FORMAT,
+        "schema_version": RECIPE_SCHEMA_VERSION,
+        "app_version": str(legacy.get("app_version") or ""),
+        "pages": pages,
+        "sources": sources,
+        "views": views,
+        "extra": extra,
+    }
+    return validate_recipe_schema8(document)
+
+
+def migrate_document_to_schema8(document):
+    """把 Schema 1–7 旧配方确定性迁移到 Schema 8；Schema 8 原样校验返回。
+
+    旧版迁移链仍由 ViewRecipeDocument 的既有 1→…→7 实现承担，
+    本函数只在其上追加 7→8。
+    """
+    d = _object(copy.deepcopy(document), "复现文件")
+    version = d.get("schema_version")
+    if version == RECIPE_SCHEMA_VERSION:
+        return validate_recipe_schema8(d)
+    original = int(version) if type(version) is int else 7
+    legacy = ViewRecipeDocument(copy.deepcopy(d)).validate().data
+    return _schema8_from_legacy(legacy, original)

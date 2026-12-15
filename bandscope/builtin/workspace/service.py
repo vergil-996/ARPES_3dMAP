@@ -1557,6 +1557,15 @@ class WorkspaceService:
         page = self._pages.get(pid)
         if page is None:
             return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
+        if self._provider_for(page.page_kind) is None:
+            # 页型提供者缺失（插件停用且没有占位页型）：不得静默成功（§8 第 37 条）。
+            return self._fail(
+                ErrorCode.PLUGIN_PROVIDER_MISSING,
+                f"页面类型 {page.page_kind} 没有已注册的提供者，无法绑定到视图。",
+                source_id=page.source_id,
+                page_id=pid,
+                view_id=vid,
+            )
         previous = self._snapshot_focus()
         if view.page_id != pid:
             self._assign_page_to_view(vid, page)
@@ -1584,6 +1593,14 @@ class WorkspaceService:
         page = self._pages.get(pid)
         if page is None:
             return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
+        if self._provider_for(page.page_kind) is None:
+            # 页型提供者缺失（插件停用且没有占位页型）：不得静默成功（§8 第 37 条）。
+            return self._fail(
+                ErrorCode.PLUGIN_PROVIDER_MISSING,
+                f"页面类型 {page.page_kind} 没有已注册的提供者，无法打开视图。",
+                source_id=page.source_id,
+                page_id=pid,
+            )
         previous = self._snapshot_focus()
         existing = self._view_for_page(pid)
         if existing is not None:
@@ -1657,6 +1674,14 @@ class WorkspaceService:
         page = self._pages.get(pid)
         if page is None:
             return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
+        if self._provider_for(page.page_kind) is None:
+            # 页型提供者缺失（插件停用且没有占位页型）：不得静默成功（§8 第 37 条）。
+            return self._fail(
+                ErrorCode.PLUGIN_PROVIDER_MISSING,
+                f"页面类型 {page.page_kind} 没有已注册的提供者，无法激活。",
+                source_id=page.source_id,
+                page_id=pid,
+            )
         previous = self._snapshot_focus()
         view_id, view_opened = self._prepare_display_page(page)
         changed = self._apply_focus(previous, view_id)

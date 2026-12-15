@@ -1,0 +1,402 @@
+# -*- coding: utf-8 -*-
+"""builtin.calibration 插件入口：定标入口动作、命令与 Agent 工具。"""
+from __future__ import annotations
+
+from typing import Any, Dict, Mapping, Optional
+
+from PyQt5.QtWidgets import QAction
+
+from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
+from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.plugin import BandScopePlugin, PluginContext
+from bandscope.contracts.services import (
+    CORE_CANVAS,
+    CORE_DATA,
+    CORE_SHELL,
+    CORE_WORKSPACE,
+    EVENT_KERNEL_PLUGIN_ACTIVATED,
+    EVENT_KERNEL_PLUGIN_RELOADED,
+    EXT_AGENT_TOOLS,
+    EXT_UI_SLOTS,
+)
+from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
+
+from .registry import register_runtime, runtime_for_context, unregister_runtime
+from .runtime import CalibrationRuntime
+
+__all__ = [
+    "CalibrationPlugin",
+    "create_energy_calibration_action",
+    "create_momentum_calibration_action",
+]
+
+SLOT_MOMENTUM_CALIBRATION = "builtin.calibration:momentum_calibration"
+SLOT_ENERGY_CALIBRATION = "builtin.calibration:energy_calibration"
+
+COMMAND_OPEN_MOMENTUM = "builtin.calibration:open_momentum_dialog"
+COMMAND_OPEN_ENERGY = "builtin.calibration:open_energy_dialog"
+
+
+def _action(ctx: Any, text: str, role: str, callback: Any, *, tooltip: str = "") -> Any:
+    runtime = runtime_for_context(ctx)
+    if runtime is None:
+        return None
+    action = QAction(text)
+    action.setProperty("calibration_role", role)
+    action.setToolTip(tooltip or text)
+    action.triggered.connect(lambda _checked=False, rt=runtime, cb=callback: cb(rt))
+    return action
+
+
+def create_momentum_calibration_action(ctx):
+    """canvas.context_menu · anchor:ctx.axis_title 的动量两点定标入口。"""
+    return _action(
+        ctx,
+        "Kx / Ky 两点定标…",
+        "momentum",
+        lambda rt: rt.open_momentum_dialog(),
+        tooltip="在 XY 切片上两点定标 Kx/Ky 间距，并可选独立零点 K0",
+    )
+
+
+def create_energy_calibration_action(ctx):
+    """canvas.context_menu · anchor:ctx.axis_title 的能量两点定标入口。"""
+    return _action(
+        ctx,
+        "能量两点定标…",
+        "energy",
+        lambda rt: rt.open_energy_dialog(),
+        tooltip="在 XZ/YZ 切片上 E1/E2 两点定标能量间距，并可选零点 E0",
+    )
+
+
+def _receipt_dict(result: Any) -> Dict[str, Any]:
+    if isinstance(result, Mapping):
+        return dict(result)
+    if result is None:
+        return {"ok": False, "code": "invalid_params", "message": "定标未执行。"}
+    return {
+        "ok": bool(getattr(result, "ok", False)),
+        "code": str(getattr(result, "code", "")),
+        "message": str(getattr(result, "message", "")),
+    }
+
+
+def _point_arg(payload: Mapping[str, Any], key: str) -> Any:
+    value = payload.get(key)
+    if value is None:
+        raise ValueError(f"缺少参数 {key}。")
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"参数 {key} 必须是两个坐标组成的数组。")
+    return (float(value[0]), float(value[1]))
+
+
+def make_agent_tools(runtime: Any):
+    """构造定标 Agent 工具贡献（handler 为普通可调用闭包）。"""
+
+    def _healthy() -> bool:
+        return runtime is not None and not bool(getattr(runtime, "_closed", False))
+
+    def momentum_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "定标插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        try:
+            point_a = _point_arg(body, "point_a")
+            point_b = _point_arg(body, "point_b")
+            target = float(body.get("target_distance"))
+            if not (target > 0):
+                raise ValueError("target_distance 必须是正数。")
+            zero_raw = body.get("zero_point")
+            zero_point = None
+            if zero_raw is not None:
+                zero_point = _point_arg(body, "zero_point")
+            unit = str(body.get("unit") or "")
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "code": "invalid_params", "message": str(exc)}
+        return _receipt_dict(
+            runtime.apply_momentum(
+                point_a,
+                point_b,
+                target,
+                unit,
+                zero_point=zero_point,
+                activate=bool(body.get("activate", True)),
+                title=body.get("title") or None,
+            )
+        )
+
+    def momentum_zero_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "定标插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        try:
+            zero_point = _point_arg(body, "zero_point")
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "code": "invalid_params", "message": str(exc)}
+        return _receipt_dict(
+            runtime.apply_momentum_zero(
+                zero_point,
+                activate=bool(body.get("activate", True)),
+                title=body.get("title") or None,
+            )
+        )
+
+    def energy_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "定标插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        try:
+            reference = float(body.get("reference_index"))
+            second = float(body.get("second_index"))
+            target = float(body.get("target_spacing"))
+            if not (target > 0):
+                raise ValueError("target_spacing 必须是正数。")
+            zero_raw = body.get("zero_index")
+            zero_index = None if zero_raw is None else float(zero_raw)
+            unit = str(body.get("unit") or "")
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "code": "invalid_params", "message": str(exc)}
+        return _receipt_dict(
+            runtime.apply_energy(
+                reference,
+                second,
+                target,
+                unit,
+                zero_index=zero_index,
+                activate=bool(body.get("activate", True)),
+                title=body.get("title") or None,
+            )
+        )
+
+    def energy_zero_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "定标插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        try:
+            zero_index = float(body.get("zero_index"))
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "invalid_params", "message": "zero_index 必须是数值。"}
+        return _receipt_dict(
+            runtime.apply_energy_zero(
+                zero_index,
+                activate=bool(body.get("activate", True)),
+                title=body.get("title") or None,
+            )
+        )
+
+    def export_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "定标插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        path = str(body.get("path") or "").strip()
+        if not path:
+            return {"ok": False, "code": "invalid_params", "message": "缺少导出路径 path。"}
+        return _receipt_dict(runtime.export_calibrated(path))
+
+    return (
+        AgentToolContribution(
+            tool_id="builtin.calibration:momentum_calibration",
+            title="动量两点定标（Kx/Ky + K0）",
+            description_plain="用两个 XY 切片逻辑点与目标物理间距统一缩放 Kx、Ky，可选独立零点 K0；生成新的定标派生数据源。",
+            handler=momentum_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "point_a": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "point_b": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "target_distance": {"type": "number"},
+                    "unit": {"type": "string"},
+                    "zero_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "activate": {"type": "boolean"},
+                },
+                "required": ["point_a", "point_b", "target_distance"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("以 P1=(0,0)、P2=(1,2) 和实际间距 1.0 Å⁻¹ 定标动量轴",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.calibration:momentum_zero",
+            title="仅应用动量零点 K0",
+            description_plain="只平移 Kx、Ky 使给定 K0 为零，保留当前比例与单位。",
+            handler=momentum_zero_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "zero_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "activate": {"type": "boolean"},
+                },
+                "required": ["zero_point"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("把当前动量零点移到逻辑点 (1.0, 1.0)",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.calibration:energy_calibration",
+            title="能量两点定标（E1/E2 + E0）",
+            description_plain="以两个能量参考逻辑索引与目标间距重新生成均匀能量轴，可选独立零点 E0；生成新的定标派生数据源。",
+            handler=energy_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "reference_index": {"type": "number"},
+                    "second_index": {"type": "number"},
+                    "target_spacing": {"type": "number"},
+                    "unit": {"type": "string"},
+                    "zero_index": {"type": "number"},
+                    "activate": {"type": "boolean"},
+                },
+                "required": ["reference_index", "second_index", "target_spacing"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("以 E1=1、E2=3 和间距 0.5 eV 定标能量轴",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.calibration:energy_zero",
+            title="仅应用能量零点 E0",
+            description_plain="只平移能量轴使给定 E0 为零，保留当前比例与单位。",
+            handler=energy_zero_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "zero_index": {"type": "number"},
+                    "activate": {"type": "boolean"},
+                },
+                "required": ["zero_index"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("把当前能量零点移到逻辑索引 2.0",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.calibration:export_calibrated",
+            title="导出定标后的完整数据体",
+            description_plain="把当前（或最近定标得到的）完整数据体与坐标元数据导出为 .npz 或 .mat 文件。",
+            handler=export_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目标 .npz 或 .mat 文件路径"},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.EXPORT,
+            examples=("导出定标数据体到临时目录的 calibrated.npz",),
+        ),
+    )
+
+
+class CalibrationPlugin(BandScopePlugin):
+    """随附定标插件：动量/能量两点定标入口、对话框与定标派生数据源。"""
+
+    def __init__(self) -> None:
+        self._ctx: Optional[PluginContext] = None
+        self._runtime: Optional[CalibrationRuntime] = None
+        self._command_disposables: Dict[str, Any] = {}
+
+    @property
+    def runtime(self) -> Optional[CalibrationRuntime]:
+        return self._runtime
+
+    def activate(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+        workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+        data = ctx.get_service(CORE_DATA, required=False)
+        canvas = ctx.get_service(CORE_CANVAS, required=False)
+        shell = ctx.get_service(CORE_SHELL, required=False)
+        runtime = CalibrationRuntime(
+            ctx, workspace=workspace, data=data, canvas=canvas, shell=shell
+        )
+        self._runtime = runtime
+        register_runtime(ctx.instance_token, runtime)
+        for contribution in _slot_contributions():
+            ctx.contribute(EXT_UI_SLOTS, contribution)
+        self._ensure_commands()
+        try:
+            ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
+            ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
+        except Exception:
+            pass
+        for tool in make_agent_tools(runtime):
+            ctx.contribute(EXT_AGENT_TOOLS, tool)
+
+    def _on_kernel_event(self, _payload: Any = None) -> None:
+        self._ensure_commands()
+
+    def _ensure_commands(self) -> None:
+        ctx, runtime = self._ctx, self._runtime
+        if ctx is None or runtime is None:
+            return
+        try:
+            shell = ctx.get_service(CORE_SHELL, required=False)
+        except Exception:
+            shell = None
+        if shell is None:
+            return
+        commands = (
+            (COMMAND_OPEN_MOMENTUM, "打开 Kx / Ky 两点定标对话框", lambda **_kw: runtime.open_momentum_dialog()),
+            (COMMAND_OPEN_ENERGY, "打开能量两点定标对话框", lambda **_kw: runtime.open_energy_dialog()),
+        )
+        for command_id, title, handler in commands:
+            existing = self._command_disposables.pop(command_id, None)
+            if existing is not None:
+                try:
+                    existing.release()
+                except Exception:
+                    pass
+            try:
+                disposable = shell.register_command(command_id, title, handler)
+            except Exception:
+                continue
+            try:
+                ctx.track(disposable)
+            except Exception:
+                pass
+            self._command_disposables[command_id] = disposable
+
+    def deactivate(self) -> None:
+        for disposable in list(self._command_disposables.values()):
+            try:
+                disposable.release()
+            except Exception:
+                pass
+        self._command_disposables.clear()
+        runtime = self._runtime
+        self._runtime = None
+        ctx = self._ctx
+        self._ctx = None
+        if ctx is not None:
+            unregister_runtime(ctx.instance_token)
+        if runtime is not None:
+            runtime.deactivate()
+
+    def export_state(self) -> Optional[Dict[str, Any]]:
+        return {"schema_version": 1}
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        return None
+
+
+def _slot_contributions():
+    return (
+        SlotContribution(
+            item_id=SLOT_MOMENTUM_CALIBRATION,
+            slot_id="canvas.context_menu",
+            anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
+            order=10.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_momentum_calibration_action,
+        ),
+        SlotContribution(
+            item_id=SLOT_ENERGY_CALIBRATION,
+            slot_id="canvas.context_menu",
+            anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
+            order=20.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_energy_calibration_action,
+        ),
+    )
