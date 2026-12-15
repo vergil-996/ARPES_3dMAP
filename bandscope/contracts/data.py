@@ -54,6 +54,22 @@ def as_readonly(array: np.ndarray) -> np.ndarray:
     return readonly
 
 
+class SourceTransformProvider(Protocol):
+    """``ext.source_transforms`` 扩展点的贡献项：源级共享变换（如去噪）。
+
+    数据服务在 ``capture_view_data`` 返回前按注册顺序应用；变换不得修改原始强度，
+    只能返回新的只读快照。
+    """
+
+    transform_id: str
+
+    def matches(self, source_id: str, data_generation: int) -> bool:
+        ...
+
+    def transform(self, snapshot: "DataSnapshot") -> "DataSnapshot":
+        ...
+
+
 class BlockSource(Protocol):
     """惰性分块数据源。沿扫描轴 ``T`` 永不切分。"""
 

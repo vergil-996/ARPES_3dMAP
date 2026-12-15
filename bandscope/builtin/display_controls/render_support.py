@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""主页页型的渲染模型辅助：裁剪链重放、显示态与局部增强元数据。"""
+from __future__ import annotations
+
+import copy
+from typing import Any, Dict, Mapping, Optional, Sequence
+
+import numpy as np
+
+from bandscope.core.crop_model import apply_crop_regions
+from bandscope.core.display_style import new_display_style, resolved_display_style
+from bandscope.core.local_enhancement import adapt_regions
+from bandscope.core.rotation_geometry import xy_canvas_mask
+from bandscope.processing.local_enhancement import resolve_display
+
+
+def rotate_volume_xy(volume: Any, angle: float) -> np.ndarray:
+    """按旧版一致的一阶插值旋转 XY 平面，保留 E 轴与形状。"""
+    source = np.asarray(volume, dtype=np.float32)
+    if source.ndim != 3 or abs(float(angle or 0.0)) < 1e-6:
+        return source
+    try:
+        from scipy.ndimage import rotate as ndimage_rotate
+
+        return np.asfortranarray(
+            ndimage_rotate(
+                source,
+                float(angle),
+                axes=(0, 1),
+                reshape=False,
+                order=1,
+                mode="constant",
+                cval=0.0,
+                prefilter=True,
+            )
+        )
+    except Exception:
+        return source
+
+
+def rotation_valid_mask(shape: Sequence[int], angle: float) -> np.ndarray:
+    """旋转画布内有效样本掩膜（形状 (nx, ny, 1)）。"""
+    nx, ny = int(shape[0]), int(shape[1])
+    return np.asarray(xy_canvas_mask((nx, ny), float(angle or 0.0)), dtype=bool)[:, :, None]
+
+
+def resolved_style(params: Mapping[str, Any]) -> Dict[str, Any]:
+    raw = params.get("display_style") if isinstance(params, Mapping) else None
+    try:
+        if isinstance(raw, Mapping):
+            return resolved_display_style(dict(raw))
+    except Exception:
+        pass
+    return new_display_style()
+
+
+def replay_crop_regions(context: Mapping[str, Any], regions: Sequence[Any], *, rotation_angle: Optional[float] = None) -> Dict[str, Any]:
+    if not regions:
+        return dict(context)
+    return apply_crop_regions(dict(context), list(regions), rotation_angle=rotation_angle)
+
+
+def enhancement_fields(context: Optional[Mapping[str, Any]], params: Mapping[str, Any], style: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    if context is None or not isinstance(context.get("data"), np.ndarray):
+        return None
+    params = params if isinstance(params, Mapping) else {}
+    background = copy.deepcopy(dict(style)) if isinstance(style, Mapping) else resolved_style(params)
+    raw_state = params.get("local_enhancement")
+    if isinstance(raw_state, Mapping):
+        state = copy.deepcopy(dict(raw_state))
+        state.setdefault("regions", [])
+        state.setdefault("revision", 0)
+        if "display_style" in params:
+            state["background"] = background
+        else:
+            state.setdefault("background", background)
+    elif "display_style" in params:
+        state = {"background": background, "regions": [], "revision": 0}
+    else:
+        return None
+    ctx = dict(context)
+    ctx.setdefault("include_zero", False)
+    ctx.setdefault("e_flipped", False)
+    ctx.setdefault("z_rotated", False)
+    try:
+        adapt_regions(ctx, state)
+    except Exception:
+        pass
+    try:
+        return resolve_display(ctx, state)
+    except Exception:
+        return None
+
+
+def integrate_metadata(
+    params: Mapping[str, Any],
+    array_shape: Sequence[int],
+    context: Optional[Mapping[str, Any]] = None,
+    *,
+    base: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    params = params if isinstance(params, Mapping) else {}
+    style = resolved_style(params)
+    meta: Dict[str, Any] = copy.deepcopy(dict(base)) if isinstance(base, Mapping) else {}
+    meta["display_style"] = style
+    meta["colormap"] = str(params.get("colormap") or "magma")
+    pose = params.get("camera_pose", params.get("camera"))
+    if isinstance(pose, Mapping):
+        meta["camera_pose"] = copy.deepcopy(dict(pose))
+    interval = params.get("axis_interval")
+    if isinstance(interval, Mapping):
+        meta["axis_interval"] = copy.deepcopy(dict(interval))
+    if "rotation_deg" in params and params.get("rotation_deg") is not None:
+        try:
+            meta["rotation_deg"] = float(params.get("rotation_deg") or 0.0)
+        except (TypeError, ValueError):
+            pass
+    fields = enhancement_fields(context, params, style)
+    if fields is not None:
+        result = dict(fields)
+        shape = tuple(int(size) for size in array_shape)
+        for key in ("color", "alpha", "owners"):
+            value = result.get(key)
+            if value is None:
+                continue
+            try:
+                arr = np.asarray(value)
+            except Exception:
+                continue
+            if arr.shape == shape:
+                continue
+            if arr.ndim == 2 and (int(arr.shape[1]), int(arr.shape[0])) == shape:
+                result[key] = np.ascontiguousarray(arr.T)
+        meta["enhancement"] = result
+        meta["local_enhancement"] = result
+    return meta
+
+
+__all__ = ["enhancement_fields", "integrate_metadata", "replay_crop_regions", "resolved_style"]

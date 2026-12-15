@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import logging
 import math
@@ -400,6 +401,34 @@ def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma")
         interpolation="nearest",
         resample=False,
         cmap=cmap,
+    )
+    theta = float(transform.rotation_deg) % 360.0
+    if abs(theta) > 1e-12:
+        image.set_transform(
+            Affine2D().rotate_around(0.5, 0.5, math.radians(theta)) + ax.transData
+        )
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_aspect("auto")
+    return image
+
+
+def draw_map_rgba(ax, rgba, transform: Map2DTransform):
+    """用预映射的 RGBA 图像绘制 2D 图（保留 E 翻转与旋转）。"""
+    from matplotlib.transforms import Affine2D
+
+    display = np.asarray(rgba)
+    if display.ndim != 3 or display.shape[2] != 4:
+        raise ValueError("RGBA 渲染需要 (ny, nx, 4) 数组")
+    if transform.e_flipped:
+        display = np.flipud(display)
+    image = ax.imshow(
+        display,
+        origin="lower",
+        extent=(0.0, 1.0, 0.0, 1.0),
+        aspect="auto",
+        interpolation="nearest",
+        resample=False,
     )
     theta = float(transform.rotation_deg) % 360.0
     if abs(theta) > 1e-12:
@@ -806,6 +835,27 @@ class BuiltinSurface2D:
         e_flipped = bool(getattr(snapshot, "e_flipped", False))
         z_rotated = bool(getattr(snapshot, "z_rotated", False))
         rotation_deg = float(getattr(snapshot, "rotation_deg", 0.0) or 0.0)
+        self._snapshot = snapshot
+        metadata = getattr(snapshot, "metadata", None)
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        self.render_metadata = dict(metadata)
+        self.display_style = metadata.get("display_style")
+        self.enhancement = metadata.get("enhancement") or metadata.get("local_enhancement")
+        cmap = str(metadata.get("colormap") or "magma")
+        rgba = None
+        fields = metadata.get("enhancement") or metadata.get("local_enhancement")
+        if isinstance(fields, Mapping):
+            color = fields.get("color")
+            alpha = fields.get("alpha")
+            if color is not None and alpha is not None:
+                try:
+                    from bandscope.rendering.local_enhancement import display_rgba
+
+                    candidate = display_rgba(np.asarray(color), np.asarray(alpha), cmap)
+                    if tuple(np.asarray(candidate).shape[:2]) == tuple(array.shape):
+                        rgba = candidate
+                except Exception:
+                    rgba = None
         self.render_map_arrays(
             array,
             x_values,
@@ -813,6 +863,9 @@ class BuiltinSurface2D:
             e_flipped=e_flipped,
             z_rotated=z_rotated,
             rotation_deg=rotation_deg,
+            cmap=cmap,
+            rgba=rgba,
+            metadata=metadata,
             x_label=self._axis_label(axes[0]),
             y_label=self._axis_label(axes[1]),
         )
@@ -827,6 +880,8 @@ class BuiltinSurface2D:
         z_rotated: bool = False,
         rotation_deg: float = 0.0,
         cmap: str = "magma",
+        rgba=None,
+        metadata=None,
         x_label: str = "",
         y_label: str = "",
         name: str = "",
@@ -848,11 +903,16 @@ class BuiltinSurface2D:
         self._e_flipped = transform.e_flipped
         self._rotation_deg = transform.rotation_deg
         self._z_rotated = bool(z_rotated) or abs(transform.rotation_deg % 360.0 - 90.0) < 1e-9
+        metadata_map = dict(metadata) if isinstance(metadata, Mapping) else {}
         self._map_record = {
             "array": data.copy(),
             "x_values": x_arr.copy(),
             "y_values": y_arr.copy(),
             "cmap": cmap,
+            "rgba": None if rgba is None else np.asarray(rgba).copy(),
+            "metadata": metadata_map,
+            "display_style": metadata_map.get("display_style"),
+            "enhancement": metadata_map.get("enhancement") or metadata_map.get("local_enhancement"),
             "x_label": x_label,
             "y_label": y_label,
             "name": name,
@@ -861,7 +921,10 @@ class BuiltinSurface2D:
         self._transform = transform
         self.ax.clear()
         self.ax.set_facecolor(theme.CANVAS_BG)
-        draw_map_image(self.ax, data, transform, cmap=cmap)
+        if rgba is not None:
+            draw_map_rgba(self.ax, rgba, transform)
+        else:
+            draw_map_image(self.ax, data, transform, cmap=cmap)
         if x_label:
             self.ax.set_xlabel(x_label)
         if y_label:
@@ -1007,6 +1070,8 @@ class BuiltinSurface2D:
                 z_rotated=z_rotated,
                 rotation_deg=rotation_deg,
                 cmap=record["cmap"],
+                rgba=record.get("rgba"),
+                metadata=record.get("metadata"),
                 x_label=record["x_label"],
                 y_label=record["y_label"],
                 name=record["name"],
@@ -1100,6 +1165,9 @@ class BuiltinSurface3D:
         self.display_scope = "static_3d"
         self.frame_index: Optional[int] = None
         self.time_interval: Optional[Tuple[float, float]] = None
+        self.camera_pose: Optional[Dict[str, float]] = None
+        self.rotation_deg: float = 0.0
+        self._display_token: int = 0
 
         self._widget = QWidget()
         self._widget.setObjectName("canvas_3d_view")
@@ -1280,6 +1348,23 @@ class BuiltinSurface3D:
             time_interval=time_interval,
         )
         self._snapshot = snapshot
+        metadata = getattr(snapshot, "metadata", None)
+        self.render_metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
+        self.display_style = self.render_metadata.get("display_style")
+        self.enhancement = (
+            self.render_metadata.get("enhancement")
+            or self.render_metadata.get("local_enhancement")
+        )
+        pose = self.render_metadata.get("camera_pose", self.render_metadata.get("camera"))
+        self.camera_pose = dict(pose) if isinstance(pose, Mapping) else None
+        try:
+            rotation_value = self.render_metadata.get(
+                "rotation_deg", getattr(snapshot, "rotation_deg", 0.0)
+            )
+            self.rotation_deg = float(rotation_value or 0.0)
+        except (TypeError, ValueError):
+            self.rotation_deg = 0.0
+        self._display_token = int(getattr(self, "_display_token", 0) or 0) + 1
         self.display_scope = display_scope
         self.frame_index = self.geometry.frame_index
         self.time_interval = self.geometry.time_interval
@@ -1302,13 +1387,7 @@ class BuiltinSurface3D:
             else:
                 self._opacity_multiplier = np.ascontiguousarray(array, dtype=np.float64)
         if self.native_backend and self.volume_session is not None:
-            try:
-                energy = self.geometry.energy_values
-                length = int(energy.size) if energy is not None else 0
-                self.volume_session.set_opacity_multiplier(self._opacity_multiplier, length)
-            except Exception:
-                _LOGGER.debug("原生 3D 不透明度倍率应用失败", exc_info=True)
-                self._sync_native_volume()
+            self._sync_native_volume()
 
     def _voxel_edge(self) -> float:
         shape = self.geometry.shape
@@ -1317,23 +1396,144 @@ class BuiltinSurface3D:
         largest = max(int(size) for size in shape)
         return 1.0 / float(max(largest, 1))
 
+    def _rotate_display_volume(self, volume: np.ndarray) -> np.ndarray:
+        if abs(float(self.rotation_deg or 0.0)) < 1e-6:
+            return np.asarray(volume, dtype=np.float32)
+        metadata = self.render_metadata if isinstance(self.render_metadata, Mapping) else {}
+        if metadata.get("rotation_applied"):
+            return np.asarray(volume, dtype=np.float32)
+        try:
+            from scipy.ndimage import rotate as ndimage_rotate
+
+            source = np.asarray(volume, dtype=np.float32)
+            if source.ndim != 3:
+                return source
+            return np.asfortranarray(
+                ndimage_rotate(
+                    source,
+                    float(self.rotation_deg),
+                    axes=(0, 1),
+                    reshape=False,
+                    order=1,
+                    mode="constant",
+                    cval=0.0,
+                    prefilter=True,
+                )
+            )
+        except Exception:
+            _LOGGER.debug("3D 显示面旋转来源体失败，保留原始体素", exc_info=True)
+            return np.asarray(volume, dtype=np.float32)
+
+    def _enhancement_fields_for(self, volume: np.ndarray) -> Optional[Dict[str, Any]]:
+        shape = tuple(int(size) for size in np.asarray(volume).shape)
+        fields = self.enhancement
+        if isinstance(fields, Mapping):
+            color = np.asarray(fields.get("color")) if fields.get("color") is not None else None
+            alpha = np.asarray(fields.get("alpha")) if fields.get("alpha") is not None else None
+            if color is not None and alpha is not None and tuple(color.shape) == shape and tuple(alpha.shape) == shape:
+                result = dict(fields)
+                result.setdefault("active", bool(fields.get("regions")))
+                return result
+        style = self.display_style
+        if not isinstance(style, Mapping):
+            return None
+        try:
+            from bandscope.processing.local_enhancement import resolve_display
+
+            snapshot = self._snapshot
+            axes = tuple(getattr(snapshot, "axes", ()) or ())
+            coords: Dict[str, np.ndarray] = {}
+            for index, role in enumerate(("X", "Y", "E")):
+                axis = axes[index] if index < len(axes) else None
+                values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+                if values.size != shape[index]:
+                    values = np.arange(shape[index], dtype=np.float64)
+                coords[role] = values
+            context = {
+                "view": "3d",
+                "data": np.asarray(volume),
+                "coords": coords,
+                "full_shape": shape,
+                "data_bounds": tuple(value for size in shape for value in (0, size - 1)),
+                "include_zero": False,
+                "e_flipped": bool(getattr(snapshot, "e_flipped", False)),
+                "rotation_angle": float(self.rotation_deg or 0.0),
+            }
+            state = copy.deepcopy({"background": dict(style), "regions": [], "revision": 0})
+            fields = resolve_display(context, state)
+            if isinstance(fields, Mapping):
+                return dict(fields)
+        except Exception:
+            _LOGGER.debug("3D 显示样式解析显示通道失败", exc_info=True)
+        return None
+
+    def _apply_camera_pose(self) -> None:
+        pose = self.camera_pose
+        plotter = self.plotter
+        if not isinstance(pose, Mapping) or plotter is None:
+            return
+        camera = getattr(plotter, "camera", None)
+        if camera is None:
+            return
+        try:
+            from bandscope.ui.camera_view_controls import vectors_from_pose
+
+            try:
+                focal_point = tuple(float(value) for value in camera.focal_point)
+            except Exception:
+                focal_point = (0.0, 0.0, 0.0)
+            position, view_up = vectors_from_pose(
+                float(pose.get("azimuth", 45.0)),
+                float(pose.get("elevation", 35.264389682754654)),
+                float(pose.get("roll", 0.0)),
+                float(pose.get("distance", 300.0)),
+                focal_point,
+            )
+            camera.position = position
+            camera.up = view_up
+            orthogonalize = getattr(camera, "OrthogonalizeViewUp", None)
+            if callable(orthogonalize):
+                orthogonalize()
+        except Exception:
+            _LOGGER.debug("3D 显示面应用相机位姿失败", exc_info=True)
+
     def _sync_native_volume(self) -> None:
         if not self.native_backend or self.volume_session is None or self._snapshot is None:
             return
         volume = self.geometry.volume
         if volume is None:
             return
+        style = self.display_style if isinstance(self.display_style, Mapping) else {}
+        raw_levels = style.get("levels", (0, 50, 100))
         try:
-            self.volume_session.render(
-                volume,
-                (0, 50, 100),
-                "linear",
-                show_axes=False,
-                cmap="magma",
-                include_zero=False,
-                opacity_multiplier=self._opacity_multiplier,
-                render=True,
-            )
+            levels = tuple(float(value) for value in raw_levels)
+        except (TypeError, ValueError):
+            levels = (0.0, 50.0, 100.0)
+        if len(levels) != 3:
+            levels = (0.0, 50.0, 100.0)
+        opac_mode = str(style.get("opacity_mode") or "linear")
+        cmap = str(self.render_metadata.get("colormap") or "magma")
+        volume_data = self._rotate_display_volume(np.asarray(volume))
+        display_fields = self._enhancement_fields_for(volume_data)
+        try:
+            kwargs: Dict[str, Any] = {
+                "show_axes": False,
+                "cmap": cmap,
+                "include_zero": bool(display_fields.get("include_zero", False))
+                if isinstance(display_fields, Mapping)
+                else False,
+                "opacity_multiplier": self._opacity_multiplier,
+                "render": False,
+            }
+            if display_fields is not None:
+                kwargs["display_fields"] = display_fields
+                kwargs["display_token"] = int(getattr(self, "_display_token", 1) or 1)
+            self.volume_session.render(volume_data, levels, opac_mode, **kwargs)
+            self._apply_camera_pose()
+            plotter = self.plotter
+            renderer = getattr(plotter, "render", None) if plotter is not None else None
+            if callable(renderer):
+                renderer()
         except Exception:
             _LOGGER.exception("原生 3D 体渲染失败（保留几何状态）")
 

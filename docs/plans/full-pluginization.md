@@ -118,6 +118,10 @@ flowchart TB
 
 ---
 
+> **Agent 测试模型约定（维护者指定，2026-12-16）**：BandScope 应用内 Agent 的测试与验收一律使用 `deepseek-flash`
+> （项目内已保存的 DeepSeek API，命令形如 `--live --saved-active --model deepseek-flash`，不得回显密钥）。
+> Wave 4 的离线替身测试仍用确定性替身，不得用 mock 冒充真模型；Wave 6 的真实模型验收同样使用 `deepseek-flash`。
+
 ## 5. 上线放行标准（Definition of Done）
 
 只有同时满足以下 8 条硬指标，方可宣告 BandScope 2.0 全面插件化完成：
@@ -141,7 +145,7 @@ flowchart TB
 | Gate 0 基线固化 | 已完成（2026-12-16） | `R0-Integrator` | **`8302f03becb3`**（`6433d55` + 86 项并行会话改动：56 改 + 30 新增） | 提交前人工核对（无留档）：`compileall` 通过、差异未含密钥、无其他会话在改该工作区；`plugins/band_reconstruct/`（仅 `__pycache__`）已清理；分段基线回归 11 目录 **4480 项全绿**（日志 `.local/logs/v2-gate0/`）；科学分析合成数值基线 26 项写入 `.local/outputs/v2-baseline/`（`scripts/validation/v2_numeric_baseline.py`，`--compare` 可复核） | `tests/plugins/band_reconstruct/` 同为仅含 `__pycache__` 的残留目录，不在本次授权清理范围；回归与基线提交并行、部分目录在提交后完成，全部在同一工作树内容上运行；数值基线在提交后重新采集以记录基线 SHA |
 | Wave 0 契约冻结与静态守护 | 已完成（2026-12-16） | `R0-Integrator` | **`6f717b27d92d`**（Wave 0 checkpoint，第四轮独立审查 PASS） | `bandscope/contracts/` 10 个模块（`2.0-rc1`）、`bandscope/builtin/product_manifest.json`（15 个随附插件全部 `planned`）、`tests/architecture/test_pluginization_invariants.py` 50 项中 47 项通过、3 项按设计跳过（内核目录尚未建立 1 项、Wave 5 严格模式门禁 2 项） | 三轮独立对抗审查均判 FAIL：首轮 2 阻断 + 8 主要（契约缺口与相对导入层级错误），第二轮 2 阻断 + 4 主要（`from .. import X` 未展开、探测器漏别名与查表、缺 `health_check()`），第三轮 1 阻断 + 2 主要（绝对 `from X import Y` 未展开、§8 第 18 条夸大、契约层 Qt 隔离漏判）。三轮意见均已返工；第四轮独立对抗审查判定 **PASS**（无阻断缺陷），其列出的非阻断改进（契约层动态导入漏判、§8 引用错误、通配导入、getattr 形式动态导入）已在提交前修掉 |
 | Wave 1 微内核与基础服务 | 已完成（2026-12-16） | `R1`–`R5` + `R0` | **`d7be8e084744`**（Wave 1 checkpoint，第六轮独立审查 PASS） | 五个随附插件交付（自测：内核 79 / 外壳 90 / 工作区 32 / 数据 51 / 画布 56）；跨插件接线完成；垂直切片冒烟 29 项全通过（九步全覆盖，含三种核心提供者崩溃回退、纯契约插件停用零残留与热重载恢复，以及六组越权攻击回归）；`tests/builtin` 229、`tests/kernel` 82、守护 53、数值基线 26 全绿 | Merge Gate 1 三轮独立审查均判 FAIL：首轮 4 阻断 + 5 主要、第二轮 3 阻断（代理泄漏原始注册表、页型回调拿到宿主上下文、工作区停用后残留视图）、第三轮 2 阻断（外壳把宿主上下文与原始服务递给插件、槽位与设置页工厂收到 `ctx=None`），三轮均已返工；第四轮返工完成（§8 第 26 条七条裁定），第四轮独立复审仍判 FAIL（1 阻断：`open_settings()` 把活的设置对话框交给插件，可被替换确认处理器并点按钮切换核心提供者），第五轮返工完成（§8 第 27 条五条裁定 + 24 类插件可见对象的系统排查清单）；第五轮独立复审确认上一轮阻断已修好，但判定 FAIL（2 阻断：非 `kernel.*` 契约事件仍可伪造并触发破坏性处理、`core.data` 非契约破坏性方法可被任意插件调用），第六轮返工完成（§8 第 28 条五条裁定 + 逐方法排查清单），**第六轮独立复审判定 PASS**；遗留加固项见 §8 第 29 条；`healthy=false` 属预期（persistence / export / agent 仍 `planned`） |
-| Wave 2 显示/去噪/原图工具 | 未开始 | `R6A`–`R6C` + `R0` | — | — | 依赖 Wave 1 |
+| Wave 2 显示/去噪/原图工具 | 已完成（2026-12-16） | `R6A`–`R6C` + `R0` | **本提交**（Wave 2 checkpoint，第四轮独立审查 PASS；SHA 在 Wave 3 派发前置提交写回） | 五个随附插件交付（显示控制与去噪、裁剪与框选、局部增强、切片）；`update_page_params` / `refresh_view` / `capture_view_snapshot`、`ext.source_transforms` + `SourceTransformProvider`、`capture_view_data(include_source_transforms=)`（§8 第 31–33 条）；门禁四模块 49 项、垂直切片 29 项、两个纯外部去噪探针通过；分段全量回归 14 目录 **5051 项全绿**（`architecture` 3 项设计内跳过，`.local/logs/v2-gate2-round4/`）、数值基线 26 项 OK | Merge Gate 2 四轮独立审查：首轮 FAIL（7 阻断）→ 补 `capture_view_snapshot` 与 `ext.source_transforms`（§8 第 32 条）；第二轮返工后复审 FAIL（BF-1 去噪 pending 回退原始数据、NB-1 分块与数组不一致、NB-2 就地改写页面参数活字典）；第三轮定点修复后复审 FAIL（B1 改参数后再次提交造成二次去噪，最大偏差 0.61）；第四轮返工（§8 第 33 条）后**第四轮独立复审判定 PASS**；7 条非阻断项见 `.local/outputs/wave2_open_items.md` |
 | Wave 3 分析/定标/配方/导出 | 未开始 | `R7`–`R8` + `R0` | — | — | 依赖 Wave 2 |
 | Wave 4 Agent 2.0 与官方插件 | 未开始 | `R9`–`R10` + `R0` | — | — | 依赖 Wave 3 |
 | Wave 5 清理/打包/CI 2.0 | 未开始 | `R0-Integrator` | — | — | 依赖 Wave 4 |
@@ -225,3 +229,24 @@ flowchart TB
     - **外壳窗口入口写死 `builtin.shell`**：`window` / `ensure_window` / `show_recovery_notice` 的代理授权只认 `builtin.shell`，D4 的外部替代外壳提供者无法经代理调用（自身直接调用不受影响）。Wave 6 若要验收替代外壳，需改为按当前提供者动态判定。
 
 30. **冒烟「干净退出」的基线口径（2026-12-16）**：`test_08_clean_shutdown_zero_residue` 的线程、定时器与顶层控件基线改在 `setUpClass`（本类第一个用例之前）采集，断言只覆盖本类启动后**新增**的对象。原因是同进程全量回归（`tests/integration` 1434 项）里其他测试模块会遗留活动定时器与顶层控件，进程级绝对断言会被它们触发；单独跑冒烟时没有别的模块，所以此前一直通过。该口径测的仍是「Wave 1 运行时停用后不得新增泄漏」，不是放宽断言。
+
+31. **Merge Gate 2 集成裁定（2026-12-16）**：
+    - **补两个契约方法**（Wave 2 三个角色共同暴露的缺口）：`IWorkspaceService.update_page_params(page_id, params, *, recompute=True)`——插件把页面状态写回 `PageRecord.provenance["params"]` 并发布 `workspace.page_updated`；`ICanvasService.refresh_view(view_id)`——页面参数之外的显示状态变化时请求重算重绘。
+    - **裁剪参数约定**：裁剪插件产出的子页参数是 `params["crop_regions"]`，元素为 `bandscope.core.crop_model.CropSelection.to_dict()`；**所有渲染来源数据的页型提供者都必须按顺序重放这条链**（经共享纯库 `core.crop_model.apply_crop_regions`，不得跨插件导入裁剪插件内部模块）。`crop_bounds` / `clip_ranges` 仅作为旧参数兼容读取。
+    - **局部增强参数约定**：区域状态存 `params["local_enhancement"]`（沿用旧 `state` 形状），页型提供者在构建渲染模型时经共享纯库 `processing.local_enhancement.resolve_display` 应用区域级色阶/透明度重映射；画布契约不新增像素注入通道。
+    - **显示态写回**：显示控制插件把色阶、色带、不透明度、相机、旋转、区间写入页面参数并调用 `refresh_view`，页型提供者从页面参数读取后构建渲染模型；未写回页面参数的显示控件等于未迁移。
+
+32. **Merge Gate 2 独立审查后的补充裁定（2026-12-16）**：
+    - **补 `ICanvasService.capture_view_snapshot(view_id)`**：返回该视图当前正在呈现的只读快照（已含页型提供者算出的裁剪链、派生页结果与显示元数据）。裁剪/框选/局部增强等原图交互工具**必须**用它构建坐标上下文，不得用 `data.capture_view_data("displayed_current")` 代替——后者在裁剪子页与派生切片页上与实际呈现不一致。
+    - **补扩展点 `ext.source_transforms` 与 `SourceTransformProvider`**：源级共享变换（去噪）由插件贡献、数据服务在 `capture_view_data` 返回前按注册顺序应用并把已应用变换 ID 记入快照元数据；变换不得修改原始强度，只能返回新的只读快照。去噪管线必须经这条通道真正作用于渲染，而不是只算不接。
+    - **3D 渲染必须消费显示态与局部增强**：`BuiltinSurface3D` 不得只存元数据；色阶、色带、不透明度曲线、相机位姿、旋转与区域级重映射必须真正作用于原生体渲染。
+    - **实时旋转语义保持**：主页与直接轴切片按当前角度重建来源体后再提取/积分（法向区间与坐标不变、几何不动而框内数据变化），旋转入口在 3D 上同样可用；页型参数一律经 `update_page_params` 写回。
+    - **裁剪链必须跨页型冻结**：切片生成路径页时要把生效的 3D 裁剪链一并冻结进 `path_source`。
+    - **贡献句柄必须 `ctx.track()`**：插件经外壳注册命令、贡献槽位等拿到的 `Disposable` 一律纳入上下文追踪，停用后不得残留、热重载后必须能重新注册。
+    - **核销矩阵要求的贡献不得缺项**：局部增强需贡献 `anchor:card.display_target`、右键增强菜单与 Agent 工具；切片需贡献 Agent 工具。确需延后的必须在本条显式记录，不得默默省略。
+
+33. **Merge Gate 2 第三轮复审后的补充裁定（2026-12-16）**：
+    - **补 `IDataService.capture_view_data(..., *, include_source_transforms: bool = True)`**：源级变换自身的计算输入必须取未变换的原始体。去噪管线 `apply_async()` 传 `include_source_transforms=False`；否则「改参数后再次提交」会把上一次已提交结果当输入，造成二次去噪（第三轮独立复审实测最大偏差 0.61，判定为阻断）。
+    - **该参数对所有口径生效**：`source_raw` 与 `displayed_current` / `page_raw` 都按 `include_source_transforms` 决定是否应用 `ext.source_transforms`；传 `False` 时快照元数据不含 `applied_transforms`。
+    - **去噪缓存语义不变**：缓存始终是「对原始体单次应用已提交签名」的结果，视图侧按已提交签名替换快照数组（BF-1 修复）；因此输入口径必须与缓存口径一致。
+    - **未变换抓取不是通用逃生口**：只有源级变换自身的计算输入可以用 `False`；页型提供者、工具上下文、导出与 Agent 工具一律用默认 `True`，否则会绕过用户已应用的去噪。

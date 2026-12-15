@@ -15,6 +15,7 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_SOURCE_CHANGED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EVENT_WORKSPACE_VIEW_OPENED,
+    EXT_SOURCE_TRANSFORMS,
     SERVICE_CONTRACT_VERSION,
 )
 
@@ -78,6 +79,7 @@ class DataComputePlugin(BandScopePlugin):
             derived_root=derived_root,
             workspace_provider=workspace_provider,
             event_publisher=ctx.publish,
+            transforms_provider=lambda: ctx.contributions(EXT_SOURCE_TRANSFORMS),
         )
         compute.set_generation_checker(data.is_generation_current)
         try:

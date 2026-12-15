@@ -1269,6 +1269,66 @@ class WorkspaceService:
         self._sync_widgets()
         return self._ok("页面已重命名。", source_id=updated.source_id, page_id=pid)
 
+    def update_page_params(
+        self,
+        page_id: str,
+        params: Mapping[str, Any],
+        *,
+        recompute: bool = True,
+    ) -> WorkspaceReceipt:
+        """键级合并页面参数并发布 ``workspace.page_updated``。"""
+        if self._disposed:
+            return self._stale()
+        pid = str(page_id)
+        page = self._pages.get(pid)
+        if page is None:
+            return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
+        if not isinstance(params, Mapping):
+            return self._fail(ErrorCode.INVALID_PARAMS, "页面参数必须是映射。", page_id=pid, source_id=page.source_id)
+        provenance = page.provenance
+        if isinstance(provenance, dict):
+            target = provenance
+        else:
+            target = copy.deepcopy(dict(provenance)) if isinstance(provenance, Mapping) else {}
+        existing = target.get("params")
+        if isinstance(existing, dict):
+            merged: Dict[str, Any] = existing
+        else:
+            merged = copy.deepcopy(dict(existing)) if isinstance(existing, Mapping) else {}
+            target["params"] = merged
+        for key, value in params.items():
+            name = str(key)
+            if name in merged and merged[name] is value:
+                continue
+            merged[name] = copy.deepcopy(value)
+        updated = PageRecord(
+            page_id=page.page_id,
+            source_id=page.source_id,
+            parent_page_id=page.parent_page_id,
+            page_kind=page.page_kind,
+            owner_plugin_id=page.owner_plugin_id,
+            title=page.title,
+            is_custom_title=page.is_custom_title,
+            state_version=page.state_version,
+            provenance=target,
+            created_at=page.created_at,
+        )
+        self._pages[pid] = updated
+        self._publish(
+            EVENT_WORKSPACE_PAGE_UPDATED,
+            {
+                "page_id": pid,
+                "source_id": updated.source_id,
+                "title": updated.title,
+                "reason": "params",
+                "recompute": bool(recompute),
+                "page": updated,
+                "params": copy.deepcopy(dict(params)),
+            },
+        )
+        self._sync_widgets()
+        return self._ok("页面参数已更新。", source_id=updated.source_id, page_id=pid)
+
     def reorder_page(self, dragged_page_id: str, reference_page_id: str, *, before: bool = True) -> WorkspaceReceipt:
         """同父页面之间拖拽排序（随附实现扩展方法，供页面树 reorder_requested 使用）。"""
         if self._disposed:

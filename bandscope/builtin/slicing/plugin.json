@@ -1,0 +1,67 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.slicing",
+  "name": "切片与路径切片",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:SlicingPlugin",
+  "description": "注册 builtin:axis_integral / builtin:axis_integral_crop / builtin:path_slice 页型，提供 XY/XZ/YZ 单向与三向切片、2D 折线路径选点工具与底条。",
+  "author": "BandScope",
+  "provides_services": [],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "builtin.slicing:slice_xy",
+      "builtin.slicing:slice_xz",
+      "builtin.slicing:slice_yz",
+      "builtin.slicing:path_slice",
+      "builtin.slicing:path_strip"
+    ],
+    "page_types": [
+      "builtin:axis_integral",
+      "builtin:axis_integral_crop",
+      "builtin:path_slice"
+    ],
+    "canvas_tools": [
+      "builtin.slicing:path_slice_tool"
+    ],
+    "exporters": [],
+    "agent_tools": [
+      "builtin.slicing:slice_three_directions",
+      "builtin.slicing:generate_path_slice",
+      "builtin.slicing:toggle_path_selection"
+    ],
+    "settings_pages": [],
+    "volume_display_hooks": [],
+    "shell_regions": [],
+    "canvas_test_surfaces": []
+  },
+  "permissions": [
+    "read_data",
+    "canvas_interact",
+    "workspace_write"
+  ],
+  "selftest": {}
+}

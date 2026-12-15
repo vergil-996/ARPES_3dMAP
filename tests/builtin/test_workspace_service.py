@@ -129,6 +129,9 @@ class WorkspaceLifecycleTests(WorkspaceFixture):
         stale = raw_service.open_empty_view()
         self.assertFalse(stale.ok)
         self.assertEqual(stale.code, ErrorCode.STALE_INSTANCE.value)
+        stale_update = raw_service.update_page_params(created.page_id, {"rotation_deg": 12.0})
+        self.assertFalse(stale_update.ok)
+        self.assertEqual(stale_update.code, ErrorCode.STALE_INSTANCE.value)
         with self.assertRaises(StalePluginInstanceError):
             self.env.workspace_instance.context.get_service(CORE_WORKSPACE)
 
@@ -367,6 +370,32 @@ class WorkspacePageTests(WorkspaceFixture):
         self.assertEqual(empty.code, ErrorCode.INVALID_PARAMS.value)
         missing = self.ws.rename_page("nope", "x")
         self.assertEqual(missing.code, ErrorCode.PAGE_NOT_FOUND.value)
+
+    def test_update_page_params_merges_deep_copies_and_publishes(self):
+        self.add_source("A")
+        created = self.make_page("test:source", source_id="A", title="页面")
+        page_id = created.page_id
+        incoming = {"nested": {"x": 1}, "extra": 2}
+        receipt = self.ws.update_page_params(page_id, incoming)
+        self.assertTrue(receipt.ok, receipt.message)
+        self.assertEqual(receipt.code, ErrorCode.OK.value)
+        self.assertEqual(receipt.page_id, page_id)
+        incoming["nested"]["x"] = 99
+        page = self.ws.get_page(page_id)
+        self.assertEqual(page.provenance["params"]["nested"]["x"], 1)
+        self.assertEqual(page.provenance["params"]["extra"], 2)
+        event_payload = self.kernel.events(EVENT_WORKSPACE_PAGE_UPDATED)[-1][1]
+        self.assertEqual(event_payload["reason"], "params")
+        self.assertTrue(event_payload["recompute"])
+        self.assertEqual(event_payload["page"].page_id, page_id)
+        self.assertEqual(event_payload["page"].provenance["params"]["extra"], 2)
+
+        missing = self.ws.update_page_params("missing", {"a": 1})
+        self.assertFalse(missing.ok)
+        self.assertEqual(missing.code, ErrorCode.PAGE_NOT_FOUND.value)
+        invalid = self.ws.update_page_params(page_id, ["not", "mapping"])
+        self.assertFalse(invalid.ok)
+        self.assertEqual(invalid.code, ErrorCode.INVALID_PARAMS.value)
 
     def test_delete_page_protects_root_and_cascades_children(self):
         self.add_source("A")

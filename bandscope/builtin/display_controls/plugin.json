@@ -1,0 +1,59 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.display_controls",
+  "name": "显示控制",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:DisplayControlsPlugin",
+  "description": "主页 builtin:home 页型与相机、色阶（累计直方图/色带截断）、不透明度曲线（PCHIP/直线/阶跃）、双端区间条中点浮框、时间轴与实时旋转旋钮。",
+  "author": "BandScope",
+  "provides_services": [
+    {
+      "service_id": "builtin.display_controls.state",
+      "version": "2.0",
+      "role": "extension"
+    }
+  ],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "anchor:card.camera",
+      "anchor:card.levels",
+      "anchor:card.opacity",
+      "anchor:bottom.axis_interval",
+      "anchor:bottom.timeline",
+      "anchor:tool.rotation"
+    ],
+    "page_types": [
+      "builtin:home"
+    ]
+  },
+  "permissions": [
+    "read_data",
+    "workspace_read",
+    "canvas_interact"
+  ],
+  "selftest": {}
+}

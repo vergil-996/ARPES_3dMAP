@@ -90,6 +90,8 @@ EXT_SHELL_REGIONS = "ext.shell_regions"
 EXT_SETTINGS_PAGES = "ext.settings_pages"
 #: 离屏自测用的画布测试面（内核不得导入 builtin，只能经扩展点取用）。
 EXT_CANVAS_TEST_SURFACES = "ext.canvas_test_surfaces"
+#: 源级共享变换（如去噪）：数据服务在抓取快照时按注册顺序应用。
+EXT_SOURCE_TRANSFORMS = "ext.source_transforms"
 
 ALL_EXTENSION_POINTS: Tuple[str, ...] = (
     EXT_UI_SLOTS,
@@ -101,6 +103,7 @@ ALL_EXTENSION_POINTS: Tuple[str, ...] = (
     EXT_SHELL_REGIONS,
     EXT_SETTINGS_PAGES,
     EXT_CANVAS_TEST_SURFACES,
+    EXT_SOURCE_TRANSFORMS,
 )
 
 # --------------------------------------------------------------------------- 事件主题
@@ -294,6 +297,20 @@ class IWorkspaceService(Protocol):
     def rename_page(self, page_id: str, title: str) -> WorkspaceReceipt:
         ...
 
+    def update_page_params(
+        self,
+        page_id: str,
+        params: Mapping[str, Any],
+        *,
+        recompute: bool = True,
+    ) -> WorkspaceReceipt:
+        """合并更新页面参数（写入 ``PageRecord.provenance["params"]``）并发布 ``workspace.page_updated``。
+
+        插件用它把自己的页面状态（显示态、区间、裁剪链、局部增强状态等）写回页面记录；
+        ``recompute=True`` 时画布按 ``workspace.page_updated`` 重算渲染模型。
+        缺页返回 ``page_not_found``，实例已停用返回 ``stale_instance``。
+        """
+
     def delete_page(self, page_id: str) -> WorkspaceReceipt:
         ...
 
@@ -337,8 +354,17 @@ class IDataService(Protocol):
         page_id: Optional[str] = None,
         *,
         scope: "DataScopeLiteral" = "displayed_current",
+        include_source_transforms: bool = True,
     ) -> "DataSnapshot":
-        """按口径抓取只读快照。原始强度永远只读。"""
+        """按口径抓取只读快照。原始强度永远只读。
+
+        数据服务在返回前按注册顺序应用 ``ext.source_transforms`` 贡献的源级共享变换
+        （如去噪），并把已应用的变换 ID 记入快照元数据。
+
+        ``include_source_transforms=False`` 时跳过源级变换，返回未变换的原始体：
+        源级变换自身的计算输入必须取原始体，否则「改参数后重新应用」会把上一次
+        已提交结果当输入，造成二次变换（§8 第 33 条）。
+        """
 
     def list_axes(self, source_id: str) -> Sequence["AxisSpec"]:
         ...
@@ -452,6 +478,20 @@ class ICanvasService(Protocol):
 
     def attached_views(self) -> Sequence[str]:
         ...
+
+    def capture_view_snapshot(self, view_id: str) -> Optional["DataSnapshot"]:
+        """返回该视图当前正在呈现的只读快照。
+
+        已包含页型提供者算出的结果（裁剪链、派生页积分、显示元数据），
+        是原图交互工具构建坐标上下文的唯一权威来源；视图未挂载或未渲染时返回 None。
+        """
+
+    def refresh_view(self, view_id: str) -> None:
+        """请求画布重算并重绘该视图。
+
+        用于页面参数之外的显示状态变化（例如源级旋转、区间或相机）；
+        页面参数本身的变化走 ``workspace.page_updated``，无需单独调用。
+        """
 
     def health_check(self) -> bool:
         """启动健康自检。"""

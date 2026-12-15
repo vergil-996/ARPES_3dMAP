@@ -22,7 +22,7 @@ import shutil
 import tempfile
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -146,12 +146,14 @@ class DataService:
         derived_root: Optional[Any] = None,
         workspace_provider: Optional[Callable[[], Any]] = None,
         event_publisher: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
+        transforms_provider: Optional[Callable[[], Sequence[Any]]] = None,
     ) -> None:
         self._compute = compute
         self._logger = logger or logging.getLogger("bandscope.builtin.data")
         self._derived_root = Path(str(derived_root)) if derived_root else _default_derived_root()
         self._workspace_provider = workspace_provider
         self._event_publisher = event_publisher
+        self._transforms_provider = transforms_provider
         self._lock = threading.RLock()
         self._sources: Dict[str, _SourceEntry] = {}
         self._order: List[str] = []
@@ -915,6 +917,7 @@ class DataService:
         page_id: Optional[str] = None,
         *,
         scope: str = "displayed_current",
+        include_source_transforms: bool = True,
     ) -> DataSnapshot:
         with self._lock:
             if self._closed:
@@ -932,8 +935,97 @@ class DataService:
             request = self._resolve_target(view_id, page_id)
             entry = self._entry_or_raise(request.source_id)
             if scope_value == DataScope.SOURCE_RAW.value:
-                return self._build_source_raw(entry, request)
-            return self._build_scoped_snapshot(entry, request, scope_value)
+                snapshot = self._build_source_raw(entry, request)
+                if not include_source_transforms:
+                    return snapshot
+                snapshot, applied = self._transform_snapshot(snapshot)
+                return self._record_applied_transforms(snapshot, applied)
+            return self._build_scoped_snapshot(
+                entry,
+                request,
+                scope_value,
+                include_source_transforms=include_source_transforms,
+            )
+
+    def _record_applied_transforms(
+        self, snapshot: DataSnapshot, applied: Sequence[str]
+    ) -> DataSnapshot:
+        ids = [str(item) for item in applied or () if str(item)]
+        if not ids:
+            return snapshot
+        metadata = dict(snapshot.metadata or {})
+        metadata["applied_transforms"] = list(ids)
+        metadata["applied_transform_ids"] = list(ids)
+        metadata["source_transforms"] = list(ids)
+        metadata["source_transform_ids"] = list(ids)
+        metadata["applied_source_transforms"] = list(ids)
+        return replace(snapshot, metadata=metadata)
+
+    def _transform_snapshot(
+        self, snapshot: DataSnapshot
+    ) -> Tuple[DataSnapshot, List[str]]:
+        provider = self._transforms_provider
+        if provider is None:
+            return snapshot, []
+        try:
+            contributions = tuple(provider() or ())
+        except Exception:
+            return snapshot, []
+        current = snapshot
+        applied: List[str] = []
+        for item in contributions:
+            try:
+                matches = getattr(item, "matches", None)
+                transform = getattr(item, "transform", None)
+                if not callable(matches) or not callable(transform):
+                    continue
+                if not bool(matches(current.source_id, int(current.data_generation))):
+                    continue
+                result = transform(current)
+                if not isinstance(result, DataSnapshot):
+                    continue
+                if result is current or result.array is current.array:
+                    continue
+                if current.block_source is not None and result.block_source is current.block_source:
+                    result = self._rebind_block_source(result)
+                current = result
+                transform_id = str(getattr(item, "transform_id", "") or "")
+                if transform_id:
+                    applied.append(transform_id)
+            except Exception as exc:  # noqa: BLE001 - 单个变换失败回退原始只读体
+                try:
+                    self._logger.warning("源级共享变换执行失败，已跳过：%s", exc)
+                except Exception:
+                    pass
+                continue
+        return current, applied
+
+    @staticmethod
+    def _rebind_block_source(snapshot: DataSnapshot) -> DataSnapshot:
+        """变换改写数组后重建分块读取源，避免 blocks() 静默返回原始体。"""
+        if snapshot.block_source is None:
+            return snapshot
+        array = np.asarray(snapshot.array)
+        if array.ndim < 3:
+            return replace(snapshot, block_source=None)
+        coords: Dict[str, np.ndarray] = {}
+        for axis in tuple(getattr(snapshot, "axes", ()) or ()):
+            role = str(getattr(axis, "role", "") or "").strip().upper()
+            if role not in ("X", "Y", "E"):
+                continue
+            try:
+                coords[role] = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+            except Exception:
+                return replace(snapshot, block_source=None)
+        for index, role in enumerate(("X", "Y", "E")):
+            values = coords.get(role)
+            if values is None or int(values.size) != int(array.shape[index]):
+                return replace(snapshot, block_source=None)
+        try:
+            rebuilt = ArrayBlockSource(array, coords_by_role=coords)
+        except Exception:
+            return replace(snapshot, block_source=None)
+        return replace(snapshot, block_source=rebuilt)
 
     def _build_source_raw(self, entry: _SourceEntry, request: _CaptureRequest) -> DataSnapshot:
         core = entry.core
@@ -1167,21 +1259,39 @@ class DataService:
         entry: _SourceEntry,
         request: _CaptureRequest,
         scope_value: str,
+        *,
+        include_source_transforms: bool = True,
     ) -> DataSnapshot:
         core = entry.core
         has_scan = core.has_scan_axis
         parsed = self._parse_display_state(core, request.display_state, scope_value)
 
+        base_source = self._build_source_raw(entry, request)
+        if include_source_transforms:
+            transformed_source, applied_transforms = self._transform_snapshot(base_source)
+        else:
+            transformed_source, applied_transforms = base_source, []
+        working = np.asarray(transformed_source.array)
+        raw = core.raw_data
+        if has_scan:
+            if tuple(working.shape) != tuple(raw.shape):
+                working = np.asarray(raw)
+        else:
+            if tuple(working.shape) != tuple(raw.shape[:3]):
+                working = np.asarray(raw[..., 0])
+            if working.ndim == 3:
+                working = working[..., None]
+
         if parsed["aggregation"] == "time_interval_sum":
             low, high = parsed["time_range"]
-            volume = np.sum(core.raw_data[..., low: high + 1], axis=3, dtype=np.float32)
+            volume = np.sum(working[..., low: high + 1], axis=3, dtype=np.float32)
         elif parsed["aggregation"] == "single_frame":
             index = parsed["frame_index"]
             if index is None:
                 index = 0
-            volume = core.raw_data[..., int(index)]
+            volume = working[..., int(index)]
         else:
-            volume = core.raw_data[..., 0]
+            volume = working[..., 0]
         volume = as_readonly(np.asarray(volume))
 
         slice_role = parsed["slice_role"]
@@ -1243,6 +1353,13 @@ class DataService:
             metadata["denoise"] = parsed["denoise"]
         if parsed["applied_ops"] is not None:
             metadata["applied_ops"] = parsed["applied_ops"]
+        applied_ids = [str(item) for item in applied_transforms if str(item)]
+        if applied_ids:
+            metadata["applied_transforms"] = list(applied_ids)
+            metadata["applied_transform_ids"] = list(applied_ids)
+            metadata["source_transforms"] = list(applied_ids)
+            metadata["source_transform_ids"] = list(applied_ids)
+            metadata["applied_source_transforms"] = list(applied_ids)
         if not mapping_active:
             metadata["display_mapping_stripped"] = True
         return DataSnapshot(

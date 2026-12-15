@@ -1,0 +1,573 @@
+# -*- coding: utf-8 -*-
+"""``builtin.display_controls`` 槽位控件与旧行为等价回归（离屏、合成数据）。"""
+from __future__ import annotations
+
+import math
+import unittest
+
+import numpy as np
+from PyQt5.QtWidgets import QWidget
+
+from bandscope.builtin.display_controls import entry as display_entry
+from bandscope.builtin.display_controls.entry import STATE_SERVICE_ID, DisplayControlsPlugin
+from bandscope.contracts.services import CORE_SHELL
+from bandscope.contracts.ui import WorkspaceContext
+from bandscope.core.axis_interval import AxisSpace
+from bandscope.core.opacity_curve import evaluate_opacity_curve
+from bandscope.processing.local_enhancement import cumulative_counts, cumulative_histogram
+from tests.builtin.test_display_controls_support import (
+    ensure_app,
+    make_harness_kernel,
+    process_events,
+)
+
+
+class _WidgetCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = ensure_app()
+
+    def setUp(self):
+        self.kernel = make_harness_kernel()
+        self.instance = self.kernel.activate(
+            DisplayControlsPlugin(),
+            plugin_id="builtin.display_controls",
+            version="2.0.0",
+        )
+        self.ctx = self.instance.context
+        self.state = self.ctx.get_service(STATE_SERVICE_ID)
+        self.parent = QWidget()
+
+    def tearDown(self):
+        try:
+            self.parent.close()
+            self.parent.deleteLater()
+            process_events(self.app)
+            self.kernel.shutdown()
+        finally:
+            process_events(self.app)
+
+
+class DisplayControlsFactoryTests(_WidgetCase):
+    def test_factories_resolve_state_service_and_set_stable_object_names(self):
+        cases = (
+            (display_entry.create_camera_card, "display_card_camera"),
+            (display_entry.create_levels_card, "display_card_levels"),
+            (display_entry.create_opacity_card, "display_card_opacity"),
+            (display_entry.create_axis_interval_bar, "display_bottom_axis_interval"),
+            (display_entry.create_timeline_bar, "display_bottom_timeline"),
+            (display_entry.create_rotation_dial, "display_tool_rotation"),
+        )
+        created = []
+        for factory, expected_name in cases:
+            with self.subTest(factory=factory.__name__):
+                widget = factory(self.parent, self.ctx)
+                self.assertIsInstance(widget, QWidget)
+                self.assertEqual(widget.objectName(), expected_name)
+                created.append(widget)
+        # 工厂把控件真正接入了共享状态服务（而不是各建一份孤立状态）。
+        camera = created[0]
+        levels = created[1]
+        self.state.set_active("view-x", "page-x")
+        camera_pose = self.state.set_camera_pose("view-x", {"azimuth": 12.0})
+        self.assertAlmostEqual(camera.current_pose().azimuth, 12.0)
+        self.assertAlmostEqual(camera_pose["azimuth"], 12.0)
+        levels.levels_editor.black.setValue(15)
+        self.assertEqual(self.state.display_style("page-x")["levels"][0], 15.0)
+
+
+class CameraCardTests(_WidgetCase):
+    def test_field_commit_preserves_other_exact_values_and_state_syncs_panel(self):
+        self.state.set_active("view-1", "page-1")
+        self.state.set_camera_pose(
+            "view-1",
+            {"azimuth": 30.0, "elevation": 20.0, "roll": 10.0, "distance": 123.456789},
+        )
+        card = display_entry.create_camera_card(self.parent, self.ctx)
+        pose = card.current_pose()
+        self.assertAlmostEqual(pose.azimuth, 30.0)
+        self.assertAlmostEqual(pose.elevation, 20.0)
+        self.assertAlmostEqual(pose.roll, 10.0)
+        self.assertAlmostEqual(pose.distance, 123.46, places=2)
+
+        commits = []
+        card.pose_changed.connect(lambda pose, field: commits.append((pose, field)))
+        card.edit_field("azimuth", 75.0)
+        self.assertEqual(commits[-1][1], "azimuth")
+        stored = self.state.camera_pose("view-1")
+        self.assertAlmostEqual(stored["azimuth"], 75.0)
+        # 未改动的字段沿用状态里的精确值，不受输入框两位小数显示舍入反写。
+        self.assertEqual(stored["elevation"], 20.0)
+        self.assertEqual(stored["roll"], 10.0)
+        self.assertEqual(stored["distance"], 123.456789)
+
+        self.state.set_camera_pose("view-1", {"distance": 321.5})
+        self.assertAlmostEqual(card.current_pose().distance, 321.5)
+        self.assertAlmostEqual(card.current_pose().azimuth, 75.0)
+
+        # 焦点切换后卡片跟随新的活动视图。
+        self.state.set_active("view-2", "page-2")
+        self.assertAlmostEqual(card.current_pose().azimuth, 45.0)
+
+
+class LevelsCardTests(_WidgetCase):
+    def test_cumulative_histogram_and_levels_updates(self):
+        self.state.set_active("view-1", "page-1")
+        card = display_entry.create_levels_card(self.parent, self.ctx)
+        values = np.concatenate([np.linspace(-1.0, 1.0, 101, dtype=np.float64), [np.nan]])
+        histogram = card.refresh_statistics(array=values)
+        expected = cumulative_histogram(values)
+        self.assertEqual(histogram["total"], 101)
+        self.assertEqual(int(histogram["total"]), 101)
+        np.testing.assert_array_equal(histogram["counts"], expected["counts"])
+        np.testing.assert_array_equal(histogram["thresholds"], expected["thresholds"])
+        np.testing.assert_array_equal(
+            histogram["counts"], cumulative_counts(values, histogram["thresholds"])
+        )
+        self.assertIs(card.levels_editor._histogram, histogram)
+        self.assertEqual(histogram["data_range"], (-1.0, 1.0))
+
+        changes = []
+        card.style_changed.connect(lambda: changes.append("style"))
+        card.levels_editor.black.setValue(20)
+        card.levels_editor.gray.setValue(65)
+        self.assertEqual(self.state.display_style("page-1")["levels"], (20.0, 65.0, 100.0))
+        self.assertEqual(len(changes), 2)
+
+        # 状态更新时控件静默回读（不产生回环写入）。
+        before = len(changes)
+        self.state.set_levels("page-1", 5, 45, 95)
+        self.assertEqual(card.levels_editor.black.value(), 5)
+        self.assertEqual(card.levels_editor.gray.value(), 45)
+        self.assertEqual(card.levels_editor.white.value(), 95)
+        self.assertEqual(len(changes), before)
+
+    def test_color_band_clipping_and_colormap_selection(self):
+        self.state.set_active("view-1", "page-1")
+        card = display_entry.create_levels_card(self.parent, self.ctx)
+        self.assertEqual(card.get_selected_cmap(), "magma")
+        self.assertEqual(card.get_colormap_range(), (0.0, 1.0))
+
+        card.colormap_range_editor.cmap_low.setValue(150)
+        card.colormap_range_editor.cmap_high.setValue(850)
+        self.assertEqual(self.state.display_style("page-1")["colormap_range"], (0.15, 0.85))
+
+        self.assertTrue(card.colormap_selector.set_colormap("plasma", notify=True))
+        self.assertEqual(self.state.colormap("page-1"), "plasma")
+        self.assertEqual(card.get_selected_cmap(), "plasma")
+        # 改色带不重置色带截断。
+        self.assertEqual(self.state.display_style("page-1")["colormap_range"], (0.15, 0.85))
+        self.assertEqual(card.colormap_range_editor._cmap, "plasma")
+
+        # 反向/越界范围在状态层归一为升序并夹紧，再静默同步回控件。
+        self.state.set_colormap_range("page-1", 0.9, 0.1)
+        self.assertEqual(self.state.display_style("page-1")["colormap_range"], (0.1, 0.9))
+        self.assertEqual(card.colormap_range_editor.cmap_low.value(), 100)
+        self.assertEqual(card.colormap_range_editor.cmap_high.value(), 900)
+        self.state.set_colormap("page-1", "viridis")
+        self.assertEqual(card.get_selected_cmap(), "viridis")
+
+
+class OpacityCardTests(_WidgetCase):
+    def test_pchip_linear_step_and_interpolation_switch(self):
+        self.state.set_active("view-1", "page-1")
+        card = display_entry.create_opacity_card(self.parent, self.ctx)
+        editor = card.opacity_editor
+        points = [[0.0, 0.0], [0.25, 0.6], [0.75, 0.2], [1.0, 1.0]]
+        editor.set_points(points)
+        editor.valueChanged.emit()
+        style = self.state.display_style("page-1")
+        self.assertEqual(style["opacity"]["interpolation"], "smooth")
+        self.assertEqual(style["opacity"]["points"], points)
+        self.assertAlmostEqual(
+            float(
+                evaluate_opacity_curve(
+                    0.375,
+                    style["opacity"]["points"],
+                    interpolation="smooth",
+                    segments=style["opacity"].get("segments"),
+                )
+            ),
+            0.5375,
+            places=6,
+        )
+
+        # 用户点击插值开关：平滑 -> 直线 -> 平滑。
+        switch = editor.interpolation_selector.switch
+        committed = []
+        editor.valueCommitted.connect(lambda: committed.append("committed"))
+        switch.click()
+        self.assertEqual(self.state.display_style("page-1")["opacity"]["interpolation"], "linear")
+        self.assertAlmostEqual(card.opacity_editor.curve_alpha(0.375), 0.5, places=6)
+        self.assertTrue(committed)
+        switch.click()
+        self.assertEqual(self.state.display_style("page-1")["opacity"]["interpolation"], "smooth")
+        self.assertAlmostEqual(card.opacity_editor.curve_alpha(0.375), 0.5375, places=6)
+
+        # 阶跃：重复强度保留顺序，重复点处取最后一点。
+        step_points = [[0.0, 0.0], [0.5, 0.1], [0.5, 0.9], [1.0, 1.0]]
+        self.state.set_opacity_points("page-1", step_points, interpolation="linear")
+        self.assertEqual(editor.points(), step_points)
+        self.assertEqual(editor.interpolation(), "linear")
+        self.assertAlmostEqual(editor.curve_alpha(0.5), 0.9, places=9)
+        self.assertAlmostEqual(editor.curve_alpha(0.499999), 0.1, places=4)
+
+        # 状态更新同步到编辑器。
+        other = [[0.0, 1.0], [1.0, 0.0]]
+        self.state.set_opacity_points("page-1", other, interpolation="linear")
+        self.assertEqual(editor.points(), other)
+        self.assertAlmostEqual(editor.curve_alpha(0.25), 0.75, places=9)
+
+
+class AxisIntervalBarTests(_WidgetCase):
+    def test_endpoint_length_center_popup_and_lock(self):
+        self.state.set_active("view-1", "page-1")
+        bar = display_entry.create_axis_interval_bar(self.parent, self.ctx)
+        bar.bind_page("page-1")
+        space = AxisSpace(
+            "delay",
+            np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float64),
+            label="Delay",
+            unit="fs",
+            source="file",
+        )
+        interval = space.as_interval(low=0.0, up=30.0, locked=False)
+        bar.sync(space, interval, True)
+        previews, commits, locks = [], [], []
+        bar.interval_changed.connect(lambda: previews.append("preview"))
+        bar.interval_committed.connect(lambda: commits.append("commit"))
+        bar.lock_changed.connect(locks.append)
+
+        control = bar.interval_control
+        slider = control.range_slider
+        self.assertEqual(control.input_length.value(), 30.0)
+        self.assertTrue(slider._has_center_handle())
+
+        control.input_length.setValue(20.0)
+        control.input_length.editingFinished.emit()
+        self.assertAlmostEqual(bar.interval.low, 5.0)
+        self.assertAlmostEqual(bar.interval.up, 25.0)
+        self.assertAlmostEqual(bar.interval.length, 20.0)
+        self.assertTrue(commits)
+
+        # 中点浮框：显示物理中心，提交后保持长度整体平移。
+        slider._show_popup("center")
+        popup = slider.coordinate_popup
+        self.assertTrue(popup.isVisible())
+        self.assertAlmostEqual(popup.value_edit.value(), bar.interval.center, delta=1e-3)
+        popup.value_edit.setValue(20.0)
+        popup.value_edit.editingFinished.emit()
+        self.assertAlmostEqual(bar.interval.center, 20.0)
+        self.assertAlmostEqual(bar.interval.length, 20.0)
+        self.assertAlmostEqual(bar.interval.low, 10.0)
+        self.assertAlmostEqual(bar.interval.up, 30.0)
+        self.assertEqual(bar.interval.to_indices(space.coords), (1, 3))
+
+        # 端点浮框：提交上限，保留下限。
+        slider._show_popup("up")
+        self.assertAlmostEqual(popup.value_edit.value(), bar.interval.up, delta=1e-3)
+        popup.value_edit.setValue(26.0)
+        popup.value_edit.editingFinished.emit()
+        self.assertAlmostEqual(bar.interval.low, 10.0)
+        self.assertAlmostEqual(bar.interval.up, 26.0)
+
+        # 锁定/解锁与状态记住。
+        self.assertTrue(bar.controller.set_locked(True))
+        self.assertTrue(bar.interval.locked)
+        self.assertTrue(slider._badge_locked)
+        slider.lock_badge.click()
+        self.assertFalse(bar.interval.locked)
+        self.assertFalse(slider._badge_locked)
+        self.assertTrue(locks)
+        restored = self.state.restore_interval("page-1", "axis", space)
+        self.assertIsNotNone(restored)
+        self.assertAlmostEqual(restored.low, 10.0)
+        self.assertAlmostEqual(restored.up, 26.0)
+
+        slider.endpointPreview.emit("up", 30.0)
+        self.assertAlmostEqual(bar.interval.up, 30.0)
+        self.assertGreater(len(previews), 0)
+        popup.close()
+        bar.sync(space, interval, False)
+        self.assertIsNone(bar.interval)
+        self.assertFalse(control.isEnabled())
+
+    def test_long_interval_center_drag_updates_bounds_and_recomputes_indices(self):
+        self.state.set_active("view-1", "page-1")
+        bar = display_entry.create_axis_interval_bar(self.parent, self.ctx)
+        space = AxisSpace(
+            "delay",
+            np.array([-300.0, -80.0, 150.0, 380.0], dtype=np.float64),
+            label="时间",
+            unit="fs",
+            source="file",
+        )
+        interval = space.as_interval(low=-300.0, up=-70.0, locked=False)
+        bar.sync(space, interval, True)
+        self.assertEqual(bar.interval_control.title_label.text(), "时间延迟")
+        slider = bar.interval_control.range_slider
+        slider._show_popup("center")
+        popup = slider.coordinate_popup
+        popup.value_edit.setValue(-100.0)
+        popup.value_edit.editingFinished.emit()
+        self.assertAlmostEqual(bar.interval.center, -100.0)
+        self.assertAlmostEqual(bar.interval.length, 230.0)
+        self.assertEqual(bar.interval.to_indices(space.coords), (0, 1))
+        popup.close()
+
+
+class TimelineBarTests(_WidgetCase):
+    def test_frame_slider_and_time_interval_controls(self):
+        self.state.set_active("view-1", "page-1")
+        timeline = display_entry.create_timeline_bar(self.parent, self.ctx)
+        timeline.bind_page("page-1")
+        space = AxisSpace(
+            "delay",
+            np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float64),
+            label="时间",
+            unit="fs",
+            source="file",
+        )
+        interval = space.as_interval(low=10.0, up=10.0, locked=True)
+        timeline.sync(space, interval, True)
+        slider = timeline.slider_time
+        self.assertEqual(slider.maximum(), 3)
+        self.assertEqual(slider.value(), 1)
+        self.assertFalse(timeline.bar.timeline_group.isHidden())
+
+        frames, previews, commits = [], [], []
+        timeline.frame_changed.connect(frames.append)
+        timeline.interval_changed.connect(lambda: previews.append("p"))
+        timeline.interval_committed.connect(lambda: commits.append("c"))
+        slider.setValue(2)
+        self.assertEqual(frames, [2])
+        self.assertEqual(slider.value(), 2)
+        self.assertAlmostEqual(timeline.interval.center, 20.0)
+        self.assertAlmostEqual(timeline.interval.length, 0.0)
+        self.assertTrue(timeline.interval.locked)
+        self.assertTrue(previews)
+        restored = self.state.restore_interval("page-1", "time", space)
+        self.assertIsNotNone(restored)
+        self.assertAlmostEqual(restored.center, 20.0)
+        self.assertTrue(restored.locked)
+
+        # 解锁并输入长度，形成物理区间。
+        self.assertTrue(timeline.time_controller.set_locked(False))
+        control = timeline.bar.time_interval_control
+        control.input_length.setValue(20.0)
+        control.input_length.editingFinished.emit()
+        self.assertAlmostEqual(timeline.interval.length, 20.0)
+        self.assertAlmostEqual(timeline.interval.center, 20.0)
+        self.assertAlmostEqual(timeline.interval.low, 10.0)
+        self.assertAlmostEqual(timeline.interval.up, 30.0)
+        self.assertTrue(commits)
+
+        # 不同页面各自恢复自己的单帧。
+        timeline.bind_page("page-2")
+        other_space = AxisSpace(
+            "delay",
+            np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float64),
+            label="时间",
+            unit="fs",
+            source="file",
+        )
+        timeline.sync(
+            other_space,
+            other_space.as_interval(low=30.0, up=30.0, locked=True),
+            True,
+        )
+        self.assertEqual(slider.value(), 3)
+        timeline.sync(space, space.as_interval(low=10.0, up=10.0, locked=True), True)
+        self.assertEqual(slider.value(), 1)
+
+        timeline.sync(space, interval, False)
+        self.assertTrue(timeline.bar.timeline_group.isHidden())
+        self.assertFalse(slider.isEnabled())
+
+
+class RotationToolTests(_WidgetCase):
+    def test_preview_commit_zero_and_stale_result_protection(self):
+        self.state.set_active("view-1", "page-1")
+        widget = display_entry.create_rotation_dial(self.parent, self.ctx)
+        previews, commits = [], []
+        widget.rotation_preview.connect(previews.append)
+        widget.rotation_committed.connect(commits.append)
+
+        widget.dial.angle_changed.emit(15.0)
+        widget.dial.angle_changed.emit(30.0)
+        self.assertEqual(previews, [15.0, 30.0])
+        controller = self.state.rotation("view-1")
+        self.assertTrue(controller.previewing)
+        self.assertAlmostEqual(controller.angle, 30.0)
+        old_request = controller.issue_request()
+
+        widget.dial.drag_finished.emit(30.0)
+        self.assertEqual(commits, [30.0])
+        self.assertFalse(controller.previewing)
+        self.assertIsNotNone(widget.last_request)
+        self.assertAlmostEqual(widget.last_request.angle, 30.0)
+        self.assertAlmostEqual(controller.angle, 30.0)
+
+        # 预览后旧精确请求的结果必须被丢弃，不覆盖新角度。
+        widget.dial.angle_changed.emit(50.0)
+        self.assertFalse(self.state.accept_rotation_result("view-1", old_request, 30.0))
+        self.assertAlmostEqual(controller.applied_angle, 0.0)
+        self.assertAlmostEqual(widget.dial.angle(), 50.0)
+        self.assertAlmostEqual(controller.angle, 50.0)
+
+        widget.dial.drag_finished.emit(50.0)
+        latest = controller.issue_request()
+        self.assertTrue(self.state.accept_rotation_result("view-1", latest, 50.0))
+        self.assertAlmostEqual(controller.applied_angle, 50.0)
+        self.assertEqual(controller.applied_revision, 1)
+
+        widget.zero_button.click()
+        self.assertEqual(commits[-1], 0.0)
+        self.assertAlmostEqual(controller.angle, 0.0)
+        self.assertAlmostEqual(widget.current_angle(), 0.0)
+
+
+class DisplayControlsSlotPlacementTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = ensure_app()
+
+    def setUp(self):
+        from bandscope.builtin.shell.entry import ShellPlugin
+
+        self.kernel = make_harness_kernel()
+        self.shell_instance = self.kernel.activate(
+            ShellPlugin(), plugin_id="builtin.shell", version="2.0.0"
+        )
+        self.controls_instance = self.kernel.activate(
+            DisplayControlsPlugin(),
+            plugin_id="builtin.display_controls",
+            version="2.0.0",
+        )
+        self.shell = self.kernel.service(CORE_SHELL)
+        self.window = self.shell._ensure_window_raw()
+        self.window.resize(1280, 800)
+        self.window.show()
+        process_events(self.app)
+
+    def tearDown(self):
+        try:
+            self.controls_instance.deactivate()
+            self.shell.refresh_slots()
+            process_events(self.app)
+            self.window.close()
+            self.window.setParent(None)
+            self.window.deleteLater()
+            process_events(self.app)
+            self.kernel.shutdown()
+        finally:
+            process_events(self.app)
+
+    def test_six_anchor_contributions_render_in_expected_slots_and_zones(self):
+        side = self.window.slot_host("sidebar.right.cards")
+        bottom = self.window.slot_host("canvas.bottom_bar")
+        toolbar = self.window.slot_host("canvas.floating_toolbar")
+        side_order = [item[0] for item in side.ordered_items()]
+        for item_id in ("anchor:card.camera", "anchor:card.levels", "anchor:card.opacity"):
+            self.assertIn(item_id, side_order)
+            self.assertTrue(side.widgets_for_item(item_id), item_id)
+        self.assertLess(
+            side_order.index("anchor:card.camera"), side_order.index("anchor:card.levels")
+        )
+        self.assertLess(
+            side_order.index("anchor:card.levels"), side_order.index("anchor:card.opacity")
+        )
+        bottom_order = [item[0] for item in bottom.ordered_items()]
+        self.assertLess(
+            bottom_order.index("anchor:bottom.axis_interval"),
+            bottom_order.index("anchor:bottom.timeline"),
+        )
+        self.assertTrue(bottom.widgets_for_item("anchor:bottom.axis_interval"))
+        self.assertTrue(bottom.widgets_for_item("anchor:bottom.timeline"))
+        rotation_widgets = toolbar.widgets_for_item("anchor:tool.rotation")
+        self.assertTrue(rotation_widgets)
+        self.assertEqual(rotation_widgets[0].objectName(), "display_tool_rotation")
+        # 锚点主体填入标准锚点单元 body 区。
+        cell = side.anchor_cell("anchor:card.camera")
+        self.assertIsNotNone(cell)
+        self.assertEqual(side.widgets_for_item("anchor:card.camera")[0].parentWidget(), cell.body)
+
+    def test_visibility_predicates_follow_workspace_context(self):
+        side = self.window.slot_host("sidebar.right.cards")
+        bottom = self.window.slot_host("canvas.bottom_bar")
+        toolbar = self.window.slot_host("canvas.floating_toolbar")
+        expected = {
+            "3d": {
+                "anchor:card.camera": True,
+                "anchor:card.levels": True,
+                "anchor:card.opacity": True,
+                "anchor:bottom.axis_interval": False,
+                "anchor:bottom.timeline": True,
+                "anchor:tool.rotation": True,
+            },
+            "2d": {
+                "anchor:card.camera": False,
+                "anchor:card.levels": True,
+                "anchor:card.opacity": False,
+                "anchor:bottom.axis_interval": True,
+                "anchor:bottom.timeline": True,
+                "anchor:tool.rotation": True,
+            },
+            "empty": {
+                "anchor:card.camera": False,
+                "anchor:card.levels": False,
+                "anchor:card.opacity": False,
+                "anchor:bottom.axis_interval": False,
+                "anchor:bottom.timeline": False,
+                "anchor:tool.rotation": False,
+            },
+        }
+        hosts = {
+            "sidebar.right.cards": side,
+            "canvas.bottom_bar": bottom,
+            "canvas.floating_toolbar": toolbar,
+        }
+        for view_kind, mapping in expected.items():
+            with self.subTest(view_kind=view_kind):
+                self.shell.set_workspace_context(
+                    WorkspaceContext(view_kind=view_kind, has_source=view_kind != "empty")
+                )
+                process_events(self.app)
+                for item_id, visible in mapping.items():
+                    actual_host = (
+                        side
+                        if any(entry[0] == item_id for entry in side.ordered_items())
+                        else bottom
+                        if any(entry[0] == item_id for entry in bottom.ordered_items())
+                        else toolbar
+                    )
+                    self.assertEqual(
+                        actual_host.entry_visible(item_id),
+                        visible,
+                        f"{view_kind}:{item_id}",
+                    )
+
+    def test_deactivation_destroys_slot_widgets(self):
+        side = self.window.slot_host("sidebar.right.cards")
+        self.assertTrue(side.widgets_for_item("anchor:card.camera"))
+        self.controls_instance.deactivate()
+        self.shell.refresh_slots()
+        process_events(self.app)
+        for item_id in (
+            "anchor:card.camera",
+            "anchor:card.levels",
+            "anchor:card.opacity",
+            "anchor:bottom.axis_interval",
+            "anchor:bottom.timeline",
+            "anchor:tool.rotation",
+        ):
+            host = side if item_id.startswith("anchor:card") else (
+                self.window.slot_host("canvas.bottom_bar")
+                if item_id.startswith("anchor:bottom")
+                else self.window.slot_host("canvas.floating_toolbar")
+            )
+            self.assertEqual(host.widgets_for_item(item_id), [], item_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

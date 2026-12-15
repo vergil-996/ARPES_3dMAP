@@ -1,0 +1,67 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.local_enhancement",
+  "name": "局部增强",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:LocalEnhancementPlugin",
+  "description": "2D/3D 局部增强区域的选中、拖动、缩放、Display target 卡片与背景统计缓存；经公开 ICanvasService 叠加层与工具接口工作。",
+  "author": "BandScope",
+  "provides_services": [],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.compute",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "anchor:card.display_target",
+      "canvas.context_menu",
+      "anchor:ctx.enhancement"
+    ],
+    "page_types": [],
+    "canvas_tools": [
+      "builtin.local_enhancement:region_edit"
+    ],
+    "exporters": [],
+    "agent_tools": [
+      "builtin.local_enhancement:add_region",
+      "builtin.local_enhancement:list_regions",
+      "builtin.local_enhancement:delete_region",
+      "builtin.local_enhancement:toggle_lock"
+    ],
+    "settings_pages": [],
+    "volume_display_hooks": [],
+    "shell_regions": [],
+    "canvas_test_surfaces": []
+  },
+  "permissions": [
+    "read_data",
+    "canvas_interact",
+    "workspace_write"
+  ],
+  "selftest": {}
+}

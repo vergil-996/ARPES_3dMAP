@@ -293,7 +293,7 @@ EXPECTED_ANCHOR_IDS: Dict[str, Tuple[str, ...]] = {
 EXPECTED_EXTENSION_POINTS: Tuple[str, ...] = (
     "ui.slot", "ext.page_types", "ext.canvas_tools", "ext.exporters", "agent.tools",
     "ext.volume_display_hooks", "ext.shell_regions", "ext.settings_pages",
-    "ext.canvas_test_surfaces",
+    "ext.canvas_test_surfaces", "ext.source_transforms",
 )
 
 EXPECTED_REGIONS: Tuple[str, ...] = ("region.left.pages", "region.center.views")

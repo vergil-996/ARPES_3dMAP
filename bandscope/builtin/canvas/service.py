@@ -39,7 +39,7 @@ from bandscope.contracts.canvas import (
     RayProfile3D,
     RaySegment3D,
 )
-from bandscope.contracts.data import DataScope
+from bandscope.contracts.data import DataScope, DataSnapshot
 from bandscope.contracts.errors import ContractError, CoreServiceFatalError, ErrorCode, TaskCancelledError
 from bandscope.contracts.services import (
     CORE_DATA,
@@ -813,8 +813,45 @@ class CanvasService:
     def attached_views(self) -> Sequence[str]:
         return tuple(self._views.keys())
 
+    def refresh_view(self, view_id: str) -> None:
+        """重算并重绘指定视图的渲染模型；未知视图静默返回。"""
+        attached = self._attached(view_id)
+        if attached is None:
+            return
+        if attached.surface is None:
+            try:
+                attached.controller.on_page_updated(attached.page)
+            except Exception:
+                self._logger.exception("视图刷新转发失败（view_id=%s）", attached.view_id)
+            return
+        try:
+            self._render_builtin_model(attached)
+        except CoreServiceFatalError:
+            self.detach_view(attached.view_id, reason="render_failed")
+            raise
+        self._on_overlays_changed(attached.view_id)
+
+    def capture_view_snapshot(self, view_id: str) -> Optional[DataSnapshot]:
+        """返回该视图当前正在呈现的只读快照；未挂载或未渲染时返回 None。"""
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return None
+        snapshot = getattr(attached.surface, "_snapshot", None)
+        if isinstance(snapshot, DataSnapshot):
+            return snapshot
+        return None
+
+    def render_metadata_for(self, view_id: str) -> Optional[Mapping[str, Any]]:
+        """返回视图最近一次渲染模型的元数据（只读查询辅助）。"""
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return None
+        snapshot = getattr(attached.surface, "_snapshot", None)
+        metadata = getattr(snapshot, "metadata", None)
+        return metadata if isinstance(metadata, Mapping) else None
+
     # ---- 页面更新 / 插件生命周期整合 ----------------------------------
-    def notify_page_updated(self, page: Any) -> int:
+    def notify_page_updated(self, page: Any, *, recompute: bool = True) -> int:
         page_id = str(getattr(page, "page_id", "") or "")
         if not page_id:
             return 0
@@ -829,7 +866,7 @@ class CanvasService:
                 attached.controller.on_page_updated(page)
             except Exception:
                 self._logger.exception("页面更新转发失败（view_id=%s）", attached.view_id)
-            if attached.surface is not None:
+            if attached.surface is not None and recompute:
                 self._render_builtin_model(attached)
                 self._on_overlays_changed(attached.view_id)
             count += 1

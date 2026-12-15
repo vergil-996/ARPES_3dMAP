@@ -1,0 +1,583 @@
+# -*- coding: utf-8 -*-
+"""builtin:axis_integral / builtin:axis_integral_crop 页型提供者与轴积分计算。"""
+from __future__ import annotations
+
+import copy
+import io
+import re
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+import numpy as np
+
+from bandscope.contracts.persistence import ExportPayload
+from bandscope.core.axis_interval import AxisInterval, nearest_index
+
+from .common import (
+    AXIS_KEYS,
+    AXIS_PLANE_NAMES,
+    DEFAULT_LABELS,
+    PAGE_KIND_AXIS_INTEGRAL,
+    PAGE_KIND_AXIS_INTEGRAL_CROP,
+    PLANE_AXIS_INDEX,
+    axis_interval_params,
+    build_map_snapshot,
+    capture_source_volume,
+    crop_bounds_from_settings,
+    make_axis_spec,
+    page_params,
+    source_settings,
+)
+from .render_support import (
+    integrate_metadata,
+    replay_crop_regions,
+    rotate_volume_xy,
+    rotation_valid_mask,
+)
+
+
+def _resolve_axis_index(params: Mapping[str, Any]) -> int:
+    raw = params.get("axis_index")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            index = int(raw)
+            if index in (0, 1, 2):
+                return index
+        except (TypeError, ValueError):
+            pass
+    plane = params.get("plane")
+    if isinstance(plane, str) and plane.strip().lower() in PLANE_AXIS_INDEX:
+        return int(PLANE_AXIS_INDEX[plane.strip().lower()])
+    return 2
+
+
+def _resolve_axis_range(params: Mapping[str, Any], coords, axis_key: str):
+    values = np.asarray(coords, dtype=np.float64).reshape(-1)
+    if values.size == 0:
+        raise ValueError("轴坐标为空，无法生成切片。")
+    interval_dict = params.get("axis_interval")
+    if "low" in params and "up" in params:
+        try:
+            low = int(params["low"])
+            up = int(params["up"])
+        except (TypeError, ValueError):
+            low = up = None
+        if low is not None and up is not None:
+            low = max(0, min(values.size - 1, low))
+            up = max(0, min(values.size - 1, up))
+            if low > up:
+                low, up = up, low
+            interval = None
+            if isinstance(interval_dict, Mapping):
+                try:
+                    interval = AxisInterval.from_dict(dict(interval_dict), default_axis_key=axis_key)
+                except Exception:
+                    interval = None
+            if interval is None:
+                minimum = float(np.min(values))
+                maximum = float(np.max(values))
+                low_value = float(min(values[low], values[up]))
+                up_value = float(max(values[low], values[up]))
+                interval = AxisInterval(
+                    minimum, maximum, low=low_value, up=up_value,
+                    locked=bool(low == up), axis_key=axis_key,
+                )
+            mid = int(np.clip(nearest_index(values, interval.center), low, up))
+            return low, up, mid, bool(interval.locked), interval.as_dict(), {
+                "minimum": float(interval.minimum),
+                "maximum": float(interval.maximum),
+            }
+    if isinstance(interval_dict, Mapping):
+        try:
+            interval = AxisInterval.from_dict(dict(interval_dict), default_axis_key=axis_key)
+        except Exception:
+            interval = None
+        if interval is not None:
+            low, up = interval.to_indices(values)
+            low, up = max(0, min(values.size - 1, int(low))), max(0, min(values.size - 1, int(up)))
+            if low > up:
+                low, up = up, low
+            mid = int(np.clip(nearest_index(values, interval.center), low, up))
+            return low, up, mid, bool(interval.locked), interval.as_dict(), {
+                "minimum": float(interval.minimum),
+                "maximum": float(interval.maximum),
+            }
+    derived = axis_interval_params(values, axis_key)
+    return (
+        int(derived["low_index"]),
+        int(derived["up_index"]),
+        int(derived["mid_index"]),
+        bool(derived["locked"]),
+        dict(derived["axis_interval"]),
+        {"minimum": float(derived["minimum"]), "maximum": float(derived["maximum"])},
+    )
+
+
+def _rect_tuple(raw, shape) -> Optional[Tuple[int, int, int, int]]:
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        x_low = int(raw.get("x_low", 0))
+        x_up = int(raw.get("x_up", int(shape[0]) - 1))
+        y_low = int(raw.get("y_low", 0))
+        y_up = int(raw.get("y_up", int(shape[1]) - 1))
+    except (TypeError, ValueError):
+        return None
+    x_low, x_up = sorted((x_low, x_up))
+    y_low, y_up = sorted((y_low, y_up))
+    x_low = max(0, min(int(shape[0]) - 1, x_low))
+    x_up = max(0, min(int(shape[0]) - 1, x_up))
+    y_low = max(0, min(int(shape[1]) - 1, y_low))
+    y_up = max(0, min(int(shape[1]) - 1, y_up))
+    if x_low > x_up or y_low > y_up:
+        return None
+    return x_low, x_up, y_low, y_up
+
+
+def compute_axis_slice_model(page, data, *, crop_page: bool = False, cancel: Any = None, workspace: Any = None):
+    """计算轴积分结果快照与摘要；供提供者、导出与测试共用。"""
+    params = page_params(page)
+    axis_index = _resolve_axis_index(params)
+    settings = source_settings(params)
+    frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
+    source_page_id = params.get("source_page_id") or frozen.get("source_page_id")
+    info = capture_source_volume(data, page, settings, source_page_id=source_page_id)
+    volume = np.asarray(info["volume"])
+    coords = {role: np.array(info["coords"][role], dtype=np.float64, copy=True) for role in ("X", "Y", "E")}
+    base_specs = info["axis_specs"]
+    rotation_raw = params.get("rotation_deg")
+    if rotation_raw is None:
+        rotation_raw = frozen.get("rotation_deg", 0.0)
+    try:
+        rotation_effective = float(rotation_raw or 0.0)
+    except (TypeError, ValueError):
+        rotation_effective = 0.0
+    if abs(rotation_effective) >= 1e-6 and volume.ndim == 3:
+        volume = np.ascontiguousarray(rotate_volume_xy(volume, rotation_effective))
+    else:
+        rotation_effective = 0.0
+
+    def _view_of(region: Any) -> str:
+        if isinstance(region, Mapping):
+            return str(region.get("view") or "")
+        return str(getattr(region, "view", "") or "")
+
+    frozen_regions = list(frozen.get("crop_regions") or [])
+    page_regions = list(params.get("crop_regions") or [])
+    regions_3d = [r for r in frozen_regions if _view_of(r) == "3d"] + [
+        r for r in page_regions if _view_of(r) == "3d"
+    ]
+    regions_2d = [r for r in frozen_regions if _view_of(r) != "3d"] + [
+        r for r in page_regions if _view_of(r) != "3d"
+    ]
+
+    source_bounds = (
+        0, int(volume.shape[0]) - 1,
+        0, int(volume.shape[1]) - 1,
+        0, int(volume.shape[2]) - 1,
+    ) if volume.ndim == 3 else (0, 0, 0, 0, 0, 0)
+    if regions_3d:
+        rotation_3d = rotation_effective
+        ctx_3d = {
+            "view": "3d",
+            "data": volume,
+            "coords": {role: coords[role].copy() for role in ("X", "Y", "E")},
+            "full_shape": tuple(int(size) for size in volume.shape[:3]),
+            "data_bounds": tuple(int(v) for v in source_bounds),
+            "rotation_angle": rotation_3d,
+            "crop_empty": not bool(np.any(np.isfinite(volume))) if volume.size else True,
+        }
+        if abs(rotation_3d) >= 1e-6:
+            ctx_3d["spatial_valid_mask"] = np.broadcast_to(
+                rotation_valid_mask(volume.shape, rotation_3d), volume.shape
+            ).copy()
+            ctx_3d["crop_empty"] = not bool(
+                np.any(np.isfinite(volume) & ctx_3d["spatial_valid_mask"])
+            ) if volume.size else True
+        replayed = replay_crop_regions(ctx_3d, regions_3d, rotation_angle=rotation_3d)
+        if replayed.get("crop_empty"):
+            raise ValueError("裁剪范围内没有有效数据。")
+        if str(replayed.get("view")) == "3d":
+            volume = np.asarray(replayed["data"])
+            bounds = replayed.get("data_bounds") or source_bounds
+            source_bounds = tuple(int(v) for v in bounds)
+        else:
+            info2d = dict(replayed.get("slice_info") or {})
+            collapsed_axis = int(info2d.get("axis", 2))
+            data2d = np.asarray(replayed["data"])
+            volume = np.expand_dims(data2d, axis=collapsed_axis)
+            plot_axes = dict(replayed.get("plot_axes") or {})
+            rect = dict(replayed.get("plot_logical_bounds") or {})
+            bounds_list = []
+            for role_index, role in enumerate(("X", "Y", "E")):
+                if role_index == collapsed_axis:
+                    index = int(info2d.get("index", 0))
+                    bounds_list.extend((index, index))
+                else:
+                    prefix = "x" if role == plot_axes.get("x_key") else "y"
+                    bounds_list.extend((int(rect.get(prefix + "_low", 0)), int(rect.get(prefix + "_up", 0))))
+            source_bounds = tuple(int(v) for v in bounds_list)
+        effective_coords = {
+            role: np.array(
+                coords[role][source_bounds[2 * i] : source_bounds[2 * i + 1] + 1],
+                dtype=np.float64,
+                copy=True,
+            )
+            for i, role in enumerate(("X", "Y", "E"))
+        }
+    else:
+        crop = crop_bounds_from_settings(settings, volume.shape)
+        if crop is not None:
+            (x0, x1), (y0, y1), (e0, e1) = crop
+            volume = volume[x0:x1 + 1, y0:y1 + 1, e0:e1 + 1]
+            coords["X"] = coords["X"][x0:x1 + 1]
+            coords["Y"] = coords["Y"][y0:y1 + 1]
+            coords["E"] = coords["E"][e0:e1 + 1]
+        source_bounds = (
+            0, int(volume.shape[0]) - 1,
+            0, int(volume.shape[1]) - 1,
+            0, int(volume.shape[2]) - 1,
+        ) if volume.ndim == 3 else (0, 0, 0, 0, 0, 0)
+        effective_coords = {role: coords[role].copy() for role in ("X", "Y", "E")}
+
+    axis_key = AXIS_KEYS[axis_index]
+    low_full, up_full, mid_full, locked, interval_dict, axis_domain = _resolve_axis_range(
+        params, coords[axis_key], axis_key
+    )
+    offset = int(source_bounds[2 * axis_index])
+    local_dim = int(volume.shape[axis_index]) if volume.ndim == 3 else 1
+    low = max(0, min(local_dim - 1, int(low_full) - offset))
+    up = max(0, min(local_dim - 1, int(up_full) - offset))
+    if low > up:
+        low, up = up, low
+    local_axis_coords = np.asarray(coords[axis_key], dtype=np.float64).reshape(-1)[offset: offset + local_dim]
+    mid = int(np.clip(int(mid_full) - offset, low, up))
+    try:
+        centre_interval = AxisInterval.from_dict(dict(interval_dict), default_axis_key=axis_key)
+        if centre_interval is not None and local_axis_coords.size:
+            mid = int(np.clip(nearest_index(local_axis_coords, centre_interval.center), low, up))
+    except Exception:
+        pass
+    if cancel is not None:
+        try:
+            cancel.raise_if_cancelled()
+        except Exception:
+            raise
+    slicer = [slice(None)] * 3
+    slicer[axis_index] = slice(low, up + 1)
+    result = np.sum(volume[tuple(slicer)], axis=axis_index, dtype=np.float32)
+    remaining = [AXIS_KEYS[i] for i in range(3) if i != axis_index]
+    result_coords = {role: np.array(effective_coords[role], dtype=np.float64, copy=True) for role in remaining}
+    rect = _rect_tuple(params.get("crop_rect"), result.shape)
+    if rect is None and crop_page:
+        rect = _rect_tuple(params.get("crop_base_rect"), result.shape)
+    if rect is not None:
+        x_low, x_up, y_low, y_up = rect
+        result = result[x_low:x_up + 1, y_low:y_up + 1]
+        result_coords[remaining[0]] = result_coords[remaining[0]][x_low:x_up + 1]
+        result_coords[remaining[1]] = result_coords[remaining[1]][y_low:y_up + 1]
+    e_flipped = bool(params.get("e_flipped", False))
+    rotation_deg = float(rotation_effective)
+    z_rotated = bool(params.get("z_rotated", False))
+
+    context_coords: Dict[str, np.ndarray] = {}
+    for role_index, role in enumerate(("X", "Y", "E")):
+        if role in result_coords:
+            context_coords[role] = np.array(result_coords[role], dtype=np.float64, copy=True)
+        else:
+            context_coords[role] = np.array(effective_coords[role], dtype=np.float64, copy=True)
+    full_shape_ctx = tuple(int(context_coords[role].size) for role in ("X", "Y", "E"))
+    plot_bounds = {
+        "x_low": 0,
+        "x_up": max(int(result_coords[remaining[0]].size) - 1, 0),
+        "y_low": 0,
+        "y_up": max(int(result_coords[remaining[1]].size) - 1, 0),
+    }
+    context_2d: Dict[str, Any] = {
+        "view": "2d",
+        "data": result,
+        "coords": context_coords,
+        "full_shape": full_shape_ctx,
+        "plot_axes": {
+            "x_key": remaining[0],
+            "y_key": remaining[1],
+            "x_label": DEFAULT_LABELS.get(remaining[0], remaining[0]),
+            "y_label": DEFAULT_LABELS.get(remaining[1], remaining[1]),
+        },
+        "plot_logical_bounds": plot_bounds,
+        "slice_info": {
+            "axis": int(axis_index),
+            "index": int(mid),
+            "mode": "integral",
+            "range": (int(low), int(up)),
+        },
+        "rotation_angle": rotation_deg,
+        "e_flip": e_flipped,
+        "crop_empty": not bool(np.any(np.isfinite(result))) if result.size else True,
+    }
+    context_2d["data_bounds"] = (
+        0, max(full_shape_ctx[0] - 1, 0),
+        0, max(full_shape_ctx[1] - 1, 0),
+        0, max(full_shape_ctx[2] - 1, 0),
+    )
+    if regions_2d:
+        replayed_2d = replay_crop_regions(context_2d, regions_2d, rotation_angle=rotation_deg)
+        if replayed_2d.get("crop_empty"):
+            raise ValueError("裁剪范围内没有有效数据。")
+        result = np.asarray(replayed_2d["data"])
+        context_2d = replayed_2d
+        bounds_2d = dict(replayed_2d.get("plot_logical_bounds") or plot_bounds)
+        x_key = str((replayed_2d.get("plot_axes") or context_2d["plot_axes"]).get("x_key", remaining[0]))
+        y_key = str((replayed_2d.get("plot_axes") or context_2d["plot_axes"]).get("y_key", remaining[1]))
+        x_lo = int(bounds_2d.get("x_low", 0))
+        x_hi = int(bounds_2d.get("x_up", context_coords[x_key].size - 1))
+        y_lo = int(bounds_2d.get("y_low", 0))
+        y_hi = int(bounds_2d.get("y_up", context_coords[y_key].size - 1))
+        result_coords = {
+            x_key: np.array(context_coords[x_key][x_lo: x_hi + 1], dtype=np.float64, copy=True),
+            y_key: np.array(context_coords[y_key][y_lo: y_hi + 1], dtype=np.float64, copy=True),
+        }
+        remaining = [x_key, y_key]
+        # 2D 裁剪后的渲染上下文使用当前显示域的紧凑坐标与逻辑边界，与交互工具快照一致。
+        normalized_coords = dict(context_2d.get("coords") or context_coords)
+        normalized_coords[x_key] = result_coords[x_key].copy()
+        normalized_coords[y_key] = result_coords[y_key].copy()
+        size_x = max(int(result_coords[x_key].size), 1)
+        size_y = max(int(result_coords[y_key].size), 1)
+        context_2d = dict(
+            context_2d,
+            data=result,
+            coords=normalized_coords,
+            plot_axes={
+                "x_key": x_key,
+                "y_key": y_key,
+                "x_label": DEFAULT_LABELS.get(x_key, x_key),
+                "y_label": DEFAULT_LABELS.get(y_key, y_key),
+            },
+            plot_logical_bounds={"x_low": 0, "x_up": size_x - 1, "y_low": 0, "y_up": size_y - 1},
+            full_shape=(size_x, size_y, 1),
+            data_bounds=(0, size_x - 1, 0, size_y - 1, 0, 0),
+            rotation_angle=rotation_deg,
+            crop_empty=not bool(np.any(np.isfinite(result))) if result.size else True,
+        )
+
+    def _spec(role):
+        base = base_specs.get(role)
+        values = result_coords.get(role, context_coords.get(role, np.zeros(0, dtype=np.float64)))
+        label = getattr(base, "label", None) if base is not None else None
+        unit = getattr(base, "unit", None) if base is not None else None
+        return make_axis_spec(
+            role,
+            values,
+            label=label or DEFAULT_LABELS.get(role, role),
+            unit=unit,
+            flipped=bool(role == "E" and e_flipped),
+        )
+
+    x_axis = _spec(remaining[0])
+    y_axis = _spec(remaining[1])
+    base_metadata = {
+        "integration": "axis_sum",
+        "plane": AXIS_PLANE_NAMES[axis_index].lower(),
+        "axis_index": int(axis_index),
+        "low": int(low),
+        "up": int(up),
+        "mid": int(mid),
+        "aggregation": info["aggregation"],
+        "frame_index": info["frame_index"],
+        "time_range": list(info["time_range"]) if info["time_range"] is not None else None,
+        "crop_regions_applied": len(regions_3d) + len(regions_2d),
+    }
+    snapshot_probe = build_map_snapshot(
+        result, x_axis, y_axis,
+        source_id=info["source_id"], data_generation=info["data_generation"],
+        page_id=getattr(page, "page_id", None),
+        rotation_deg=rotation_deg, e_flipped=e_flipped, z_rotated=z_rotated,
+        metadata=base_metadata,
+    )
+    metadata = integrate_metadata(
+        params, snapshot_probe.array.shape, context=context_2d, base=base_metadata
+    )
+    snapshot = build_map_snapshot(
+        result,
+        x_axis,
+        y_axis,
+        source_id=info["source_id"],
+        data_generation=info["data_generation"],
+        page_id=getattr(page, "page_id", None),
+        rotation_deg=rotation_deg,
+        e_flipped=e_flipped,
+        z_rotated=z_rotated,
+        metadata=metadata,
+    )
+    # 规范化参数经公开工作区契约写回，绝不就地改写 PageRecord.provenance 的活字典。
+    normalized_updates: Dict[str, Any] = {
+        "axis_index": int(axis_index),
+        "plane": AXIS_PLANE_NAMES[axis_index].lower(),
+        "axis_name": ["X轴", "Y轴", "Z轴"][axis_index],
+        "low": int(low),
+        "up": int(up),
+        "mid": int(mid),
+        "locked": bool(locked),
+    }
+    if "axis_interval" not in params:
+        normalized_updates["axis_interval"] = dict(interval_dict)
+    if "axis_domain" not in params:
+        normalized_updates["axis_domain"] = dict(axis_domain)
+    if rect is not None and "crop_rect" not in params:
+        normalized_updates["crop_rect"] = {
+            "x_low": rect[0],
+            "x_up": rect[1],
+            "y_low": rect[2],
+            "y_up": rect[3],
+        }
+    changed_updates = {
+        key: value for key, value in normalized_updates.items() if params.get(key) != value
+    }
+    if changed_updates and workspace is not None:
+        updater = getattr(workspace, "update_page_params", None)
+        if callable(updater):
+            page_id = str(getattr(page, "page_id", "") or "")
+            if page_id:
+                try:
+                    updater(page_id, changed_updates, recompute=False)
+                except Exception:
+                    pass
+    summary = {
+        "axis_index": int(axis_index),
+        "low": int(low),
+        "up": int(up),
+        "mid": int(mid),
+        "locked": bool(locked),
+        "result": result,
+        "x_values": x_axis.values,
+        "y_values": y_axis.values,
+        "remaining_roles": tuple(remaining),
+        "source_info": info,
+        "crop_rect": rect,
+    }
+    return snapshot, summary
+
+
+class _SurfaceCompanionController:
+    """内置 2D 渲染面的伴随页控制器（无自建控件，只满足 PageViewController 协议）。"""
+
+    def __init__(self, view_id: str, page: Any) -> None:
+        self.view_id = str(view_id)
+        self.page = page
+        self.disposed = 0
+
+    def widget(self):
+        return None
+
+    def export_view_state(self):
+        return {"schema_version": 1}
+
+    def restore_view_state(self, state) -> None:
+        return None
+
+    def dispose(self) -> None:
+        self.disposed += 1
+
+
+def _safe_filename(title: str) -> str:
+    name = re.sub(r"[\\/:*?\"<>|]+", "_", str(title or "").strip()) or "slice"
+    return name[:80]
+
+
+class _AxisIntegralBase:
+    """轴积分页型公共实现；子类声明具体 page_kind 与裁剪行为。"""
+
+    page_kind = PAGE_KIND_AXIS_INTEGRAL
+    display_name = "轴积分切片"
+    requires_source = True
+    can_duplicate = True
+    surface_kind = "2d"
+    export_formats = ("npz",)
+    owner_plugin_id = "builtin.slicing"
+    crop_page = False
+
+    def __init__(self, workspace: Any = None) -> None:
+        self.compute_calls = []
+        self.summaries: Dict[str, Any] = {}
+        self._workspace = workspace
+
+    def _workspace_service(self) -> Any:
+        workspace = self._workspace
+        if callable(workspace):
+            try:
+                workspace = workspace()
+            except Exception:
+                workspace = None
+        return workspace
+
+    def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
+        params = copy.deepcopy(dict(init_args.get("params") or {}))
+        plane = params.get("plane")
+        if "axis_index" not in params and isinstance(plane, str) and plane.strip().lower() in PLANE_AXIS_INDEX:
+            params["axis_index"] = int(PLANE_AXIS_INDEX[plane.strip().lower()])
+        if "axis_index" not in params:
+            params["axis_index"] = 2
+        params["axis_index"] = _resolve_axis_index(params)
+        params.setdefault("plane", AXIS_PLANE_NAMES[params["axis_index"]].lower())
+        if "source_page_id" not in params and init_args.get("parent_page_id"):
+            params["source_page_id"] = str(init_args.get("parent_page_id"))
+        if not isinstance(params.get("source_3d"), dict) and "source_page_id" in params:
+            params["source_3d"] = {"source_page_id": str(params["source_page_id"])}
+        return params
+
+    def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
+        self.compute_calls.append(str(getattr(page, "page_id", "")))
+        snapshot, summary = compute_axis_slice_model(
+            page, data, crop_page=self.crop_page, cancel=cancel, workspace=self._workspace_service()
+        )
+        self.summaries[str(getattr(page, "page_id", ""))] = summary
+        return snapshot
+
+    def create_view_controller(self, view_id: str, page: Any, parent_widget: Any, ctx: Any):
+        return _SurfaceCompanionController(view_id, page)
+
+    def serialize_page(self, page: Any) -> Dict[str, Any]:
+        return copy.deepcopy(page_params(page))
+
+    def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
+        return copy.deepcopy(dict(payload or {}))
+
+    def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
+        if str(format_id) != "npz":
+            raise ValueError(f"不支持的导出格式：{format_id!r}")
+        snapshot, summary = compute_axis_slice_model(
+            page, data, crop_page=self.crop_page, workspace=self._workspace_service()
+        )
+        buffer = io.BytesIO()
+        np.savez(
+            buffer,
+            intensity=np.asarray(snapshot.array),
+            x=np.asarray(snapshot.axes[0].values),
+            y=np.asarray(snapshot.axes[1].values),
+            x_label=np.asarray([snapshot.axes[0].label]),
+            x_unit=np.asarray([snapshot.axes[0].unit]),
+            y_label=np.asarray([snapshot.axes[1].label]),
+            y_unit=np.asarray([snapshot.axes[1].unit]),
+            axis_index=np.asarray([summary["axis_index"]], dtype=np.int64),
+            low=np.asarray([summary["low"]], dtype=np.int64),
+            up=np.asarray([summary["up"]], dtype=np.int64),
+        )
+        title = _safe_filename(getattr(page, "title", "") or self.display_name)
+        return ExportPayload(
+            format_id="npz",
+            suggested_filename=f"{title}.npz",
+            mime_type="application/octet-stream",
+            data=buffer.getvalue(),
+        )
+
+
+class AxisIntegralProvider(_AxisIntegralBase):
+    page_kind = PAGE_KIND_AXIS_INTEGRAL
+    display_name = "轴积分切片"
+    crop_page = False
+
+
+class AxisIntegralCropProvider(_AxisIntegralBase):
+    page_kind = PAGE_KIND_AXIS_INTEGRAL_CROP
+    display_name = "轴积分裁剪切片"
+    crop_page = True

@@ -1,0 +1,59 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.crop_selection",
+  "name": "裁剪与框选",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:CropSelectionPlugin",
+  "description": "通过公开 ICanvasService 工具与叠加层契约提供 2D/3D 单盒裁剪/置空工具与多选区框选工具，复用共享裁剪模型与按页选区纯库。",
+  "author": "BandScope",
+  "provides_services": [],
+  "consumes_services": [
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "canvas.floating_toolbar",
+      "canvas.context_menu"
+    ],
+    "page_types": [],
+    "canvas_tools": [
+      "builtin.crop_selection:crop",
+      "builtin.crop_selection:selection"
+    ],
+    "exporters": [],
+    "agent_tools": [
+      "builtin.crop_selection:apply_crop",
+      "builtin.crop_selection:apply_erase",
+      "builtin.crop_selection:list_selections",
+      "builtin.crop_selection:add_selection"
+    ],
+    "settings_pages": []
+  },
+  "permissions": [
+    "read_data",
+    "workspace_write",
+    "canvas_interact"
+  ],
+  "selftest": {}
+}

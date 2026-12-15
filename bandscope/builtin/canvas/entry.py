@@ -95,8 +95,9 @@ class CanvasPlugin(BandScopePlugin):
                     page = None
         if page is None:
             return
+        recompute = payload.get("recompute", True)
         try:
-            service.notify_page_updated(page)
+            service.notify_page_updated(page, recompute=bool(recompute))
         except Exception:  # noqa: BLE001 - 页面更新失败不得打断事件分发
             logger = self._ctx.logger if self._ctx is not None else None
             if logger is not None:

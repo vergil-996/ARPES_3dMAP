@@ -49,6 +49,8 @@ ICANVAS_METHODS = (
     "detach_view",
     "set_view_focused",
     "attached_views",
+    "capture_view_snapshot",
+    "refresh_view",
     "health_check",
 )
 
@@ -354,6 +356,58 @@ class BuiltinSurfaceAttachmentTests(unittest.TestCase):
         self.kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
         self.canvas = self.kernel.service(CORE_CANVAS)
         self.addCleanup(self.kernel.shutdown)
+
+    def test_refresh_view_recomputes_and_unknown_view_is_silent(self):
+        provider = FakePageProvider(
+            "probe:map2d",
+            surface_kind="2d",
+            model_factory=lambda page: make_map_snapshot(),
+        )
+        self.kernel.activate(
+            ContribPlugin(page_types=[provider]), plugin_id="probe.refresh"
+        )
+        self.canvas.attach_view(
+            "vr", make_page("pr", "probe:map2d", "probe.refresh"), None
+        )
+        before = len(provider.compute_calls)
+        self.canvas.refresh_view("missing-view")
+        self.assertEqual(len(provider.compute_calls), before)
+        self.canvas.refresh_view("vr")
+        self.assertEqual(len(provider.compute_calls), before + 1)
+        self.canvas.shutdown()
+        self.canvas.refresh_view("vr")
+
+    def test_2d_surface_consumes_display_metadata_and_enhancement(self):
+        base = make_map_snapshot()
+        shape = tuple(np.asarray(base.array).shape)
+        fields = {
+            "active": True,
+            "color": np.full(shape, 0.5, dtype=np.float64),
+            "alpha": np.full(shape, 0.75, dtype=np.float64),
+        }
+        model = replace(
+            base,
+            metadata={
+                "colormap": "viridis",
+                "display_style": {"levels": (0.0, 50.0, 100.0)},
+                "enhancement": fields,
+            },
+        )
+        provider = FakePageProvider("probe:map2d", surface_kind="2d", model=model)
+        self.kernel.activate(
+            ContribPlugin(page_types=[provider]), plugin_id="probe.displaymeta"
+        )
+        self.canvas.attach_view(
+            "vm", make_page("pm", "probe:map2d", "probe.displaymeta"), None
+        )
+        surface = self.canvas._views["vm"].controller.surface
+        record = surface._map_record
+        self.assertEqual(record["cmap"], "viridis")
+        self.assertEqual(record["display_style"]["levels"], (0.0, 50.0, 100.0))
+        self.assertIsNotNone(record["rgba"])
+        self.assertEqual(tuple(record["rgba"].shape), (shape[0], shape[1], 4))
+        self.assertEqual(tuple(record["enhancement"]["alpha"].shape), shape)
+        self.assertTrue(surface._snapshot.metadata["enhancement"]["active"])
 
     def test_builtin_1d_2d_3d_surfaces_companion_and_isolation(self):
         from bandscope.builtin.canvas.surfaces import BuiltinSurface2D, BuiltinSurface3D
