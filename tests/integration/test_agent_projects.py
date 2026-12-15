@@ -5,12 +5,15 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -24,6 +27,7 @@ from bandscope.agent import tools as agent_tools
 from bandscope.agent import sandbox
 from bandscope.agent.tools import AUTHORING_TOOLS, PLUGIN_ACTION_TOOLS
 from bandscope.app import agent_projects
+from bandscope.app.agent_jobs import CancelToken, JobRunner
 from bandscope.app.agent_projects import ProjectHost
 from bandscope.app_metadata import APP_VERSION
 from bandscope.extensions import api_reference
@@ -576,6 +580,61 @@ class CheckAndLoadPreconditionTests(HostBase):
         self.assert_no_abs_path(failed)
 
 
+def wait_until(predicate, timeout=5.0, interval=0.005):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+class BlockingProjectRunner:
+    """等待用例可被取消探测打断，并记录是否终止与关闭。"""
+
+    def __init__(self):
+        self.calls = []
+        self.closed = False
+        self.waiting = threading.Event()
+        self.terminated = False
+        self.seconds = 20.0
+        self._root = Path(tempfile.mkdtemp(prefix="blocking-project-runner-"))
+
+    @contextmanager
+    def workdir(self):
+        work = Path(tempfile.mkdtemp(prefix="work-", dir=self._root))
+        try:
+            yield work
+        finally:
+            shutil.rmtree(str(work), ignore_errors=True)
+
+    def start(self, work, seconds):
+        self.calls.append({"work": Path(work), "seconds": float(seconds)})
+        self.seconds = float(seconds)
+        return len(self.calls) - 1
+
+    def wait(self, handle, cancelled=None):
+        self.waiting.set()
+        deadline = time.monotonic() + max(0.001, self.seconds)
+        while time.monotonic() < deadline:
+            flag = getattr(cancelled, "cancelled", None)
+            if flag is not None:
+                value = flag() if callable(flag) else flag
+            elif callable(cancelled):
+                value = cancelled()
+            else:
+                value = False
+            if value:
+                self.terminated = True
+                return {"state": "terminated", "exit_code": 50}
+            time.sleep(0.005)
+        return {"state": "terminated", "exit_code": 50}
+
+    def close(self):
+        self.closed = True
+        shutil.rmtree(str(self._root), ignore_errors=True)
+
+
 class SyntheticTestTests(HostBase):
     def _patched(self, handler=None, *, isolation=None):
         runners = []
@@ -729,6 +788,84 @@ class SyntheticTestTests(HostBase):
         self.assertEqual(card["test"]["state"], "not_run")
         self.assertIn("未运行", card["test"]["detail"])
         self.assertIn("verification_missing", card["test"]["detail"])
+
+    def test_background_selftest_matches_sync_and_reports_progress(self):
+        self.make_project("bg_selftest", files=selftest_files())
+        patches, runners = self._patched()
+        with patches[0], patches[1]:
+            sync = self.call("test_project", {"project_id": "bg_selftest", "request_id": "sync1"})
+            early, plan = self.host.prepare_test_project({"project_id": "bg_selftest"})
+            self.assertIsNone(early)
+            self.assertIsNotNone(plan)
+            runner = JobRunner()
+            handle = runner.submit(
+                lambda token, progress: self.host.run_test_project_cases(
+                    plan, cancel_token=token, progress=progress),
+                kind="selftest",
+                session_id="session-a",
+                task_id="task-a",
+                batch_id="batch-a",
+            )
+            delivered = []
+
+            def drain_once():
+                delivered.extend(runner.drain())
+                return bool(delivered)
+
+            self.assertTrue(wait_until(drain_once))
+            self.assertEqual(delivered, [handle])
+            outcome = handle.result
+            self.assertFalse(outcome["cancelled"])
+            background = self.host.finish_test_project(plan, outcome)
+        self.assertEqual(handle.progress, 1.0)
+        self.assertIn("已完成", handle.message)
+        expected = {key: value for key, value in sync.items() if key != "request_id"}
+        actual = {key: value for key, value in background.items() if key != "request_id"}
+        self.assertEqual(actual, expected)
+        self.assertTrue(background["passed"])
+        self.assertEqual(len(runners), 2)
+        self.assertTrue(all(item.closed for item in runners))
+
+    def test_background_selftest_cancel_interrupts_wait_and_closes_runner(self):
+        self.make_project("cancel_demo", files=selftest_files())
+        built = []
+
+        def factory():
+            runner = BlockingProjectRunner()
+            built.append(runner)
+            return runner
+
+        patches, _runners = self._patched()
+        token = CancelToken()
+        with patches[0], patch.object(agent_projects, "_default_test_runner", side_effect=factory):
+            receipt, plan = self.host.prepare_test_project({"project_id": "cancel_demo"})
+            self.assertIsNone(receipt)
+            outcome = {}
+
+            def work():
+                outcome["value"] = self.host.run_test_project_cases(plan, cancel_token=token)
+
+            thread = threading.Thread(target=work, daemon=True)
+            started = time.monotonic()
+            thread.start()
+            self.assertTrue(wait_until(lambda: bool(built)))
+            self.assertTrue(built[0].waiting.wait(3.0))
+            token.cancel()
+            thread.join(2.0)
+            elapsed = time.monotonic() - started
+        self.assertFalse(thread.is_alive())
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(built[0].terminated)
+        self.assertTrue(built[0].closed)
+        result = outcome["value"]
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["samples"][0]["error_code"], "cancelled")
+        final = self.host.finish_test_project(plan, result)
+        self.assertFalse(final["ok"])
+        self.assertEqual(final["error_code"], "cancelled")
+        self.assertEqual(final["state"], "cancelled")
+        self.assertEqual(final["project_id"], "cancel_demo")
+        self.assertEqual(self.host.card_data("cancel_demo")["test"]["state"], "not_run")
 
     def test_invalid_selftest_declaration_is_reported(self):
         self.make_project("bad_selftest", files={"tests/selftest.json": "{not json"})
@@ -1500,6 +1637,43 @@ class RestrictedSyntheticTestTests(HostBase):
         self.assertEqual(receipt["status"], "passed")
         self.assertEqual(receipt["samples"][0]["ok"], True)
         self.assertEqual(receipt["digest"], self.store.digest("restricted_demo"))
+
+    @unittest.skipUnless(sandbox.available(), "the restricted process launcher needs Windows")
+    def test_real_restricted_selftest_cancel_terminates_wait(self):
+        files = selftest_files(entry="def run(inputs, params):\n    while True:\n        pass\n")
+        declaration = json.loads(files["tests/selftest.json"])
+        declaration["timeout"] = 30
+        files["tests/selftest.json"] = json.dumps(declaration)
+        self.make_project("cancel_restricted", files=files)
+        verdict = valid_verdict(self.base / "verdict.json")
+        token = CancelToken()
+        with verdict_environment(verdict):
+            early, plan = self.host.prepare_test_project({"project_id": "cancel_restricted"})
+            if early is not None and early.get("error_code") == "isolation_unavailable":
+                self.skipTest("restricted process unavailable: " + str(early.get("reason", "")))
+            self.assertIsNone(early)
+            outcome = {}
+
+            def work():
+                outcome["value"] = self.host.run_test_project_cases(plan, cancel_token=token)
+
+            thread = threading.Thread(target=work, daemon=True)
+            begin = time.monotonic()
+            thread.start()
+            time.sleep(1.0)
+            token.cancel()
+            thread.join(8.0)
+            elapsed = time.monotonic() - begin
+            alive = thread.is_alive()
+        if alive:
+            thread.join(2.0)
+        self.assertFalse(alive)
+        self.assertLess(elapsed, 10.0)
+        result = outcome["value"]
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["samples"][0]["error_code"], "cancelled")
+        receipt = self.host.finish_test_project(plan, result)
+        self.assertEqual(receipt["error_code"], "cancelled")
 
 
 if __name__ == "__main__":

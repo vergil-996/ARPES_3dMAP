@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -38,6 +39,7 @@ import shutil
 import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -117,6 +119,31 @@ MAX_DIFF_CHARS = 6000
 MAX_FILE_DIFF_CHARS = 2500
 MAX_ERRORS = 8
 MAX_SOURCE_CHARS = 200_000
+
+#: 制作模式下随 query_plugin_api 返回给模型的离线接口提示与范例（不读磁盘）。
+AUTHORING_API_GUIDE = (
+    "接口 7（PluginHostV7）：在 plugin.json 声明 api_version: 7 且 capabilities 包含 "
+    "host_axis_slices 后，可在 create_panel(host) 返回的面板里放按钮请求宿主操作 "
+    "host.create_axis_slices(page_id=None, *, planes=(\"xy\", \"xz\", \"yz\"), show=True, trial=False)。"
+    "它只接受当前活动数据源里当前显示的三维主页（否则 not_current_page / inactive_source / "
+    "not_3d_page）；一次冻结来源生成三张切片；试用不建页、不写文件；回执含 ok、status、code、"
+    "message、registered、slices、completed_planes、failed_planes 等字段。范例：\n"
+    "from PyQt5.QtWidgets import QPushButton, QVBoxLayout, QWidget\n"
+    "from bandscope.extensions.api import Plugin as BasePlugin, PluginHostV7\n\n"
+    "class Plugin(BasePlugin):\n"
+    "    def create_panel(self, host: PluginHostV7):\n"
+    "        self.host = host\n"
+    "        self.panel = QWidget()\n"
+    "        layout = QVBoxLayout(self.panel)\n"
+    "        button = QPushButton(\"生成 XY / XZ / YZ 切片\")\n"
+    "        button.clicked.connect(lambda: self.host.create_axis_slices())\n"
+    "        layout.addWidget(button)\n"
+    "        return self.panel\n\n"
+    "    def release(self):\n"
+    "        self.panel = None\n"
+    "完整说明查询 query_plugin_api 的 section=\"axis_slices_v7\"；"
+    "助手能直接操作、插件可请求与当前不支持的对照见 docs/development/plugin-capability-inventory.md。"
+)
 
 _FIELD_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _CASE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -199,6 +226,33 @@ def _json_safe(value):
     return _scrub(str(value), limit=200)
 
 
+def _cancel_requested(cancelled) -> bool:
+    """Accept None, callable, CancelToken (.cancelled) or threading.Event."""
+    if cancelled is None:
+        return False
+    try:
+        flag = getattr(cancelled, "cancelled", None)
+        if flag is not None:
+            return bool(flag() if callable(flag) else flag)
+        is_set = getattr(cancelled, "is_set", None)
+        if callable(is_set):
+            return bool(is_set())
+        if callable(cancelled):
+            return bool(cancelled())
+    except Exception:
+        return True
+    return False
+
+
+def _report_progress(progress, fraction, message) -> None:
+    if progress is None:
+        return
+    try:
+        progress(float(fraction), str(message))
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # 受限期合成自测子进程
 # ---------------------------------------------------------------------------
@@ -274,6 +328,7 @@ class _ProjectTestRunner:
         self._sandbox = None
         self._sandbox_module = None
         self._seconds = float(timeout)
+        self._aborted = False
 
     def _ensure(self):
         if self._sandbox is not None:
@@ -304,11 +359,35 @@ class _ProjectTestRunner:
 
     def start(self, work, seconds):
         self._seconds = float(seconds)
+        self._aborted = False
         _pid, handle = self._sandbox.start(_TEST_CHILD, [str(work)], str(work))
         return handle
 
-    def wait(self, handle):
-        return self._sandbox.wait(handle, int(max(0.001, self._seconds) * 1000))
+    def wait(self, handle, cancelled=None):
+        """Wait for one case; cancellation terminates the restricted job promptly."""
+        deadline = time.monotonic() + max(0.001, self._seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._sandbox.wait(handle, 0)
+            step_ms = max(1, min(50, int(remaining * 1000)))
+            result = self._sandbox.wait(handle, step_ms, terminate_on_deadline=False)
+            if result.get("state") != "running":
+                return result
+            if _cancel_requested(cancelled):
+                self.abort()
+                return self._sandbox.wait(handle, 5000)
+
+    def abort(self):
+        self._aborted = True
+        if self._sandbox is not None:
+            try:
+                self._sandbox.terminate()
+            except OSError:
+                pass
+
+    def stopped(self):
+        return bool(self._aborted)
 
     def close(self):
         sandbox = self._sandbox
@@ -549,9 +628,22 @@ def _compare_case(case: Mapping[str, Any], result_path: Path) -> Dict[str, Any]:
     return {"sample": case["name"], "ok": bool(matched), "differences": differences}
 
 
+def _wait_selftest(runner, handle, cancelled=None):
+    """Pass the cancellation probe when the runner supports it; keep simple fakes working."""
+    if cancelled is None:
+        return runner.wait(handle)
+    try:
+        parameters = inspect.signature(runner.wait).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "cancelled" in parameters:
+        return runner.wait(handle, cancelled=cancelled)
+    return runner.wait(handle)
+
+
 def _run_selftest_case(runner, case: Mapping[str, Any], *, entry: str, function: str,
                        files: Mapping[str, bytes], timeout: float,
-                       roots: Sequence[str]) -> Dict[str, Any]:
+                       roots: Sequence[str], cancelled=None) -> Dict[str, Any]:
     from bandscope.agent.tools import Rejected
 
     with runner.workdir() as work:
@@ -574,9 +666,11 @@ def _run_selftest_case(runner, case: Mapping[str, Any], *, entry: str, function:
         np.savez(str(work_path / "input.npz"), **case["inputs"])
         try:
             handle = runner.start(work_path, timeout)
-            outcome = runner.wait(handle)
+            outcome = _wait_selftest(runner, handle, cancelled)
         except Rejected:
             return {"sample": case["name"], "ok": False, "error_code": "isolation_unavailable"}
+        if _cancel_requested(cancelled):
+            return {"sample": case["name"], "ok": False, "error_code": "cancelled"}
         if not isinstance(outcome, Mapping):
             return {"sample": case["name"], "ok": False, "error_code": "worker_crashed"}
         state = str(outcome.get("state") or "exited")
@@ -637,6 +731,104 @@ def _selftest_failure_detail(sample: Mapping[str, Any]) -> str:
         if bad:
             return _scrub(f"用例 {name} 输出与期望不一致：{'、'.join(bad[:4])}", limit=220)
     return _scrub(f"用例 {name} 失败", limit=220)
+
+
+@dataclass
+class SelftestPlan:
+    """已核对的自测执行计划：界面线程产出，后台线程只读执行。"""
+    args: Mapping[str, Any]
+    project_id: str
+    version: str
+    digest: str
+    request_id: str
+    base: Dict[str, Any]
+    files: Mapping[str, bytes]
+    declaration: Mapping[str, Any]
+    roots: Sequence[str]
+
+
+def run_selftest_cases(declaration: Mapping[str, Any], files: Mapping[str, bytes], *,
+                       runner, roots: Sequence[str] = (), cancelled=None,
+                       progress=None) -> Dict[str, Any]:
+    """逐用例执行合成自测；不依赖界面线程或 Qt。取消时终止受限进程并停止。"""
+    samples: List[Dict[str, Any]] = []
+    cases = list(declaration["cases"])
+    total = len(cases)
+    ran_any = False
+    launch_failed = False
+    cancelled_flag = False
+    try:
+        _report_progress(progress, 0.0, f"准备运行 {total} 个合成测试用例")
+        for index, case in enumerate(cases):
+            if _cancel_requested(cancelled):
+                cancelled_flag = True
+                break
+            _report_progress(progress, index / max(1, total),
+                             f"用例 {index + 1}/{total}：{case['name']}")
+            try:
+                sample = _run_selftest_case(
+                    runner,
+                    case,
+                    entry=declaration["entry"],
+                    function=declaration["function"],
+                    files=files,
+                    timeout=declaration["timeout"],
+                    roots=roots,
+                    cancelled=cancelled,
+                )
+            except OSError as exc:
+                sample = {"sample": case["name"], "ok": False,
+                          "error_code": "isolation_unavailable",
+                          "detail": type(exc).__name__}
+                launch_failed = True
+            except Exception as exc:
+                sample = {"sample": case["name"], "ok": False,
+                          "error_code": "worker_crashed",
+                          "message": type(exc).__name__}
+            if sample.get("error_code") == "cancelled":
+                cancelled_flag = True
+                samples.append(sample)
+                break
+            if sample.get("ok") or sample.get("error_code") != "isolation_unavailable":
+                ran_any = True
+            samples.append(sample)
+            _report_progress(progress, (index + 1) / max(1, total),
+                             f"已完成 {index + 1}/{total} 个用例")
+            if sample.get("error_code") == "isolation_unavailable" and launch_failed:
+                break
+        if _cancel_requested(cancelled):
+            cancelled_flag = True
+    finally:
+        try:
+            runner.close()
+        except Exception:
+            pass
+    return {
+        "samples": samples,
+        "ran_any": bool(ran_any),
+        "launch_failed": bool(launch_failed),
+        "cancelled": bool(cancelled_flag),
+        "total": total,
+    }
+
+
+def execute_test_plan(plan: SelftestPlan, *, cancel_token=None, progress=None) -> Dict[str, Any]:
+    """后台入口：创建受限运行器并执行计划中的全部用例。"""
+    try:
+        runner = _default_test_runner()
+    except Exception as exc:
+        return {
+            "runner_error": type(exc).__name__,
+            "samples": [],
+            "ran_any": False,
+            "launch_failed": True,
+            "cancelled": False,
+            "total": len(plan.declaration["cases"]),
+        }
+    return run_selftest_cases(
+        plan.declaration, plan.files, runner=runner, roots=plan.roots,
+        cancelled=cancel_token, progress=progress,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +951,25 @@ class ProjectHost:
             "message": _scrub(status.message, roots, limit=240),
             "last_error": _scrub(status.last_error, roots, limit=240),
         }
+
+    def trial_occupancy(self, project_id: str) -> Dict[str, Any]:
+        """当前窗口该插件是否有正在运行的试用实例（供冲突协调判定）。"""
+        key = str(project_id or "")
+        trial = self._trial_manager()
+        if trial is not None:
+            query = getattr(trial, "occupancy", None)
+            if callable(query):
+                try:
+                    data = query(key)
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    pass
+        summary = self._trial_summary(key)
+        state = str(summary.get("state") or "idle")
+        return {"plugin_id": key, "state": state, "running": state == "running",
+                "version": str(summary.get("version") or ""),
+                "digest": str(summary.get("digest") or "")}
 
     def _request_digest(self, name: str, args: Mapping[str, Any]) -> str:
         payload = {str(key): value for key, value in args.items() if key != "request_id"}
@@ -885,7 +1096,9 @@ class ProjectHost:
                 "ok": True,
                 "sections": catalog,
                 "count": len(catalog),
-                "hint": "提供 query 关键词或 section 章节 id/标题以获取详细说明与短范例。",
+                "hint": "提供 query 关键词或 section 章节 id/标题以获取详细说明与短范例；"
+                        "接口 7 宿主三向切片见 section=axis_slices_v7。",
+                "guide": AUTHORING_API_GUIDE,
             }
         results = api_reference.search(query_text or None, section_text or None)
         receipt: Dict[str, Any] = {
@@ -894,6 +1107,7 @@ class ProjectHost:
             "section": section_text,
             "sections": results,
             "count": len(results),
+            "guide": AUTHORING_API_GUIDE,
         }
         if not results:
             receipt["available"] = [item["id"] for item in api_reference.catalog()]
@@ -1313,6 +1527,95 @@ class ProjectHost:
         self._remember_request("delete_project_file", args, request_id, receipt)
         return receipt
 
+    def fork_draft(self, project_id, *, path: str = "", baseline=None, tool: str = "") -> dict:
+        """把当前工程完整复制成独立草稿（新工程 id），绝不覆盖原工程。"""
+        source_id = str(project_id or "").strip()
+        try:
+            info = self._store.get(source_id)
+            files = self._store.read_files(source_id)
+        except ProjectError as exc:
+            return self._project_error_receipt(exc, project_id=source_id, info=None)
+        raw_manifest = files.get("plugin.json")
+        try:
+            if raw_manifest is None:
+                raise ValueError("missing plugin.json")
+            payload = json.loads(raw_manifest.decode("utf-8-sig"))
+            if not isinstance(payload, dict):
+                raise ValueError("manifest must be an object")
+        except Exception:
+            return failure(
+                "invalid",
+                project_id=source_id,
+                executed=False,
+                message="插件工程清单无效，无法另存为独立草稿。",
+                next_action="先修复 plugin.json，再继续修改工程。",
+            )
+        base = source_id[:40].rstrip("-_") or "plugin"
+        used = set()
+        try:
+            used = {str(item.plugin_id) for item in self._store.list()}
+        except Exception:
+            pass
+        candidate = ""
+        for index in range(1, 1000):
+            suffix = "_draft" if index == 1 else "_draft" + str(index)
+            probe = base[:48 - len(suffix)] + suffix
+            try:
+                probe = normalize_plugin_id(probe)
+            except PluginError:
+                continue
+            if probe in used:
+                continue
+            try:
+                self._store.get(probe)
+            except ProjectError as exc:
+                if exc.code == "not_found":
+                    candidate = probe
+                    break
+                continue
+            except Exception:
+                continue
+        if not candidate:
+            return failure(
+                "conflict",
+                project_id=source_id,
+                executed=False,
+                message="暂时无法为这个插件生成独立草稿名称。",
+                next_action="请先整理已有草稿后再继续。",
+            )
+        draft_payload = dict(payload)
+        draft_payload["id"] = candidate
+        old_name = str(payload.get("name") or source_id)
+        if not old_name.endswith("（草稿）"):
+            draft_payload["name"] = (old_name + "（草稿）")[:80]
+        copy_files = {key: bytes(value) for key, value in files.items() if key != "plugin.json"}
+        try:
+            created = self._store.create(candidate, manifest=draft_payload, files=copy_files)
+        except ProjectError as exc:
+            receipt = self._project_error_receipt(exc, project_id=source_id, info=info)
+            receipt["message"] = "另存独立草稿失败：" + str(receipt.get("message") or "")
+            return receipt
+        new_baseline = baseline
+        if path:
+            try:
+                new_baseline = file_sha256(self._store.read_bytes(candidate, path))
+            except Exception:
+                new_baseline = ""
+        return {
+            "ok": True,
+            "draft": True,
+            "project_id": created.plugin_id,
+            "source_project_id": source_id,
+            "name": created.name,
+            "version": created.version,
+            "digest": created.digest,
+            "path": str(path or ""),
+            "baseline": new_baseline,
+            "status": "draft",
+            "tool": str(tool or ""),
+            "summary": "已另存为独立草稿「" + created.name + "」。",
+        }
+
     # ------------------------------------------------------------------ 差异 / 检查
     def _diff_payload(self, info: ProjectInfo, path_filter: str = "") -> Dict[str, Any]:
         revisions = self._store.revisions(info.plugin_id)
@@ -1464,29 +1767,37 @@ class ProjectHost:
         }
 
     def _tool_test_project(self, args) -> dict:
+        receipt, plan = self.prepare_test_project(args)
+        if receipt is not None:
+            return receipt
+        outcome = self.run_test_project_cases(plan)
+        return self.finish_test_project(plan, outcome)
+
+    def prepare_test_project(self, args):
+        """界面线程：校验、静态检查、解析声明并核对受限环境；返回 (提前回执, 计划)。"""
         if not isinstance(args, dict):
-            return _bounds_error("arguments 必须是对象。")
+            return _bounds_error("arguments 必须是对象。"), None
         project_id = args.get("project_id")
         request_id = args.get("request_id")
         if not isinstance(project_id, str) or not project_id.strip():
-            return _bounds_error("project_id 必须是非空字符串。", field="project_id", expected="工程 id")
+            return _bounds_error("project_id 必须是非空字符串。", field="project_id", expected="工程 id"), None
         if request_id is not None and not isinstance(request_id, str):
-            return _bounds_error("request_id 必须是字符串。", field="request_id", expected="string")
+            return _bounds_error("request_id 必须是字符串。", field="request_id", expected="string"), None
         guard = self._request_guard("test_project", args, request_id)
         if guard is not None:
-            return guard
+            return guard, None
         info: Optional[ProjectInfo] = None
         try:
             info = self._store.get(project_id)
         except ProjectError as exc:
             receipt = self._project_error_receipt(exc, project_id=project_id, info=info)
             receipt["request_id"] = request_id or ""
-            return receipt
+            return receipt, None
         roots = self._roots(info)
         check_receipt, ok = self._check_payload(info)
         if not ok:
             check_receipt["request_id"] = request_id or ""
-            return check_receipt
+            return check_receipt, None
         pid = info.plugin_id
         version = info.version
         digest = info.digest
@@ -1502,7 +1813,7 @@ class ProjectHost:
         except ProjectError as exc:
             receipt = self._project_error_receipt(exc, project_id=pid, info=info)
             receipt["request_id"] = request_id or ""
-            return receipt
+            return receipt, None
         raw_declaration = files.get(SELFTEST_DECLARATION)
         if raw_declaration is None:
             detail = (
@@ -1521,7 +1832,7 @@ class ProjectHost:
                 "checks": [{"name": "static_check", "ok": True}],
                 "samples": [],
             }
-            return receipt
+            return receipt, None
         try:
             declaration = _parse_selftest(raw_declaration, files)
         except _SelftestError as exc:
@@ -1539,7 +1850,7 @@ class ProjectHost:
                 next_action="按 project_selftest 约定修正 tests/selftest.json 或入口文件后重试。",
             )
             self._remember_request("test_project", args, request_id, receipt)
-            return receipt
+            return receipt, None
         isolation = _isolation_state()
         if not isolation.get("ok"):
             reason = str(isolation.get("reason") or "verification_missing")
@@ -1558,12 +1869,32 @@ class ProjectHost:
                 next_action="当前环境的受限测试运行不可用或未通过验证，不会改用普通 Python 进程。",
             )
             self._remember_request("test_project", args, request_id, receipt)
-            return receipt
-        try:
-            runner = _default_test_runner()
-        except Exception as exc:
+            return receipt, None
+        plan = SelftestPlan(
+            args=dict(args),
+            project_id=pid,
+            version=version,
+            digest=digest,
+            request_id=request_id or "",
+            base=base,
+            files=files,
+            declaration=declaration,
+            roots=list(roots),
+        )
+        return None, plan
+
+    def run_test_project_cases(self, plan: SelftestPlan, *, cancel_token=None,
+                               progress=None) -> Dict[str, Any]:
+        """后台线程入口：只使用已核对计划，不访问界面状态或 Qt。"""
+        return execute_test_plan(plan, cancel_token=cancel_token, progress=progress)
+
+    def finish_test_project(self, plan: SelftestPlan, outcome: Mapping[str, Any]) -> dict:
+        """界面线程：汇总结果、记录卡片状态并生成回执。"""
+        pid, digest = plan.project_id, plan.digest
+        base = dict(plan.base)
+        if outcome.get("runner_error"):
             reason = "launch_failed"
-            detail = f"未运行：无法创建受限测试进程（{type(exc).__name__}）。"
+            detail = f"未运行：无法创建受限测试进程（{outcome['runner_error']}）。"
             self._record_test(pid, digest, "not_run", detail)
             receipt = failure(
                 "isolation_unavailable",
@@ -1576,43 +1907,26 @@ class ProjectHost:
                 message=detail,
                 next_action="当前环境的受限测试运行不可用，不会改用普通 Python 进程。",
             )
-            self._remember_request("test_project", args, request_id, receipt)
+            self._remember_request("test_project", plan.args, plan.request_id, receipt)
             return receipt
-        samples: List[Dict[str, Any]] = []
-        ran_any = False
-        launch_failed = False
-        try:
-            for case in declaration["cases"]:
-                try:
-                    sample = _run_selftest_case(
-                        runner,
-                        case,
-                        entry=declaration["entry"],
-                        function=declaration["function"],
-                        files=files,
-                        timeout=declaration["timeout"],
-                        roots=roots,
-                    )
-                except OSError as exc:
-                    sample = {"sample": case["name"], "ok": False,
-                              "error_code": "isolation_unavailable",
-                              "detail": type(exc).__name__}
-                    launch_failed = True
-                except Exception as exc:
-                    sample = {"sample": case["name"], "ok": False,
-                              "error_code": "worker_crashed",
-                              "message": type(exc).__name__}
-                if sample.get("ok") or sample.get("error_code") != "isolation_unavailable":
-                    ran_any = True
-                samples.append(sample)
-                if sample.get("error_code") == "isolation_unavailable" and launch_failed:
-                    break
-        finally:
-            try:
-                runner.close()
-            except Exception:
-                pass
-        if not ran_any:
+        samples = list(outcome.get("samples") or [])
+        if outcome.get("cancelled"):
+            detail = "测试已取消；未完成的结果已丢弃。"
+            self._record_test(pid, digest, "not_run", detail)
+            receipt = failure(
+                "cancelled",
+                **base,
+                status="cancelled",
+                state="cancelled",
+                passed=False,
+                executed=bool(outcome.get("ran_any") or samples),
+                samples=_json_safe(samples),
+                detail=detail,
+                message=detail,
+                next_action="需要时重新发起测试。",
+            )
+            return receipt
+        if not outcome.get("ran_any"):
             reason = "launch_failed"
             detail = "未运行：受限测试进程无法启动。不会改用普通 Python 进程。"
             self._record_test(pid, digest, "not_run", detail)
@@ -1628,11 +1942,11 @@ class ProjectHost:
                 samples=samples,
                 next_action="当前环境的受限测试运行不可用，不会改用普通 Python 进程。",
             )
-            self._remember_request("test_project", args, request_id, receipt)
+            self._remember_request("test_project", plan.args, plan.request_id, receipt)
             return receipt
-        passed = all(bool(item.get("ok")) for item in samples) and len(samples) == len(declaration["cases"])
+        passed = all(bool(item.get("ok")) for item in samples) and len(samples) == len(plan.declaration["cases"])
         if passed:
-            detail = f"已通过 {len(samples)}/{len(declaration['cases'])} 个合成测试用例。"
+            detail = f"已通过 {len(samples)}/{len(plan.declaration['cases'])} 个合成测试用例。"
             self._record_test(pid, digest, "passed", detail)
             receipt = {
                 "ok": True,
@@ -1644,7 +1958,7 @@ class ProjectHost:
                 "samples": _json_safe(samples),
                 "detail": detail,
             }
-            self._remember_request("test_project", args, request_id, receipt)
+            self._remember_request("test_project", plan.args, plan.request_id, receipt)
             return receipt
         failed_sample = next((item for item in samples if not item.get("ok")), {})
         detail = _selftest_failure_detail(failed_sample)
@@ -1661,7 +1975,7 @@ class ProjectHost:
             message=detail,
             next_action="根据失败用例修改工程，重新检查后再测试。",
         )
-        self._remember_request("test_project", args, request_id, receipt)
+        self._remember_request("test_project", plan.args, plan.request_id, receipt)
         return receipt
 
     # ------------------------------------------------------------------ 加载 / 重载

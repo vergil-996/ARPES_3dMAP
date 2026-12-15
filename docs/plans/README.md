@@ -2,6 +2,8 @@
 
 本索引只列尚待设计或实施的工作；按任务选择对应计划，不批量读取本目录。
 
+- [BandScope 2.0 全面插件化架构改造与实施总计划](full-pluginization.md)（2026-12-15 · 待实施，规划已定稿，待先固化当前并行会话基线后开工；微内核 + 2.0 统一服务与扩展点协议 + 15 个随附插件 + 全部核心服务显式可替换与崩溃回退 + 2D/3D 原图交互与自定义交互页 + 两级空白视图 + 离屏子进程 GUI/交互自测 + 4 个官方插件 2.0 重写；配套[契约规范](full-pluginization-contracts.md)、[全量核销矩阵](full-pluginization-inventory.md)与[多 Agent 任务书](full-pluginization-workstreams.md)）
+- [BandScope 助手并行会话与插件制作实施计划](agent-parallel-sessions.md)（实施中：阶段 1、5 宿主侧、6 盘点已有代码与记录，阶段 2 实施中，状态见计划内「实施记录」）
 - [BandScope Agent 总体实施计划](agent-dual-mode.md)（已实施，已随 v1.28.0 发布 GitHub 与 MatElab（2026-12-15）；双模式、Skill、主动澄清、目标执行、热切换授权、标准插件 API 6 与一次性计算；真实模型案例未全部通过，独立安装环境与人工视觉验收未执行，状态见主记录）
 - ~~[Agent 原路线图](agent-roadmap.md)~~ · ~~[产品与架构设计](../architecture/agent-integration.md)~~（历史记录；产品、授权和工具范围以当前主记录为准）
 - ~~[上一版插件制作计划](agent-plugin-creation.md)~~（已由 [BandScope Agent 总体实施计划](agent-dual-mode.md) 取代，仅作历史记录；原实现与验收记录 [1](agent-plugin-creation-stage1.md)、[2](agent-plugin-creation-stage2.md)、[2C](agent-plugin-creation-stage2c.md)、[3](agent-plugin-creation-stage3.md)、[4](agent-plugin-creation-stage4.md)、[5](agent-plugin-creation-stage5.md)、[6](agent-plugin-creation-stage6.md) 保留追溯；个人插件库、草稿／合成测试授权与旧制作流程已下线）

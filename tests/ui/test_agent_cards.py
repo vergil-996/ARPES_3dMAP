@@ -525,7 +525,7 @@ class PermissionCardTests(CardTestCase):
                          "预览", "图片：page-1 缩略图", "总强度 12.3", "edc.pdf"):
             self.assertIn(expected, joined)
         self.assertIsNotNone(card.details_toggle)
-        self.assertEqual(card.details_toggle.text(), "详情")
+        self.assertEqual(card.details_toggle.text(), "记录")
         self.assertTrue(card.details_body.isHidden())
         card.details_toggle.setFocus()
         QTest.keyClick(card.details_toggle, Qt.Key_Space)
@@ -535,7 +535,7 @@ class PermissionCardTests(CardTestCase):
         self.assertIn("export_1d", details_text)
         self.assertIn("edc.csv", details_text)
         self.assertEqual([button.text() for button in card.findChildren(QPushButton)],
-                         ["详情", "允许", "拒绝"])
+                         ["记录", "允许", "拒绝"])
         self.assertIsNone(card.forced_label)
         self.assertIsNone(card.record_label)
 

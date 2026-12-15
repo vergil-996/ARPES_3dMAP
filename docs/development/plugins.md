@@ -11,6 +11,7 @@ from bandscope.extensions.api import (
     PluginHostV3, DerivedInput2D, DerivedWaterfallResult, IntegrationAction,  # API 3：派生结果
     PluginHostV5, VolumeIntroSource, VolumeIntroPoints,  # API 5：体数据入场叠加层
     PluginHostV6, PluginAction, ActionParameter,  # API 6：可调用动作与数值任务
+    PluginHostV7,  # API 7：宿主三向切片
     NumericInput, NumericBlock, NumericTaskHandle,  # API 6：只读输入、分块与任务句柄
     NumericCurvesResult, NumericMap2D, NumericVolumeResult,  # API 6：数值结果
 )
@@ -19,11 +20,11 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 
 `api` 不导入 Qt / VTK，可独立测试；`ui` 在界面初始化后使用。宿主安装管理、面板生命周期及主窗口接入属于内部实现。
 
-插件不得直接访问主窗口私有字段、直接操作 VTK 或修改原始强度。渲染、色条、结果页与导出数值都由宿主按自己的路径产生。
+插件不得直接访问主窗口私有字段、直接操作 VTK 或修改原始强度。渲染、色条、结果页与导出数值都由宿主按自己的路径产生。助手能直接操作、插件可请求宿主操作与当前软件不支持的完整对照见[插件可组合能力清单](plugin-capability-inventory.md)。
 
 ## 版本与兼容声明
 
-- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 5, 6}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。4 已移出：入场点集从 API 5 起必须带每粒子落位进度，声明 4 的插件由同一套判定直接拒绝。API 6 在保留 API 1、2、3、5 行为的基础上新增 `PluginHostV6`，提供可调用动作、数值任务、只读块读取与结果校验。
+- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 5, 6, 7}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。4 已移出：入场点集从 API 5 起必须带每粒子落位进度，声明 4 的插件由同一套判定直接拒绝。API 6 在保留 API 1、2、3、5 行为的基础上新增 `PluginHostV6`，提供可调用动作、数值任务、只读块读取与结果校验。API 7 在 API 6 基础上新增 `PluginHostV7`，提供由主程序执行的 `create_axis_slices`（见「宿主三向切片（API 7）」）；声明 `host_axis_slices` 能力的插件必须同时声明 `api_version` 不低于 7，否则按同一套判定拒绝并说明需要接口版本 7。
 - `requires_app` 是裸版本（如 `1.12.2`）时按精确版本匹配，旧清单原样解释、不自动放宽；带运算符时按 [PEP 440 范围](https://packaging.pypa.io/en/stable/specifiers.html)解析，例如 `>=1.9.0,<2.0.0`。范围写法只有 1.12.2 起的主程序能解析：更早的主程序仍按精确匹配比较，看到范围声明会直接判为不兼容，因此放宽范围要配合新版主程序发布。
 - `capabilities` 里每一项都必须由宿主支持，缺一不可：
 
@@ -39,8 +40,9 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 | `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层，粒子落位即点亮真实体素（API 5） |
 | `volume_transition_overlay` | 裁剪 / 裁空之后播放退场、切回来源页时播放吸回：被去掉或新出现的体素以蜂群形式过渡（API 5） |
 | `volume_migration_overlay` | 平铺多视图下裁剪 / 裁空新建三维视图时，保留的体素从来源视图定向流出、再从目标视图边界涌入落位（API 5） |
+| `host_axis_slices` | 由主程序从当前显示的三维主页一次冻结来源并生成 XY、XZ、YZ 三张切片（API 7，要求接口版本不低于 7） |
 
-`capabilities` 仍须是非空列表且每一项都由宿主支持；API 6 的可调用动作由 `Plugin.numeric_actions()` 声明，不另设能力标识，清单声明 `api_version: 6` 时宿主向插件提供 `PluginHostV6`。
+`capabilities` 仍须是非空列表且每一项都由宿主支持；API 6 的可调用动作由 `Plugin.numeric_actions()` 声明，不另设能力标识，清单声明 `api_version: 6` 时宿主向插件提供 `PluginHostV6`；清单声明 `api_version: 7` 时宿主提供 `PluginHostV7`。
 
 安装、启动加载、构建脚本、官方目录筛选与主程序升级评估共用同一套判定函数（`bandscope.extensions.compat`），同一份声明到哪儿都是同一个结论和同一句原因。构建脚本会在打包前用当前宿主核对一遍：不通过就不出包。
 
@@ -110,7 +112,7 @@ class Plugin(Plugin):
 
 约定：
 
-- `integration_actions()` 报出的动作键以 `插件ID:动作ID` 进入 2D／3D 视图右键的「处理分析」子菜单；动作 ID 必须跨版本稳定，展示文本可以改。`order` 决定与内置项的排序（内置项按 0/10/30/40 排布，EDC 瀑布图示例为 20）。菜单每次打开都重新查询，不用菜单下标或显示文本分派。
+- `integration_actions()` 报出的动作键以 `插件ID:动作ID` 进入 2D／3D 视图右键的「处理分析」子菜单；动作 ID 必须跨版本稳定，展示文本可以改。菜单内容按当前页型与来源过滤后合并内置项与插件动作，统一按 `order` 升序排布（同值再按显示文本与键排序）：内置项只有能级态密度（`builtin:energy_dos`，10.0）与二阶导（`builtin:second_derivative`，40.0）；切片内强度积分（`builtin:slice_dos`）不在该右键菜单中，只能由画布按钮或助手 `create_result` 进入。EDC 瀑布图示例为 20。菜单每次打开都重新查询，不用菜单下标或显示文本分派。
 - 宿主内部由主窗口的 `_append_analysis_actions(menu)` 在视图右键菜单中挂载「处理分析」子菜单，读取当前活动页并调用 `_integration_actions_for_parent(page_id)` 取得 `(key, label, order)`；动作 `QAction` 带稳定键数据并直接连到 `_on_page_create_requested()`，后者负责激活、复核与分派。页面树不再提供该入口，也没有 `page_create_requested` 信号或 provider 转发。
 - 只有插件处于 ready，且当前页为无擦除区域的 **X/Y 积分页**（或其矩形裁剪结果）时才显示动作；主页、E 积分、其他结果页都不显示。视图右键只作用于当前活动页。
 - 宿主内部以 `PluginSession.can_freeze_source(spec)` 转发 `DerivedPageController.can_freeze_source(spec)` 做页型、积分轴和擦除区域的轻量过滤；打开菜单不冻结数据、不弹窗也不试算。点击后先激活目标父页并重新校验，再走 `PluginSession.invoke_integration_action()` 与 `DerivedPageController.invoke_action()` 的完整创建链路，`invoke_action` 签名不变。
@@ -265,6 +267,31 @@ class Plugin(BasePlugin):
 - **输出校验与登记。** 宿主校验形状、秩、坐标严格单调且有限、单位与标签、有效值（允许的 NaN 规则、拒绝无穷）与大小上限，错误码包含 `output_wrong_kind`、`output_wrong_shape`、`output_non_monotonic_coordinates`、`output_non_finite_coordinates`、`output_non_finite_values`、`output_invalid_axes`、`output_invalid_unit`、`output_invalid_label`、`output_empty`、`output_too_large`、`output_invalid_params` 与 `result_register_failed`。页面类输出登记为带来源、插件版本、动作 id、参数摘要与绑定页面／快照／帧／范围的结果页；三维、四维输出由宿主先写临时文件、重开核对、不覆盖地提交为新 NPZ，校验后打开为独立数据源，原数据源保持不变。`trial=true` 只做计算与校验，压制建页与写文件副作用。
 - **分派与可见性。** 宿主对已加载插件提供 `list_actions()`、`describe_action(action_id)`、`run_action(...)`（Agent／MCP 工具分别为 `list_plugin_actions`、`describe_plugin_action`、`run_plugin_action`）；只有当前已加载且动作声明通过校验的 API 6 插件出现在列表与分派中。常见错误码：`invalid_action_id`、`unknown_plugin`、`unknown_action`、`plugin_not_loaded`、`undeclared_capability`、`wrong_input_kind`、`invalid_params`、`input_unavailable`、`task_busy`、`cancelled`、`timeout`、`resource_limit`、`plugin_error`。
 - 数值结果与页面输出沿用统一的结果约束：单位只如实转述、不自动补 `eV`／`Å⁻¹`（时间轴缺省 `fs`）；绑定页面轴的动作参数或输出若声明 `axis_unit`，必须与页面轴单位一致。
+
+### 宿主三向切片（API 7）
+
+API 7 由 `PluginHostV7`（继承 `PluginHostV6`）提供，API 1、2、3、5、6 的行为不变。插件在 `plugin.json` 声明 `api_version: 7` 与能力 `host_axis_slices` 后，可在自己的面板里放一个按钮，由主程序从同一张三维图生成 XY、XZ、YZ 三张切片。
+
+```python
+from bandscope.extensions.api import Plugin as BasePlugin, PluginHostV7
+
+class Plugin(BasePlugin):
+    def create_panel(self, host):        # 声明接口 7 时 host 是 PluginHostV7
+        ...
+        button.clicked.connect(lambda: host.create_axis_slices())
+```
+
+约定：
+
+- **来源限制。** `create_axis_slices(page_id=None, *, planes=("xy", "xz", "yz"), show=True, trial=False)` 只接受**当前活动数据源里当前正在显示的三维主页**：`page_id` 省略时取当前页，给出时必须等于当前显示页。跨数据源或非当前页一律拒绝（`inactive_source` / `not_current_page`），不会用别的数据源计算，也不会把结果登记到别处。后台调用（`show=False`）同样受此限制；要处理别的页面，需先由用户切过去。
+- **一次取源。** 主程序确定三维图、裁剪范围、旋转角、帧与时间区间，只冻结一次来源快照，三张切片都从这份快照构造；不会连续操作当前画面三次（第一张切片会改变当前页面）。
+- **登记与显示。** 三张结果页登记在原数据下。`show=True` 时视图有空位就为结果开视图；满六格时页面仍保留在页面列表，该项标记 `max_views` 并给出白话原因。`show=False` 只登记，不切页、不开视图。
+- **失败与重试。** 顶层失败时 `slices` 逐项给出 `code` 与 `message`；中途失败时 `completed_planes` 与 `failed_planes` 标明已完成与失败的方向，可用 `planes` 只重试缺少的部分。
+- **试用。** 试用中的实例（含已安装插件被试用替换时）由主程序自动识别，不建页、不写文件，回执标明未登记；`trial=True` 仍可显式声明。
+- **错误码。** `stale_instance`、`plugin_not_loaded`、`undeclared_capability`、`invalid_params`、`input_unavailable`、`not_3d_page`、`not_current_page`、`inactive_source`、`crop_empty`、`slice_failed`、`result_register_failed`；过期实例也返回结构化回执，不抛异常。
+- 插件只向主程序请求操作，拿不到主窗口引用，不直接改原始强度或控制渲染内部对象。
+
+助手可执行的操作、插件可请求的操作与当前不支持项的完整对照见[插件可组合能力清单](plugin-capability-inventory.md)。
 
 ## 插件工程、试用与安装
 

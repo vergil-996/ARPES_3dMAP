@@ -19,7 +19,7 @@ def stale(reason, action, *, decision=False, field="revision"):
                     next_action=action, requires_user=decision)
 
 
-def remember(store, key, value, limit=48):
+def remember(store, key, value, limit=256):
     store[key] = value
     store.move_to_end(key)
     while len(store) > limit:
@@ -82,7 +82,7 @@ class TaskMemory:
 
     def save_plot(self, image_id, revision, panels):
         if panels:
-            remember(self.plots, fingerprint(image_id), (revision, panels, None), 16)
+            remember(self.plots, fingerprint(image_id), (revision, panels, None), 64)
 
     def completed(self, key, name, args, result, destination=None):
         # Retain only the IDs needed to verify a continuation, never the arguments.
@@ -92,7 +92,7 @@ class TaskMemory:
             info = destination.stat()
             stamp = (info.st_size, info.st_mtime_ns)
         removed = name == "manage_view" and args.get("action") == "delete_page"
-        remember(self.writes, key, (name, args["source_id"], pid, result.get("filename"), stamp, removed), 128)
+        remember(self.writes, key, (name, args["source_id"], pid, result.get("filename"), stamp, removed), 512)
 
     def verify(self, manager, directory):
         if self.uncertain:

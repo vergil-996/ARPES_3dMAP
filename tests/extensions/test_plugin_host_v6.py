@@ -772,6 +772,29 @@ class HostFacadeTests(unittest.TestCase):
         self.assertEqual(trial["binding"]["page_id"], "map-page")
         self.assertEqual(trial["provenance"]["trial"], True)
 
+    def test_source_page_mismatch_is_rejected_at_host_layer(self):
+        manager = self.window.source_manager
+        original = manager._owners.get("map-page")
+        self.addCleanup(lambda: manager._owners.__setitem__("map-page", original))
+        manager._owners["map-page"] = "src-other"
+        receipt = self.session.run_action(
+            f"plugin:{V6_PLUGIN_ID}:map_gain", "src-1", "map-page", {"gain": 2.0}
+        )
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["code"], "input_unavailable")
+        self.assertEqual(receipt.get("details", {}).get("reason"), "source_page_mismatch")
+        bridge = self.v6_bridge()
+        from bandscope.extensions.api import PluginActionError
+        with self.assertRaises(PluginActionError) as context:
+            bridge.capture_numeric_input("map2d", source_id="src-1", page_id="map-page")
+        self.assertEqual(context.exception.code, "input_unavailable")
+        self.assertEqual(context.exception.details.get("reason"), "source_page_mismatch")
+        # The plugin's own panel fallback (no source/page pair) keeps working.
+        manager._owners["map-page"] = "src-1"
+        item = bridge.capture_numeric_input("map2d", page_id="map-page")
+        self.assertEqual(item.source_id, "src-1")
+        self.assertEqual(item.page_id, "map-page")
+
     # -- 错误码、参数与输入类型 -----------------------------------------
     def test_dispatch_gap_codes(self):
         cases = [

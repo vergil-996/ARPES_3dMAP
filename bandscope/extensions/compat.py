@@ -48,6 +48,8 @@ CAPABILITY_VOLUME_TRANSITION_OVERLAY = "volume_transition_overlay"
 #: 能力标识：插件可以提交双视图定向迁移叠加层的点集（流出 + 涌入），由宿主校验并
 #: 渲染（API 5）。未声明本能力的插件只走单视图入场 / 过渡，不参与双视图迁移。
 CAPABILITY_VOLUME_MIGRATION_OVERLAY = "volume_migration_overlay"
+#: 能力标识：插件可以请求宿主从同一张三维图一次生成 XY / XZ / YZ 三向切片（API 7）。
+CAPABILITY_HOST_AXIS_SLICES = "host_axis_slices"
 
 #: 过渡方向：被去掉的体素散出视野外（退场）。
 TRANSITION_KIND_EXIT = "exit"
@@ -91,13 +93,23 @@ TRANSITION_CAPABILITIES = (CAPABILITY_VOLUME_TRANSITION_OVERLAY,)
 #: 点集，宿主负责两视图间保留体素的抽样、结果校验、双端渲染与时钟。
 MIGRATION_CAPABILITIES = (CAPABILITY_VOLUME_MIGRATION_OVERLAY,)
 
+#: 宿主轴向切片插件（API 7）声明这一项能力：插件通过宿主操作 create_axis_slices
+#: 一次取得同一份三维来源，由宿主创建 XY / XZ / YZ 切片页并登记。
+AXIS_SLICE_CAPABILITIES = (CAPABILITY_HOST_AXIS_SLICES,)
+
+#: 能力依赖的最低插件接口版本：声明某项能力时，清单的 api_version 不得低于该值。
+#: 例如 host_axis_slices 只在 API 7 的宿主句柄上提供，API 6 插件拿来也调不到。
+CAPABILITY_MIN_API_VERSIONS = {
+    CAPABILITY_HOST_AXIS_SLICES: 7,
+}
+
 #: 宿主声明支持的插件接口版本集合。插件清单里的 ``api_version`` 必须是其中
 #: 之一才会被加载；新增接口版本时在这里追加，而不是让旧判断“近似通过”。
 #:
 #: 4 已移出：入场叠加层从 API 5 起要求每粒子落位进度（``VolumeIntroPoints.landing``），
 #: 宿主按它逐体素点亮真实体素。API 4 的点集没有这个字段，继续接受只会让宿主对着
 #: 缺少落位信息的点集播放，因此声明 4 的插件由统一的兼容判定直接拒绝并说明原因。
-SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 5, 6})
+SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 5, 6, 7})
 
 #: 宿主声明支持的能力集合。插件声明的能力必须全部在这里。
 SUPPORTED_CAPABILITIES = frozenset(
@@ -108,6 +120,7 @@ SUPPORTED_CAPABILITIES = frozenset(
         *INTRO_CAPABILITIES,
         *TRANSITION_CAPABILITIES,
         *MIGRATION_CAPABILITIES,
+        *AXIS_SLICE_CAPABILITIES,
     }
 )
 
@@ -245,6 +258,23 @@ def evaluate_compatibility(
         return CompatibilityVerdict(
             ok=False, reason=reason, capabilities_ok=False,
             missing_capabilities=missing,
+        )
+
+    # 能力与接口版本耦合：低接口版本没有对应句柄方法，不能只凭能力名放行。
+    too_old = []
+    for capability in declared_caps:
+        minimum = CAPABILITY_MIN_API_VERSIONS.get(capability)
+        if minimum is not None and declared_api < minimum:
+            too_old.append((capability, minimum))
+    if too_old:
+        capability, minimum = too_old[0]
+        reason = (
+            f"{label} 声明了能力 {capability}，它需要插件接口版本 {minimum}，"
+            f"但清单声明的是 {declared_api}；请把 api_version 改为 {minimum} 或更高。"
+        )
+        return CompatibilityVerdict(
+            ok=False, reason=reason, capabilities_ok=False,
+            missing_capabilities=tuple(sorted(item[0] for item in too_old)),
         )
 
     return CompatibilityVerdict(ok=True)

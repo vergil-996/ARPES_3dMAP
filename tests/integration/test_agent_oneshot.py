@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import QApplication
 
 from bandscope.agent import sandbox
 from bandscope.app import agent_oneshot
+from bandscope.app.agent_jobs import CancelToken, JobRunner
 from tests.support import agent_oneshot as support
 from tests.support.view_recipe import control_window
 
@@ -39,6 +40,15 @@ def json_safe(testcase, value, path="receipt"):
             json_safe(testcase, item, path + f"[{index}]")
     else:
         testcase.assertIn(type(value), (str, int, float, bool, type(None)), path)
+
+
+def wait_until(predicate, timeout=5.0, interval=0.005):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
 
 
 class OneshotCase(unittest.TestCase):
@@ -675,6 +685,121 @@ class HostSideTests(OneshotCase):
         self.assertEqual((receipt["error_code"], receipt["phase"]), ("cancelled", "planning"))
         self.assertEqual(runner.calls, [])
 
+    def test_background_staged_run_matches_sync_and_reports_progress(self):
+        x = np.array([0.0, 1.0, 2.0])
+        y = np.array([1.0, 2.0, 3.0])
+        page = self.make_curve_page(x, y)
+        args = self.args_curve(page.page_id)
+
+        def compute(inputs, request, index):
+            return {"scaled": inputs["c"]["data"] * 2.0 + 1.0}
+
+        sync_runner = support.FakeRunner(self.handler(compute))
+        sync = self.run_case(args, runner=sync_runner)
+        self.assertTrue(sync["ok"], sync)
+
+        background_runner = support.FakeRunner(self.handler(compute))
+        progress_events = []
+        jobs = JobRunner()
+        with patch.object(agent_oneshot, "_make_runner", return_value=background_runner):
+            receipt, stage = agent_oneshot.prepare_run(
+                self.window, args, sources=self.authorized, directory=self.out,
+                progress=lambda fraction, message: progress_events.append((fraction, message)))
+            self.assertIsNone(receipt)
+            synthetic = jobs.submit(
+                lambda token, progress: agent_oneshot.run_synthetic(
+                    stage, cancel_token=token, progress=progress),
+                kind="oneshot", session_id="s1", task_id="t1", batch_id="b1")
+            delivered = []
+            self.assertTrue(wait_until(lambda: delivered.extend(jobs.drain()) or bool(delivered)))
+            self.assertEqual(delivered, [synthetic])
+            self.assertIsNone(synthetic.result)
+            self.assertIsNone(agent_oneshot.load_real_inputs(stage, self.window))
+            real = jobs.submit(
+                lambda token, progress: agent_oneshot.run_real(
+                    stage, cancel_token=token, progress=progress),
+                kind="oneshot", session_id="s1", task_id="t1", batch_id="b1")
+            delivered_real = []
+            self.assertTrue(wait_until(
+                lambda: delivered_real.extend(jobs.drain()) or bool(delivered_real)))
+            self.assertEqual(delivered_real, [real])
+            self.assertIsNone(real.result)
+            background = agent_oneshot.finish_run(
+                stage, self.window,
+                progress=lambda fraction, message: progress_events.append((fraction, message)))
+        self.assertTrue(background["ok"], background)
+        background.pop("elapsed_seconds")
+        sync_copy = dict(sync)
+        sync_copy.pop("elapsed_seconds")
+        self.assertEqual(background, sync_copy)
+        fractions = [item[0] for item in progress_events]
+        self.assertEqual(fractions[0], 0.05)
+        self.assertEqual(fractions[-1], 1.0)
+        self.assertEqual(synthetic.progress, 0.4)
+        self.assertEqual(real.progress, 0.9)
+        self.assertEqual(len(background_runner.calls), 2)
+        self.assertTrue(background_runner.closed)
+        self.assertTrue(stage.closed)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_background_entry_cancel_stops_wait_promptly_in_both_phases(self):
+        x = np.array([0.0, 1.0, 2.0])
+        y = np.array([1.0, 2.0, 3.0])
+        page = self.make_curve_page(x, y)
+        args = self.args_curve(page.page_id)
+
+        def valid(work, request, index):
+            _, _, inputs = support.read_fake_inputs(work)
+            support.write_result_file(work, request, {"scaled": inputs["c"]["data"]})
+            return None
+
+        for phase in ("synthetic", "real"):
+            with self.subTest(phase=phase):
+                started = threading.Event()
+                token = CancelToken()
+
+                def handler(work, request, index, phase=phase):
+                    if phase == "real" and index == 0:
+                        return valid(work, request, index)
+                    started.set()
+                    return {"cancel_wait": True}
+
+                runner = support.FakeRunner(handler)
+                result = {}
+                with patch.object(agent_oneshot, "_make_runner", return_value=runner):
+                    receipt, stage = agent_oneshot.prepare_run(
+                        self.window, args, sources=self.authorized, directory=self.out)
+                    self.assertIsNone(receipt)
+                    if phase == "synthetic":
+                        def work():
+                            result["receipt"] = agent_oneshot.run_synthetic(
+                                stage, cancel_token=token)
+                    else:
+                        self.assertIsNone(agent_oneshot.run_synthetic(
+                            stage, cancel_token=token))
+                        self.assertIsNone(agent_oneshot.load_real_inputs(
+                            stage, self.window, cancel_token=token))
+
+                        def work():
+                            result["receipt"] = agent_oneshot.run_real(stage, cancel_token=token)
+                    thread = threading.Thread(target=work, daemon=True)
+                    begin = time.monotonic()
+                    thread.start()
+                    self.assertTrue(started.wait(3.0))
+                    token.cancel()
+                    thread.join(2.0)
+                    elapsed = time.monotonic() - begin
+                self.assertFalse(thread.is_alive())
+                self.assertLess(elapsed, 2.0)
+                outcome = result["receipt"]
+                self.assertEqual((outcome["error_code"], outcome["phase"]),
+                                 ("cancelled", phase))
+                self.assertEqual(outcome["executed"], phase == "real")
+                self.assertTrue(runner.stopped())
+                self.assertTrue(runner.closed)
+                self.assertTrue(stage.closed)
+                self.assertEqual(list(self.out.iterdir()), [])
+
     def test_volume_output_guards_and_open_failure_keep_file(self):
         path = self.root / "source3.npz"
         support.write_source(path, shape=(2, 3, 4), seed=41)
@@ -1024,6 +1149,59 @@ class RestrictedOneshotTests(OneshotCase):
         self.assertEqual((receipt["error_code"], receipt["phase"], receipt["executed"]),
                          ("cancelled", "real", True))
         self.assertEqual(receipt["saved"], [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_background_staged_cancel_terminates_restricted_process(self):
+        x = np.array([0.0, 1.0, 2.0, 3.0])
+        y = 2.0 + 0.5 * np.cos(x)
+        page = self.make_curve_page(x, y)
+        args = self.args_curve(page.page_id)
+        loop_code = (
+            "import numpy as np\n\n\n"
+            "def compute(inputs, params):\n"
+            "    y = inputs[\"c\"][\"data\"]\n"
+            "    if float(y[0]) > 1.5:\n"
+            "        while True:\n"
+            "            pass\n"
+            "    return {\"scaled\": y}\n"
+        )
+        args = dict(args, code=loop_code)
+        token = CancelToken()
+        before = self.temp_leftovers()
+        with patch.object(agent_oneshot, "DEFAULT_TIMEOUT", 15.0):
+            receipt, stage = agent_oneshot.prepare_run(
+                self.window, args, sources=self.authorized, directory=self.out)
+            self.assertIsNone(receipt)
+            result = {}
+
+            def work():
+                result["synthetic"] = agent_oneshot.run_synthetic(stage, cancel_token=token)
+                if result["synthetic"] is None:
+                    result["load"] = agent_oneshot.load_real_inputs(
+                        stage, self.window, cancel_token=token)
+                if result["synthetic"] is None and result.get("load") is None:
+                    result["real"] = agent_oneshot.run_real(stage, cancel_token=token)
+
+            thread = threading.Thread(target=work, daemon=True)
+            started = time.monotonic()
+            thread.start()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not stage.executed:
+                time.sleep(0.01)
+            self.assertTrue(stage.executed)
+            time.sleep(0.2)
+            token.cancel()
+            thread.join(5.0)
+            elapsed = time.monotonic() - started
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(result["synthetic"])
+        self.assertIsNone(result.get("load"))
+        cancelled = result["real"]
+        self.assertEqual((cancelled["error_code"], cancelled["phase"], cancelled["executed"]),
+                         ("cancelled", "real", True))
+        self.assertLess(elapsed, 12.0)
+        self.assertTrue(stage.closed)
+        self.assertEqual(self.temp_leftovers() - before, set())
         self.assertEqual(list(self.out.iterdir()), [])
 
 

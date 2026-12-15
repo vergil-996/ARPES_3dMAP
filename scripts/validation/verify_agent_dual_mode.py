@@ -27,6 +27,7 @@ Automated operation, assertions and screenshots are NOT human visual review.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -66,7 +67,7 @@ def parse_args(argv=None):
                         default=REPO_ROOT / ".local" / "outputs" / "agent-dual-mode" / "window")
     parser.add_argument("--scenario", action="append", default=None,
                         help="Run only the named scenario(s); may be repeated. "
-                             "Names: A01 Cards A03 A05 A06 A07 A08 A09 A10 A13")
+                             "Names: A01 Cards A03 A05 A06 A07 A08 A09 A10 A13 Parallel")
     parser.add_argument("--_skill-save-probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not args.data.is_file():
@@ -194,10 +195,17 @@ def load_sources_into(ctx, window):
 
 
 def make_config(ctx, window):
+    from bandscope.agent.deepseek import MODEL
     from bandscope.ui.agent_config import AgentConfig
     config = AgentConfig(window.settings, store=ctx.provider_store,
                          sessions=ctx.sessions, skill_store=ctx.skills)
     config.reload()
+    # Pre-populate the model-list cache so AgentDialog._load_models never starts a
+    # network request for the offline acceptance run.
+    for provider in list(getattr(config, "providers", ()) or ()):
+        config.models.setdefault(provider.id, [MODEL])
+    if getattr(config, "unsaved", None) is not None:
+        config.models.setdefault(config.unsaved.id, [MODEL])
     window._agent_config = config
     return config
 
@@ -993,7 +1001,9 @@ def scenario_cards(ctx):
     after_revs = len(host.store.revisions(perm_pid))
     run_checks(report, S, [
         ("permission.allow_deny_details_fold",
-         perm_buttons == ["详情", "允许", "拒绝"] and details_hidden and details_shown and
+         # The permission card fold button is labelled 「记录」 in the current UI
+         # (previously 「详情」); the fold behaviour and fields are unchanged.
+         perm_buttons == ["记录", "允许", "拒绝"] and details_hidden and details_shown and
          any("修改插件工程文件" in text for text in labels) and
          any("工程 " + perm_pid in text for text in labels) and
          any("影响：" in text and "README.md" in text for text in labels),
@@ -3327,6 +3337,17 @@ def scenario_a13(ctx):
     ctx.config.chat_only = False
 
 
+def scenario_parallel(ctx):
+    """Stage 7 parallel-session real-window acceptance (delegated to its helper module)."""
+    from scripts.validation._agent_parallel_window import run_parallel_scenario
+    ctx.parallel_helpers = {
+        "make_window": make_window,
+        "load_sources_into": load_sources_into,
+        "make_config": make_config,
+    }
+    return run_parallel_scenario(ctx, QUESTION_ARGS)
+
+
 # ==== MORE SCENARIOS BELOW ====
 
 SCENARIOS = [
@@ -3340,6 +3361,7 @@ SCENARIOS = [
     ("A09", scenario_a09),
     ("A10", scenario_a10),
     ("A13", scenario_a13),
+    ("Parallel", scenario_parallel),
 ]
 
 
@@ -3386,7 +3408,8 @@ def main():
         "qt_platform": os.environ.get("QT_QPA_PLATFORM", ""),
         "app_version": APP_VERSION,
         "frozen": bool(getattr(sys, "frozen", False)),
-        "transport": "ScriptedTransport (offline double passed via TaskController(transport=...))",
+        "transport": "ScriptedTransport (offline double passed per session via AgentSessionHost.transport_factory / TaskController(transport=...))",
+        "model_list_offline_cache_prefilled": True,
         "network": "none",
         "sandbox_root": str(sandbox_root),
         "env_overrides": {
@@ -3402,6 +3425,7 @@ def main():
     }
     report.limitation("Automated operation, numeric assertions and screenshots are not human visual review.")
     report.limitation("Model behavior is exercised only through the scripted offline transport; no real model call was made.")
+    report.limitation("AgentConfig.models is pre-populated in the sandbox so AgentDialog never issues a model-list network request.")
 
     try:
         setup_harness(ctx)
@@ -3431,6 +3455,14 @@ def main():
                 ctx.app.processEvents()
             except Exception:
                 pass
+        # Collect unreachable Qt/Python cycles (old dialogs, controllers, surfaces)
+        # while the scenario's window state is still intact; leaving them to an
+        # automatic generation-2 collection during a later scenario can run stale
+        # finalizers at an unpredictable point.
+        try:
+            gc.collect()
+        except Exception:
+            pass
 
     # Ensure Cards has a recorded plugin-card check when A08 did not run in this invocation.
     cards_checks = [c["name"] for c in report.checks if c["scenario"] == "Cards"]

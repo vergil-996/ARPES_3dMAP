@@ -127,6 +127,9 @@ class FakeController:
             "builtin": None, "skills": [], "sources": [], "source_count": 0, "usage": {},
             "can_send": True, "can_stop": False, "pending_cards": [], "restorable": False,
             "session_id": None, "title": None, "tokens": 0, "project": None,
+            "target": {"status": "none", "source_id": "", "page_id": "", "page_title": "",
+                       "sample_alias": "", "data_scope_id": None},
+            "target_pages": [], "current_target": None,
         }
 
     # -- contract surface
@@ -136,6 +139,13 @@ class FakeController:
         snap["sources"] = list(snap["sources"])
         snap["pending_cards"] = list(snap["pending_cards"])
         snap["usage"] = dict(snap["usage"]) if isinstance(snap["usage"], dict) else snap["usage"]
+        if isinstance(snap.get("target"), dict):
+            snap["target"] = dict(snap["target"])
+        snap["target_pages"] = [
+            dict(group, pages=[dict(page) for page in group.get("pages", [])])
+            for group in (snap.get("target_pages") or []) if isinstance(group, dict)]
+        if isinstance(snap.get("current_target"), dict):
+            snap["current_target"] = dict(snap["current_target"])
         return snap
 
     def tick(self):
@@ -229,6 +239,15 @@ class FakeController:
         self._record("set_directory", path)
         self.config.set_directory(path)
         self._push_state()
+
+    def set_target(self, source_id, page_id):
+        self._record("set_target", source_id, page_id)
+
+    def set_target_current(self):
+        self._record("set_target_current")
+
+    def open_result(self, page_id):
+        self._record("open_result", page_id)
 
     def answer(self, card_id, answers):
         self._record("answer", card_id, answers)
@@ -506,6 +525,65 @@ class InputAreaTests(unittest.TestCase):
         menu = panel._source_menu()
         menu.actions()[-1].trigger()
         self.assertEqual(calls, [True])
+
+    def test_target_bubble_text_menu_and_running_notice(self):
+        panel, controller = self.panel, self.controller
+        self.assertEqual(panel.target_bubble.text(), "处理对象 · 未选择")
+        self.assertIsInstance(panel.target_bubble, QPushButton)
+        self.assertLess(panel.source_bubble.mapTo(panel, QPoint(0, 0)).x(),
+                        panel.target_bubble.mapTo(panel, QPoint(0, 0)).x())
+        self.assertLess(panel.target_bubble.mapTo(panel, QPoint(0, 0)).y(),
+                        panel.composer.mapTo(panel, QPoint(0, 0)).y())
+        ok_target = {"status": "ok", "source_id": "src-1", "page_id": "p-a",
+                     "page_title": "XY 切片", "sample_alias": "样品 A", "data_scope_id": "full"}
+        groups = [{"source_id": "src-1", "alias": "WSe2",
+                   "pages": [{"page_id": "p-a", "title": "XY 切片"},
+                             {"page_id": "p-b", "title": "原始视图"}]},
+                  {"source_id": "src-2", "alias": "Map",
+                   "pages": [{"page_id": "p-c", "title": "Map 切面"}]}]
+        controller.update(target=ok_target, target_pages=groups)
+        self.assertIn("处理对象 · 样品 A / XY 切片", panel.target_bubble.text())
+        menu = self._menu(panel.target_bubble, panel._target_menu)
+        actions = menu.actions()
+        self.assertEqual(actions[0].text(), "使用当前显示的图")
+        page_actions = [action for action in actions if action.data() and action.data() != "refresh"
+                        and isinstance(action.data(), tuple)]
+        self.assertEqual([action.text() for action in page_actions],
+                         ["XY 切片", "原始视图", "Map 切面"])
+        self.assertEqual([action.isChecked() for action in page_actions], [True, False, False])
+        page_actions[1].trigger()
+        self.assertEqual(controller.commands("set_target")[-1][1], ("src-1", "p-b"))
+        actions[0].trigger()
+        self.assertEqual(len(controller.commands("set_target_current")), 1)
+        self.assertEqual(actions[-1].text(), "刷新列表")
+        # While a task is running, choosing another target still dispatches and the notice is shown.
+        controller.update(running=True, state="running", can_stop=True)
+        page_actions[2].trigger()
+        self.assertEqual(controller.commands("set_target")[-1][1], ("src-2", "p-c"))
+        controller.push_notice("当前任务仍处理「样品 A / XY 切片」。", "target_changed_for_next")
+        self.app.processEvents()
+        labels = [label.text() for label in panel.feed.findChildren(QLabel)]
+        self.assertTrue(any("当前任务仍处理「样品 A / XY 切片」。" in text for text in labels))
+        # Unconfirmed targets explain the original target and offer a fresh choice.
+        controller.update(target={"status": "unconfirmed", "source_id": "src-1", "page_id": "p-a",
+                                  "page_title": "XY 切片", "sample_alias": "样品 A",
+                                  "data_scope_id": None})
+        self.assertIn("处理对象 · 需重新确认（原：样品 A / XY 切片）", panel.target_bubble.text())
+
+    def test_result_notice_renders_view_result_button(self):
+        panel, controller = self.panel, self.controller
+        controller.push_entry({"kind": "notice", "text": "任务已完成，结果页「EDC 结果」已生成。",
+                               "code": "result_ready", "result_page_id": "r" * 32,
+                               "result_title": "EDC 结果", "time": 1.0})
+        self.app.processEvents()
+        buttons = [button for button in panel.feed.findChildren(QPushButton)
+                   if button.text() == "查看结果"]
+        self.assertEqual(len(buttons), 1)
+        labels = [label.text() for label in panel.feed.findChildren(QLabel)]
+        self.assertTrue(any("任务已完成，结果页「EDC 结果」已生成。" in text for text in labels))
+        buttons[0].click()
+        self.app.processEvents()
+        self.assertEqual(controller.commands("open_result")[-1][1], ("r" * 32,))
 
     def test_plus_menu_lists_only_skills_in_order(self):
         panel, controller = self.panel, self.controller
@@ -862,7 +940,7 @@ class InputAreaTests(unittest.TestCase):
         controller.push_notice("已压缩较早的对话记录。", "compacted")
         self.assertEqual(len(controller.commands("answer")), 1)
         self.assertEqual(controller.commands("answer")[0][1][0], "q1")
-        self.assertIn("工具调用 (1)", panel.tools_toggle.text())
+        self.assertIn("操作记录 (1)", panel.tools_toggle.text())
         panel._set_tools_visible(True)
         self.assertGreaterEqual(panel.tool_layout.count(), 2)
         self.assertTrue(any("已压缩" in label.text() for label in panel.feed.findChildren(QLabel)))
@@ -1010,7 +1088,7 @@ class SingleWriterAndHookTests(unittest.TestCase):
         controller.update(session_id=stored.id, title="控制器改名", tokens=1234, state="idle")
         self.app.processEvents()
         self.assertEqual(panel.sessions.item(0).text(), "控制器改名")
-        self.assertIn("1.23K tokens", panel.sessions.item(0).toolTip())
+        self.assertIn("用量 1.23K", panel.sessions.item(0).toolTip())
         self.assertEqual(panel.current.title, "控制器改名")
         self.assertEqual(panel.current.tokens, 1234)
         self.assertEqual(panel._snapshot["session_id"], stored.id)

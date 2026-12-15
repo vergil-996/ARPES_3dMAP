@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,12 +12,24 @@ from PyQt5.QtWidgets import QApplication
 from bandscope.agent.deepseek import Settings, Turn
 from bandscope.agent.mcp import Protocol
 from bandscope.agent.tools import Rejected
+from bandscope.app import agent_analysis
+from bandscope.app.agent_jobs import CancelToken, JobRunner
 from bandscope.app.agent_memory import TaskMemory
 from bandscope.app.agent_operations import AgentSession
+from bandscope.app.analysis_operations import EdcAnalysisRequest, resolve_target
 from bandscope.core.axis_interval import AxisInterval
 from bandscope.core.crop_model import CropSelection
 from tests.support.agent_science import pair
 from tests.support.view_recipe import control_window
+
+
+def wait_until(predicate, timeout=5.0, interval=0.005):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
 
 
 class AgentScience(unittest.TestCase):
@@ -71,7 +85,6 @@ class AgentScience(unittest.TestCase):
         before = self.call("get_workspace", {})
         ref = self.temp(**self.scan)
         self.assertEqual(self.call("get_workspace", {}), before)
-        self.assertEqual(self.session.call("commit_result", self.commit(ref))["error_code"], "preview_required")
         preview = self.call("preview", dict(ref, image=True))
         self.approval.assert_not_called()
         self.assertTrue(self.session.take_image(preview["image_id"]).startswith(b"\x89PNG"))
@@ -82,7 +95,7 @@ class AgentScience(unittest.TestCase):
         self.call("preview", retried)
         duplicate = self.session.call("commit_result", dict(self.commit(retried), request_id="duplicate"))
         self.assertEqual(duplicate["error_code"], "repeated_operation")
-        self.confirm.assert_called_once()
+        self.confirm.assert_not_called()
         self.assertEqual(receipt["kind"], "slice_dos")
         page = dict(self.target, page_id=receipt["page_id"])
         info = self.call("describe_page", page)
@@ -137,20 +150,24 @@ class AgentScience(unittest.TestCase):
                 self.assertEqual(tuple(context["slice_info"]["range"]), (4, 7))
                 expected = np.take(self.item.data[..., 0], np.arange(4, 8), axis=normal).sum(axis=normal)
                 np.testing.assert_array_equal(context["data"], expected)
-        self.assertEqual(self.confirm.call_count, 3)
+        self.confirm.assert_not_called()
 
     def test_expiry_decline_and_revision_change_do_not_publish(self):
+        self.session = self.grant("ask")
         before = self.call("get_workspace", {})
         ref = self.temp(**self.scan)
         self.call("preview", ref)
         self.confirm.return_value = False
         self.assertEqual(self.session.call("commit_result", self.commit(ref))["error_code"], "declined")
+        self.confirm.return_value = True
         self.session.results[ref["result_id"]].expires = 0
         self.assertEqual(self.session.call("commit_result", self.commit(ref))["error_code"], "result_expired")
         ref = self.temp(**self.scan)
         self.call("preview", ref)
         self.confirm.side_effect = lambda *_: self.window.core.coords["X"].__setitem__(0, -3) or True
         self.assertEqual(self.session.call("commit_result", self.commit(ref))["reason"], "axes_changed")
+        self.confirm.side_effect = None
+        self.confirm.return_value = True
         self.assertEqual(self.call("get_workspace", {}), before)
 
     def test_preview_with_image_asks_once_and_local_preview_keeps_its_own_permission(self):
@@ -188,7 +205,7 @@ class AgentScience(unittest.TestCase):
         self.session.revoke(end_turn=True)
         self.session = self.grant()
         self.assertEqual(self.session.call("observe_plot", point)["reason"], "image_expired")
-        self.assertEqual(self.approval.call_count, 2)
+        self.approval.assert_not_called()
 
     def test_preview_recheck_does_not_fill_the_gap_between_disjoint_boxes(self):
         boxes = [self.item.box, [22, 25, 21, 24]]
@@ -212,16 +229,16 @@ class AgentScience(unittest.TestCase):
         self.assertTrue(zoom["redrawn"])
         self.assertNotEqual(zoom["image_id"], chart["image_id"])
         self.assertEqual(zoom["panels"][0]["indices"], (19, 19))
-        self.assertEqual(self.approval.call_count, 2)
+        self.approval.assert_not_called()
         measured = self.call("measure", dict(ref, operation="stats"))
         self.assertEqual(measured["measured"]["total"], zoom["region"]["total"])
         self.window.core.coords["X"][0] -= .25
-        self.assertEqual(self.session.call("observe_plot", ref)["reason"], "axes_changed")
+        self.assertEqual(self.session.call("observe_plot", ref)["reason"], "image_expired")
         self.window.core.coords["X"][0] += .25
         self.session.revoke()
         self.session = self.grant()
         self.assertEqual(self.session.call("observe_plot", ref)["reason"], "image_expired")
-        self.assertEqual(self.approval.call_count, 2)
+        self.approval.assert_not_called()
 
     def test_dos_placeholder_corrected_and_resume_does_not_rebuild(self):
         create = dict(self.target, action="energy_dos", request_id="dos")
@@ -234,9 +251,8 @@ class AgentScience(unittest.TestCase):
                 dict(id=str(i), function=dict(name=name, arguments=json.dumps(args)))
                 for i, (name, args) in enumerate(calls)]))]))
             return [turn.execute_next(self.session)[2] for _ in calls]
-        page, failure = batch(("describe_page", dest), ("observe_plot", dict(dest, revision="placeholder")))
-        self.assertEqual(failure["reason"], "invalid_revision")
-        chart, = batch(("observe_plot", dict(dest, revision=page["revision"])))
+        page, chart = batch(("describe_page", dest), ("observe_plot", dict(dest, revision="placeholder")))
+        self.assertTrue(chart["ok"], chart)
         self.assertEqual(chart["curve_count"], 1)
         self.assertEqual(self.session.call("inspect_controls", self.target)["reason"], "focus_changed")
         self.session.revoke(end_turn=True)
@@ -309,9 +325,9 @@ class AgentScience(unittest.TestCase):
     def test_temporary_results_are_bounded_and_eviction_invalidates_an_old_preview(self):
         first = self.temp(**self.scan)
         self.call("preview", first)
-        for _ in range(12):
+        for _ in range(agent_analysis.MAX_RESULTS):
             self.temp(operation="stats", boxes=[self.item.box])
-        self.assertEqual(len(self.session.results), 12)
+        self.assertEqual(len(self.session.results), agent_analysis.MAX_RESULTS)
         error = self.session.call("commit_result", self.commit(first))
         self.assertEqual(error["error_code"], "result_expired")
         self.confirm.assert_not_called()
@@ -332,10 +348,7 @@ class AgentScience(unittest.TestCase):
         params["time_interval"] = AxisInterval.from_indices(
             self.item.coords["delay"], 1, 1, locked=True, axis_key="delay").as_dict()
         changed = self.session.call("preview", ref)
-        self.assertEqual(changed["reason"], "scan_changed")
-        self.assertFalse(changed["requires_user"])
-        self.assertIn("describe_page", changed["next_action"])
-        self.assertIn("只重试该步骤", changed["next_action"])
+        self.assertEqual(changed["error_code"], "result_expired")
         boxes = self.window.selection_controller.page_selections
         page = self.target["page_id"]
         box = CropSelection("3d", ("X", "Y", "E"), (-.1, .1, -.2, .2, -1., 1.))
@@ -345,11 +358,10 @@ class AgentScience(unittest.TestCase):
         self.assertEqual(boxes.add(page, box), 1)
         result = self.session.call("run_selection_edc", dict(
             self.target, revision=before["revision"], request_id="new", register=True, selection_ids=["1"]))
-        self.assertEqual(result["reason"], "selections_changed")
-        self.assertFalse(result["requires_user"])
-        self.assertIn("describe_page", result["next_action"])
+        self.assertTrue(result["ok"], result)
 
     def test_changing_grant_while_confirming_cancels_publication(self):
+        self.session = self.grant("ask")
         ref = self.temp(**self.scan)
         self.call("preview", ref)
         before = set(self.ws.page_specs)
@@ -384,6 +396,7 @@ class AgentScience(unittest.TestCase):
     def test_local_preview_and_confirmation_separate_observations_and_criterion(self):
         from bandscope.ui.agent_common import measurement_text
 
+        self.session = self.grant("ask")
         self.session.show_preview = Mock()
         options = dict(roi_axes=["E", "X"], boxes=[[1, 3, 5, 8], [2, 6, 4, 9]], ranges={"Y": [2, 4]})
         ref = self.temp(operation="stats", border=1, **options)
@@ -422,3 +435,78 @@ class AgentScience(unittest.TestCase):
         self.assertTrue(stopped.wait(timeout=2))
         self.assertFalse(self.session.results)
         self.assertEqual(set(self.ws.page_specs), before)
+
+    def test_measure_background_entry_matches_sync_and_registers(self):
+        sync = self.session.call("measure", self.args | {"operation": "stats"})
+        self.assertTrue(sync["ok"], sync)
+        target = resolve_target(
+            self.window, EdcAnalysisRequest(self.target["source_id"], self.target["page_id"]))
+        page = self.call("describe_page", self.target)
+        source, options = agent_analysis.prepare_measure(
+            self.session, target, page, {"operation": "stats"})
+        self.assertEqual(options["operation"], "stats")
+        jobs = JobRunner()
+        handle = jobs.submit(
+            lambda token, progress: agent_analysis.compute_measure(
+                source, options, cancel_token=token, progress=progress),
+            kind="measure",
+            session_id="session-a",
+            task_id="task-a",
+            batch_id="batch-a",
+        )
+        delivered = []
+        self.assertTrue(wait_until(lambda: delivered.extend(jobs.drain()) or bool(delivered)))
+        self.assertEqual(delivered, [handle])
+        self.assertEqual(handle.progress, 1.0)
+        self.assertEqual(handle.message, "只读测量计算完成")
+        value = handle.result
+        self.assertEqual(value.summary, sync["measured"])
+        background = agent_analysis.finish_measure(self.session, target, page, options, value)
+        self.assertTrue(background["ok"], background)
+        self.assertIn(background["result_id"], self.session.results)
+        self.assertEqual(background["measured"], sync["measured"])
+        self.assertEqual(background["axes"], sync["axes"])
+        self.assertEqual(background["summary"], sync["summary"])
+        self.assertEqual(
+            {key: item for key, item in background.items() if key != "result_id"},
+            {key: item for key, item in sync.items() if key != "result_id"},
+        )
+
+    def test_measure_background_cancel_stops_worker_promptly(self):
+        target = resolve_target(
+            self.window, EdcAnalysisRequest(self.target["source_id"], self.target["page_id"]))
+        page = self.call("describe_page", self.target)
+        source, options = agent_analysis.prepare_measure(
+            self.session, target, page, {"operation": "stats"})
+        started = threading.Event()
+        stopped = threading.Event()
+
+        def slow(source_arg, options_arg, check):
+            started.set()
+            try:
+                while True:
+                    check()
+                    stopped.wait(0.005)
+            finally:
+                stopped.set()
+
+        jobs = JobRunner()
+        with patch("bandscope.app.agent_analysis.measure", slow):
+            handle = jobs.submit(
+                lambda token, progress: agent_analysis.compute_measure(
+                    source, options, cancel_token=token, progress=progress),
+                kind="measure",
+            )
+            self.assertTrue(started.wait(3.0))
+            self.assertTrue(handle.cancel())
+            self.assertTrue(stopped.wait(2.0))
+            self.assertTrue(wait_until(
+                lambda: handle.state == "cancelled" and handle.ended_at is not None))
+            self.assertEqual(jobs.drain(), [])
+            self.assertIsNone(handle.result)
+            self.assertFalse(self.session.results)
+
+        token = CancelToken()
+        token.cancel()
+        with self.assertRaises(Rejected):
+            agent_analysis.compute_measure(source, options, cancel_token=token)

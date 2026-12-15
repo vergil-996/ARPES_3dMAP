@@ -15,6 +15,9 @@ from bandscope.extensions.api import (
     PluginManifest,
 )
 from bandscope.extensions.compat import (
+    AXIS_SLICE_CAPABILITIES,
+    CAPABILITY_HOST_AXIS_SLICES,
+    CAPABILITY_MIN_API_VERSIONS,
     CAPABILITY_VOLUME_MIGRATION_OVERLAY,
     MIGRATION_CAPABILITIES,
     MIGRATION_KINDS,
@@ -141,7 +144,11 @@ class EvaluateCompatibilityTests(unittest.TestCase):
 
     def test_supported_capability_accepted(self):
         for capability in SUPPORTED_CAPABILITIES:
-            self.assertTrue(verdict(capabilities=[capability]).ok)
+            api_version = CAPABILITY_MIN_API_VERSIONS.get(capability, 1)
+            self.assertTrue(
+                verdict(api_version=api_version, capabilities=[capability]).ok,
+                f"{capability} 在 API {api_version} 应被接受",
+            )
 
     def test_api_failure_wins_over_range_failure(self):
         # 判定顺序固定：接口版本 → 主程序版本 → 能力。到处都一样，界面文案才稳定。
@@ -171,7 +178,7 @@ class MigrationCapabilityTests(unittest.TestCase):
         self.assertEqual(
             MIGRATION_CAPABILITIES, (CAPABILITY_VOLUME_MIGRATION_OVERLAY,)
         )
-        self.assertEqual(SUPPORTED_API_VERSIONS, frozenset({1, 2, 3, 5, 6}))
+        self.assertEqual(SUPPORTED_API_VERSIONS, frozenset({1, 2, 3, 5, 6, 7}))
 
     def test_plugin_declaring_the_migration_capability_is_accepted(self):
         result = verdict(
@@ -196,6 +203,106 @@ class MigrationCapabilityTests(unittest.TestCase):
         self.assertEqual(TRANSITION_KIND_MIGRATE_IN, "migrate_in")
         self.assertNotIn(TRANSITION_KIND_MIGRATE_OUT, ("exit", "enter"))
         self.assertNotIn(TRANSITION_KIND_MIGRATE_IN, ("exit", "enter"))
+
+
+class Api7CompatibilityTests(unittest.TestCase):
+    """API 7 与 host_axis_slices 是加法式扩展；旧版本和旧插件行为保持不变。"""
+
+    def test_supported_set_includes_7_and_capability_is_supported(self):
+        self.assertIn(7, SUPPORTED_API_VERSIONS)
+        self.assertIn(CAPABILITY_HOST_AXIS_SLICES, SUPPORTED_CAPABILITIES)
+        self.assertEqual(
+            AXIS_SLICE_CAPABILITIES, (CAPABILITY_HOST_AXIS_SLICES,)
+        )
+        self.assertEqual(CAPABILITY_HOST_AXIS_SLICES, "host_axis_slices")
+
+    def test_api7_plugin_with_capability_is_accepted(self):
+        result = verdict(
+            api_version=7,
+            capabilities=["opacity_multiplier", "host_axis_slices"],
+        )
+        self.assertTrue(result.ok, result.reason)
+        manifest = PluginManifest.from_mapping(
+            manifest_payload(
+                api_version=7,
+                capabilities=["opacity_multiplier", "host_axis_slices"],
+            )
+        )
+        manifest.check_compatibility("1.11.2")
+
+    def test_axis_slice_capability_requires_api7_declaration(self):
+        result = verdict(
+            api_version=6,
+            capabilities=["opacity_multiplier", "host_axis_slices"],
+        )
+        self.assertFalse(result.ok)
+        self.assertTrue(result.api_ok)
+        self.assertFalse(result.capabilities_ok)
+        self.assertIn("host_axis_slices", result.reason)
+        self.assertIn("7", result.reason)
+        with self.assertRaises(PluginCompatibilityError) as context:
+            PluginManifest.from_mapping(
+                manifest_payload(
+                    api_version=6,
+                    capabilities=["opacity_multiplier", "host_axis_slices"],
+                )
+            ).check_compatibility("1.11.2")
+        self.assertIn("7", str(context.exception))
+        self.assertTrue(verdict(api_version=6).ok)
+        for api_version in (1, 2, 3, 5, 6):
+            with self.subTest(api_version=api_version):
+                rejected = verdict(
+                    api_version=api_version,
+                    capabilities=["host_axis_slices"],
+                )
+                self.assertFalse(rejected.ok)
+                self.assertFalse(rejected.capabilities_ok)
+                self.assertIn("host_axis_slices", rejected.reason)
+                self.assertIn("7", rejected.reason)
+
+    def test_api4_is_still_rejected(self):
+        result = verdict(api_version=4)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.api_ok)
+        self.assertIn("4", result.reason)
+
+    def test_legacy_api_versions_and_old_manifests_are_unchanged(self):
+        for api_version in (1, 2, 3, 5, 6):
+            with self.subTest(api_version=api_version):
+                self.assertTrue(verdict(api_version=api_version).ok)
+        legacy = PluginManifest.from_mapping(manifest_payload())
+        legacy.check_compatibility("1.11.2")
+
+    def test_api7_requires_host_interface_7_and_names_required_version(self):
+        result = verdict(
+            api_version=7,
+            capabilities=["host_axis_slices"],
+            supported_apis={1, 2, 3, 5, 6},
+        )
+        self.assertFalse(result.ok)
+        self.assertFalse(result.api_ok)
+        self.assertIn("7", result.reason)
+        self.assertIn("1、2、3、5、6", result.reason)
+
+    def test_api7_missing_host_capability_is_rejected_and_names_capability(self):
+        result = verdict(
+            api_version=7,
+            capabilities=["opacity_multiplier", "host_axis_slices"],
+            supported_capabilities={"opacity_multiplier"},
+        )
+        self.assertFalse(result.ok)
+        self.assertFalse(result.capabilities_ok)
+        self.assertEqual(result.missing_capabilities, ("host_axis_slices",))
+        self.assertIn("host_axis_slices", result.reason)
+
+    def test_unknown_capability_is_still_refused_next_to_api7(self):
+        result = verdict(
+            api_version=7,
+            capabilities=["host_axis_slices", "teleport"],
+        )
+        self.assertFalse(result.ok)
+        self.assertFalse(result.capabilities_ok)
+        self.assertEqual(result.missing_capabilities, ("teleport",))
 
 
 class VersionOrderingTests(unittest.TestCase):

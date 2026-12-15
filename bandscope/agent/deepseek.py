@@ -55,9 +55,7 @@ SCIENCE = (
     "不预设位置、阈值或物理归属。缺少必要依据时尽早询问，不提交。只读任务完成后直接回答。"
 )
 DELIVERY = (
-    "用户需要登记结果且证据充分时，留足 5 次请求依次完成 measure 试算、preview 核对、"
-    "commit_result 提交、describe_page 回读 result_page_id 和最终回答。"
-    "提交判据由用户确认，写明依据和实际范围。"
+    "用户需要登记结果且证据充分时，可直接调用 commit_result 提交并说明依据和实际范围。"
 )
 
 
@@ -66,7 +64,7 @@ class Settings:
     key: str = field(repr=False)
     endpoint: str = ENDPOINT
     model: str = MODEL
-    timeout: int = 90
+    timeout: int = 180
 
     def supports_plot(self):
         return self.url().hostname == "api.deepseek.com" and self.model == "deepseek-flash"
@@ -201,10 +199,10 @@ class Turn:
     """
 
     def __init__(self, settings, tools, prompt, *, effort="max", focus=None, history=(),
-                 steps=0, seconds=300, budget=0, context=DEFAULT_CONTEXT, on_compact=None,
+                 steps=0, seconds=0, budget=0, context=DEFAULT_CONTEXT, on_compact=None,
                  instruction=None):
         settings.url()
-        if steps < 0 or seconds <= 0 or budget < 0 or not MIN_CONTEXT <= context <= MAX_CONTEXT:
+        if steps < 0 or seconds < 0 or budget < 0 or not MIN_CONTEXT <= context <= MAX_CONTEXT:
             raise Rejected("invalid_limits")
         self.settings = settings
         self.tools = dict(tools)
@@ -247,7 +245,7 @@ class Turn:
         self.used = 0
         self._synced = len(self.messages)
         self.on_compact = on_compact
-        self.deadline = time.monotonic() + seconds
+        self.deadline = (time.monotonic() + seconds) if seconds > 0 else None
         self.seen = {}
         self.recovery = Recovery()
         self._calls = {}
@@ -257,8 +255,14 @@ class Turn:
         self.summary = []
 
     def check(self):
-        if (self.budget is not None and self.tokens >= self.budget) or time.monotonic() >= self.deadline:
+        if ((self.budget is not None and self.tokens >= self.budget)
+                or (self.deadline is not None and time.monotonic() >= self.deadline)):
             raise Rejected("budget_exceeded")
+
+    def _http_timeout(self):
+        if self.deadline is None:
+            return self.settings.timeout
+        return min(self.settings.timeout, max(1, self.deadline - time.monotonic()))
 
     def _size(self):
         image_tokens = len(self._images) * 1024
@@ -325,8 +329,7 @@ class Turn:
         body = self._body([{"role": "system", "content": SUMMARY_INSTRUCTION}, *plain,
                            {"role": "user", "content": "请把以上历史压缩成摘要。"}], SUMMARY_TOKENS)
         try:
-            reply = transport(self.settings, body, min(self.settings.timeout,
-                                                        max(1, self.deadline - time.monotonic())), None)
+            reply = transport(self.settings, body, self._http_timeout(), None)
             text = reply["choices"][0]["message"].get("content")
             usage = reply.get("usage") or {}
         except Exception:
@@ -390,8 +393,7 @@ class Turn:
                 {"type": "function", "function": {"name": k, "description": t.description,
                                                   "parameters": t.schema()}}
                 for k, t in self.tools.items()]
-        return transport(settings, body, min(settings.timeout,
-                                             max(1, self.deadline - time.monotonic())), on_delta)
+        return transport(settings, body, self._http_timeout(), on_delta)
 
     def receive(self, response):
         """The reply to the latest request. Its usage is recorded on that request's entry."""
@@ -473,7 +475,8 @@ class Turn:
         if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
                 or not math.isfinite(seconds) or seconds < 0):
             raise Rejected("invalid_limits")
-        self.deadline += float(seconds)
+        if self.deadline is not None:
+            self.deadline += float(seconds)
         return self.deadline
 
     def execute_next(self, session):
@@ -487,8 +490,8 @@ class Turn:
             if name not in self.tools or (name == "preview" and args.get("image")
                                           and "observe_plot" not in self.tools):
                 result = failure("image_declined", executed=False)
-            elif (is_write(name, args) and key in self.seen and
-                  self.seen[key] != args.get("request_id")):
+            elif (is_write(name, args) and name not in ("operate_control", "manage_view")
+                  and key in self.seen and self.seen[key] != args.get("request_id")):
                 result = failure("repeated_operation", executed=False,
                                  next_action="此写入已成功，请核对原回执并继续后续步骤。")
             else:

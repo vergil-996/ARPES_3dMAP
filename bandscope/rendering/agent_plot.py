@@ -73,7 +73,7 @@ def _save(figure):
 
 def _curve(context, page, flip):
     curves = [context] if context["view"] == "1d" else context["curves"]
-    if not 1 <= len(curves) <= 12:
+    if not 1 <= len(curves) <= 64:
         raise Rejected("plot_limit")
     figure = Figure(figsize=(7.2, 4.6), layout="constrained")
     axes = figure.subplots()
@@ -110,8 +110,6 @@ def _maps(context, args, previous, flip):
         masks = None if mask is None else np.moveaxis(mask, normal, 0)
         frames = [(planes[index-low], None if masks is None else masks[index-low]) for index in indices]
     else:
-        if "indices" in args or "plane" in args:
-            raise invalid("plane", "二维切片请省略 plane 和 indices")
         info = context["slice_info"]
         normal = int(info["axis"])
         layers = tuple(map(int, info["range"])) if "range" in info else (int(info["index"]),) * 2
@@ -146,7 +144,7 @@ def _maps(context, args, previous, flip):
                                            "并按新的 image_id 重新取图，只重试该步骤。")
             slices.append(slice(start - lower, stop - lower + 1))
         values = frame[tuple(slices)]
-        if values.size * len(panels) > 3_000_000:
+        if values.size * len(panels) > 20_000_000:
             raise Rejected("plot_limit")
         if mask is not None:
             values = np.where(mask[tuple(slices)], values, np.nan)
@@ -196,8 +194,6 @@ def render_plot(context, page, args, previous=None, *, flip=False):
     if not context or context.get("crop_empty"):
         raise Rejected("empty_plot")
     if context["view"] in ("1d", "1d_comparison"):
-        if args.keys() & {"indices", "plane", "region"}:
-            raise invalid("plane", "一维曲线请省略 plane、indices 和 region")
         return _curve(context, page, flip)
     if context["view"] not in ("2d", "3d"):
         raise Rejected("unsupported_page_kind")

@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QContextMenuEvent
-from PyQt5.QtWidgets import QApplication, QLabel, QMenu, QPushButton, QWidget
+from PyQt5.QtWidgets import QAbstractButton, QApplication, QLabel, QMenu, QPushButton, QWidget
 
 from bandscope.agent.sessions import Session, SessionStore
 from bandscope.ui.agent_config import AgentConfig
@@ -196,6 +196,76 @@ class AgentSessionListTests(unittest.TestCase):
         bottom = p.sessions.viewport().rect().bottomLeft() + QPoint(4, -2)
         self.assertGreater(bottom.y(), 32 * len(ORDER))
         self.assertIsNone(right_click(p, bottom))
+
+    def test_other_session_events_update_summary_not_the_visible_feed(self):
+        p = self.panel
+        visible = p.current.id
+        other_id = self.saved[1].id
+        before = feed_text(p)
+        p._on_event({"type": "entry", "session_id": other_id, "task_id": "task-b",
+                     "batch_id": "batch-b",
+                     "entry": {"kind": "assistant", "text": "后台会话的新回复"}})
+        p._on_event({"type": "notice", "session_id": other_id, "task_id": "task-b",
+                     "batch_id": "batch-b", "text": "后台通知", "code": "background_done"})
+        self.assertEqual(p.current.id, visible)
+        self.assertEqual(feed_text(p), before)
+        self.assertNotIn("后台会话的新回复", feed_text(p))
+        self.assertNotIn("后台通知", feed_text(p))
+        summary = p.session_summary(other_id)
+        self.assertIsNotNone(summary)
+        self.assertTrue(summary["unread"])
+        self.assertEqual(summary["last_type"], "notice")
+        visible_summary = p.session_summary(visible)
+        self.assertFalse(visible_summary and visible_summary.get("unread"))
+        # Switching to that session clears its unread marker and shows only its content.
+        p.sessions.setCurrentRow(1)
+        self.assertEqual(p.current.id, other_id)
+        self.assertEqual(p.session_summary(other_id)["unread"], False)
+
+    def test_restored_disk_card_is_disabled_and_clicking_has_no_effect(self):
+        p = self.panel
+        now = time.time()
+        session = Session(title="旧卡片会话", created=now - 1, updated=now + 10)
+        session.entries.append({"kind": "user", "text": "旧的问题"})
+        card = {"kind": "permission", "id": "perm-old", "status": "open",
+                "title": "旧许可", "target": "文件", "impact": "写入",
+                "preview": {}, "details": {}, "forced": False, "note": ""}
+        session.entries.append({"kind": "permission", "id": "perm-old", "card": card,
+                                "time": now, "turn": 0})
+        self.store.save(session)
+        p._reload_sessions()
+        self.app.processEvents()
+        row = next(index for index in range(p.sessions.count())
+                   if p.sessions.item(index).data(Qt.UserRole) == session.id)
+        p.sessions.setCurrentRow(row)
+        self.app.processEvents()
+        widget = p._card_widgets.get("perm-old")
+        self.assertIsNotNone(widget)
+        buttons = widget.findChildren(QAbstractButton)
+        self.assertTrue(buttons)
+        self.assertTrue(all(not button.isEnabled() for button in buttons))
+        self.assertFalse(p._card_dispatch("approve", "perm-old"))
+        self.assertFalse(p._card_dispatch("decline", "perm-old"))
+        self.assertFalse(p._card_dispatch("cancel_card", "perm-old"))
+        self.assertEqual(p.controller.snapshot()["pending_cards"], [])
+        self.assertTrue(hasattr(p.controller, "approve"))
+
+    def test_input_drafts_are_kept_per_session(self):
+        p = self.panel
+        first_id = p.current.id
+        p.prompt.setPlainText("第一份草稿")
+        p.sessions.setCurrentRow(1)
+        other_id = p.current.id
+        self.assertNotEqual(first_id, other_id)
+        self.assertEqual(p.prompt.toPlainText(), "")
+        p.prompt.setPlainText("第二份草稿")
+        p.sessions.setCurrentRow(0)
+        self.assertEqual(p.current.id, first_id)
+        self.assertEqual(p.prompt.toPlainText(), "第一份草稿")
+        self.assertEqual(p.session_host.draft_for(other_id), "第二份草稿")
+        p.sessions.setCurrentRow(1)
+        self.assertEqual(p.prompt.toPlainText(), "第二份草稿")
+        self.assertEqual(p.session_host.draft_for(first_id), "第一份草稿")
 
 
 if __name__ == "__main__":

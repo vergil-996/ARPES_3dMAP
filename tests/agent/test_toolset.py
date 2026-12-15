@@ -24,6 +24,10 @@ class ToolDeclarationTests(unittest.TestCase):
                      "task_status", "task_stop"):
             self.assertEqual(tools.TOOLS[name].version, 1)
             self.assertIn(name, tools.TOOLS)
+        self.assertIn("plugin_map", tools.TOOLS["export_map"].description)
+        self.assertIn("Built-in 2D result pages", tools.TOOLS["export_map"].description)
+        self.assertIn("create_axis_slices", tools.TOOLS["query_plugin_api"].description)
+        self.assertIn("empty list", tools.TOOLS["list_plugin_actions"].description)
 
     def test_required_tool_names_exist(self):
         for name in (
@@ -69,6 +73,25 @@ class ToolDeclarationTests(unittest.TestCase):
                          frozenset({grants.REAL}))
         self.assertEqual(tools.required_scopes("write_project_file", {}), frozenset())
         self.assertEqual(tools.required_scopes("retired_name", {}), frozenset())
+
+    def test_page_tools_make_target_optional(self):
+        page_tools = ("describe_page", "observe_plot", "measure", "preview", "commit_result",
+                      "manage_view", "create_result", "inspect_controls", "operate_control",
+                      "run_selection_edc", "export_1d", "export_map")
+        for name in page_tools:
+            spec = tools.TOOLS[name]
+            self.assertIn("source_id", spec.properties, name)
+            self.assertIn("page_id", spec.properties, name)
+            self.assertNotIn("source_id", spec.required, name)
+            self.assertNotIn("page_id", spec.required, name)
+        tools.TOOLS["describe_page"].validate({})
+        tools.TOOLS["inspect_controls"].validate({"section": "main"})
+        tools.TOOLS["manage_view"].validate({"action": "zoom", "request_id": "r"})
+        tools.TOOLS["run_selection_edc"].validate({"revision": "a" * 24, "request_id": "r"})
+        tools.TOOLS["export_1d"].validate({"revision": "a" * 24, "request_id": "r",
+                                            "kind": "data", "fmt": "csv", "filename": "a.csv"})
+        with self.assertRaises(Rejected):
+            tools.TOOLS["describe_page"].validate({"source_id": 5})
 
     def test_oneshot_code_shape(self):
         tool = tools.TOOLS["run_oneshot_code"]

@@ -71,6 +71,7 @@ from bandscope.app.crop_integration import (
 )
 from bandscope.app.edc_integration import EDC_SOURCE_KEY, EdcIntegrationMixin
 from bandscope.app.path_slice_integration import PathSliceController
+from bandscope.app import axis_slice_operations
 from bandscope.app.enhancement_integration import EnhancementInteractionMixin
 from bandscope.app.source_workspace import SourceWorkspaceMixin
 from bandscope.app.time_interval_integration import TimeIntervalMixin
@@ -5737,45 +5738,9 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return params
 
     def _compute_frozen_axis_source(self, snapshot, *, time_interval=None, rotation_angle=None):
-        if not isinstance(snapshot, dict):
-            return None
-        kind = str(snapshot.get("page_kind") or "")
-        if kind not in {"home", "second_derivative"}:
-            return None
-        params = copy.deepcopy(snapshot.get("params") or {})
-        if isinstance(time_interval, dict):
-            params["time_interval"] = copy.deepcopy(time_interval)
-        source_spec = AnalysisPageSpec(
-            page_id="__axis_slice_source__",
-            title="切片来源",
-            page_kind=kind,
-            source_module="axis_slice",
-            params=params,
-            data_scope_id=str(snapshot.get("data_scope_id", "full")),
+        return axis_slice_operations.compute_frozen_axis_source(
+            self, snapshot, time_interval=time_interval, rotation_angle=rotation_angle
         )
-        source_spec._local_crop_cache_owner = str(
-            snapshot.get("cache_page_id", source_spec.page_id)
-        )
-        previous_rotation = self.rotation_angle
-        source_rotation = (
-            snapshot.get("rotation_angle", previous_rotation)
-            if rotation_angle is None else rotation_angle
-        )
-        try:
-            self.rotation_angle = float(source_rotation)
-            context = self._compute_render_context(source_spec)
-        finally:
-            self.rotation_angle = previous_rotation
-        if context is None or context.get("crop_empty") or context.get("view") != "3d":
-            return None
-        if context.get("data_bounds") is not None and scoped_descriptor_from_array(context["data"]) is None:
-            full_shape = tuple(context.get("full_shape", self.core.raw_data.shape[:3]))
-            descriptor = DataScopeDescriptor(
-                "axis_slice_source", full_shape + (int(self.core.raw_data.shape[3]),),
-                tuple(int(value) for value in context["data_bounds"]),
-            )
-            context = dict(context, data=ScopedSpatialArray(context["data"], descriptor))
-        return context
 
     def _derived_source_spec(self, snapshot, *, time_interval=None):
         if not isinstance(snapshot, dict):
@@ -9341,21 +9306,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.auto_refresh_integral(exact=True)
 
     def _freeze_axis_source_page(self, source):
-        params = copy.deepcopy(source.params)
-        for key in list(params):
-            if key.startswith("_restored_"):
-                params.pop(key, None)
-        if source.page_kind == "home":
-            params.update(self._time_interval_params_for_spec(source))
-            params["clip_ranges"] = copy.deepcopy(self.clip_ranges)
-            params["home_slice_info"] = copy.deepcopy(self.home_slice_info)
-        return {
-            "page_kind": source.page_kind,
-            "params": params,
-            "data_scope_id": source.data_scope_id,
-            "rotation_angle": self._rotation_angle_for_spec(source),
-            "cache_page_id": str(source.page_id),
-        }
+        return axis_slice_operations.freeze_axis_source(self, source)
 
     def _freeze_derived_source(self, source, *, regions=None):
         snapshot = self._freeze_axis_source_page(source)
@@ -9370,56 +9321,7 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         return snapshot
 
     def _build_canvas_axis_slice_spec(self, source, axis_index):
-        snapshot = self._freeze_axis_source_page(source)
-        context = self._compute_frozen_axis_source(snapshot)
-        if context is None:
-            return None
-        axis_index = int(axis_index)
-        key = AnalyzerCore.AXIS_INDEX_MAP[axis_index]
-        coords = self._coords_for_axis(axis_index)
-        bounds = context.get("data_bounds") or [
-            value for size in context["data"].shape[:3] for value in (0, size - 1)
-        ]
-        low_bound, up_bound = sorted(int(value) for value in bounds[2 * axis_index:2 * axis_index + 2])
-        effective = coords[low_bound:up_bound + 1]
-        if not effective.size:
-            return None
-        minimum = float(np.min(effective))
-        maximum = float(np.max(effective))
-        single = effective.size == 1 or minimum == maximum
-        low = minimum if single else minimum + (maximum - minimum) * 0.25
-        up = minimum if single else minimum + (maximum - minimum) * 0.75
-        interval = AxisInterval(
-            minimum, maximum, low=low, up=up, locked=single, axis_key=key,
-        )
-        low_index, up_index = interval.to_indices(coords)
-        mid_index = int(np.clip(nearest_index(coords, interval.center), low_index, up_index))
-        params = {
-            "axis_index": axis_index,
-            "axis_name": ["X轴", "Y轴", "Z轴"][axis_index],
-            "axis_domain": {"minimum": minimum, "maximum": maximum},
-            "axis_interval": interval.as_dict(),
-            "low": int(low_index),
-            "up": int(up_index),
-            "mid": int(mid_index),
-            "source_page_kind": source.page_kind,
-            "source_3d": snapshot,
-            "3d_source_page_id": source.page_id,
-            **self._time_interval_params_for_spec(source),
-        }
-        plane = {0: "YZ", 1: "XZ", 2: "XY"}[axis_index]
-        spec = AnalysisPageSpec(
-            page_id=self._make_page_id(),
-            title=self._make_unique_page_title(f"{plane} 切片"),
-            page_kind="axis_integral",
-            source_module="canvas_axis_slice",
-            source_page_id=source.page_id,
-            source_title=source.title,
-            data_scope_id=source.data_scope_id,
-            params=params,
-        )
-        self._seed_control_state_for_spec(spec)
-        return spec
+        return axis_slice_operations.build_axis_slice_spec(self, source, axis_index)
 
     def on_canvas_axis_slice(self, plane):
         source = self.left_workspace.current_spec()

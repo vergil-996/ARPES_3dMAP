@@ -38,8 +38,41 @@ _MARGIN = 24
 LAMP_ON = "#FFFFFF"
 
 
-def activity_state(dialog):
-    """窗口此刻对外呈现的状态与一行说明；只读，不改任何状态。"""
+def _dialog_waiting_sessions(dialog):
+    getter = getattr(dialog, "waiting_sessions", None)
+    if not callable(getter):
+        return []
+    try:
+        items = getter()
+    except Exception:
+        return []
+    return list(items) if isinstance(items, (list, tuple)) else []
+
+
+def _dialog_running_sessions(dialog):
+    getter = getattr(dialog, "running_sessions", None)
+    if not callable(getter):
+        return []
+    try:
+        items = getter()
+    except Exception:
+        return []
+    return list(items) if isinstance(items, (list, tuple)) else []
+
+
+def _dialog_unread_sessions(dialog):
+    getter = getattr(dialog, "unread_sessions", None)
+    if not callable(getter):
+        return []
+    try:
+        items = getter()
+    except Exception:
+        return []
+    return list(items) if isinstance(items, (list, tuple)) else []
+
+
+def _intrinsic_activity_state(dialog):
+    """当前显示会话与窗口级确认/未读本身的状态，尚未汇总其他会话。"""
     if getattr(dialog, "_confirming", False):
         name = getattr(dialog, "_awaiting_name", "")
         return WAITING, f"正在等你确认：{name}" if name else "正在等你确认"
@@ -92,6 +125,27 @@ def activity_state(dialog):
     if getattr(dialog, "_unread", False):
         return UNREAD, getattr(dialog, "_unread_text", "") or "有未读的回复"
     return IDLE, "空闲"
+
+
+def activity_state(dialog):
+    """窗口此刻对外呈现的状态与一行说明；只读，不改任何状态。
+
+    后台会话有询问时，浮球汇总「有几个会话在等你确认」，而当前会话的具体等待
+    文案保持不变。"""
+    state, detail = _intrinsic_activity_state(dialog)
+    waiting = _dialog_waiting_sessions(dialog)
+    if waiting:
+        count = len(waiting)
+        if state == WAITING and count == 1:
+            return WAITING, detail
+        return WAITING, f"有 {count} 个会话在等你确认"
+    unread = _dialog_unread_sessions(dialog)
+    if unread and state == IDLE:
+        return UNREAD, f"有 {len(unread)} 个会话已完成，点开查看"
+    running = _dialog_running_sessions(dialog)
+    if running and state == IDLE:
+        return WORKING, f"有 {len(running)} 个会话正在运行"
+    return state, detail
 
 
 def _mix(start, end, share):
@@ -451,6 +505,9 @@ class AgentPet(_StateGlyph):
         menu = QMenu(self)
         menu.setStyleSheet(theme.context_menu_qss())
         menu.addAction("打开 Agent 窗口", self.open_requested.emit)
+        waiting = _dialog_waiting_sessions(self.dialog)
+        if waiting:
+            menu.addAction(f"查看等待确认的会话（{len(waiting)}）", self.open_requested.emit)
         menu.addAction("隐藏浮标", self.hide_requested.emit)
         return menu
 

@@ -10,14 +10,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from dataclasses import replace
 from pathlib import Path
 
 from bandscope.agent import policy
+from bandscope.agent.intent import (
+    INTENT_AMBIGUOUS, INTENT_CANCEL_STEP, INTENT_NONE, INTENT_PAUSE, INTENT_RESUME,
+    INTENT_STOP, IntentContext, IntentDecision, blank_view_request, classify, has_affirmative,
+    has_consent, is_negative_reply, looks_like_cancel_command,
+)
 from bandscope.agent.deepseek import Turn
 from bandscope.agent.recovery import fingerprint
 from bandscope.agent.sessions import Session, SessionStore, auto_title, clean_history, jsonable, tool_entry
@@ -28,10 +35,26 @@ from bandscope.agent.task_state import (
     WAITING_PERMISSION, WAITING_PLAN, Criterion, TaskRecord, is_progress, transition,
 )
 from bandscope.agent.tools import TOOLS, Rejected, failure, is_write, toolset
+from bandscope.app.agent_conflicts import (
+    ACTION_ALLOW, ACTION_ASK, ACTION_FORK, ACTION_FORK_DRAFT, ACTION_PAUSE_ASK, ACTION_RENAME,
+    EFFECT_DATA, EFFECT_DISPLAY, EFFECT_EXPORT, EFFECT_PLUGIN_PROJECT, EFFECT_PLUGIN_TRIAL,
+    REASON_DATA_DIFFERENT_PARAMS, REASON_DATA_SAME_PARAMS, REASON_DISPLAY_CHANGED_SINCE_SEEN,
+    REASON_DISPLAY_SAME_VALUE, REASON_PLUGIN_TRIAL_CONFLICT, REASON_SESSION_CLOSED,
+    REASON_TASK_STOPPED, ConflictCoordinator, Decision,
+)
 from bandscope.app.agent_memory import TaskMemory
-from bandscope.app.agent_operations import AgentSession
+from bandscope.app.agent_operations import (
+    AgentSession, DEFERRED_TIMEOUTS, DEFERRED_TOOLS, DeferredCall, DeferredStage, PAGE_TOOLS,
+    display_digest, result_pages,
+)
+from bandscope.app.agent_target import (
+    CURRENT_MISSING_MESSAGE, CURRENT_NOT_ALLOWED_MESSAGE, TARGET_NONE, TARGET_OK,
+    TARGET_UNCONFIRMED, TaskBinding, build_binding, change_question, current_display,
+    display_page_request, invalid_reason, lost_notice, make_target, mismatch_message,
+    normalize_target, page_title, source_pages, target_label, target_status,
+)
 
-SEGMENT_SECONDS = 300.0
+SEGMENT_SECONDS = None
 MAX_APPENDS = 8
 RESERVED_PATH_OPTIONS = ("switch_to_authoring", "oneshot_code", "manual_input")
 ACTIVE_STATES = (PREPARING, RUNNING, WAITING_ANSWER, WAITING_PERMISSION, WAITING_PLAN,
@@ -51,6 +74,14 @@ _PROJECT_TOOL_NAMES = (
     "list_plugin_actions", "describe_plugin_action", "run_plugin_action",
 )
 _PLUGIN_ID = re.compile(r"[a-z][a-z0-9_-]{1,47}")
+_VIEW_ACTIONS_CHANGING = frozenset({"new", "open", "activate", "switch_source", "zoom", "unzoom"})
+_VIEW_CONFIRM_DECLINED_NEXT = "用户暂不切换画面；请说明需要用户手动切换，或改用不需要切换的做法。"
+_VIEW_CONFIRM_DECLINED_MESSAGE = "用户暂不切换画面。"
+_VIEW_CONFIRM_NEGATIVE_TERMS = (
+    "先不切", "不切", "别切", "不用切", "不要切", "先不", "暂时不", "先别", "不需要", "不必",
+    "不要", "不用", "算了", "不看了", "不看", "不打开", "不换", "不改", "不去了", "不行",
+    "不可以", "不好",
+)
 _SAVE_REQUEST = re.compile(
     r"(?:(?:请|帮我|麻烦)?(?:把|将).{0,120}?(?:保存|存|制作|创建|生成|整理|记录).{0,16}?"
     r"(?:为|成|作|作为)?\s*(?:一个|一份|个)?\s*(?:Skill|技能))"
@@ -97,6 +128,7 @@ _FORBIDDEN_EVIDENCE = frozenset({
     "已启动", "started", "已写好", "written", "已发送", "sent",
 })
 _JSON_LIMIT = 200_000
+_HEX_PAGE_ID = re.compile(r"^[0-9a-fA-F]{32}$")
 
 CONCISE_RETRY_NOTE = ("请简洁作答：减少说明性文字，直接给出下一步工具调用或简短结论；"
                       "代码只放在工具参数里，不要粘贴到回复正文。")
@@ -141,10 +173,23 @@ def _file_sha256(path):
         return ""
 
 
+def _view_confirm_negative(text):
+    """Refusal of a proposed view switch; the shared rule also covers 不能 / 不想 / 不是."""
+    if is_negative_reply(text):
+        return True
+    compact = re.sub(r"[\s，,。．.！!？?、；;：:～~…·—\-‐'\"“”‘’「」『』（）()\[\]【】<>《》]+", "", str(text or "").lower())
+    if not compact:
+        return False
+    if compact in ("不", "不了", "否", "不用了", "不要了", "不切了", "先不切", "算了"):
+        return True
+    return any(term in compact for term in _VIEW_CONFIRM_NEGATIVE_TERMS)
+
+
 class TaskController:
     """Owns one window's foreground Agent task, its grant, cards and persistence."""
 
-    def __init__(self, window, config, *, store=None, listener=None, clock=None, transport=None):
+    def __init__(self, window, config, *, store=None, listener=None, clock=None, transport=None,
+                 managed=False):
         self.window = window
         self.config = config
         self.store = store if store is not None else getattr(config, "sessions", None) or SessionStore()
@@ -221,6 +266,20 @@ class TaskController:
         self._resume_prompt = None
         self._pending_turn_prompt = None
         self._pending_turn_reset_segment = False
+        self._pending_intent_directives = []
+        self._ambiguous_pending = None
+        self._cancelled_steps = []
+        self._blank_view_requested = False
+        self._blank_view_consented = False
+        self._view_confirm_pending = False
+        self._view_confirm = None
+        self._view_switch_consented = False
+        self._target = None
+        self._binding = None
+        self._pending_binding_revision = None
+        self._result_pages = []
+        self._background_tokens = {}
+        self._in_flight_step = None
         self._plan_no_card_retry = False
         self._pending_compactions = []
         self._recompose_turn = False
@@ -235,6 +294,30 @@ class TaskController:
         self._intent_seq = 0
         self._last_saved_state = None
         self._suppress_state = 0
+        # Session / task / batch identity (stage 3A) and the 3B job-runner hook.
+        self.managed = bool(managed)
+        self.bound_session_id = None
+        self.jobs = None
+        self._deferred = None
+        self._deferred_ids = []
+        self.deferred_timeouts = dict(DEFERRED_TIMEOUTS)
+        self._idle_task_id = "idle-" + uuid.uuid4().hex[:12]
+        self._run_nonce = uuid.uuid4().hex[:8]
+        self._batch_seq = 0
+        self._batch_id = ""
+        self._card_meta = {}
+        # Window-level conflict coordination (stage 4A): shared coordinator is injected by
+        # AgentSessionHost; a standalone controller creates its own on first use.
+        self.conflicts = None
+        self._conflict_owned = False
+        self._conflict_task_key = None
+        self._conflict_hold = None
+        self._conflict_wait = None
+        self._conflict_override = None
+        self._conflict_active_call_id = ""
+        self._conflict_call_meta = {}
+        self._viewed = True
+        self._new_batch()
 
     # ------------------------------------------------------------------ utilities
 
@@ -253,20 +336,57 @@ class TaskController:
     def _mono_real(self):
         return time.monotonic()
 
+    def _task_identifier(self):
+        task = self.task
+        return str(getattr(task, "id", "") or self._idle_task_id)
+
+    def _new_batch(self):
+        self._batch_seq += 1
+        self._batch_id = "%s:%d:%d:%s" % (self._task_identifier(), self._task_token,
+                                          self._batch_seq, self._run_nonce)
+        return self._batch_id
+
+    def _scope_identifiers(self):
+        session = self.session
+        sid = self.bound_session_id or (getattr(session, "id", "") if session is not None else "")
+        return {"session_id": str(sid or ""), "task_id": self._task_identifier(),
+                "batch_id": self._batch_id or ""}
+
+    def scope_ids(self):
+        """Current session/task/batch identifiers (also used by 3B background jobs)."""
+        return self._scope_identifiers()
+
     def _emit(self, event):
+        if self.closed or not isinstance(event, dict):
+            return
         listener = self.listener
         if callable(listener):
-            listener(event)
+            out = dict(event)
+            scope = self._scope_identifiers()
+            out["session_id"] = scope["session_id"]
+            out["task_id"] = scope["task_id"]
+            out["batch_id"] = scope["batch_id"]
+            listener(out)
 
-    def _notice(self, text, code=""):
+    def _notice(self, text, code="", detail=None, *, result_page_id=None, result_title=None):
         text = str(text)
         code = str(code or "")[:64]
         entry = {"kind": "notice", "text": text, "code": code, "time": _now(),
                  "turn": self._turn_index}
+        event = {"type": "notice", "text": text, "code": code}
+        if detail:
+            entry["detail"] = str(detail)
+            event["detail"] = str(detail)
+        if result_page_id:
+            entry["result_page_id"] = str(result_page_id)[:128]
+            event["result_page_id"] = entry["result_page_id"]
+        if result_title:
+            entry["result_title"] = str(result_title)[:300]
+            event["result_title"] = entry["result_title"]
         session = self._ensure_session()
         session.entries.append(entry)
         self._emit({"type": "entry", "entry": entry})
-        self._emit({"type": "notice", "text": text, "code": code})
+        self._emit(event)
         if not self.closed:
             self._save_session(emit=False)
 
@@ -287,10 +407,13 @@ class TaskController:
     def _ensure_session(self):
         if self.session is None:
             self.session = Session()
+            self._target = None
             self.work_mode = self.session.work_mode if self.session.work_mode in ("analysis", "authoring") else "analysis"
             self.builtin = None
             self.skills = []
             self.project_id = getattr(self.session, "project_id", "") or ""
+        if not self.bound_session_id:
+            self.bound_session_id = self.session.id
         return self.session
 
     def _skill_store_instance(self):
@@ -493,8 +616,361 @@ class TaskController:
             "title": session.title if session else "新对话",
             "tokens": tokens,
             "project": self._plugin_snapshot(),
+            "target": self._target_snapshot(),
+            "target_pages": self._target_pages_snapshot(),
+            "current_target": self._current_target_snapshot(),
         }
         return snap
+
+    def _target_pages_snapshot(self):
+        try:
+            return source_pages(self.window, self.selected_sources)
+        except Exception:
+            return []
+
+    def _current_target_snapshot(self):
+        try:
+            display = current_display(self.window)
+        except Exception:
+            display = None
+        if not display:
+            return None
+        result = dict(display)
+        result["allowed"] = display.get("source_id") in self.selected_sources
+        return result
+
+    # ------------------------------------------------------------------ processing target
+
+    def _target_snapshot(self):
+        target = normalize_target(self._target) if self._target is not None else None
+        if target is None:
+            return {"status": TARGET_NONE, "source_id": "", "page_id": "", "page_title": "",
+                    "sample_alias": "", "data_scope_id": None, "pinned_at": 0.0}
+        try:
+            status, reason = target_status(self.window, self.selected_sources, target)
+        except Exception:
+            status, reason = TARGET_UNCONFIRMED, "unavailable"
+        data = dict(target)
+        data["status"] = status
+        data["reason"] = reason
+        if status == TARGET_OK:
+            live = make_target(self.window, target["source_id"], target["page_id"])
+            if live:
+                data["page_title"] = live.get("page_title") or data.get("page_title", "")
+                data["sample_alias"] = live.get("sample_alias") or data.get("sample_alias", "")
+                data["data_scope_id"] = live.get("data_scope_id", data.get("data_scope_id"))
+        return data
+
+    def _store_target(self, target):
+        normalized = normalize_target(target)
+        if normalized is None:
+            return None
+        self._target = normalized
+        session = self._ensure_session()
+        session.target = normalized
+        return normalized
+
+    def _apply_target_change(self, target):
+        task = self.task
+        running = (task is not None and task.state not in FINAL_STATES
+                   and not self._restorable_pending)
+        old_binding = self._binding
+        normalized = self._store_target(target)
+        if normalized is None:
+            return False
+        if isinstance(getattr(self, "_view_confirm", None), dict):
+            self._drop_view_confirm(reason="target_changed", settle=True)
+        else:
+            self._clear_view_confirm_state()
+        if running and old_binding is not None:
+            self._notice("当前任务仍处理「" + old_binding.label() + "」。", "target_changed_for_next")
+        elif running:
+            self._notice("当前任务仍按原来的方式继续，新的处理对象会在下一个任务生效。",
+                         "target_changed_for_next")
+        self._save_session(emit=True)
+        return True
+
+    def set_target(self, source_id, page_id):
+        if self.closed:
+            return False
+        if not isinstance(source_id, str) or not isinstance(page_id, str):
+            return False
+        if not source_id or not page_id:
+            return False
+        if source_id not in self.selected_sources:
+            self._notice("这个数据源还没有允许助手使用。请先在「数据源」里允许它。", "target_not_allowed")
+            return False
+        target = make_target(self.window, source_id, page_id)
+        if target is None:
+            self._notice("找不到这个页面，或它所在的数据源已经关闭。", "target_invalid")
+            return False
+        return self._apply_target_change(target)
+
+    def set_target_current(self):
+        if self.closed:
+            return False
+        display = current_display(self.window)
+        if not display:
+            self._notice(CURRENT_MISSING_MESSAGE, "no_current_page")
+            return False
+        if display.get("source_id") not in self.selected_sources:
+            self._notice(CURRENT_NOT_ALLOWED_MESSAGE, "target_not_allowed")
+            return False
+        target = make_target(self.window, display.get("source_id"), display.get("page_id"))
+        if target is None:
+            target = normalize_target(dict(display, pinned_at=_now()))
+        if target is None:
+            self._notice(CURRENT_MISSING_MESSAGE, "no_current_page")
+            return False
+        return self._apply_target_change(target)
+
+    def _select_task_target(self, prompt):
+        if display_page_request(prompt):
+            display = current_display(self.window)
+            if not display:
+                self._notice(CURRENT_MISSING_MESSAGE, "no_current_page")
+                return None
+            if display.get("source_id") not in self.selected_sources:
+                self._notice(CURRENT_NOT_ALLOWED_MESSAGE, "target_not_allowed")
+                return None
+            target = make_target(self.window, display.get("source_id"), display.get("page_id"))
+            if target is None:
+                target = normalize_target(dict(display, pinned_at=_now()))
+            if target is not None:
+                self._store_target(target)
+            return target
+        if self._target is not None:
+            try:
+                status, _reason = target_status(self.window, self.selected_sources, self._target)
+            except Exception:
+                status = TARGET_UNCONFIRMED
+            if status == TARGET_OK:
+                return normalize_target(self._target)
+            return None
+        display = current_display(self.window)
+        if display and display.get("source_id") in self.selected_sources:
+            target = make_target(self.window, display.get("source_id"), display.get("page_id"))
+            if target is None:
+                target = normalize_target(dict(display, pinned_at=_now()))
+            if target is not None:
+                self._store_target(target)
+            return target
+        return None
+
+    def _update_target_while_running(self, prompt):
+        display = current_display(self.window)
+        if not display:
+            self._notice(CURRENT_MISSING_MESSAGE, "no_current_page")
+            return False
+        if display.get("source_id") not in self.selected_sources:
+            self._notice(CURRENT_NOT_ALLOWED_MESSAGE, "target_not_allowed")
+            return False
+        target = make_target(self.window, display.get("source_id"), display.get("page_id"))
+        if target is None:
+            target = normalize_target(dict(display, pinned_at=_now()))
+        if target is None:
+            self._notice(CURRENT_MISSING_MESSAGE, "no_current_page")
+            return False
+        return self._apply_target_change(target)
+
+    def _binding_capable(self):
+        workspace = getattr(self.window, "left_workspace", None)
+        manager = getattr(self.window, "source_manager", None)
+        return (callable(getattr(workspace, "page_by_id", None))
+                and callable(getattr(manager, "owner_of", None)))
+
+    def _task_needs_target(self, task=None):
+        task = task if task is not None else self.task
+        if task is not None:
+            mode = task.work_mode if task.work_mode in ("analysis", "authoring") else "analysis"
+            active = task.state not in FINAL_STATES
+        else:
+            mode = self.work_mode if self.work_mode in ("analysis", "authoring") else "analysis"
+            active = True
+        return active and mode == "analysis" and not bool(getattr(self.config, "chat_only", False))
+
+    def _sync_target_guards(self, grant=None):
+        grant = self._grant if grant is None else grant
+        if grant is None:
+            return
+        self._configure_grant(grant)
+        try:
+            grant.binding = self._binding
+            required = bool(self._task_needs_target() and self._binding_capable())
+            grant.binding_required = required
+            grant.target_invalid = bool(required and self._binding is None and self._target is not None)
+            grant.view_switch_consented = bool(self._view_switch_consented)
+        except Exception:
+            pass
+
+    def _activate_binding(self, target):
+        self._binding = None
+        self._pending_binding_revision = None
+        grant = self._grant
+        if grant is None or target is None:
+            if grant is not None:
+                grant.binding = None
+            return None
+        try:
+            binding = build_binding(grant, self.window, target)
+        except Exception:
+            binding = None
+        self._binding = binding
+        grant.binding = binding
+        return binding
+
+    def _rebuild_binding(self, target, keep_created=False):
+        grant = self._grant
+        if grant is None or target is None:
+            return None
+        old = self._binding
+        try:
+            binding = build_binding(grant, self.window, target)
+        except Exception:
+            binding = None
+        if binding is not None and keep_created and old is not None:
+            for pair in list(old.created_pages):
+                binding.add_created_page(*pair)
+        self._binding = binding
+        try:
+            grant.binding = binding
+        except Exception:
+            pass
+        return binding
+
+    def _refresh_binding_after_change(self):
+        self._pending_binding_revision = None
+        binding = self._binding
+        if binding is None:
+            return False
+        target = {"source_id": binding.source_id, "page_id": binding.page_id,
+                  "page_title": binding.page_title, "sample_alias": binding.sample_alias,
+                  "data_scope_id": binding.data_scope_id, "pinned_at": binding.pinned_at}
+        return self._rebuild_binding(target, keep_created=True) is not None
+
+    def _binding_changed_keys(self, binding, new_revision):
+        before = self._memory.versions.get(binding.revision) if self._memory is not None else None
+        after = self._memory.versions.get(new_revision) if self._memory is not None else None
+        if (isinstance(before, dict) and isinstance(after, dict)
+                and before.get("target") == after.get("target")):
+            return [key for key in ("instance", "scan", "axes", "selections", "page")
+                    if before.get(key) != after.get(key)]
+        return ["page"]
+
+    def _open_result_page(self, page_id, quiet=False):
+        if self.closed or not isinstance(page_id, str) or not page_id:
+            return False
+        manager = getattr(self.window, "source_manager", None)
+        ws = getattr(self.window, "left_workspace", None)
+        if manager is None or ws is None:
+            return False
+        owner = None
+        if callable(getattr(manager, "owner_of", None)):
+            try:
+                owner = manager.owner_of(page_id)
+            except Exception:
+                owner = None
+        if not owner:
+            if not quiet:
+                self._notice("结果页已经不存在。", "page_missing")
+            return False
+        if getattr(manager, "active_id", None) != owner:
+            activate = getattr(self.window, "activate_source", None)
+            ok = False
+            if callable(activate):
+                try:
+                    ok = bool(activate(owner))
+                except Exception:
+                    ok = False
+            if not ok:
+                if not quiet:
+                    self._notice("暂时无法切换到结果页所在的数据源。", "target_invalid")
+                return False
+        view_id = None
+        if callable(getattr(ws, "view_for_page", None)):
+            try:
+                view_id = ws.view_for_page(page_id)
+            except Exception:
+                view_id = None
+        view_controller = getattr(self.window, "view_controller", None)
+        try:
+            if view_id and callable(getattr(view_controller, "on_view_clicked", None)):
+                view_controller.on_view_clicked(view_id)
+            elif callable(getattr(view_controller, "on_page_drop_requested", None)):
+                view_controller.on_page_drop_requested(page_id)
+            elif callable(getattr(ws, "activate_page", None)):
+                ws.activate_page(page_id)
+        except Exception:
+            pass
+        current = None
+        if callable(getattr(ws, "current_spec", None)):
+            try:
+                current = ws.current_spec()
+            except Exception:
+                current = None
+        current_id = getattr(current, "page_id", None) or getattr(ws, "current_page_id", None)
+        if current_id != page_id:
+            if not quiet:
+                self._notice("视图已满，结果页已保留在页面列表中，可以先关闭一个视图再打开。",
+                             "view_limit")
+            return False
+        self._emit_state()
+        return True
+
+    def open_result(self, page_id):
+        return self._open_result_page(page_id, quiet=False)
+
+    def _track_result_page(self, name, args, result):
+        if not isinstance(result, dict) or not result.get("ok"):
+            return
+        binding = self._binding
+        args = args if isinstance(args, dict) else {}
+        default_sid = str((binding.source_id if binding is not None else "")
+                          or result.get("source_id") or args.get("source_id") or "")
+        pairs = result_pages(name, args, result, default_sid)
+        if not pairs:
+            return
+        for sid, pid in pairs:
+            if binding is not None and sid and sid in self.selected_sources:
+                binding.add_created_page(sid, pid)
+            pair = (sid, pid)
+            known = {(item[0], item[1]) for item in self._result_pages}
+            if pair not in known:
+                self._result_pages.append((sid, pid, page_title(self.window, sid, pid)))
+        if (len(pairs) == 1 and binding is not None and binding.is_current(self.window)
+                and self._is_foreground()):
+            _sid, pid = pairs[0]
+            display = current_display(self.window)
+            if not display or display.get("page_id") != pid:
+                self._open_result_page(pid, quiet=True)
+
+    def _notify_unseen_results(self):
+        if not self._result_pages:
+            return
+        display = current_display(self.window)
+        seen = display.get("page_id") if display else None
+        manager = getattr(self.window, "source_manager", None)
+        unseen = []
+        for sid, pid, title in self._result_pages:
+            owner = None
+            if manager is not None and callable(getattr(manager, "owner_of", None)):
+                try:
+                    owner = manager.owner_of(pid)
+                except Exception:
+                    owner = None
+            if owner is None or pid == seen:
+                continue
+            title = page_title(self.window, sid, pid) or title or "结果页"
+            unseen.append((sid, pid, title))
+        if not unseen:
+            return
+        sid, pid, title = unseen[-1]
+        if len(unseen) > 1:
+            text = ("任务已完成，已生成 " + str(len(unseen)) + " 个结果页，最近的是「"
+                    + title + "」。")
+        else:
+            text = "任务已完成，结果页「" + title + "」已生成。"
+        self._notice(text, "result_ready", result_page_id=pid, result_title=title)
 
     # ------------------------------------------------------------------ persistence
 
@@ -596,6 +1072,7 @@ class TaskController:
         session.title = self._session_title(session)
         session.messages = [m for m in session.messages if isinstance(m, dict)]
         session.entries = [e for e in session.entries if isinstance(e, dict)]
+        session.target = normalize_target(self._target) if self._target is not None else None
         self._merge_disk_entries(session)
         try:
             self.store.save(session)
@@ -665,11 +1142,102 @@ class TaskController:
     def _card_entry_kind(self, card_kind):
         return ENTRY_CARD_KINDS.get(card_kind, card_kind)
 
+    def _stamp_card_meta(self, card):
+        card_id = str(card.get("id") or "")
+        if not card_id:
+            return card
+        meta = self._card_meta.get(card_id)
+        if meta is None:
+            meta = self._scope_identifiers()
+            self._card_meta[card_id] = dict(meta)
+        for key in ("session_id", "task_id", "batch_id"):
+            if not card.get(key):
+                card[key] = meta.get(key, "")
+        return card
+
+    def _card_scope_ok(self, card_id, *, task_scoped=True, allow_final=False):
+        if self.closed:
+            return False
+        meta = self._card_meta.get(str(card_id or ""))
+        if not isinstance(meta, dict):
+            return False
+        current = self._scope_identifiers()
+        if meta.get("session_id") != current.get("session_id"):
+            return False
+        if not task_scoped:
+            return True
+        if meta.get("task_id") != current.get("task_id"):
+            return False
+        task = self.task
+        if task is None or (task.state in FINAL_STATES and not allow_final):
+            return False
+        return meta.get("batch_id") == (self._batch_id or "")
+
+    def _plugin_card_scope_ok(self, card_id):
+        if self.closed:
+            return False
+        cid = str(card_id or "")
+        card = self._cards.get(cid)
+        if not isinstance(card, dict) or card.get("kind") != "plugin":
+            return False
+        current = self._scope_identifiers()
+        if self.bound_session_id and card.get("session_id"):
+            if str(card.get("session_id")) != str(current.get("session_id")):
+                return False
+        meta = self._card_meta.get(cid)
+        if isinstance(meta, dict) and self.bound_session_id:
+            if meta.get("session_id") != current.get("session_id"):
+                return False
+        return True
+
+    def is_card_live(self, card_id):
+        """Whether one card is an open, in-scope card of this controller run."""
+        cid = str(card_id or "")
+        if self.closed or not cid:
+            return False
+        card = self._cards.get(cid)
+        kind = str(card.get("kind") or "") if isinstance(card, dict) else ""
+        if kind == "plugin" or cid in self._plugin_records:
+            return self._plugin_card_scope_ok(cid)
+        if cid in self._permission_cards:
+            rec = self._permission_cards[cid]
+            if not isinstance(rec, dict) or rec.get("status") != "open":
+                return False
+        elif self._open_question and str(self._open_question.get("card_id")) == cid:
+            rec = self._open_question
+        elif self._open_plan and str(self._open_plan.get("card_id")) == cid:
+            rec = self._open_plan
+            if str(rec.get("status") or "draft") != "draft":
+                return False
+        elif self._open_choice and str(self._open_choice.get("card_id")) == cid:
+            rec = self._open_choice
+        elif self._path_failure_card and str(self._path_failure_card) == cid:
+            rec = self._choice_cards.get(cid)
+            if not isinstance(rec, dict) or rec.get("status") != "open":
+                return False
+        elif cid in self._skill_cards:
+            rec = self._skill_cards[cid]
+            if not isinstance(rec, dict):
+                return False
+            if str((rec.get("card") or {}).get("status") or "open") != "open":
+                return False
+            return self._card_scope_ok(cid, allow_final=True)
+        elif cid in self._restore_choice_cards:
+            rec = self._restore_choice_cards[cid]
+            if not isinstance(rec, dict) or rec.get("status") != "open":
+                return False
+        else:
+            return False
+        return self._card_scope_ok(cid)
+
     def _emit_card(self, card):
         if not isinstance(card, dict) or not card.get("kind") or not card.get("id"):
             return
+        if self.closed:
+            return
         card = _safe_json(card)
         card_id = str(card["id"])
+        self._stamp_card_meta(card)
         self._cards[card_id] = card
         session = self._ensure_session()
         entry_kind = self._card_entry_kind(card["kind"])
@@ -709,6 +1277,16 @@ class TaskController:
         self._record_entry(entry)
 
     def _record_tool(self, name, args, result, *, call_id="", duration=0.0, summary=""):
+        if (name == "manage_view" and isinstance(args, dict)
+                and args.get("action") == "new" and isinstance(result, dict) and result.get("ok")):
+            self._blank_view_requested = False
+            self._blank_view_consented = False
+            if self._grant is not None:
+                try:
+                    self._grant.blank_view_requested = False
+                    self._grant.blank_view_consented = False
+                except Exception:
+                    pass
         entry = tool_entry(name, args, result, summary or "", "agent", _now(),
                            call_id=call_id, duration=duration, turn=self._turn_index)
         self._record_entry(entry, save=False)
@@ -754,6 +1332,7 @@ class TaskController:
                 pass
 
     def _reset_runtime(self):
+        self._abandon_deferred("reset")
         self._task_token += 1
         self._release_grant()
         self._memory = None
@@ -782,14 +1361,28 @@ class TaskController:
         self._pending_permission = None
         self._permission_cards = {}
         self._choice_cards = {}
+        self._skill_cards = {}
         self._plugin_records = {}
         self._cards = {}
+        self._card_meta = {}
+        self._live_token = None
         self._waiting_background = None
         self._background_wait_since = None
         self._pending_reply_text = None
         self._resume_prompt = None
         self._pending_turn_prompt = None
         self._pending_turn_reset_segment = False
+        self._pending_intent_directives = []
+        self._ambiguous_pending = None
+        self._cancelled_steps = []
+        self._blank_view_requested = False
+        self._blank_view_consented = False
+        self._clear_view_confirm_state()
+        self._binding = None
+        self._pending_binding_revision = None
+        self._result_pages = []
+        self._background_tokens = {}
+        self._in_flight_step = None
         self._plan_no_card_retry = False
         self._pending_compactions = []
         self._recompose_turn = False
@@ -803,12 +1396,24 @@ class TaskController:
         self._intent_seq = 0
         self._open_plan = None
         self._open_question = None
+        self._conflict_hold = None
+        self._conflict_wait = None
+        self._conflict_override = None
+        self._conflict_active_call_id = ""
+        self._conflict_call_meta = {}
 
     def select_session(self, session_id):
         if self.closed:
             return False
         if self.task is not None and self.task.state in ACTIVE_STATES and not self._restorable_pending:
             return False
+        old_sid = self._session_id()
+        self._note_conflict_task_end()
+        if self._conflict_owned and self.conflicts is not None and old_sid:
+            try:
+                self.conflicts.release_session(old_sid)
+            except Exception:
+                pass
         self._reset_runtime()
         session = None
         if isinstance(session_id, str) and session_id:
@@ -825,6 +1430,13 @@ class TaskController:
             session = Session()
         session.entries = self._dedupe_entries(session.entries)
         self.session = session
+        self.bound_session_id = session.id
+        if self.conflicts is not None:
+            try:
+                self.conflicts.register_session(session.id)
+            except Exception:
+                pass
+        self._target = normalize_target(getattr(session, "target", None))
         self._skill_cards = {}
         self.work_mode = session.work_mode if session.work_mode in ("analysis", "authoring") else "analysis"
         self.builtin = None
@@ -847,6 +1459,7 @@ class TaskController:
                 self.builtin = record.builtin if record.builtin in ("plan", "goal") else None
                 if record.state == BLOCKED_CRITERION:
                     self.task.state = PAUSED
+        self._new_batch()
         self._restore_plugin_cards()
         for entry in session.entries:
             if isinstance(entry, dict):
@@ -988,7 +1601,23 @@ class TaskController:
 
     def _invalidate_grant(self, reason):
         """Sources/directory/chat-only changed: old grant invalid, dependent work cancelled."""
+        if (self._binding is not None and self.task is not None
+                and self.task.state not in FINAL_STATES
+                and self._binding.source_id not in self.selected_sources):
+            self._stop_binding_lost("revoked")
+            return
         grant = self._grant
+        if self._deferred is not None:
+            self._cancel_deferred_for_stop(reason=str(reason or "grant_changed"),
+                                           settle=True, close_turn=True)
+            if self.task is not None and self.task.state == WAITING_BACKGROUND:
+                try:
+                    self._transition(RUNNING, "授权已变化")
+                except Exception:
+                    pass
+            self._pending_turn_prompt = ("数据源或目录授权已变化，之前的后台计算已取消；"
+                                         "请基于当前已授权范围重新规划并继续。")
+            self._pending_turn_reset_segment = False
         if self._parked is not None:
             self._supersede_parked(reason)
         if self._open_question is not None:
@@ -1120,6 +1749,8 @@ class TaskController:
         if self.closed:
             return True
         self._sync_external_config()
+        close_sid = self._session_id()
+        self._note_conflict_task_end()
         if self.task is not None and self.task.state not in FINAL_STATES:
             try:
                 if self.task.state in ACTIVE_STATES:
@@ -1127,6 +1758,8 @@ class TaskController:
             except ValueError:
                 self.task.state = PAUSED
                 self.task.reason = "窗口关闭，进度已保存"
+            if self._deferred is not None:
+                self._cancel_deferred_for_stop(reason="closed", settle=True)
             if self._turn is not None:
                 self._close_turn("closed")
             for card_id, record in list(self._permission_cards.items()):
@@ -1155,6 +1788,39 @@ class TaskController:
                 rec["card"] = card
                 self._emit_card(card)
                 self._open_choice = None
+            self._clear_view_confirm_state()
+            if isinstance(self._conflict_hold, dict) and self._conflict_hold.get("status") == "open":
+                rec = self._conflict_hold
+                card = dict(rec.get("card") or {}, status="resolved",
+                            choice={"option": "session_closed", "text": "会话已关闭"})
+                rec["card"] = card
+                rec["status"] = "resolved"
+                self._emit_card(card)
+                self._choice_cards.pop(str(rec.get("card_id") or ""), None)
+                call = rec.get("call") or {}
+                receipt = failure("session_closed", executed=False,
+                                  message="这个对话已经关闭，这一步不会执行。",
+                                  hint="这一步没有执行。",
+                                  next_action="停止这次操作，不改动任何内容。")
+                if rec.get("turn") is not None and call:
+                    self._settle_turn_call(rec.get("turn"), call, receipt)
+                if call:
+                    self._record_tool(call.get("name") or "", call.get("args") or {}, receipt,
+                                      call_id=call.get("call_id") or "", summary="未执行（已关闭）")
+                self._conflict_hold = None
+            if isinstance(self._conflict_wait, dict):
+                rec = self._conflict_wait
+                self._conflict_wait = None
+                call = rec.get("call") or {}
+                receipt = failure("session_closed", executed=False,
+                                  message="这个对话已经关闭，这一步不会执行。",
+                                  hint="这一步没有执行。",
+                                  next_action="停止这次操作，不改动任何内容。")
+                if rec.get("turn") is not None and call:
+                    self._settle_turn_call(rec.get("turn"), call, receipt)
+                if call:
+                    self._record_tool(call.get("name") or "", call.get("args") or {}, receipt,
+                                      call_id=call.get("call_id") or "", summary="未执行（已关闭）")
             if self._path_failure_card:
                 rec = self._choice_cards.get(self._path_failure_card)
                 if rec is not None and rec.get("status") == "open":
@@ -1171,6 +1837,8 @@ class TaskController:
             if isinstance(summary, dict) and summary.get("digest") and isinstance(self.task.usage, dict):
                 self.task.usage["project_digest"] = summary.get("digest")
                 self.task.usage["project_version"] = summary.get("version", "")
+        if self._deferred is not None:
+            self._abandon_deferred("closed")
         # Save before revoking the grant so the unfinished task survives the restart.
         if self.task is not None or (self.session is not None and
                                      (self.session.entries or self.session.saved)):
@@ -1191,16 +1859,24 @@ class TaskController:
             except Exception:
                 pass
         self._mcp_sessions.clear()
-        host = self.project_host
-        if host is not None and callable(getattr(host, "shutdown", None)):
-            try:
-                host.shutdown()
-            except Exception:
-                pass
+        if not self.managed:
+            host = self.project_host
+            if host is not None and callable(getattr(host, "shutdown", None)):
+                try:
+                    host.shutdown()
+                except Exception:
+                    pass
         self._request = None
         self._turn = None
         self._held_calls.clear()
         self._parked = None
+        self._conflict_hold = None
+        self._conflict_wait = None
+        if self._conflict_owned and self.conflicts is not None and close_sid:
+            try:
+                self.conflicts.release_session(close_sid)
+            except Exception:
+                pass
         self.closed = True
         return True
 
@@ -1232,6 +1908,8 @@ class TaskController:
                 task.state = state
                 task.reason = str(reason)[:2000]
                 task.updated = _now()
+        if state in FINAL_STATES:
+            self._note_conflict_task_end()
 
     # ------------------------------------------------------------------ policy and permissions
 
@@ -1398,8 +2076,14 @@ class TaskController:
         return True
 
     def approve(self, card_id):
-        rec = self._permission_cards.get(str(card_id))
-        if not rec or rec.get("status") != "open":
+        if self.closed:
+            return False
+        cid = str(card_id)
+        self._drop_view_confirm_for_other_card(cid)
+        rec = self._permission_cards.get(cid)
+        if not isinstance(rec, dict) or rec.get("status") != "open":
+            return False
+        if not self._card_scope_ok(cid):
             return False
         rec["status"] = "approved"
         rec["resolved_at"] = _now()
@@ -1413,8 +2097,14 @@ class TaskController:
         return True
 
     def decline(self, card_id):
-        rec = self._permission_cards.get(str(card_id))
-        if not rec or rec.get("status") != "open":
+        if self.closed:
+            return False
+        cid = str(card_id)
+        self._drop_view_confirm_for_other_card(cid)
+        rec = self._permission_cards.get(cid)
+        if not isinstance(rec, dict) or rec.get("status") != "open":
+            return False
+        if not self._card_scope_ok(cid):
             return False
         rec["status"] = "declined"
         rec["resolved_at"] = _now()
@@ -1555,6 +2245,573 @@ class TaskController:
         self._notice("已将输入作为问题卡的补充回答；请选择选项后提交。", "answer_supplement")
         return True
 
+    def _latest_user_text(self):
+        session = self.session
+        entries = getattr(session, "entries", None)
+        if not isinstance(entries, list):
+            return ""
+        for entry in reversed(entries):
+            if not isinstance(entry, dict) or entry.get("kind") != "user":
+                continue
+            text = entry.get("text")
+            if isinstance(text, str) and text.strip():
+                return text
+        return ""
+
+    def _record_intent_user(self, prompt):
+        snapshot = self._snapshot_skills()
+        entry = self._make_user_entry(prompt, snapshot)
+        self._record_entry(entry, save=False)
+        return entry
+
+    def _track_blank_view_user(self, prompt):
+        if blank_view_request(prompt):
+            self._blank_view_requested = True
+            return
+        if self._blank_view_requested and has_consent(prompt):
+            self._blank_view_consented = True
+
+    def _track_view_consent(self, prompt):
+        record = getattr(self, "_view_confirm", None)
+        if not isinstance(record, dict) or record.get("status") != "open":
+            return False
+        if _view_confirm_negative(prompt):
+            return False
+        if has_affirmative(prompt):
+            self._view_switch_consented = True
+            return True
+        return False
+
+    def _clear_view_confirm_state(self):
+        self._view_confirm = None
+        self._view_confirm_pending = False
+        self._view_switch_consented = False
+        grant = getattr(self, "_grant", None)
+        if grant is not None:
+            try:
+                grant.view_switch_consented = False
+            except Exception:
+                pass
+
+    def _finish_view_confirm_card(self, rec, option, text):
+        card_id = str(rec.get("card_id") or "")
+        card = dict(rec.get("card") or {}, status="resolved",
+                    choice={"option": option, "text": str(text or "")[:200]})
+        rec["card"] = card
+        rec["status"] = "resolved"
+        if card_id:
+            self._emit_card(card)
+            choices = getattr(self, "_choice_cards", None)
+            if isinstance(choices, dict):
+                choices.pop(card_id, None)
+        if getattr(self, "_open_choice", None) is rec:
+            self._open_choice = None
+        if getattr(self, "_awaiting", None) is rec:
+            self._awaiting = None
+        self._view_confirm = None
+        self._view_confirm_pending = False
+        self._view_switch_consented = False
+        grant = getattr(self, "_grant", None)
+        if grant is not None:
+            try:
+                grant.view_switch_consented = False
+            except Exception:
+                pass
+        self._leave_wait()
+
+    def _drop_view_confirm(self, reason="cleared", settle=False, text=""):
+        rec = self._view_confirm
+        if not isinstance(rec, dict):
+            self._clear_view_confirm_state()
+            return None
+        self._finish_view_confirm_card(rec, "stay", text)
+        if settle:
+            call = rec.get("call") or {}
+            turn = rec.get("turn")
+            task = self.task
+            receipt = failure("view_confirm_declined", executed=False,
+                              message=_VIEW_CONFIRM_DECLINED_MESSAGE,
+                              hint=_VIEW_CONFIRM_DECLINED_MESSAGE,
+                              next_action=_VIEW_CONFIRM_DECLINED_NEXT,
+                              reason=str(reason or "user_declined"))
+            if turn is not None and call:
+                self._settle_turn_call(turn, call, receipt)
+            if call and task is not None:
+                self._record_tool(call.get("name") or "manage_view", call.get("args") or {},
+                                  receipt, call_id=call.get("call_id") or "",
+                                  summary="用户暂不切换画面")
+            if task is not None and task.state == WAITING_ANSWER:
+                try:
+                    self._transition(RUNNING, "用户暂不切换画面")
+                except Exception:
+                    pass
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=True)
+        return rec
+
+    def _drop_view_confirm_for_other_card(self, card_id, text=""):
+        record = getattr(self, "_view_confirm", None)
+        if not isinstance(record, dict):
+            return False
+        if str(record.get("card_id")) == str(card_id):
+            return False
+        self._drop_view_confirm(reason="other_card", settle=True, text=text)
+        return True
+
+    def _open_view_confirm_card(self, call_id, name, args, turn, result=None):
+        binding = self._binding
+        if binding is None:
+            return None
+        card_id = "choice-" + uuid.uuid4().hex[:10]
+        target_sid = str(binding.source_id)
+        target_pid = str(binding.page_id)
+        target_alias = str(binding.sample_alias or "")
+        target_title = str(binding.page_title or "")
+        target_label_text = ""
+        if isinstance(result, dict):
+            target_sid = str(result.get("target_source_id") or target_sid)
+            target_pid = str(result.get("target_page_id") or target_pid)
+            target_alias = str(result.get("target_sample_alias") or target_alias)
+            target_title = str(result.get("target_page_title") or target_title)
+            target_label_text = str(result.get("target_label") or "").strip()
+        if (target_sid != str(binding.source_id) or target_pid != str(binding.page_id)):
+            try:
+                manager = getattr(self.window, "source_manager", None)
+                getter = getattr(manager, "get", None) if manager is not None else None
+                source = getter(target_sid) if callable(getter) else None
+                if source is not None:
+                    alias = str(getattr(source, "alias", "") or "").strip()
+                    if alias:
+                        target_alias = alias
+                title = page_title(self.window, target_sid, target_pid)
+                if title:
+                    target_title = title
+                target_label_text = ""
+            except Exception:
+                pass
+        label = target_label_text or target_label(target_alias, target_title)
+        prompt = "需要切到「" + label + "」才能继续。"
+        if isinstance(result, dict):
+            # The operations layer names the page this call would show, which may differ from the binding.
+            message = str(result.get("message") or "").strip()
+            if message and str(result.get("reason") or "") != "focus_changed":
+                prompt = message
+        options = [
+            {"id": "switch", "label": "切过去", "reason": "", "recommended": False,
+             "enabled": True, "disabled_reason": ""},
+            {"id": "stay", "label": "先不切", "reason": "", "recommended": True,
+             "enabled": True, "disabled_reason": ""},
+        ]
+        card = {"kind": "choice", "id": card_id, "status": "open", "prompt": prompt,
+                "context": "主窗口现在显示的是别的页面；切换画面需要先征得你的同意。",
+                "options": options, "allow_text": True}
+        call = {"call_id": call_id, "name": name, "args": dict(args or {})}
+        rec = {"card_id": card_id, "card": card, "kind": "view_confirm", "status": "open",
+               "call": call, "turn": turn, "source_id": target_sid,
+               "page_id": target_pid, "action": str((args or {}).get("action") or ""),
+               "args": dict(args or {})}
+        self._view_confirm = rec
+        self._view_confirm_pending = True
+        self._view_switch_consented = False
+        self._choice_cards[card_id] = rec
+        self._open_choice = rec
+        self._awaiting = rec
+        self._emit_card(card)
+        if self.task is not None and self.task.state in ACTIVE_STATES:
+            self._transition(WAITING_ANSWER, "等待用户确认切换画面")
+        self._enter_wait()
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._emit_state()
+        self._save_session(emit=False)
+        return rec
+
+    def _resolve_view_confirm(self, consent, *, via="card", text=""):
+        rec = self._view_confirm
+        if not isinstance(rec, dict) or rec.get("status") != "open":
+            return False
+        call = rec.get("call") or {}
+        turn = rec.get("turn")
+        self._finish_view_confirm_card(rec, "switch" if consent else "stay", text)
+        task = self.task
+        if consent:
+            self._view_switch_consented = True
+            grant = getattr(self, "_grant", None)
+            if grant is not None:
+                try:
+                    grant.view_switch_consented = True
+                except Exception:
+                    pass
+            if task is not None and task.state == WAITING_ANSWER:
+                try:
+                    self._transition(RUNNING, "用户同意切换画面")
+                except Exception:
+                    pass
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=False)
+            if call.get("name"):
+                if (call.get("name") in ("operate_control", "create_result")
+                        and rec.get("page_id")):
+                    if not self._open_result_page(str(rec.get("page_id")), quiet=False):
+                        failed = failure(
+                            "stale_target", reason="focus_changed", executed=False,
+                            requires_user=True,
+                            message="暂时无法切换到目标页面，请先关闭一个视图后再试。",
+                            hint="暂时无法切换画面。",
+                            next_action="请用户先关闭一个视图后，再次请求这一步。")
+                        if turn is not None and call:
+                            self._settle_turn_call(turn, call, failed)
+                        if call:
+                            self._record_tool(call.get("name") or "", call.get("args") or {},
+                                              failed, call_id=call.get("call_id") or "",
+                                              summary="无法切换画面")
+                        if task is not None and task.state == WAITING_ANSWER:
+                            try:
+                                self._transition(RUNNING, "无法切换画面")
+                            except Exception:
+                                pass
+                        if self._goal_card_id:
+                            self._update_goal_card()
+                        self._save_session(emit=True)
+                        return True
+                try:
+                    self._execute_tool_call(call.get("call_id"), call.get("name"),
+                                            call.get("args") or {}, turn)
+                finally:
+                    self._view_switch_consented = False
+                    grant = getattr(self, "_grant", None)
+                    if grant is not None:
+                        try:
+                            grant.view_switch_consented = False
+                        except Exception:
+                            pass
+            else:
+                self._clear_view_confirm_state()
+            self._save_session(emit=True)
+            return True
+        receipt = failure("view_confirm_declined", executed=False,
+                          message=_VIEW_CONFIRM_DECLINED_MESSAGE,
+                          hint=_VIEW_CONFIRM_DECLINED_MESSAGE,
+                          next_action=_VIEW_CONFIRM_DECLINED_NEXT,
+                          reason=str(via or "user_declined"))
+        if turn is not None and call:
+            self._settle_turn_call(turn, call, receipt)
+        if call:
+            self._record_tool(call.get("name") or "manage_view", call.get("args") or {},
+                              receipt, call_id=call.get("call_id") or "",
+                              summary="用户暂不切换画面")
+        if task is not None and task.state == WAITING_ANSWER:
+            try:
+                self._transition(RUNNING, "用户暂不切换画面")
+            except Exception:
+                pass
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._save_session(emit=True)
+        return True
+
+    def _sync_intent_guards(self, grant=None):
+        grant = self._grant if grant is None else grant
+        if grant is None:
+            return
+        try:
+            grant.cancelled_steps = tuple(self._cancelled_steps)
+            grant.blank_view_requested = bool(self._blank_view_requested)
+            grant.blank_view_consented = bool(self._blank_view_consented)
+            grant.view_switch_consented = bool(self._view_switch_consented)
+        except Exception:
+            pass
+
+    def _intent_context(self):
+        task = self.task
+        active = bool(task is not None and task.state not in FINAL_STATES
+                      and not self._restorable_pending)
+        pending, done = [], []
+
+        def add_step(title, is_done):
+            title = str(title or "").strip()
+            if not title:
+                return
+            if title in pending:
+                pending.remove(title)
+            if title in done:
+                done.remove(title)
+            (done if is_done else pending).append(title)
+
+        steps = []
+        if isinstance(self._plan_record, dict):
+            card = self._plan_record.get("card")
+            if isinstance(card, dict) and isinstance(card.get("steps"), list):
+                steps = card.get("steps") or []
+        if not steps and task is not None:
+            steps = task.steps or []
+        for step in steps:
+            if isinstance(step, dict):
+                title = step.get("text") or step.get("title") or ""
+                marker = str(step.get("status") or "").strip().lower()
+                is_step_done = bool(
+                    step.get("done") is True or step.get("completed") is True
+                    or marker in ("done", "completed", "passed", "finished", "完成", "已执行")
+                )
+            else:
+                title = step
+                is_step_done = False
+            add_step(title, is_step_done)
+        if task is not None:
+            for criterion in self._criteria():
+                add_step(getattr(criterion, "text", ""),
+                         getattr(criterion, "state", "") == PASSED)
+        parts = []
+        rec = self._open_question
+        if isinstance(rec, dict):
+            for question in rec.get("questions") or []:
+                if isinstance(question, dict):
+                    for key in ("prompt", "context"):
+                        value = str(question.get(key) or "").strip()
+                        if value:
+                            parts.append(value)
+            if not parts and isinstance(rec.get("card"), dict):
+                for key in ("prompt", "context"):
+                    value = str(rec["card"].get(key) or "").strip()
+                    if value:
+                        parts.append(value)
+        if not parts and isinstance(self._ambiguous_pending, dict):
+            value = str(self._ambiguous_pending.get("ask") or "").strip()
+            if value:
+                parts.append(value)
+        if not parts and isinstance(self._open_choice, dict):
+            card = self._open_choice.get("card")
+            if isinstance(card, dict):
+                for key in ("prompt", "context"):
+                    value = str(card.get(key) or "").strip()
+                    if value:
+                        parts.append(value)
+        return IntentContext(
+            task_active=active,
+            restorable_pending=bool(self._restorable_pending),
+            state=str(task.state) if task is not None else "",
+            open_question=" ".join(parts).strip(),
+            pending_steps=tuple(pending),
+            done_steps=tuple(done),
+            ambiguous_pending=bool(self._ambiguous_pending),
+        )
+
+    def _cancel_step_directive(self, step, step_done=False):
+        step = str(step or "当前这一步")
+        if step_done:
+            return (f"用户取消了「{step}」这一步。这一步已经执行或已生效，请先用一句话向用户说明现状，"
+                    "不要回滚或改动已有结果；请不要重复执行它，按剩余目标继续。")
+        return (f"用户取消了「{step}」这一步。请不要执行它，按剩余目标继续；"
+                "如果这一步已经执行或已生效，先用一句话向用户说明现状，不要回滚或改动已有结果。")
+
+    def _resume_and_deliver(self, prompt, entry=None):
+        """Resume a paused task and pass the user text to the model as an ordinary message."""
+        task = self.task
+        if task is None or task.state != PAUSED:
+            return False
+        if not self.resume():
+            return False
+        task = self.task
+        if task is None or task.state in FINAL_STATES or task.state == PAUSED:
+            return False
+        if self._open_question is not None:
+            return True
+        if task.state == WAITING_PLAN and self._open_plan is not None:
+            snapshot = self._snapshot_skills()
+            self._add_task_skills(snapshot)
+            if entry is None:
+                entry = self._make_user_entry(prompt, snapshot)
+                entry["pending"] = True
+                self._record_entry(entry)
+            self._queued_appends.append({"text": prompt, "entry": entry})
+            if snapshot and self.skills:
+                self.skills = []
+                self._emit_state()
+            return True
+        if self._held_calls:
+            self._supersede_remaining_held("superseded_by_user")
+        if self._turn is not None:
+            self._close_turn("intent_resume")
+        self._pending_turn_prompt = prompt
+        self._pending_turn_reset_segment = False
+        self._save_session(emit=False)
+        return True
+
+    def _handle_ambiguous_text(self, prompt):
+        """User replied to an ambiguous pause without choosing skip or stop."""
+        self._ambiguous_pending = None
+        if not self._restorable_pending:
+            self._track_blank_view_user(prompt)
+        self._pending_intent_directives.append(
+            "用户没有直接回答澄清问题；请按用户的新消息继续，不要重复追问同一个问题。")
+        task = self.task
+        rec = self._open_question
+        if (isinstance(rec, dict) and rec.get("card_id")
+                and isinstance(rec.get("card"), dict)
+                and str(rec["card"].get("status") or "open") == "open"):
+            if self._supplement_question(rec["card_id"], prompt):
+                if task is not None and task.state == PAUSED:
+                    self.resume()
+                return True
+        if self._open_choice is not None:
+            self._cancel_choice_call("intent_resume")
+        entry = self._record_intent_user(prompt)
+        if task is not None and task.state == PAUSED:
+            self._resume_and_deliver(prompt, entry)
+        elif task is not None and task.state not in FINAL_STATES:
+            snapshot = self._snapshot_skills()
+            self._add_task_skills(snapshot)
+            self._queued_appends.append({"text": prompt, "entry": entry})
+            if snapshot and self.skills:
+                self.skills = []
+                self._emit_state()
+        return True
+
+    def _handle_intent_text(self, prompt, *, allow_ambiguous=True):
+        context = self._intent_context()
+        decision = classify(prompt, context)
+        if decision.kind == INTENT_NONE:
+            if context.ambiguous_pending:
+                return self._handle_ambiguous_text(prompt)
+            if (not context.task_active and not self._restorable_pending
+                    and looks_like_cancel_command(prompt)):
+                self._record_intent_user(prompt)
+                self._notice("好的，现在没有正在进行的任务。", "no_active_task")
+                return True
+            return False
+        task = self.task
+        active = context.task_active
+        if not self._restorable_pending:
+            self._track_blank_view_user(prompt)
+        if decision.kind == INTENT_STOP:
+            if self._restorable_pending:
+                self._ambiguous_pending = None
+                self._record_intent_user(prompt)
+                return bool(self.restore_end())
+            self._ambiguous_pending = None
+            self._record_intent_user(prompt)
+            if active:
+                self.stop()
+            else:
+                self._notice("好的，现在没有正在进行的任务。", "no_active_task")
+            return True
+        if decision.kind == INTENT_PAUSE:
+            self._ambiguous_pending = None
+            self._record_intent_user(prompt)
+            if self._restorable_pending:
+                self._notice("上一次的任务还没结束。请先选择「继续」或「结束任务」。", "restore_pending")
+            elif active:
+                self.pause(notice="好的，先暂停。进度已保留，随时可以继续。")
+            else:
+                self._notice("好的，现在没有正在进行的任务。", "no_active_task")
+            return True
+        if decision.kind == INTENT_RESUME:
+            if task is not None and task.state == PAUSED:
+                was_ambiguous = bool(self._ambiguous_pending)
+                self._ambiguous_pending = None
+                rec = self._open_question
+                if was_ambiguous and isinstance(rec, dict) and rec.get("card_id"):
+                    card = rec.get("card") if isinstance(rec.get("card"), dict) else {}
+                    if str(card.get("status") or "open") == "open":
+                        if self._supplement_question(rec["card_id"], prompt):
+                            if self.resume():
+                                self._notice("好的，继续。", "resumed")
+                            return True
+                if was_ambiguous and self._open_choice is not None:
+                    self._cancel_choice_call("intent_resume")
+                entry = self._record_intent_user(prompt)
+                if was_ambiguous:
+                    if self._resume_and_deliver(prompt, entry):
+                        self._notice("好的，继续。", "resumed")
+                    return True
+                if self.resume():
+                    self._notice("好的，继续。", "resumed")
+                return True
+            if context.ambiguous_pending:
+                self._ambiguous_pending = None
+            return False
+        if decision.kind == INTENT_CANCEL_STEP:
+            if not active:
+                if not self._restorable_pending and not looks_like_cancel_command(prompt):
+                    return False
+                self._ambiguous_pending = None
+                self._record_intent_user(prompt)
+                if self._restorable_pending:
+                    self._notice("上一次的任务还没结束。请先选择「继续」或「结束任务」。", "restore_pending")
+                else:
+                    self._notice("好的，现在没有正在进行的任务。", "no_active_task")
+                return True
+            was_ambiguous = bool(self._ambiguous_pending)
+            stored = self._ambiguous_pending if isinstance(self._ambiguous_pending, dict) else {}
+            steps = []
+            for item in (decision.steps or ()):
+                value = str(item or "").strip()
+                if value and value not in steps:
+                    steps.append(value)
+            if not steps and decision.step:
+                value = str(decision.step).strip()
+                if value:
+                    steps.append(value)
+            if not steps and stored.get("step"):
+                value = str(stored.get("step") or "").strip()
+                if value:
+                    steps.append(value)
+            if not steps:
+                steps.append("当前这一步")
+            done_steps = set()
+            for item in (decision.done_steps or ()):
+                value = str(item or "").strip()
+                if value:
+                    done_steps.add(value)
+            if not (decision.steps or decision.step):
+                if stored.get("step_done") and stored.get("step"):
+                    done_steps.add(str(stored.get("step") or "").strip())
+            elif decision.step_done and decision.step:
+                done_steps.add(str(decision.step).strip())
+            self._ambiguous_pending = None
+            for step in steps:
+                step_done = step in done_steps
+                if not step_done and step not in self._cancelled_steps:
+                    self._cancelled_steps.append(step)
+                self._pending_intent_directives.append(self._cancel_step_directive(step, step_done))
+            if was_ambiguous:
+                if self._open_question is not None:
+                    self._cancel_question_call("intent_skip")
+                if self._open_choice is not None:
+                    self._cancel_choice_call("intent_skip")
+                if self.task is not None and self.task.state == PAUSED:
+                    self.resume()
+            return False
+        if decision.kind == INTENT_AMBIGUOUS:
+            if not allow_ambiguous:
+                # The message already answered a view-switch confirmation; do not re-ask the task question.
+                return False
+            was_ambiguous = bool(self._ambiguous_pending)
+            stored = self._ambiguous_pending if isinstance(self._ambiguous_pending, dict) else {}
+            self._ambiguous_pending = None
+            self._record_intent_user(prompt)
+            if active:
+                self.pause(silent=True)
+                if was_ambiguous and stored:
+                    step = str(stored.get("step") or decision.step or "")
+                    ask = str(stored.get("ask") or decision.ask
+                              or "是跳过当前这一步，还是整个任务都停下？")
+                    step_done = bool(stored.get("step_done", decision.step_done))
+                else:
+                    step = str(decision.step or "")
+                    ask = str(decision.ask or "是跳过当前这一步，还是整个任务都停下？")
+                    step_done = bool(decision.step_done)
+                self._ambiguous_pending = {"step": step, "ask": ask, "step_done": step_done}
+                self._notice(ask, "intent_ambiguous")
+            elif self._restorable_pending:
+                self._notice("上一次的任务还没结束。请先选择「继续」或「结束任务」。", "restore_pending")
+            else:
+                self._notice("好的，现在没有正在进行的任务。", "no_active_task")
+            return True
+        return False
+
     def send(self, text):
         if not isinstance(text, str):
             return False
@@ -1565,11 +2822,43 @@ class TaskController:
             return False
         self._sync_external_config()
         session = self._ensure_session()
+        view_text_resolved = False
+        view_record = getattr(self, "_view_confirm", None)
+        if (isinstance(view_record, dict) and view_record.get("status") == "open"
+                and self.task is not None and self.task.state not in FINAL_STATES
+                and not self._restorable_pending):
+            if _view_confirm_negative(prompt):
+                # Declining the switch must not swallow the rest of the message.
+                self._resolve_view_confirm(False, via="text_declined", text=prompt)
+                view_text_resolved = True
+            elif has_affirmative(prompt):
+                self._resolve_view_confirm(True, via="text_affirmative")
+                return True
+            else:
+                self._resolve_view_confirm(False, via="text_other", text=prompt)
+                view_text_resolved = True
+        conflict_record = getattr(self, "_conflict_hold", None)
+        if (isinstance(conflict_record, dict) and conflict_record.get("status") == "open"
+                and self.task is not None and self.task.state not in FINAL_STATES
+                and not self._restorable_pending):
+            option = self._conflict_option_from_text(prompt, conflict_record.get("action"))
+            if option:
+                return self._resolve_conflict_hold(option, text=prompt)
+        if self._handle_intent_text(prompt, allow_ambiguous=not view_text_resolved):
+            return True
         if self._restorable_pending:
             self._notice("上次任务尚未完成，请先选择「继续」或「结束任务」。", "restore_pending")
             return False
         task = self.task
         if task is not None and task.state not in FINAL_STATES:
+            self._track_blank_view_user(prompt)
+            if display_page_request(prompt):
+                snapshot = self._snapshot_skills()
+                entry = self._make_user_entry(prompt, snapshot)
+                self._record_entry(entry)
+                if self._task_needs_target():
+                    self._update_target_while_running(prompt)
+                return True
             compact = prompt.replace(" ", "").replace("　", "")
             if _PROGRESS_ONLY.match(compact) or _PROGRESS_ONLY.match(prompt):
                 self._record_entry({"kind": "assistant", "text": self._progress_answer()})
@@ -1601,7 +2890,7 @@ class TaskController:
         self._current_settings()
         limit = getattr(self.config, "session_tokens", 0)
         if isinstance(limit, int) and limit > 0 and int(session.tokens or 0) >= limit:
-            self._notice("已达到本会话 token 用量上限，请提高上限或新建会话。", "budget_exceeded")
+            self._notice("已达到本会话用量上限，请提高上限或新建会话。", "budget_exceeded")
             self._notify_state()
             return {"ok": False, "error": "budget_exceeded"}
         work_mode = self.work_mode if self.work_mode in ("analysis", "authoring") else "analysis"
@@ -1612,7 +2901,11 @@ class TaskController:
             work_mode = "authoring"
             self.work_mode = "authoring"
         snapshot = self._snapshot_skills()
+        chat_only = bool(getattr(self.config, "chat_only", False))
+        needs_target = work_mode == "analysis" and not chat_only
+        task_target = self._select_task_target(prompt) if needs_target else None
         self._reset_runtime()
+        self._track_blank_view_user(prompt)
         self._ensure_session()
         if self.session.title in ("", "新对话"):
             self.session.title = auto_title(prompt)
@@ -1624,6 +2917,7 @@ class TaskController:
         self.task = TaskRecord(id=uuid.uuid4().hex, session_id=self.session.id,
                                work_mode=work_mode, builtin=builtin, skills=snapshot, goal=prompt,
                                state=PREPARING, created=_now(), updated=_now())
+        self._new_batch()
         self.task.usage = {"requests": 0, "corrections": 0, "scope_version": 1,
                            "token_base": int(self.session.tokens or 0)}
         if explicit == "authoring":
@@ -1635,6 +2929,8 @@ class TaskController:
         self._transition(RUNNING, "开始任务")
         self._memory = TaskMemory()
         self._grant = self._new_grant(goal=prompt)
+        self._activate_binding(task_target)
+        self._conflict_task_start(self._binding)
         entry = self._make_user_entry(prompt, snapshot, builtin=builtin)
         self._record_entry(entry, save=False)
         self.skills = []
@@ -1680,9 +2976,16 @@ class TaskController:
                           plugin_actions=self._plugin_actions(),
                           chat_only=bool(getattr(self.config, "chat_only", False)))
         grant.set_handlers(self._handlers())
+        grant.conflict_gate = (lambda name, args, context, _grant=grant:
+                               self._conflict_gate(_grant, name, args, context))
+        grant.conflict_auto_name = self._export_auto_name
+        grant.session_foreground = self._is_foreground()
+        grant.last_user_text = self._latest_user_text()
+        self._sync_intent_guards(grant)
+        self._sync_target_guards(grant)
         return grant
 
-    def pause(self):
+    def pause(self, *, notice=None, silent=False):
         if self.closed:
             return False
         if self._restorable_pending:
@@ -1692,6 +2995,8 @@ class TaskController:
         if task is None or task.state in FINAL_STATES:
             return False
         if task.state == PAUSED:
+            if notice and not silent:
+                self._notice(notice, "paused")
             return True
         old = task.state
         self._paused_from = old if old in (RUNNING, WAITING_ANSWER, WAITING_PERMISSION,
@@ -1713,13 +3018,16 @@ class TaskController:
         self._transition(PAUSED, "用户暂停")
         if self._goal_card_id:
             self._update_goal_card()
-        self._notice("任务已暂停；正在进行的操作会在安全点收尾，已确认的结果会保留。", "paused")
+        if not silent:
+            self._notice(notice or "任务已暂停；正在进行的操作会在安全点收尾，已确认的结果会保留。",
+                         "paused")
         self._save_session(emit=True)
         return True
 
     def resume(self):
         if self.closed:
             return False
+        self._ambiguous_pending = None
         if self._restorable_pending:
             return self.restore_continue()
         task = self.task
@@ -1743,6 +3051,8 @@ class TaskController:
         self.builtin = task.builtin if task.builtin in ("plan", "goal") else None
         if self.session is not None:
             self.session.work_mode = self.work_mode
+        if self._pending_binding_revision is not None:
+            self._refresh_binding_after_change()
         if self._grant is None:
             self._grant = self._new_grant(goal=task.goal)
         else:
@@ -1795,7 +3105,7 @@ class TaskController:
                 or (self._parked and target == WAITING_PERMISSION)):
             self._transition(target, "继续等待用户")
             self._enter_wait()
-        elif target == WAITING_BACKGROUND and self._waiting_background:
+        elif target == WAITING_BACKGROUND and (self._waiting_background or self._deferred is not None):
             self._transition(WAITING_BACKGROUND, "继续等待后台计算")
             if self._background_wait_since is None:
                 self._background_wait_since = (self._mono(), self._mono_real())
@@ -1807,13 +3117,33 @@ class TaskController:
                 prompt = self._resume_prompt or "请从断点继续未完成的任务，不要重复已完成的步骤。"
                 self._resume_prompt = None
                 self._pending_turn_prompt = prompt
-                self._pending_turn_reset_segment = False
+                self._pending_turn_reset_segment = True
         if self._goal_card_id:
             self._update_goal_card()
         self._save_session(emit=True)
         return True
 
     def stop(self):
+        return self._stop_task()
+
+    def _stop_binding_lost(self, reason):
+        if self.closed:
+            return False
+        if self._restorable_pending:
+            return self.restore_end()
+        task = self.task
+        if task is None or task.state in FINAL_STATES:
+            return False
+        binding = self._binding
+        sample = binding.sample_alias if binding is not None else ""
+        title = binding.page_title if binding is not None else ""
+        if binding is not None:
+            title = page_title(self.window, binding.source_id, binding.page_id) or title
+        note = lost_notice(sample, title, reason)
+        return self._stop_task(note=note, code="target_invalid",
+                               detail="处理对象失效原因：" + str(reason or "unavailable"))
+
+    def _stop_task(self, note=None, code="stopped", detail=None):
         if self.closed:
             return False
         if self._restorable_pending:
@@ -1822,8 +3152,56 @@ class TaskController:
         if task is None or task.state in FINAL_STATES:
             self._queued_appends = []
             return False
+        finishing = bool(self._in_flight_step is not None)
+        if self._waiting_background and self._background_running():
+            finishing = True
+        if self._deferred is not None:
+            finishing = True
         self._task_token += 1
         self._cancel_event.set()
+        stop_call = None
+        stop_turn = None
+        stop_receipt = failure("stopped", executed=False,
+                               message="这项任务已经停止，这一步没有执行。",
+                               hint="任务已停止。",
+                               next_action="不要改动任何内容；如用户需要，请用户重新发起任务。")
+        if isinstance(getattr(self, "_conflict_hold", None), dict) \
+                and self._conflict_hold.get("status") == "open":
+            rec = self._conflict_hold
+            card = dict(rec.get("card") or {}, status="resolved",
+                        choice={"option": "stopped", "text": "任务已停止"})
+            rec["card"] = card
+            rec["status"] = "resolved"
+            self._emit_card(card)
+            self._choice_cards.pop(str(rec.get("card_id") or ""), None)
+            if getattr(self, "_open_choice", None) is rec:
+                self._open_choice = None
+            if getattr(self, "_awaiting", None) is rec:
+                self._awaiting = None
+            self._conflict_hold = None
+            stop_call = rec.get("call") or {}
+            stop_turn = rec.get("turn")
+        elif isinstance(getattr(self, "_conflict_wait", None), dict):
+            rec = self._conflict_wait
+            self._conflict_wait = None
+            stop_call = rec.get("call") or {}
+            stop_turn = rec.get("turn")
+        if stop_call:
+            if stop_turn is not None:
+                self._settle_turn_call(stop_turn, stop_call, stop_receipt)
+            self._record_tool(stop_call.get("name") or "", stop_call.get("args") or {},
+                              stop_receipt, call_id=stop_call.get("call_id") or "",
+                              summary="未执行（已停止）")
+        if self._deferred is not None:
+            self._cancel_deferred_for_stop(reason="stopped", settle=True)
+        self._ambiguous_pending = None
+        self._cancelled_steps = []
+        self._blank_view_requested = False
+        self._blank_view_consented = False
+        self._clear_view_confirm_state()
+        self._pending_intent_directives = []
+        self._background_tokens = {}
+        self._plan_no_card_retry = False
         self._close_turn("stopped")
         # Resolve every open card as cancelled/superseded; pending approvals never revive.
         if self._parked:
@@ -1865,6 +3243,14 @@ class TaskController:
                 self._record_approval(rec.get("name", ""), False, op_class=rec.get("op_class", ""),
                                       policy_level=self.policy,
                                       details={"card_id": card_id, "superseded": True})
+        for card_id, rec in list(self._skill_cards.items()):
+            if not isinstance(rec, dict):
+                continue
+            card = rec.get("card")
+            if isinstance(card, dict) and str(card.get("status") or "open") == "open":
+                card = dict(card, status="cancelled")
+                rec["card"] = card
+                self._emit_card(card)
         self._held_calls.clear()
         self._queued_appends = []
         self._waiting_background = None
@@ -1886,15 +3272,22 @@ class TaskController:
         if self._goal_card_id:
             self._update_goal_card()
         kept = self._artifact_labels()
-        note = "已停止任务。已发出的模型请求可能计费，已完成的写入不会撤销。"
-        if kept:
-            note += "已保留产物：" + "、".join(kept[:8]) + "。"
+        if note is None:
+            note = "好的，已停止。"
+            if kept:
+                note += "已完成的结果保留在原处：" + "、".join(kept[:8]) + "。"
+            if finishing:
+                note += "还有一步正在收尾，完成后不会再改动任何内容。"
+        if detail is None:
+            detail = "已发出的模型请求可能计费，已完成的写入不会撤销。"
         self._release_grant(end_turn=True)
         self._memory = None
         self.builtin = None
+        self._binding = None
+        self._pending_binding_revision = None
         if self._open_plan is None and self.session is not None:
             self.session.work_mode = self.work_mode
-        self._notice(note, "stopped")
+        self._notice(note, code, detail=detail)
         self._save_session(emit=True)
         return True
 
@@ -1905,6 +3298,411 @@ class TaskController:
                     session.tasks.cancel_all()
                 except Exception:
                     pass
+
+    # ------------------------------------------------------------------ deferred tools (3B)
+
+    def _configure_grant(self, grant):
+        if grant is None:
+            return
+        try:
+            active = self.jobs is not None
+            grant.defer = True if active else None
+            grant.project_host = self._project_host_instance() if active else None
+            grant.oneshot_runner = self._oneshot_runner
+            grant.deferred_timeouts = self.deferred_timeouts
+            grant.deferred_task = self._deferred_task_hook if active else None
+        except Exception:
+            pass
+
+    def _deferred_ids_for(self, rec):
+        ids = []
+        if not isinstance(rec, dict):
+            return ids
+        for key in ("deferred_id", "job_id"):
+            value = rec.get(key)
+            if value and str(value) not in ids:
+                ids.append(str(value))
+        for value in rec.get("job_ids") or ():
+            if value and str(value) not in ids:
+                ids.append(str(value))
+        numeric = rec.get("numeric")
+        call = rec.get("call")
+        if isinstance(call, DeferredCall) and isinstance(call.numeric, dict):
+            numeric = call.numeric
+        if isinstance(numeric, dict):
+            handle = numeric.get("handle")
+            tid = getattr(handle, "task_id", "")
+            if tid and str(tid) not in ids:
+                ids.append(str(tid))
+        return ids
+
+    def _deferred_task_hook(self, action, task_id):
+        rec = self._deferred
+        if not isinstance(rec, dict):
+            return None
+        wanted = str(task_id or "")
+        ids = self._deferred_ids_for(rec)
+        if wanted not in ids and wanted not in (self._task_identifier(), str(self._batch_id)):
+            return None
+        if action == "status":
+            return self._deferred_status_payload(rec, wanted)
+        if action == "stop":
+            if rec.get("stop_requested"):
+                return {"ok": False, "task_id": wanted[:64], "executed": False}
+            rec["stop_requested"] = "task_stopped"
+            cancelled = self._cancel_deferred_handle(rec)
+            return {"ok": bool(cancelled), "task_id": wanted[:64], "executed": False}
+        return None
+
+    def _deferred_status_payload(self, rec, wanted):
+        call = rec.get("call")
+        state, progress, note, error_code = "running", 0.0, "", ""
+        if isinstance(call, DeferredCall) and call.is_numeric:
+            done, nstate, nprogress, nmessage, raw = call.poll_numeric()
+            state = str(nstate or "running")
+            progress = float(nprogress or 0.0)
+            note = str(nmessage or "")
+            if done and isinstance(raw, dict) and not raw.get("ok"):
+                error_code = str(raw.get("error_code") or raw.get("code") or "")
+        else:
+            handle = rec.get("job")
+            if handle is not None:
+                state = str(getattr(handle, "state", "running") or "running")
+                progress = float(getattr(handle, "progress", 0.0) or 0.0)
+                note = str(getattr(handle, "message", "") or "")
+                error_code = str(getattr(handle, "error_code", "") or "")
+        return {"ok": True, "task_id": wanted[:64], "state": state,
+                "progress": progress, "note": note[:200], "error_code": error_code,
+                "phase": str(rec.get("phase") or ""),
+                "deferred_id": str(rec.get("deferred_id") or ""), "result": None}
+
+    def _touch_deferred_background(self, rec, *, state, progress, note):
+        if self.task is None:
+            return
+        did = str(rec.get("deferred_id") or rec.get("job_id") or "")
+        if not did:
+            return
+        if not isinstance(self.task.background, dict):
+            self.task.background = {}
+        state_text = str(state or "running")
+        entry = {"task_id": did, "state": state_text,
+                 "progress": float(progress or 0.0), "note": str(note or "")[:200],
+                 "phase": str(rec.get("phase") or ""),
+                 "status": {"task_id": did, "state": state_text,
+                            "progress": float(progress or 0.0),
+                            "note": str(note or "")[:200]}}
+        self.task.background[did] = entry
+
+    def _mark_deferred_background(self, rec, state):
+        if self.task is None or not isinstance(self.task.background, dict):
+            return
+        for did in self._deferred_ids_for(rec):
+            entry = self.task.background.get(did)
+            if isinstance(entry, dict):
+                entry["state"] = str(state or "cancelled")
+                status = entry.get("status")
+                if isinstance(status, dict):
+                    status["state"] = str(state or "cancelled")
+
+    def _cancel_deferred_handle(self, rec):
+        call = rec.get("call") if isinstance(rec, dict) else None
+        if isinstance(call, DeferredCall) and call.is_numeric:
+            try:
+                return call.cancel_numeric()
+            except Exception:
+                return False
+        handle = rec.get("job") if isinstance(rec, dict) else None
+        jobs = self.jobs
+        if handle is None or jobs is None:
+            return False
+        try:
+            return bool(jobs.cancel(handle.id))
+        except Exception:
+            return False
+
+    def _begin_deferred(self, call_id, name, args, turn, call, *, token, started, intent_id):
+        if self.closed or token != self._task_token:
+            try:
+                call.abort("revoked")
+            except Exception:
+                pass
+            return
+        rec = {
+            "call_id": call_id, "name": name, "args": args if isinstance(args, dict) else {},
+            "turn": turn, "token": token, "started": started, "intent_id": intent_id,
+            "call": call, "job": None, "job_id": "", "job_ids": [], "deferred_id": "",
+            "mode": "numeric" if call.is_numeric else "job",
+            "phase": str(getattr(call.stage, "phase", "") or ""),
+            "stop_requested": "", "progress_mark": None, "deadline": None,
+        }
+        self._deferred = rec
+        self._deferred_ids = []
+        if self._background_wait_since is None:
+            self._background_wait_since = (self._mono(), self._mono_real())
+        task = self.task
+        if task is not None and task.state in ACTIVE_STATES and task.state != WAITING_BACKGROUND:
+            try:
+                self._transition(WAITING_BACKGROUND, "等待后台计算")
+            except Exception:
+                pass
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._save_session(emit=True)
+        if call.is_numeric:
+            numeric = call.numeric or {}
+            handle = numeric.get("handle")
+            rec["deferred_id"] = str(getattr(handle, "task_id", "") or
+                                     ("deferred-" + uuid.uuid4().hex[:12]))
+            self._deferred_ids.append(rec["deferred_id"])
+            timeout = numeric.get("timeout")
+            if timeout is None:
+                timeout = self.deferred_timeouts.get(name, 60.0)
+            if timeout is not None:
+                rec["deadline"] = time.monotonic() + max(0.001, float(timeout))
+            self._touch_deferred_background(rec, state="running", progress=0.0, note="")
+            return
+        self._submit_deferred_stage(rec)
+
+    def _submit_deferred_stage(self, rec):
+        call = rec.get("call")
+        if not isinstance(call, DeferredCall):
+            return
+        stage = call.stage
+        if not isinstance(stage, DeferredStage):
+            return
+        rec["phase"] = stage.phase
+        jobs = self.jobs
+        if jobs is None:
+            receipt = call.fail("job_runner_unavailable")
+            self._finish_deferred(rec, receipt)
+            return
+        scope = self.scope_ids()
+        try:
+            handle = jobs.submit(
+                stage.fn, kind="agent-" + (stage.kind or str(rec.get("name") or "tool")),
+                heavy=stage.heavy, estimate_bytes=stage.estimate_bytes, timeout=stage.timeout,
+                session_id=scope["session_id"], task_id=scope["task_id"],
+                batch_id=scope["batch_id"])
+        except Exception:
+            receipt = call.fail("job_runner_unavailable")
+            self._finish_deferred(rec, receipt)
+            return
+        rec["job"] = handle
+        rec["job_id"] = handle.id
+        rec["job_ids"].append(handle.id)
+        if not rec["deferred_id"]:
+            rec["deferred_id"] = handle.id
+        if handle.id not in self._deferred_ids:
+            self._deferred_ids.append(handle.id)
+        self._touch_deferred_background(rec, state=handle.state, progress=handle.progress,
+                                        note=handle.message)
+
+    def _poll_deferred(self):
+        rec = self._deferred
+        if not isinstance(rec, dict):
+            return False
+        call = rec.get("call")
+        if not isinstance(call, DeferredCall):
+            self._deferred = None
+            return False
+        if self.closed or rec.get("token") != self._task_token:
+            self._cancel_deferred_handle(rec)
+            try:
+                call.abort("revoked")
+            except Exception:
+                pass
+            self._mark_deferred_background(rec, "cancelled")
+            self._deferred = None
+            self._background_wait_since = None
+            return False
+        if call.is_numeric:
+            return self._poll_deferred_numeric(rec, call)
+        handle = rec.get("job")
+        if handle is None:
+            return False
+        state = str(handle.state)
+        progress = float(getattr(handle, "progress", 0.0) or 0.0)
+        note = str(getattr(handle, "message", "") or "")
+        mark = (state, round(progress, 3), note, rec.get("phase"))
+        if mark != rec.get("progress_mark"):
+            rec["progress_mark"] = mark
+            self._touch_deferred_background(rec, state=state, progress=progress, note=note)
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=False)
+        if state not in ("succeeded", "failed", "cancelled", "timed_out"):
+            return True
+        if state == "timed_out":
+            receipt = call.complete_timeout()
+            self._finish_deferred(rec, receipt)
+            return True
+        if state == "cancelled":
+            receipt = call.complete_cancel(rec.get("stop_requested") or "cancelled")
+            self._finish_deferred(rec, receipt)
+            return True
+        if state == "failed":
+            code = str(getattr(handle, "error_code", "") or "operation_failed")
+            if code in ("measurement_limit", "timed_out", "timeout"):
+                receipt = call.complete_timeout()
+            else:
+                receipt = call.fail(code, str(getattr(handle, "error_message", "") or ""))
+            self._finish_deferred(rec, receipt)
+            return True
+        if not handle.delivered:
+            jobs = self.jobs
+            if jobs is not None:
+                try:
+                    jobs.drain()
+                except Exception:
+                    pass
+            if not handle.delivered:
+                return True
+        next_stage, receipt = call.advance(handle.result)
+        if next_stage is not None:
+            rec["job"] = None
+            rec["job_id"] = ""
+            rec["progress_mark"] = None
+            rec["phase"] = getattr(next_stage, "phase", "")
+            self._submit_deferred_stage(rec)
+            return True
+        self._finish_deferred(rec, receipt)
+        return True
+
+    def _poll_deferred_numeric(self, rec, call):
+        done, state, progress, message, raw = call.poll_numeric()
+        mark = (bool(done), state, round(progress, 3), message, rec.get("phase"))
+        if mark != rec.get("progress_mark"):
+            rec["progress_mark"] = mark
+            self._touch_deferred_background(rec, state=state or "running",
+                                            progress=progress, note=message)
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=False)
+        if not done:
+            if rec.get("stop_requested"):
+                receipt = call.complete_cancel(rec.get("stop_requested") or "cancelled")
+                self._finish_deferred(rec, receipt)
+                return True
+            deadline = rec.get("deadline")
+            if deadline is not None and time.monotonic() >= deadline:
+                receipt = call.complete_timeout()
+                self._finish_deferred(rec, receipt)
+                return True
+            return True
+        next_stage, receipt = call.advance(raw)
+        if next_stage is not None:
+            rec["mode"] = "job"
+            rec["job"] = None
+            rec["job_id"] = ""
+            rec["deadline"] = None
+            rec["progress_mark"] = None
+            rec["phase"] = getattr(next_stage, "phase", "")
+            self._submit_deferred_stage(rec)
+            return True
+        self._finish_deferred(rec, receipt)
+        return True
+
+    def _finish_deferred(self, rec, receipt):
+        if not isinstance(receipt, dict):
+            receipt = failure("operation_failed")
+        if not isinstance(rec, dict) or rec.get("_settled"):
+            return receipt
+        rec["_settled"] = True
+        if self._deferred is rec:
+            self._deferred = None
+        self._mark_deferred_background(
+            rec, "succeeded" if receipt.get("ok") else str(receipt.get("error_code") or "failed"))
+        wait_since = self._background_wait_since
+        self._background_wait_since = None
+        if wait_since is not None:
+            elapsed_clock = max(0.0, self._mono() - wait_since[0])
+            elapsed_mono = max(0.0, self._mono_real() - wait_since[1])
+            if self._segment_started_clock is not None:
+                self._segment_started_clock += elapsed_clock
+            if self._turn is not None and elapsed_mono:
+                try:
+                    self._turn.shift(elapsed_mono)
+                except Rejected:
+                    pass
+        call_id = rec.get("call_id")
+        name = rec.get("name")
+        args = rec.get("args")
+        turn = rec.get("turn")
+        token = rec.get("token")
+        started = rec.get("started")
+        intent_id = rec.get("intent_id")
+        self._complete_tool_call(call_id, name, args, turn, receipt, token=token,
+                                 started=started, intent_id=intent_id)
+        task = self.task
+        if self.closed or task is None or task.state in FINAL_STATES:
+            return
+        if self._waiting_background:
+            return
+        summary = self._tool_summary(name, receipt)
+        if task.state == PAUSED:
+            self._paused_from = RUNNING
+            if self._turn is not None:
+                self._close_turn("background")
+            self._pending_turn_prompt = summary + " 请核对结果并继续当前任务。"
+            self._pending_turn_reset_segment = False
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=True)
+            return
+        if task.state == WAITING_BACKGROUND:
+            try:
+                self._transition(RUNNING, "后台计算结束")
+            except Exception:
+                pass
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._save_session(emit=True)
+
+    def _cancel_deferred_for_stop(self, reason="stopped", *, settle=True, close_turn=False):
+        rec = self._deferred
+        if not isinstance(rec, dict):
+            return False
+        call = rec.get("call")
+        self._cancel_deferred_handle(rec)
+        self._deferred = None
+        self._background_wait_since = None
+        receipt = failure("cancelled", executed=False, reason=str(reason or "cancelled"))
+        if isinstance(call, DeferredCall):
+            try:
+                raw = call.abort(str(reason or "cancelled"))
+                if isinstance(raw, dict):
+                    receipt = raw
+            except Exception:
+                pass
+        if settle:
+            try:
+                self._settle_turn_call(rec.get("turn"),
+                                       {"call_id": rec.get("call_id"), "name": rec.get("name"),
+                                        "args": rec.get("args")}, receipt)
+                self._record_tool(rec.get("name"), rec.get("args"), receipt,
+                                  call_id=rec.get("call_id"), summary="已取消")
+            except Exception:
+                pass
+        self._mark_deferred_background(rec, str(receipt.get("error_code") or "cancelled"))
+        if close_turn and self._turn is not None:
+            self._close_turn("grant_changed")
+        return True
+
+    def _abandon_deferred(self, reason="reset"):
+        rec = self._deferred
+        if not isinstance(rec, dict):
+            return False
+        call = rec.get("call")
+        self._cancel_deferred_handle(rec)
+        if isinstance(call, DeferredCall):
+            try:
+                call.abort(str(reason or "reset"))
+            except Exception:
+                pass
+        self._mark_deferred_background(rec, "cancelled")
+        self._deferred = None
+        self._background_wait_since = None
+        return True
 
     # ------------------------------------------------------------------ cards and actions
 
@@ -1945,9 +3743,12 @@ class TaskController:
     def answer(self, card_id, answers):
         if self.closed:
             return False
+        cid = str(card_id)
+        self._drop_view_confirm_for_other_card(cid)
         rec = self._open_question
-        if not rec or str(rec.get("card_id")) != str(card_id):
-            self._notice("该问题卡已过期或已处理。", "card_stale")
+        if not rec or str(rec.get("card_id")) != cid:
+            return {"ok": False, "error": "card_stale"}
+        if not self._card_scope_ok(cid):
             return {"ok": False, "error": "card_stale"}
         questions = [q for q in (rec.get("questions") or []) if isinstance(q, dict)]
         if not isinstance(answers, dict):
@@ -2063,6 +3864,8 @@ class TaskController:
         rec = self._open_choice
         if not rec:
             return
+        if getattr(self, "_view_confirm", None) is rec:
+            self._clear_view_confirm_state()
         card = dict(rec.get("card", {}), status="resolved")
         self._emit_card(card)
         call = rec.get("call")
@@ -2078,10 +3881,40 @@ class TaskController:
     def cancel_card(self, card_id):
         if self.closed:
             return False
+        if self._deferred is not None:
+            self._cancel_deferred_for_stop(reason="card_cancelled", settle=True)
+            if self.task is not None and self.task.state == WAITING_BACKGROUND:
+                try:
+                    self._transition(RUNNING, "已取消后台操作")
+                except Exception:
+                    pass
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=True)
+            return True
         cid = str(card_id)
-        if self._permission_cards.get(cid):
+        record = getattr(self, "_view_confirm", None)
+        if isinstance(record, dict) and str(record.get("card_id")) == cid:
+            if not self._card_scope_ok(cid):
+                return False
+            return self._resolve_view_confirm(False, via="card_cancelled")
+        self._drop_view_confirm_for_other_card(cid)
+        if (isinstance(getattr(self, "_conflict_hold", None), dict)
+                and str(self._conflict_hold.get("card_id")) == cid):
+            if not self._card_scope_ok(cid):
+                return False
+            action = self._conflict_hold.get("action")
+            return self._resolve_conflict_hold(
+                "skip" if action == ACTION_PAUSE_ASK else "decline")
+        rec = self._permission_cards.get(cid)
+        if isinstance(rec, dict):
+            if rec.get("status") != "open" or not self._card_scope_ok(cid):
+                return False
             return self.decline(cid)
         if self._open_question and str(self._open_question.get("card_id")) == cid:
+            if not self._card_scope_ok(cid):
+                return False
+            self._drop_view_confirm_for_other_card(cid)
             rec = self._open_question
             card = dict(rec["card"], status="cancelled")
             self._emit_card(card)
@@ -2107,6 +3940,9 @@ class TaskController:
         if self._skill_cards.get(cid):
             return bool(self.skill_action(cid, "cancel") is not False)
         if self._open_choice and str(self._open_choice.get("card_id")) == cid:
+            if not self._card_scope_ok(cid):
+                return False
+            self._drop_view_confirm_for_other_card(cid)
             rec = self._open_choice
             card = dict(rec["card"], status="resolved")
             self._emit_card(card)
@@ -2129,10 +3965,12 @@ class TaskController:
             return True
         if self._path_failure_card and str(self._path_failure_card) == cid:
             rec = self._choice_cards.get(cid)
-            if rec and rec.get("status") == "open":
-                card = dict(rec["card"], status="resolved")
-                rec["card"] = card
-                self._emit_card(card)
+            if not isinstance(rec, dict) or rec.get("status") != "open" or not self._card_scope_ok(cid):
+                return False
+            self._drop_view_confirm_for_other_card(cid)
+            card = dict(rec["card"], status="resolved")
+            rec["card"] = card
+            self._emit_card(card)
             self._path_failure = None
             self._path_failure_card = None
             self._leave_wait()
@@ -2146,10 +3984,14 @@ class TaskController:
             self._notice("已取消路径选择，任务已暂停。", "choice_cancelled")
             self._save_session(emit=True)
             return True
-        if self._restore_choice_cards.get(cid):
-            rec = self._restore_choice_cards.get(cid)
+        rec = self._restore_choice_cards.get(cid)
+        if isinstance(rec, dict) and rec.get("status") == "open":
+            if not self._card_scope_ok(cid):
+                return False
+            self._drop_view_confirm_for_other_card(cid)
             card = dict(rec["card"], status="resolved")
             rec["card"] = card
+            rec["status"] = "resolved"
             self._emit_card(card)
             self._notice("已收起差异提示；请重新选择继续、重新绑定或结束任务。", "restore_choice_closed")
             self._save_session(emit=True)
@@ -2214,15 +4056,36 @@ class TaskController:
             return False
         cid = str(card_id)
         option, text = self._normalize_choice(choice)
+        record = getattr(self, "_view_confirm", None)
+        is_view = isinstance(record, dict) and str(record.get("card_id")) == cid
+        restore_rec = self._restore_choice_cards.get(cid)
+        is_restore = restore_rec is not None and restore_rec.get("status") == "open"
+        is_path_failure = bool(self._path_failure_card and cid == str(self._path_failure_card))
+        open_choice = self._open_choice
+        is_open_choice = bool(open_choice and str(open_choice.get("card_id")) == cid)
+        is_conflict = (isinstance(getattr(self, "_conflict_hold", None), dict)
+                       and str(self._conflict_hold.get("card_id")) == cid)
+        self._drop_view_confirm_for_other_card(cid, text=text)
+        if not (is_view or is_restore or is_path_failure or is_open_choice or is_conflict):
+            return False
+        if not self._card_scope_ok(cid):
+            return False
+        if is_view:
+            chosen = str(option or "").strip()
+            return self._resolve_view_confirm(chosen in ("switch", "切过去"),
+                                              via="card", text=text)
+        if is_conflict:
+            return self._resolve_conflict_hold(option or text, text=text)
         # Restore-difference card.
-        rec = self._restore_choice_cards.get(cid)
-        if rec is not None and rec.get("status") == "open":
+        rec = restore_rec
+        if is_restore:
             if option not in ("rebind", "redo_missing", "end") and not text:
                 self._notice("请选择一个选项，或填写你的做法。", "invalid_answer")
                 return False
             card = dict(rec["card"], status="resolved",
                         choice={"option": option or None, "text": text})
             rec["card"] = card
+            rec["status"] = "resolved"
             card["context"] = (str(card.get("context") or "") +
                                ("\n已选择：" + ({"rebind": "重新选择数据源或导出目录",
                                                 "redo_missing": "只重做缺失或变化的部分",
@@ -2237,10 +4100,9 @@ class TaskController:
             return self._start_restored_task(self._restore_differences, redo=True,
                                              instruction=text or "")
         # Path failure card.
-        if self._path_failure_card and cid == str(self._path_failure_card):
+        if is_path_failure:
             rec = self._choice_cards.get(cid)
             if not rec or rec.get("status") != "open":
-                self._notice("该选择卡已处理。", "card_stale")
                 return False
             enabled = rec.get("enabled") or {}
             if option is None and text:
@@ -2302,9 +4164,8 @@ class TaskController:
             self._save_session(emit=True)
             return True
         # Project selection card backed by a find_project call.
-        rec = self._open_choice
+        rec = open_choice
         if not rec or str(rec.get("card_id")) != cid:
-            self._notice("该选择卡已过期或已处理。", "card_stale")
             return False
         if rec.get("kind") == "project_choice":
             return self._answer_project_choice(rec, option, text)
@@ -2453,16 +4314,18 @@ class TaskController:
     def plan_action(self, card_id, version, action):
         if self.closed:
             return False
+        cid = str(card_id)
+        self._drop_view_confirm_for_other_card(cid)
         rec = self._open_plan
-        if not rec or str(rec.get("card_id")) != str(card_id):
-            self._notice("该计划卡已过期或不是当前版本。", "plan_stale")
+        if not rec or str(rec.get("card_id")) != cid:
+            return False
+        if not self._card_scope_ok(cid):
             return False
         try:
             given_version = int(version)
         except (TypeError, ValueError):
             given_version = -1
         if given_version != int(rec.get("version") or 0):
-            self._notice("计划版本已更新，请使用当前计划卡上的按钮。", "plan_stale")
             return False
         if str(rec.get("status") or "draft") != "draft":
             return False
@@ -2597,12 +4460,14 @@ class TaskController:
         if self.closed:
             return False
         cid = str(card_id)
+        self._drop_view_confirm_for_other_card(cid)
         rec = self._skill_cards.get(cid)
         if not rec:
-            self._notice("该 Skill 预览卡已过期。", "card_stale")
             return False
         card = rec["card"]
         if str(card.get("status") or "open") != "open":
+            return False
+        if not self._card_scope_ok(cid, allow_final=True):
             return False
         action = str(action or "").strip().lower()
         if action == "cancel":
@@ -2642,7 +4507,7 @@ class TaskController:
                 self._notice("已存在同名 Skill「" + (existing_name or name) +
                              "」，可以改名另存、明确替换或取消。", "name_conflict")
                 return {"ok": False, "error": "name_conflict", "existing": existing_name or name}
-            self._notice("无法保存 Skill：" + str(code), str(code))
+            self._notice("无法保存 Skill，请检查名称、简介和执行说明后重试。", str(code)[:64])
             return {"ok": False, "error": str(code)}
         except (ValueError, TypeError):
             self._notice("Skill 名称、简介或执行说明不合法。", "invalid_skill")
@@ -2788,6 +4653,7 @@ class TaskController:
                 })
                 if "next_version" in saved:
                     card["next_version"] = str(saved.get("next_version") or "")
+            self._stamp_card_meta(card)
             self._plugin_records[card_id] = rec
             self._cards[card_id] = card
             entry["card"] = card
@@ -2798,6 +4664,9 @@ class TaskController:
         if self.closed:
             return False
         cid = str(card_id)
+        self._drop_view_confirm_for_other_card(cid)
+        if not self._plugin_card_scope_ok(cid):
+            return {"ok": False, "error": "card_stale"}
         rec = self._plugin_records.get(cid)
         if not rec:
             # A plugin card restored from disk still carries its project_id in the card entry.
@@ -2808,7 +4677,6 @@ class TaskController:
                     rec = {"project_id": project_id}
                     self._plugin_records[cid] = rec
         if not rec:
-            self._notice("该插件卡已过期或找不到对应工程。", "card_stale")
             return {"ok": False, "error": "card_stale"}
         if rec.get("missing"):
             project_id = str(rec.get("project_id") or "")
@@ -2853,8 +4721,10 @@ class TaskController:
             rec.pop("test_override", None) if key in ("reload", "restore_previous") else None
         self._update_plugin_card(rec["project_id"])
         if result.get("ok") is False or result.get("error_code"):
-            self._notice("插件操作未完成：" + str(result.get("error_code") or result.get("message") or "operation_failed"),
-                         str(result.get("error_code") or "operation_failed"))
+            code = str(result.get("error_code") or "operation_failed")
+            message = str(result.get("message") or "").strip()
+            self._notice(message[:200] if message else "插件操作未完成，请稍后重试或查看操作记录。",
+                         code[:64])
         elif result.get("message"):
             self._notice(str(result["message"])[:200], "plugin_action")
         self._save_session(emit=True)
@@ -3400,7 +5270,8 @@ class TaskController:
                 return failure("operation_failed")
         sources = set(self.selected_sources)
         directory = self._directory_path()
-        cancelled = lambda: self.closed or self._cancel_event.is_set()
+        token = self._task_token
+        cancelled = lambda: self.closed or self._cancel_event.is_set() or self._task_token != token
         try:
             result = runner(self.window, args, sources=sources, directory=directory,
                             cancelled=cancelled)
@@ -3748,6 +5619,8 @@ class TaskController:
         return max(0.0, self._mono() - self._segment_started_clock)
 
     def _segment_expired(self):
+        if SEGMENT_SECONDS is None or SEGMENT_SECONDS <= 0:
+            return False
         return self._segment_elapsed() >= SEGMENT_SECONDS - 0.001
 
     def _turn_safe_for_request(self):
@@ -3767,7 +5640,7 @@ class TaskController:
             return False
         if self._parked is not None or self._open_question is not None or self._open_plan is not None:
             return False
-        if self._waiting_background:
+        if self._waiting_background or self._deferred is not None:
             return False
         if self._turn is not None:
             if self._turn.pending or getattr(self._turn, "_outstanding", None):
@@ -3847,6 +5720,7 @@ class TaskController:
         if self._grant is None:
             self._grant = self._new_grant(goal=self.task.goal)
         grant = self._grant
+        self._sync_target_guards(grant)
         work_mode = self.task.work_mode if self.task.work_mode in ("analysis", "authoring") else "analysis"
         builtin = self.task.builtin if self.task.builtin in ("plan", "goal") else None
         chat_only = bool(getattr(self.config, "chat_only", False))
@@ -3866,6 +5740,8 @@ class TaskController:
             self._handle_request_error(exc)
             return False
         session = self._ensure_session()
+        directives = [str(item) for item in self._pending_intent_directives if str(item).strip()]
+        directive_text = "\n\n".join(directives)
         try:
             from bandscope.agent.prompts import compose
             task_view = self.task.to_dict()
@@ -3875,9 +5751,13 @@ class TaskController:
                                   task=task_view, tool_names=list(tools.keys()),
                                   oneshot=self._oneshot_enabled, chat_only=chat_only,
                                   project=self._project_summary(),
-                                  user_messages=self._prompt_user_messages())
+                                  user_messages=self._prompt_user_messages(),
+                                  target_binding=(self._binding.prompt_dict()
+                                                  if self._binding is not None else None))
         except Exception:
             instruction = None
+        if directive_text and isinstance(instruction, str):
+            instruction = instruction + "\n\n" + directive_text
         history = clean_history(session.messages)
         used = 0
         if isinstance(self.task.usage, dict):
@@ -3899,9 +5779,21 @@ class TaskController:
             budget = max(0, token_limit - int(session.tokens or 0))
             if budget <= 0:
                 self._pause_for_limit("budget_exceeded",
-                                      "已达到本会话 token 用量上限，已保留进度；提高上限后可从断点继续。")
+                                      "已达到本会话用量上限，已保留进度；提高上限后可从断点继续。")
                 return False
-        if reset_segment or self._segment_started_clock is None:
+        if SEGMENT_SECONDS is None or SEGMENT_SECONDS <= 0:
+            remaining = 0
+            if reset_segment or self._segment_started_clock is None:
+                self._segment_started_clock = self._mono()
+                if reset_segment:
+                    try:
+                        self.task.segments = int(self.task.segments or 0) + 1
+                    except (TypeError, ValueError):
+                        self.task.segments = 1
+                    if isinstance(self.task.usage, dict):
+                        self.task.usage["segments"] = self.task.segments
+                self._segment_start_task = TaskRecord.from_dict(self.task.to_dict())
+        elif reset_segment or self._segment_started_clock is None:
             self._segment_started_clock = self._mono()
             self._segment_start_task = TaskRecord.from_dict(self.task.to_dict())
             remaining = SEGMENT_SECONDS
@@ -3917,14 +5809,6 @@ class TaskController:
             elapsed = self._segment_elapsed()
             remaining = max(1.0, SEGMENT_SECONDS - elapsed)
         focus = None
-        if not chat_only:
-            manager = getattr(self.window, "source_manager", None)
-            workspace = getattr(self.window, "left_workspace", None)
-            active = getattr(manager, "active_id", None) if manager is not None else None
-            if active in self.selected_sources:
-                page_id = getattr(workspace, "current_page_id", None) if workspace is not None else None
-                if page_id:
-                    focus = {"source_id": active, "page_id": page_id}
         context_tokens = getattr(self.config, "context_tokens", 1_000_000)
         if not isinstance(context_tokens, int):
             context_tokens = 1_000_000
@@ -3939,6 +5823,13 @@ class TaskController:
             self._handle_request_error(exc)
             return False
         self._turn = turn
+        if directives:
+            if not (isinstance(instruction, str) and directive_text in instruction):
+                messages = getattr(turn, "messages", None)
+                if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+                    messages[0]["content"] = (str(messages[0].get("content") or "")
+                                              + "\n\n" + directive_text)
+            del self._pending_intent_directives[:len(directives)]
         self._turn_started_wall = _now()
         self._turn_base_tokens = int(session.tokens or 0)
         self._turn_index = len(session.turns)
@@ -3950,6 +5841,20 @@ class TaskController:
         self._pending_turn_reset_segment = False
         self._save_session(emit=False)
         return True
+
+    def _inject_pending_directives(self, turn=None):
+        if not self._pending_intent_directives:
+            return
+        text = "\n\n".join(str(item) for item in self._pending_intent_directives if str(item).strip())
+        self._pending_intent_directives = []
+        if not text or turn is None:
+            return
+        messages = getattr(turn, "messages", None)
+        if (isinstance(messages, list) and messages and isinstance(messages[0], dict)
+                and messages[0].get("role") == "system"):
+            content = str(messages[0].get("content") or "")
+            if text not in content:
+                messages[0]["content"] = content + "\n\n" + text
 
     def _limit_reason(self):
         if self.task is None:
@@ -3967,7 +5872,7 @@ class TaskController:
         if isinstance(token_limit, int) and token_limit > 0:
             session = self._ensure_session()
             if int(session.tokens or 0) >= token_limit:
-                return "已达到本会话 token 用量上限"
+                return "已达到本会话用量上限"
         return ""
 
     def _start_request_worker(self):
@@ -3977,8 +5882,9 @@ class TaskController:
         if reason:
             self._pause_for_limit("budget_exceeded", reason + "，已保留进度；提高上限后可从断点继续。")
             return
-        self._need_request = False
         turn = self._turn
+        self._inject_pending_directives(turn)
+        self._need_request = False
         token = self._task_token
         if isinstance(self.task.usage, dict):
             try:
@@ -4026,7 +5932,8 @@ class TaskController:
         if not holder.get("done"):
             return True
         self._request = None
-        if req["token"] != self._task_token or self.closed:
+        if (req["token"] != self._task_token or self.closed
+                or (self.task is not None and self.task.state in FINAL_STATES)):
             return True
         if self._pending_compactions:
             compactions = self._pending_compactions
@@ -4081,6 +5988,7 @@ class TaskController:
             self._held_calls.clear()
             self._held_prepared = True
             return
+        self._new_batch()
         ask = next((call for call in calls if call[1] == "ask_user"), None)
         if ask is not None:
             for call in calls:
@@ -4125,7 +6033,7 @@ class TaskController:
 
     def _park_call(self, call_id, name, args, turn, op_class):
         card_id = "perm-" + uuid.uuid4().hex[:10]
-        forced = policy.forced(op_class) or name == "commit_result"
+        forced = policy.forced(op_class)
         card = self._permission_card_payload(card_id, name, args, status="open", note="", forced=forced)
         record = {"card_id": card_id, "name": name, "args": args, "op_class": op_class,
                   "forced": forced, "status": "open", "call_id": call_id, "turn": turn,
@@ -4332,12 +6240,847 @@ class TaskController:
         self._save_session(emit=True)
         return True
 
+    def _pause_for_binding_change(self, question, keys):
+        task = self.task
+        if task is None or task.state in FINAL_STATES:
+            self._notice(question, "target_changed")
+            return
+        if self._wait_started is not None:
+            self._leave_wait()
+        self._close_turn("target_changed")
+        self._paused_from = RUNNING
+        self._resume_prompt = ("用户已确认按新的状态继续；请重新核对当前绑定页面后继续未完成的任务，"
+                               "不要改用其他页面，不要重复已完成的步骤。")
+        if task.state != PAUSED:
+            self._transition(PAUSED, "处理对象发生变化，等待用户确认")
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._notice(question, "target_changed")
+        self._save_session(emit=True)
+
+    def _binding_call_guard(self, name, args, grant):
+        binding = self._binding
+        if binding is None or not isinstance(name, str) or (
+                name not in PAGE_TOOLS and name != "run_oneshot_code"):
+            return None
+        args = args if isinstance(args, dict) else {}
+        sid, pid = args.get("source_id"), args.get("page_id")
+        if name == "run_oneshot_code":
+            targets_bound = True
+        elif pid is None and sid is None:
+            targets_bound = True
+        elif isinstance(sid, str) and isinstance(pid, str):
+            targets_bound = binding.matches(sid, pid)
+        elif pid is not None and sid is None:
+            targets_bound = str(pid) == binding.page_id
+        else:
+            targets_bound = False
+        if not targets_bound:
+            return None
+        reason = invalid_reason(self.window, set(self.selected_sources), binding)
+        if reason:
+            message = lost_notice(binding.sample_alias, binding.page_title, reason)
+            return failure("target_invalid", executed=False, reason=reason, requires_user=True,
+                           message=message, hint=message,
+                           next_action="处理对象已经失效：请立即停下并告诉用户原因，不要改用其他页面。")
+        try:
+            _target, page = grant.describe_state(binding.source_id, binding.page_id)
+        except Exception:
+            reason = invalid_reason(self.window, set(self.selected_sources), binding) or "page_deleted"
+            message = lost_notice(binding.sample_alias, binding.page_title, reason)
+            return failure("target_invalid", executed=False, reason=reason, requires_user=True,
+                           message=message, hint=message,
+                           next_action="处理对象已经失效：请立即停下并告诉用户原因，不要改用其他页面。")
+        if page.get("revision") != binding.revision:
+            try:
+                self._refresh_binding_after_change()
+            except Exception:
+                pass
+        return None
+
+    # ------------------------------------------------------------------ conflict coordination
+
+    def _is_foreground(self):
+        return bool(getattr(self, "_viewed", True))
+
+    def set_viewed(self, viewed):
+        self._viewed = bool(viewed)
+        grant = getattr(self, "_grant", None)
+        if grant is not None:
+            try:
+                grant.session_foreground = self._viewed
+            except Exception:
+                pass
+        return self._viewed
+
+    def _session_id(self):
+        sid = getattr(self, "bound_session_id", None)
+        if not sid:
+            session = getattr(self, "session", None)
+            sid = getattr(session, "id", "") if session is not None else ""
+        return str(sid or "")
+
+    def _conflict_coordinator(self):
+        if self.conflicts is None:
+            self.conflicts = ConflictCoordinator()
+            self._conflict_owned = True
+            sid = self._session_id()
+            if sid:
+                self.conflicts.register_session(sid)
+        return self.conflicts
+
+    def _display_digest(self, source_id, page_id):
+        try:
+            return display_digest(self.window, source_id, page_id)
+        except Exception:
+            return ""
+
+    def _sync_conflict_display(self, page_id, digest):
+        coord = self._conflict_coordinator()
+        pid, value = str(page_id or ""), str(digest or "")
+        if not pid or not value:
+            return
+        stored = None
+        page_display = getattr(coord, "_page_display", None)
+        if isinstance(page_display, dict):
+            stored = page_display.get(pid)
+        if not (isinstance(stored, tuple) and stored and str(stored[0]) == value):
+            try:
+                coord.note_display_state(pid, value, "user")
+            except Exception:
+                pass
+
+    def _conflict_task_start(self, binding):
+        coord = self._conflict_coordinator()
+        sid = self._session_id()
+        if not sid:
+            return
+        try:
+            coord.register_session(sid)
+        except Exception:
+            pass
+        if binding is not None:
+            digest = self._display_digest(binding.source_id, binding.page_id)
+            if digest:
+                self._sync_conflict_display(binding.page_id, digest)
+        try:
+            coord.note_task_start(sid, self._task_identifier(), binding)
+            self._conflict_task_key = (sid, self._task_identifier())
+        except Exception:
+            pass
+
+    def _note_conflict_task_end(self):
+        key = getattr(self, "_conflict_task_key", None)
+        if not key:
+            return False
+        self._conflict_task_key = None
+        coord = getattr(self, "conflicts", None)
+        if coord is None:
+            return False
+        sid, tid = key
+        result = False
+        try:
+            result = coord.note_task_end(sid, tid)
+        except Exception:
+            result = False
+        claims = getattr(coord, "_bandscope_forced_data_claims", None)
+        if isinstance(claims, dict):
+            for ckey in [item for item in list(claims)
+                         if isinstance(item, tuple) and len(item) == 3
+                         and item[0] == sid and item[1] == tid]:
+                claims.pop(ckey, None)
+        return result
+
+    @staticmethod
+    def _conflict_canonical(value):
+        try:
+            from bandscope.app.agent_conflicts import _canonical
+            return _canonical(value)
+        except Exception:
+            return ("other", repr(value))
+
+    def _conflict_operations(self, grant, name, args, context):
+        fn = getattr(grant, "conflict_operations", None)
+        if not callable(fn):
+            return []
+        sid = self._session_id()
+        if not sid:
+            return []
+        try:
+            return list(fn(name, args if isinstance(args, dict) else {},
+                           session_id=sid, task_id=self._task_identifier(),
+                           batch_id=self._batch_id or "",
+                           destination=(context or {}).get("destination")) or [])
+        except Rejected:
+            raise
+        except Exception:
+            return []
+
+    def _record_forced_data_claim(self, op):
+        if op.effect != EFFECT_DATA or not op.shared_key:
+            return
+        coord = self._conflict_coordinator()
+        claims = getattr(coord, "_bandscope_forced_data_claims", None)
+        if not isinstance(claims, dict):
+            claims = {}
+            try:
+                setattr(coord, "_bandscope_forced_data_claims", claims)
+            except Exception:
+                return
+        claims[(op.session_id, op.task_id, op.shared_key)] = self._conflict_canonical(op.payload)
+
+    def _conflict_decide(self, coord, op):
+        if op.effect == EFFECT_DATA and op.shared_key:
+            claims = getattr(coord, "_bandscope_forced_data_claims", None)
+            payload = self._conflict_canonical(op.payload)
+            if isinstance(claims, dict):
+                own = claims.get((op.session_id, op.task_id, op.shared_key))
+                if own is not None and own == payload:
+                    return Decision(ACTION_ALLOW, REASON_DATA_SAME_PARAMS, "", "")
+                for key, value in list(claims.items()):
+                    if (isinstance(key, tuple) and len(key) == 3
+                            and key[2] == op.shared_key
+                            and (key[0], key[1]) != (op.session_id, op.task_id)
+                            and value != payload):
+                        return Decision(
+                            ACTION_PAUSE_ASK, REASON_DATA_DIFFERENT_PARAMS,
+                            "另一个会话也在这份数据上应用了不同的设置。为了不悄悄改掉对方的结果，这一步先暂停。你想怎么处理？",
+                            "只暂停这一步，向用户说明另一项任务正在对同一份数据使用不同设置，问用户选择哪一种；"
+                            "未得到答复前不要改动这份数据，其他不冲突的步骤可以继续。")
+        decision = coord.decide(op)
+        if (op.effect == EFFECT_DISPLAY and decision.action == ACTION_FORK
+                and decision.reason == REASON_DISPLAY_CHANGED_SINCE_SEEN
+                and isinstance(op.page_id, str) and op.page_id):
+            payload = self._conflict_canonical(op.payload)
+            try:
+                for task in list(getattr(coord, "_tasks", {}).values()):
+                    if task.session_id == op.session_id:
+                        continue
+                    written = getattr(task, "display_writes", {}).get(op.page_id)
+                    if written is not None and written == payload:
+                        return Decision(
+                            ACTION_ALLOW, REASON_DISPLAY_SAME_VALUE,
+                            "另一个会话要改成的显示效果相同，可以直接应用。",
+                            "继续应用这次显示调整。")
+            except Exception:
+                pass
+        if op.effect == EFFECT_PLUGIN_TRIAL and decision.action == ACTION_ALLOW:
+            occupied = self._conflict_trial_occupancy(coord, op)
+            if occupied is not None:
+                return occupied
+        return decision
+
+    def _conflict_trial_occupancy(self, coord, op):
+        host = self._project_host_instance()
+        query = getattr(host, "trial_occupancy", None) if host is not None else None
+        if not callable(query):
+            return None
+        try:
+            occupancy = query(op.shared_key) or {}
+        except Exception:
+            return None
+        owners = getattr(coord, "_bandscope_trial_owners", None)
+        if not isinstance(occupancy, dict) or not occupancy.get("running"):
+            if isinstance(owners, dict):
+                owners.pop(op.shared_key, None)
+            return None
+        if not isinstance(owners, dict):
+            return None
+        owner = owners.get(op.shared_key)
+        if not isinstance(owner, dict) or owner.get("session_id") in (None, "", op.session_id):
+            return None
+        requested = ""
+        try:
+            info = host.store.get(op.shared_key)
+            requested = str(getattr(info, "digest", "") or "")
+        except Exception:
+            requested = ""
+        active_digest = str(occupancy.get("digest") or "")
+        if requested and active_digest and requested == active_digest:
+            return None
+        return Decision(
+            ACTION_ASK, REASON_PLUGIN_TRIAL_CONFLICT,
+            "另一个会话正在试用这个插件。要替换正在试用的版本，需要先问你。",
+            "先暂停这次试用并询问用户，是否结束另一处试用后再继续；不要替换正在使用的插件版本，"
+            "也不要用旧按钮操作新实例。")
+
+    def _remember_trial_owner(self, project_id):
+        host = self._project_host_instance()
+        query = getattr(host, "trial_occupancy", None) if host is not None else None
+        if not callable(query):
+            return
+        try:
+            occupancy = query(project_id) or {}
+        except Exception:
+            return
+        coord = self._conflict_coordinator()
+        owners = getattr(coord, "_bandscope_trial_owners", None)
+        if not isinstance(owners, dict):
+            owners = {}
+            try:
+                setattr(coord, "_bandscope_trial_owners", owners)
+            except Exception:
+                return
+        if isinstance(occupancy, dict) and occupancy.get("running"):
+            owners[str(project_id)] = {
+                "session_id": self._session_id(),
+                "version": str(occupancy.get("version") or ""),
+                "digest": str(occupancy.get("digest") or ""),
+            }
+        else:
+            owners.pop(str(project_id), None)
+
+    def _export_auto_name(self, name, args):
+        args = args if isinstance(args, dict) else {}
+        filename = str(args.get("filename") or "").strip()
+        if not filename:
+            return True
+        texts = []
+        try:
+            latest = self._latest_user_text()
+            if latest:
+                texts.append(str(latest))
+        except Exception:
+            pass
+        task = self.task
+        if task is not None and getattr(task, "goal", ""):
+            texts.append(str(task.goal))
+        stem = os.path.splitext(filename)[0].strip().casefold()
+        verbs = ("保存为", "存为", "命名为", "命名成", "文件名用", "文件名是", "文件名改为",
+                 "导出为", "导出成", "叫")
+        verbs = verbs + ("保存成", "存成", "取名为", "名字叫", "文件名设为")
+        cues = ("自动起名", "自动命名", "自动取名", "自动取名字", "自动生成名字", "自动生成名称",
+                "自动生成文件名", "文件名自动生成", "文件名自动", "自动决定文件名",
+                "随便起名", "随便命名", "你来起名", "你来命名", "你起名", "你命名",
+                "帮我起名", "帮我命名", "由你起名", "由你命名", "自己起名", "自己命名",
+                "你定文件名", "名字你定", "文件名你定", "名字由你", "文件名由你",
+                "你看着起名", "你看着命名", "自动导出", "自动保存",
+                "auto-name", "autoname", "auto name")
+        explicit = False
+        auto_cue = False
+        for text in texts:
+            low = str(text or "").casefold()
+            compact = low.replace(" ", "").replace("　", "")
+            if filename.casefold() in low:
+                explicit = True
+            if len(stem) >= 2 and any((verb + stem) in compact for verb in verbs):
+                explicit = True
+            if any(cue in compact for cue in cues):
+                auto_cue = True
+        if explicit:
+            return False
+        return auto_cue
+
+    def _conflict_gate(self, grant, name, args, context):
+        """AgentSession 在执行副作用前调用：返回 None 放行，或返回指令/回执。"""
+        call_id = str(getattr(self, "_conflict_active_call_id", "") or "")
+        override = getattr(self, "_conflict_override", None)
+        if isinstance(override, dict) and override.get("call_id") == call_id \
+                and override.get("name") == name:
+            self._conflict_override = None
+            if override.get("action") == ACTION_PAUSE_ASK:
+                for op in self._conflict_operations(grant, name, args, context):
+                    self._record_forced_data_claim(op)
+            return None
+        operations = self._conflict_operations(grant, name, args, context)
+        if not operations:
+            return None
+        coord = self._conflict_coordinator()
+        for op in operations:
+            if op.effect == EFFECT_DISPLAY and op.page_id and op.display_digest:
+                self._sync_conflict_display(op.page_id, op.display_digest)
+        decisions = []
+        for op in operations:
+            decision = self._conflict_decide(coord, op)
+            decisions.append((op, decision))
+        for op, decision in decisions:
+            if decision.reason in (REASON_TASK_STOPPED, REASON_SESSION_CLOSED):
+                code = "task_stopped" if decision.reason == REASON_TASK_STOPPED else "session_closed"
+                return {"receipt": failure(
+                    code, executed=False, reason=decision.reason,
+                    message=decision.message or "这一步不会执行。", hint=decision.message,
+                    next_action=decision.next_action or "停止这次操作，不要改动任何内容。")}
+            if decision.action in (ACTION_PAUSE_ASK, ACTION_ASK):
+                return {"receipt": failure(
+                    "conflict_hold", executed=False, requires_user=True,
+                    message=decision.message or "这一步与其他会话有冲突，需要你确认。",
+                    hint=decision.message, next_action=decision.next_action,
+                    conflict_action=decision.action, conflict_reason=decision.reason)}
+        working_args = dict(args) if isinstance(args, dict) else args
+        changed = False
+        meta = self._conflict_call_meta.setdefault(call_id, {}) if call_id else {}
+        for op, decision in decisions:
+            if decision.action == ACTION_FORK:
+                outcome = self._conflict_fork_display(grant, op, name, working_args)
+                if isinstance(outcome, dict) and outcome.get("receipt") is not None:
+                    receipt = outcome["receipt"]
+                    if not receipt.get("ok"):
+                        return {"receipt": receipt}
+                    if call_id and isinstance(outcome.get("meta"), dict):
+                        meta.update(outcome["meta"])
+                    new_args = outcome.get("args")
+                    return {"receipt": receipt,
+                            "args": new_args if isinstance(new_args, dict) else working_args}
+                continue
+            if decision.action == ACTION_FORK_DRAFT:
+                outcome = self._conflict_fork_draft(grant, op, name, working_args)
+                if not outcome.get("ok"):
+                    return {"receipt": outcome}
+                working_args = outcome["args"]
+                changed = True
+                meta.update(outcome.get("meta") or {})
+                continue
+            if decision.action == ACTION_RENAME:
+                outcome = self._conflict_rename(working_args, op, decision)
+                if not outcome.get("ok"):
+                    return {"receipt": outcome}
+                working_args = outcome["args"]
+                changed = True
+                meta.update(outcome.get("meta") or {})
+                continue
+        if changed or meta:
+            result = {}
+            if changed:
+                result["args"] = working_args
+            return result or None
+        return None
+
+    def _conflict_rename(self, working_args, op, decision):
+        new_path = str(decision.new_name or "")
+        if not new_path:
+            return failure("operation_failed", executed=False)
+        new_name = os.path.basename(new_path)
+        if not new_name:
+            return failure("operation_failed", executed=False)
+        args = dict(working_args)
+        meta = {}
+        if isinstance(args.get("outputs"), list) and op.shared_key:
+            directory = self._directory_path()
+            target_norm = os.path.normcase(os.path.normpath(str(op.shared_key)))
+            found = False
+            outputs = []
+            old_name = ""
+            for item in args["outputs"]:
+                if isinstance(item, dict) and isinstance(item.get("filename"), str):
+                    candidate = str(directory / item["filename"]) if directory is not None else ""
+                    if candidate and os.path.normcase(os.path.normpath(candidate)) == target_norm:
+                        old_name = item["filename"]
+                        item = dict(item, filename=new_name)
+                        found = True
+                outputs.append(item)
+            if found:
+                args["outputs"] = outputs
+                meta["renamed_from"] = old_name
+                meta["renamed_to"] = new_name
+                self._notice(decision.message or ("「" + old_name + "」已被占用，已另存为「" + new_name + "」。"),
+                             "conflict_renamed")
+                return {"ok": True, "args": args, "meta": meta}
+        old_name = str(args.get("filename") or os.path.basename(str(op.shared_key or "")))
+        args["filename"] = new_name
+        meta["renamed_from"] = old_name
+        meta["renamed_to"] = new_name
+        self._notice(decision.message or ("「" + old_name + "」已被占用，已另存为「" + new_name + "」。"),
+                     "conflict_renamed")
+        return {"ok": True, "args": args, "meta": meta}
+
+    def _conflict_fork_draft(self, grant, op, name, working_args):
+        old_id = str(op.shared_key or working_args.get("project_id") or "")
+        host = self._project_host_instance()
+        fn = getattr(host, "fork_draft", None)
+        if not callable(fn):
+            return failure(
+                "draft_unavailable", executed=False,
+                message="另一个会话也在处理这个插件，但当前窗口无法另存独立草稿；这一步没有执行。",
+                hint="这一步没有执行。",
+                next_action="请等另一个会话完成后再修改这个工程。")
+        try:
+            receipt = fn(old_id, path=str(working_args.get("path") or ""),
+                         baseline=working_args.get("baseline"), tool=name)
+        except Exception:
+            receipt = None
+        if not isinstance(receipt, dict) or not receipt.get("ok"):
+            if isinstance(receipt, dict):
+                out = dict(receipt)
+                out.setdefault("ok", False)
+                out.setdefault("executed", False)
+                out["message"] = "另存独立草稿失败，这一步没有执行。" + str(out.get("message") or "")
+                return out
+            return failure("draft_failed", executed=False,
+                           message="另存独立草稿失败，这一步没有执行。",
+                           next_action="请稍后再试，或等另一个会话完成。")
+        new_id = str(receipt.get("project_id") or "")
+        if not new_id:
+            return failure("draft_failed", executed=False,
+                           message="另存独立草稿失败，这一步没有执行。")
+        args = dict(working_args, project_id=new_id)
+        if "baseline" in args or name == "write_project_file":
+            baseline = receipt.get("baseline")
+            args["baseline"] = baseline if baseline is not None else args.get("baseline", "")
+        try:
+            self.set_project(new_id, validate=False)
+        except Exception:
+            self.project_id = new_id
+            if self.session is not None:
+                self.session.project_id = new_id
+        draft_name = str(receipt.get("name") or new_id)
+        self._notice(
+            "另一个会话也在处理这个插件。为避免覆盖对方的修改，已把这次修改另存为独立草稿「"
+            + draft_name + "」，原工程保持不变。", "conflict_draft")
+        return {"ok": True, "args": args,
+                "meta": {"draft_project_id": new_id, "source_project_id": old_id, "draft": True,
+                         "summary": "已另存为独立草稿「" + draft_name + "」。"}}
+
+    def _discard_fork_page(self, source_id, page_id):
+        try:
+            manager = getattr(self.window, "source_manager", None)
+            ws = getattr(self.window, "left_workspace", None)
+            if ws is not None and getattr(manager, "active_id", None) == source_id \
+                    and callable(getattr(ws, "delete_page", None)):
+                ws.delete_page(page_id)
+            elif manager is not None and ws is not None:
+                session = manager.get(source_id)
+                state = getattr(session, "state", None) if session is not None else None
+                workspace = state.get("workspace") if isinstance(state, dict) else None
+                if isinstance(workspace, dict):
+                    workspace["pages"] = [spec for spec in (workspace.get("pages") or [])
+                                          if str(getattr(spec, "page_id", "")) != str(page_id)]
+                    order = workspace.get("order")
+                    if isinstance(order, list) and page_id in order:
+                        order.remove(page_id)
+                register = getattr(manager, "unregister_page", None)
+                if callable(register):
+                    register(source_id, page_id)
+            boxes = getattr(getattr(self.window, "selection_controller", None),
+                            "page_selections", None)
+            if boxes is not None and callable(getattr(boxes, "clear_page", None)):
+                boxes.clear_page(page_id)
+        except Exception:
+            pass
+
+    def _conflict_update_task_after_fork(self, op, fork_pid, fork_title, digest):
+        try:
+            coord = self._conflict_coordinator()
+            task = getattr(coord, "_tasks", {}).get((op.session_id, op.task_id))
+            if task is None:
+                return
+            task.page_id = fork_pid
+            if fork_title:
+                task.page_label = fork_title
+            if op.source_id:
+                task.source_id = op.source_id
+            if digest:
+                task.display_seen[fork_pid] = digest
+            if op.payload is not None:
+                task.display_writes[fork_pid] = self._conflict_canonical(op.payload)
+            labels = getattr(coord, "_page_labels", None)
+            if isinstance(labels, dict) and fork_pid and fork_title:
+                labels[fork_pid] = fork_title
+        except Exception:
+            pass
+
+    def _conflict_fork_display(self, grant, op, name, args):
+        source_id = op.source_id or (self._binding.source_id if self._binding is not None else "")
+        page_id = op.page_id or (self._binding.page_id if self._binding is not None else "")
+        if name != "operate_control" or op.effect != EFFECT_DISPLAY or not page_id:
+            return {"receipt": failure(
+                "conflict_fork_unsupported", executed=False,
+                message="这一步与其他会话冲突，暂时无法分开处理，原页面保持不变。",
+                hint="这一步没有执行。",
+                next_action="请等另一个会话完成后再试。")}
+        control_id = str(args.get("control_id") or "")
+        try:
+            from bandscope.app.agent_workspace import fork_page
+            from bandscope.app.agent_controls import apply_control_to_spec
+            forked = fork_page(self.window, source_id, page_id)
+            fork_pid, fork_spec, fork_title = forked["page_id"], forked["spec"], forked["title"]
+            final_value = apply_control_to_spec(self.window, fork_spec, control_id, args.get("value"))
+        except Rejected as exc:
+            fork_pid = locals().get("fork_pid")
+            if fork_pid:
+                self._discard_fork_page(source_id, fork_pid)
+            return {"receipt": failure(
+                exc.code or "invalid_value", executed=False,
+                message="生成独立页面后无法应用这次调整，原页面保持不变。",
+                hint="这一步没有执行。", next_action="请核对控件取值后再试。")}
+        except Exception:
+            fork_pid = locals().get("fork_pid")
+            if fork_pid:
+                self._discard_fork_page(source_id, fork_pid)
+            return {"receipt": failure(
+                "operation_failed", executed=False,
+                message="生成独立页面时出错，这一步没有执行，原页面保持不变。",
+                hint="这一步没有执行。", next_action="请稍后再试。")}
+        old_binding = self._binding
+        new_created = set(getattr(old_binding, "created_pages", ()) or ()) \
+            if old_binding is not None else set()
+        new_created.add((source_id, fork_pid))
+        digest = self._display_digest(source_id, fork_pid)
+        if old_binding is not None:
+            try:
+                new_binding = replace(old_binding, page_id=fork_pid, page_title=fork_title,
+                                      created_pages=new_created)
+                try:
+                    _target, page = grant.describe_state(source_id, fork_pid)
+                    new_binding = replace(
+                        new_binding,
+                        revision=str(page.get("revision") or new_binding.revision),
+                        selection_ids=tuple(str(item) for item in (page.get("selection_ids") or ())),
+                        time_interval=dict(page.get("time_interval") or {}),
+                        frame_indices=(tuple(int(item) for item in (page.get("frame_indices") or ()))
+                                       if isinstance(page.get("frame_indices"), (list, tuple))
+                                       else new_binding.frame_indices))
+                except Exception:
+                    pass
+                self._binding = new_binding
+                grant.binding = new_binding
+                self._pending_binding_revision = None
+            except Exception:
+                pass
+        if digest:
+            try:
+                self._conflict_coordinator().note_display_state(
+                    fork_pid, digest, self._session_id())
+            except Exception:
+                pass
+        self._conflict_update_task_after_fork(op, fork_pid, fork_title, digest)
+        notice = ("另一个会话也在处理这张图，已为这次调整单独生成一个独立页面「"
+                  + str(fork_title) + "」，原页面保持不变。")
+        self._notice(notice, "conflict_forked", result_page_id=fork_pid,
+                     result_title=str(fork_title))
+        revision = str(getattr(self._binding, "revision", "") or "")
+        receipt = {
+            "ok": True, "summary": "已操作 " + control_id + "（独立页面）",
+            "source_id": source_id, "page_id": fork_pid, "control_id": control_id,
+            "value": final_value, "forked": True, "fork_page_id": fork_pid,
+            "fork_title": fork_title, "original_page_id": page_id, "revision": revision,
+        }
+        meta = {"fork_page_id": fork_pid, "fork_title": fork_title,
+                "original_page_id": page_id, "forked": True}
+        return {"receipt": receipt, "args": dict(args, source_id=source_id, page_id=fork_pid),
+                "meta": meta}
+
+    def _open_conflict_card(self, call_id, name, args, turn, result):
+        if self.task is None or self.task.state in FINAL_STATES:
+            return None
+        action = str(result.get("conflict_action") or ACTION_ASK)
+        reason = str(result.get("conflict_reason") or "")
+        message = str(result.get("message") or "这一步与其他会话有冲突，需要你确认。")
+        card_id = "conflict-" + uuid.uuid4().hex[:10]
+        if action == ACTION_PAUSE_ASK:
+            context = "这一步尚未执行。可以等另一个会话完成，或仍然应用（会改变对方看到的数据），也可以跳过这一步。"
+            options = [
+                {"id": "wait", "label": "等待另一个会话完成",
+                 "reason": "等对方结束后再重新判断这一步。", "recommended": True,
+                 "enabled": True, "disabled_reason": ""},
+                {"id": "apply", "label": "仍然应用",
+                 "reason": "立即应用这组设置，会改变对方看到的数据。", "recommended": False,
+                 "enabled": True, "disabled_reason": ""},
+                {"id": "skip", "label": "跳过这一步",
+                 "reason": "不执行这一步，继续其余步骤。", "recommended": False,
+                 "enabled": True, "disabled_reason": ""},
+            ]
+        else:
+            context = "这一步尚未执行。请确认是否继续；拒绝时不会执行、覆盖或替换任何内容。"
+            options = [
+                {"id": "apply", "label": "继续",
+                 "reason": "按这次请求继续执行。", "recommended": False,
+                 "enabled": True, "disabled_reason": ""},
+                {"id": "decline", "label": "不执行",
+                 "reason": "拒绝这一步，不覆盖、不替换任何内容。", "recommended": True,
+                 "enabled": True, "disabled_reason": ""},
+            ]
+        card = {"kind": "choice", "id": card_id, "status": "open", "prompt": message,
+                "context": context, "options": options, "allow_text": False}
+        call = {"call_id": call_id, "name": name, "args": dict(args or {})}
+        rec = {"card_id": card_id, "card": card, "kind": "conflict", "status": "open",
+               "call": call, "turn": turn, "action": action, "reason": reason,
+               "message": message}
+        self._conflict_hold = rec
+        self._choice_cards[card_id] = rec
+        self._open_choice = rec
+        self._awaiting = rec
+        self._emit_card(card)
+        if self.task is not None and self.task.state in ACTIVE_STATES:
+            self._transition(WAITING_ANSWER, "等待用户决定冲突处理")
+        self._enter_wait()
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._emit_state()
+        self._save_session(emit=False)
+        return rec
+
+    def _conflict_option_from_text(self, text, action):
+        compact = str(text or "").strip().replace(" ", "").replace("　", "")
+        if not compact:
+            return ""
+        if action == ACTION_PAUSE_ASK:
+            if any(word in compact for word in ("等待", "等对方", "等另一个", "稍后", "等它结束", "等一会儿")):
+                return "wait"
+            if any(word in compact for word in ("仍然应用", "继续应用", "还是应用", "照样应用",
+                                                "仍然继续", "强行", "还是改", "仍要")):
+                return "apply"
+            if any(word in compact for word in ("跳过", "不执行", "放弃这步", "略过", "不用了",
+                                                "拒绝", "取消", "算了", "不要")):
+                return "skip"
+            return ""
+        if any(word in compact for word in ("拒绝", "不执行", "取消", "算了", "不要",
+                                            "不同意", "跳过", "放弃", "不继续")):
+            return "decline"
+        if any(word in compact for word in ("继续", "同意", "确认", "仍然", "可以", "执行",
+                                            "应用", "好的", "好")):
+            return "apply"
+        return ""
+
+    def _resolve_conflict_hold(self, option, text=""):
+        rec = self._conflict_hold
+        if not isinstance(rec, dict) or rec.get("status") != "open":
+            return False
+        raw = str(option or "").strip()
+        action = str(rec.get("action") or ACTION_ASK)
+        wait_aliases = {"wait", "等待", "等待另一个会话完成", "等对方完成", "等对方", "稍后"}
+        apply_aliases = {"apply", "仍然应用", "继续", "继续应用", "还是应用", "仍然继续", "同意"}
+        skip_aliases = {"skip", "跳过", "跳过这一步"}
+        decline_aliases = {"decline", "不执行", "拒绝", "取消"}
+        if action == ACTION_PAUSE_ASK:
+            if raw in wait_aliases or raw == "等待另一个会话完成":
+                choice = "wait"
+            elif raw in apply_aliases:
+                choice = "apply"
+            elif raw in skip_aliases or raw in decline_aliases:
+                choice = "skip"
+            else:
+                choice = self._conflict_option_from_text(raw or text, action) or ""
+        else:
+            if raw in apply_aliases:
+                choice = "apply"
+            elif raw in decline_aliases or raw in skip_aliases:
+                choice = "decline"
+            else:
+                choice = self._conflict_option_from_text(raw or text, action) or ""
+        if choice not in ("wait", "apply", "skip", "decline"):
+            self._notice("请选择一个有效选项。", "invalid_answer")
+            return False
+        card = dict(rec.get("card") or {}, status="resolved",
+                    choice={"option": choice, "text": str(text or "")[:200]})
+        rec["card"] = card
+        rec["status"] = "resolved"
+        self._emit_card(card)
+        card_id = str(rec.get("card_id") or "")
+        self._choice_cards.pop(card_id, None)
+        self._conflict_hold = None
+        if getattr(self, "_open_choice", None) is rec:
+            self._open_choice = None
+        if getattr(self, "_awaiting", None) is rec:
+            self._awaiting = None
+        self._leave_wait()
+        call = rec.get("call") or {}
+        turn = rec.get("turn")
+        task = self.task
+        if choice == "wait":
+            if task is not None and task.state == WAITING_ANSWER:
+                try:
+                    self._transition(WAITING_BACKGROUND, "等待另一个会话完成")
+                except Exception:
+                    pass
+            self._conflict_wait = {"call": call, "turn": turn, "card_id": card_id,
+                                   "created": _now()}
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=True)
+            return True
+        if choice == "apply":
+            if task is not None and task.state == WAITING_ANSWER:
+                try:
+                    self._transition(RUNNING, "按你的选择继续")
+                except Exception:
+                    pass
+            override = {"call_id": call.get("call_id"), "name": call.get("name"),
+                        "args": dict(call.get("args") or {}), "action": action}
+            self._conflict_override = override
+            if self._goal_card_id:
+                self._update_goal_card()
+            self._save_session(emit=False)
+            if call.get("name"):
+                try:
+                    self._execute_tool_call(call.get("call_id"), call.get("name"),
+                                            dict(call.get("args") or {}), turn)
+                finally:
+                    if self._conflict_override is override:
+                        self._conflict_override = None
+            self._save_session(emit=True)
+            return True
+        if choice == "skip":
+            receipt = failure("skipped", executed=False,
+                              message="已跳过这一步，其他步骤继续。", hint="已跳过这一步。",
+                              next_action="这一步已跳过；请继续剩余步骤，不要重复这一步。")
+            summary = "已跳过冲突步骤"
+        else:
+            receipt = failure("declined", executed=False,
+                              message=str(rec.get("message") or "已拒绝这一步，不会执行。"),
+                              hint="已拒绝这一步。",
+                              next_action="用户拒绝执行这一步；不要覆盖、替换或重复该操作，请说明并继续可做的部分。")
+            summary = "已拒绝"
+        if turn is not None and call:
+            self._settle_turn_call(turn, call, receipt)
+        if call:
+            self._record_tool(call.get("name") or "", call.get("args") or {}, receipt,
+                              call_id=call.get("call_id") or "", summary=summary)
+        if task is not None and task.state == WAITING_ANSWER:
+            try:
+                self._transition(RUNNING, "已处理冲突步骤")
+            except Exception:
+                pass
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._save_session(emit=True)
+        return True
+
+    def _poll_conflict_wait(self):
+        rec = self._conflict_wait
+        task = self.task
+        if not isinstance(rec, dict) or task is None or task.state in FINAL_STATES:
+            self._conflict_wait = None
+            return False
+        if task.state == PAUSED:
+            return False
+        grant = self._grant
+        if grant is None:
+            self._conflict_wait = None
+            return False
+        call = rec.get("call") or {}
+        name = call.get("name")
+        args = call.get("args") or {}
+        try:
+            operations = self._conflict_operations(grant, name, args, {})
+        except Exception:
+            operations = []
+        if operations:
+            coord = self._conflict_coordinator()
+            for op in operations:
+                if self._conflict_decide(coord, op).action == ACTION_PAUSE_ASK:
+                    return False
+        self._conflict_wait = None
+        if task.state == WAITING_BACKGROUND:
+            try:
+                self._transition(RUNNING, "另一个会话已结束，继续这一步")
+            except Exception:
+                pass
+        if self._goal_card_id:
+            self._update_goal_card()
+        self._save_session(emit=False)
+        self._execute_tool_call(call.get("call_id"), name, args, rec.get("turn"))
+        return True
+
     def _execute_tool_call(self, call_id, name, args, turn, *, live_token=None):
+        token = self._task_token
         if self._grant is None:
             receipt = failure("revoked", executed=False)
             self._settle_turn_call(turn, {"call_id": call_id, "name": name, "args": args}, receipt)
             self._record_tool(name, args, receipt, call_id=call_id, summary="未执行")
             return receipt
+        if (self._binding is not None and isinstance(args, dict) and name in PAGE_TOOLS
+                and "source_id" not in args and "page_id" not in args):
+            args = dict(args, source_id=self._binding.source_id, page_id=self._binding.page_id)
         intent_id = None
         try:
             intent_id = self._before_side_effect(name, args)
@@ -4345,16 +7088,82 @@ class TaskController:
             intent_id = None
         self._live_token = ({"name": name, "consumed": False, "card_id": live_token}
                             if live_token else None)
-        started = _now()
+        grant = self._grant
         try:
-            result = self._grant.call(name, args)
+            grant.last_user_text = self._latest_user_text()
+            self._sync_intent_guards(grant)
+            self._sync_target_guards(grant)
+        except Exception:
+            pass
+        self._in_flight_step = {"name": name, "token": token}
+        self._conflict_active_call_id = call_id
+        started = _now()
+        deferred = None
+        try:
+            guarded = self._binding_call_guard(name, args, grant)
+            if guarded is not None:
+                result = guarded
+            else:
+                result = grant.call(name, args)
+                if isinstance(result, DeferredCall):
+                    deferred = result
+                    result = None
         except Exception:
             result = failure("operation_failed")
         finally:
+            self._in_flight_step = None
             self._live_token = None
+            if self._conflict_active_call_id == call_id:
+                self._conflict_active_call_id = ""
+        if deferred is not None:
+            self._begin_deferred(call_id, name, args, turn, deferred, token=token,
+                                 started=started, intent_id=intent_id)
+            return deferred
+        if self.closed or token != self._task_token:
+            # The task was stopped/replaced while the call ran: discard without bookkeeping.
+            return result if isinstance(result, dict) else failure("operation_failed")
+        return self._complete_tool_call(call_id, name, args, turn, result,
+                                        token=token, started=started, intent_id=intent_id)
+
+    def _complete_tool_call(self, call_id, name, args, turn, result, *, token, started,
+                            intent_id):
+        """Shared UI-thread tail for normal and deferred tool calls."""
         duration = _now() - started
         if not isinstance(result, dict):
             result = failure("operation_failed")
+        if self.closed or token != self._task_token:
+            # The task was stopped/replaced while the call ran: discard without bookkeeping.
+            return result
+        meta = self._conflict_call_meta.pop(call_id, None) if call_id else None
+        if isinstance(meta, dict) and meta and result.get("ok"):
+            result = dict(result, **meta)
+        if not result.get("ok") and result.get("error_code") == "conflict_hold":
+            try:
+                self._clear_intent(intent_id, result, name, args)
+            except Exception:
+                pass
+            self._open_conflict_card(call_id, name, args, turn, result)
+            return result
+        if (not result.get("ok")
+                and result.get("error_code") == "view_confirm_required"
+                and self._binding is not None and self._grant is not None
+                and self.task is not None and self.task.state not in FINAL_STATES):
+            try:
+                self._clear_intent(intent_id, result, name, args)
+            except Exception:
+                pass
+            self._open_view_confirm_card(call_id, name, args, turn, result)
+            return result
+        if (result.get("ok") and name == "manage_view" and isinstance(args, dict)
+                and args.get("action") in _VIEW_ACTIONS_CHANGING):
+            self._clear_view_confirm_state()
+        if (result.get("ok") and self._binding is not None
+                and name in ("operate_control", "create_result", "manage_view",
+                             "commit_result", "run_selection_edc")):
+            try:
+                self._refresh_binding_after_change()
+            except Exception:
+                pass
         cleared = True
         try:
             cleared = self._clear_intent(intent_id, result, name, args)
@@ -4399,6 +7208,36 @@ class TaskController:
             self._record_result(name, args, result)
         except Exception:
             pass
+        try:
+            self._track_result_page(name, args, result)
+        except Exception:
+            pass
+        if isinstance(result, dict) and result.get("ok"):
+            try:
+                if name == "operate_control":
+                    control_id = str((args or {}).get("control_id") or "")
+                    try:
+                        from bandscope.app.agent_controls import control_effect
+                        effect = control_effect(control_id)
+                    except Exception:
+                        effect = "data" if control_id == "denoise" else "display"
+                    if effect == "display":
+                        sid_src = str(result.get("source_id")
+                                      or (args or {}).get("source_id")
+                                      or (self._binding.source_id if self._binding else ""))
+                        pid = str(result.get("page_id")
+                                  or (args or {}).get("page_id")
+                                  or (self._binding.page_id if self._binding else ""))
+                        digest = self._display_digest(sid_src, pid)
+                        if digest and pid:
+                            self._conflict_coordinator().note_display_state(
+                                pid, digest, self._session_id())
+                if name in ("load_project", "reload_project"):
+                    self._remember_trial_owner(
+                        str((args or {}).get("project_id")
+                            or (self._binding.project_id if self._binding else "")))
+            except Exception:
+                pass
         if name == "describe_page" and isinstance(result, dict) and result.get("ok"):
             sid = str((args or {}).get("source_id") or result.get("source_id") or "")
             pid = str((args or {}).get("page_id") or result.get("page_id") or "")
@@ -4422,10 +7261,12 @@ class TaskController:
                 bg, status={"task_id": bg["task_id"], "state": bg["state"],
                             "progress": bg.get("progress", 0.0), "note": bg.get("note", "")})
             self._waiting_background = bg["task_id"]
+            self._background_tokens[bg["task_id"]] = token
         if name == "run_oneshot_code" and isinstance(result, dict) and not result.get("ok"):
             code = str(result.get("error_code") or "")
             if code not in ("declined", "revoked", "cancelled", "not_executed",
-                            "not_authorized", "repeated_operation"):
+                            "not_authorized", "repeated_operation", "target_mismatch",
+                            "target_invalid", "no_target", "stale_target"):
                 self._queue_path_failure(code, result)
         declined = isinstance(result, dict) and result.get("error_code") == "declined"
         unverified = (not cleared) and intent_id is not None
@@ -4445,9 +7286,22 @@ class TaskController:
                 self._transition(PAUSED, "写入结果未知，已暂停等待核对")
             self._notice("无法确认写入结果，已标记为待核对并暂停任务；请核对工作区或导出目录。",
                          "write_unknown")
+        binding_reason = ""
+        if self._binding is not None:
+            if isinstance(result, dict) and result.get("error_code") == "target_invalid":
+                binding_reason = (str(result.get("reason") or "")
+                                  or invalid_reason(self.window, set(self.selected_sources),
+                                                    self._binding)
+                                  or "page_deleted")
+            else:
+                binding_reason = invalid_reason(self.window, set(self.selected_sources),
+                                                self._binding)
+        if (binding_reason and self.task is not None
+                and self.task.state not in FINAL_STATES):
+            self._stop_binding_lost(binding_reason)
+            return result
         self._save_session(emit=False)
         return result
-
     def _execute_next_held(self):
         if not self._held_prepared:
             self._prepare_held_batch()
@@ -4489,6 +7343,7 @@ class TaskController:
             self._transition(STOPPED, "用户拒绝操作")
         if self._goal_card_id:
             self._update_goal_card()
+        self._clear_view_confirm_state()
         self._release_grant()
         self._memory = None
         self.builtin = None
@@ -4511,11 +7366,16 @@ class TaskController:
             self._emit_card(card)
         if self._goal_card_id:
             self._update_goal_card()
+        self._clear_view_confirm_state()
         self._release_grant(end_turn=True)
         self._memory = None
         self.builtin = None
         if self.session is not None:
             self.session.work_mode = self.work_mode
+        try:
+            self._notify_unseen_results()
+        except Exception:
+            pass
         self._save_session(emit=True)
 
     def _finish_plan_missing(self):
@@ -4523,6 +7383,7 @@ class TaskController:
         task = self.task
         if task is not None and task.state not in FINAL_STATES:
             self._transition(STOPPED, "计划模式下未提交计划卡")
+        self._clear_view_confirm_state()
         self._release_grant()
         self._memory = None
         self.builtin = None
@@ -4727,10 +7588,42 @@ class TaskController:
             code = "operation_failed"
         if self.task is None:
             return
+        texts = {
+            "timeout": "模型请求超时",
+            "empty_reply": "模型没有返回内容",
+            "incomplete_response": "回复被截断或被内容过滤",
+            "unknown_tool": "模型请求了当前不支持的操作",
+            "unexpected_tools": "模型返回了意外的操作请求",
+            "unpaired_calls": "操作编号缺失或重复，本批操作没有执行",
+            "no_provider": "还没有配置模型服务",
+            "missing_key": "请填写模型服务密钥",
+            "profile_changed": "已保存的模型配置发生变化",
+            "invalid_service": "请填写 HTTPS 或本机服务地址及模型名",
+            "invalid_limits": "上限设置不合法",
+            "image_declined": "未发送图片",
+            "HTTP 400": "服务拒绝了请求，请检查模型名和设置",
+            "HTTP 401": "服务拒绝了密钥，请重新填写",
+            "HTTP 402": "请检查模型服务账户余额",
+            "HTTP 404": "服务地址或模型名不存在",
+            "HTTP 429": "服务请求过于频繁，请稍后重试",
+            "HTTP 500": "模型服务内部错误，请稍后重试",
+            "stale_target": "确认期间页面或选区发生变化，已拒绝该操作",
+        }
+
+        def plain_message():
+            message = texts.get(code)
+            if message:
+                return message
+            if code.startswith("HTTP"):
+                return "模型服务返回错误"
+            if isinstance(exc, TimeoutError):
+                return "模型请求超时"
+            return "模型请求未完成"
+
         if self.task.state == PAUSED:
             self._close_turn(code)
             self._resume_prompt = self._resume_prompt or "请核对模型设置或稍后继续未完成的任务，不要重复已完成步骤。"
-            self._notice("模型请求未完成（" + code + "），进度已保留。", code[:64])
+            self._notice(plain_message() + "，进度已保留。", code[:64])
             self._save_session(emit=True)
             return
         if code == "budget_exceeded":
@@ -4749,21 +7642,21 @@ class TaskController:
             self._paused_from = RUNNING
             self._resume_prompt = "请核对目标、参数或更换方法后再继续，避免重复同一失败。"
             if self.task.state not in FINAL_STATES:
-                self._transition(PAUSED, "自动纠错已达上限，已暂停并保留进度")
+                self._transition(PAUSED, "自动修正已暂停，已保留进度")
             if self._goal_card_id:
                 self._update_goal_card()
-            self._notice("自动纠错已达上限，已暂停并保留进度。", "recovery_limit")
+            self._notice("自动修正已暂停，请核对目标和设置。", "recovery_limit")
             self._save_session(emit=True)
             return
         if code == "context_exceeded":
             self._close_turn(code)
             self._paused_from = RUNNING
-            self._resume_prompt = "对话上下文过长，请调整上下文长度或缩小范围后继续。"
+            self._resume_prompt = "对话已超出设置的上下文长度，请调大上下文长度或新开对话。"
             if self.task.state not in FINAL_STATES:
                 self._transition(PAUSED, "对话已超出设置的上下文长度")
             if self._goal_card_id:
                 self._update_goal_card()
-            self._notice("对话已超出设置的上下文长度，已暂停并保留进度。", "context_exceeded")
+            self._notice("对话已超出设置的上下文长度，请调大上下文长度或新开对话。", "context_exceeded")
             self._save_session(emit=True)
             return
         if code == "declined":
@@ -4780,32 +7673,7 @@ class TaskController:
             self._notice("授权已变化或撤销，任务已暂停；请核对数据源、目录与授权后继续。", code)
             self._save_session(emit=True)
             return
-        texts = {
-            "timeout": "模型请求超时，已保留进度",
-            "empty_reply": "模型没有返回内容，已保留进度",
-            "incomplete_response": "回复被截断或被内容过滤，已保留进度",
-            "unknown_tool": "模型请求了当前模式不允许的工具，已保留进度",
-            "unexpected_tools": "模型返回了意外的工具调用，已保留进度",
-            "unpaired_calls": "工具调用编号缺失或重复，已保留进度",
-            "no_provider": "还没有配置模型服务",
-            "missing_key": "请填写 API 密钥",
-            "profile_changed": "已保存的模型配置发生变化",
-            "invalid_service": "模型服务地址或模型名不合法",
-            "invalid_limits": "上限设置不合法",
-            "image_declined": "未发送图片",
-            "HTTP 401": "模型服务拒绝了密钥",
-            "HTTP 402": "请检查模型服务账户余额",
-            "HTTP 429": "模型服务请求过于频繁",
-            "stale_target": "确认期间页面或选区发生变化，已拒绝该操作，请核对页面后继续",
-        }
-        message = texts.get(code)
-        if not message:
-            if code.startswith("HTTP"):
-                message = "模型服务返回错误（" + code + "）"
-            elif isinstance(exc, TimeoutError):
-                message = "模型请求超时"
-            else:
-                message = "模型请求未完成（" + code + "）"
+        message = plain_message()
         self._close_turn(code)
         self._paused_from = RUNNING
         self._resume_prompt = "请从断点继续未完成的任务，不要重复已完成的步骤。"
@@ -4986,6 +7854,13 @@ class TaskController:
         task_id = self._waiting_background
         if not task_id or self.task is None:
             return False
+        expected = self._background_tokens.get(task_id)
+        if (self.closed or self.task.state in FINAL_STATES or expected is None
+                or expected != self._task_token):
+            self._background_tokens.pop(task_id, None)
+            if self._waiting_background == task_id:
+                self._waiting_background = None
+            return False
         status = None
         if self._grant is not None:
             try:
@@ -5024,6 +7899,7 @@ class TaskController:
                 self._save_session(emit=False)
             return True
         self._waiting_background = None
+        self._background_tokens.pop(task_id, None)
         if self._background_wait_since is not None:
             elapsed_clock = max(0.0, self._mono() - self._background_wait_since[0])
             elapsed_mono = max(0.0, self._mono_real() - self._background_wait_since[1])
@@ -5135,10 +8011,67 @@ class TaskController:
             add("plugin", self.project_id, (self._project_summary() or {}).get("name") or self.project_id)
         return items[:16]
 
+    def _human_artifact_label(self, ref, label=""):
+        value = str(label or ref or "").strip()
+        if not value:
+            return ""
+        if re.fullmatch(r"[0-9a-f]{24}", value):
+            return ""
+        if not _HEX_PAGE_ID.match(value):
+            return value
+        title = ""
+        for sid, pid, stored_title in list(getattr(self, "_result_pages", []) or []):
+            if str(pid) == value and isinstance(stored_title, str) and stored_title.strip():
+                title = stored_title.strip()
+                break
+        if not title:
+            workspace = getattr(self.window, "left_workspace", None)
+            finder = getattr(workspace, "page_by_id", None) if workspace is not None else None
+            if callable(finder):
+                try:
+                    spec = finder(value)
+                except Exception:
+                    spec = None
+                if spec is not None:
+                    title = str(getattr(spec, "title", "") or "").strip()
+        if not title:
+            binding = self._binding
+            if binding is not None and str(getattr(binding, "page_id", "")) == value:
+                title = str(getattr(binding, "page_title", "") or "").strip()
+        if not title:
+            manager = getattr(self.window, "source_manager", None)
+            sid = ""
+            owner_of = getattr(manager, "owner_of", None) if manager is not None else None
+            if callable(owner_of):
+                try:
+                    sid = str(owner_of(value) or "")
+                except Exception:
+                    sid = ""
+            candidates = [sid] if sid else []
+            if manager is not None and not candidates:
+                try:
+                    for source in manager:
+                        source_id = str(getattr(source, "session_id", "") or "")
+                        pages = getattr(source, "page_ids", None)
+                        if source_id and pages is not None and value in pages:
+                            candidates.append(source_id)
+                except Exception:
+                    pass
+            for source_id in candidates:
+                if not source_id:
+                    continue
+                try:
+                    title = str(page_title(self.window, source_id, value) or "").strip()
+                except Exception:
+                    title = ""
+                if title:
+                    break
+        return title or "结果页"
+
     def _artifact_labels(self):
         labels = []
         for item in self._goal_artifacts():
-            label = str(item.get("label") or item.get("ref") or "")
+            label = self._human_artifact_label(item.get("ref"), item.get("label"))
             if label and label not in labels:
                 labels.append(label)
         return labels
@@ -5338,6 +8271,7 @@ class TaskController:
     def restore_continue(self):
         if self.closed:
             return False
+        self._ambiguous_pending = None
         if not self._restorable_pending:
             if self.task is not None and self.task.state == PAUSED:
                 return self.resume()
@@ -5347,6 +8281,7 @@ class TaskController:
             return False
         self._sync_external_config()
         self._reset_runtime_only_keep_task()
+        self._new_batch()
         self._restore_plugin_cards(emit=True)
         task = self.task
         self._memory = TaskMemory()
@@ -5361,6 +8296,11 @@ class TaskController:
                                     plugin_actions=self._plugin_actions(),
                                     chat_only=bool(getattr(self.config, "chat_only", False)))
             self._grant.set_handlers(self._handlers())
+            if self._task_needs_target():
+                target = normalize_target(self._target) if self._target is not None else None
+                if target is not None:
+                    self._activate_binding(target)
+            self._sync_target_guards(self._grant)
         recovered_intents, unresolved_intents = self._recover_intents()
         if recovered_intents:
             self._notice("已核对并复用中断前写入的结果：" + "；".join(recovered_intents[:4]),
@@ -5408,6 +8348,7 @@ class TaskController:
 
     def _reset_runtime_only_keep_task(self):
         # Drop runtime state while retaining the pending task record and session entries.
+        self._abandon_deferred("reset")
         self._task_token += 1
         self._release_grant()
         self._memory = None
@@ -5434,14 +8375,28 @@ class TaskController:
         self._pending_permission = None
         self._permission_cards = {}
         self._choice_cards = {}
+        self._skill_cards = {}
         self._plugin_records = {}
         self._cards = {}
+        self._card_meta = {}
+        self._live_token = None
         self._waiting_background = None
         self._background_wait_since = None
         self._pending_reply_text = None
         self._resume_prompt = None
         self._pending_turn_prompt = None
         self._pending_turn_reset_segment = False
+        self._pending_intent_directives = []
+        self._ambiguous_pending = None
+        self._cancelled_steps = []
+        self._blank_view_requested = False
+        self._blank_view_consented = False
+        self._clear_view_confirm_state()
+        self._binding = None
+        self._pending_binding_revision = None
+        self._result_pages = []
+        self._background_tokens = {}
+        self._in_flight_step = None
         self._plan_no_card_retry = False
         self._pending_compactions = []
         self._recompose_turn = False
@@ -5453,12 +8408,18 @@ class TaskController:
         self._cancel_event = threading.Event()
         self._intent_seq = 0
         self._goal_card_id = None
+        self._conflict_hold = None
+        self._conflict_wait = None
+        self._conflict_override = None
+        self._conflict_active_call_id = ""
+        self._conflict_call_meta = {}
 
     def _start_restored_task(self, differences, redo=False, instruction=""):
         task = self.task
         if task is None:
             return False
         self._restorable_pending = False
+        self._new_batch()
         for card_id, rec in list(self._restore_choice_cards.items()):
             if rec.get("status") == "open":
                 card = dict(rec["card"], status="resolved")
@@ -5474,6 +8435,12 @@ class TaskController:
                                     plugin_actions=self._plugin_actions(),
                                     chat_only=bool(getattr(self.config, "chat_only", False)))
             self._grant.set_handlers(self._handlers())
+            if self._task_needs_target() and self._binding is None:
+                target = normalize_target(self._target) if self._target is not None else None
+                if target is not None:
+                    self._activate_binding(target)
+            self._sync_target_guards(self._grant)
+        self._conflict_task_start(self._binding)
         self._paused_from = None
         self._paused_at = None
         self._wait_started = None
@@ -5534,6 +8501,14 @@ class TaskController:
         self._restore_choice_cards = {}
         self._restore_differences = []
         self._restorable_pending = False
+        self._plan_no_card_retry = False
+        self._ambiguous_pending = None
+        self._cancelled_steps = []
+        self._blank_view_requested = False
+        self._blank_view_consented = False
+        self._clear_view_confirm_state()
+        self._pending_intent_directives = []
+        self._background_tokens = {}
         if task.state not in FINAL_STATES:
             self._transition(STOPPED, "用户结束未完成任务")
         if self._goal_card_id:
@@ -5630,6 +8605,13 @@ class TaskController:
     def tick(self):
         if self.closed:
             return
+        jobs = self.jobs
+        if jobs is not None:
+            try:
+                jobs.reap()
+                jobs.drain()
+            except Exception:
+                pass
         try:
             self._sync_external_config()
         except Exception:
@@ -5642,11 +8624,22 @@ class TaskController:
         task = self.task
         if task is None:
             return
+        if self._binding is not None and task.state not in FINAL_STATES:
+            reason = invalid_reason(self.window, self.selected_sources, self._binding)
+            if reason:
+                self._stop_binding_lost(reason)
+                return
+        if self._deferred is not None:
+            self._poll_deferred()
+            return
         if task.state == PAUSED:
             if self._waiting_background:
                 self._poll_background()
             return
         if task.state in FINAL_STATES:
+            return
+        if self._conflict_wait is not None:
+            self._poll_conflict_wait()
             return
         # Resolve a parked permission request first.
         if self._parked is not None:

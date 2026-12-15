@@ -222,6 +222,12 @@ class TrialManager:
         self.store = store
         self._trials: Dict[str, _TrialRecord] = {}
         self._closed = False
+        register = getattr(session, "register_trial_manager", None)
+        if callable(register):
+            try:
+                register(self)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ 查询
     def _lifecycle(self, plugin_id: str) -> Tuple[str, str]:
@@ -289,6 +295,44 @@ class TrialManager:
         except PluginError:
             return TrialStatus(plugin_id=str(plugin_id or ""), state=_TRIAL_STATE_IDLE)
         return self._status_for(pid)
+
+    def occupancy(self, plugin_id: Optional[str] = None):
+        """运行中的试用占用查询：指定插件返回摘要，省略返回当前运行中的列表。"""
+        if plugin_id is not None:
+            status = self.status(plugin_id)
+            return {
+                "plugin_id": str(status.plugin_id or plugin_id or ""),
+                "state": str(status.state),
+                "running": bool(status.running),
+                "active": bool(status.active),
+                "version": str(status.version or ""),
+                "digest": str(status.digest or ""),
+            }
+        items = []
+        for pid in sorted(self._trials):
+            status = self._status_for(pid)
+            if status.running:
+                items.append({
+                    "plugin_id": status.plugin_id, "state": status.state,
+                    "running": True, "active": True,
+                    "version": str(status.version or ""),
+                    "digest": str(status.digest or ""),
+                })
+        return items
+
+    def is_trial_active(self, plugin_id: str) -> bool:
+        """该插件当前是否有正在运行的试用实例（供宿主判定试用副作用）。
+
+        已安装插件被临时替换试用时记录的 ``origin`` 仍是 ``installed``，宿主不能
+        只看 origin；这里按试用记录与当前生命周期回答。没有试用记录或试用已
+        结束、未运行时返回 False。
+        """
+        try:
+            pid = normalize_plugin_id(str(plugin_id))
+        except PluginError:
+            return False
+        record = self._trials.get(pid)
+        return bool(record is not None and self._trial_running(record))
 
     # ------------------------------------------------------------------ 预检与副本
     def _load_source_copy(self, plugin_id: str) -> SavedCopy:
@@ -1313,6 +1357,12 @@ class TrialManager:
         """主窗口关闭时结束全部试用状态（实例由 `PluginSession.shutdown` 统一释放）。"""
         self._closed = True
         self._trials.clear()
+        unregister = getattr(self.session, "unregister_trial_manager", None)
+        if callable(unregister):
+            try:
+                unregister(self)
+            except Exception:
+                pass
 
     close = shutdown
 

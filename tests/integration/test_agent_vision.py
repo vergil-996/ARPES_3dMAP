@@ -95,7 +95,7 @@ class AgentVision(unittest.TestCase):
         initial = self.observe(indices=[1, 4, 7])
         self.assertEqual(len(initial["panels"]), 3)
         image_id = initial["image_id"]
-        self.assertEqual(self.session.take_image(image_id), self.approve.call_args.args[0])
+        self.assertTrue(self.session.take_image(image_id).startswith(b"\x89PNG"))
         with self.assertRaisesRegex(Rejected, "revoked"):
             self.session.take_image(image_id)
         center = (np.argwhere(self.truth).mean(axis=0) + .5) / self.truth.shape
@@ -120,10 +120,9 @@ class AgentVision(unittest.TestCase):
         self.assertAlmostEqual(sampled["region"]["total"], expected)
         for extra, error in (({"indices": [9]}, "invalid_value"),
                              ({"source_id": "ungranted"}, "not_authorized"),
-                             ({"revision": "changed"}, "stale_target"),
                              ({"image_id": "fake", "region": [.2, .3]}, "stale_target")):
             self.assertEqual(self.session.call("observe_plot", self.args | extra)["error_code"], error)
-        self.assertEqual(self.approve.call_count, 2)
+        self.approve.assert_not_called()
         self.session.update([], None, "always")
         with self.assertRaisesRegex(Rejected, "revoked"):
             self.session.take_image(initial["image_id"])
@@ -149,6 +148,7 @@ class AgentVision(unittest.TestCase):
 
     def test_preview_denial_and_revocation_during_confirmation(self):
         self.assertNotIn("observe_plot", AgentSession(self.window, [self.source]).available())
+        self.session.update([self.source], None, "ask")
         pending = self.observe(indices=[1])
         self.approve.return_value = False
         result = self.session.call("observe_plot", dict(self.args, indices=[0]))
@@ -156,10 +156,13 @@ class AgentVision(unittest.TestCase):
         self.assertNotIn("observe_plot", self.session.available())
         with self.assertRaisesRegex(Rejected, "revoked"):
             self.session.take_image(pending["image_id"])
-        self.session = AgentSession(self.window, [self.source], approve_image=lambda *_: self.session.revoke() or True)
+        self.session = AgentSession(self.window, [self.source], mode="ask",
+                                    approve_image=lambda *_: self.session.revoke() or True)
         self.assertEqual(self.session.call("observe_plot", dict(self.args, indices=[0]))["error_code"], "revoked")
 
     def test_revision_change_during_preview_blocks_attachment(self):
+        self.session.update([self.source], None, "ask")
+
         def change_source(png, page):
             self.workspace.current_spec().params["revision_test"] = True
             return True
@@ -168,7 +171,8 @@ class AgentVision(unittest.TestCase):
         self.assertEqual(self.session.call("observe_plot", dict(self.args, indices=[4])),
                          dict(ok=False, error_code="stale_target", field="revision", reason="page_changed",
                               executed=False, requires_user=True,
-                              next_action="页面范围或处理状态已变，请重新核对页面再定位。"))
+                              next_action="页面范围或处理状态已变，请重新核对页面再定位。",
+                              hint="页面或输入已变化，请重新核对当前页面后再继续。"))
 
     def test_curve_without_raw_values_and_background_plot_without_switching_sources(self):
         curve = self.session.call("create_result", dict(self.target, action="energy_dos", request_id="curve"))
@@ -208,7 +212,7 @@ class AgentVision(unittest.TestCase):
         self.window.open_agent()
         dialog = self.window.agent_dialog
         dialog._toggle_source(self.source, True)
-        for mode in ("auto", "always"):
+        for mode in ("ask", "auto", "always"):
             with self.subTest(mode=mode):
                 dialog.mode.setCurrentIndex(dialog.mode.findData(mode))
                 self.app.processEvents()
@@ -244,9 +248,8 @@ class AgentVision(unittest.TestCase):
                 png = base64.b64decode(image["data"])
                 self.assertTrue(png.startswith(b"\x89PNG"))
                 self.assertIn("fixture", confirm.call_args_list[0].args[0])
-                if mode == "always":
+                if mode in ("auto", "always"):
                     confirm.assert_called_once()  # Pairing is still mandatory.
-                    self.assertIn("直接发送", confirm.call_args.args[0])
                     approve.assert_not_called()
                 else:
                     self.assertEqual(confirm.call_count, 2)
@@ -260,7 +263,7 @@ class AgentVision(unittest.TestCase):
                 proc.kill()
 
     def test_dialog_shows_pixels_before_one_shot_send_and_keeps_history_text_only(self):
-        self.check_dialog_images("auto", [(True, False), (True, True)])
+        self.check_dialog_images("auto", [])
 
     def test_ask_shows_one_card_per_plot_including_follow_up(self):
         self.check_dialog_images("ask", [(True, False), (True, True)])

@@ -33,31 +33,29 @@ class RecoveryTests(unittest.TestCase):
         self.turn.receive(response(*calls))
         return [self.turn.execute_next(self.host)[2] for _ in calls]
 
-    def test_split_seven_layers_after_three_successes_without_replaying(self):
+    def test_split_thirteen_layers_after_three_successes_without_replaying(self):
         self.host.call.side_effect = lambda n, a: dict(ok=True, image_id=str(self.host.call.call_count))
         self.execute(*[("observe_plot", dict(TARGET, plane=p, indices=[0])) for p in ("xy", "xz", "yz")])
-        error, = self.execute(("observe_plot", dict(TARGET, indices=list(range(7)))))
+        error, = self.execute(("observe_plot", dict(TARGET, indices=list(range(13)))))
         self.assertEqual((error["reason"], error["field"], error["executed"]), ("too_many_items", "indices", False))
-        self.assertIn("6", error["next_action"])
-        self.execute(("observe_plot", dict(TARGET, indices=list(range(6)))),
-                     ("observe_plot", dict(TARGET, indices=[6])))
+        self.assertIn("12", error["next_action"])
+        self.execute(("observe_plot", dict(TARGET, indices=list(range(12)))),
+                     ("observe_plot", dict(TARGET, indices=[12])))
         self.assertEqual(self.host.call.call_count, 5)
         self.assertEqual(len(self.turn.summary), 5)
         self.assertEqual(self.turn.recovery.rounds, 1)
 
-    def test_mixed_batch_bad_json_sanitized_and_no_write(self):
+    def test_mixed_batch_bad_json_sanitized_and_siblings_continue(self):
         args = dict(source_id="s", page_id="p", request_id="write", action="energy_dos")
         results = self.execute(("get_workspace", {}), ("describe_page", '{"secret":'),
                                ("get_workspace", {}), ("create_result", args))
         self.assertEqual(results[1]["reason"], "invalid_json")
-        self.assertEqual(results[-1]["error_code"], "not_executed")
-        self.assertEqual(self.host.call.call_count, 2)
+        self.assertTrue(results[-1]["ok"])
+        self.assertEqual(self.host.call.call_count, 3)
         history = clean_history(self.turn.messages[1:])
         self.assertEqual([m["tool_call_id"] for m in history[2:]], list("0123"))
         self.assertNotIn("secret", str(history) + str(tool_entry("describe_page", {"secret": "x"}, results[1])))
         self.assertEqual(len(clean_history(history[:-1])[1]["tool_calls"]), 3)
-        self.execute(("create_result", args))
-        self.assertEqual(self.host.call.call_count, 3)
 
     def test_missing_duplicate_ids_rejected_before_batch(self):
         for bad in (None, "0", "", " "):
@@ -68,23 +66,24 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(self.turn.pending)
             self.assertEqual(len(self.turn.messages), 2)
 
-    def test_no_progress_even_with_new_request_id(self):
-        for rid in ("first", "second"):
-            self.execute(("run_selection_edc", dict(TARGET, request_id=rid, register=1)))
+    def test_identical_loop_stops_only_after_streak(self):
+        for i in range(7):
+            self.execute(("run_selection_edc", dict(TARGET, request_id=f"r{i}", register=1)))
+            self.assertEqual(self.turn.recovery.stop, "")
+        self.execute(("run_selection_edc", dict(TARGET, request_id="r7", register=1)))
         self.assertEqual(self.turn.recovery.stop, "recovery_limit")
         self.host.call.assert_not_called()
         with self.assertRaisesRegex(Rejected, "recovery_limit"):
             self.turn.request()
 
-    def test_two_corrections_and_five_requests_bound(self):
-        for n in range(3):
-            self.execute(("observe_plot", dict(TARGET, indices=[-1-n])))
-        self.assertEqual(self.turn.recovery.stop, "recovery_limit")
+    def test_varied_corrections_do_not_trigger_recovery_limit(self):
+        for n in range(10):
+            self.execute(("observe_plot", dict(TARGET, indices=[-1 - n])))
+        self.assertEqual(self.turn.recovery.stop, "")
         self.turn = Turn(Settings("fixture"), TOOLS, "继续")
-        for n in range(6):
-            self.execute(("describe_page", {"page_id": str(n)}))
-        self.assertEqual(self.turn.recovery.rounds, 5)
-        self.assertEqual(self.turn.recovery.stop, "recovery_limit")
+        for n in range(10):
+            self.execute(("describe_page", {"page_id": str(n), "unexpected": n}))
+        self.assertEqual(self.turn.recovery.stop, "")
 
     def test_failure_before_mutation_and_unknown_after_mutation(self):
         args = dict(TARGET, request_id="write", register=True)
@@ -158,8 +157,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(general, instruction)
         self.assertNotIn("profile", instruction)
         self.assertNotIn("peaks", instruction)
-        self.assertIn("5 次请求", instruction)
-        self.assertIn("result_page_id", instruction)
+        self.assertIn("commit_result", instruction)
 
     def test_measurement_receipts_keep_spatial_evidence_and_one_budget_per_batch(self):
         self.turn = Turn(Settings("fixture"), TOOLS, "试算", steps=8, budget=50000)
@@ -203,7 +201,7 @@ def stale_batch(turn, *calls):
 
 
 class StaleRecoveryTests(unittest.TestCase):
-    def test_recoverable_stale_retries_after_describe_and_is_bounded(self):
+    def test_recoverable_stale_retries_after_describe_do_not_brick_turn(self):
         turn = Turn(Settings("fixture"), TOOLS, "继续")
         host = Mock()
 
@@ -214,28 +212,24 @@ class StaleRecoveryTests(unittest.TestCase):
 
         host.call.side_effect = call
         measure = dict(TARGET, operation="stats")
-        results = None
         for _ in range(6):
             stale_batch(turn, ("describe_page", {"source_id": "s", "page_id": "p"}),
                         ("measure", measure))
             results = [turn.execute_next(host)[2] for _ in range(2)]
-            if turn.recovery.stop:
-                break
         self.assertEqual(results[-1]["error_code"], "stale_target")
-        self.assertEqual(turn.recovery.stop, "recovery_limit")
-        self.assertEqual(turn.recovery.rounds, 5)
-        with self.assertRaisesRegex(Rejected, "recovery_limit"):
-            turn.request(transport=echo)
+        self.assertEqual(turn.recovery.stop, "")
 
-    def test_recoverable_stale_without_correction_hits_attempt_limit(self):
+    def test_recoverable_stale_without_correction_hits_streak_limit(self):
         turn = Turn(Settings("fixture"), TOOLS, "继续")
         host = Mock()
         host.call.return_value = dict(STALE_RECEIPT)
         args = dict(TARGET, operation="stats")
-        for _ in range(2):
+        for _ in range(7):
             stale_batch(turn, ("measure", args))
             turn.execute_next(host)
-        self.assertEqual(turn.recovery.rounds, 1)
+            self.assertEqual(turn.recovery.stop, "")
+        stale_batch(turn, ("measure", args))
+        turn.execute_next(host)
         self.assertEqual(turn.recovery.stop, "recovery_limit")
 
     def test_requires_user_stale_target_stops_the_turn(self):

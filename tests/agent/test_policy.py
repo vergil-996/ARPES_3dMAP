@@ -6,16 +6,17 @@ from bandscope.agent import policy, tools
 
 TABLE = {
     policy.READ: {"ask": "ask", "auto": "auto", "always": "auto"},
-    policy.SENSITIVE: {"ask": "ask", "auto": "ask", "always": "auto"},
+    policy.SENSITIVE: {"ask": "ask", "auto": "auto", "always": "auto"},
+    policy.EXPORT: {"ask": "ask", "auto": "ask", "always": "auto"},
     policy.CHOICE: {"ask": "user", "auto": "user", "always": "user"},
-    policy.ONESHOT: {"ask": "ask", "auto": "ask", "always": "auto"},
-    policy.COMMIT: {"ask": "ask", "auto": "ask", "always": "ask"},
+    policy.ONESHOT: {"ask": "ask", "auto": "auto", "always": "auto"},
+    policy.COMMIT: {"ask": "ask", "auto": "auto", "always": "auto"},
     policy.PROJECT_EDIT: {"ask": "ask", "auto": "auto", "always": "auto"},
     policy.PROJECT_CHECK: {"ask": "ask", "auto": "auto", "always": "auto"},
     policy.SYNTHETIC_TEST: {"ask": "ask", "auto": "auto", "always": "auto"},
     policy.FIX_CODE: {"ask": "ask", "auto": "auto", "always": "auto"},
-    policy.FIRST_LOAD: {"ask": "ask", "auto": "ask", "always": "auto"},
-    policy.RELOAD: {"ask": "ask", "auto": "ask", "always": "auto"},
+    policy.FIRST_LOAD: {"ask": "ask", "auto": "auto", "always": "auto"},
+    policy.RELOAD: {"ask": "ask", "auto": "auto", "always": "auto"},
     policy.INSTALL: {"ask": "click", "auto": "click", "always": "click"},
 }
 
@@ -36,7 +37,7 @@ class PolicyTableTests(unittest.TestCase):
     def test_forced_rows(self):
         for op_class in policy.OP_CLASSES:
             self.assertEqual(policy.forced(op_class), op_class in (
-                policy.CHOICE, policy.COMMIT, policy.INSTALL))
+                policy.CHOICE, policy.INSTALL))
 
     def test_unknown_level_or_class_raises(self):
         with self.assertRaises(ValueError):
@@ -63,10 +64,16 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(policy.classify("manage_view", {}), policy.READ)
 
     def test_sensitive_names(self):
-        for name in ("observe_plot", "export_1d", "export_map", "operate_control",
-                     "run_plugin_action"):
+        for name in ("observe_plot", "operate_control", "run_plugin_action"):
             with self.subTest(name=name):
                 self.assertEqual(policy.classify(name, {}), policy.SENSITIVE)
+        for name in ("export_1d", "export_map"):
+            with self.subTest(name=name):
+                self.assertEqual(policy.classify(name, {}), policy.EXPORT)
+        self.assertEqual(
+            policy.classify("run_oneshot_code", {"outputs": [{"name": "v", "kind": "volume3d", "filename": "out.npz"}]}),
+            policy.EXPORT,
+        )
         self.assertEqual(policy.classify("preview", {"image": True}), policy.SENSITIVE)
         self.assertEqual(policy.classify("manage_view", {"action": "delete_page"}),
                          policy.SENSITIVE)

@@ -64,7 +64,7 @@ def _arguments(raw):
 
 def admit(calls, tools):
     """Validate IDs atomically. Bad arguments get a paired, recoverable receipt."""
-    if not isinstance(calls, list) or len(calls) > 12:
+    if not isinstance(calls, list) or len(calls) > 64:
         raise Rejected("unexpected_tools")
     ids = set()
     clean, pending, errors = [], [], {}
@@ -93,13 +93,18 @@ def admit(calls, tools):
 
 
 class Recovery:
-    """One turn. A batch can cost at most one additional model round."""
+    """One turn. Return tool errors to the model; only stop on true infinite loops."""
+
+    MAX_IDENTICAL_STREAK = 8
+
     def __init__(self):
         self.attempts = {}
         self.rounds = 0
         self.stop = ""
         self.last_failure = None
         self.stale_steps = set()
+        self._streak_key = None
+        self._streak_count = 0
         self.begin({})
 
     def begin(self, errors):
@@ -115,17 +120,15 @@ class Recovery:
         if call_id in self.errors:
             return self.errors[call_id]
         target = (args.get("source_id"), args.get("page_id"))
-        if self.failed and (is_write(name, args) or (self.failed_write and target in self.failed_targets)
-                            or (target in self.failed_targets and
-                                (args.keys() & {"image_id", "result_id"} or name == "run_selection_edc"))):
+        if self.failed_write and (is_write(name, args) or target in self.failed_targets):
             return failure("not_executed", reason="dependency_failed", executed=False,
-                           next_action="先修正失败步骤，取得真实回执后再请求依赖项。")
+                           next_action="先修正失败的写入步骤，取得真实回执后再继续。")
         return None
 
     def after(self, name, args, result):
         if result["ok"]:
-            # A successful re-read or corrective action legitimises one more try
-            # of a stale step; rounds still bound the total number of retries.
+            self._streak_key = None
+            self._streak_count = 0
             if self.stale_steps:
                 for stale_step in self.stale_steps:
                     self.attempts.pop(stale_step, None)
@@ -151,11 +154,16 @@ class Recovery:
         if code == "stale_target":
             self.stale_steps.add(step)
         attempt = (result.get("reason", code), result.get("field"), operation_key(name, args))
-        tried = self.attempts.setdefault(step, set())
-        if attempt in tried or len(tried) >= 2 or (not self.recovering and self.rounds >= 5):
+        self.attempts.setdefault(step, set()).add(attempt)
+        streak_key = (step, attempt)
+        if streak_key == self._streak_key:
+            self._streak_count += 1
+        else:
+            self._streak_key = streak_key
+            self._streak_count = 1
+        if self._streak_count >= self.MAX_IDENTICAL_STREAK:
             self.stop = "recovery_limit"
             return
-        tried.add(attempt)
         if not self.recovering:
             self.rounds += 1
             self.recovering = True

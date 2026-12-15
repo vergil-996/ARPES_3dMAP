@@ -38,7 +38,9 @@ import numpy as np
 from bandscope.extensions.compat import (  # noqa: F401
     ANALYSIS_CAPABILITIES,
     API_VERSION,
+    AXIS_SLICE_CAPABILITIES,
     CAPABILITY_ANALYSIS_TASK,
+    CAPABILITY_HOST_AXIS_SLICES,
     CAPABILITY_DATA_SNAPSHOT_2D,
     CAPABILITY_INTEGRATION_ACTION,
     CAPABILITY_DERIVED_RESULT,
@@ -1583,6 +1585,10 @@ ACTION_PARAMETER_TYPES = (
 VOLUME_ROLES_3D = ("X", "Y", "E")
 VOLUME_ROLES_4D = ("X", "Y", "E", "T")
 
+#: API 7 轴向切片支持的方向顺序：xy -> 切掉 E 轴（axis_index=2），xz -> 切掉 Y 轴（1），
+#: yz -> 切掉 X 轴（0）。
+AXIS_SLICE_PLANES = ("xy", "xz", "yz")
+
 DEFAULT_NUMERIC_TASK_TIMEOUT = 60.0
 MAX_NUMERIC_TASKS = 8
 MAX_NUMERIC_INPUT_BYTES = 512 * 1024 * 1024
@@ -1603,6 +1609,12 @@ ERROR_INVALID_PARAMS = "invalid_params"
 ERROR_INVALID_BINDING = "invalid_binding"
 ERROR_STALE_INSTANCE = "stale_instance"
 ERROR_INPUT_UNAVAILABLE = "input_unavailable"
+ERROR_NOT_3D_PAGE = "not_3d_page"
+ERROR_NOT_CURRENT_PAGE = "not_current_page"
+ERROR_INACTIVE_SOURCE = "inactive_source"
+ERROR_CROP_EMPTY = "crop_empty"
+ERROR_SLICE_FAILED = "slice_failed"
+ERROR_MAX_VIEWS = "max_views"
 ERROR_TASK_BUSY = "task_busy"
 ERROR_CANCELLED = "cancelled"
 ERROR_TIMEOUT = "timeout"
@@ -3342,3 +3354,42 @@ class PluginHostV6(PluginHostV5):
     @abc.abstractmethod
     def numeric_task_status(self, handle: NumericTaskHandle) -> Dict[str, Any]:
         """返回任务的 JSON 安全状态摘要（状态、进度、消息、错误码）。"""
+
+
+class PluginHostV7(PluginHostV6):
+    """API 7 宿主：向后兼容旧接口，增加由宿主执行的轴向切片操作。"""
+
+    api_version = 7
+
+    @abc.abstractmethod
+    def create_axis_slices(
+        self,
+        page_id: Optional[str] = None,
+        *,
+        planes: Sequence[str] = AXIS_SLICE_PLANES,
+        show: bool = True,
+        trial: bool = False,
+    ) -> Dict[str, Any]:
+        """由宿主从同一张三维图一次生成 XY / XZ / YZ 切片页，返回 JSON 安全回执。
+
+        ``page_id`` 为空时使用当前页；传入时必须等于当前显示页，且该页属于当前
+        活动数据源。不是当前显示页返回 ``not_current_page``；属于非活动数据源返回
+        ``inactive_source``。``show=False`` 的后台调用同样只接受当前显示页，要处理
+        别的页面需先由用户切过去。当前页不是三维页时返回 ``not_3d_page``。主程序只
+        冻结一次来源（裁剪范围、旋转角、帧、时间区间），三张切片都从这一份快照
+        构造。``show=True`` 时在工作区视图有空位时打开视图；满六个视图时页面仍
+        登记，每项标明未打开视图。``show=False`` 只登记页面，不切当前页也不开视图。
+        ``trial=True`` 或宿主识别到正在运行的试用实例（含已安装插件被临时替换试用）
+        时与 API 6 一致：不建页、不写文件，回执 trial=True、registered=0，每张切片
+        registered=False 且标明未登记。
+
+        回执字段：ok / status / code / message / plugin_id / plugin_version / trial /
+        show / source_page_id / source_title / registered / slices / completed_planes /
+        failed_planes / details。
+        每张切片一项：plane（xy/xz/yz）、page_id、title、view_opened、view_id、
+        registered、code、message；顶层拒绝时 slices 与 failed_planes 都会逐项给出原因。
+        错误码包括 stale_instance、plugin_not_loaded、undeclared_capability、
+        invalid_params、input_unavailable、not_current_page、inactive_source、
+        not_3d_page、crop_empty、slice_failed、result_register_failed；过期句柄与
+        卸载后的句柄同样返回结构化回执，不抛异常。视图已满时仍保留已生成的切片。
+        """

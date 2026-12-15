@@ -158,10 +158,12 @@ class DeepSeekTests(unittest.TestCase):
         for endpoint in ["http://somewhere.invalid", "https://user:x@localhost", "file:///tmp"]:
             with self.assertRaises(Rejected):
                 Settings("test", endpoint).url()
-        for opts in [dict(steps=-1), dict(seconds=0), dict(budget=-1), dict(context=1000),
+        for opts in [dict(steps=-1), dict(seconds=-1), dict(budget=-1), dict(context=1000),
                      dict(context=99_000_000)]:
             with self.assertRaisesRegex(Rejected, "invalid_limits"):
                 Turn(Settings("test"), TOOLS, "test", **opts).request(Mock())
+        unlimited = Turn(Settings("test"), {}, "test", seconds=0)
+        self.assertIsNone(unlimited.deadline)
         turn = Turn(Settings("", "http://localhost:8211"), {}, "test")
         self.assertNotIn("tools", turn.request(transport=echo))
         with self.assertRaises(Rejected):

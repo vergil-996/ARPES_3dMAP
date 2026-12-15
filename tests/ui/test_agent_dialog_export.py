@@ -114,6 +114,17 @@ class AgentSessionExportTests(unittest.TestCase):
     def _menu(self, row):
         return row_menu(self.panel, row)
 
+    def wait_until(self, predicate, timeout=5.0):
+        app = QApplication.instance()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            app.processEvents()
+            self.panel._tick()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return predicate()
+
     def test_menu_offers_export_between_rename_and_delete(self):
         self.assertEqual([action.text() for action in self._menu(1).actions()], ["重命名", "导出…", "删除"])
 
@@ -123,6 +134,7 @@ class AgentSessionExportTests(unittest.TestCase):
                           lambda self: (self.note.setPlainText("选错了层"), QDialog.Accepted)[1]), \
                 patch("bandscope.ui.agent_dialog.QFileDialog.getSaveFileName", return_value=(target, "")):
             self._menu(1).actions()[1].trigger()
+        self.assertTrue(self.wait_until(lambda: bool(self.done)))
         self.assertEqual(self.done, [target])
         self.assertEqual(self.panel.current.title, "当前")
         with zipfile.ZipFile(target) as archive:
@@ -150,10 +162,10 @@ class AgentSessionExportTests(unittest.TestCase):
         self.assertFalse((self.root / "none.zip").exists())
         self.assertEqual(self.config.export_directory(), "")
 
-    def test_no_export_while_a_turn_runs_or_for_an_unsaved_session(self):
+    def test_export_is_allowed_while_a_turn_runs_but_not_for_an_unsaved_session(self):
         panel = self.panel
         panel._apply_snapshot(dict(panel._snapshot, running=True, state="running"))
-        self.assertIsNone(self._menu(1))
+        self.assertIsNotNone(self._menu(1))
         panel._apply_snapshot(dict(panel._snapshot, running=False, state="idle"))
         panel.fresh.click()
         self.assertIsNone(self._menu(0))
@@ -170,6 +182,7 @@ class AgentSessionExportTests(unittest.TestCase):
         with patch.object(ExportDialog, "exec_", lambda self: QDialog.Accepted), \
                 patch("bandscope.ui.agent_dialog.QFileDialog.getSaveFileName", return_value=(target, "")):
             self.panel._export_session(session)
+        self.assertTrue(self.wait_until(lambda: bool(self.done)))
         with zipfile.ZipFile(target) as archive:
             body = archive.read("session.json").decode("utf-8")
         self.assertNotIn(other, body)

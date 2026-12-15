@@ -118,7 +118,7 @@ class ComposerTests(unittest.TestCase):
         p._sync_usage()
         self.assertEqual(p.usage.label, "42%")
         self.assertIn("上下文 420K / 1M", p.usage.toolTip())
-        self.assertIn("本会话累计 84 tokens", p.usage.toolTip())
+        self.assertIn("本会话累计 84", p.usage.toolTip())
         self.assertFalse([w for w in p.findChildren(QLabel) if w.text().startswith("上下文 ")])
 
     def test_effort_offers_five_levels_and_stays_on_max(self):

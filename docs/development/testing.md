@@ -16,6 +16,8 @@ py -3.12 -m venv .venv
 
 离线回归覆盖工具校验、三个权限级别、模型替身、保存与恢复 API 配置、双源 EDC、CSV / PDF 和真实 stdio 子进程。自动化测试使用凭据存储替身，不读写真实用户配置。外部 SDK 和 DeepSeek 联调是可选的手动验收，只发送合成数据摘要或在显式开启识图联调时发送合成图。详见[联调说明](agent.md)。
 
+助手并行会话与插件制作计划（[计划](../plans/agent-parallel-sessions.md)）的新增回归：`tests/agent/test_intent.py`（叫停、暂停、只取消一步、引文、澄清的规则表）、`tests/agent/test_agent_conflicts.py`（冲突协调规则）、`tests/integration/test_agent_cancel_intent.py`、`test_agent_blank_view_guard.py`、`test_agent_target_binding.py`、`test_agent_session_host.py`、`test_agent_deferred_tools.py`、`test_agent_jobs.py`、`test_agent_conflicts_integration.py`、`tests/ui/test_agent_parallel_switching.py`、`tests/ui/test_agent_plain_language.py`、`tests/extensions/test_plugin_host_v7.py`、`tests/integration/test_plugin_tri_axis_slices.py`。单进程跑很多模块可能被 Qt/VTK 原生崩溃静默打断（退出码 -1、无失败用例输出），按目录或模块分段各起一个进程重跑。`scripts/validation/verify_agent_cancel_live.py` 默认不联网（`--dry-run` 只校验装置），加 `--live --saved-active --model deepseek-flash` 才用已保存的官方配置发送固定合成案例，报告写入 `.local/outputs/agent-cancel-live/`。
+
 ```powershell
 python -m unittest tests.agent.test_clients tests.integration.test_agent_clients tests.integration.test_agent_operations tests.integration.test_agent_controls tests.core.test_page_selections tests.processing.test_edc_operation tests.integration.test_edc_analysis_operation tests.integration.test_result_1d_export_operations -v
 python -m unittest tests.agent.test_plot_transport tests.integration.test_agent_vision -v

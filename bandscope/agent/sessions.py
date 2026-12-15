@@ -252,6 +252,9 @@ def _entry(entry):
         clean = {"kind": kind, "text": text}
         if kind == "notice":
             _add(clean, "code", _short(entry.get("code"), 64))
+            _add(clean, "detail", _short(entry.get("detail"), 2000))
+            _add(clean, "result_page_id", _short(entry.get("result_page_id"), 128))
+            _add(clean, "result_title", _short(entry.get("result_title"), 300))
         if kind == "user":
             # Keep the fields the controller uses to identify a user message and
             # its task context so reloading a session never creates a second copy.
@@ -380,6 +383,32 @@ def _prompts(value):
     return clean
 
 
+def _target(value):
+    """A pinned processing target record, or None when absent or ill-formed."""
+    if not isinstance(value, dict):
+        return None
+    source_id = _short(value.get("source_id"), 128)
+    page_id = _short(value.get("page_id"), 128)
+    if not source_id or not source_id.strip() or not page_id or not page_id.strip():
+        return None
+    page_title = value.get("page_title")
+    sample_alias = value.get("sample_alias")
+    if not isinstance(page_title, str) or len(page_title) > 300:
+        return None
+    if not isinstance(sample_alias, str) or len(sample_alias) > 200:
+        return None
+    scope = value.get("data_scope_id")
+    if scope is not None and (not isinstance(scope, str) or len(scope) > 300):
+        return None
+    pinned = _stamp(value.get("pinned_at"))
+    if pinned is None:
+        return None
+    return {"source_id": source_id.strip(), "page_id": page_id.strip(),
+            "page_title": page_title.strip(), "sample_alias": sample_alias.strip(),
+            "data_scope_id": None if scope is None else scope,
+            "pinned_at": pinned}
+
+
 def _task(value):
     """A bounded JSON-safe task record, or None when absent or unusable."""
     if not isinstance(value, dict):
@@ -410,6 +439,7 @@ class Session:
     work_mode: str = "analysis"
     project_id: str = ""                      # bound plugin project in authoring mode
     task: dict | None = None                   # TaskRecord.to_dict() snapshot
+    target: dict | None = None                 # pinned 处理对象 (source/page ids + labels)
     saved: bool = False
 
     def to_dict(self):
@@ -417,7 +447,7 @@ class Session:
                 "updated": self.updated, "tokens": self.tokens, "context_tokens": self.context_tokens,
                 "messages": self.messages, "entries": self.entries, "turns": self.turns,
                 "prompts": self.prompts, "work_mode": self.work_mode,
-                "project_id": self.project_id, "task": self.task}
+                "project_id": self.project_id, "task": self.task, "target": self.target}
 
     @classmethod
     def from_dict(cls, data, session_id):
@@ -445,6 +475,7 @@ class Session:
         project = data.get("project_id")
         session.project_id = project if isinstance(project, str) and _PROJECT_ID.fullmatch(project) else ""
         session.task = _task(data.get("task"))
+        session.target = _target(data.get("target"))
         session.saved = True
         return session
 

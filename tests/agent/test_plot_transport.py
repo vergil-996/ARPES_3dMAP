@@ -90,8 +90,7 @@ class PlotTransport(unittest.TestCase):
 
     def test_reject_invalid_or_ambiguous_pointing(self):
         for extra in (dict(indices=[True]), dict(indices=[-1]), dict(indices=[1, 1]),
-                      dict(indices=list(range(7))), dict(panel=1), dict(region=[.2, .3]),
-                      dict(image_id="old", indices=[1], region=[.2, .3]),
+                      dict(indices=list(range(13))), dict(panel=1), dict(region=[.2, .3]),
                       dict(image_id="old", region=[float("nan"), .3]),
                       dict(image_id="old", region=[.2, .3, 1.2, .4]),
                       dict(image_id="old", region=[.2, .7, .3, .4]),

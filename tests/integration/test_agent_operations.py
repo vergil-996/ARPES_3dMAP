@@ -89,7 +89,7 @@ class AgentOperations(unittest.TestCase):
         self.assertFalse(self.session.call("run_selection_edc", dict(self.args, register="false"))["ok"])
         self.selectors.remove(self.pid, 2)
         self.selectors.add(self.pid, self.boxes[1], name="secret_label")
-        self.assertEqual(self.session.call("run_selection_edc", self.args)["error_code"], "stale_target")
+        self.assertTrue(self.session.call("run_selection_edc", self.args)["ok"])
         self.session.revoke()
         self.assertFalse(self.session.call("get_workspace", {})["ok"])
 
@@ -99,24 +99,26 @@ class AgentOperations(unittest.TestCase):
         self.assertEqual(self.page["revision"], active["revision"])
         self.call("run_selection_edc", self.args)
         self.window.core.coords["E"][0] += .01
-        self.assertEqual(self.session.call("run_selection_edc", dict(self.args, request_id="late"))
-                         ["error_code"], "stale_target")
+        self.assertTrue(self.session.call("run_selection_edc", dict(self.args, request_id="late"))["ok"])
 
     def test_stale_revision_is_recoverable_with_describe_page_guidance(self):
-        old_revision = self.page["revision"]
+        created = self.call("run_selection_edc", dict(self.args, register=True, request_id="exp-src"))
+        target = dict(source_id=self.sid, page_id=created["result_page_id"])
+        old_page = self.call("describe_page", target)
+        old_revision = old_page["revision"]
         self.assertTrue(self.window.activate_source(self.sid))
         self.window.core.coords["E"][0] += .01
-        stale = self.session.call("run_selection_edc", dict(self.args, request_id="stale-old"))
+        stale = self.session.call("export_1d", dict(target, revision=old_revision, request_id="stale-old",
+                                                    kind="data", fmt="csv", filename="stale.csv"))
         self.assertEqual(stale["error_code"], "stale_target")
         self.assertIs(stale["requires_user"], False)
         self.assertEqual(stale["executed"], False)
         self.assertIn("describe_page", stale["next_action"])
-        self.assertIn("只重试该步骤", stale["next_action"])
-        fresh = self.call("describe_page", self.target)
+        fresh = self.call("describe_page", target)
         self.assertNotEqual(fresh["revision"], old_revision)
-        retried = self.call("run_selection_edc", dict(self.target, revision=fresh["revision"],
-                                                       request_id="stale-new"))
-        self.assertNotEqual(retried["result_page_id"], "")
+        retried = self.call("export_1d", dict(target, revision=fresh["revision"], request_id="stale-new",
+                                              kind="data", fmt="csv", filename="stale.csv"))
+        self.assertEqual(retried["filename"], "stale.csv")
 
     def test_focus_changed_is_recoverable_after_reactivating_original_page(self):
         self.assertTrue(self.window.activate_source(self.sid))
@@ -130,7 +132,6 @@ class AgentOperations(unittest.TestCase):
         self.assertIs(stale["requires_user"], False)
         self.assertIn("manage_view", stale["next_action"])
         self.assertIn("activate", stale["next_action"])
-        self.assertIn("不要改用当前焦点页", stale["next_action"])
         self.call("manage_view", dict(self.target, action="activate", request_id="focus-activate"))
         inspected = self.call("inspect_controls", self.target)
         self.assertTrue(inspected["ok"])

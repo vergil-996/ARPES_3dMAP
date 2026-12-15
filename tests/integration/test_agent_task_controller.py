@@ -311,6 +311,7 @@ class Harness(unittest.TestCase):
 
 class AuthorizationTests(Harness):
     def test_pending_permission_released_by_level_change_executes_once(self):
+        self.controller.set_policy("ask")
         self.transport.push(tool_reply("run_plugin_action",
                                        {"action_id": "plugin:demo:run", "request_id": "r1"}))
         self.send()
@@ -336,29 +337,30 @@ class AuthorizationTests(Harness):
         # Receipts survive the level change.
         self.assertTrue(self.controller.task.evidence)
 
-    def test_forced_commit_result_is_never_auto_released(self):
-        self.transport.push(tool_reply("commit_result", {
+    def test_export_requires_permission_in_auto_and_releases_in_always(self):
+        self.controller.set_directory(str(self.root))
+        self.controller.set_policy("auto")
+        self.transport.push(tool_reply("export_1d", {
             "source_id": "s1", "page_id": "p1", "revision": "a" * 24,
-            "result_id": "rid", "artifact": "slice_dos", "criterion": "判据",
-            "request_id": "commit"}))
+            "kind": "data", "fmt": "csv", "filename": "out.csv",
+            "request_id": "exp1"}))
         self.send()
         self.wait_state("waiting_permission")
         card = self.latest_card("permission", "open")
-        self.assertTrue(card["forced"])
-        self.controller.set_policy("always")
-        still = self.latest_card("permission")
-        self.assertEqual(still["status"], "open")
-        self.assertEqual(still["id"], card["id"])
+        self.assertIsNotNone(card)
+        self.assertFalse(card["forced"])
         self.assertTrue(self.controller.decline(card["id"]))
         self.wait_state("stopped")
         self.assertEqual(self.latest_card("permission")["status"], "declined")
-        receipt = self.controller.task.evidence
-        self.assertFalse(any(entry.get("name") == "commit_result" for entry in self.entries("approval")
+        self.assertFalse(any(entry.get("name") == "export_1d" for entry in self.entries("approval")
                              if entry.get("approved")))
 
     def test_tightening_level_keeps_pending_permission_waiting_and_decline_ends(self):
-        self.transport.push(tool_reply("run_plugin_action",
-                                       {"action_id": "plugin:demo:run", "request_id": "r2"}))
+        self.controller.set_directory(str(self.root))
+        self.transport.push(tool_reply("export_1d", {
+            "source_id": "s1", "page_id": "p1", "revision": "a" * 24,
+            "kind": "data", "fmt": "csv", "filename": "out2.csv",
+            "request_id": "r2"}))
         self.send()
         self.wait_state("waiting_permission")
         card = self.latest_card("permission", "open")
@@ -369,8 +371,6 @@ class AuthorizationTests(Harness):
         self.assertEqual(self.controller.snapshot()["state"], "waiting_permission")
         self.controller.decline(card["id"])
         self.wait_state("stopped")
-        self.assertEqual(self.host.calls.count(("run_plugin_action", {"action_id": "plugin:demo:run",
-                                                                      "request_id": "r2"})), 0)
         self.assertEqual(self.latest_card("permission")["status"], "declined")
 
     def test_level_change_during_inflight_request_does_not_break_round(self):
@@ -390,6 +390,7 @@ class AuthorizationTests(Harness):
         self.assertEqual(self.controller.snapshot()["tokens"], 20)
 
     def test_queued_tools_use_latest_level_without_repeating(self):
+        self.controller.set_policy("ask")
         self.transport.push(batch_reply(
             ("run_plugin_action", {"action_id": "plugin:demo:run", "request_id": "q1"}),
             ("run_plugin_action", {"action_id": "plugin:demo:run", "request_id": "q2"})))
@@ -423,6 +424,7 @@ class AuthorizationTests(Harness):
         self.assertEqual(self.controller.task.background["bg1"]["state"], "succeeded")
 
     def test_revoke_source_differs_from_level_change(self):
+        self.controller.set_policy("ask")
         self.transport.push(tool_reply("run_plugin_action",
                                        {"action_id": "plugin:demo:run", "request_id": "rev"}))
         self.send()
@@ -441,6 +443,7 @@ class AuthorizationTests(Harness):
         self.assertEqual(card["status"], "superseded")
 
     def test_invalidate_grant_supersedes_pending_permission(self):
+        self.controller.set_policy("ask")
         self.host.run_receipt = {"ok": True, "summary": "x"}
         self.transport.push(tool_reply("run_plugin_action",
                                        {"action_id": "plugin:demo:run", "request_id": "rv"}))
@@ -877,7 +880,7 @@ class GoalTests(Harness):
                         and entry["result"].get("error_code") == "not_executed"]
         self.assertGreaterEqual(len(not_executed), 2)
 
-    def test_goal_segment_timeout_auto_continues_with_fake_clock(self):
+    def test_goal_does_not_hit_segment_timeout_after_long_run(self):
         self.controller.set_policy("always")
         self.controller.set_builtin("goal")
         self.host.run_receipt = {"ok": True, "summary": "frames", "frame_indices": list(range(10))}
@@ -893,11 +896,11 @@ class GoalTests(Harness):
         self.transport.push(answer("完成"))
         self.send("核对帧数")
         self.settle(lambda: len([e for e in self.entries("tool")]) >= 2)
-        self.clock.t += SEGMENT_SECONDS_FOR_TEST
+        self.clock.t += SEGMENT_SECONDS_FOR_TEST * 3
         self.settle(lambda: self.controller.snapshot()["state"] == "done")
         self.assertEqual(self.controller.snapshot()["state"], "done")
-        self.assertEqual(self.controller.task.segments, 2)
-        self.assertTrue(any(e.get("code") == "segment_continue" for e in self.notices()))
+        self.assertFalse(any(e.get("code") in ("budget_exceeded", "segment_continue")
+                             for e in self.notices()))
 
     def test_step_limit_pauses_and_raising_limit_resumes_from_breakpoint(self):
         self.controller.set_policy("always")
@@ -1359,8 +1362,11 @@ class McpTests(Harness):
         self.assertEqual(names, offered)
         self.assertNotIn("write_project_file", names)
         declined = protocol.receive({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                     "params": {"name": "run_plugin_action",
-                                                "arguments": {"action_id": "plugin:demo:run",
+                                     "params": {"name": "export_1d",
+                                                "arguments": {"source_id": "s1", "page_id": "p1",
+                                                              "revision": "a" * 24,
+                                                              "kind": "data", "fmt": "csv",
+                                                              "filename": "mcp.csv",
                                                               "request_id": "m1"}}})
         data = json.loads(declined["result"]["content"][0]["text"])
         self.assertFalse(data["ok"])

@@ -100,6 +100,111 @@ def manage_view(w, target, args):
     return _state(w, pid, summary)
 
 
+def _find_page_spec(window, source_id, page_id):
+    manager = getattr(window, "source_manager", None)
+    ws = getattr(window, "left_workspace", None)
+    if ws is not None:
+        try:
+            spec = ws.page_by_id(page_id)
+        except Exception:
+            spec = None
+        if spec is not None:
+            owner = None
+            getter = getattr(manager, "owner_of", None) if manager is not None else None
+            if callable(getter):
+                try:
+                    owner = getter(page_id)
+                except Exception:
+                    owner = None
+            if owner is None or str(owner) == str(source_id):
+                return spec
+    session = None
+    getter = getattr(manager, "get", None) if manager is not None else None
+    if callable(getter):
+        try:
+            session = getter(source_id)
+        except Exception:
+            session = None
+    state = getattr(session, "state", None) or {}
+    pages = ((state.get("workspace") or {}).get("pages") or ())
+    for spec in pages:
+        if str(getattr(spec, "page_id", "")) == str(page_id):
+            return spec
+    return None
+
+
+def fork_page(window, source_id, page_id, *, title=""):
+    """以页面当前（修改前）状态建立一个独立页面：不切页、不开视图、不抢焦点。"""
+    source_id, page_id = str(source_id or ""), str(page_id or "")
+    spec = _find_page_spec(window, source_id, page_id)
+    if spec is None:
+        raise Rejected("stale_target", reason="page_deleted", field="page_id", executed=False,
+                       requires_user=False, next_action="页面已不存在，请重新核对处理对象。")
+    if getattr(spec, "page_kind", "") == "control_panel":
+        raise Rejected("unsupported_page_kind")
+    manager = getattr(window, "source_manager", None)
+    ws = getattr(window, "left_workspace", None)
+    active_id = getattr(manager, "active_id", None) if manager is not None else None
+    if str(active_id or "") == source_id and ws is not None \
+            and str(getattr(ws, "current_page_id", "") or "") == page_id:
+        persist = getattr(window, "_persist_active_page_state", None)
+        if callable(persist):
+            try:
+                persist()
+            except Exception:
+                pass
+    base_title = str(title or "").strip() or (str(getattr(spec, "title", "") or "页面") + " 副本")
+    maker = getattr(window, "_make_page_id", None)
+    pid = str(maker()) if callable(maker) else ""
+    if not pid:
+        raise Rejected("operation_failed")
+    unique = getattr(window, "_make_unique_page_title", None)
+    if callable(unique):
+        try:
+            base_title = unique(base_title)
+        except Exception:
+            pass
+    params = copy.deepcopy(getattr(spec, "params", None) or {})
+    duplicate = replace(spec, page_id=pid, params=params, title=base_title,
+                        source_page_id=spec.page_id, source_title=spec.title,
+                        group_id=None, auto_title=None, title_overridden=bool(title),
+                        activation_seq=0, closeable=True)
+    boxes = getattr(getattr(window, "selection_controller", None), "page_selections", None)
+    if boxes is not None and callable(getattr(boxes, "copy_page", None)):
+        try:
+            boxes.copy_page(spec.page_id, pid)
+        except Exception:
+            pass
+    if str(active_id or "") == source_id and ws is not None:
+        adder = getattr(window, "_add_page_inactive_to_active_session", None)
+        if callable(adder):
+            adder(duplicate)
+        elif callable(getattr(ws, "add_page_inactive", None)):
+            ws.add_page_inactive(duplicate)
+        else:
+            ws.add_page(duplicate)
+    else:
+        session = None
+        getter = getattr(manager, "get", None) if manager is not None else None
+        if callable(getter):
+            try:
+                session = getter(source_id)
+            except Exception:
+                session = None
+        state = getattr(session, "state", None)
+        workspace = state.setdefault("workspace", {}) if isinstance(state, dict) else {}
+        pages = workspace.setdefault("pages", [])
+        pages.append(duplicate)
+        order = workspace.setdefault("order", [])
+        if duplicate.page_id != workspace.get("home") and duplicate.page_id not in order:
+            order.append(duplicate.page_id)
+        register = getattr(manager, "register_page", None) if manager is not None else None
+        if callable(register):
+            register(source_id, duplicate.page_id)
+    return {"ok": True, "source_id": source_id, "page_id": pid, "title": duplicate.title,
+            "spec": duplicate, "source_page_id": spec.page_id}
+
+
 def create_result(session, target, action, axis):
     w = session.window
     ws = w.left_workspace

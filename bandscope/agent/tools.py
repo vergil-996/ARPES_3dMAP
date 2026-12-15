@@ -109,8 +109,8 @@ def _validate(value, rule, key):
         if not isinstance(value, list):
             raise invalid(key, expected, "invalid_type")
         if not rule["minItems"] <= len(value) <= rule["maxItems"]:
-            if key == "indices" and len(value) > 6:
-                raise invalid(key, expected, "too_many_items", "每组最多 6 层，拆分请求并保留全部层。")
+            if key == "indices" and len(value) > 12:
+                raise invalid(key, expected, "too_many_items", "每组最多 12 层，拆分请求并保留全部层。")
             raise invalid(key, expected, "invalid_length")
         for item in value:
             _validate(item, rule["items"], key)
@@ -159,10 +159,8 @@ class Tool:
         _validate(args, self.schema(), "arguments")
         if "image_id" in self.properties:
             if "image_id" in args:
-                if "region" not in args or "plane" in args or "indices" in args:
-                    raise invalid("region", "复看时提供 region，省略 plane 和 indices")
-                if "revision" not in args:
-                    raise invalid("revision", "原图回执中的 revision", "missing_field")
+                if "region" not in args:
+                    raise invalid("region", "复看原图时提供 region")
             elif args.keys() & {"region", "panel", "zoom"}:
                 raise invalid("image_id", "标点、指定面板或放大时必须引用原图")
         if args.get("action") in ("swap", "rename"):
@@ -277,7 +275,7 @@ RESULT_ACTIONS = ["slice_xy", "slice_xz", "slice_yz", "energy_dos", "second_deri
 INTERVAL = {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
             "description": "[下限,上限]，包含两端"}
 POINTING = {
-    "image_id": TEXT, "panel": {"type": "integer", "minimum": 1, "maximum": 6},
+    "image_id": TEXT, "panel": {"type": "integer", "minimum": 1, "maximum": 12},
     "region": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
                "description": "归一化点 [u,v] 或矩形 [左,上,右,下]，范围 0–1",
                "minItems": 2, "maxItems": 4},
@@ -392,7 +390,7 @@ TOOLS = {
     "get_workspace": Tool("List authorized sources, pages and current focus.", {}, (),
                           op_class=policy.READ),
     "describe_page": Tool("Get axes, selections, actions and revision. Reuse the revision on unchanged pages.",
-                          TARGET, tuple(TARGET), scopes=(grants.REAL,), op_class=policy.READ),
+                          TARGET, (), scopes=(grants.REAL,), op_class=policy.READ),
     "observe_plot": Tool(
         "Visually inspect authorized data as a PNG, without changing pages or selections. "
         "3D home: plane xy (default), xz or yz; indices are 1-6 absolute zero-based E, Y or X "
@@ -404,9 +402,9 @@ TOOLS = {
         "image and sampled physical bounds. Recheck the overlay before using the bounds.",
         {**VERSIONED, "plane": {"type": "string", "enum": ["xy", "xz", "yz"]},
          "indices": {"type": "array", "items": {"type": "integer", "minimum": 0},
-                     "description": "1–6 个不重复的非负整数",
-                     "minItems": 1, "maxItems": 6, "uniqueItems": True},
-         **POINTING, "zoom": {"type": "boolean"}}, tuple(VERSIONED), scopes=(grants.REAL, grants.SEND),
+                     "description": "1–12 个不重复的非负整数",
+                     "minItems": 1, "maxItems": 12, "uniqueItems": True},
+         **POINTING, "zoom": {"type": "boolean"}}, (), scopes=(grants.REAL, grants.SEND),
         op_class=policy.SENSITIVE),
     "measure": Tool(
         "Read-only temporary measurement on home or an axis slice. Inclusive ranges {X,Y,E} "
@@ -419,33 +417,38 @@ TOOLS = {
         "use an explicit normal interval for publication. scan: sum valid samples per frame over explicit X,Y,E "
         "bounds, retaining the scan axis. Omit axis on scan. "
         "Never identifies a physical label by itself.",
-        MEASUREMENT, (*VERSIONED, "operation"), scopes=(grants.REAL,), op_class=policy.READ),
+        MEASUREMENT, ("operation",), scopes=(grants.REAL,), op_class=policy.READ),
     "preview": Tool(
         "Check a temporary result before submission. Set image=true only to request one approved PNG.",
-        {**RESULT_REF, "image": {"type": "boolean"}}, tuple(RESULT_REF), scopes=(grants.REAL,),
+        {**RESULT_REF, "image": {"type": "boolean"}}, ("result_id",), scopes=(grants.REAL,),
         op_class=policy.READ),
     "commit_result": Tool(
-        "Submit one previewed scan (slice_dos) or whole map from home after explicit confirmation. "
+        "Submit a measured scan (slice_dos) or whole map from home as a registered result page. "
         "For maps normal to X, Y, E use slice_yz, slice_xz, slice_xy respectively. "
-        "Supply the verified criterion. Never submit ambiguous candidates. Check the result page afterwards.",
+        "Supply the verified criterion. Never submit ambiguous candidates.",
         {**RESULT_REF, "request_id": REQUEST, "artifact": {"type": "string", "enum": [
             "slice_xy", "slice_xz", "slice_yz", "slice_dos"]},
-         "criterion": TEXT}, (*RESULT_REF, "request_id", "artifact", "criterion"), scopes=(grants.REAL,),
+         "criterion": TEXT}, ("result_id", "request_id", "artifact", "criterion"), scopes=(grants.REAL,),
         op_class=policy.COMMIT),
     "manage_view": Tool(
-        "Control the view grid. new ALWAYS creates another independent view by duplicating the given "
-        "page. open displays an existing page (focus if already open). activate selects a page. "
+        "Control the view grid. There is no blank view: every view must be linked to a page. "
+        "new ALWAYS creates another independent view by duplicating the given page; ask the user "
+        "for consent before copying and only pass confirm=true after the user agrees. "
+        "open displays an existing page (focus if already open). activate selects a page. "
         "close only closes its view. swap requires other_page_id. rename requires title. "
-        "zoom/unzoom focus or tile. switch_source selects an authorized source and page.",
+        "zoom/unzoom focus or tile. switch_source selects an authorized source and page. "
+        "没有空白视图；复制页面前需征得用户同意。",
         {**WRITE, "action": {"type": "string", "enum": VIEW_ACTIONS},
-         "other_page_id": TEXT, "title": TEXT}, (*WRITE, "action"), scopes=(grants.REAL,),
+         "other_page_id": TEXT, "title": TEXT,
+         "confirm": {"type": "boolean", "description": "用户已同意复制当前页面后才设为 true"}},
+        ("request_id", "action"), scopes=(grants.REAL,),
         op_class=policy.READ),
     "create_result": Tool(
         "Run a BandScope analysis on the focused page. slice_xy, slice_xz, slice_yz create "
         "a new 2D view from a 3D page. Then inspect_controls to adjust slice range. "
         "3D second_derivative defaults to E. 2D derivatives require an energy axis.",
         {**WRITE, "action": {"type": "string", "enum": RESULT_ACTIONS},
-         "axis": {"type": "string", "enum": ["X", "Y", "E"]}}, (*WRITE, "action"), scopes=(grants.REAL,),
+         "axis": {"type": "string", "enum": ["X", "Y", "E"]}}, ("request_id", "action"), scopes=(grants.REAL,),
         op_class=policy.READ),
     "inspect_controls": Tool(
         "List operable controls, current values, ranges, choices and input formats for the "
@@ -454,38 +457,41 @@ TOOLS = {
         "Use canvas for pointer targets, denoise for filter parameters. Main includes selection, "
         "crop, erase, enhancement, camera, color, intervals, rotation and XY path_slice.",
         {**TARGET, "section": {"type": "string", "enum": ["main", "widgets", "canvas", "denoise"]},
-         "search": TEXT}, tuple(TARGET), scopes=(grants.REAL,), op_class=policy.READ),
+         "search": TEXT}, (), scopes=(grants.REAL,), op_class=policy.READ),
     "operate_control": Tool(
         "Use an id returned by inspect_controls on the focused page. value is a string: "
         "click, true, false, an option, a number, or JSON text for structured values. "
         "After navigation inspect the new screen again. Never assume a click completed a dialog.",
         {**WRITE, "control_id": TEXT, "value": {"type": "string", "minLength": 1, "maxLength": 4096}},
-        (*WRITE, "control_id", "value"), scopes=(grants.REAL,), op_class=policy.SENSITIVE),
+        ("request_id", "control_id", "value"), scopes=(grants.REAL,), op_class=policy.SENSITIVE),
     "run_selection_edc": Tool(
         "Integrate selected boxes to EDC. Omit selection_ids for all. Preview by default. "
         "Set register=true to create one result page without changing focus. Supply a fresh request_id.",
         {**VERSIONED, "selection_ids": {"type": "array", "items": {**TEXT, "pattern": "^[1-9][0-9]{0,7}$"},
                                        "minItems": 1, "maxItems": 128, "uniqueItems": True},
          "register": {"type": "boolean"}, "request_id": REQUEST},
-        (*VERSIONED, "request_id"), scopes=(grants.REAL,), op_class=policy.READ),
+        ("request_id",), scopes=(grants.REAL,), op_class=policy.READ),
     "export_1d": Tool(
         "Export a registered 1D result page to the user-selected folder. Describe the result page first. "
         "Use data/csv or figure/pdf, simple filename with extension. Never overwrite.",
         {**VERSIONED, "request_id": REQUEST, "kind": {"type": "string", "enum": ["data", "figure"]},
          "fmt": {"type": "string", "enum": ["csv", "pdf"]}, "filename": TEXT},
-        (*VERSIONED, "request_id", "kind", "fmt", "filename"), scopes=(grants.REAL, grants.WRITE),
-        op_class=policy.SENSITIVE),
+        ("revision", "request_id", "kind", "fmt", "filename"), scopes=(grants.REAL, grants.WRITE),
+        op_class=policy.EXPORT),
     "export_map": Tool(
-        "Export a registered 2D result page to the user-selected folder. Describe the result page first. "
-        "Use data/csv (x by y grid) or figure/pdf (axes and colour bar), simple filename with extension. "
-        "Never overwrite. Not for 1D pages: those use export_1d.",
+        "Export a registered 2D result page produced by a plugin (plugin_map) to the user-selected folder. "
+        "Built-in 2D result pages (axis slices, path slices, axis_integral) are not accepted: the user "
+        "exports them from the interface. Describe the result page first. Use data/csv (x by y grid) or "
+        "figure/pdf (axes and colour bar), simple filename with extension. Never overwrite. Not for 1D "
+        "pages: those use export_1d.",
         {**VERSIONED, "request_id": REQUEST, "kind": {"type": "string", "enum": ["data", "figure"]},
          "fmt": {"type": "string", "enum": ["csv", "pdf"]}, "filename": TEXT},
-        (*VERSIONED, "request_id", "kind", "fmt", "filename"), scopes=(grants.REAL, grants.WRITE),
-        op_class=policy.SENSITIVE),
+        ("revision", "request_id", "kind", "fmt", "filename"), scopes=(grants.REAL, grants.WRITE),
+        op_class=policy.EXPORT),
     "list_plugin_actions": Tool(
         "List callable actions of currently loaded BandScope plugins with their parameters, "
-        "input dimensions, outputs and side effects. Runs nothing. Read-only, offline.",
+        "input dimensions, outputs and side effects. Returns an empty list when no loaded plugin declares "
+        "actions (no API 6/7 action plugin ships with the app). Runs nothing. Read-only, offline.",
         {}, (), version=2, scopes=(), op_class=policy.READ),
     "describe_plugin_action": Tool(
         "Show one action of a loaded plugin: parameters, units, required inputs, output type and "
@@ -493,9 +499,9 @@ TOOLS = {
         {"action_id": PLUGIN_ACTION}, ("action_id",), version=2, scopes=(), op_class=policy.READ),
     "run_plugin_action": Tool(
         "Run one action of a loaded plugin identified as plugin:<plugin_id>:<action_id> on the "
-        "authorized target with declared parameters. The host checks target, version, scopes, "
-        "resources, output type and side effects and returns a receipt. Only loaded plugins; "
-        "never drafts or personal flows.",
+        "bound authorized target with declared parameters. The host checks the bound target/page, "
+        "version, scopes, resources, output type and side effects and returns a receipt; trial runs "
+        "suppress page and file side effects. Only loaded plugins; never drafts or personal flows.",
         {"action_id": PLUGIN_ACTION, "source_id": TEXT, "page_id": TEXT,
          "params": {"type": "object", "free": True}, "request_id": REQUEST},
         ("action_id", "request_id"), version=2, scopes=(grants.REAL,), op_class=policy.SENSITIVE),
@@ -564,7 +570,9 @@ TOOLS = {
         op_class=policy.CHOICE),
     "query_plugin_api": Tool(
         "Query the offline public BandScope plugin API reference and bundled examples shipped "
-        "with the application. Read-only; does not inspect or change any project, data or host state.",
+        "with the application (API 1/2/3/5/6/7, including the capability overview and API 7 "
+        "create_axis_slices). Omit query and section to list all sections; pass query keywords or a "
+        "section id/title. Read-only; does not inspect or change any project, data or host state.",
         {"query": {**TEXT, "maxLength": 200}, "section": TEXT}, (), op_class=policy.READ),
     "list_projects": Tool(
         "List locally authored plugin projects (id, name, modified time, install status). Reads "

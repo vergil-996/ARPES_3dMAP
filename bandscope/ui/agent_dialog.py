@@ -23,7 +23,7 @@ from PyQt5.QtGui import (
     QStandardItemModel, QTextCursor,
 )
 from PyQt5.QtWidgets import (
-    QActionGroup, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QAbstractButton, QActionGroup, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
@@ -55,6 +55,44 @@ _BUILTIN_SUMMARIES = {
     "goal": "描述要达到的结果和限制，我会持续执行并核验",
 }
 _BUILTIN_NAMES = ("计划模式", "目标模式")
+_TOOL_LABELS = {
+    "get_workspace": "查看工作区", "describe_page": "查看页面", "observe_plot": "查看图",
+    "measure": "测量", "preview": "预览", "commit_result": "提交结果", "manage_view": "管理视图",
+    "create_result": "创建结果", "inspect_controls": "查看控件", "operate_control": "调整控件",
+    "run_selection_edc": "提取能量曲线", "export_1d": "导出曲线", "export_map": "导出图",
+    "list_plugin_actions": "查看插件动作", "describe_plugin_action": "查看插件动作",
+    "run_plugin_action": "运行插件动作", "task_status": "查看任务进度", "task_stop": "停止任务",
+    "ask_user": "向你提问", "present_plan": "提交计划", "update_goal": "更新目标",
+    "propose_skill": "提出 Skill", "query_plugin_api": "查询插件接口",
+    "list_projects": "列出插件工程", "find_project": "查找插件工程",
+    "read_project_file": "查看工程文件", "write_project_file": "写入工程文件",
+    "delete_project_file": "删除工程文件", "diff_project": "查看工程差异",
+    "check_project": "检查插件工程", "test_project": "测试插件工程",
+    "load_project": "加载插件工程", "reload_project": "重新加载插件工程",
+    "run_oneshot_code": "一次性计算",
+}
+_TOOL_FALLBACK_LABEL = "执行操作"
+_FAILURE_FALLBACK_HINT = "这一步没能完成。"
+
+
+def _tool_label(name):
+    return _TOOL_LABELS.get(str(name or ""), _TOOL_FALLBACK_LABEL)
+
+
+def _failure_summary(data):
+    code = str(data.get("error_code") or "")
+    return "× " + (_HINTS.get(code) or _FAILURE_FALLBACK_HINT)
+
+
+def _tool_record_text(entry):
+    lines = ["操作：" + str(entry.get("name") or "未知")]
+    result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+    for label, key in (("错误码", "error_code"), ("位置", "field"), ("原因", "reason"),
+                       ("下一步", "next_action")):
+        value = result.get(key)
+        if value not in (None, ""):
+            lines.append(f"{label}：{value}")
+    return "\n".join(lines)
 _WORK_MODES = (("处理分析", "analysis"), ("插件制作", "authoring"))
 _POLICY_LABELS = {"ask": "每次询问", "auto": "自动授权", "always": "始终允许"}
 POLICY_WARNING = ("插件制作模式下选择「始终允许」：生成的 Python 标准插件会自动在主程序内运行，"
@@ -64,6 +102,7 @@ _SNAPSHOT_DEFAULTS = {
     "builtin": None, "skills": [], "sources": [], "source_count": 0, "usage": {},
     "can_send": True, "can_stop": False, "pending_cards": [], "restorable": False,
     "session_id": None, "title": None, "tokens": 0, "project": None,
+    "target": None, "target_pages": [], "current_target": None,
 }
 _CHIP_TEXT_WIDTH = 150
 _CHIP_PUNCTUATION = "，。；：、（(【[「『"
@@ -80,6 +119,12 @@ def _normalise_snapshot(snapshot):
     data["pending_cards"] = snapshot_pending_cards(data)
     if not isinstance(data.get("usage"), dict):
         data["usage"] = data.get("usage") if data.get("usage") is not None else {}
+    if not isinstance(data.get("target_pages"), list):
+        data["target_pages"] = []
+    if not isinstance(data.get("target"), dict):
+        data["target"] = None
+    if not isinstance(data.get("current_target"), dict):
+        data["current_target"] = None
     return data
 
 
@@ -259,8 +304,70 @@ class _ModelPopup(QStyledItemDelegate):
         painter.restore()
 
 
+_SESSION_STATUS_ROLE = Qt.UserRole + 2
+_SESSION_STATUS_IDLE = "空闲"
+_SESSION_STATUS_RUNNING = "运行中"
+_SESSION_STATUS_WAITING = "等你确认"
+_SESSION_STATUS_DONE = "已完成"
+_SESSION_STATUS_PAUSED = "已暂停"
+
+
+def _status_color(status):
+    if status == _SESSION_STATUS_WAITING:
+        return QColor(theme.WARNING)
+    if status == _SESSION_STATUS_RUNNING:
+        return QColor(theme.ACCENT)
+    if status == _SESSION_STATUS_DONE:
+        return QColor(theme.SUCCESS)
+    if status == _SESSION_STATUS_PAUSED:
+        return QColor(theme.TEXT_2)
+    return QColor(theme.TEXT_3)
+
+
+def _card_waiting_detail(kind):
+    if kind == "question":
+        return "正在等你回答"
+    if kind == "plan":
+        return "正在等你确认计划"
+    if kind == "choice":
+        return "正在等你选择"
+    if kind == "skill_preview":
+        return "正在等你确认 Skill"
+    return "正在等你确认"
+
+
 class _SessionList(QListWidget):
     """Session titles are as wide as the list, so long ones elide instead of scrolling sideways."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.count() == 0:
+            return
+        painter = QPainter(self.viewport())
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            font = painter.font()
+            font.setPixelSize(11)
+            painter.setFont(font)
+            metrics = QFontMetrics(font)
+            for row in range(self.count()):
+                item = self.item(row)
+                status = item.data(_SESSION_STATUS_ROLE)
+                if not status:
+                    continue
+                rect = self.visualItemRect(item)
+                if not rect.isValid() or rect.bottom() < 0 or rect.top() > self.viewport().height():
+                    continue
+                text = str(status)
+                width = metrics.width(text) + 10
+                box = QRectF(rect.right() - width - 4, rect.top() + 5, width, rect.height() - 10)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(theme.BG_2))
+                painter.drawRoundedRect(box, 7, 7)
+                painter.setPen(_status_color(status))
+                painter.drawText(box, Qt.AlignCenter, text)
+        finally:
+            painter.end()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -410,6 +517,13 @@ class AgentDialog(QDialog):
         self._policy = "auto"
         self._selecting_session = False
         self._deferred_events = []
+        self._restoring_draft = False
+        self._initial_blank = None
+        self._session_summaries = {}
+        self._pending_confirms = {}
+        self._confirm_hooks = {}
+        self._confirm_seq = 0
+        self.session_host = None
         self._recent_projects_cache = []
         self._recent_rows = []
         self.current = None
@@ -420,12 +534,49 @@ class AgentDialog(QDialog):
         if skill_store is None:
             skill_store = getattr(window, "skill_store", None)
         self.skills_store = skill_store if skill_store is not None else open_skill_store()
-        self.bridge = WindowBridge(
-            self, self._pair, lambda name, args, data: self._report(
-                name, args, data, "mcp", client=getattr(self.bridge.protocol, "client", "")))
+        self.bridge = None
+        self._export_jobs = []
+        self._export_runner = None
         if controller is None:
-            controller = self._make_controller()
-        self.controller = controller
+            try:
+                from bandscope.app.agent_session_host import AgentSessionHost
+                self.session_host = AgentSessionHost(
+                    window, self.config, store=self.config.sessions,
+                    skill_store=self.skills_store, listener=self._on_event)
+                initial_id = None
+                try:
+                    listing = self.config.sessions.list()
+                except OSError:
+                    listing = []
+                if listing:
+                    initial_id = listing[0].id
+                else:
+                    blank = self._blank()
+                    self._initial_blank = blank
+                    initial_id = blank.id
+                self.controller = self.session_host.controller_for(initial_id)
+                if self.controller is None:
+                    self.session_host = None
+            except Exception:
+                self.session_host = None
+        if self.session_host is not None:
+            try:
+                self.bridge = self.session_host.ensure_bridge(
+                    self, pair=self._pair,
+                    report=lambda name, args, data: self._report(
+                        name, args, data, "mcp",
+                        client=getattr(self.bridge.protocol, "client", "")
+                        if self.bridge is not None else ""))
+            except Exception:
+                self.bridge = None
+        if self.bridge is None:
+            self.bridge = WindowBridge(
+                self, self._pair, lambda name, args, data: self._report(
+                    name, args, data, "mcp", client=getattr(self.bridge.protocol, "client", "")))
+        if controller is not None:
+            self.controller = controller
+        elif not hasattr(self, "controller") or self.controller is None:
+            self.controller = self._make_controller()
         snapshot = self._safe_snapshot()
         if snapshot:
             self._snapshot = _normalise_snapshot(snapshot)
@@ -433,12 +584,14 @@ class AgentDialog(QDialog):
         self.models_failed.connect(self._models_failed)
         self.config.changed.connect(self._config_changed)
         self._build()
+        self.prompt.textChanged.connect(self._draft_changed)
         self.pet = AgentPet(window, self)
         self.pet.open_requested.connect(self.expand)
         self.pet.hide_requested.connect(self.hide_pet)
         self.activity_changed.connect(self.pet.refresh)
         self._apply_snapshot(self._snapshot)
         self._reload_sessions()
+        self._bind_session_controllers()
         self._config_changed()
         self._emit_activity()
         self.timer = QTimer(self, interval=50)
@@ -481,20 +634,35 @@ class AgentDialog(QDialog):
         if not self._built:
             return
         self._flush()
-        tick = getattr(self.controller, "tick", None)
-        if callable(tick):
-            tick()
+        if self.session_host is not None and not self.session_host.closed:
+            self._bind_session_controllers()
+            self.session_host.tick()
+        else:
+            tick = getattr(self.controller, "tick", None)
+            if callable(tick):
+                tick()
+        self._poll_export_jobs()
 
     def _on_event(self, event):
-        if not isinstance(event, dict) or not self._built:
+        if not isinstance(event, dict) or not self._built or self._closed:
             return
         if self._selecting_session:
             self._deferred_events.append(event)
             return
+        if self.session_host is not None:
+            event_sid = event.get("session_id")
+            current_id = self.current.id if self.current is not None else None
+            if event_sid and (current_id is None or str(event_sid) != str(current_id)):
+                self._observe_background_event(str(event_sid), event)
+                return
         kind = str(event.get("type") or "")
         if kind == "state":
             snapshot = event.get("snapshot")
             if isinstance(snapshot, dict):
+                if self.session_host is not None and self.current is not None:
+                    snap_sid = snapshot.get("session_id")
+                    if snap_sid and str(snap_sid) != str(self.current.id):
+                        return
                 self._apply_snapshot(snapshot)
                 self._refresh_sessions_from_state()
         elif kind == "entry":
@@ -508,14 +676,565 @@ class AgentDialog(QDialog):
         elif kind == "notice":
             self._handle_notice_event(event)
 
+    # ------------------------------------------------------- parallel session state
+
+    def _controller_session_id(self, controller):
+        if controller is None:
+            return None
+        bound = getattr(controller, "bound_session_id", None)
+        if isinstance(bound, str) and bound:
+            return bound
+        session = getattr(controller, "session", None)
+        sid = getattr(session, "id", None)
+        if isinstance(sid, str) and sid:
+            return sid
+        try:
+            snap = controller.snapshot()
+        except Exception:
+            snap = None
+        if isinstance(snap, dict):
+            snap_sid = snap.get("session_id")
+            if isinstance(snap_sid, str) and snap_sid:
+                return snap_sid
+        if controller is getattr(self, "controller", None) and self.current is not None:
+            return self.current.id
+        return None
+
+    def _install_confirm_hook(self, controller, session_id):
+        """Route one controller's synchronous confirm hook through the session-aware view.
+
+        Only the session the user is actually looking at may raise a window-level dialog;
+        every other session gets a card in its own conversation instead.
+        """
+        if controller is None or not session_id:
+            return
+        if not hasattr(controller, "confirm"):
+            return
+        if getattr(controller, "closed", False):
+            return
+        sid = str(session_id)
+        existing = getattr(controller, "confirm", None)
+        record = self._confirm_hooks.get(id(controller))
+        ours = record is not None and record[0] is controller and existing is record[2]
+        if existing is not None and not ours:
+            return
+        if ours and record[1] == sid:
+            return
+
+        def hook(name, args, _sid=sid, _controller=controller):
+            return self._handle_controller_confirm(_sid, _controller, name, args)
+
+        self._confirm_hooks[id(controller)] = (controller, sid, hook)
+        try:
+            controller.confirm = hook
+        except Exception:
+            self._confirm_hooks.pop(id(controller), None)
+
+    def _bind_session_controllers(self):
+        host = self.session_host
+        if host is None or getattr(host, "closed", False):
+            return
+        getter = getattr(host, "controllers", None)
+        if not callable(getter):
+            return
+        try:
+            controllers = list(getter() or [])
+        except Exception:
+            controllers = []
+        for controller in controllers:
+            sid = self._controller_session_id(controller)
+            if sid:
+                self._install_confirm_hook(controller, sid)
+
+    def _fallback_confirm_text(self, name, args):
+        label = _tool_label(name)
+        detail = ""
+        if isinstance(args, dict):
+            detail = "、".join(f"{key}={value}" for key, value in list(args.items())[:6])
+        elif args:
+            detail = str(args)
+        heading = f"允许执行「{label}」？"
+        return heading + ("\n" + detail if detail else "")
+
+    def _handle_controller_confirm(self, session_id, controller, name, args):
+        text = None
+        try:
+            builder = getattr(controller, "_confirm_text", None)
+            if callable(builder):
+                text = builder(name, args)
+        except Exception:
+            text = None
+        if not isinstance(text, str) or not text.strip():
+            text = self._fallback_confirm_text(name, args)
+        foreground = (self.current is not None
+                      and str(session_id) == str(self.current.id)
+                      and self.controller is controller
+                      and self.isVisible()
+                      and self._surface == "window"
+                      and not self._confirming
+                      and not self._selecting_session)
+        if foreground:
+            return bool(self._confirm(text))
+        return bool(self._defer_background_confirm(str(session_id), controller, name, args, text))
+
+    def _defer_background_confirm(self, session_id, controller, name, args, text):
+        """Never pop a modal for a background session: leave a permission card in its own feed."""
+        self._confirm_seq += 1
+        card_id = "bg-confirm-%d" % self._confirm_seq
+        card = {
+            "kind": "permission", "id": card_id, "status": "open",
+            "title": "后台会话需要你确认",
+            "target": self._confirm_label(text) or "后台操作",
+            "impact": "该操作来自后台会话，没有弹出会挡住其他会话的对话框。",
+            "preview": {"说明": text} if text else {},
+            "details": {"name": str(name or ""),
+                        "args": args if isinstance(args, dict) else {"value": args}},
+            "forced": False,
+            "note": "原操作未执行；请在这个会话里确认或拒绝。",
+        }
+        record = {"card": card, "session_id": session_id, "name": name, "text": text}
+        self._pending_confirms.setdefault(session_id, {})[card_id] = record
+        live = getattr(controller, "session", None)
+        if live is None:
+            live = next((s for s in self._all
+                         if str(getattr(s, "id", "")) == session_id), None)
+        if live is not None:
+            entries = getattr(live, "entries", None)
+            if isinstance(entries, list) and not any(
+                    isinstance(item, dict) and str(item.get("id") or "") == card_id
+                    for item in entries):
+                entries.append({"kind": "permission", "id": card_id, "card": dict(card),
+                                "time": time.time(), "turn": 0})
+        summary = self._summary_for_update(session_id)
+        pending = list(summary.get("pending_cards") or [])
+        if card_id not in pending:
+            pending.append(card_id)
+        summary["pending_cards"] = pending
+        summary["unread"] = True
+        summary["updated"] = time.time()
+        self._refresh_session_statuses()
+        self._emit_activity()
+        if self.current is not None and str(self.current.id) == session_id:
+            self._render_current()
+        return False
+
+    def _is_pending_confirm(self, card_id):
+        if self.current is None:
+            return None
+        return (self._pending_confirms.get(str(self.current.id)) or {}).get(str(card_id))
+
+    def _resolve_pending_confirm(self, card_id, approved):
+        if self.current is None:
+            return False
+        sid = str(self.current.id)
+        records = self._pending_confirms.get(sid) or {}
+        record = records.pop(str(card_id), None)
+        if record is None:
+            return False
+        if not records:
+            self._pending_confirms.pop(sid, None)
+        status = "approved" if approved else "declined"
+        card = dict(record.get("card") or {})
+        card["status"] = status
+        session = self.current
+        if session is not None:
+            for entry in session.entries:
+                if isinstance(entry, dict) and str(entry.get("id") or "") == str(card_id):
+                    entry["status"] = status
+                    if isinstance(entry.get("card"), dict):
+                        entry["card"]["status"] = status
+                    else:
+                        entry["card"] = dict(card)
+                    break
+        summary = self._summary_for_update(sid)
+        summary["pending_cards"] = [item for item in (summary.get("pending_cards") or [])
+                                    if str(item) != str(card_id)]
+        summary["unread"] = False
+        summary["updated"] = time.time()
+        notice = {"kind": "notice", "time": time.time(), "turn": self._turn_index,
+                  "text": ("已确认后台请求；原操作未执行，请在本会话重新发起。" if approved
+                           else "已拒绝后台请求。")}
+        if session is not None:
+            session.entries.append(notice)
+            if getattr(session, "saved", False):
+                self._persist(session)
+        self._apply_card(card)
+        self._apply_entry(notice)
+        self._refresh_session_statuses()
+        self._emit_activity()
+        return True
+
+    def _summary_for(self, session_id):
+        key = str(session_id or "")
+        if not key:
+            return None
+        summary = self._session_summaries.get(key)
+        if not isinstance(summary, dict) and self.session_host is not None:
+            getter = getattr(self.session_host, "session_summary", None)
+            if callable(getter):
+                try:
+                    summary = getter(key)
+                except Exception:
+                    summary = None
+        return summary if isinstance(summary, dict) else None
+
+    def _summary_for_update(self, session_id):
+        key = str(session_id or "")
+        summary = self._session_summaries.get(key)
+        if not isinstance(summary, dict):
+            base = self._summary_for(key) or {}
+            summary = dict(base)
+            summary.setdefault("session_id", key)
+            summary.setdefault("unread", False)
+            summary.setdefault("state", None)
+            summary.setdefault("running", False)
+            summary.setdefault("pending_cards", [])
+            summary.setdefault("title", "")
+            summary.setdefault("last_type", "")
+            summary.setdefault("updated", 0.0)
+            if not isinstance(summary.get("pending_cards"), list):
+                summary["pending_cards"] = list(summary.get("pending_cards") or [])
+            self._session_summaries[key] = summary
+        return summary
+
+    def _controller_for_status(self, session_id):
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        current_controller = getattr(self, "controller", None)
+        if (self.current is not None and sid == str(self.current.id)
+                and current_controller is not None
+                and not getattr(current_controller, "closed", False)):
+            return current_controller
+        host = self.session_host
+        if host is None:
+            return None
+        peek = getattr(host, "peek_controller", None)
+        if callable(peek):
+            try:
+                controller = peek(sid)
+            except Exception:
+                controller = None
+            if controller is not None and not getattr(controller, "closed", False):
+                return controller
+        getter = getattr(host, "controllers", None)
+        if callable(getter):
+            try:
+                controllers = list(getter() or [])
+            except Exception:
+                controllers = []
+            for controller in controllers:
+                if getattr(controller, "closed", False):
+                    continue
+                if self._controller_session_id(controller) == sid:
+                    return controller
+        return None
+
+    @staticmethod
+    def _open_card_detail(session):
+        entries = getattr(session, "entries", None)
+        if not isinstance(entries, list):
+            return ""
+        latest_plan = None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            card = entry.get("card") if isinstance(entry.get("card"), dict) else entry
+            if card.get("kind") == "plan" and card_waits_for_user(card):
+                latest_plan = str(card.get("id") or "")
+        for entry in reversed(entries):
+            if not isinstance(entry, dict):
+                continue
+            card = entry.get("card") if isinstance(entry.get("card"), dict) else entry
+            if not isinstance(card, dict) or not card_waits_for_user(card):
+                continue
+            if card.get("kind") == "plan" and latest_plan is not None \
+                    and str(card.get("id") or "") != latest_plan:
+                continue
+            return _card_waiting_detail(card.get("kind"))
+        return ""
+
+    def _session_status_entry(self, session):
+        """Return ``(label, waiting_detail, waiting)`` for one session's current state."""
+        sid = str(getattr(session, "id", "") or "")
+        is_current = self.current is not None and sid == str(self.current.id)
+        controller = self.controller if is_current else self._controller_for_status(sid)
+        snap = None
+        if controller is not None:
+            if is_current and self.controller is controller and isinstance(self._snapshot, dict):
+                snap = self._snapshot
+            else:
+                try:
+                    snap = controller.snapshot()
+                except Exception:
+                    snap = None
+                if not isinstance(snap, dict):
+                    snap = None
+        summary = self._summary_for(sid)
+        waiting = False
+        detail = ""
+        if is_current and getattr(self, "_confirming", False):
+            waiting = True
+            name = getattr(self, "_awaiting_name", "")
+            detail = f"正在等你确认：{name}" if name else "正在等你确认"
+        if not waiting and is_current:
+            cards = self._cards if isinstance(self._cards, dict) else {}
+            latest_plan = None
+            getter = getattr(self, "_latest_plan_id", None)
+            if callable(getter):
+                try:
+                    latest_plan = getter()
+                except Exception:
+                    latest_plan = None
+            for cid, card in cards.items():
+                if not isinstance(card, dict) or not card_waits_for_user(card):
+                    continue
+                if card.get("kind") == "plan" and latest_plan is not None and cid != latest_plan:
+                    continue
+                waiting = True
+                detail = _card_waiting_detail(card.get("kind"))
+                break
+        pending_ids = set()
+        if snap is not None:
+            pending_ids.update(str(cid) for cid in snapshot_pending_cards(snap)
+                               if cid is not None)
+        if summary is not None and not is_current:
+            for cid in summary.get("pending_cards") or []:
+                if cid is not None:
+                    pending_ids.add(str(cid))
+        if self._pending_confirms.get(sid):
+            waiting = True
+            if not detail:
+                detail = "正在等你确认"
+        if not waiting and pending_ids:
+            waiting = True
+            detail = self._open_card_detail(session) or "正在等你确认"
+        kind = task_state_kind((snap or {}).get("state"))
+        if not waiting and kind in ("waiting_answer", "waiting_approval", "waiting_plan"):
+            waiting = True
+            detail = {"waiting_answer": "正在等你回答",
+                      "waiting_approval": "正在等你确认",
+                      "waiting_plan": "正在等你确认计划"}[kind]
+        if waiting:
+            return _SESSION_STATUS_WAITING, detail or "正在等你确认", True
+        if controller is not None and snap is not None:
+            if kind == "paused":
+                return _SESSION_STATUS_PAUSED, "", False
+            if kind in ("preparing", "running", "waiting_background") or snap.get("running"):
+                return _SESSION_STATUS_RUNNING, "", False
+            if kind == "done":
+                return _SESSION_STATUS_DONE, "", False
+            if kind == "stopped":
+                if summary is not None and summary.get("unread"):
+                    return _SESSION_STATUS_DONE, "", False
+                return _SESSION_STATUS_IDLE, "", False
+        return _SESSION_STATUS_IDLE, "", False
+
+    def waiting_sessions(self):
+        """Every session currently waiting for the user, in list order (read-only)."""
+        if not self._built:
+            return []
+        ordered = list(self._all)
+        if self.current is not None and self.current.id not in {s.id for s in ordered}:
+            ordered = [self.current] + ordered
+        seen = set()
+        result = []
+        for session in ordered:
+            sid = str(getattr(session, "id", "") or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            label, detail, waiting = self._session_status_entry(session)
+            if waiting:
+                result.append({"session_id": sid, "title": getattr(session, "title", ""),
+                               "detail": detail, "status": label})
+        host = self.session_host
+        if host is not None:
+            try:
+                controllers = list(getattr(host, "controllers", lambda: [])() or [])
+            except Exception:
+                controllers = []
+            for controller in controllers:
+                sid = str(self._controller_session_id(controller) or "")
+                if not sid or sid in seen:
+                    continue
+                live = getattr(controller, "session", None)
+                if live is None:
+                    continue
+                seen.add(sid)
+                label, detail, waiting = self._session_status_entry(live)
+                if waiting:
+                    result.append({"session_id": sid,
+                                   "title": getattr(live, "title", ""),
+                                   "detail": detail, "status": label})
+        return result
+
+    def running_sessions(self):
+        """Sessions whose live controller is currently running a task (read-only)."""
+        if not self._built:
+            return []
+        ordered = list(self._all)
+        if self.current is not None and self.current.id not in {s.id for s in ordered}:
+            ordered = [self.current] + ordered
+        result = []
+        seen = set()
+        for session in ordered:
+            sid = str(getattr(session, "id", "") or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            label, _detail, waiting = self._session_status_entry(session)
+            if label == _SESSION_STATUS_RUNNING and not waiting:
+                result.append({"session_id": sid, "title": getattr(session, "title", "")})
+        return result
+
+    def unread_sessions(self):
+        """Background sessions that finished with an unread result (read-only)."""
+        if not self._built:
+            return []
+        ordered = list(self._all)
+        if self.current is not None and self.current.id not in {s.id for s in ordered}:
+            ordered = [self.current] + ordered
+        result = []
+        seen = set()
+        for session in ordered:
+            sid = str(getattr(session, "id", "") or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            summary = self._summary_for(sid)
+            if not isinstance(summary, dict) or not summary.get("unread"):
+                continue
+            label, _detail, waiting = self._session_status_entry(session)
+            if label == _SESSION_STATUS_DONE and not waiting:
+                result.append({"session_id": sid, "title": getattr(session, "title", "")})
+        return result
+
+    def focus_session(self, session_id):
+        """Switch the conversation view to one session (never changes the main window view)."""
+        if not session_id:
+            return False
+        sid = str(session_id)
+        if self.current is not None and str(self.current.id) == sid:
+            self._reveal_pending()
+            return True
+        session = next((s for s in self._all if str(s.id) == sid), None)
+        if session is None and self.session_host is not None:
+            controller = self._controller_for_status(sid)
+            live = getattr(controller, "session", None) if controller is not None else None
+            if live is not None:
+                session = live
+        if session is None:
+            try:
+                session = self.config.sessions.load(sid)
+            except (OSError, ValueError):
+                session = None
+        if session is None:
+            return False
+        self._activate_session(session)
+        self._reveal_pending()
+        return True
+
+    def _observe_background_event(self, session_id, event):
+        """A hidden session's event only updates its unread/status summary."""
+        key = str(session_id)
+        summary = self._summary_for_update(key)
+        summary["unread"] = True
+        summary["updated"] = time.time()
+        kind = str(event.get("type") or "")
+        if kind:
+            summary["last_type"] = kind
+        if kind == "state":
+            snapshot = event.get("snapshot")
+            if isinstance(snapshot, dict):
+                summary["state"] = snapshot.get("state")
+                summary["running"] = bool(snapshot.get("running"))
+                summary["pending_cards"] = list(snapshot.get("pending_cards") or [])
+                title = snapshot.get("title")
+                if isinstance(title, str):
+                    summary["title"] = title
+                    for session in self._all:
+                        if str(getattr(session, "id", "")) == key and title:
+                            session.title = title
+        elif kind == "card":
+            card = event.get("card")
+            if isinstance(card, dict):
+                cid = str(card.get("id") or "")
+                pending = list(summary.get("pending_cards") or [])
+                if cid and card_waits_for_user(card):
+                    if cid not in pending:
+                        pending.append(cid)
+                elif cid:
+                    pending = [item for item in pending if str(item) != cid]
+                summary["pending_cards"] = pending
+        elif kind == "entry":
+            entry = event.get("entry")
+            if isinstance(entry, dict):
+                cid = str(entry.get("id") or "")
+                if cid and entry.get("kind") in CARD_ENTRY_KINDS:
+                    pending = list(summary.get("pending_cards") or [])
+                    card = self._card_from_entry(entry)
+                    if card is not None and card_waits_for_user(card):
+                        if cid not in pending:
+                            pending.append(cid)
+                    else:
+                        pending = [item for item in pending if str(item) != cid]
+                    summary["pending_cards"] = pending
+        self._refresh_session_statuses()
+        self._emit_activity()
+
+    def session_summary(self, session_id):
+        if not session_id:
+            return None
+        key = str(session_id)
+        summary = self._session_summaries.get(key)
+        if summary is None and self.session_host is not None:
+            summary = self.session_host.session_summary(key)
+        return dict(summary) if isinstance(summary, dict) else None
+
+    def _draft_changed(self):
+        if self._restoring_draft or self.session_host is None or self.current is None:
+            return
+        try:
+            self.session_host.set_draft(self.current.id, self.prompt.toPlainText())
+        except Exception:
+            pass
+
+    def _restore_draft(self, session_id):
+        if self.session_host is None or not session_id:
+            return
+        text = self.session_host.draft_for(session_id) or ""
+        self._restoring_draft = True
+        try:
+            if self.prompt.toPlainText() != text:
+                self.prompt.setPlainText(text)
+        finally:
+            self._restoring_draft = False
+
     def _handle_notice_event(self, event):
         text = str(event.get("text") or "")
         if not text:
             return
+        detail = event.get("detail")
+        if not isinstance(detail, str) or not detail.strip():
+            detail = None
+        result_page_id = event.get("result_page_id")
+        if not isinstance(result_page_id, str) or not result_page_id.strip():
+            result_page_id = None
+        result_title = event.get("result_title")
+        if not isinstance(result_title, str) or not result_title.strip():
+            result_title = None
         last = self.current.entries[-1] if self.current and self.current.entries else None
-        if last and last.get("kind") == "notice" and last.get("text") == text:
+        if last and last.get("kind") == "notice" and last.get("text") == text \
+                and last.get("detail") == detail and last.get("result_page_id") == result_page_id:
             return
         entry = {"kind": "notice", "text": text, "time": time.time(), "turn": self._turn_index}
+        if detail is not None:
+            entry["detail"] = detail
+        if result_page_id is not None:
+            entry["result_page_id"] = result_page_id[:128]
+            if result_title is not None:
+                entry["result_title"] = result_title[:300]
         code = event.get("code")
         if code is not None:
             entry["code"] = str(code)[:64]
@@ -578,7 +1297,7 @@ class AgentDialog(QDialog):
         layout.setSpacing(8)
         head = QHBoxLayout()
         head.addStretch(1)
-        self.tools_toggle = _button("工具调用", self._toggle_tools, "quiet")
+        self.tools_toggle = _button("操作记录", self._toggle_tools, "quiet")
         self.gear = _icon_button("ic_fluent_settings_regular", "Agent 设置", self._open_settings)
         head.addWidget(self.tools_toggle)
         head.addWidget(self.gear)
@@ -675,6 +1394,13 @@ class AgentDialog(QDialog):
         self.source_bubble.setStyleSheet(_bubble_qss())
         self.source_bubble.setToolTip("选择 Agent 可以访问的数据源")
         self.source_bubble.clicked.connect(self._open_source_menu)
+        self.target_bubble = QPushButton("处理对象 · 未选择")
+        self.target_bubble.setObjectName("targetBubble")
+        self.target_bubble.setAccessibleName("处理对象")
+        self.target_bubble.setCursor(Qt.PointingHandCursor)
+        self.target_bubble.setStyleSheet(_bubble_qss())
+        self.target_bubble.setToolTip("选择这次任务处理哪张图")
+        self.target_bubble.clicked.connect(self._open_target_menu)
         self.project_chip = QFrame()
         self.project_chip.setObjectName("projectChip")
         self.project_chip.setStyleSheet(
@@ -705,6 +1431,7 @@ class AgentDialog(QDialog):
         # 数据源紧贴在工作模式右侧；绑定的作品标签跟在数据源之后。
         top.addWidget(self.work_bubble)
         top.addWidget(self.source_bubble)
+        top.addWidget(self.target_bubble)
         top.addWidget(self.project_chip)
         top.addStretch(1)
         layout.addLayout(top)
@@ -822,13 +1549,13 @@ class AgentDialog(QDialog):
         layout.setContentsMargins(10, 8, 10, 10)
         layout.setSpacing(8)
         head = QHBoxLayout()
-        title = QLabel("工具调用历史")
+        title = QLabel("操作记录")
         title.setStyleSheet(theme.card_title_qss())
         head.addWidget(title)
         head.addStretch(1)
         head.addWidget(_button("收起", self._toggle_tools, "quiet"))
         layout.addLayout(head)
-        self.tool_empty = _note("本次会话还没有工具调用。")
+        self.tool_empty = _note("本次会话还没有操作记录。")
         layout.addWidget(self.tool_empty)
         self.tool_list = QWidget()
         self.tool_layout = QVBoxLayout(self.tool_list)
@@ -852,7 +1579,7 @@ class AgentDialog(QDialog):
 
     def _sync_tool_button(self):
         count = sum(1 for entry in self.current.entries if entry["kind"] == "tool") if self.current else 0
-        self.tools_toggle.setText(f"工具调用 ({count})" if count else "工具调用")
+        self.tools_toggle.setText(f"操作记录 ({count})" if count else "操作记录")
         self.tool_empty.setVisible(not count)
 
     # ------------------------------------------------------------------ snapshot
@@ -915,6 +1642,7 @@ class AgentDialog(QDialog):
             count = len(sources)
         self.source_bubble.setText(f"数据源 · {count} ▾")
         self._sync_source_tooltip()
+        self._sync_target(snap)
         self._sync_policy_warning(policy, work_mode)
         self._sync_controls(snap)
         self._sync_chips(snap)
@@ -943,6 +1671,7 @@ class AgentDialog(QDialog):
                 text = "回复已完成，点开查看"
             self._mark_unread(text)
         self._update_pending_widget()
+        self._refresh_session_statuses()
         self._emit_activity()
 
     def _sync_policy_warning(self, policy, work_mode):
@@ -959,8 +1688,7 @@ class AgentDialog(QDialog):
         self.pause_button.setText("继续" if paused else "暂停")
         self.pause_button.setToolTip("继续任务" if paused else "暂停任务")
         self.pause_button.setEnabled(active or paused)
-        for widget in (self.sessions, self.fresh, self.search):
-            widget.setEnabled(not active)
+        # 会话列表、新建与搜索始终可用：切换/新建只换对话，不打断任何正在运行的任务。
         if active and not paused:
             self.busy.setText("正在后台计算…" if kind == "waiting_background" else "正在思考…")
             self.busy.show()
@@ -1362,6 +2090,83 @@ class AgentDialog(QDialog):
         self._source_menu().exec_(self.source_bubble.mapToGlobal(
             QPoint(0, self.source_bubble.height())))
 
+    def _target_text(self, target):
+        target = target if isinstance(target, dict) else {}
+        alias = str(target.get("sample_alias") or "").strip()
+        title = str(target.get("page_title") or "").strip()
+        if alias and title:
+            return alias + " / " + title
+        return title or alias or "未命名页面"
+
+    def _sync_target(self, snap=None):
+        if not self._built:
+            return
+        snap = snap if isinstance(snap, dict) else self._snapshot
+        target = snap.get("target") if isinstance(snap.get("target"), dict) else {}
+        status = str(target.get("status") or "none")
+        if status == "ok":
+            label = self._target_text(target)
+            self.target_bubble.setText("处理对象 · " + label + " ▾")
+            self.target_bubble.setToolTip("这次任务处理：" + label + "（点击更换）")
+        elif status == "unconfirmed":
+            original = self._target_text(target)
+            self.target_bubble.setText("处理对象 · 需重新确认（原：" + original + "）")
+            self.target_bubble.setToolTip("原来的处理对象已不可用，请重新确认或换一张图")
+        else:
+            self.target_bubble.setText("处理对象 · 未选择")
+            self.target_bubble.setToolTip("选择这次任务处理哪张图")
+
+    def _target_menu(self):
+        menu = QMenu(self)
+        current = menu.addAction("使用当前显示的图")
+        current.setData("current")
+        current.triggered.connect(lambda _checked=False: self._use_current_target())
+        menu.addSeparator()
+        target = self._snapshot.get("target") if isinstance(self._snapshot.get("target"), dict) else {}
+        status = str(target.get("status") or "none")
+        groups = self._snapshot.get("target_pages") if isinstance(self._snapshot.get("target_pages"), list) else []
+        added = False
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            pages = group.get("pages") if isinstance(group.get("pages"), list) else []
+            if not pages:
+                continue
+            sid = str(group.get("source_id") or "")
+            alias = str(group.get("alias") or "").strip() or "未命名数据源"
+            menu.addSection(alias)
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                pid = str(page.get("page_id") or "")
+                if not pid:
+                    continue
+                title = str(page.get("title") or "").strip() or "未命名页面"
+                action = menu.addAction(title)
+                action.setCheckable(True)
+                action.setChecked(status == "ok" and sid == str(target.get("source_id") or "")
+                                  and pid == str(target.get("page_id") or ""))
+                action.setData(("page", sid, pid))
+                action.triggered.connect(lambda _checked=False, s=sid, p=pid: self._choose_target(s, p))
+                added = True
+        if not added:
+            empty = menu.addAction("还没有允许使用的数据源，请先在「数据源」里允许")
+            empty.setEnabled(False)
+        menu.addSeparator()
+        refresh = menu.addAction("刷新列表", self.refresh_sources)
+        refresh.setData("refresh")
+        return menu
+
+    def _open_target_menu(self):
+        self._target_menu().exec_(self.target_bubble.mapToGlobal(
+            QPoint(0, self.target_bubble.height())))
+
+    def _choose_target(self, source_id, page_id):
+        return self._cmd("set_target", source_id, page_id)
+
+    def _use_current_target(self):
+        return self._cmd("set_target_current")
+
     def _skill_menu(self):
         menu = QMenu(self)
         builtin = self._snapshot.get("builtin")
@@ -1397,7 +2202,11 @@ class AgentDialog(QDialog):
             return
         level = self.mode.currentData()
         if level and level != self._snapshot.get("policy"):
-            self._cmd("set_policy", level)
+            if self.session_host is not None and not self.session_host.closed:
+                self.session_host.set_policy(level)
+                self._read_snapshot()
+            else:
+                self._cmd("set_policy", level)
 
     # ------------------------------------------------------------------ slash
 
@@ -1637,6 +2446,15 @@ class AgentDialog(QDialog):
     def _card_dispatch(self, command, *args, **kwargs):
         if command == "locate_artifact":
             return self._locate_artifact(*args, **kwargs)
+        if args and isinstance(args[0], str) and self._is_pending_confirm(args[0]) is not None:
+            if command == "approve":
+                return self._resolve_pending_confirm(args[0], True)
+            if command in ("decline", "cancel_card"):
+                return self._resolve_pending_confirm(args[0], False)
+            return False
+        if self.session_host is not None and args and isinstance(args[0], str):
+            if not self._card_live_for_display(None, args[0]):
+                return False
         result = self._cmd(command, *args, **kwargs)
         if command == "skill_action":
             self.skills_changed.emit()
@@ -1695,6 +2513,39 @@ class AgentDialog(QDialog):
                 target["turn"] = turn
         return target
 
+    def _card_live_for_display(self, card, card_id=None):
+        """Whether a card may be acted on for the displayed session.
+
+        Cards restored from disk (no matching live task/batch in this controller run)
+        are shown for reference only; legacy injected controllers keep their old rules.
+        """
+        ident = str(card_id or (card.get("id") if isinstance(card, dict) else "") or "")
+        if ident and self.current is not None:
+            if ident in (self._pending_confirms.get(str(self.current.id)) or {}):
+                return True
+        if self.session_host is None or self.controller is None:
+            return True
+        checker = getattr(self.controller, "is_card_live", None)
+        if not callable(checker):
+            return True
+        if not ident:
+            return False
+        try:
+            return bool(checker(ident))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _disable_card_widget(widget):
+        if widget is None:
+            return
+        try:
+            for button in widget.findChildren(QAbstractButton):
+                button.setEnabled(False)
+                button.setToolTip("历史卡片，已不可操作")
+        except RuntimeError:
+            pass
+
     def _apply_card(self, card, entry=None):
         if not isinstance(card, dict) or not card.get("kind"):
             return None
@@ -1710,11 +2561,14 @@ class AgentDialog(QDialog):
             widget.update_card(card)
             self._entry_widgets[id(target)] = widget
         else:
-            active = True
+            live = self._card_live_for_display(card, cid)
+            active = live
             if card.get("kind") == "plan":
-                active = (cid == self._latest_plan_id())
+                active = live and (cid == self._latest_plan_id())
             widget = make_card(card, self._card_dispatch, active=active)
             if widget is not None:
+                if not live:
+                    self._disable_card_widget(widget)
                 self._add(widget)
                 self._card_widgets[cid] = widget
                 self._entry_widgets[id(target)] = widget
@@ -1722,6 +2576,7 @@ class AgentDialog(QDialog):
             self._refresh_plan_activity()
         self._update_pending_widget()
         self._sync_recent_panel()
+        self._refresh_session_statuses()
         self._emit_activity()
         return target
 
@@ -1733,7 +2588,7 @@ class AgentDialog(QDialog):
             card = getattr(widget, "card", None)
             if not isinstance(card, dict) or card.get("kind") != "plan":
                 continue
-            active = (cid == latest)
+            active = (cid == latest) and self._card_live_for_display(card, cid)
             if getattr(widget, "active", None) != active:
                 widget.active = active
                 widget.update_card(card)
@@ -1873,14 +2728,71 @@ class AgentDialog(QDialog):
         if kind == "approval":
             return _line(f"已{'允许' if entry.get('approved') else '拒绝'} {entry.get('name', '')}")
         if kind == "notice":
-            return _line(entry.get("text", ""))
+            text = entry.get("text", "")
+            detail = entry.get("detail")
+            result_page_id = entry.get("result_page_id")
+            result_title = entry.get("result_title")
+            has_detail = isinstance(detail, str) and bool(detail.strip())
+            has_result = isinstance(result_page_id, str) and bool(result_page_id.strip())
+            if has_detail or has_result:
+                wrap = QWidget()
+                layout = QVBoxLayout(wrap)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(2)
+                layout.addWidget(_line(text))
+                if has_result:
+                    button = QPushButton("查看结果")
+                    button.setObjectName("resultButton")
+                    button.setCursor(Qt.PointingHandCursor)
+                    if isinstance(result_title, str) and result_title.strip():
+                        button.setToolTip("打开结果页：" + result_title.strip())
+                    button.clicked.connect(
+                        lambda _checked=False, pid=result_page_id.strip(): self._open_result(pid))
+                    row = QHBoxLayout()
+                    row.setContentsMargins(0, 0, 0, 0)
+                    row.addWidget(button)
+                    row.addStretch(1)
+                    layout.addLayout(row)
+                if has_detail:
+                    layout.addWidget(_Fold("记录", _mono(detail)))
+                return wrap
+            return _line(text)
         return _line(entry.get("text", ""))
+
+    def _open_result(self, page_id):
+        method = getattr(self.controller, "open_result", None)
+        if callable(method):
+            return self._cmd("open_result", page_id)
+        hook = getattr(self.host, "locate_artifact", None)
+        if callable(hook):
+            try:
+                return hook({"kind": "page", "ref": page_id})
+            except TypeError:
+                pass
+        self._notice("暂时无法打开结果页。")
+        return False
 
     # ------------------------------------------------------------------ sessions
 
     @staticmethod
     def _blank():
         return Session()
+
+    @staticmethod
+    def _adopt_live_session(session, live):
+        """Refresh the dialog's session object in place from its controller's session."""
+        if session is None or live is None or session is live:
+            return session
+        if getattr(live, "id", None) != getattr(session, "id", None):
+            return session
+        for name in ("title", "updated", "tokens", "context_tokens", "work_mode",
+                     "project_id", "task", "target", "messages", "turns", "prompts"):
+            try:
+                setattr(session, name, getattr(live, name))
+            except Exception:
+                pass
+        session.entries = live.entries
+        return session
 
     @staticmethod
     def _entry_equivalent(first, second):
@@ -1915,21 +2827,55 @@ class AgentDialog(QDialog):
             self.current.entries.append(entry)
 
     def _activate_session(self, session, *, render_list=True):
+        previous = self.current
+        if (self.session_host is not None and previous is not None
+                and session is not previous and not self._restoring_draft):
+            try:
+                self.session_host.set_draft(previous.id, self.prompt.toPlainText())
+            except Exception:
+                pass
         self.current = session
         self._deferred_events = []
         self._selecting_session = True
-        hook = getattr(self.controller, "select_session", None)
         try:
-            if callable(hook):
-                try:
-                    hook(session.id if session is not None else None)
-                except TypeError:
-                    hook(session)
+            if self.session_host is not None and not self.session_host.closed:
+                target_id = session.id if session is not None else None
+                controller = self.session_host.controller_for(target_id)
+                if controller is not None:
+                    self.controller = controller
+                    hook_sid = target_id or self._controller_session_id(controller)
+                    self._install_confirm_hook(controller, hook_sid)
+                    live_session = getattr(controller, "session", None)
+                    if live_session is not None and getattr(live_session, "id", None) == target_id:
+                        if session is None or getattr(session, "id", None) != target_id:
+                            self.current = live_session
+                            session = live_session
+                        else:
+                            self._adopt_live_session(session, live_session)
+            else:
+                hook = getattr(self.controller, "select_session", None)
+                if callable(hook):
+                    try:
+                        hook(session.id if session is not None else None)
+                    except TypeError:
+                        hook(session)
+                self._install_confirm_hook(self.controller,
+                                           session.id if session is not None else None)
         finally:
             self._selecting_session = False
         pending = self._deferred_events
         self._deferred_events = []
         remaining = list(session.entries) if session is not None else []
+        target_sid = self.current.id if self.current is not None else None
+        if self.session_host is not None and target_sid is not None:
+            kept = []
+            for event in pending:
+                event_sid = event.get("session_id")
+                if event_sid and str(event_sid) != str(target_sid):
+                    self._observe_background_event(str(event_sid), event)
+                else:
+                    kept.append(event)
+            pending = kept
         for event in pending:
             kind = event.get("type")
             if kind == "entry":
@@ -1943,8 +2889,16 @@ class AgentDialog(QDialog):
         self._read_snapshot()
         if render_list:
             self._refresh_sessions_from_state()
+        if self.session_host is not None and self.current is not None:
+            self.session_host.set_viewed_session(self.current.id)
+            self._session_summaries.pop(self.current.id, None)
+            self._restore_draft(self.current.id)
         self._render_current()
         for event in pending:
+            if self.session_host is not None and target_sid is not None:
+                event_sid = event.get("session_id")
+                if event_sid and str(event_sid) != str(target_sid):
+                    continue
             kind = event.get("type")
             if kind == "state":
                 snapshot = event.get("snapshot")
@@ -1961,6 +2915,9 @@ class AgentDialog(QDialog):
         match = next((s for s in self._all if self.current is not None and s.id == self.current.id), None)
         if match is not None:
             self.current = match
+        elif self.current is None and self._initial_blank is not None:
+            self.current = self._initial_blank
+            self._initial_blank = None
         elif self.current is not None and self.current.entries:
             pass
         else:
@@ -1997,10 +2954,31 @@ class AgentDialog(QDialog):
         }
         return labels.get(kind, state)
 
+    def _refresh_session_statuses(self):
+        """Update row status badges in place so streaming events never reset the list scroll."""
+        if self.current is None or not self._built:
+            return
+        changed = False
+        for row in range(self.sessions.count()):
+            item = self.sessions.item(row)
+            sid = item.data(Qt.UserRole)
+            session = next((s for s in self._all if s.id == sid), None)
+            if session is None and str(self.current.id) == str(sid):
+                session = self.current
+            if session is None:
+                continue
+            status, _detail, _waiting = self._session_status_entry(session)
+            if item.data(_SESSION_STATUS_ROLE) != status:
+                item.setData(_SESSION_STATUS_ROLE, status)
+                changed = True
+        if changed:
+            self.sessions.viewport().update()
+
     def _render_sessions(self):
         if self.current is None or not self._built:
             return
         needle = self.search.text().strip().lower()
+        scroll = self.sessions.verticalScrollBar().value()
         self.sessions.blockSignals(True)
         self.sessions.clear()
         # Keep the stored order (most recently updated first): switching sessions only moves
@@ -2016,8 +2994,10 @@ class AgentDialog(QDialog):
             item = QListWidgetItem(f"● {session.title}（未完成）" if unfinished else session.title)
             item.setSizeHint(QSize(self.sessions.viewport().width(), 32))
             item.setData(Qt.UserRole, session.id)
+            status, _wait_detail, _waiting = self._session_status_entry(session)
+            item.setData(_SESSION_STATUS_ROLE, status)
             tooltip = (time.strftime("%Y-%m-%d %H:%M", time.localtime(session.updated))
-                       + f" · {format_tokens(session.tokens)} tokens")
+                       + f" · 用量 {format_tokens(session.tokens)} · 状态：{status}")
             if unfinished:
                 detail = self._session_task_detail(session)
                 marker = "未完成任务" + (f" · 当前状态：{detail}" if detail else "")
@@ -2027,9 +3007,12 @@ class AgentDialog(QDialog):
             if session.id == self.current.id:
                 self.sessions.setCurrentItem(item)
         self.sessions.blockSignals(False)
+        if scroll > 0:
+            self.sessions.verticalScrollBar().setValue(
+                min(scroll, self.sessions.verticalScrollBar().maximum()))
 
     def _session_selected(self, current, _previous):
-        if current is None or self._task_active():
+        if current is None:
             return
         session_id = current.data(Qt.UserRole)
         if self.current is not None and session_id == self.current.id:
@@ -2049,7 +3032,7 @@ class AgentDialog(QDialog):
                 return
 
     def _new_session(self):
-        if self._task_active() or (self.current is not None and not self.current.entries):
+        if self.current is not None and not self.current.entries:
             return
         self.search.clear()
         self._activate_session(self._blank())
@@ -2065,7 +3048,7 @@ class AgentDialog(QDialog):
     def _session_menu(self, pos):
         """Right-click acts on the row under the pointer; the conversation on screen stays as it is."""
         item = self.sessions.itemAt(pos)
-        if item is None or self._task_active():
+        if item is None:
             return
         session = self._session_at(item)
         if session is None:
@@ -2089,6 +3072,13 @@ class AgentDialog(QDialog):
     def _delete_session(self, session):
         if not self._confirm(f"删除会话「{session.title}」？此操作无法撤销。"):
             return
+        if self.session_host is not None:
+            try:
+                self.session_host.close_session(session.id)
+            except Exception:
+                pass
+        self._pending_confirms.pop(str(session.id), None)
+        self._session_summaries.pop(str(session.id), None)
         self.config.sessions.delete(session.id)
         self._all = [s for s in self._all if s.id != session.id]
         if self.current is not None and self.current.id == session.id:
@@ -2125,9 +3115,13 @@ class AgentDialog(QDialog):
         return widget
 
     def _tool_line(self, entry):
-        button = QPushButton(f"{entry['name']}  ·  {entry['summary']}")
+        name = str(entry.get("name") or "")
+        result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+        failed = result.get("ok") is False
+        summary = _failure_summary(result) if failed else str(entry.get("summary") or "")
+        button = QPushButton(f"{_tool_label(name)}  ·  {summary}")
         button.setCursor(Qt.PointingHandCursor)
-        button.setToolTip("在右侧工具调用历史中查看参数与返回")
+        button.setToolTip("在右侧操作记录中查看参数与结果")
         button.setAutoDefault(False)
         button.setDefault(False)
         button.setStyleSheet(
@@ -2135,7 +3129,16 @@ class AgentDialog(QDialog):
             " font-size: 12px; padding: 2px 4px; text-align: left; }"
             f"QPushButton:hover {{ color: {theme.TEXT_1}; }}")
         button.clicked.connect(lambda: self._reveal_tool(entry))
-        return button
+        unknown = name not in _TOOL_LABELS
+        if not failed and not unknown:
+            return button
+        wrap = QWidget()
+        layout = QVBoxLayout(wrap)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        layout.addWidget(button)
+        layout.addWidget(_Fold("记录", _mono(_tool_record_text(entry))))
+        return wrap
 
     def _clear_feed(self):
         for index in reversed(range(self.feed_layout.indexOf(self.hint))):
@@ -2170,10 +3173,14 @@ class AgentDialog(QDialog):
                         continue
                     cid = str(card.get("id") or "")
                     payload = self._cards.get(cid, card) if cid else card
-                    active = (cid == latest_plan) if payload.get("kind") == "plan" else True
+                    live = self._card_live_for_display(payload, cid)
+                    active = live and ((cid == latest_plan)
+                                       if payload.get("kind") == "plan" else True)
                     widget = make_card(payload, self._card_dispatch, active=active)
                     if widget is None:
                         continue
+                    if not live:
+                        self._disable_card_widget(widget)
                     self._add(widget)
                     if cid:
                         self._card_widgets[cid] = widget
@@ -2267,9 +3274,8 @@ class AgentDialog(QDialog):
 
     @staticmethod
     def _summarize(name, data):
-        if not data["ok"]:
-            hint = data.get("next_action") or _HINTS.get(data["error_code"], data["error_code"])
-            return "× " + (data["field"] + " · " if data.get("field") else "") + hint
+        if not data.get("ok"):
+            return _failure_summary(data)
         if name == "get_workspace":
             return f"已读取 {len(data['sources'])} 个数据源"
         if name == "describe_page":
@@ -2329,6 +3335,11 @@ class AgentDialog(QDialog):
     def _config_changed(self):
         if not self._built:
             return
+        if self.session_host is not None:
+            try:
+                self.session_host.notify_config_changed()
+            except Exception:
+                pass
         scope = self._current_scope()
         if self._scope is not None and scope != self._scope:
             self._disconnect()
@@ -2449,7 +3460,7 @@ class AgentDialog(QDialog):
             text += (f" · 本会话 {format_tokens(tokens)} /"
                      f" {format_tokens(self.config.session_tokens)}")
         elif tokens:
-            text += f" · 本会话累计 {format_tokens(tokens)} tokens"
+            text += f" · 本会话累计 {format_tokens(tokens)}"
         self.usage.setToolTip(text)
         self._emit_activity()
 
@@ -2516,6 +3527,7 @@ class AgentDialog(QDialog):
     def refresh_sources(self):
         self._read_snapshot()
         self._sync_source_tooltip()
+        self._sync_target()
 
     def _sync_source_tooltip(self):
         if not self._built:
@@ -2556,7 +3568,7 @@ class AgentDialog(QDialog):
     def _confirm(self, text, *, preview=None):
         if self._surface != "window":
             # 窗口收起时确认框会挂在一个隐藏的父窗口上：先回到窗口再问，用户看得见是谁在问。
-            self.expand()
+            self.expand(locate=False)
         dialog = QMessageBox(self)
         dialog.setWindowTitle("BandScope Agent")
         dialog.setTextFormat(Qt.PlainText)
@@ -2623,6 +3635,14 @@ class AgentDialog(QDialog):
         return self._confirm(f"{title}\n{detail}")
 
     def _mcp_grant(self, client):
+        if self.session_host is not None and not self.session_host.closed:
+            sid = self.current.id if self.current is not None else None
+            try:
+                grant = self.session_host.pair_mcp(sid, client)
+            except Exception:
+                grant = None
+            if grant is not None:
+                return grant
         hook = getattr(self.controller, "pair_mcp", None) or getattr(self.controller, "mcp_grant", None)
         if callable(hook):
             return hook(client)
@@ -2737,10 +3757,19 @@ class AgentDialog(QDialog):
         self.pet.set_wanted(True)
         self._emit_activity()
 
-    def expand(self):
+    def expand(self, *, locate=True):
         """回到窗口：浮标单击、右键菜单、顶部栏按钮和收起期间的确认框都走这里。"""
+        target = None
+        if locate:
+            waiting = self.waiting_sessions()
+            if waiting:
+                current_id = str(self.current.id) if self.current is not None else ""
+                if not any(str(item.get("session_id")) == current_id for item in waiting):
+                    target = waiting[0].get("session_id")
         self._surface = "window"
         self.pet.set_wanted(False)
+        if target is not None:
+            self.focus_session(target)
         opener = getattr(self.host, "open_agent", None)
         if callable(opener):
             opener()
@@ -2806,7 +3835,14 @@ class AgentDialog(QDialog):
                 self._surface = "window"
                 self.pet.set_wanted(False)
             self._unread = False
+            if self.current is not None and self.session_host is not None:
+                try:
+                    self.session_host.set_viewed_session(self.current.id)
+                except Exception:
+                    pass
+                self._session_summaries.pop(str(self.current.id), None)
             self._sync_recent_panel()
+            self._refresh_session_statuses()
             self._emit_activity()
             if self._waiting_widget is not None:
                 QTimer.singleShot(0, self._reveal_pending)
@@ -2846,8 +3882,6 @@ class AgentDialog(QDialog):
 
     def _export_session(self, session):
         """Write one redacted record of the session the user picked; nothing is uploaded."""
-        if self._task_active():
-            return
         secrets = [provider.key for provider in self.config.providers] + list(self.config.temp_keys.values())
         if self.config.unsaved is not None:  # a provider whose save failed is in use for this session
             secrets.append(self.config.unsaved.key)
@@ -2864,13 +3898,62 @@ class AgentDialog(QDialog):
             self, "导出会话记录", str(Path(folder) / export.default_filename(session)), "ZIP 压缩包 (*.zip)")
         if not path:
             return
+        jobs = self._export_jobs_runner()
+        if jobs is None:
+            try:
+                export.write_bundle(path, bundle)
+            except OSError:
+                QMessageBox.warning(self, "BandScope Agent", "导出失败：无法写入所选位置。")
+                return
+            self.config.set_export_directory(str(Path(path).parent))
+            self._export_done(path)
+            return
         try:
-            export.write_bundle(path, bundle)
-        except OSError:
+            handle = jobs.submit(
+                lambda token, progress: export.write_bundle(path, bundle),
+                kind="session-export", timeout=None)
+        except Exception:
             QMessageBox.warning(self, "BandScope Agent", "导出失败：无法写入所选位置。")
             return
-        self.config.set_export_directory(str(Path(path).parent))
-        self._export_done(path)
+        self._export_jobs.append((handle, str(path)))
+
+    def _export_jobs_runner(self):
+        host = self.session_host
+        jobs = getattr(host, "jobs", None) if host is not None else None
+        if jobs is not None:
+            return jobs
+        runner = getattr(self, "_export_runner", None)
+        if runner is None:
+            try:
+                from bandscope.app.agent_jobs import JobRunner
+                runner = JobRunner()
+            except Exception:
+                runner = None
+            self._export_runner = runner
+        return runner
+
+    def _poll_export_jobs(self):
+        pending_jobs = getattr(self, "_export_jobs", None)
+        if not pending_jobs:
+            return
+        runner = self._export_jobs_runner()
+        if runner is not None:
+            try:
+                runner.drain()
+            except Exception:
+                pass
+        pending = []
+        for handle, path in pending_jobs:
+            if not handle.done():
+                pending.append((handle, path))
+                continue
+            state = str(getattr(handle, "state", ""))
+            if state == "succeeded":
+                self.config.set_export_directory(str(Path(path).parent))
+                self._export_done(path)
+            elif state == "failed":
+                QMessageBox.warning(self, "BandScope Agent", "导出失败：无法写入所选位置。")
+        self._export_jobs = pending
 
     def _export_done(self, path):
         box = QMessageBox(self)
@@ -2888,13 +3971,32 @@ class AgentDialog(QDialog):
             return
         self._closed = True
         self.timer.stop()
-        close = getattr(self.controller, "close", None)
-        if callable(close):
+        self._export_jobs = []
+        runner = getattr(self, "_export_runner", None)
+        if runner is not None:
             try:
-                close()
+                runner.close()
             except Exception:
                 pass
-        self._disconnect()
+        host = self.session_host
+        host_bridge = getattr(host, "bridge", None) if host is not None else None
+        if host is not None:
+            try:
+                host.close()
+            except Exception:
+                pass
+        else:
+            close = getattr(self.controller, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        if self.bridge is not None and self.bridge is not host_bridge:
+            self._disconnect()
+        else:
+            self._external_config = ""
+            self._external_status("未启用")
         self.config.clear_temp_keys()
         # 关闭是真正的收尾：浮标与顶部栏标记都收起，隐藏与未读清零，下次折叠时浮标重新出现。
         self._surface = "window"
@@ -2902,6 +4004,8 @@ class AgentDialog(QDialog):
         self._unread_text = ""
         self._confirming = False
         self._awaiting_name = ""
+        self._pending_confirms = {}
+        self._confirm_hooks = {}
         self.pet.set_wanted(False)
         self._emit_activity()
         super().done(code)

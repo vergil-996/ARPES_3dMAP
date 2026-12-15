@@ -3,7 +3,7 @@
 
 query_plugin_api 工具通过本模块检索插件作者需要的公开接口说明和短范例。
 内容必须随应用一起打包，因此全部写在本文件里，不读取仓库文档或磁盘文件。
-这里描述的是宿主公开协议（API 1 / 2 / 3 / 5 与正在加入的 API 6），不涉及
+这里描述的是宿主公开协议（API 1 / 2 / 3 / 5 / 6 / 7），不涉及
 主窗口私有实现。
 """
 from __future__ import annotations
@@ -83,7 +83,8 @@ SECTIONS: Tuple[APISection, ...] = (
 plugin.json 必填字段：id、name、version、api_version、requires_app、entry_point、
 capabilities。entry_point 形如 "entry:Plugin"，模块名只能含小写字母、数字、下划线和点。
 插件代码从 bandscope.extensions.api 导入公开协议；API 6 的动作与数值任务还常用
-bandscope.extensions.api.PluginAction / ActionParameter 以及结果数据类。
+bandscope.extensions.api.PluginAction / ActionParameter 以及结果数据类；API 7 的轴向
+切片使用 PluginHostV7.create_axis_slices。
 
 插件被加载后会以当前用户权限在 BandScope 进程内执行；宿主只加载经过用户确认信任的源码。
 界面使用普通 QWidget，由宿主挂载、显隐与释放。
@@ -123,7 +124,7 @@ class Plugin(BasePlugin):
     ),
     _section(
         "manifest",
-        "清单字段、版本与能力（API 1/2/3/5/6）",
+        "清单字段、版本与能力（API 1/2/3/5/6/7）",
         (
             "manifest", "plugin.json", "api_version", "requires_app", "capabilities",
             "version", "id", "entry_point", "清单", "版本", "能力", "兼容",
@@ -135,9 +136,10 @@ plugin.json 字段：
 - name：展示名称；description / author 可选。
 - version：PEP 440 可排序版本（如 1.0.0）。同一 id/version 的内容不可改变；已安装或已导出
   过的同一版本内容变化时，下一次安装或导出前会自动提升补丁版本。
-- api_version：整数，必须落在宿主支持集合内。当前宿主支持 {1, 2, 3, 5, 6}
+- api_version：整数，必须落在宿主支持集合内。当前宿主支持 {1, 2, 3, 5, 6, 7}
   （API 4 已移出，声明 4 会被拒绝）。API 6 是可调用动作与数值任务接口，由 PluginHostV6
-  提供；插件只在宿主支持集合包含其声明的版本时才能加载。选择能满足需求的最低版本即可。
+  提供；API 7 增加宿主执行的轴向切片操作，由 PluginHostV7 提供。插件只在宿主支持集合
+  包含其声明的版本时才能加载。选择能满足需求的最低版本即可。
 - requires_app：主程序版本。裸版本（如 1.26.0）按精确匹配；含运算符时按 PEP 440 范围
   解析（如 >=1.26.0,<2.0.0）。当前主程序版本不在范围内或无法解析时拒绝加载。
 - entry_point：模块:对象，对象必须是 Plugin 子类或可调用的工厂。
@@ -146,7 +148,8 @@ plugin.json 字段：
 能力：opacity_multiplier（API 1 不透明度倍率）；
 data_snapshot_2d / analysis_task / result_curve_1d（API 2 分析任务，三项必须同时声明）；
 integration_action / derived_result / plugin_settings（API 3 派生结果，三项必须同时声明）；
-volume_intro_overlay / volume_transition_overlay / volume_migration_overlay（API 5 叠加层）。
+volume_intro_overlay / volume_transition_overlay / volume_migration_overlay（API 5 叠加层）；
+host_axis_slices（API 7 宿主轴向切片，需同时声明 api_version 7 才可使用 create_axis_slices）。
 兼容判定顺序固定为接口版本 → 主程序版本 → 能力，第一项失败即给出原因。
 """,
     ),
@@ -660,6 +663,86 @@ class Panel:
         ),
     ),
     _section(
+        "axis_slices_v7",
+        "宿主轴向切片操作 create_axis_slices（API 7）",
+        (
+            "api 7", "api7", "axis", "slice", "slices", "create_axis_slices", "host_axis_slices",
+            "轴向切片", "三向切片", "切片", "XY", "XZ", "YZ", "PluginHostV7", "三维",
+        ),
+        "PluginHostV7 在面板按钮里请求宿主从同一张三维图一次生成 XY / XZ / YZ 三张切片页。",
+        r"""
+API 7（由 PluginHostV7 提供；旧 API 1/2/3/5/6 行为保持不变）让插件把主程序里已有的
+“画布三向切片”组合成一个宿主操作；插件不得自己访问主窗口私有字段或直接改强度数据。
+使用条件：插件清单声明 api_version: 7 且 capabilities 包含 host_axis_slices。
+未同时满足时，宿主不会提供该操作（旧接口句柄没有这个方法；api_version 低于 7 却声明
+host_axis_slices 会在安装/加载/打包的兼容判定中被拒绝，并说明需要接口版本 7；缺少能力时
+返回 undeclared_capability）。
+
+- host.create_axis_slices(page_id=None, *, planes=("xy", "xz", "yz"), show=True, trial=False)
+  -> dict。只接受“当前活动数据源里、当前正在显示的三维页”（home / 三维
+  second_derivative）：page_id 为空时取当前页；给出时必须等于当前显示页，且其归属数据源
+  必须是活动数据源。不是当前显示页返回 not_current_page，message 为“这张图不是当前显示
+  的图。请先切到它，再点这个按钮。”；属于非活动数据源返回 inactive_source，message 为
+  “这张图属于「来源别名」，它不是当前数据源。请先切回该数据源。”。当前页是二维页或结果
+  页时返回 not_3d_page，并提示“请先切到三维图再点这个按钮”。主程序只冻结一次来源
+  （裁剪范围、旋转角、帧、时间区间），三张切片都从这一份快照构造；不会连续切换当前页
+  三次。
+  后台调用（show=False）同样要求来源页是当前显示的三维页；要处理别的页面，需先由用户
+  把主窗口切到那张图，插件不能替用户切页。
+- planes：方向顺序，取 xy / xz / yz 的子集或全部（xy 去掉 E 轴，xz 去掉 Y 轴，yz 去掉
+  X 轴）；非法或空列表返回 invalid_params。
+- show=True：工作区有空位时为每张结果开视图；已满六个视图时页面仍登记到页面列表，
+  该项 view_opened=False、code=“max_views”、message 为“已打开六个视图，关闭一格后可从
+  页面列表拖入。”，不视为失败、不丢结果。
+- show=False：只把结果页登记到当前活动数据源下，不切当前页、不开视图（供后台调用）。
+- trial=True 或宿主识别到正在运行的试用实例（包括已安装插件被临时替换试用，此时记录的
+  origin 仍是 installed）：由主程序判定试用状态，不依赖插件自报。与 API 6 一致，不建页、
+  不写文件，回执 trial=True、registered=0，每张切片 registered=False 且标明未登记。
+
+回执：ok、status（succeeded / partial / failed / rejected）、code、message、plugin_id、
+plugin_version、trial、show、source_page_id、source_title、registered（已登记页数）、
+slices、completed_planes、failed_planes、details。
+每张切片一项：plane（xy/xz/yz）、page_id、title、view_opened、view_id、registered、
+code、message。顶层拒绝以及中途失败时 slices 与 failed_planes 都会逐项给出
+{plane, code, message} 原因；中途失败时 completed_planes 列出已完成方向；可用 planes
+只重试缺少的方向。
+错误码：stale_instance（旧实例/旧按钮，返回结构化回执而不抛异常）、plugin_not_loaded
+（插件已卸载或未运行）、undeclared_capability（未声明 host_axis_slices 或接口低于 7）、
+invalid_params、input_unavailable（页面不存在、来源已关闭、没有三维数据）、
+not_current_page、inactive_source、not_3d_page、crop_empty、slice_failed、
+result_register_failed。
+""",
+        (
+            APIExample(
+                "面板按钮一次生成三向切片",
+                '''from PyQt5.QtWidgets import QPushButton, QVBoxLayout, QWidget
+
+from bandscope.extensions.api import Plugin as BasePlugin, PluginHostV7
+
+
+class Plugin(BasePlugin):
+    def create_panel(self, host: PluginHostV7):
+        self.host = host
+        self.panel = QWidget()
+        layout = QVBoxLayout(self.panel)
+        button = QPushButton("生成 XY / XZ / YZ 切片")
+        button.clicked.connect(self._make_slices)
+        layout.addWidget(button)
+        return self.panel
+
+    def _make_slices(self):
+        receipt = self.host.create_axis_slices()
+        if not receipt["ok"]:
+            self.host.notify(receipt["message"], level="warning")
+        return receipt
+
+    def release(self) -> None:
+        self.panel = None
+''',
+            ),
+        ),
+    ),
+    _section(
         "results",
         "结果类型与宿主校验规则",
         (
@@ -698,13 +781,14 @@ class Panel:
         "宿主接口、上下文与能力总览",
         (
             "PluginHost", "PluginHostV2", "PluginHostV3", "PluginHostV5", "PluginHostV6",
-            "PluginContext", "上下文", "宿主", "context", "ScanAxisSpec", "能力", "capabilities",
-            "scan_axis",
+            "PluginHostV7", "PluginContext", "上下文", "宿主", "context", "ScanAxisSpec",
+            "能力", "capabilities", "scan_axis",
         ),
         "各版本宿主接口与 PluginContext/ScanAxisSpec 提供的只读上下文。",
         r"""
 宿主接口按 API 版本形成继承链：PluginHost（API 1）→ PluginHostV2（API 2）→
-PluginHostV3（API 3）→ PluginHostV5（API 5）→ PluginHostV6（API 6，新增动作与数值任务）。
+PluginHostV3（API 3）→ PluginHostV5（API 5）→ PluginHostV6（API 6，新增动作与数值任务）→
+PluginHostV7（API 7，新增宿主执行的 create_axis_slices 轴向切片）。
 插件清单声明的 api_version 决定宿主交给 create_panel 的接口类型与可用能力。
 
 PluginContext（host.context()）给当前视图的只读信息：视图类型、能量轴（EnergyAxisSpec：
@@ -720,6 +804,7 @@ unknown，name/unit 是显示名和单位，frame_index/value 指向当前帧，
 - integration_action / derived_result / plugin_settings：PluginHostV3（API 3，三项一起）。
 - volume_intro_overlay / volume_transition_overlay / volume_migration_overlay：PluginHostV5（API 5）。
 - 可调用动作与数值任务：PluginHostV6（API 6），通过 PluginAction / numeric_actions() 声明。
+- host_axis_slices：PluginHostV7（API 7），通过 host.create_axis_slices() 请求宿主创建 XY / XZ / YZ 切片。
 
 插件不得直接访问主窗口私有字段、直接操作 VTK 或修改原始强度。面板与设置界面用普通 QWidget；
 宿主负责挂载、主题、显隐、结果页、导出与释放。
@@ -873,6 +958,42 @@ def run(inputs, params):
         ),
     ),
     _section(
+        "capabilities",
+        "助手能做什么、插件可请求什么与当前不支持",
+        (
+            "capability", "capabilities", "inventory", "支持", "能力", "不支持", "助手",
+            "插件可请求", "宿主操作", "三档", "能做什么", "空白视图", "限制",
+        ),
+        "三档对照：助手能直接操作、插件可请求宿主操作（含接口 7 create_axis_slices）与当前软件不支持项；完整清单见文档 plugin-capability-inventory.md。",
+        r"""
+三档口径（完整对照见仓库文档 docs/development/plugin-capability-inventory.md，该文档不随应用打包）：
+1. 助手能直接操作：处理分析工具可查询工作区/页面/控件与轴信息，复制或切换视图（须遵守处理对象绑定，
+   会改变当前显示页的切换须先经用户同意）、创建切片/积分/二阶导等结果页并提交，选区 EDC，操作控件，
+   只读测量/预览，导出已登记的一维结果与插件生成的二维结果（plugin_map），调用已加载插件动作，
+   查询/停止后台任务。助手不能新建空白视图（只能说明限制并征得同意后复制页面或使用已有页面占位），
+   不能打开磁盘数据文件，不能替用户选择导出目录，不能操作绑定处理对象以外的页面。
+2. 插件可请求宿主操作：插件只能通过 PluginHost 公开接口请求主程序执行，不能访问主窗口私有字段、
+   直接操作 VTK 或修改原始强度。现有接口包括接口 1（上下文/刷新/通知/不透明度倍率）、接口 2
+   （只读二维输入与后台分析，插件自算交回）、接口 3（派生结果、右键集成动作与设置）、接口 5
+   （体数据入场/过渡/迁移叠加层）、接口 6（声明数值动作与后台数值任务，可由助手 list/describe/run）、
+   接口 7（宿主执行的轴向切片）。
+   - 接口 7 的宿主操作 create_axis_slices(page_id=None, *, planes=("xy", "xz", "yz"), show=True,
+     trial=False)：插件清单须声明 api_version: 7 且 capabilities 包含 host_axis_slices；只接受
+     当前活动数据源里当前显示的三维主页（page_id 为空取当前页；否则 not_current_page /
+     inactive_source / not_3d_page），只冻结一次来源构造 XY/XZ/YZ 切片；满六格时结果仍登记到页面
+     列表（view_opened=False、code=max_views）；show=False 只登记不切页；试用由主程序识别，不建页
+     不写文件（回执 trial=True、registered=0、每张切片 registered=False）。回执字段：ok、status、
+     code、message、plugin_id、plugin_version、trial、show、source_page_id、source_title、
+     registered、slices、completed_planes、failed_planes、details；每张切片含 plane、page_id、
+     title、view_opened、view_id、registered、code、message。详见 axis_slices_v7 章节。
+   - 除上述能力外，界面的工作区与页面管理、控件读写、裁剪/置空、路径切片、去噪、导出与目录授权
+     等功能没有对应的插件宿主操作；插件不能请求这些操作，也不能绕过主程序检查。
+3. 当前软件不支持（助手和插件都做不到）：新建空白视图；打开磁盘数据文件（文件选择器只能由用户
+   操作）；界面导出当前页数据、出版图、Blender 工程；助手导出内置二维结果页（轴切片、路径切片、
+   axis_integral；export_map 只接受 plugin_map）；插件请求绑定以外的页面或替用户切换页面。
+""",
+    ),
+    _section(
         "agent_tools",
         "制作工具与回执约定（Agent / 控制器）",
         (
@@ -904,6 +1025,8 @@ def run(inputs, params):
 已加载插件动作工具（分析模式）：list_plugin_actions()、describe_plugin_action(action_id)、
 run_plugin_action(action_id, source_id?, page_id?, params?, request_id)——action_id 形如
 plugin:<plugin_id>:<action_id>，前两者只返回声明不执行，后者返回宿主绑定/校验/结果引用回执。
+仓库不随附声明 numeric_actions() 的插件，list_plugin_actions 开箱为空；安装或试用声明动作的
+API 6/7 插件后才会出现。
 """,
     ),
 )

@@ -41,9 +41,17 @@ from bandscope.extensions.api import (
     ACTION_KINDS,
     ANALYSIS_ARRAY_ORDER,
     ANALYSIS_CAPABILITIES,
+    AXIS_SLICE_PLANES,
+    CAPABILITY_HOST_AXIS_SLICES,
     DEFAULT_NUMERIC_TASK_TIMEOUT,
     ERROR_CANCELLED,
+    ERROR_CROP_EMPTY,
     ERROR_INPUT_UNAVAILABLE,
+    ERROR_MAX_VIEWS,
+    ERROR_NOT_3D_PAGE,
+    ERROR_NOT_CURRENT_PAGE,
+    ERROR_INACTIVE_SOURCE,
+    ERROR_SLICE_FAILED,
     ERROR_INVALID_ACTION_ID,
     ERROR_INVALID_BINDING,
     ERROR_INVALID_DECLARATION,
@@ -97,6 +105,7 @@ from bandscope.extensions.api import (
     PluginHostV3,
     PluginHostV5,
     PluginHostV6,
+    PluginHostV7,
     VolumeIntroError,
     VolumeIntroSource,
     action_parameters_digest,
@@ -110,6 +119,7 @@ from bandscope.extensions.api import (
     validate_and_describe_numeric_output,
     validate_volume_intro_points,
 )
+from bandscope.app.volume_results import preserve_current_view_requested, suspend_preserve_current_view
 from bandscope.extensions.derived_host import DerivedPageController
 from bandscope.extensions.plugin_manager import PluginManager
 from bandscope.extensions.volume_intro import (
@@ -150,7 +160,8 @@ class _HostBridge(PluginHostV5):
     与限制按插件计，句柄必须知道它在替谁提交；替换实例后旧句柄不再能操作宿主。
     """
 
-    api_version = 4
+    #: 旧桥继承 PluginHostV5；API 4 已移出支持集合，标记与实际上限一致。
+    api_version = 5
 
     def __init__(self, session: "PluginSession", plugin_id: str = "", instance_token: str = ""):
         self._session = session
@@ -291,6 +302,30 @@ class _HostBridgeV6(_HostBridge, PluginHostV6):
 
     def numeric_task_status(self, handle):
         return self._session.numeric_task_status(handle)
+
+
+class _HostBridgeV7(_HostBridgeV6, PluginHostV7):
+    """API 7 插件拿到的宿主句柄：在 API 6 能力上增加宿主执行的轴向切片。"""
+
+    api_version = 7
+
+    def create_axis_slices(
+        self,
+        page_id=None,
+        *,
+        planes=AXIS_SLICE_PLANES,
+        show: bool = True,
+        trial: bool = False,
+    ):
+        # 过期/封口句柄不抛异常，由会话核对所有者后返回结构化回执。
+        return self._session.create_axis_slices(
+            self._plugin_id,
+            page_id,
+            planes=planes,
+            show=show,
+            trial=trial,
+            owner=self._instance_token,
+        )
 
 
 def _region_operation(region) -> str:
@@ -850,6 +885,8 @@ class PluginSession:
         self._numeric_runner.timed_out.connect(self._numeric_gateway.on_timed_out)
         self._numeric_contexts: Dict[str, Dict[str, Any]] = {}
         self._numeric_owners: Dict[str, str] = {}
+        #: 关联的试用管理器（按会话登记）；宿主据此识别已安装插件的试用实例。
+        self._trial_managers: list = []
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -902,6 +939,33 @@ class PluginSession:
         self._settings_dialogs.clear()
         self.manager.shutdown()
 
+    def register_trial_manager(self, manager) -> None:
+        """登记本会话关联的试用管理器，供宿主判定试用副作用。"""
+        if manager is not None and manager not in self._trial_managers:
+            self._trial_managers.append(manager)
+
+    def unregister_trial_manager(self, manager) -> None:
+        try:
+            self._trial_managers.remove(manager)
+        except ValueError:
+            pass
+
+    def plugin_in_trial(self, plugin_id: str) -> bool:
+        """当前窗口是否有该插件正在运行的试用实例（由 TrialManager 判定）。"""
+        key = str(plugin_id or "")
+        if not key:
+            return False
+        for trial_manager in list(self._trial_managers):
+            checker = getattr(trial_manager, "is_trial_active", None)
+            if not callable(checker):
+                continue
+            try:
+                if checker(key):
+                    return True
+            except Exception:
+                continue
+        return False
+
     def host_for(self, plugin_id: str) -> _HostBridge:
         """按插件取宿主句柄；句柄知道自己在替哪个实例提交分析任务。"""
         key = str(plugin_id or "")
@@ -918,7 +982,7 @@ class PluginSession:
         return bridge
 
     def _bridge_class(self, plugin_id: str):
-        """声明 API 6 的插件拿 V6 宿主句柄，旧 API 插件保持原句柄类与行为。"""
+        """按清单接口版本分派宿主句柄：API 7 拿 V7，API 6 拿 V6，旧 API 保持原句柄。"""
         record = self.manager.record(str(plugin_id or ""))
         manifest = getattr(record, "manifest", None) if record is not None else None
         if manifest is None:
@@ -927,6 +991,8 @@ class PluginSession:
             api_version = int(getattr(manifest, "api_version", 0) or 0)
         except (TypeError, ValueError):
             api_version = 0
+        if api_version >= 7:
+            return _HostBridgeV7
         return _HostBridgeV6 if api_version >= 6 else _HostBridge
 
     def _new_bridge(self, plugin_id: str, token: str = ""):
@@ -1948,6 +2014,7 @@ class PluginSession:
     ):
         """按插件 id + 动作 id 分派一次已声明动作，返回 JSON 安全回执。"""
         raw_action_id = str(action_id or "")
+        keep_user_view = suspend_preserve_current_view()
         try:
             ctx = self._resolve_numeric_action(action_id)
         except PluginActionError as exc:
@@ -1987,6 +2054,7 @@ class PluginSession:
                 request_id=str(request_id or ""),
                 timeout=timeout,
                 work=None,
+                keep_user_view=keep_user_view,
             )
         except PluginActionError as exc:
             return self._numeric_error_receipt(
@@ -2025,8 +2093,10 @@ class PluginSession:
         timeout: Optional[float] = None,
         trial: bool = False,
         owner: Optional[str] = None,
+        request_id: str = "",
     ):
         """按已声明动作提交数值任务；供插件宿主句柄与分派共用。"""
+        keep_user_view = preserve_current_view_requested()
         plugin_id = str(plugin_id or "")
         token = self._current_token(plugin_id) if owner is None else str(owner or "")
         if not token or not self._token_is_live(plugin_id, token):
@@ -2105,8 +2175,9 @@ class PluginSession:
             title=title,
             timeout=timeout,
             trial=bool(trial),
-            request_id="",
+            request_id=str(request_id or ""),
             work=work,
+            keep_user_view=keep_user_view,
         )
 
     def cancel_numeric_task(self, plugin_id: str, handle, *, owner: Optional[str] = None) -> bool:
@@ -2228,7 +2299,7 @@ class PluginSession:
 
     def _start_numeric_action(
         self, ctx, inputs, resolved_params, *, title="", timeout=None,
-        trial=False, request_id="", work=None,
+        trial=False, request_id="", work=None, keep_user_view=False,
     ) -> NumericTaskHandle:
         plugin_id = ctx["plugin_id"]
         token = ctx["instance_token"]
@@ -2411,6 +2482,7 @@ class PluginSession:
             "request_id": str(request_id or ""),
             "binding": copy.deepcopy(binding),
             "provenance": provenance,
+            "keep_user_view": bool(keep_user_view),
         }
         self._numeric_contexts[task_id] = context
         self._numeric_owners[task_id] = token
@@ -2819,6 +2891,7 @@ class PluginSession:
                 directory=str(folder),
                 filename=filename,
                 analysis=analysis,
+                activate=not bool(ctx.get("keep_user_view", False)),
             )
         except Rejected as exc:
             code = getattr(exc, "code", "result_register_failed") or "result_register_failed"
@@ -2868,7 +2941,511 @@ class PluginSession:
             except Exception:
                 pass
 
+    @staticmethod
+    def _axis_slice_error_receipt(
+        plugin_id, code, message, *, status="rejected", plugin_version="", trial=False,
+        show=True, planes=(), source_page_id="", source_title="", details=None,
+    ):
+        plane_names = [str(item) for item in (planes or ())]
+        code_text = str(code or "invalid_request")
+        message_text = str(message or code or "失败")
+        return {
+            "ok": False,
+            "status": str(status or "rejected"),
+            "code": code_text,
+            "message": message_text,
+            "plugin_id": str(plugin_id or ""),
+            "plugin_version": str(plugin_version or ""),
+            "trial": bool(trial),
+            "show": bool(show),
+            "source_page_id": str(source_page_id or ""),
+            "source_title": str(source_title or ""),
+            "registered": 0,
+            "slices": [
+                {
+                    "plane": plane,
+                    "page_id": "",
+                    "title": "",
+                    "view_opened": False,
+                    "view_id": "",
+                    "registered": False,
+                    "code": code_text,
+                    "message": message_text,
+                }
+                for plane in plane_names
+            ],
+            "completed_planes": [],
+            "failed_planes": [
+                {"plane": plane, "code": code_text, "message": message_text}
+                for plane in plane_names
+            ],
+            "details": copy.deepcopy(dict(details or {})),
+        }
 
+    def create_axis_slices(
+        self,
+        plugin_id: str,
+        page_id=None,
+        *,
+        planes=AXIS_SLICE_PLANES,
+        show: bool = True,
+        trial: bool = False,
+        owner: Optional[str] = None,
+    ):
+        """API 7：从同一张三维图一次生成 XY / XZ / YZ 切片页，返回 JSON 安全回执。"""
+        plugin_id = str(plugin_id or "")
+        record = self.manager.record(plugin_id)
+        manifest = getattr(record, "manifest", None) if record is not None else None
+        if manifest is None and record is not None:
+            manifest = getattr(getattr(record, "instance", None), "manifest", None)
+        try:
+            api_version = int(getattr(manifest, "api_version", 0) or 0)
+        except (TypeError, ValueError):
+            api_version = 0
+        plugin_version = self._plugin_version(plugin_id)
+        is_trial = bool(trial) or (
+            record is not None and getattr(record, "origin", "") == "sandbox"
+        ) or self.plugin_in_trial(plugin_id)
+        if owner is not None:
+            if not owner or not self._token_is_live(plugin_id, str(owner)):
+                return self._axis_slice_error_receipt(
+                    plugin_id, ERROR_STALE_INSTANCE, "插件实例已失效，请使用当前实例。",
+                    plugin_version=plugin_version, trial=is_trial, show=show,
+                    details={"reason": "stale_instance"},
+                )
+        if record is None or not self.record_is_open(record):
+            kind, detail = self.plugin_lifecycle(plugin_id)
+            message = detail or str(
+                getattr(record, "load_error", "") or f"插件 {plugin_id!r} 当前没有加载。"
+            )
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_PLUGIN_NOT_LOADED, message,
+                plugin_version=plugin_version, trial=is_trial, show=show,
+                details={"state": kind},
+            )
+        capabilities = set(getattr(manifest, "capabilities", ()) or ())
+        if api_version < 7 or CAPABILITY_HOST_AXIS_SLICES not in capabilities:
+            if api_version < 7:
+                message = (
+                    f"插件 {plugin_id!r} 的接口版本为 {api_version}；"
+                    "创建轴向切片需要接口版本 7 并声明 host_axis_slices 能力。"
+                )
+            else:
+                message = (
+                    f"插件 {plugin_id!r} 未声明 host_axis_slices 能力，"
+                    "不能请求宿主创建轴向切片。"
+                )
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_UNDECLARED_CAPABILITY, message,
+                plugin_version=plugin_version, trial=is_trial, show=show,
+                details={"api_version": api_version, "capability": CAPABILITY_HOST_AXIS_SLICES},
+            )
+        try:
+            from bandscope.app import axis_slice_operations
+        except Exception as exc:
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_SLICE_FAILED,
+                f"轴向切片模块不可用：{type(exc).__name__}: {exc}",
+                status="failed", plugin_version=plugin_version, trial=is_trial, show=show,
+            )
+        try:
+            plane_names = axis_slice_operations.normalize_planes(planes)
+        except ValueError as exc:
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_INVALID_PARAMS, str(exc),
+                plugin_version=plugin_version, trial=is_trial, show=show,
+            )
+        window = self.window
+        workspace = getattr(window, "left_workspace", None)
+        if workspace is None:
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_INPUT_UNAVAILABLE,
+                "主窗口当前没有可用的工作区，无法生成切片。",
+                plugin_version=plugin_version, trial=is_trial, show=show, planes=plane_names,
+            )
+        source = None
+        source_missing_message = ""
+        requested_page = str(page_id).strip() if page_id is not None else ""
+        manager = self._source_manager(window)
+        current_spec = None
+        getter = getattr(workspace, "current_spec", None)
+        if callable(getter):
+            try:
+                current_spec = getter()
+            except Exception:
+                current_spec = None
+        current_page_id = str(getattr(current_spec, "page_id", "") or "")
+        if not current_page_id:
+            current_page_id = str(getattr(workspace, "current_page_id", "") or "")
+
+        def _workspace_page(pid):
+            finder = getattr(workspace, "page_by_id", None)
+            if callable(finder):
+                try:
+                    found = finder(pid)
+                except Exception:
+                    found = None
+                if found is not None:
+                    return found
+            specs = getattr(workspace, "page_specs", None)
+            if isinstance(specs, Mapping):
+                return specs.get(pid)
+            return None
+
+        def _source_is_active(owner_id):
+            checker = getattr(manager, "is_active", None)
+            if not callable(checker):
+                return True
+            try:
+                return bool(checker(owner_id))
+            except Exception:
+                return True
+
+        def _inactive_source_receipt(owner_id):
+            session_obj = None
+            lookup = getattr(manager, "get", None)
+            if callable(lookup):
+                try:
+                    session_obj = lookup(owner_id)
+                except Exception:
+                    session_obj = None
+            alias = str(getattr(session_obj, "alias", "") or "")
+            if not alias:
+                alias_for = getattr(manager, "alias_for", None)
+                if callable(alias_for):
+                    try:
+                        alias = str(alias_for(owner_id) or "")
+                    except Exception:
+                        alias = ""
+            alias = alias or str(owner_id or "")
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_INACTIVE_SOURCE,
+                f"这张图属于「{alias}」，它不是当前数据源。请先切回该数据源。",
+                plugin_version=plugin_version, trial=is_trial, show=show,
+                planes=plane_names,
+                details={"owner_id": str(owner_id or ""), "alias": alias},
+            )
+
+        if not requested_page:
+            source = current_spec
+            if source is None and current_page_id:
+                source = _workspace_page(current_page_id)
+            if source is None:
+                source_missing_message = "当前没有可用的三维页面，请先打开一张三维图。"
+        else:
+            source = _workspace_page(requested_page)
+            if source is None:
+                # 当前工作区里没有这张图：若它属于非活动数据源，明确告知来源，
+                # 不再去后台会话里取页或借用活动窗口的数据。
+                owner_id = None
+                if manager is not None:
+                    try:
+                        owner_id = manager.owner_of(requested_page)
+                    except Exception:
+                        owner_id = None
+                if owner_id is not None and not _source_is_active(owner_id):
+                    return _inactive_source_receipt(owner_id)
+                source_missing_message = (
+                    f"找不到页面 {requested_page!r}；页面可能已删除，或来源已关闭。"
+                )
+            else:
+                requested_current_id = str(
+                    getattr(source, "page_id", "") or requested_page
+                )
+                if requested_current_id != current_page_id:
+                    return self._axis_slice_error_receipt(
+                        plugin_id, ERROR_NOT_CURRENT_PAGE,
+                        "这张图不是当前显示的图。请先切到它，再点这个按钮。",
+                        plugin_version=plugin_version, trial=is_trial, show=show,
+                        planes=plane_names, source_page_id=requested_current_id,
+                        source_title=str(getattr(source, "title", "") or ""),
+                        details={"current_page_id": current_page_id},
+                    )
+        if source is None:
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_INPUT_UNAVAILABLE,
+                source_missing_message or "找不到可用的三维页面。",
+                plugin_version=plugin_version, trial=is_trial, show=show, planes=plane_names,
+            )
+        source_page_id = str(getattr(source, "page_id", "") or "")
+        source_title = str(getattr(source, "title", "") or "")
+        page_kind = str(getattr(source, "page_kind", "") or "")
+        if manager is not None:
+            try:
+                owner_id = manager.owner_of(source_page_id)
+            except Exception:
+                owner_id = None
+            if owner_id is None:
+                return self._axis_slice_error_receipt(
+                    plugin_id, ERROR_INPUT_UNAVAILABLE,
+                    "来源已关闭或页面已不属于任何数据源，无法生成切片。",
+                    plugin_version=plugin_version, trial=is_trial, show=show, planes=plane_names,
+                    source_page_id=source_page_id, source_title=source_title,
+                )
+            if not _source_is_active(owner_id):
+                return _inactive_source_receipt(owner_id)
+            is_closing = getattr(manager, "is_closing", None)
+            if callable(is_closing):
+                try:
+                    closing = bool(is_closing(owner_id))
+                except Exception:
+                    closing = False
+                if closing:
+                    return self._axis_slice_error_receipt(
+                        plugin_id, ERROR_INPUT_UNAVAILABLE, "来源正在关闭，无法生成切片。",
+                        plugin_version=plugin_version, trial=is_trial, show=show,
+                        planes=plane_names, source_page_id=source_page_id,
+                        source_title=source_title,
+                    )
+            get_session = getattr(manager, "get", None)
+            if callable(get_session):
+                try:
+                    session_obj = get_session(owner_id)
+                except Exception:
+                    session_obj = None
+                if session_obj is None:
+                    return self._axis_slice_error_receipt(
+                        plugin_id, ERROR_INPUT_UNAVAILABLE, "来源已关闭，无法生成切片。",
+                        plugin_version=plugin_version, trial=is_trial, show=show,
+                        planes=plane_names, source_page_id=source_page_id,
+                        source_title=source_title,
+                    )
+        if page_kind not in axis_slice_operations.SLICE_SOURCE_KINDS:
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_NOT_3D_PAGE,
+                "当前显示的不是三维图，请先切到三维图再点这个按钮。",
+                plugin_version=plugin_version, trial=is_trial, show=show, planes=plane_names,
+                source_page_id=source_page_id, source_title=source_title,
+            )
+        persist = getattr(window, "_persist_active_page_state", None)
+        if callable(persist):
+            try:
+                persist()
+            except Exception:
+                pass
+        axis_indices = axis_slice_operations.axis_indices_for_planes(plane_names)
+        try:
+            batch = axis_slice_operations.build_axis_slice_specs(window, source, axis_indices)
+        except Exception as exc:
+            return self._axis_slice_error_receipt(
+                plugin_id, ERROR_SLICE_FAILED,
+                f"切片生成失败：{type(exc).__name__}: {exc}",
+                status="failed", plugin_version=plugin_version, trial=is_trial, show=show,
+                planes=plane_names, source_page_id=source_page_id, source_title=source_title,
+                details={"type": type(exc).__name__},
+            )
+        if batch.code:
+            failure_status = (
+                "rejected"
+                if batch.code in {ERROR_INPUT_UNAVAILABLE, ERROR_NOT_3D_PAGE, ERROR_CROP_EMPTY, ERROR_INVALID_PARAMS}
+                else "failed"
+            )
+            return self._axis_slice_error_receipt(
+                plugin_id, batch.code, batch.message, status=failure_status,
+                plugin_version=plugin_version, trial=is_trial, show=show, planes=plane_names,
+                source_page_id=source_page_id, source_title=source_title,
+            )
+        if is_trial:
+            slices = []
+            for item in batch.items:
+                if item.spec is None:
+                    slices.append({
+                        "plane": item.plane,
+                        "page_id": "",
+                        "title": f"{axis_slice_operations.AXIS_PLANE_NAMES[item.axis_index]} 切片",
+                        "view_opened": False,
+                        "view_id": "",
+                        "registered": False,
+                        "code": item.code or ERROR_SLICE_FAILED,
+                        "message": item.message or "切片无法生成。",
+                    })
+                else:
+                    slices.append({
+                        "plane": item.plane,
+                        "page_id": "",
+                        "title": str(getattr(item.spec, "title", "") or ""),
+                        "view_opened": False,
+                        "view_id": "",
+                        "registered": False,
+                        "code": "",
+                        "message": "试用模式仅计算切片，未登记页面。",
+                    })
+            completed = [item["plane"] for item in slices if not item["code"]]
+            failed = [
+                {"plane": item["plane"], "code": item["code"], "message": item["message"]}
+                for item in slices if item["code"]
+            ]
+            ok = not failed
+            if ok:
+                status = "succeeded"
+                code = ""
+                message = (
+                    f"试用模式：已生成 {'、'.join(p.upper() for p in completed)} 切片，未登记页面。"
+                )
+            elif completed:
+                status = "partial"
+                code = failed[0]["code"] or ERROR_SLICE_FAILED
+                message = (
+                    f"试用模式：已完成 {'、'.join(p.upper() for p in completed)}；未完成："
+                    + "；".join(f"{item['plane'].upper()}：{item['message']}" for item in failed)
+                    + "。可用 planes 只重试缺少的方向。"
+                )
+            else:
+                status = "failed"
+                code = failed[0]["code"] or ERROR_SLICE_FAILED
+                message = "试用模式：未能生成任何切片：" + "；".join(
+                    f"{item['plane'].upper()}：{item['message']}" for item in failed
+                )
+            return {
+                "ok": bool(ok),
+                "status": status,
+                "code": code,
+                "message": message,
+                "plugin_id": plugin_id,
+                "plugin_version": plugin_version,
+                "trial": True,
+                "show": bool(show),
+                "source_page_id": source_page_id,
+                "source_title": source_title,
+                "registered": 0,
+                "slices": slices,
+                "completed_planes": completed,
+                "failed_planes": failed,
+                "details": {},
+            }
+        slices = []
+        registered_count = 0
+        for item in batch.items:
+            spec = item.spec
+            if spec is None:
+                slices.append({
+                    "plane": item.plane,
+                    "page_id": "",
+                    "title": f"{axis_slice_operations.AXIS_PLANE_NAMES[item.axis_index]} 切片",
+                    "view_opened": False,
+                    "view_id": "",
+                    "registered": False,
+                    "code": item.code or ERROR_SLICE_FAILED,
+                    "message": item.message or "切片无法生成。",
+                })
+                continue
+            view_id = ""
+            view_opened = False
+            item_code = ""
+            item_message = ""
+            registered = False
+            try:
+                if show:
+                    publisher = getattr(workspace, "add_result_page", None)
+                    if callable(publisher):
+                        outcome = publisher(spec)
+                        if isinstance(outcome, str):
+                            view_id = outcome
+                        elif outcome is None:
+                            item_code = ERROR_MAX_VIEWS
+                            item_message = "已打开六个视图，关闭一格后可从页面列表拖入。"
+                        else:
+                            view_id = str(getattr(outcome, "view_id", "") or "")
+                        view_opened = bool(view_id)
+                        if not view_opened and not item_code:
+                            item_code = ERROR_MAX_VIEWS
+                            item_message = "已打开六个视图，关闭一格后可从页面列表拖入。"
+                        registered = True
+                    else:
+                        register = getattr(workspace, "add_page_inactive", None) or getattr(
+                            workspace, "add_page", None
+                        )
+                        if callable(register):
+                            register(spec)
+                            registered = True
+                            item_message = "当前工作区不支持打开结果视图，页面已登记到页面列表。"
+                        else:
+                            item_code = ERROR_RESULT_REGISTER_FAILED
+                            item_message = "当前工作区不支持登记结果页。"
+                else:
+                    register = getattr(window, "_add_page_inactive_to_active_session", None)
+                    if callable(register):
+                        register(spec)
+                        registered = True
+                        item_message = "仅登记页面，未打开视图。"
+                    else:
+                        register = getattr(workspace, "add_page_inactive", None) or getattr(
+                            workspace, "add_page", None
+                        )
+                        if callable(register):
+                            register(spec)
+                            registered = True
+                            item_message = "仅登记页面，未打开视图。"
+                        else:
+                            item_code = ERROR_RESULT_REGISTER_FAILED
+                            item_message = "当前工作区不支持登记结果页。"
+            except Exception as exc:
+                item_code = ERROR_RESULT_REGISTER_FAILED
+                item_message = f"结果页登记失败：{type(exc).__name__}: {exc}"
+                registered = False
+            if registered:
+                registered_count += 1
+            slices.append({
+                "plane": item.plane,
+                "page_id": str(getattr(spec, "page_id", "") or "") if registered else "",
+                "title": str(getattr(spec, "title", "") or ""),
+                "view_opened": bool(view_opened),
+                "view_id": str(view_id or ""),
+                "registered": bool(registered),
+                "code": item_code,
+                "message": item_message,
+            })
+        completed = [item["plane"] for item in slices if item["registered"]]
+        failed = [
+            {"plane": item["plane"], "code": item["code"], "message": item["message"]}
+            for item in slices if not item["registered"]
+        ]
+        ok = not failed
+        if ok:
+            status = "succeeded"
+            code = ""
+            no_view = [item["plane"] for item in slices if show and not item["view_opened"]]
+            if no_view:
+                message = (
+                    f"已生成 {len(slices)} 张切片并登记到页面列表；"
+                    f"{'、'.join(p.upper() for p in no_view)} 未打开视图："
+                    "已打开六个视图，关闭一格后可从页面列表拖入。"
+                )
+            elif show:
+                message = f"已生成 {len(slices)} 张切片并为结果打开视图。"
+            else:
+                message = f"已生成 {len(slices)} 张切片并登记到页面列表（未切换当前页，未打开视图）。"
+        elif completed:
+            status = "partial"
+            code = failed[0]["code"] or ERROR_SLICE_FAILED
+            message = (
+                f"已完成 {'、'.join(p.upper() for p in completed)}；未完成："
+                + "；".join(f"{item['plane'].upper()}：{item['message']}" for item in failed)
+                + "。可用 planes 只重试缺少的方向。"
+            )
+        else:
+            status = "failed"
+            code = failed[0]["code"] or ERROR_SLICE_FAILED
+            message = "未能生成任何切片：" + "；".join(
+                f"{item['plane'].upper()}：{item['message']}" for item in failed
+            )
+        return {
+            "ok": bool(ok),
+            "status": status,
+            "code": code,
+            "message": message,
+            "plugin_id": plugin_id,
+            "plugin_version": plugin_version,
+            "trial": False,
+            "show": bool(show),
+            "source_page_id": source_page_id,
+            "source_title": source_title,
+            "registered": int(registered_count),
+            "slices": slices,
+            "completed_planes": completed,
+            "failed_planes": failed,
+            "details": {},
+        }
 
     def capture_numeric_input(
         self,
@@ -2968,7 +3545,9 @@ class PluginSession:
                     getter = getattr(window, "_session_page_by_id", None)
                     if callable(getter):
                         try:
-                            spec = getter(owner, page_key)
+                            fetch = getattr(manager, "get", None)
+                            record = fetch(owner) if callable(fetch) else None
+                            spec = getter(record if record is not None else owner, page_key)
                         except Exception:
                             spec = None
         if spec is None and not page_key and workspace is not None:
@@ -2990,6 +3569,21 @@ class PluginSession:
     def _numeric_source_id(self, source_id, spec):
         manager = self._source_manager(self.window)
         if source_id:
+            owner_of = getattr(manager, "owner_of", None) if manager is not None else None
+            if callable(owner_of) and spec is not None:
+                page_id = str(getattr(spec, "page_id", "") or "")
+                try:
+                    owner = owner_of(page_id)
+                except Exception:
+                    owner = None
+                if owner is not None and str(owner) != str(source_id):
+                    raise PluginActionError(
+                        ERROR_INPUT_UNAVAILABLE,
+                        "页面不属于指定的数据源。",
+                        reason="source_page_mismatch",
+                        source_id=str(source_id),
+                        page_id=page_id,
+                    )
             return str(source_id), manager
         if manager is not None:
             if spec is not None:
@@ -3548,6 +4142,22 @@ class PluginSession:
             raise PluginActionError(
                 ERROR_INPUT_UNAVAILABLE, "没有可读取体数据的数据源。", input_kind=kind
             )
+        if page_id:
+            owner_of = getattr(manager, "owner_of", None)
+            if callable(owner_of):
+                try:
+                    owner = owner_of(page_id)
+                except Exception:
+                    owner = None
+                if owner is not None and str(owner) != source_key:
+                    raise PluginActionError(
+                        ERROR_INPUT_UNAVAILABLE,
+                        "页面不属于指定的数据源。",
+                        reason="source_page_mismatch",
+                        input_kind=kind,
+                        source_id=source_key,
+                        page_id=str(page_id),
+                    )
         try:
             from bandscope.app import volume_source as volume_source_module
             from bandscope.agent.tools import Rejected

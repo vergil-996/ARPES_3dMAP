@@ -469,6 +469,50 @@ class SourceWorkspaceMixin:
         self._activate_current_session()
         return session
 
+    def _commit_inactive_source_transaction(
+        self, previous_id, *, entry_kind, entry_path, primary_path, alias=None,
+    ):
+        """登记新源但不切过去：恢复原活动源的窗口状态，当前显示页保持不变。"""
+        manager = self.__dict__.get("source_manager")
+        session_id = self._source_pending_id
+        if manager is None or session_id is None:
+            raise RuntimeError("数据源事务尚未开始。")
+
+        workspace = self.left_workspace
+        state = self._capture_source_state()
+        session = None
+        try:
+            session = manager.add(
+                entry_kind=entry_kind,
+                entry_path=entry_path,
+                primary_path=primary_path,
+                alias=alias,
+                session_id=session_id,
+                state=state,
+                activate=False,
+            )
+            session.target_page_id = workspace.current_page_id
+            manager.register_pages(
+                session_id,
+                self._local_workspace_page_ids(),
+                home_page_id=workspace.home_page_id,
+            )
+            self._sync_source_home_title(session)
+        except Exception:
+            if session is not None:
+                manager.close(session.session_id)
+            raise
+        self._source_pending_id = None
+        self._rebalance_scope_cache_budgets()
+        previous = manager.get(previous_id) if previous_id is not None else None
+        if previous is None:
+            previous = manager.active()
+        if previous is not None and previous.session_id != session.session_id:
+            self._install_source_state(previous.state)
+        self._sync_source_switcher()
+        self._activate_current_session()
+        return session
+
     def _abort_source_transaction(self, previous_id):
         """回滚半成品新源：丢弃暂存标识，回到旧源状态。"""
         pending = self._source_pending_id
@@ -1160,7 +1204,7 @@ class SourceWorkspaceMixin:
             return False
         return True
 
-    def open_npz_source(self, entry_path, target_path) -> bool:
+    def open_npz_source(self, entry_path, target_path, *, activate=True) -> bool:
         """准备并把一份 NPZ（或已转换的 MAT）登记为新数据源。"""
         core = AnalyzerCore()
         success, info = core.load_npz(str(target_path))
@@ -1169,23 +1213,50 @@ class SourceWorkspaceMixin:
             return False
         entry_kind = ENTRY_MAT if str(entry_path).lower().endswith(".mat") else ENTRY_NPZ
         previous_id = self._begin_source_transaction()
+        transient = None
+        if not activate:
+            transient = {
+                name: self.__dict__.get(name, _MISSING)
+                for name in ("_pending_volume_intro", "_pending_default_camera",
+                             "_pending_volume_transition", "_last_3d_spec")
+            }
         try:
             self._prepare_new_source_state(core, info, target_path)
-            # 只有真正加载文件才播放入场效果；轴重设与复现恢复不算“新数据”。
-            self._pending_volume_intro = True
-            self._commit_source_transaction(
-                previous_id,
-                entry_kind=entry_kind,
-                entry_path=str(entry_path),
-                primary_path=str(target_path),
-                reset_camera=True,
-            )
+            if activate:
+                # 只有真正加载文件才播放入场效果；轴重设与复现恢复不算“新数据”。
+                self._pending_volume_intro = True
+                self._commit_source_transaction(
+                    previous_id,
+                    entry_kind=entry_kind,
+                    entry_path=str(entry_path),
+                    primary_path=str(target_path),
+                    reset_camera=True,
+                )
+            else:
+                self._commit_inactive_source_transaction(
+                    previous_id,
+                    entry_kind=entry_kind,
+                    entry_path=str(entry_path),
+                    primary_path=str(target_path),
+                )
         except Exception:
             # 提交失败：入场标志不能留给旧数据，否则下一次三维渲染会对着旧数据播放。
-            self._pending_volume_intro = False
+            if activate:
+                self._pending_volume_intro = False
             self._abort_source_transaction(previous_id)
             raise
+        finally:
+            if transient is not None:
+                for name, value in transient.items():
+                    if value is _MISSING:
+                        self.__dict__.pop(name, None)
+                    else:
+                        self.__dict__[name] = value
         return True
+
+    def open_npz_source_inactive(self, entry_path, target_path) -> bool:
+        """准备并把一份 NPZ 登记为新数据源，但不切换活动源与当前显示页。"""
+        return self.open_npz_source(entry_path, target_path, activate=False)
 
     def _prepare_new_source_state(self, core, info, target_path):
         """把一个新源初始化成"刚加载数据"的独立状态（旧源已摘出）。"""

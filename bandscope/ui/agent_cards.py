@@ -1245,13 +1245,13 @@ class PermissionCard(CardFrame):
             self._layout.addWidget(_note(note))
         details = self.card.get("details")
         if details:
-            self.details_toggle = _button("详情", lambda: None, "quiet")
+            self.details_toggle = _button("记录", lambda: None, "quiet")
             self.details_toggle.setCheckable(True)
             try:
                 self.details_toggle.clicked.disconnect()
             except (TypeError, RuntimeError):
                 pass
-            self.details_toggle.setToolTip("展开原始工具参数")
+            self.details_toggle.setToolTip("展开详细记录")
             try:
                 body_text = json.dumps(details, ensure_ascii=False, indent=2)
             except (TypeError, ValueError):

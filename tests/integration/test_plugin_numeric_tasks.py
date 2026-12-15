@@ -239,6 +239,22 @@ class NumericTaskIntegrationTests(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(context["data"]), expected)
         self.assertEqual(map_page.params["plugin_analysis"]["action_id"], map_id)
 
+    def test_curve_action_reads_input_page_from_an_inactive_source(self):
+        other_path = self.root / "inactive_other.npz"
+        write_static_source(other_path, shape=(3, 4, 2), seed=77)
+        other_id = self._load(other_path)
+        self.assertNotEqual(other_id, self.source_4d)
+        self.assertEqual(self.window.source_manager.active_id, other_id)
+        receipt = self.session.run_action(
+            f"plugin:{V6_PLUGIN_ID}:shift_curve", self.source_4d, self.curve_page_id,
+            {"offset": 1.0, "scale": 2.0}, request_id="int-inactive-page")
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["binding"]["source_id"], self.source_4d)
+        self.assertEqual(receipt["binding"]["page_id"], self.curve_page_id)
+        page_id = receipt["result"]["page_id"]
+        self.assertEqual(self.window.source_manager.active_id, other_id)
+        self.assertEqual(self.window.source_manager.owner_of(page_id), self.source_4d)
+
     # -- 三维结果：另存 NPZ、重开为独立数据源、逐点核对 ------------------
     def test_volume_3d_action_saves_reopens_and_matches_independent_computation(self):
         path = self.root / "three_d.npz"

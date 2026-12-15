@@ -76,8 +76,9 @@ class AgentControls(unittest.TestCase):
         self.assertEqual(self.w.page_render.s_gamma.value(), 72)
         self.view("rename", title="view copy")
         self.assertEqual(self.ws.current_spec().title, "view copy")
+        self.session.set_policy("ask")
         self.view("delete_page", error="declined")
-        self.session.confirm = lambda *_: True
+        self.session.set_policy("auto")
         self.view("delete_page")
         self.assertIsNone(self.ws.page_by_id(pid))
         self.view("delete_page", error="protected_page")

@@ -204,6 +204,32 @@ class SessionStoreTests(unittest.TestCase):
         loaded = self.store.load(session.id)
         self.assertEqual((loaded.turns, loaded.prompts, loaded.entries), ([], {}, session.entries))
 
+    def test_target_round_trip_and_old_session_compatibility(self):
+        target = {"source_id": "s" * 32, "page_id": "p" * 32, "page_title": "XY 切片",
+                  "sample_alias": "样品 A", "data_scope_id": "full", "pinned_at": 12.5}
+        session = Session(title="目标", target=target, entries=[
+            {"kind": "notice", "text": "任务已完成", "code": "result_ready",
+             "result_page_id": "r" * 32, "result_title": "XY 切片"}])
+        self.store.save(session)
+        loaded = self.store.load(session.id)
+        self.assertEqual(loaded.target, target)
+        self.assertEqual(loaded.entries[0]["result_page_id"], "r" * 32)
+        self.assertEqual(loaded.entries[0]["result_title"], "XY 切片")
+        # Old files without target load with None; malformed targets are dropped, never guessed.
+        data = session.to_dict()
+        data.pop("target")
+        path = self.root / (session.id + ".json")
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.assertIsNone(self.store.load(session.id).target)
+        for bad in ("x", [], {"source_id": "s"}, dict(target, pinned_at="now"),
+                    dict(target, page_title=5), dict(target, data_scope_id=3),
+                    dict(target, source_id=""), dict(target, pinned_at=True)):
+            path.write_text(json.dumps(dict(data, target=bad), ensure_ascii=False), encoding="utf-8")
+            self.assertIsNone(self.store.load(session.id).target, bad)
+        data["target"] = dict(target, unknown="x")
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(self.store.load(session.id).target, target)
+
     def test_default_root_follows_the_environment(self):
         import os
         from unittest.mock import patch

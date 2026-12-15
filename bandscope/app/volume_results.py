@@ -14,6 +14,8 @@ import os
 import shutil
 import tempfile
 import zipfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,11 +34,40 @@ META_KEYS = ("volume_kind", "volume_name", "quantity", "quantity_unit", "plugin_
              "plugin_version", "analysis_params", "analysis_title", "origin_source_id",
              "scan_points", "created_at")
 
+#: 插件体数据结果由绑定任务发起时，用这个上下文标记“另存并打开”不得抢走当前画面。
+_KEEP_CURRENT_VIEW = ContextVar("bandscope_keep_current_view", default=False)
 
-def save_and_open(window, result, *, directory, filename, analysis, task=None) -> dict:
-    """Write one validated volume, commit it without overwriting, open it as a new source."""
+
+@contextmanager
+def preserve_current_view():
+    """把一次绑定助手调用期间打开的体数据源标记为保持当前画面。"""
+    token = _KEEP_CURRENT_VIEW.set(True)
+    try:
+        yield
+    finally:
+        _KEEP_CURRENT_VIEW.reset(token)
+
+
+def preserve_current_view_requested() -> bool:
+    return bool(_KEEP_CURRENT_VIEW.get())
+
+
+def suspend_preserve_current_view() -> bool:
+    """取走标志并暂时清掉，避免嵌套的界面调用误继承。"""
+    value = bool(_KEEP_CURRENT_VIEW.get())
+    if value:
+        _KEEP_CURRENT_VIEW.set(False)
+    return value
+
+
+def save_and_open(window, result, *, directory, filename, analysis, task=None,
+                  activate=True) -> dict:
+    """Write one validated volume, commit it without overwriting, open it as a new source.
+
+    ``activate=False`` opens the new source without changing the active source or page.
+    """
     committed = commit_volume(result, directory=directory, filename=filename, analysis=analysis, task=task)
-    return open_volume(window, committed["path"], committed["saved"])
+    return open_volume(window, committed["path"], committed["saved"], activate=activate)
 
 
 def commit_volume(result, *, directory, filename, analysis, task=None) -> dict:
@@ -83,14 +114,15 @@ def commit_volume(result, *, directory, filename, analysis, task=None) -> dict:
     return {"path": target, "saved": saved}
 
 
-def open_volume(window, path, saved=None) -> dict:
+def open_volume(window, path, saved=None, *, activate=True) -> dict:
     """Open a committed volume through the host and check the host read the same volume."""
-    return _open(window, Path(str(path)), saved if saved is not None else _read_saved(path))
+    return _open(window, Path(str(path)), saved if saved is not None else _read_saved(path),
+                 activate=activate)
 
 
-def reopen(window, path) -> dict:
+def reopen(window, path, *, activate=True) -> dict:
     """Open an already saved volume through the host and check the host read it back."""
-    return open_volume(window, path)
+    return open_volume(window, path, activate=activate)
 
 
 # ---------------------------------------------------------------------------
@@ -396,15 +428,29 @@ def _compare_file(saved, valid, info, created_at, path):
 # ---------------------------------------------------------------------------
 # 打开
 # ---------------------------------------------------------------------------
-def _open(window, path, saved):
+def _open(window, path, saved, *, activate=True):
     """Load the file through the host entry and prove the host read the same volume."""
     target = str(path)
     manager = getattr(window, "source_manager", None)
     if manager is None:
         raise Rejected("open_failed", path=target, reason="no_workspace")
     before = set(manager.session_ids())
+    previous_id = getattr(manager, "active_id", None) if not activate else None
     try:
-        opened = window.load_data(target)
+        if activate:
+            opened = window.load_data(target)
+        else:
+            opener = getattr(window, "open_npz_source_inactive", None)
+            if callable(opener):
+                opened = opener(target, target)
+            else:
+                # 兼容没有非激活入口的宿主：打开后恢复原活动源与页面。
+                opened = window.load_data(target)
+                if (opened and previous_id
+                        and getattr(manager, "active_id", None) != previous_id):
+                    restore = getattr(window, "activate_source", None)
+                    if not callable(restore) or not restore(previous_id):
+                        raise Rejected("open_failed", path=target, reason="restore_failed")
     except Rejected:
         raise
     except Exception as exc:

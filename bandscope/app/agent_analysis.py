@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 from PyQt5.QtCore import QEventLoop, QTimer
 
+from bandscope.agent import policy
 from bandscope.agent.tools import Rejected, invalid
 from bandscope.app.analysis_operations import (
     EdcAnalysisRequest, register_analysis_page, resolve_target, runtime_for,
@@ -24,9 +25,37 @@ from bandscope.core.data_scope import ScopedDataVolume
 from bandscope.processing.scientific_analysis import Snapshot, Measurement, measure
 from bandscope.rendering.agent_plot import render_plot
 
-LIFETIME = 300
-MAX_RESULTS = 12
-MAX_BYTES = 32 * 1024**2
+LIFETIME = 3600
+MAX_RESULTS = 64
+MAX_BYTES = 256 * 1024**2
+MEASURE_TIMEOUT = 180.0
+
+
+def _cancel_requested(cancelled) -> bool:
+    """Accept None, callable, CancelToken (.cancelled) or threading.Event."""
+    if cancelled is None:
+        return False
+    try:
+        flag = getattr(cancelled, "cancelled", None)
+        if flag is not None:
+            return bool(flag() if callable(flag) else flag)
+        is_set = getattr(cancelled, "is_set", None)
+        if callable(is_set):
+            return bool(is_set())
+        if callable(cancelled):
+            return bool(cancelled())
+    except Exception:
+        return True
+    return False
+
+
+def _report_progress(progress, fraction, message) -> None:
+    if progress is None:
+        return
+    try:
+        progress(float(fraction), str(message))
+    except Exception:
+        pass
 
 
 def snapshot(runtime, spec):
@@ -61,11 +90,31 @@ def snapshot(runtime, spec):
                     spec.page_kind, axis, dict(core.coord_sources))
 
 
+def compute_measure(source, options, *, cancel_token=None, progress=None,
+                    timeout=MEASURE_TIMEOUT, clock=time.monotonic):
+    """后台线程：只接收已核对的 Snapshot 与选项，不触碰 Qt 或窗口控件。
+
+    取消（cancel_token.cancelled / callable / Event）与超时都抛出
+    Rejected("measurement_limit")；progress(fraction, message) 仅作提示。
+    """
+    deadline = clock() + max(0.001, float(timeout))
+
+    def guard():
+        if _cancel_requested(cancel_token) or clock() > deadline:
+            raise Rejected("measurement_limit")
+
+    _report_progress(progress, 0.0, "开始只读测量")
+    guard()
+    result = measure(source, options, guard)
+    _report_progress(progress, 1.0, "只读测量计算完成")
+    return result
+
+
 def _compute(source, args, check):
     """Worker sees only arrays and plain metadata. Keep stop/revoke responsive on both entry paths."""
     future = Future()
     cancel = threading.Event()
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + MEASURE_TIMEOUT
 
     def guard():
         if cancel.is_set() or time.monotonic() > deadline:
@@ -73,7 +122,8 @@ def _compute(source, args, check):
 
     def run():
         try:
-            future.set_result(measure(source, args, guard))
+            future.set_result(compute_measure(source, args, cancel_token=cancel,
+                                              timeout=MEASURE_TIMEOUT))
         except Exception as exc:
             future.set_exception(exc)
 
@@ -144,9 +194,25 @@ def preview_context(temporary, runtime, spec):
                 plot_logical_bounds=dict(x_low=x[0], x_up=x[1], y_low=y[0], y_up=y[1]))
 
 
+def _geometry_compatible(session, old_rev, new_rev):
+    if old_rev == new_rev:
+        return True
+    memory = getattr(session, "memory", None)
+    versions = getattr(memory, "versions", None) if memory is not None else None
+    if not isinstance(versions, dict):
+        return False
+    before = versions.get(old_rev)
+    after = versions.get(new_rev)
+    if not (isinstance(before, dict) and isinstance(after, dict)):
+        return False
+    if before.get("target") != after.get("target"):
+        return False
+    return all(before.get(k) == after.get(k) for k in ("instance", "scan", "axes", "page"))
+
+
 def require_temporary(session, page, rid):
     item = session.results.get(rid)
-    if not item or item.revision != page["revision"] or item.expires <= time.monotonic():
+    if not item or not _geometry_compatible(session, item.revision, page["revision"]) or item.expires <= time.monotonic():
         raise Rejected("result_expired", executed=False, next_action="临时结果无法核对，请按原范围重新试算。")
     return item
 
@@ -157,8 +223,6 @@ def _publish(session, target, page, args, temporary):
     result = temporary.result
     meta = result.summary
     scan = meta["operation"] == "scan"
-    if not temporary.previewed:
-        raise Rejected("preview_required", executed=False, next_action="先按 result_id 调用 preview 核对范围。")
     if scan:
         artifact = "slice_dos"
     elif meta.get("whole_plane"):
@@ -169,12 +233,13 @@ def _publish(session, target, page, args, temporary):
         raise invalid("artifact", "只可提交 scan 或三维主页明确给出法向窗的整幅 map")
     if args["artifact"] != artifact:
         raise invalid("artifact", f"当前试算的对应产物为 {artifact}，请核对预览方向")
-    # A model assertion is never proof of the user's scientific choice.
-    detail = dict(artifact=args["artifact"], source_id=page["source_id"], page_id=page["page_id"],
-                  criterion=args["criterion"], measured=meta, axes=page["axes"])
-    if not session.confirm or not session.confirm("commit_result", detail):
-        raise Rejected("declined")
-    session.recheck(page)
+    needs_confirm = policy.decide(getattr(session, "policy", policy.DEFAULT_LEVEL), policy.COMMIT) == "ask"
+    if needs_confirm:
+        detail = dict(artifact=args["artifact"], source_id=page["source_id"], page_id=page["page_id"],
+                      criterion=args["criterion"], measured=meta, axes=page["axes"])
+        if not session.confirm or not session.confirm("commit_result", detail):
+            raise Rejected("declined")
+        session.recheck(page)
     if temporary.expires <= time.monotonic():
         raise Rejected("result_expired")
     w = session.window
@@ -232,6 +297,51 @@ def _publish(session, target, page, args, temporary):
                 summary=title + "已登记并回读")
 
 
+def prepare_measure(session, target, page, args, *, runtime=None):
+    """界面线程：短暂取数并核对参数，产出可交给后台的 Snapshot 与纯选项。"""
+    now = time.monotonic()
+    results = session.results
+    for rid in list(results):
+        if results[rid].expires <= now:
+            del results[rid]
+    if runtime is None:
+        runtime = runtime_for(session.window, target)
+    source = snapshot(runtime, target.spec)
+    options = _options(session, source, page, args)
+    return source, options
+
+
+def _register_temporary(session, page, options, value):
+    """界面线程：核对大小上限、淘汰旧临时结果、登记并安排过期释放。"""
+    results = session.results
+    item = Temporary(page["revision"], value, options, time.monotonic() + LIFETIME)
+    if item.size > MAX_BYTES:
+        raise Rejected("measurement_limit")
+    while len(results) >= MAX_RESULTS or sum(r.size for r in results.values()) + item.size > MAX_BYTES:
+        del results[next(iter(results))]
+    rid = secrets.token_hex(12)
+    results[rid] = item
+    owner = weakref.ref(session)
+
+    def release():
+        grant = owner()
+        if grant is not None:
+            grant.results.pop(rid, None)
+
+    QTimer.singleShot(LIFETIME * 1000, release)
+    return rid
+
+
+def finish_measure(session, target, page, options, value):
+    """界面线程：复核页面版本、登记临时结果并返回与同步入口一致的回执。"""
+    session.recheck(page)
+    rid = _register_temporary(session, page, options, value)
+    return dict(ok=True, source_id=target.source_id, page_id=target.spec.page_id,
+                revision=page["revision"], result_id=rid,
+                measured=copy.deepcopy(value.summary), axes=page["axes"],
+                summary="只读试算完成 · " + options["operation"])
+
+
 def analysis_call(session, target, name, page, args):
     now = time.monotonic()
     results = session.results
@@ -241,27 +351,9 @@ def analysis_call(session, target, name, page, args):
     runtime = runtime_for(session.window, target)
     base = dict(ok=True, source_id=target.source_id, page_id=target.spec.page_id, revision=page["revision"])
     if name == "measure":
-        source = snapshot(runtime, target.spec)
-        options = _options(session, source, page, args)
+        source, options = prepare_measure(session, target, page, args, runtime=runtime)
         value = _compute(source, options, session._check)
-        session.recheck(page)
-        item = Temporary(page["revision"], value, options, time.monotonic() + LIFETIME)
-        if item.size > MAX_BYTES:
-            raise Rejected("measurement_limit")
-        while len(results) >= MAX_RESULTS or sum(r.size for r in results.values()) + item.size > MAX_BYTES:
-            del results[next(iter(results))]
-        rid = secrets.token_hex(12)
-        results[rid] = item
-        owner = weakref.ref(session)
-
-        def release():
-            grant = owner()
-            if grant is not None:
-                grant.results.pop(rid, None)
-
-        QTimer.singleShot(LIFETIME * 1000, release)
-        return dict(base, result_id=rid, measured=copy.deepcopy(value.summary), axes=page["axes"],
-                    summary="只读试算完成 · " + options["operation"])
+        return finish_measure(session, target, page, options, value)
     rid = args["result_id"]
     item = require_temporary(session, page, rid)
     if name == "commit_result":

@@ -191,7 +191,7 @@ class AgentClients(unittest.TestCase):
         page.save_api.click()
         page.endpoint.setText("https://example.invalid/v1")
         page.save_api.click()
-        self.assertIn("请填写 API 密钥", page.notice.text())
+        self.assertIn("请填写模型服务密钥", page.notice.text())
         self.assertEqual(self.store.list()[0][0].endpoint, ENDPOINT)
         page.key.setText("other-fixture")
         page.save_api.click()
@@ -330,10 +330,10 @@ class AgentClients(unittest.TestCase):
         self.configure()
         p = self.panel
         self.ask("看看当前页", [tool_reply("describe_page", self.target), answer("完成")])
-        self.assertIn("describe_page", feed_text(p))
+        self.assertIn("查看页面", feed_text(p))
         self.assertIn("完成", feed_text(p))
         self.assertFalse(p.tool_panel.isVisible())
-        self.assertEqual(p.tools_toggle.text(), "工具调用 (1)")
+        self.assertEqual(p.tools_toggle.text(), "操作记录 (1)")
         p.tools_toggle.click()
         self.assertTrue(p.tool_panel.isVisible())
         folds = p.tool_list.findChildren(_Fold)
@@ -374,7 +374,7 @@ class AgentClients(unittest.TestCase):
         self.assertNotIn("reasoning_content", json.dumps(seen[2]))
         p._read_snapshot()
         self.assertIn("上下文 42 / 1M", p.usage.toolTip())
-        self.assertIn("本会话累计 84 tokens", p.usage.toolTip())
+        self.assertIn("本会话累计 84", p.usage.toolTip())
         self.assertEqual(p.usage.label, "<1%")
 
     def test_compaction_runs_inside_a_turn_and_is_announced(self):
@@ -424,7 +424,7 @@ class AgentClients(unittest.TestCase):
         for message in messages:
             proc.stdin.write(json.dumps(dict(message, jsonrpc="2.0")).encode()+b"\n")
         proc.stdin.flush()
-        self.spin(lambda: "describe_page" in feed_text(p) or proc.poll() is not None)
+        self.spin(lambda: "查看页面" in feed_text(p) or proc.poll() is not None)
         self.assertIsNone(proc.poll())
         self.spin(lambda: not p.bridge.socket.bytesToWrite())
         time.sleep(.12)
@@ -443,7 +443,7 @@ class AgentClients(unittest.TestCase):
         for present in ("describe_page", "export_1d", "list_plugin_actions", "run_plugin_action"):
             self.assertIn(present, offered)
         self.assertIn("revision", replies[2]["result"]["content"][0]["text"])
-        self.assertEqual(p.tools_toggle.text(), "工具调用 (1)")
+        self.assertEqual(p.tools_toggle.text(), "操作记录 (1)")
         self.assertEqual(p.current.entries[0]["origin"], "mcp")
         self.assertTrue(p.current.saved)
 

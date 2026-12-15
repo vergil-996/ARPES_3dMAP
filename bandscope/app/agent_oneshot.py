@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -438,9 +439,24 @@ def _is_cancelled(cancelled):
     if cancelled is None:
         return False
     try:
+        flag = getattr(cancelled, "cancelled", None)
+        if flag is not None:
+            return bool(flag() if callable(flag) else flag)
+        is_set = getattr(cancelled, "is_set", None)
+        if callable(is_set):
+            return bool(is_set())
         return bool(cancelled())
     except Exception:
         return True
+
+
+def _report_progress(progress, fraction, message) -> None:
+    if progress is None:
+        return
+    try:
+        progress(float(fraction), str(message))
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -2169,25 +2185,88 @@ def _cancel_task(cancelled):
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Staged public entry points (UI-thread prepare/finish, background phases)
 # ---------------------------------------------------------------------------
-def run(window, args, *, sources, directory, cancelled=None) -> dict:
-    """Execute one declared one-off computation; return a JSON-safe receipt."""
-    started_at = time.monotonic()
+@dataclass
+class PreparedRun:
+    """One declared one-off computation split into UI-thread and background phases.
+
+    prepare_run (GUI) -> run_synthetic (background) -> load_real_inputs (GUI) ->
+    run_real (background) -> finish_run (GUI).  Background phases only use the
+    verified plan fields and never touch window or Qt.
+    """
+    window: object = field(repr=False)
+    directory: object
+    clean: dict
+    code_info: dict
+    outputs: list
+    plans: list
+    planned_outputs: list
+    timeout: float
+    request_id: str
+    synthetic: list
+    synthetic_outputs: list
+    started_at: float
+    executed: bool = False
+    saved_files: list = field(default_factory=list)
+    runner: object = None
+    root: object = None
+    loaded: object = None
+    real_outputs: object = None
+    arrays: object = None
+    closed: bool = False
+
+
+def _failure_from_exception(request_id, executed, saved_files, exc) -> dict:
+    details = dict(exc.details)
+    code = str(exc.code)
+    next_action = details.pop("next_action", "")
+    receipt = _failure(code, request_id=request_id, executed=executed, **details)
+    if saved_files and "saved" not in receipt:
+        receipt["saved"] = list(saved_files)
+    if next_action:
+        receipt["next_action"] = next_action
+    return receipt
+
+
+def _operation_failed_receipt(request_id, executed, saved_files, exc) -> dict:
+    receipt = _failure("operation_failed", request_id=request_id, executed=executed,
+                       reason=type(exc).__name__,
+                       next_action="一次性计算未完成；没有改写成普通进程，请检查输入后重试。")
+    if saved_files:
+        receipt["saved"] = list(saved_files)
+    return receipt
+
+
+def _cancelled_receipt(request_id, executed, saved_files, phase) -> dict:
+    return _failure("cancelled", request_id=request_id, executed=executed, phase=phase,
+                    saved=list(saved_files),
+                    next_action="已取消并清理临时文件，可重新发起该计算。")
+
+
+def abort_run(stage) -> None:
+    """Close the restricted runner and remove the temporary root (idempotent)."""
+    if stage is None:
+        return
+    runner, stage.runner = stage.runner, None
+    if runner is not None:
+        try:
+            runner.close()
+        except Exception:
+            pass
+    root, stage.root = stage.root, None
+    if root is not None:
+        _remove_tree(root)
+    stage.closed = True
+
+
+def prepare_run(window, args, *, sources, directory, cancelled=None, progress=None):
+    """界面线程：校验、核对来源/输出并构建合成输入；返回 (提前回执, PreparedRun)。"""
     request_id = ""
-    executed = False
-    runner = None
-    root = None
-    saved_files = []
-
-    def cancelled_failure(phase):
-        return _failure("cancelled", request_id=request_id, executed=executed, phase=phase,
-                        saved=list(saved_files),
-                        next_action="已取消并清理临时文件，可重新发起该计算。")
-
+    started_at = time.monotonic()
+    if isinstance(args, dict) and isinstance(args.get("request_id"), str):
+        request_id = args["request_id"]
     try:
-        if isinstance(args, dict) and isinstance(args.get("request_id"), str):
-            request_id = args["request_id"]
         clean = _validate_args(args)
         request_id = clean["request_id"]
         code_info = _validate_code(clean["code"])
@@ -2216,9 +2295,9 @@ def run(window, args, *, sources, directory, cancelled=None) -> dict:
         status = isolation_status()
         if not status.get("ok"):
             return _isolation_failure(request_id, status.get("reason"),
-                                      status.get("detail", ""))
+                                      status.get("detail", "")), None
         if _is_cancelled(cancelled):
-            return cancelled_failure("planning")
+            return _cancelled_receipt(request_id, False, [], "planning"), None
         synthetic = []
         for plan in plans:
             item = dict(plan)
@@ -2232,55 +2311,150 @@ def run(window, args, *, sources, directory, cancelled=None) -> dict:
                 }
             synthetic.append(item)
         synthetic_outputs = _resolve_outputs(outputs, synthetic)
-        try:
-            root = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
-            runner = _make_runner(root, timeout)
-            _execute_phase(runner, phase="synthetic", code=clean["code"], inputs=synthetic,
-                           outputs=synthetic_outputs, params=clean["params"], timeout=timeout,
-                           cancelled=cancelled)
-        except _Cancelled as exc:
-            return cancelled_failure(exc.phase)
-        except Rejected as exc:
-            if str(exc.code) == "isolation_unavailable":
-                return _isolation_failure(request_id, exc.details.get("reason", "launch_failed"),
-                                          "restricted process could not be started")
-            raise
-        except OSError as error:
-            return _isolation_failure(request_id, "launch_failed", type(error).__name__)
-        if _is_cancelled(cancelled):
-            return cancelled_failure("synthetic")
-        loaded = None
-        try:
-            loaded = _load_inputs(window, plans)
-        except _Cancelled as exc:
-            return cancelled_failure(exc.phase)
-        real_outputs = _resolve_outputs(outputs, loaded)
+        stage = PreparedRun(
+            window=window, directory=directory, clean=clean, code_info=code_info,
+            outputs=outputs, plans=plans, planned_outputs=planned_outputs,
+            timeout=timeout, request_id=request_id, synthetic=synthetic,
+            synthetic_outputs=synthetic_outputs, started_at=started_at,
+        )
+        _report_progress(progress, 0.05, "已核对输入")
+        return None, stage
+    except _Cancelled as exc:
+        return _cancelled_receipt(request_id, False, [], exc.phase), None
+    except Rejected as exc:
+        return _failure_from_exception(request_id, False, [], exc), None
+    except Exception as exc:
+        return _operation_failed_receipt(request_id, False, [], exc), None
+
+
+def run_synthetic(stage: PreparedRun, *, cancel_token=None, progress=None):
+    """后台线程：在受限进程中用合成输入验证提交代码的契约。"""
+    if stage.closed:
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, "synthetic")
+    try:
+        stage.root = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
+        stage.runner = _make_runner(stage.root, stage.timeout)
+        _report_progress(progress, 0.1, "合成契约检查")
+        _execute_phase(stage.runner, phase="synthetic", code=stage.clean["code"],
+                       inputs=stage.synthetic, outputs=stage.synthetic_outputs,
+                       params=stage.clean["params"], timeout=stage.timeout,
+                       cancelled=cancel_token)
+        _report_progress(progress, 0.4, "合成契约检查通过")
+    except _Cancelled as exc:
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, exc.phase)
+    except Rejected as exc:
+        abort_run(stage)
+        if str(exc.code) == "isolation_unavailable":
+            return _isolation_failure(stage.request_id, exc.details.get("reason", "launch_failed"),
+                                      "restricted process could not be started")
+        return _failure_from_exception(stage.request_id, stage.executed, stage.saved_files, exc)
+    except OSError as error:
+        abort_run(stage)
+        return _isolation_failure(stage.request_id, "launch_failed", type(error).__name__)
+    except Exception as exc:
+        abort_run(stage)
+        return _operation_failed_receipt(stage.request_id, stage.executed,
+                                         stage.saved_files, exc)
+    if _is_cancelled(cancel_token):
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, "synthetic")
+    return None
+
+
+def load_real_inputs(stage: PreparedRun, window=None, *, cancel_token=None, progress=None):
+    """界面线程：合成契约通过后短时间读取已授权输入快照。"""
+    if stage.closed:
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, "loading")
+    if _is_cancelled(cancel_token):
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, "synthetic")
+    target_window = stage.window if window is None else window
+    try:
+        loaded = _load_inputs(target_window, stage.plans)
+        real_outputs = _resolve_outputs(stage.outputs, loaded)
         if any(item["expected_shape"] != planned["expected_shape"]
-               for item, planned in zip(real_outputs, planned_outputs)):
+               for item, planned in zip(real_outputs, stage.planned_outputs)):
             raise Rejected("input_unavailable", reason="shape_changed",
                            next_action="输入形状已变化，请重新核对后再提交。")
-        if _is_cancelled(cancelled):
-            return cancelled_failure("loading")
-        executed = True
-        try:
-            arrays = _execute_phase(runner, phase="real", code=clean["code"], inputs=loaded,
-                                    outputs=real_outputs, params=clean["params"],
-                                    timeout=timeout, cancelled=cancelled)
-        except _Cancelled as exc:
-            return cancelled_failure(exc.phase)
-        except Rejected as exc:
-            if str(exc.code) == "isolation_unavailable":
-                receipt = _isolation_failure(request_id, exc.details.get("reason", "launch_failed"),
-                                             "restricted process could not be started")
-                receipt["executed"] = False
-                return receipt
-            raise
-        except OSError as error:
-            receipt = _isolation_failure(request_id, "launch_failed", type(error).__name__)
+    except _Cancelled as exc:
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, exc.phase)
+    except Rejected as exc:
+        abort_run(stage)
+        return _failure_from_exception(stage.request_id, stage.executed, stage.saved_files, exc)
+    except Exception as exc:
+        abort_run(stage)
+        return _operation_failed_receipt(stage.request_id, stage.executed,
+                                         stage.saved_files, exc)
+    if _is_cancelled(cancel_token):
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, "loading")
+    stage.loaded = loaded
+    stage.real_outputs = real_outputs
+    _report_progress(progress, 0.5, "已读取已核对输入")
+    return None
+
+
+def run_real(stage: PreparedRun, *, cancel_token=None, progress=None):
+    """后台线程：用已授权输入在受限进程中执行真实计算。"""
+    if stage.closed or stage.loaded is None or stage.real_outputs is None:
+        return _failure("input_unavailable", request_id=stage.request_id,
+                        executed=stage.executed, reason="missing_inputs")
+    stage.executed = True
+    try:
+        _report_progress(progress, 0.55, "受限进程计算")
+        arrays = _execute_phase(stage.runner, phase="real", code=stage.clean["code"],
+                                inputs=stage.loaded, outputs=stage.real_outputs,
+                                params=stage.clean["params"], timeout=stage.timeout,
+                                cancelled=cancel_token)
+        _report_progress(progress, 0.9, "受限进程计算完成")
+    except _Cancelled as exc:
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, exc.phase)
+    except Rejected as exc:
+        abort_run(stage)
+        if str(exc.code) == "isolation_unavailable":
+            receipt = _isolation_failure(stage.request_id,
+                                         exc.details.get("reason", "launch_failed"),
+                                         "restricted process could not be started")
             receipt["executed"] = False
             return receipt
-        if _is_cancelled(cancelled):
-            return cancelled_failure("real")
+        return _failure_from_exception(stage.request_id, stage.executed, stage.saved_files, exc)
+    except OSError as error:
+        abort_run(stage)
+        receipt = _isolation_failure(stage.request_id, "launch_failed", type(error).__name__)
+        receipt["executed"] = False
+        return receipt
+    except Exception as exc:
+        abort_run(stage)
+        return _operation_failed_receipt(stage.request_id, stage.executed,
+                                         stage.saved_files, exc)
+    if _is_cancelled(cancel_token):
+        abort_run(stage)
+        return _cancelled_receipt(stage.request_id, stage.executed, stage.saved_files, "real")
+    stage.arrays = arrays
+    return None
+
+
+def finish_run(stage: PreparedRun, window=None, *, cancel_token=None, progress=None,
+               directory=None) -> dict:
+    """界面线程：生成结果摘要、确认写回并打开体积文件；始终清理临时资源。"""
+    target_window = stage.window if window is None else window
+    target_directory = stage.directory if directory is None else directory
+    request_id = stage.request_id
+    executed = stage.executed
+    saved_files = stage.saved_files
+    clean = stage.clean
+    code_info = stage.code_info
+    timeout = stage.timeout
+    directory = target_directory
+    try:
+        if stage.arrays is None or stage.real_outputs is None or stage.loaded is None:
+            raise RuntimeError("real phase has not completed")
+        arrays = stage.arrays
+        real_outputs = stage.real_outputs
+        loaded = stage.loaded
         output_receipts = []
         for output in real_outputs:
             array = arrays[output["index"]]
@@ -2315,14 +2489,14 @@ def run(window, args, *, sources, directory, cancelled=None) -> dict:
                            "params": clean["params"], "code_sha256": code_info["sha256"]},
                 "scan_points": [] if scan_axis is None else [float(value) for value in scan_axis["values"]],
             }
-            if _is_cancelled(cancelled):
-                return cancelled_failure("save")
+            if _is_cancelled(cancel_token):
+                return _cancelled_receipt(request_id, executed, saved_files, "save")
             try:
                 committed = volume_results.commit_volume(
                     volume_result, directory=directory, filename=output["filename"],
-                    analysis=analysis, task=_cancel_task(cancelled))
+                    analysis=analysis, task=_cancel_task(cancel_token))
             except _Cancelled:
-                return cancelled_failure("save")
+                return _cancelled_receipt(request_id, executed, saved_files, "save")
             except Rejected as exc:
                 details = dict(exc.details)
                 details.pop("path", None)
@@ -2330,14 +2504,14 @@ def run(window, args, *, sources, directory, cancelled=None) -> dict:
                 details["output"] = output["name"]
                 details["saved"] = list(saved_files)
                 raise Rejected(exc.code, **details) from None
-            if _is_cancelled(cancelled):
+            if _is_cancelled(cancel_token):
                 try:
                     Path(committed["path"]).unlink()
                 except OSError:
                     pass
-                return cancelled_failure("save")
+                return _cancelled_receipt(request_id, executed, saved_files, "save")
             try:
-                opened = volume_results.open_volume(window, committed["path"], committed["saved"])
+                opened = volume_results.open_volume(target_window, committed["path"], committed["saved"])
             except Rejected as exc:
                 details = dict(exc.details)
                 details.pop("path", None)
@@ -2358,7 +2532,7 @@ def run(window, args, *, sources, directory, cancelled=None) -> dict:
             output_receipts.append(entry)
         receipt = {
             "ok": True, "request_id": request_id, "executed": True,
-            "elapsed_seconds": round(time.monotonic() - started_at, 3),
+            "elapsed_seconds": round(time.monotonic() - stage.started_at, 3),
             "method": {"entry": "compute", "signature": "compute(inputs, params) -> dict",
                        "dependencies": list(ALLOWED_IMPORTS), "code_chars": code_info["chars"],
                        "code_sha256": code_info["sha256"]},
@@ -2389,31 +2563,40 @@ def run(window, args, *, sources, directory, cancelled=None) -> dict:
                                  "reopening the source") if saved_files else None,
             },
         }
+        _report_progress(progress, 1.0, "完成")
         return receipt
     except _Cancelled as exc:
-        return cancelled_failure(exc.phase)
+        return _cancelled_receipt(request_id, executed, saved_files, exc.phase)
     except Rejected as exc:
-        details = dict(exc.details)
-        code = str(exc.code)
-        next_action = details.pop("next_action", "")
-        receipt = _failure(code, request_id=request_id, executed=executed, **details)
-        if saved_files and "saved" not in receipt:
-            receipt["saved"] = list(saved_files)
-        if next_action:
-            receipt["next_action"] = next_action
-        return receipt
+        return _failure_from_exception(request_id, executed, saved_files, exc)
     except Exception as exc:
-        receipt = _failure("operation_failed", request_id=request_id, executed=executed,
-                           reason=type(exc).__name__,
-                           next_action="一次性计算未完成；没有改写成普通进程，请检查输入后重试。")
-        if saved_files:
-            receipt["saved"] = list(saved_files)
-        return receipt
+        return _operation_failed_receipt(request_id, executed, saved_files, exc)
     finally:
-        if runner is not None:
-            try:
-                runner.close()
-            except Exception:
-                pass
-        if root is not None:
-            _remove_tree(root)
+        abort_run(stage)
+
+
+def run(window, args, *, sources, directory, cancelled=None, progress=None) -> dict:
+    """Execute one declared one-off computation; return a JSON-safe receipt.
+
+    Synchronous compatibility wrapper over the staged entry points above; it runs
+    every phase in the calling thread.  ``cancelled`` accepts a callable, a
+    CancelToken or a threading.Event; ``progress`` is progress(fraction, message).
+    """
+    receipt, stage = prepare_run(window, args, sources=sources, directory=directory,
+                                 cancelled=cancelled, progress=progress)
+    if receipt is not None:
+        return receipt
+    try:
+        receipt = run_synthetic(stage, cancel_token=cancelled, progress=progress)
+        if receipt is not None:
+            return receipt
+        receipt = load_real_inputs(stage, window, cancel_token=cancelled, progress=progress)
+        if receipt is not None:
+            return receipt
+        receipt = run_real(stage, cancel_token=cancelled, progress=progress)
+        if receipt is not None:
+            return receipt
+        return finish_run(stage, window, cancel_token=cancelled, progress=progress)
+    finally:
+        abort_run(stage)
+

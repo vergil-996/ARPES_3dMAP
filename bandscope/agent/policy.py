@@ -14,6 +14,7 @@ DEFAULT_LEVEL = AUTO
 
 READ = "read"
 SENSITIVE = "sensitive"
+EXPORT = "export"
 CHOICE = "choice"
 ONESHOT = "oneshot"
 COMMIT = "commit"
@@ -26,26 +27,27 @@ RELOAD = "reload"
 INSTALL = "install"
 
 OP_CLASSES = (
-    READ, SENSITIVE, CHOICE, ONESHOT, COMMIT, PROJECT_EDIT, PROJECT_CHECK,
+    READ, SENSITIVE, EXPORT, CHOICE, ONESHOT, COMMIT, PROJECT_EDIT, PROJECT_CHECK,
     SYNTHETIC_TEST, FIX_CODE, FIRST_LOAD, RELOAD, INSTALL,
 )
 
 _DECISIONS = {
     READ: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
-    SENSITIVE: {ASK: "ask", AUTO: "ask", ALWAYS: "auto"},
+    SENSITIVE: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
+    EXPORT: {ASK: "ask", AUTO: "ask", ALWAYS: "auto"},
     CHOICE: {ASK: "user", AUTO: "user", ALWAYS: "user"},
-    ONESHOT: {ASK: "ask", AUTO: "ask", ALWAYS: "auto"},
-    COMMIT: {ASK: "ask", AUTO: "ask", ALWAYS: "ask"},
+    ONESHOT: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
+    COMMIT: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
     PROJECT_EDIT: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
     PROJECT_CHECK: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
     SYNTHETIC_TEST: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
     FIX_CODE: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
-    FIRST_LOAD: {ASK: "ask", AUTO: "ask", ALWAYS: "auto"},
-    RELOAD: {ASK: "ask", AUTO: "ask", ALWAYS: "auto"},
+    FIRST_LOAD: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
+    RELOAD: {ASK: "ask", AUTO: "auto", ALWAYS: "auto"},
     INSTALL: {ASK: "click", AUTO: "click", ALWAYS: "click"},
 }
 
-_FORCED = frozenset({CHOICE, COMMIT, INSTALL})
+_FORCED = frozenset({CHOICE, INSTALL})
 
 _INTERACTION = frozenset({"ask_user", "present_plan", "update_goal", "propose_skill"})
 _READ = frozenset({
@@ -70,6 +72,11 @@ def classify(name, args):
     if name in _INTERACTION:
         return CHOICE
     if name == "run_oneshot_code":
+        outputs = args.get("outputs")
+        if isinstance(outputs, list) and any(
+            isinstance(item, dict) and item.get("filename") for item in outputs
+        ):
+            return EXPORT
         return ONESHOT
     if name in _COMMIT:
         return COMMIT
@@ -83,7 +90,9 @@ def classify(name, args):
         return FIRST_LOAD
     if name == "reload_project":
         return RELOAD
-    if name in ("export_1d", "export_map", "operate_control", "run_plugin_action", "observe_plot"):
+    if name in ("export_1d", "export_map"):
+        return EXPORT
+    if name in ("operate_control", "run_plugin_action", "observe_plot"):
         return SENSITIVE
     if name == "preview":
         return SENSITIVE if args.get("image") else READ
