@@ -136,7 +136,7 @@
       "id": "builtin.display_controls",
       "directory": "display_controls",
       "title": "显示控制",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R6A-DisplayDenoise",
       "provides_services": []
@@ -145,7 +145,7 @@
       "id": "builtin.denoise",
       "directory": "denoise",
       "title": "去噪",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R6A-DisplayDenoise",
       "provides_services": []
@@ -154,7 +154,7 @@
       "id": "builtin.crop_selection",
       "directory": "crop_selection",
       "title": "裁剪与框选",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R6B-CropSelection",
       "provides_services": []
@@ -163,7 +163,7 @@
       "id": "builtin.local_enhancement",
       "directory": "local_enhancement",
       "title": "局部增强",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R6C-EnhancementSlicing",
       "provides_services": []
@@ -172,7 +172,7 @@
       "id": "builtin.slicing",
       "directory": "slicing",
       "title": "切片与路径切片",
-      "status": "planned",
+      "status": "in_progress",
       "required": false,
       "owner": "R6C-EnhancementSlicing",
       "provides_services": []
