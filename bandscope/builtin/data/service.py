@@ -1,0 +1,1340 @@
+"""``IDataService`` implementation (``core.data``) for the bundled data plugin.
+
+Owns loaded data sources in canonical role order, axis reassignment transactions,
+per-source drawing ratios, view/page display-state bindings and read-only snapshot
+capture in three explicit scopes:
+
+* ``displayed_current`` -- what the view shows now: 4D single frame, time-interval
+  sum, or a cropped/sliced 2D or 3D array with honest rotation/flip metadata.
+* ``page_raw`` -- the same crop / interval / slice / mask semantics without display
+  mapping (no E flip, Z rotation or rotation angle applied to metadata).
+* ``source_raw`` -- the complete raw 3D/4D body, read-only, with a lazy block
+  source (``DataSnapshot.blocks``) that never splits the scan axis ``T``.
+
+The service never imports ``bandscope.app``; it reads workspace records only through
+an injected provider returning an ``IWorkspaceService`` implementation.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import tempfile
+import threading
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from bandscope.builtin.data.blocks import ArrayBlockSource
+from bandscope.builtin.data.loader import load_mat_core, load_npz_core
+from bandscope.builtin.data.model import (
+    DataError,
+    SourceCore,
+    build_axis_spec,
+    build_axis_specs,
+    build_scan_spec,
+    honest_axis_unit,
+    is_monotonic_values,
+    is_uniform_values,
+)
+from bandscope.builtin.data.volumes import (
+    normalize_volume_result,
+    write_derived_volume,
+)
+from bandscope.contracts.data import (
+    AxisSpec,
+    DataKind,
+    DataScope,
+    DataSnapshot,
+    NumericVolumeResult,
+    ScanAxisSpec,
+    SourceReceipt,
+    as_readonly,
+)
+from bandscope.contracts.errors import (
+    BandScopeError,
+    ContractError,
+    ErrorCode,
+    StalePluginInstanceError,
+)
+from bandscope.contracts.services import (
+    EVENT_DATA_SOURCE_LOADED,
+    EVENT_DATA_SOURCE_UNLOADED,
+    SourceRecord,
+)
+from bandscope.core.axis_assignment import AxisAssignment
+from bandscope.core.drawing_ratio import DrawingRatio, resolve_default
+
+_KNOWN_DISPLAY_KEYS = frozenset(
+    {
+        "frame_index",
+        "time_range",
+        "slice_axis",
+        "slice_index",
+        "slice_info",
+        "crop_bounds",
+        "mask",
+        "e_flipped",
+        "z_rotated",
+        "rotation_deg",
+        "denoise",
+        "applied_ops",
+    }
+)
+_AXIS_ROLES = ("X", "Y", "E")
+_SLICE_AXIS_BY_NAME = {"X": 0, "Y": 1, "E": 2}
+
+
+def _default_derived_root() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(str(base)) / "BandScope" / "derived"
+
+
+def _cleanup_temp(path: Path) -> None:
+    try:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink()
+    except OSError:
+        pass
+
+
+@dataclass
+class _SourceEntry:
+    source_id: str
+    display_name: str
+    file_path: Optional[str]
+    core: SourceCore
+    generation: int
+    temp_paths: List[Path] = field(default_factory=list)
+
+
+@dataclass
+class _Binding:
+    source_id: Optional[str] = None
+    page_id: Optional[str] = None
+    display_state: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _CaptureRequest:
+    view_id: Optional[str]
+    page_id: Optional[str]
+    source_id: Optional[str]
+    display_state: Dict[str, Any]
+
+
+class DataService:
+    """Concrete ``IDataService`` provider with a small plugin-local extension API.
+
+    Extension methods used by the bundled shell/workspace plugins and tests:
+    ``load_source``, ``unload_source``, ``list_sources``, ``switch_source``,
+    ``get_assignment``, ``auto_assignment``, ``reassign_axes``, ``reset_axes``,
+    ``drawing_ratio``, ``set_drawing_ratio``, ``bind_view``, ``bind_page``,
+    ``update_display_state``.
+    """
+
+    def __init__(
+        self,
+        *,
+        compute: Any = None,
+        logger: Optional[logging.Logger] = None,
+        derived_root: Optional[Any] = None,
+        workspace_provider: Optional[Callable[[], Any]] = None,
+        event_publisher: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
+    ) -> None:
+        self._compute = compute
+        self._logger = logger or logging.getLogger("bandscope.builtin.data")
+        self._derived_root = Path(str(derived_root)) if derived_root else _default_derived_root()
+        self._workspace_provider = workspace_provider
+        self._event_publisher = event_publisher
+        self._lock = threading.RLock()
+        self._sources: Dict[str, _SourceEntry] = {}
+        self._order: List[str] = []
+        self._active_source_id: Optional[str] = None
+        self._generation_counter = 0
+        self._valid_generations: set = set()
+        self._view_bindings: Dict[str, _Binding] = {}
+        self._page_bindings: Dict[str, _Binding] = {}
+        self._active_view_id: Optional[str] = None
+        self._active_page_id: Optional[str] = None
+        self._drawing_ratios: Dict[str, DrawingRatio] = {}
+        self._closed = False
+
+    # -- lifecycle --------------------------------------------------------
+
+    def health_check(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                for entry in self._sources.values():
+                    core = entry.core
+                    if core.raw_data is None or core.axis_assignment is None:
+                        return False
+                    if core.raw_data.ndim != 4:
+                        return False
+            except Exception:
+                return False
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            generations = list(self._valid_generations)
+            self._valid_generations.clear()
+            temp_paths: List[Path] = []
+            unloaded_ids: List[str] = []
+            for entry in self._sources.values():
+                temp_paths.extend(entry.temp_paths)
+                unloaded_ids.append(entry.source_id)
+            self._sources.clear()
+            self._order.clear()
+            self._active_source_id = None
+            self._view_bindings.clear()
+            self._page_bindings.clear()
+            self._active_view_id = None
+            self._active_page_id = None
+            self._drawing_ratios.clear()
+            compute = self._compute
+        for generation in generations:
+            self._notify_invalidated(generation, compute)
+        for path in temp_paths:
+            _cleanup_temp(path)
+        for source_id in unloaded_ids:
+            self._publish_event(EVENT_DATA_SOURCE_UNLOADED, {"source_id": source_id})
+
+    def _publish_event(self, topic: str, payload: Mapping[str, Any]) -> None:
+        publisher = self._event_publisher
+        if publisher is None:
+            return
+        try:
+            publisher(topic, dict(payload))
+        except Exception as exc:  # noqa: BLE001 - 事件通知失败不影响数据操作结果
+            try:
+                self._logger.warning("数据事件发布失败 %s: %s", topic, exc)
+            except Exception:
+                pass
+
+    def set_workspace_provider(self, provider: Optional[Callable[[], Any]]) -> None:
+        with self._lock:
+            self._workspace_provider = provider
+
+    def set_compute_service(self, compute: Any) -> None:
+        with self._lock:
+            self._compute = compute
+
+    def _notify_invalidated(self, generation: int, compute: Any = None) -> None:
+        compute = self._compute if compute is None else compute
+        if compute is None:
+            return
+        invalidate = getattr(compute, "invalidate_generation", None)
+        if callable(invalidate):
+            try:
+                invalidate(int(generation))
+            except Exception as exc:
+                try:
+                    self._logger.warning("通知计算服务作废数据代次失败：%s", exc)
+                except Exception:
+                    pass
+
+    # -- internal helpers -------------------------------------------------
+
+    def _next_generation_locked(self) -> int:
+        self._generation_counter += 1
+        self._valid_generations.add(self._generation_counter)
+        return self._generation_counter
+
+    @staticmethod
+    def _next_source_id() -> str:
+        return "src-" + uuid.uuid4().hex[:12]
+
+    def is_generation_current(self, generation: int) -> bool:
+        try:
+            value = int(generation)
+        except (TypeError, ValueError):
+            return False
+        with self._lock:
+            return value in self._valid_generations
+
+    def current_generation(self) -> int:
+        with self._lock:
+            return int(self._generation_counter)
+
+    def _entry_or_raise(self, source_id: Optional[str]) -> _SourceEntry:
+        with self._lock:
+            if source_id is None:
+                source_id = self._active_source_id
+            if source_id is None:
+                raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "尚未加载任何数据源，无法抓取数据。")
+            entry = self._sources.get(str(source_id))
+            if entry is None:
+                raise ContractError(ErrorCode.SOURCE_NOT_FOUND, f"数据源不存在：{source_id}")
+            return entry
+
+    # -- sources ----------------------------------------------------------
+
+    def list_sources(self) -> Tuple[Any, ...]:
+        from bandscope.contracts.services import SourceRecord
+
+        with self._lock:
+            records = []
+            for source_id in self._order:
+                entry = self._sources.get(source_id)
+                if entry is None:
+                    continue
+                core = entry.core
+                if core.has_scan_axis:
+                    shape = tuple(int(size) for size in core.raw_data.shape)
+                    dims = ("X", "Y", "E", "T")
+                else:
+                    shape = tuple(int(size) for size in core.raw_data.shape[:3])
+                    dims = ("X", "Y", "E")
+                records.append(
+                    SourceRecord(
+                        source_id=entry.source_id,
+                        display_name=entry.display_name,
+                        file_path=entry.file_path,
+                        shape=shape,
+                        dims=dims,
+                        is_active=(entry.source_id == self._active_source_id),
+                        data_generation=int(entry.generation),
+                    )
+                )
+            return tuple(records)
+
+    def active_source_id(self) -> Optional[str]:
+        with self._lock:
+            return self._active_source_id
+
+    def switch_source(self, source_id: str) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            entry = self._sources.get(str(source_id))
+            if entry is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            self._active_source_id = entry.source_id
+            return SourceReceipt(True, "ok", f"已切换到数据源：{entry.display_name}", source_id=entry.source_id)
+
+    def load_source(
+        self,
+        path,
+        *,
+        display_name: Optional[str] = None,
+        activate: bool = True,
+    ) -> SourceReceipt:
+        target = Path(str(path))
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+        suffix = target.suffix.lower()
+        temp_paths: List[Path] = []
+        try:
+            if suffix == ".npz":
+                core = load_npz_core(target)
+            elif suffix == ".mat":
+                core, converted = load_mat_core(target)
+                temp_paths = [converted, converted.parent]
+            else:
+                return SourceReceipt(False, "input_unavailable", f"不支持的数据文件类型：{target.suffix or '（无后缀）'}")
+        except DataError as exc:
+            for temp in temp_paths:
+                _cleanup_temp(temp)
+            return SourceReceipt(False, exc.code, exc.message)
+        except Exception as exc:
+            for temp in temp_paths:
+                _cleanup_temp(temp)
+            return SourceReceipt(False, "input_unavailable", f"加载数据文件失败：{exc}")
+        label = str(display_name).strip() if display_name is not None else target.stem
+        if not label:
+            label = target.stem or target.name
+        with self._lock:
+            if self._closed:
+                for temp in temp_paths:
+                    _cleanup_temp(temp)
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            source_id = self._next_source_id()
+            generation = self._next_generation_locked()
+            entry = _SourceEntry(
+                source_id=source_id,
+                display_name=label,
+                file_path=str(target),
+                core=core,
+                generation=generation,
+                temp_paths=temp_paths,
+            )
+            self._sources[source_id] = entry
+            self._order.append(source_id)
+            if activate:
+                self._active_source_id = source_id
+            is_active = self._active_source_id == source_id
+            if core.has_scan_axis:
+                shape = tuple(int(size) for size in core.raw_data.shape)
+                dims = ("X", "Y", "E", "T")
+            else:
+                shape = tuple(int(size) for size in core.raw_data.shape[:3])
+                dims = ("X", "Y", "E")
+        record = SourceRecord(
+            source_id=source_id,
+            display_name=label,
+            file_path=str(target),
+            shape=shape,
+            dims=dims,
+            is_active=bool(is_active),
+            data_generation=int(generation),
+        )
+        self._publish_event(
+            EVENT_DATA_SOURCE_LOADED,
+            {
+                "source_id": record.source_id,
+                "display_name": record.display_name,
+                "file_path": record.file_path,
+                "shape": tuple(record.shape),
+                "dims": tuple(record.dims),
+                "is_active": bool(record.is_active),
+                "data_generation": int(record.data_generation),
+            },
+        )
+        return SourceReceipt(
+            True,
+            "ok",
+            f"已加载数据源：{label}",
+            source_id=source_id,
+            file_path=str(target),
+        )
+
+    def unload_source(self, source_id: str) -> SourceReceipt:
+        temp_paths: List[Path] = []
+        generation = None
+        with self._lock:
+            entry = self._sources.pop(str(source_id), None)
+            if entry is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            if entry.source_id in self._order:
+                self._order.remove(entry.source_id)
+            self._valid_generations.discard(entry.generation)
+            generation = entry.generation
+            temp_paths = list(entry.temp_paths)
+            if self._active_source_id == entry.source_id:
+                self._active_source_id = self._order[-1] if self._order else None
+            for view_id in list(self._view_bindings):
+                if self._view_bindings[view_id].source_id == entry.source_id:
+                    del self._view_bindings[view_id]
+            for page_id in list(self._page_bindings):
+                if self._page_bindings[page_id].source_id == entry.source_id:
+                    del self._page_bindings[page_id]
+            self._drawing_ratios.pop(entry.source_id, None)
+        if generation is not None:
+            self._notify_invalidated(generation)
+        for path in temp_paths:
+            _cleanup_temp(path)
+        self._publish_event(EVENT_DATA_SOURCE_UNLOADED, {"source_id": entry.source_id})
+        return SourceReceipt(True, "ok", f"已卸载数据源：{entry.display_name}", source_id=entry.source_id)
+
+    # -- axes -------------------------------------------------------------
+
+    def list_axes(self, source_id: Optional[str] = None) -> Tuple[AxisSpec, ...]:
+        entry = self._entry_or_raise(source_id)
+        core = entry.core
+        axes: List[AxisSpec] = list(build_axis_specs(core))
+        if core.has_scan_axis:
+            values = core.coords["delay"]
+            axes.append(
+                AxisSpec(
+                    role="T",
+                    label=str(core.scan_name),
+                    unit=honest_axis_unit(core, "T"),
+                    values=as_readonly(np.asarray(values)),
+                    is_monotonic=is_monotonic_values(values),
+                    is_uniform=is_uniform_values(values),
+                    is_flipped_display=False,
+                )
+            )
+        return tuple(axes)
+
+    def scan_axis(self, source_id: Optional[str] = None) -> Optional[ScanAxisSpec]:
+        entry = self._entry_or_raise(source_id)
+        return build_scan_spec(entry.core)
+
+    def get_assignment(self, source_id: Optional[str] = None) -> AxisAssignment:
+        entry = self._entry_or_raise(source_id)
+        return entry.core.axis_assignment.clone()
+
+    def auto_assignment(self, source_id: Optional[str] = None) -> AxisAssignment:
+        entry = self._entry_or_raise(source_id)
+        return entry.core.auto_axis_assignment.clone()
+
+    def coordinate_candidates(self, source_id: Optional[str] = None) -> Dict[str, np.ndarray]:
+        entry = self._entry_or_raise(source_id)
+        return dict(entry.core.coordinate_candidates)
+
+    @staticmethod
+    def _coerce_assignment(core: SourceCore, value: Any) -> AxisAssignment:
+        if isinstance(value, AxisAssignment):
+            return value.clone()
+        if isinstance(value, Mapping):
+            data = dict(value)
+            data.setdefault("array_key", core.array_key)
+            data.setdefault("original_shape", list(core.axis_assignment.original_shape))
+            if "role_order" not in data or "axis_roles" not in data:
+                raise ValueError("轴分配映射缺少 role_order 或 axis_roles。")
+            if "scan_type" not in data and "scan_kind" in data:
+                data["scan_type"] = data["scan_kind"]
+            if isinstance(data.get("axis_roles"), Mapping):
+                data["axis_roles"] = dict(data["axis_roles"])
+            if isinstance(data.get("coord_keys"), Mapping):
+                data["coord_keys"] = dict(data["coord_keys"])
+            if isinstance(data.get("coord_units"), Mapping):
+                data["coord_units"] = dict(data["coord_units"])
+            return AxisAssignment.from_layout(data)
+        raise ValueError("轴分配必须是 AxisAssignment 或布局映射。")
+
+    def reassign_axes(
+        self,
+        source_id: str,
+        assignment: Any,
+        *,
+        as_new_source: bool = False,
+        restore_original_coordinates: bool = False,
+    ) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            entry = self._sources.get(str(source_id))
+            if entry is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            old_core = entry.core
+        try:
+            coerced = self._coerce_assignment(old_core, assignment)
+            updated = coerced.clone()
+            updated.manual = True
+            new_core = old_core.copy_with_assignment(
+                updated, restore_original_coordinates=restore_original_coordinates
+            )
+        except Exception as exc:
+            # Transaction boundary: the existing source stays untouched on any failure.
+            return SourceReceipt(False, "invalid_params", f"轴分配无效：{exc}")
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            current = self._sources.get(str(source_id))
+            if current is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            if as_new_source:
+                new_id = self._next_source_id()
+                generation = self._next_generation_locked()
+                label = current.display_name + "（重分配）"
+                created = _SourceEntry(
+                    source_id=new_id,
+                    display_name=label,
+                    file_path=None,
+                    core=new_core,
+                    generation=generation,
+                )
+                self._sources[new_id] = created
+                self._order.append(new_id)
+                return SourceReceipt(True, "ok", f"已按新轴分配建立数据源：{label}", source_id=new_id)
+            old_generation = current.generation
+            new_generation = self._next_generation_locked()
+            self._valid_generations.discard(old_generation)
+            current.core = new_core
+            current.generation = new_generation
+        self._notify_invalidated(old_generation)
+        return SourceReceipt(True, "ok", "轴分配已更新。", source_id=current.source_id)
+
+    def reset_axes(self, source_id: str, *, as_new_source: bool = False) -> SourceReceipt:
+        entry = self._entry_or_raise(source_id)
+        return self.reassign_axes(
+            source_id,
+            entry.core.auto_axis_assignment,
+            as_new_source=as_new_source,
+            restore_original_coordinates=True,
+        )
+
+    # -- drawing ratio ----------------------------------------------------
+
+    def drawing_ratio(self, source_id: Optional[str] = None) -> DrawingRatio:
+        entry = self._entry_or_raise(source_id)
+        with self._lock:
+            return self._drawing_ratios.get(entry.source_id, DrawingRatio())
+
+    def default_drawing_ratio(self, source_id: Optional[str] = None):
+        entry = self._entry_or_raise(source_id)
+        core = entry.core
+        coords = {role: core.coords[role] for role in _AXIS_ROLES}
+        sources = {role: core.coord_sources.get(role) for role in _AXIS_ROLES}
+        units = {role: core.coord_units.get(role) for role in _AXIS_ROLES}
+        return resolve_default(coords, sources, units)
+
+    def set_drawing_ratio(self, source_id: str, ratio: Any) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            entry = self._sources.get(str(source_id))
+            if entry is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+        try:
+            if isinstance(ratio, DrawingRatio):
+                value = ratio
+            elif isinstance(ratio, Mapping):
+                value = DrawingRatio.from_mapping(ratio)
+            elif isinstance(ratio, (list, tuple)) and len(ratio) == 3:
+                value = DrawingRatio(x=ratio[0], y=ratio[1], e=ratio[2])
+            else:
+                raise ValueError("绘制比例必须是 DrawingRatio、三元素序列或映射。")
+        except (ValueError, TypeError) as exc:
+            return SourceReceipt(False, "invalid_params", f"绘制比例无效：{exc}")
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            if entry.source_id not in self._sources:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            self._drawing_ratios[entry.source_id] = value
+        return SourceReceipt(True, "ok", "绘制比例已更新。", source_id=entry.source_id)
+
+    def set_drawing_ratio_axis(self, source_id: str, axis: str, value: Any) -> SourceReceipt:
+        with self._lock:
+            entry = self._sources.get(str(source_id))
+            if entry is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            current = self._drawing_ratios.get(entry.source_id, DrawingRatio())
+        try:
+            updated = current.with_axis(axis, value)
+        except (ValueError, TypeError) as exc:
+            return SourceReceipt(False, "invalid_params", f"绘制比例无效：{exc}")
+        return self.set_drawing_ratio(source_id, updated)
+
+    def reset_drawing_ratio(self, source_id: str) -> SourceReceipt:
+        return self.set_drawing_ratio(source_id, DrawingRatio())
+
+    # -- view / page bindings ---------------------------------------------
+
+    def _binding_receipt(self, source_id: Optional[str], message: str) -> SourceReceipt:
+        return SourceReceipt(True, "ok", message, source_id=source_id)
+
+    def bind_view(
+        self,
+        view_id: str,
+        *,
+        source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        display_state: Optional[Mapping[str, Any]] = None,
+    ) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            resolved_source = source_id
+            if resolved_source is None and page_id is not None:
+                page_binding = self._page_bindings.get(str(page_id))
+                if page_binding is not None:
+                    resolved_source = page_binding.source_id
+            if resolved_source is not None and str(resolved_source) not in self._sources:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{resolved_source}")
+            state = dict(display_state or {})
+            self._view_bindings[str(view_id)] = _Binding(
+                source_id=str(resolved_source) if resolved_source is not None else None,
+                page_id=str(page_id) if page_id is not None else None,
+                display_state=state,
+            )
+            if self._active_view_id is None:
+                self._active_view_id = str(view_id)
+            return self._binding_receipt(resolved_source, f"视图 {view_id} 已绑定。")
+
+    def bind_page(
+        self,
+        page_id: str,
+        *,
+        source_id: Optional[str] = None,
+        display_state: Optional[Mapping[str, Any]] = None,
+    ) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            if source_id is not None and str(source_id) not in self._sources:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            self._page_bindings[str(page_id)] = _Binding(
+                source_id=str(source_id) if source_id is not None else None,
+                page_id=str(page_id),
+                display_state=dict(display_state or {}),
+            )
+            if self._active_page_id is None:
+                self._active_page_id = str(page_id)
+            return self._binding_receipt(source_id, f"页面 {page_id} 已绑定。")
+
+    def update_display_state(self, view_id: str, changes: Mapping[str, Any]) -> SourceReceipt:
+        if not isinstance(changes, Mapping):
+            return SourceReceipt(False, "invalid_params", "display_state 更新必须是映射。")
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            binding = self._view_bindings.get(str(view_id))
+            if binding is None:
+                return SourceReceipt(False, "view_not_found", f"视图未绑定数据：{view_id}")
+            merged = dict(binding.display_state)
+            merged.update(dict(changes))
+            binding.display_state = merged
+            return self._binding_receipt(binding.source_id, f"视图 {view_id} 显示状态已更新。")
+
+    def unbind_view(self, view_id: str) -> None:
+        with self._lock:
+            self._view_bindings.pop(str(view_id), None)
+            if self._active_view_id == str(view_id):
+                self._active_view_id = next(iter(self._view_bindings), None)
+
+    def unbind_page(self, page_id: str) -> None:
+        with self._lock:
+            self._page_bindings.pop(str(page_id), None)
+            if self._active_page_id == str(page_id):
+                self._active_page_id = next(iter(self._page_bindings), None)
+
+    def set_active_page(self, page_id: Optional[str]) -> None:
+        with self._lock:
+            self._active_page_id = str(page_id) if page_id is not None else None
+
+    def set_active_view(self, view_id: Optional[str]) -> None:
+        with self._lock:
+            self._active_view_id = str(view_id) if view_id is not None else None
+
+    # -- workspace event wiring -------------------------------------------
+
+    def _on_workspace_view_opened(self, payload: Mapping[str, Any]) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        view_id = str(payload.get("view_id") or "").strip()
+        if not view_id:
+            return
+        view_state = str(payload.get("view_state") or "bound")
+        page_id = payload.get("page_id")
+        if view_state == "empty" or not page_id:
+            self.unbind_view(view_id)
+            return
+        source_id = payload.get("source_id")
+        self.bind_view(
+            view_id,
+            source_id=str(source_id) if source_id is not None else None,
+            page_id=str(page_id),
+        )
+
+    def _on_workspace_view_closed(self, payload: Mapping[str, Any]) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        view_id = str(payload.get("view_id") or "").strip()
+        if view_id:
+            self.unbind_view(view_id)
+
+    def _on_workspace_page_created(self, payload: Mapping[str, Any]) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        page_id = str(payload.get("page_id") or "").strip()
+        if not page_id:
+            return
+        source_id = payload.get("source_id")
+        self.bind_page(
+            page_id,
+            source_id=str(source_id) if source_id is not None else None,
+        )
+
+    def _on_workspace_page_deleted(self, payload: Mapping[str, Any]) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        page_id = str(payload.get("page_id") or "").strip()
+        if not page_id:
+            return
+        with self._lock:
+            stale_views = [
+                view_id
+                for view_id, binding in self._view_bindings.items()
+                if binding.page_id == page_id
+            ]
+        for view_id in stale_views:
+            self.unbind_view(view_id)
+        self.unbind_page(page_id)
+
+    def _on_workspace_source_changed(self, payload: Mapping[str, Any]) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        source_id = payload.get("source_id")
+        with self._lock:
+            if source_id is None:
+                self._active_source_id = None
+                return
+            sid = str(source_id).strip()
+            if sid and sid in self._sources:
+                self._active_source_id = sid
+
+    # -- workspace lookup -------------------------------------------------
+
+    def _workspace(self) -> Any:
+        provider = self._workspace_provider
+        if provider is None:
+            return None
+        try:
+            return provider()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _workspace_view(workspace: Any, view_id: Optional[str]):
+        if workspace is None:
+            return None
+        try:
+            if view_id is not None:
+                views = workspace.list_views() or ()
+                for record in views:
+                    if str(getattr(record, "view_id", "")) == str(view_id):
+                        return record
+                return None
+            return workspace.active_view()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _workspace_page(workspace: Any, page_id: Optional[str]):
+        if workspace is None:
+            return None
+        try:
+            if page_id is not None:
+                return workspace.get_page(str(page_id))
+            return workspace.active_page()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _workspace_display_state(page: Any) -> Dict[str, Any]:
+        if page is None:
+            return {}
+        provenance = getattr(page, "provenance", None)
+        if not isinstance(provenance, Mapping):
+            return {}
+        nested = provenance.get("display_state")
+        if isinstance(nested, Mapping):
+            return dict(nested)
+        params = provenance.get("params")
+        if isinstance(params, Mapping):
+            return {key: value for key, value in params.items() if key in _KNOWN_DISPLAY_KEYS}
+        return {key: value for key, value in provenance.items() if key in _KNOWN_DISPLAY_KEYS}
+
+    def _resolve_target(self, view_id: Optional[str], page_id: Optional[str]) -> _CaptureRequest:
+        with self._lock:
+            explicit_view = view_id is not None
+            explicit_page = page_id is not None
+            workspace = self._workspace()
+            resolved_view = str(view_id) if explicit_view else None
+            resolved_page = str(page_id) if explicit_page else None
+            ws_view = None
+            if explicit_view:
+                ws_view = self._workspace_view(workspace, resolved_view)
+            elif not explicit_page:
+                ws_view = self._workspace_view(workspace, None)
+                if ws_view is not None:
+                    candidate = getattr(ws_view, "view_id", None)
+                    if candidate is not None:
+                        resolved_view = str(candidate)
+                elif self._active_view_id is not None:
+                    resolved_view = self._active_view_id
+                    ws_view = self._workspace_view(workspace, resolved_view)
+            binding_view = self._view_bindings.get(resolved_view) if resolved_view else None
+            if resolved_page is None and binding_view is not None and binding_view.page_id:
+                resolved_page = binding_view.page_id
+            if resolved_page is None and ws_view is not None:
+                candidate = getattr(ws_view, "page_id", None)
+                if candidate:
+                    resolved_page = str(candidate)
+            ws_page = self._workspace_page(workspace, resolved_page)
+            if ws_page is None and resolved_page is None and not explicit_view:
+                ws_page = self._workspace_page(workspace, None)
+                if ws_page is not None:
+                    candidate = getattr(ws_page, "page_id", None)
+                    if candidate:
+                        resolved_page = str(candidate)
+            if (
+                resolved_page is None
+                and self._active_page_id is not None
+                and self._active_page_id in self._page_bindings
+            ):
+                resolved_page = self._active_page_id
+            binding_page = self._page_bindings.get(resolved_page) if resolved_page else None
+            if explicit_view and binding_view is None and ws_view is None:
+                raise ContractError(ErrorCode.VIEW_NOT_FOUND, f"视图不存在或未绑定：{view_id}")
+            if explicit_page and binding_page is None and ws_page is None:
+                raise ContractError(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{page_id}")
+            view_matches_page = binding_view is not None and binding_view.page_id in (None, resolved_page)
+            ws_view_matches_page = ws_view is not None and (
+                getattr(ws_view, "page_id", None) in (None, resolved_page)
+            )
+            if explicit_page:
+                candidates = [
+                    binding_page.source_id if binding_page is not None else None,
+                    getattr(ws_page, "source_id", None) if ws_page is not None else None,
+                    binding_view.source_id if view_matches_page else None,
+                    getattr(ws_view, "source_id", None) if ws_view_matches_page else None,
+                ]
+            else:
+                candidates = [
+                    binding_view.source_id if view_matches_page else None,
+                    getattr(ws_view, "source_id", None) if ws_view_matches_page else None,
+                    binding_page.source_id if binding_page is not None else None,
+                    getattr(ws_page, "source_id", None) if ws_page is not None else None,
+                ]
+            source_id: Optional[str] = None
+            for candidate in candidates:
+                if candidate:
+                    source_id = str(candidate)
+                    break
+            if source_id is None:
+                source_id = self._active_source_id
+            state: Dict[str, Any] = {}
+            state.update(self._workspace_display_state(ws_page))
+            if binding_page is not None and binding_page.source_id in (None, source_id):
+                state.update(binding_page.display_state)
+            if (
+                view_matches_page
+                and binding_view is not None
+                and binding_view.source_id in (None, source_id)
+            ):
+                state.update(binding_view.display_state)
+            return _CaptureRequest(
+                view_id=resolved_view,
+                page_id=resolved_page,
+                source_id=source_id,
+                display_state=state,
+            )
+
+    # -- snapshot capture -------------------------------------------------
+
+    def capture_view_data(
+        self,
+        view_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        *,
+        scope: str = "displayed_current",
+    ) -> DataSnapshot:
+        with self._lock:
+            if self._closed:
+                raise StalePluginInstanceError("数据服务已停用，无法抓取数据。")
+            if isinstance(scope, DataScope):
+                scope_value = scope.value
+            else:
+                scope_value = str(scope)
+            valid = {item.value for item in DataScope}
+            if scope_value not in valid:
+                raise ContractError(
+                    ErrorCode.INVALID_PARAMS,
+                    f"未知的数据抓取口径：{scope}（应为 displayed_current / page_raw / source_raw）。",
+                )
+            request = self._resolve_target(view_id, page_id)
+            entry = self._entry_or_raise(request.source_id)
+            if scope_value == DataScope.SOURCE_RAW.value:
+                return self._build_source_raw(entry, request)
+            return self._build_scoped_snapshot(entry, request, scope_value)
+
+    def _build_source_raw(self, entry: _SourceEntry, request: _CaptureRequest) -> DataSnapshot:
+        core = entry.core
+        has_scan = core.has_scan_axis
+        if has_scan:
+            array = as_readonly(core.raw_data)
+            kind = DataKind.VOLUME_4D
+            roles = ("X", "Y", "E", "T")
+        else:
+            array = as_readonly(core.raw_data[..., 0])
+            kind = DataKind.VOLUME_3D
+            roles = ("X", "Y", "E")
+        block_source = ArrayBlockSource(
+            array,
+            coords_by_role={
+                "X": core.coords["X"],
+                "Y": core.coords["Y"],
+                "E": core.coords["E"],
+            },
+        )
+        metadata = {
+            "scope": DataScope.SOURCE_RAW.value,
+            "source_shape": tuple(int(size) for size in array.shape),
+            "axes_roles": list(roles),
+            "has_scan_axis": bool(has_scan),
+            "frame_count": int(core.frame_count),
+            "scan_type": str(core.scan_kind) if has_scan else None,
+            "scan_name": str(core.scan_name) if has_scan else None,
+            "file_path": entry.file_path,
+            "block_axes": ["X", "Y", "E"],
+            "scan_axis_never_chunked": True,
+        }
+        return DataSnapshot(
+            scope=DataScope.SOURCE_RAW,
+            kind=kind,
+            source_id=entry.source_id,
+            array=array,
+            axes=build_axis_specs(core),
+            data_generation=int(entry.generation),
+            page_id=request.page_id,
+            view_id=request.view_id,
+            scan=build_scan_spec(core),
+            metadata=metadata,
+            block_source=block_source,
+        )
+
+    @staticmethod
+    def _require_int(value: Any, name: str, *, allow_none: bool = False) -> Optional[int]:
+        if value is None:
+            if allow_none:
+                return None
+            raise ContractError(ErrorCode.INVALID_PARAMS, f"缺少整数参数 {name}。")
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ContractError(ErrorCode.INVALID_PARAMS, f"{name} 必须是整数。")
+        return int(value)
+
+    def _parse_display_state(
+        self,
+        core: SourceCore,
+        state: Mapping[str, Any],
+        scope_value: str,
+    ) -> Dict[str, Any]:
+        if not isinstance(state, Mapping):
+            raise ContractError(ErrorCode.INVALID_PARAMS, "display_state 必须是映射。")
+        has_scan = core.has_scan_axis
+        nx, ny, ne, nt = (int(size) for size in core.raw_data.shape)
+        dims_by_role = {"X": nx, "Y": ny, "E": ne}
+        state = dict(state)
+
+        frame_index_raw = state.get("frame_index")
+        time_range_raw = state.get("time_range")
+        aggregation = "single_volume"
+        frame_index: Optional[int] = None
+        time_range: Optional[Tuple[int, int]] = None
+        time_interval: Optional[Tuple[float, float]] = None
+        default_frame = False
+        if frame_index_raw is not None and time_range_raw is not None:
+            raise ContractError(
+                ErrorCode.INVALID_PARAMS,
+                "display_state 不能同时设置 frame_index 与 time_range。",
+            )
+        if time_range_raw is not None:
+            if not has_scan:
+                raise ContractError(
+                    ErrorCode.INVALID_PARAMS,
+                    "静态三维数据源没有扫描轴，不支持时间区间求和。",
+                )
+            if isinstance(time_range_raw, (str, bytes)) or not isinstance(time_range_raw, (list, tuple)):
+                raise ContractError(ErrorCode.INVALID_PARAMS, "time_range 必须是两个帧索引的序列。")
+            if len(time_range_raw) != 2:
+                raise ContractError(ErrorCode.INVALID_PARAMS, "time_range 必须包含两个帧索引。")
+            low = self._require_int(time_range_raw[0], "time_range[0]")
+            high = self._require_int(time_range_raw[1], "time_range[1]")
+            low, high = min(low, high), max(low, high)
+            if low < 0 or high >= nt:
+                raise ContractError(
+                    ErrorCode.INVALID_PARAMS,
+                    f"time_range [{low}, {high}] 超出扫描帧范围 [0, {nt - 1}]。",
+                )
+            aggregation = "time_interval_sum"
+            time_range = (low, high)
+            scan_values = core.coords["delay"]
+            first = float(scan_values[low])
+            second = float(scan_values[high])
+            time_interval = (min(first, second), max(first, second))
+        elif frame_index_raw is not None:
+            index = self._require_int(frame_index_raw, "frame_index")
+            if not has_scan and index != 0:
+                raise ContractError(ErrorCode.INVALID_PARAMS, "静态三维数据源的 frame_index 只能为 0。")
+            if index < 0 or index >= nt:
+                raise ContractError(
+                    ErrorCode.INVALID_PARAMS,
+                    f"frame_index {index} 超出扫描帧范围 [0, {nt - 1}]。",
+                )
+            aggregation = "single_frame"
+            frame_index = index if has_scan else None
+        elif has_scan:
+            aggregation = "single_frame"
+            frame_index = 0
+            default_frame = True
+        else:
+            aggregation = "single_volume"
+            frame_index = None
+
+        slice_role: Optional[str] = None
+        slice_index: Optional[int] = None
+        slice_axis_raw = state.get("slice_axis")
+        slice_index_raw = state.get("slice_index")
+        slice_info_raw = state.get("slice_info")
+        if slice_axis_raw is None and slice_info_raw is not None:
+            if not isinstance(slice_info_raw, Mapping):
+                raise ContractError(ErrorCode.INVALID_PARAMS, "slice_info 必须是映射。")
+            slice_axis_raw = slice_info_raw.get("axis")
+            slice_index_raw = slice_info_raw.get("index")
+        if slice_axis_raw is not None:
+            if isinstance(slice_axis_raw, str):
+                name = slice_axis_raw.strip().upper()
+                if name not in _SLICE_AXIS_BY_NAME:
+                    raise ContractError(ErrorCode.INVALID_PARAMS, f"slice_axis 必须是 X/Y/E：{slice_axis_raw}")
+                slice_role = name
+            elif (
+                isinstance(slice_axis_raw, (int, np.integer))
+                and not isinstance(slice_axis_raw, bool)
+                and int(slice_axis_raw) in (0, 1, 2)
+            ):
+                slice_role = _AXIS_ROLES[int(slice_axis_raw)]
+            else:
+                raise ContractError(ErrorCode.INVALID_PARAMS, f"slice_axis 必须是 X/Y/E：{slice_axis_raw}")
+            if slice_index_raw is None:
+                raise ContractError(ErrorCode.INVALID_PARAMS, "设置 slice_axis 时必须同时提供 slice_index。")
+            slice_index = self._require_int(slice_index_raw, "slice_index")
+            if slice_index < 0 or slice_index >= dims_by_role[slice_role]:
+                raise ContractError(
+                    ErrorCode.INVALID_PARAMS,
+                    f"slice_index {slice_index} 超出轴 {slice_role} 的范围 [0, {dims_by_role[slice_role] - 1}]。",
+                )
+        elif slice_index_raw is not None:
+            raise ContractError(ErrorCode.INVALID_PARAMS, "未设置 slice_axis 时不能提供 slice_index。")
+
+        crop_map: Dict[str, Tuple[int, int]] = {
+            "X": (0, nx - 1),
+            "Y": (0, ny - 1),
+            "E": (0, ne - 1),
+        }
+        crop_flat: Optional[List[int]] = None
+        crop_raw = state.get("crop_bounds")
+        if crop_raw is not None:
+            if isinstance(crop_raw, (str, bytes)) or not isinstance(crop_raw, (list, tuple)) or len(crop_raw) != 6:
+                raise ContractError(ErrorCode.INVALID_PARAMS, "crop_bounds 必须是六个整数 [X0,X1,Y0,Y1,E0,E1]。")
+            parsed = []
+            for position, item in enumerate(crop_raw):
+                value = self._require_int(item, f"crop_bounds[{position}]")
+                if value < 0:
+                    raise ContractError(ErrorCode.INVALID_PARAMS, "crop_bounds 不能包含负索引。")
+                parsed.append(value)
+            crop_flat = []
+            for axis_pos, role in enumerate(_AXIS_ROLES):
+                low, high = parsed[2 * axis_pos], parsed[2 * axis_pos + 1]
+                if low > high:
+                    low, high = high, low
+                dim = dims_by_role[role]
+                if low < 0 or high >= dim:
+                    raise ContractError(
+                        ErrorCode.INVALID_PARAMS,
+                        f"crop_bounds 在轴 {role} 的范围 [{low}, {high}] 超出 [0, {dim - 1}]。",
+                    )
+                crop_map[role] = (int(low), int(high))
+                crop_flat.extend((int(low), int(high)))
+        if slice_role is not None and slice_index is not None:
+            low, high = crop_map[slice_role]
+            if slice_index < low or slice_index > high:
+                raise ContractError(ErrorCode.INVALID_PARAMS, "切片索引不在裁剪范围内。")
+
+        mapping_active = scope_value == DataScope.DISPLAYED_CURRENT.value
+        if mapping_active:
+            e_flipped = bool(state.get("e_flipped", False))
+            z_rotated = bool(state.get("z_rotated", False))
+            rotation_raw = state.get("rotation_deg", 0.0)
+            if rotation_raw is None:
+                rotation_raw = 0.0
+            if isinstance(rotation_raw, bool) or not isinstance(rotation_raw, (int, float, np.integer, np.floating)):
+                raise ContractError(ErrorCode.INVALID_PARAMS, "rotation_deg 必须是有限数字。")
+            rotation_deg = float(rotation_raw)
+            if not np.isfinite(rotation_deg):
+                raise ContractError(ErrorCode.INVALID_PARAMS, "rotation_deg 必须是有限数字。")
+        else:
+            e_flipped = False
+            z_rotated = False
+            rotation_deg = 0.0
+
+        return {
+            "aggregation": aggregation,
+            "frame_index": frame_index,
+            "time_range": time_range,
+            "time_interval": time_interval,
+            "default_frame": default_frame,
+            "slice_role": slice_role,
+            "slice_index": slice_index,
+            "crop_map": crop_map,
+            "crop_flat": crop_flat,
+            "e_flipped": e_flipped,
+            "z_rotated": z_rotated,
+            "rotation_deg": rotation_deg,
+            "mask": state.get("mask"),
+            "denoise": state.get("denoise"),
+            "applied_ops": state.get("applied_ops"),
+        }
+
+    def _build_scoped_snapshot(
+        self,
+        entry: _SourceEntry,
+        request: _CaptureRequest,
+        scope_value: str,
+    ) -> DataSnapshot:
+        core = entry.core
+        has_scan = core.has_scan_axis
+        parsed = self._parse_display_state(core, request.display_state, scope_value)
+
+        if parsed["aggregation"] == "time_interval_sum":
+            low, high = parsed["time_range"]
+            volume = np.sum(core.raw_data[..., low: high + 1], axis=3, dtype=np.float32)
+        elif parsed["aggregation"] == "single_frame":
+            index = parsed["frame_index"]
+            if index is None:
+                index = 0
+            volume = core.raw_data[..., int(index)]
+        else:
+            volume = core.raw_data[..., 0]
+        volume = as_readonly(np.asarray(volume))
+
+        slice_role = parsed["slice_role"]
+        slice_index = parsed["slice_index"]
+        if slice_role is not None:
+            axis_index = _SLICE_AXIS_BY_NAME[slice_role]
+            sliced = np.take(volume, int(slice_index), axis=axis_index)
+            roles_out = tuple(role for role in _AXIS_ROLES if role != slice_role)
+        else:
+            sliced = volume
+            roles_out = _AXIS_ROLES
+        crop_map = parsed["crop_map"]
+        crop_slices = tuple(slice(crop_map[role][0], crop_map[role][1] + 1) for role in roles_out)
+        data = as_readonly(np.asarray(sliced[crop_slices]))
+
+        mapping_active = scope_value == DataScope.DISPLAYED_CURRENT.value
+        e_flipped = parsed["e_flipped"] if mapping_active else False
+        axes = tuple(
+            build_axis_spec(
+                core,
+                role,
+                ranges={role: crop_map[role] for role in roles_out},
+                is_flipped_display=(e_flipped and role == "E"),
+            )
+            for role in roles_out
+        )
+        kind = DataKind.VOLUME_3D if len(roles_out) == 3 else DataKind.MAP_2D
+        mask = parsed["mask"]
+        if mask is not None:
+            mask_array = np.asarray(mask)
+            if tuple(mask_array.shape) != tuple(data.shape):
+                raise ContractError(
+                    ErrorCode.INVALID_PARAMS,
+                    f"掩膜形状 {tuple(mask_array.shape)} 与抓取结果形状 {tuple(data.shape)} 不一致。",
+                )
+            mask = mask_array
+        metadata: Dict[str, Any] = {
+            "scope": scope_value,
+            "aggregation": parsed["aggregation"],
+            "frame_index": parsed["frame_index"],
+            "time_range": list(parsed["time_range"]) if parsed["time_range"] is not None else None,
+            "time_interval": list(parsed["time_interval"]) if parsed["time_interval"] is not None else None,
+            "default_frame": bool(parsed["default_frame"]),
+            "slice": (
+                {"axis": slice_role, "index": int(slice_index)}
+                if slice_role is not None
+                else None
+            ),
+            "crop_bounds": list(parsed["crop_flat"]) if parsed["crop_flat"] is not None else None,
+            "result_shape": tuple(int(size) for size in data.shape),
+            "axes_roles": list(roles_out),
+            "source_shape": tuple(int(size) for size in core.raw_data.shape),
+            "has_scan_axis": bool(has_scan),
+            "e_flipped": bool(parsed["e_flipped"]) if mapping_active else False,
+            "z_rotated": bool(parsed["z_rotated"]) if mapping_active else False,
+            "rotation_deg": float(parsed["rotation_deg"]) if mapping_active else 0.0,
+        }
+        if parsed["denoise"] is not None:
+            metadata["denoise"] = parsed["denoise"]
+        if parsed["applied_ops"] is not None:
+            metadata["applied_ops"] = parsed["applied_ops"]
+        if not mapping_active:
+            metadata["display_mapping_stripped"] = True
+        return DataSnapshot(
+            scope=DataScope(scope_value),
+            kind=kind,
+            source_id=entry.source_id,
+            array=data,
+            axes=axes,
+            data_generation=int(entry.generation),
+            page_id=request.page_id,
+            view_id=request.view_id,
+            scan=build_scan_spec(core),
+            frame_index=parsed["frame_index"],
+            time_interval=parsed["time_interval"],
+            rotation_deg=float(parsed["rotation_deg"]) if mapping_active else 0.0,
+            e_flipped=bool(parsed["e_flipped"]) if mapping_active else False,
+            z_rotated=bool(parsed["z_rotated"]) if mapping_active else False,
+            mask=mask,
+            metadata=metadata,
+        )
+
+    # -- derived volumes --------------------------------------------------
+
+    def register_derived_volume(self, result: NumericVolumeResult, *, activate: bool = False) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            derived_root = self._derived_root
+        try:
+            normalized = normalize_volume_result(result)
+            target = write_derived_volume(normalized, derived_root)
+        except DataError as exc:
+            return SourceReceipt(False, exc.code, exc.message)
+        except Exception as exc:
+            return SourceReceipt(False, "output_validation_failed", f"派生体另存失败：{exc}")
+        try:
+            core = load_npz_core(target)
+        except DataError as exc:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            return SourceReceipt(False, "output_validation_failed", f"派生体回读打开失败：{exc.message}")
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            source_id = self._next_source_id()
+            generation = self._next_generation_locked()
+            label = normalized.title or normalized.name or target.stem
+            entry = _SourceEntry(
+                source_id=source_id,
+                display_name=label,
+                file_path=str(target),
+                core=core,
+                generation=generation,
+            )
+            self._sources[source_id] = entry
+            self._order.append(source_id)
+            if activate:
+                self._active_source_id = source_id
+            is_active = self._active_source_id == source_id
+            if core.has_scan_axis:
+                shape = tuple(int(size) for size in core.raw_data.shape)
+                dims = ("X", "Y", "E", "T")
+            else:
+                shape = tuple(int(size) for size in core.raw_data.shape[:3])
+                dims = ("X", "Y", "E")
+            record = SourceRecord(
+                source_id=source_id,
+                display_name=label,
+                file_path=str(target),
+                shape=shape,
+                dims=dims,
+                is_active=bool(is_active),
+                data_generation=int(generation),
+            )
+        self._publish_event(
+            EVENT_DATA_SOURCE_LOADED,
+            {
+                "source_id": record.source_id,
+                "display_name": record.display_name,
+                "file_path": record.file_path,
+                "shape": tuple(record.shape),
+                "dims": tuple(record.dims),
+                "is_active": bool(record.is_active),
+                "data_generation": int(record.data_generation),
+            },
+        )
+        return SourceReceipt(
+            True,
+            "ok",
+            f"派生体已另存并打开为独立数据源：{label}",
+            source_id=source_id,
+            file_path=str(target),
+        )

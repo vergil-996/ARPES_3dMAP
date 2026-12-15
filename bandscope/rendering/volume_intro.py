@@ -18,6 +18,7 @@ from typing import Dict, Optional
 import numpy as np
 import pyvista as pv
 from matplotlib import colormaps
+from matplotlib.colors import to_rgba
 
 from bandscope.rendering.color_mapping import LeveledColormap
 
@@ -103,6 +104,62 @@ def cube_faces(count: int) -> np.ndarray:
     faces[:, 1:] = quads
     return faces
 
+
+def particle_cloud_positions(cloud, progress=None) -> np.ndarray:
+    """ParticleCloud3D 的粒子位置；给出 progress 时从 positions 线性插值到 landing。"""
+    positions = np.ascontiguousarray(getattr(cloud, "positions", None), dtype=np.float32)
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise ValueError("ParticleCloud3D 需要 (N, 3) 的 positions。")
+    landing = getattr(cloud, "landing", None)
+    if landing is not None:
+        target = np.ascontiguousarray(landing, dtype=np.float32)
+        if target.shape != positions.shape:
+            raise ValueError("ParticleCloud3D 的 landing 必须与 positions 同形。")
+        if progress is not None:
+            amount = float(progress)
+            if not np.isfinite(amount):
+                raise ValueError("progress 必须是有限值。")
+            positions = positions + np.float32(amount) * (target - positions)
+    return np.ascontiguousarray(positions, dtype=np.float32)
+
+
+def particle_cloud_rgba(cloud, *, cmap="magma", level_info=None) -> np.ndarray:
+    """ParticleCloud3D -> RGBA（逐体素 alpha 揭示通道）。
+
+    ``scalars`` 视为 0~1 显示位置，与体渲染走同一条色带；缺省时取 ``style.color``。
+    逐粒子透明度取 ``cloud.alpha``（缺省全 1），再乘 ``style.alpha``。
+    """
+    positions = np.ascontiguousarray(getattr(cloud, "positions", None), dtype=np.float32)
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise ValueError("ParticleCloud3D 需要 (N, 3) 的 positions。")
+    count = int(positions.shape[0])
+    if count == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    style = getattr(cloud, "style", None)
+    style_alpha = float(getattr(style, "alpha", 1.0) if style is not None else 1.0)
+    scalars = getattr(cloud, "scalars", None)
+    if scalars is not None:
+        scalar_array = np.asarray(scalars, dtype=np.float64).reshape(-1)
+        if scalar_array.shape[0] != count:
+            raise ValueError("ParticleCloud3D 的 scalars 数量必须与 positions 一致。")
+        info = {"gamma_power": 1.0, "colormap_start": 0.0, "colormap_end": 1.0}
+        if level_info is not None:
+            info["colormap_start"] = float(level_info.get("colormap_start", 0.0))
+            info["colormap_end"] = float(level_info.get("colormap_end", 1.0))
+        rgba = np.asarray(intro_rgba(scalar_array, cmap, info), dtype=np.float64)
+    else:
+        color = getattr(style, "color", "#ff8a00") if style is not None else "#ff8a00"
+        base = np.asarray(to_rgba(color), dtype=np.float64)
+        rgba = np.tile(base, (count, 1))
+    alpha_channel = np.ones((count,), dtype=np.float64)
+    raw_alpha = getattr(cloud, "alpha", None)
+    if raw_alpha is not None:
+        alpha_array = np.asarray(raw_alpha, dtype=np.float64).reshape(-1)
+        if alpha_array.shape[0] != count:
+            raise ValueError("ParticleCloud3D 的 alpha 数量必须与 positions 一致。")
+        alpha_channel = np.clip(alpha_array, 0.0, 1.0)
+    rgba[:, 3] = np.clip(rgba[:, 3] * alpha_channel * style_alpha, 0.0, 1.0)
+    return np.ascontiguousarray(rgba, dtype=np.float32)
 
 class VolumeIntroOverlay:
     """绑定到一个 plotter 的入场叠加层，可同时管理多个命名槽。
@@ -197,6 +254,45 @@ class VolumeIntroOverlay:
         self.active = bool(self._actors)
         if render:
             self.plotter.render()
+
+    # ------------------------------------------------------------------ 粒子云叠加层
+    def show_particle_cloud(
+        self,
+        cloud,
+        *,
+        render: bool = True,
+        progress: Optional[float] = None,
+        name: Optional[str] = None,
+        cmap: str = "magma",
+        level_info: Optional[dict] = None,
+    ) -> None:
+        """按声明式 ``ParticleCloud3D`` 叠加层画一帧（逐体素 alpha 揭示通道）。
+
+        与 ``show`` 共用命名槽网格缓存；``positions`` 为空时只清掉该槽。
+        ``progress`` 给出时在 ``positions`` 与 ``landing`` 之间线性插值。
+        """
+        points = particle_cloud_positions(cloud, progress=progress)
+        slot = str(name) if name else f"particle_cloud:{getattr(cloud, 'id', 'cloud')}"
+        count = int(points.shape[0])
+        if count == 0:
+            self.clear(render=render, name=slot)
+            return
+        rgba = particle_cloud_rgba(cloud, cmap=cmap, level_info=level_info)
+        raw_size = getattr(cloud, "size", 1.0)
+        size = float(1.0 if raw_size is None else raw_size)
+        if not np.isfinite(size) or size <= 0.0:
+            raise ValueError("ParticleCloud3D.size 必须为正。")
+        shape = "cube" if str(getattr(cloud, "shape", "point")) == "cube" else "point"
+        self.show(
+            points,
+            rgba,
+            opacity=1.0,
+            size=size,
+            shape=shape,
+            render=render,
+            total=count,
+            name=slot,
+        )
 
     # ------------------------------------------------------------------ 内部
     def _point_pixels(self, size: float) -> float:
@@ -308,5 +404,7 @@ __all__ = [
     "VolumeIntroOverlay",
     "cube_faces",
     "intro_rgba",
+    "particle_cloud_positions",
+    "particle_cloud_rgba",
     "voxel_pixel_size",
 ]

@@ -1,0 +1,1113 @@
+# -*- coding: utf-8 -*-
+"""「插件管理」设置页：已安装 / 官方目录 / 制作工程 / 条目级设置入口。
+
+插件运行时的安装、启用/停用、卸载、工程导入由内核提供。冻结契约没有给出内核插件
+管理服务的签名，因此这里把界面依赖抽象成 `PluginAdminBackend`：
+
+- 默认实现 `DefaultPluginAdminBackend` 优先发现内核可能注册的
+  `kernel.plugin_admin` 服务；官方目录经 `core.updates` 服务（`IUpdateService.fetch_official_catalog()`）
+  获取，不跨插件导入 `builtin.updates` 的内部模块。
+- 没有内核管理服务时如实降级为只读/不可用回执，不伪造安装结果。
+- 测试或后续集成可通过 `ShellService.bind_plugin_admin()` 注入替身/真实后端。
+"""
+from __future__ import annotations
+
+import weakref
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+import bandscope.ui.theme as theme
+from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.services import CORE_UPDATES
+from bandscope.contracts.ui import CommandReceipt
+
+#: 内核可选的插件管理服务 ID（R1 内核就绪后注册即可被自动发现）。
+KERNEL_PLUGIN_ADMIN_SERVICE = "kernel.plugin_admin"
+
+#: 插件的条目级设置页匹配约定：`page_id` 以 `<plugin_id>:` 或 `<plugin_id>.` 开头。
+CATALOG_COLUMNS = ("名称", "版本", "状态", "来源")
+
+
+@dataclass(frozen=True)
+class InstalledPluginInfo:
+    """已安装插件条目（界面展示与操作定位用）。"""
+
+    plugin_id: str
+    name: str = ""
+    version: str = ""
+    enabled: bool = True
+    status_text: str = ""
+    origin: str = ""
+    description: str = ""
+    location: str = ""
+    settings_page_id: str = ""
+    error: str = ""
+    source_label: str = ""
+    removable: bool = True
+
+    def resolved_status(self) -> str:
+        if self.status_text:
+            return self.status_text
+        if self.error:
+            return f"运行出错：{self.error}"
+        return "已启用" if self.enabled else "已停用"
+
+
+@dataclass(frozen=True)
+class AuthoringProjectInfo:
+    plugin_id: str
+    name: str = ""
+    path: str = ""
+    status: str = ""
+
+
+@dataclass(frozen=True)
+class CatalogEntryView:
+    """官方目录里的一行（由 `core.updates` 服务返回的映射转换而来）。"""
+
+    plugin_id: str
+    name: str = ""
+    version: str = ""
+    status: str = ""
+    status_text: str = ""
+    can_install: bool = False
+    signed: bool = False
+    requires_app: str = ""
+    api_version: str = ""
+    notes: str = ""
+    reason: str = ""
+
+    def resolved_status(self) -> str:
+        if self.status_text:
+            return self.status_text
+        return self.status or ("可安装" if self.can_install else "无法确认")
+
+
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    ok: bool = False
+    source: str = ""
+    source_label: str = ""
+    origin: str = ""
+    verified_at: str = ""
+    host_version: str = ""
+    revision: int = 0
+    message: str = ""
+    entries: Tuple[CatalogEntryView, ...] = ()
+
+
+def catalog_snapshot_from_mapping(
+    mapping: Mapping[str, Any], *, fallback_source_label: str = ""
+) -> CatalogSnapshot:
+    """把 `IUpdateService.fetch_official_catalog()` 的映射转成界面快照。"""
+    if not isinstance(mapping, Mapping):
+        return CatalogSnapshot(ok=False, message="更新服务返回了无法识别的目录数据。")
+    ok = bool(mapping.get("ok", True))
+    entries: List[CatalogEntryView] = []
+    for raw in mapping.get("entries") or ():
+        if not isinstance(raw, Mapping):
+            continue
+        plugin_id = str(raw.get("plugin_id") or raw.get("id") or "")
+        if not plugin_id:
+            continue
+        name = str(raw.get("name") or plugin_id)
+        version = str(raw.get("version") or "")
+        status = str(raw.get("status") or ("installable" if ok else ""))
+        can_install = bool(
+            raw.get("can_install", status in ("installable", "update_available"))
+        )
+        status_text = str(raw.get("status_text") or "")
+        if not status_text:
+            if status == "update_available":
+                status_text = f"可更新：{raw.get('installed_version', '—')} → {version}"
+            elif status == "installable":
+                status_text = f"可安装：{version}"
+            elif status == "up_to_date":
+                status_text = f"已是最新（{raw.get('installed_version') or '—'}）"
+            elif status == "incompatible":
+                status_text = f"不兼容：{raw.get('reason') or ''}".rstrip("：")
+            elif status == "not_in_catalog":
+                status_text = "官方目录中没有此插件"
+            else:
+                status_text = status or "无法确认"
+        entries.append(
+            CatalogEntryView(
+                plugin_id=plugin_id,
+                name=name,
+                version=version,
+                status=status,
+                status_text=status_text,
+                can_install=can_install,
+                signed=bool(raw.get("signed", raw.get("signature") is not None)),
+                requires_app=str(raw.get("requires_app") or ""),
+                api_version=str(raw.get("api_version") or ""),
+                notes=str(raw.get("notes") or ""),
+                reason=str(raw.get("reason") or ""),
+            )
+        )
+    return CatalogSnapshot(
+        ok=ok,
+        source=str(mapping.get("source") or ""),
+        source_label=str(mapping.get("source_label") or fallback_source_label or ""),
+        origin=str(mapping.get("origin") or mapping.get("source") or ""),
+        verified_at=str(mapping.get("verified_at") or ""),
+        host_version=str(mapping.get("host_version") or ""),
+        revision=_safe_int(mapping.get("revision"), 0),
+        message=str(mapping.get("message") or ""),
+        entries=tuple(entries),
+    )
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# --------------------------------------------------------------------------- 后端接口
+
+
+class PluginAdminBackend:
+    """插件管理页依赖的后端接口；未实现的动作返回明确失败回执。"""
+
+    def list_installed(self) -> Sequence[InstalledPluginInfo]:
+        return ()
+
+    def list_projects(self) -> Sequence[AuthoringProjectInfo]:
+        return ()
+
+    def projects_directory(self) -> str:
+        return ""
+
+    def catalog_snapshot(self, *, refresh: bool = False) -> CatalogSnapshot:
+        return CatalogSnapshot(ok=False, message="官方目录不可用：更新服务未启用。")
+
+    def install_package(self, path: str) -> CommandReceipt:
+        return self._unsupported("安装插件包")
+
+    def set_enabled(self, plugin_id: str, enabled: bool) -> CommandReceipt:
+        return self._unsupported("启用 / 停用插件")
+
+    def uninstall(self, plugin_id: str) -> CommandReceipt:
+        return self._unsupported("卸载插件")
+
+    def import_project_folder(self, directory: str) -> CommandReceipt:
+        return self._unsupported("从文件夹导入插件工程")
+
+    def open_projects_directory(self) -> CommandReceipt:
+        directory = self.projects_directory()
+        return CommandReceipt(True, ErrorCode.OK.value, f"制作工程目录：{directory}", result=directory)
+
+    def install_catalog_entry(self, entry: CatalogEntryView) -> CommandReceipt:
+        return self._unsupported("从官方目录安装插件")
+
+    def open_install_location(self, plugin_id: str) -> CommandReceipt:
+        return self._unsupported("打开插件安装位置")
+
+    @staticmethod
+    def _unsupported(action: str) -> CommandReceipt:
+        return CommandReceipt(
+            False,
+            ErrorCode.PLUGIN_NOT_LOADED.value,
+            f"{action}需要内核插件管理接口（当前运行环境未提供）。",
+        )
+
+
+def _coerce_receipt(result: Any, *, fallback_code: str = "") -> CommandReceipt:
+    if isinstance(result, CommandReceipt):
+        return result
+    if isinstance(result, Mapping):
+        return CommandReceipt(
+            bool(result.get("ok", False)),
+            str(result.get("code") or fallback_code or "ok"),
+            str(result.get("message") or ""),
+            result.get("result"),
+        )
+    if isinstance(result, bool):
+        return CommandReceipt(
+            result,
+            ErrorCode.OK.value if result else (fallback_code or "operation_failed"),
+            "",
+        )
+    if result is None:
+        return CommandReceipt(True, ErrorCode.OK.value, "")
+    return CommandReceipt(True, ErrorCode.OK.value, str(result), result)
+
+
+#: 后端到外壳上下文操作的弱引用映射（后端对象不持有可直接取回的外壳服务/上下文）。
+_BACKEND_OPS: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+
+
+class DefaultPluginAdminBackend(PluginAdminBackend):
+    """默认后端：发现内核管理服务时委托；可经 `core.updates` 读取官方目录。"""
+
+    def __init__(self, shell_service: Any) -> None:
+        ctx = getattr(shell_service, "_ctx", None)
+
+        def get_service(service_id: str) -> Any:
+            if ctx is None:
+                return None
+            try:
+                return ctx.get_service(service_id, required=False)
+            except Exception:
+                return None
+
+        def data_dir() -> str:
+            if ctx is None:
+                return ""
+            try:
+                return str(ctx.data_dir)
+            except Exception:
+                return ""
+
+        _BACKEND_OPS[self] = (get_service, data_dir)
+
+    def _service(self, service_id: str) -> Any:
+        if str(service_id) not in (CORE_UPDATES, KERNEL_PLUGIN_ADMIN_SERVICE):
+            return None
+        ops = _BACKEND_OPS.get(self)
+        if ops is None:
+            return None
+        return ops[0](service_id)
+
+    def _kernel_admin(self) -> Any:
+        return self._service(KERNEL_PLUGIN_ADMIN_SERVICE)
+
+    def _delegate(self, method_names: Sequence[str], *args: Any) -> Any:
+        admin = self._kernel_admin()
+        if admin is None:
+            return None
+        for name in method_names:
+            method = getattr(admin, name, None)
+            if callable(method):
+                try:
+                    return method(*args)
+                except TypeError:
+                    try:
+                        return method()
+                    except Exception:
+                        return None
+                except Exception as exc:  # noqa: BLE001
+                    return CommandReceipt(False, "plugin_admin_failed", str(exc))
+        return None
+
+    # -- 查询 -------------------------------------------------------------
+
+    def list_installed(self) -> Sequence[InstalledPluginInfo]:
+        admin = self._kernel_admin()
+        if admin is None:
+            return ()
+        method = getattr(admin, "list_installed", None) or getattr(admin, "plugins", None)
+        if not callable(method):
+            return ()
+        try:
+            raw = method()
+        except Exception:
+            return ()
+        result: List[InstalledPluginInfo] = []
+        for item in raw or ():
+            info = self._coerce_installed(item)
+            if info is not None:
+                result.append(info)
+        result.sort(key=lambda info: info.plugin_id)
+        return tuple(result)
+
+    @staticmethod
+    def _coerce_installed(item: Any) -> Optional[InstalledPluginInfo]:
+        if isinstance(item, InstalledPluginInfo):
+            return item
+        if isinstance(item, Mapping):
+            plugin_id = str(item.get("plugin_id") or item.get("id") or "")
+            if not plugin_id:
+                return None
+            return InstalledPluginInfo(
+                plugin_id=plugin_id,
+                name=str(item.get("name") or plugin_id),
+                version=str(item.get("version") or ""),
+                enabled=bool(item.get("enabled", True)),
+                status_text=str(item.get("status_text") or ""),
+                origin=str(item.get("origin") or ""),
+                description=str(item.get("description") or ""),
+                location=str(item.get("location") or item.get("path") or ""),
+                settings_page_id=str(item.get("settings_page_id") or ""),
+                error=str(item.get("error") or ""),
+                source_label=str(item.get("source_label") or ""),
+                removable=bool(item.get("removable", True)),
+            )
+        plugin_id = str(getattr(item, "plugin_id", "") or getattr(item, "id", "") or "")
+        if not plugin_id:
+            return None
+        return InstalledPluginInfo(
+            plugin_id=plugin_id,
+            name=str(getattr(item, "name", "") or getattr(item, "title", "") or plugin_id),
+            version=str(getattr(item, "version", "") or ""),
+            enabled=bool(getattr(item, "enabled", True)),
+            status_text=str(getattr(item, "status_text", "") or ""),
+            origin=str(getattr(item, "origin", "") or ""),
+            description=str(getattr(item, "description", "") or ""),
+            location=str(getattr(item, "location", "") or getattr(item, "path", "") or ""),
+            settings_page_id=str(getattr(item, "settings_page_id", "") or ""),
+            error=str(getattr(item, "error", "") or getattr(item, "last_error", "") or ""),
+            source_label=str(getattr(item, "source_label", "") or ""),
+            removable=bool(getattr(item, "removable", True)),
+        )
+
+    def list_projects(self) -> Sequence[AuthoringProjectInfo]:
+        admin = self._kernel_admin()
+        if admin is None:
+            return ()
+        method = getattr(admin, "list_projects", None)
+        if not callable(method):
+            return ()
+        try:
+            raw = method()
+        except Exception:
+            return ()
+        result: List[AuthoringProjectInfo] = []
+        for item in raw or ():
+            if isinstance(item, AuthoringProjectInfo):
+                result.append(item)
+                continue
+            if isinstance(item, Mapping):
+                plugin_id = str(item.get("plugin_id") or item.get("id") or "")
+                if plugin_id:
+                    result.append(
+                        AuthoringProjectInfo(
+                            plugin_id=plugin_id,
+                            name=str(item.get("name") or plugin_id),
+                            path=str(item.get("path") or ""),
+                            status=str(item.get("status") or ""),
+                        )
+                    )
+                continue
+            plugin_id = str(getattr(item, "plugin_id", "") or getattr(item, "id", "") or "")
+            if plugin_id:
+                result.append(
+                    AuthoringProjectInfo(
+                        plugin_id=plugin_id,
+                        name=str(getattr(item, "name", "") or plugin_id),
+                        path=str(getattr(item, "path", "") or ""),
+                        status=str(getattr(item, "status", "") or ""),
+                    )
+                )
+        return tuple(result)
+
+    def projects_directory(self) -> str:
+        admin = self._kernel_admin()
+        if admin is not None:
+            method = getattr(admin, "projects_directory", None)
+            if callable(method):
+                try:
+                    value = method()
+                    if value:
+                        return str(value)
+                except Exception:
+                    pass
+        ops = _BACKEND_OPS.get(self)
+        if ops is not None:
+            base = ops[1]()
+            if base:
+                try:
+                    return str(Path(base) / "projects")
+                except Exception:
+                    pass
+        return ""
+
+    def catalog_snapshot(self, *, refresh: bool = False) -> CatalogSnapshot:
+        updates = self._service(CORE_UPDATES)
+        if updates is None:
+            return CatalogSnapshot(ok=False, message="官方目录不可用：core.updates 服务未启用。")
+        installed_versions = {
+            info.plugin_id: info.version for info in self.list_installed()
+        }
+        fetch = getattr(updates, "fetch_official_catalog", None)
+        if not callable(fetch):
+            return CatalogSnapshot(ok=False, message="更新服务未实现官方目录接口。")
+        mapping = None
+        try:
+            try:
+                mapping = fetch(installed_versions=installed_versions, refresh=refresh)
+            except TypeError:
+                try:
+                    mapping = fetch(refresh=refresh)
+                except TypeError:
+                    mapping = fetch()
+        except Exception as exc:  # noqa: BLE001
+            return CatalogSnapshot(ok=False, message=str(exc))
+        return catalog_snapshot_from_mapping(mapping)
+
+    # -- 动作 -------------------------------------------------------------
+
+    def install_package(self, path: str) -> CommandReceipt:
+        result = self._delegate(("install_package", "install"), str(path))
+        if result is None:
+            return self._unsupported("安装插件包")
+        return _coerce_receipt(result)
+
+    def set_enabled(self, plugin_id: str, enabled: bool) -> CommandReceipt:
+        result = self._delegate(("set_enabled", "set_plugin_enabled"), str(plugin_id), bool(enabled))
+        if result is None:
+            return self._unsupported("启用 / 停用插件")
+        return _coerce_receipt(result)
+
+    def uninstall(self, plugin_id: str) -> CommandReceipt:
+        result = self._delegate(("uninstall", "remove_plugin"), str(plugin_id))
+        if result is None:
+            return self._unsupported("卸载插件")
+        return _coerce_receipt(result)
+
+    def import_project_folder(self, directory: str) -> CommandReceipt:
+        result = self._delegate(("import_project_folder", "import_project"), str(directory))
+        if result is None:
+            return self._unsupported("从文件夹导入插件工程")
+        return _coerce_receipt(result)
+
+    def open_projects_directory(self) -> CommandReceipt:
+        result = self._delegate(("open_projects_directory",))
+        if result is not None:
+            return _coerce_receipt(result)
+        return super().open_projects_directory()
+
+    def install_catalog_entry(self, entry: CatalogEntryView) -> CommandReceipt:
+        result = self._delegate(("install_catalog_entry",), entry)
+        if result is None:
+            return self._unsupported("从官方目录安装插件")
+        return _coerce_receipt(result)
+
+    def open_install_location(self, plugin_id: str) -> CommandReceipt:
+        result = self._delegate(("open_install_location",), str(plugin_id))
+        if result is None:
+            return self._unsupported("打开插件安装位置")
+        return _coerce_receipt(result)
+
+
+# --------------------------------------------------------------------------- 界面
+
+
+class PluginManagerPage(QWidget):
+    """可嵌入设置窗口的插件管理页。"""
+
+    def __init__(
+        self,
+        shell_service: Any,
+        parent: Optional[QWidget] = None,
+        *,
+        backend: Optional[PluginAdminBackend] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._shell = shell_service
+        self._backend = backend if backend is not None else shell_service.plugin_admin()
+        self._confirm_handler: Optional[Callable[[str, str], bool]] = None
+        self._installed: List[InstalledPluginInfo] = []
+        self._projects: List[AuthoringProjectInfo] = []
+        self._catalog_rows: List[CatalogEntryView] = []
+        self.catalog_snapshot = CatalogSnapshot()
+        self._settings_buttons: Dict[str, QPushButton] = {}
+        self._catalog_install_handler: Optional[Callable[[CatalogEntryView], CommandReceipt]] = None
+        self.setObjectName("PluginManagerPage")
+        self.setProperty("noOuterScroll", True)
+        self._build_ui()
+        self._refresh()
+        self._refresh_catalog(force=False)
+
+    # -- 构建 -------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(10)
+
+        heading = QLabel("插件管理", self)
+        heading.setStyleSheet("font-size: 20px; font-weight: 600;")
+        layout.addWidget(heading)
+
+        self.location_label = QLabel("", self)
+        self.location_label.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
+        self.location_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.location_label)
+
+        top_actions = QHBoxLayout()
+        top_actions.setSpacing(8)
+        self.btn_open_projects = self._button(
+            "打开制作目录", "secondary", self._open_projects_directory
+        )
+        self.btn_import_folder = self._button(
+            "从文件夹导入", "secondary", self._on_import_folder_clicked
+        )
+        self.btn_refresh = self._button("刷新", "secondary", self._refresh)
+        top_actions.addWidget(self.btn_open_projects)
+        top_actions.addWidget(self.btn_import_folder)
+        top_actions.addWidget(self.btn_refresh)
+        top_actions.addStretch(1)
+        layout.addLayout(top_actions)
+
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("PluginManagerTabs")
+        self.tabs.addTab(self._build_installed_tab(), "已安装")
+        self.catalog_tab_index = self.tabs.addTab(self._build_catalog_tab(), "官方目录")
+        self.projects_tab_index = self.tabs.addTab(self._build_projects_tab(), "制作工程")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        layout.addWidget(self.tabs, 1)
+
+        self.message_label = QLabel("", self)
+        self.message_label.setObjectName("PluginManagerMessage")
+        self.message_label.setWordWrap(True)
+        self.message_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.message_label)
+
+    def _button(self, text: str, kind: str, slot: Callable[[], None]) -> QPushButton:
+        button = QPushButton(text, self)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setMinimumHeight(32)
+        button.setAutoDefault(False)
+        theme.style_push_button(button, kind)
+        button.clicked.connect(slot)
+        return button
+
+    def _build_installed_tab(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(10)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.btn_install = self._button("安装插件…", "secondary", self._on_install_clicked)
+        bottom.addWidget(self.btn_install)
+        bottom.addStretch(1)
+        layout.addLayout(bottom)
+
+        self.table = QTableWidget(0, 5, self)
+        self.table.setObjectName("InstalledPluginsTable")
+        self.table.setHorizontalHeaderLabels(["名称", "版本", "状态", "设置", "操作"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(48)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        layout.addWidget(self.table, 1)
+
+        self.details = QLabel("选中一个插件查看详情。", self)
+        self.details.setWordWrap(True)
+        self.details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.details.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.details)
+
+        self.hint = QLabel("", self)
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.hint)
+        return page
+
+    def _build_catalog_tab(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.btn_catalog_refresh = self._button(
+            "刷新目录", "secondary", self._on_catalog_refresh_clicked
+        )
+        top.addWidget(self.btn_catalog_refresh)
+        self.catalog_status = QLabel("尚未获取官方目录。", self)
+        self.catalog_status.setObjectName("CatalogStatusLabel")
+        self.catalog_status.setWordWrap(True)
+        self.catalog_status.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
+        top.addWidget(self.catalog_status, 1)
+        layout.addLayout(top)
+
+        self.catalog_table = QTableWidget(0, len(CATALOG_COLUMNS), self)
+        self.catalog_table.setObjectName("CatalogPluginsTable")
+        self.catalog_table.setHorizontalHeaderLabels(list(CATALOG_COLUMNS))
+        self.catalog_table.verticalHeader().setVisible(False)
+        self.catalog_table.verticalHeader().setDefaultSectionSize(44)
+        self.catalog_table.setShowGrid(False)
+        self.catalog_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.catalog_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.catalog_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        header = self.catalog_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.catalog_table.itemSelectionChanged.connect(self._update_catalog_details)
+        layout.addWidget(self.catalog_table, 1)
+
+        self.catalog_details = QLabel("选中一个插件查看官方目录说明。", self)
+        self.catalog_details.setWordWrap(True)
+        self.catalog_details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.catalog_details.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.catalog_details)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.btn_catalog_install = self._button(
+            "安装 / 更新…", "primary", self._on_catalog_install_clicked
+        )
+        self.btn_catalog_install.setEnabled(False)
+        bottom.addWidget(self.btn_catalog_install)
+        bottom.addStretch(1)
+        layout.addLayout(bottom)
+        return page
+
+    def _build_projects_tab(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(10)
+        self.projects_dir_label = QLabel("", self)
+        self.projects_dir_label.setWordWrap(True)
+        self.projects_dir_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.projects_dir_label.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
+        layout.addWidget(self.projects_dir_label)
+
+        self.projects_table = QTableWidget(0, 3, self)
+        self.projects_table.setObjectName("ProjectsTable")
+        self.projects_table.setHorizontalHeaderLabels(["名称", "路径", "状态"])
+        self.projects_table.verticalHeader().setVisible(False)
+        self.projects_table.verticalHeader().setDefaultSectionSize(40)
+        self.projects_table.setShowGrid(False)
+        self.projects_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.projects_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        header = self.projects_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        layout.addWidget(self.projects_table, 1)
+
+        self.projects_hint = QLabel(
+            "制作工程保存在制作目录中；可从文件夹导入已有工程，或在插件条目上打开该插件的设置页。",
+            self,
+        )
+        self.projects_hint.setWordWrap(True)
+        self.projects_hint.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.projects_hint)
+        return page
+
+    # -- 确认与刷新 -------------------------------------------------------
+
+    def _confirm(self, title: str, text: str) -> bool:
+        if callable(self._confirm_handler):
+            try:
+                return bool(self._confirm_handler(title, text))
+            except Exception:
+                return False
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Question)
+        box.setText(text)
+        yes = box.addButton("确认", QMessageBox.AcceptRole)
+        no = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
+        box.exec_()
+        return box.clickedButton() is yes
+
+    # -- 刷新数据 ---------------------------------------------------------
+
+    def _shell_specs(self) -> List[Any]:
+        getter = getattr(self._shell, "settings_page_specs", None)
+        if not callable(getter):
+            return []
+        try:
+            return list(getter())
+        except Exception:
+            return []
+
+    def _settings_page_for_plugin(self, plugin_id: str, explicit_page_id: str = "") -> str:
+        """找出某个插件的条目级设置页 page_id；没有时返回空串。"""
+        if explicit_page_id:
+            return explicit_page_id
+        prefix_colon = plugin_id + ":"
+        prefix_dot = plugin_id + "."
+        internal = {"builtin.shell:plugins", "builtin.shell:providers"}
+        matches = []
+        for spec in self._shell_specs():
+            page_id = str(getattr(spec, "page_id", "") or "")
+            if not page_id or page_id in internal:
+                continue
+            if page_id.startswith(prefix_colon) or page_id.startswith(prefix_dot):
+                matches.append(spec)
+        if not matches:
+            return ""
+        matches.sort(key=lambda spec: (float(getattr(spec, "order", 100.0)), str(spec.page_id)))
+        return str(matches[0].page_id)
+
+    def _refresh(self) -> None:
+        self._refresh_installed()
+        self._refresh_projects()
+        try:
+            self.location_label.setText(f"制作工程目录：{self._backend.projects_directory()}")
+        except Exception:
+            self.location_label.setText("")
+
+    def _refresh_installed(self) -> None:
+        try:
+            records = list(self._backend.list_installed() or ())
+        except Exception as exc:  # noqa: BLE001
+            records = []
+            self.message_label.setText(f"读取已安装插件失败：{exc}")
+        self._installed = records
+        self._settings_buttons.clear()
+        for row in range(self.table.rowCount()):
+            for column in (3, 4):
+                existing = self.table.cellWidget(row, column)
+                if existing is not None:
+                    self.table.removeCellWidget(row, column)
+                    existing.setParent(None)
+                    existing.deleteLater()
+        self.table.setRowCount(len(records))
+        for row, info in enumerate(records):
+            name_item = QTableWidgetItem(info.name or info.plugin_id)
+            name_item.setData(Qt.UserRole, info.plugin_id)
+            name_item.setToolTip(info.description or info.plugin_id)
+            self.table.setItem(row, 0, name_item)
+            self.table.setItem(row, 1, QTableWidgetItem(info.version or "—"))
+            self.table.setItem(row, 2, QTableWidgetItem(info.resolved_status()))
+
+            settings_page_id = self._settings_page_for_plugin(
+                info.plugin_id, info.settings_page_id
+            )
+            settings_button = QPushButton("设置", self.table)
+            settings_button.setObjectName(f"pluginSettingsButton::{info.plugin_id}")
+            settings_button.setCursor(Qt.PointingHandCursor)
+            settings_button.setAutoDefault(False)
+            settings_button.setEnabled(bool(settings_page_id))
+            if not settings_page_id:
+                settings_button.setToolTip("该插件没有贡献设置页。")
+            else:
+                settings_button.setToolTip(f"打开插件设置页：{settings_page_id}")
+            theme.style_push_button(settings_button, "secondary")
+            settings_button.clicked.connect(
+                lambda _checked=False, pid=info.plugin_id: self._open_plugin_settings(pid)
+            )
+            self.table.setCellWidget(row, 3, settings_button)
+            self._settings_buttons[info.plugin_id] = settings_button
+
+            actions = QWidget(self.table)
+            actions_layout = QHBoxLayout(actions)
+            actions_layout.setContentsMargins(4, 2, 4, 2)
+            actions_layout.setSpacing(6)
+            toggle = QPushButton("停用" if info.enabled else "启用", actions)
+            toggle.setObjectName(f"pluginToggleButton::{info.plugin_id}")
+            toggle.setCursor(Qt.PointingHandCursor)
+            toggle.setAutoDefault(False)
+            theme.style_push_button(toggle, "secondary")
+            toggle.clicked.connect(
+                lambda _checked=False, pid=info.plugin_id, enabled=info.enabled: self._on_toggle(
+                    pid, enabled
+                )
+            )
+            actions_layout.addWidget(toggle)
+            remove = QPushButton("卸载", actions)
+            remove.setObjectName(f"pluginUninstallButton::{info.plugin_id}")
+            remove.setCursor(Qt.PointingHandCursor)
+            remove.setAutoDefault(False)
+            remove.setEnabled(info.removable)
+            theme.style_push_button(remove, "danger")
+            remove.clicked.connect(
+                lambda _checked=False, pid=info.plugin_id, name=info.name or info.plugin_id: self._on_uninstall(
+                    pid, name
+                )
+            )
+            actions_layout.addWidget(remove)
+            self.table.setCellWidget(row, 4, actions)
+
+        if records:
+            self.details.setText("选中一个插件查看详情，或在条目上直接打开设置页。")
+            self.hint.setText(
+                "安装、启用/停用、卸载或修改插件后，重启 BandScope 使设置完整生效。"
+            )
+        else:
+            self.details.setText("尚未发现已安装插件。")
+            self.hint.setText(
+                "可在「官方目录」页查看可安装的官方插件，或点「安装插件…」选择本地插件包。"
+            )
+
+    def _refresh_projects(self) -> None:
+        try:
+            projects = list(self._backend.list_projects() or ())
+        except Exception as exc:  # noqa: BLE001
+            projects = []
+            self.message_label.setText(f"读取制作工程失败：{exc}")
+        self._projects = projects
+        try:
+            directory = self._backend.projects_directory()
+        except Exception:
+            directory = ""
+        self.projects_dir_label.setText(f"制作工程目录：{directory or '（未配置）'}")
+        self.projects_table.setRowCount(len(projects))
+        for row, project in enumerate(projects):
+            name_item = QTableWidgetItem(project.name or project.plugin_id)
+            name_item.setData(Qt.UserRole, project.plugin_id)
+            self.projects_table.setItem(row, 0, name_item)
+            self.projects_table.setItem(row, 1, QTableWidgetItem(project.path or "—"))
+            self.projects_table.setItem(row, 2, QTableWidgetItem(project.status or "—"))
+
+    def _refresh_catalog(self, *, force: bool = False) -> None:
+        try:
+            snapshot = self._backend.catalog_snapshot(refresh=bool(force))
+            if not isinstance(snapshot, CatalogSnapshot):
+                snapshot = catalog_snapshot_from_mapping(snapshot)
+        except Exception as exc:  # noqa: BLE001
+            snapshot = CatalogSnapshot(ok=False, message=str(exc))
+        self.catalog_snapshot = snapshot
+        self._catalog_rows = list(snapshot.entries)
+        previous = self._selected_catalog_plugin_id()
+        self.catalog_table.blockSignals(True)
+        self.catalog_table.setRowCount(len(self._catalog_rows))
+        for row, entry in enumerate(self._catalog_rows):
+            name_item = QTableWidgetItem(entry.name or entry.plugin_id)
+            name_item.setData(Qt.UserRole, entry.plugin_id)
+            name_item.setToolTip(entry.notes or entry.plugin_id)
+            self.catalog_table.setItem(row, 0, name_item)
+            self.catalog_table.setItem(row, 1, QTableWidgetItem(entry.version or "—"))
+            self.catalog_table.setItem(row, 2, QTableWidgetItem(entry.resolved_status()))
+            source_text = "—"
+            if entry.signed:
+                source_text = "官方目录（已签名）"
+            elif snapshot.ok or snapshot.entries:
+                source_text = "官方目录"
+            self.catalog_table.setItem(row, 3, QTableWidgetItem(source_text))
+        if previous:
+            for row, entry in enumerate(self._catalog_rows):
+                if entry.plugin_id == previous:
+                    self.catalog_table.selectRow(row)
+                    break
+        self.catalog_table.blockSignals(False)
+        self._update_catalog_status()
+        self._update_catalog_details()
+
+    def _update_catalog_status(self) -> None:
+        snapshot = self.catalog_snapshot
+        source_text = f"；来源 {snapshot.source_label}" if snapshot.source_label else ""
+        if snapshot.entries:
+            if snapshot.origin == "network":
+                prefix = "目录已更新"
+            elif snapshot.origin == "cache":
+                prefix = "离线：显示上次验证通过的缓存"
+            else:
+                prefix = "官方目录"
+            stamp = f"（{snapshot.verified_at}）" if snapshot.verified_at else ""
+            host = f"；目标宿主 {snapshot.host_version}" if snapshot.host_version else ""
+            text = f"{prefix}{stamp}{host}{source_text}。"
+            if snapshot.message:
+                text += f" {snapshot.message}"
+        elif not snapshot.ok:
+            text = snapshot.message or "无法获取官方目录。"
+            if source_text:
+                text += f"（{snapshot.source_label}）"
+        else:
+            text = "官方目录为空。"
+        self.catalog_status.setText(text)
+
+    def _selected_catalog_entry(self) -> Optional[CatalogEntryView]:
+        plugin_id = self._selected_catalog_plugin_id()
+        if plugin_id is None:
+            return None
+        for entry in self._catalog_rows:
+            if entry.plugin_id == plugin_id:
+                return entry
+        return None
+
+    def _selected_catalog_plugin_id(self) -> Optional[str]:
+        row = self.catalog_table.currentRow()
+        if not 0 <= row < len(self._catalog_rows):
+            return None
+        if not self.catalog_table.selectionModel().isRowSelected(row, self.catalog_table.rootIndex()):
+            return None
+        item = self.catalog_table.item(row, 0)
+        return item.data(Qt.UserRole) if item is not None else None
+
+    def _update_catalog_details(self) -> None:
+        entry = self._selected_catalog_entry()
+        update_button = getattr(self, "btn_catalog_install", None)
+        if update_button is not None:
+            update_button.setEnabled(bool(entry is not None and entry.can_install))
+            if entry is not None and entry.status == "update_available":
+                update_button.setText("更新…")
+            else:
+                update_button.setText("安装…")
+        if entry is None:
+            self.catalog_details.setText("选中一个插件查看官方目录说明。")
+            return
+        lines = [f"{entry.name or entry.plugin_id} {entry.version}".strip()]
+        if entry.requires_app:
+            lines.append(f"应用范围：{entry.requires_app}")
+        if entry.api_version:
+            lines.append(f"接口版本：{entry.api_version}")
+        lines.append("来源：官方目录（已签名）" if entry.signed else "来源：官方目录")
+        if entry.notes:
+            lines.append(entry.notes)
+        if entry.reason:
+            lines.append(entry.reason)
+        if not entry.can_install:
+            lines.append(entry.resolved_status())
+        self.catalog_details.setText("\n".join(lines))
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == self.catalog_tab_index:
+            # 首次进入官方目录页读取一次缓存（不主动联网）；用户点「刷新目录」才联网。
+            if not self.catalog_snapshot.entries and not self.catalog_snapshot.origin:
+                self._refresh_catalog(force=False)
+
+    # -- 动作 -------------------------------------------------------------
+
+    def _report_receipt(self, title: str, receipt: CommandReceipt) -> None:
+        text = str(getattr(receipt, "message", "") or "")
+        ok = bool(getattr(receipt, "ok", False))
+        self.message_label.setText(f"{title}：{text}" if text else title)
+        show = getattr(self._shell, "show_toast", None)
+        if callable(show):
+            try:
+                show("success" if ok else "warning", self.message_label.text())
+            except Exception:
+                pass
+
+    def _report(self, title: str, text: str, *, warning: bool = False) -> None:
+        message = f"{title}：{text}" if text else str(title)
+        self.message_label.setText(message)
+        show = getattr(self._shell, "show_toast", None)
+        if callable(show):
+            try:
+                show("warning" if warning else "success", message)
+            except Exception:
+                pass
+
+    def _open_projects_directory(self) -> CommandReceipt:
+        try:
+            receipt = self._backend.open_projects_directory()
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("打开制作目录", receipt)
+        return receipt
+
+    def _on_import_folder_clicked(self) -> None:
+        directory = QFileDialog.getExistingDirectory(self, "从文件夹导入插件工程")
+        if directory:
+            self._import_folder(directory)
+
+    def _import_folder(self, directory: str) -> CommandReceipt:
+        try:
+            receipt = self._backend.import_project_folder(str(directory))
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("导入插件工程", receipt)
+        self._refresh()
+        return receipt
+
+    def _on_install_clicked(self) -> None:
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "安装插件包",
+            "",
+            "BandScope 插件包 (*.bsplugin);;所有文件 (*)",
+        )
+        if path:
+            self._install_package(path)
+
+    def _install_package(self, path: str) -> CommandReceipt:
+        try:
+            receipt = self._backend.install_package(str(path))
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("安装插件", receipt)
+        self._refresh()
+        self._refresh_catalog(force=False)
+        return receipt
+
+    def _on_toggle(self, plugin_id: str, enabled: bool) -> None:
+        action = "停用" if enabled else "启用"
+        if not self._confirm("停用插件" if enabled else "启用插件", f"确定{action}插件「{plugin_id}」？"):
+            return
+        try:
+            receipt = self._backend.set_enabled(plugin_id, not enabled)
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("停用插件" if enabled else "启用插件", receipt)
+        self._refresh()
+
+    def _on_uninstall(self, plugin_id: str, name: str) -> None:
+        if not self._confirm("卸载插件", f"确定卸载插件「{name}」（{plugin_id}）？"):
+            return
+        try:
+            receipt = self._backend.uninstall(plugin_id)
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("卸载插件", receipt)
+        self._refresh()
+
+    def _open_plugin_settings(self, plugin_id: str) -> bool:
+        """条目级设置入口：在设置窗口中选中该插件贡献的设置页。"""
+        explicit = ""
+        for info in self._installed:
+            if info.plugin_id == plugin_id:
+                explicit = info.settings_page_id
+                break
+        page_id = self._settings_page_for_plugin(plugin_id, explicit)
+        if not page_id:
+            self._report("插件设置", f"插件 {plugin_id} 未贡献设置页。", warning=True)
+            return False
+        opener = getattr(self._shell, "open_settings", None)
+        if not callable(opener):
+            return False
+        opener(page_id)
+        return True
+
+    def _on_catalog_refresh_clicked(self) -> None:
+        self._refresh_catalog(force=True)
+
+    def _on_catalog_install_clicked(self) -> None:
+        entry = self._selected_catalog_entry()
+        if entry is None or not entry.can_install:
+            return
+        current = "未安装"
+        for info in self._installed:
+            if info.plugin_id == entry.plugin_id:
+                current = info.version or "已安装"
+                break
+        text = (
+            f"「{entry.name or entry.plugin_id}」{current} → {entry.version}\n"
+            f"来源：{'官方目录（已签名）' if entry.signed else '官方目录'}"
+        )
+        if not self._confirm("从官方目录安装", text):
+            return
+        try:
+            receipt = self._backend.install_catalog_entry(entry)
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("从官方目录安装", receipt)
+        self._refresh()
+        self._refresh_catalog(force=False)
+
+    def shutdown(self) -> None:
+        """页面隐藏/关闭钩子：当前实现没有后台线程，保留刷新状态。"""
+        return None

@@ -6,12 +6,36 @@ import threading
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
 from scipy.ndimage import rotate as ndimage_rotate
 
-from bandscope.rendering.refresh_pipeline import ComputeJob, ComputeResult
+from bandscope.contracts.compute import DEFAULT_RESOURCE_BUDGET, ResourceBudget
+
+
+@dataclass(frozen=True)
+class ComputeJob:
+    """One backend job: operation name plus keyword payload.
+
+    Mirrors the shape used by ``bandscope.rendering.refresh_pipeline`` so the two
+    packages can exchange jobs without importing each other.  Defined locally
+    against ``bandscope.contracts.compute`` instead of importing the renderer,
+    which removes the processing -> rendering reverse dependency.
+    """
+
+    operation: str
+    payload: Mapping[str, Any]
+
+
+@dataclass
+class ComputeResult:
+    """One backend result: value, backend name and mutable metadata."""
+
+    value: Any
+    backend: str = "CPU"
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 def physical_memory_bytes():
@@ -576,9 +600,17 @@ class CupyComputeBackend(ComputeBackend):
 class BackendManager:
     MODES = ("Auto", "CPU", "NVIDIA GPU")
 
-    def __init__(self, mode="Auto", *, cpu_backend=None, gpu_backend=None):
+    def __init__(
+        self,
+        mode="Auto",
+        *,
+        cpu_backend=None,
+        gpu_backend=None,
+        budget: Optional[ResourceBudget] = None,
+    ):
         self.cpu = cpu_backend or CpuComputeBackend()
         self.gpu = gpu_backend if gpu_backend is not None else CupyComputeBackend()
+        self.resource_budget = budget if isinstance(budget, ResourceBudget) else DEFAULT_RESOURCE_BUDGET
         self.set_mode(mode)
         self.last_fallback_error: Optional[str] = None
         # ROI 去噪与卷准备可能来自不同线程；GPU 上下文不是线程隔离的，

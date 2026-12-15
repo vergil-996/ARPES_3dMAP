@@ -117,6 +117,22 @@ EVENT_CANVAS_VOLUME_LOADED = "canvas.volume_loaded"
 EVENT_CANVAS_VOLUME_TRANSITION = "canvas.volume_transition"
 EVENT_CANVAS_VOLUME_MIGRATION = "canvas.volume_migration"
 
+#: 数据服务登记或卸载数据源。载荷为 SourceRecord 的字段字典（source_id、display_name、
+#: file_path、shape、dims、is_active、data_generation）；卸载时只带 source_id。
+EVENT_DATA_SOURCE_LOADED = "data.source_loaded"
+EVENT_DATA_SOURCE_UNLOADED = "data.source_unloaded"
+
+#: 内核停用或热重载某个插件实例。载荷含 plugin_id、instance_token，
+#: 停用另带 reason（deactivated / unloaded / crashed / replaced）。
+#: 外壳据此刷新槽位，画布据此按 owner 清理叠加层与显示钩子。
+EVENT_KERNEL_PLUGIN_DEACTIVATED = "kernel.plugin_deactivated"
+EVENT_KERNEL_PLUGIN_RELOADED = "kernel.plugin_reloaded"
+
+#: 内核激活某个插件实例（含核心提供者回退后的重新激活）。载荷含 plugin_id、
+#: instance_token、provides_services（service_id 列表）。工作区据此在画布提供者
+#: 重新激活后重新挂载已绑定的视图。
+EVENT_KERNEL_PLUGIN_ACTIVATED = "kernel.plugin_activated"
+
 #: 视图槽位硬上限。
 MAX_VIEWS = 6
 

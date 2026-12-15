@@ -103,6 +103,51 @@ LEGACY_FILES: Tuple[str, ...] = (
     "bandscope/extensions/plugin_settings_dialog.py",
 )
 
+#: 核销矩阵 §2.2 标注「分别迁入对应随附插件」的 bandscope/ui/* 业务与容器控件。
+#: Wave 1 的 workspace / canvas 只是包装它们；Wave 5 必须把代码迁进插件并删除这些文件。
+LEGACY_UI_BUSINESS_MODULES: Tuple[str, ...] = (
+    "bandscope/ui/settings_dialog.py",
+    "bandscope/ui/result_workspace.py",
+    "bandscope/ui/view_grid.py",
+    "bandscope/ui/page_tree.py",
+    "bandscope/ui/source_switcher.py",
+    "bandscope/ui/view_mime.py",
+    "bandscope/ui/blank_control_page.py",
+    "bandscope/ui/axis_assignment_dialog.py",
+    "bandscope/ui/drawing_ratio_dialog.py",
+    "bandscope/ui/canvas_overlay.py",
+    "bandscope/ui/view_frame_overlay.py",
+    "bandscope/ui/plot_coordinate_tooltip.py",
+    "bandscope/ui/axis_title_controller.py",
+    "bandscope/ui/slice_locator.py",
+    "bandscope/ui/page_render_control.py",
+    "bandscope/ui/camera_view_controls.py",
+    "bandscope/ui/levels_controls.py",
+    "bandscope/ui/colormap_selector.py",
+    "bandscope/ui/opacity_controls.py",
+    "bandscope/ui/opacity_interpolation_switch.py",
+    "bandscope/ui/rotation_dial.py",
+    "bandscope/ui/axis_interval_bar.py",
+    "bandscope/ui/axis_interval_controller.py",
+    "bandscope/ui/timeline_bar.py",
+    "bandscope/ui/denoise_pipeline.py",
+    "bandscope/ui/denoise_control_utils.py",
+    "bandscope/ui/crop_controls.py",
+    "bandscope/ui/selection_box_controls.py",
+    "bandscope/ui/interactive_crop_box.py",
+    "bandscope/ui/enhancement_controls.py",
+    "bandscope/ui/path_slice_controls.py",
+    "bandscope/ui/momentum_calibration_dialog.py",
+    "bandscope/ui/energy_calibration_dialog.py",
+    "bandscope/ui/agent_cards.py",
+    "bandscope/ui/agent_common.py",
+    "bandscope/ui/agent_config.py",
+    "bandscope/ui/agent_dialog.py",
+    "bandscope/ui/agent_export_dialog.py",
+    "bandscope/ui/agent_pet.py",
+    "bandscope/ui/agent_settings.py",
+)
+
 #: 顶层构造调用里代表菜单、工具、线程、定时器、注册或进程启动的记号。
 SIDE_EFFECT_TOKENS: Tuple[str, ...] = (
     "QAction",
@@ -827,6 +872,28 @@ class ContractFreezeTests(unittest.TestCase):
         self.assertEqual(set(services.ALL_EXTENSION_POINTS), set(EXPECTED_EXTENSION_POINTS))
         self.assertEqual(len(services.ALL_EXTENSION_POINTS), len(set(services.ALL_EXTENSION_POINTS)))
 
+    def test_event_topics_are_frozen(self):
+        from bandscope.contracts import services
+
+        topics = {
+            value
+            for name, value in vars(services).items()
+            if name.startswith("EVENT_") and isinstance(value, str)
+        }
+        self.assertEqual(
+            topics,
+            {
+                "shell.theme_changed",
+                "workspace.source_changed", "workspace.page_created", "workspace.page_updated",
+                "workspace.page_deleted", "workspace.view_opened", "workspace.view_closed",
+                "workspace.focus_changed",
+                "canvas.volume_loaded", "canvas.volume_transition", "canvas.volume_migration",
+                "data.source_loaded", "data.source_unloaded",
+                "kernel.plugin_deactivated", "kernel.plugin_reloaded",
+                "kernel.plugin_activated",
+            },
+        )
+
     def test_plugin_contributions_cover_extension_points(self):
         from bandscope.contracts import plugin
 
@@ -1325,6 +1392,12 @@ class LegacyRetirementTests(unittest.TestCase):
     def test_strict_mode_is_boolean(self):
         self.assertIsInstance(STRICT_MODE, bool)
 
+    def test_ui_business_widget_list_is_well_formed(self):
+        self.assertTrue(LEGACY_UI_BUSINESS_MODULES)
+        for rel in LEGACY_UI_BUSINESS_MODULES:
+            self.assertTrue(rel.startswith("bandscope/ui/"), msg=rel)
+            self.assertTrue(rel.endswith(".py"), msg=rel)
+
     def test_legacy_list_covers_inventory_wave5_deletions(self):
         required = _inventory_wave5_deletions()
         self.assertTrue(required, "未能从核销矩阵解析出 Wave 5 退役清单")
@@ -1335,6 +1408,11 @@ class LegacyRetirementTests(unittest.TestCase):
     def test_legacy_files_removed(self):
         remaining = [rel for rel in LEGACY_FILES if (REPO_ROOT / rel).exists()]
         self.assertEqual(remaining, [])
+
+    @unittest.skipUnless(STRICT_MODE, "Wave 5 严格模式未启用")
+    def test_ui_business_widgets_migrated(self):
+        remaining = [rel for rel in LEGACY_UI_BUSINESS_MODULES if (REPO_ROOT / rel).exists()]
+        self.assertEqual(remaining, [], f"这些 UI 业务控件必须先迁入对应随附插件再删除：{remaining}")
 
     @unittest.skipUnless(STRICT_MODE, "Wave 5 严格模式未启用")
     def test_allowlists_empty_in_strict_mode(self):

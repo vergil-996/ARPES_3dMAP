@@ -140,7 +140,7 @@ flowchart TB
 | 规划与契约设计 | 已完成（2026-12-15） | 架构规划 | `6433d5512ca6` | 4 份规范文档定稿并登记至 `docs/plans/README.md` | — |
 | Gate 0 基线固化 | 已完成（2026-12-16） | `R0-Integrator` | **`8302f03becb3`**（`6433d55` + 86 项并行会话改动：56 改 + 30 新增） | 提交前人工核对（无留档）：`compileall` 通过、差异未含密钥、无其他会话在改该工作区；`plugins/band_reconstruct/`（仅 `__pycache__`）已清理；分段基线回归 11 目录 **4480 项全绿**（日志 `.local/logs/v2-gate0/`）；科学分析合成数值基线 26 项写入 `.local/outputs/v2-baseline/`（`scripts/validation/v2_numeric_baseline.py`，`--compare` 可复核） | `tests/plugins/band_reconstruct/` 同为仅含 `__pycache__` 的残留目录，不在本次授权清理范围；回归与基线提交并行、部分目录在提交后完成，全部在同一工作树内容上运行；数值基线在提交后重新采集以记录基线 SHA |
 | Wave 0 契约冻结与静态守护 | 已完成（2026-12-16） | `R0-Integrator` | **`6f717b27d92d`**（Wave 0 checkpoint，第四轮独立审查 PASS） | `bandscope/contracts/` 10 个模块（`2.0-rc1`）、`bandscope/builtin/product_manifest.json`（15 个随附插件全部 `planned`）、`tests/architecture/test_pluginization_invariants.py` 50 项中 47 项通过、3 项按设计跳过（内核目录尚未建立 1 项、Wave 5 严格模式门禁 2 项） | 三轮独立对抗审查均判 FAIL：首轮 2 阻断 + 8 主要（契约缺口与相对导入层级错误），第二轮 2 阻断 + 4 主要（`from .. import X` 未展开、探测器漏别名与查表、缺 `health_check()`），第三轮 1 阻断 + 2 主要（绝对 `from X import Y` 未展开、§8 第 18 条夸大、契约层 Qt 隔离漏判）。三轮意见均已返工；第四轮独立对抗审查判定 **PASS**（无阻断缺陷），其列出的非阻断改进（契约层动态导入漏判、§8 引用错误、通配导入、getattr 形式动态导入）已在提交前修掉 |
-| Wave 1 微内核与基础服务 | 未开始 | `R1`–`R5` + `R0` | — | — | 依赖 Wave 0 |
+| Wave 1 微内核与基础服务 | 已完成（2026-12-16） | `R1`–`R5` + `R0` | 本提交即 Wave 1 checkpoint（SHA 由下一提交写回本表） | 五个随附插件交付（自测：内核 79 / 外壳 90 / 工作区 32 / 数据 51 / 画布 56）；跨插件接线完成；垂直切片冒烟 29 项全通过（九步全覆盖，含三种核心提供者崩溃回退、纯契约插件停用零残留与热重载恢复，以及六组越权攻击回归）；`tests/builtin` 229、`tests/kernel` 82、守护 53、数值基线 26 全绿 | Merge Gate 1 三轮独立审查均判 FAIL：首轮 4 阻断 + 5 主要、第二轮 3 阻断（代理泄漏原始注册表、页型回调拿到宿主上下文、工作区停用后残留视图）、第三轮 2 阻断（外壳把宿主上下文与原始服务递给插件、槽位与设置页工厂收到 `ctx=None`），三轮均已返工；第四轮返工完成（§8 第 26 条七条裁定），第四轮独立复审仍判 FAIL（1 阻断：`open_settings()` 把活的设置对话框交给插件，可被替换确认处理器并点按钮切换核心提供者），第五轮返工完成（§8 第 27 条五条裁定 + 24 类插件可见对象的系统排查清单）；第五轮独立复审确认上一轮阻断已修好，但判定 FAIL（2 阻断：非 `kernel.*` 契约事件仍可伪造并触发破坏性处理、`core.data` 非契约破坏性方法可被任意插件调用），第六轮返工完成（§8 第 28 条五条裁定 + 逐方法排查清单），**第六轮独立复审判定 PASS**；遗留加固项见 §8 第 29 条；`healthy=false` 属预期（persistence / export / agent 仍 `planned`） |
 | Wave 2 显示/去噪/原图工具 | 未开始 | `R6A`–`R6C` + `R0` | — | — | 依赖 Wave 1 |
 | Wave 3 分析/定标/配方/导出 | 未开始 | `R7`–`R8` + `R0` | — | — | 依赖 Wave 2 |
 | Wave 4 Agent 2.0 与官方插件 | 未开始 | `R9`–`R10` + `R0` | — | — | 依赖 Wave 3 |
@@ -181,3 +181,47 @@ flowchart TB
 20. **Agent 工具扩展点命名**：规范 §4.6.1 与实现统一使用 `agent.tools`；核销矩阵 §2.2、§4 与任务书 R9 里出现的 `ext.agent_tools` 视为同一扩展点的简写，不另设第二个 ID。
 21. **核心服务健康自检**：规范 §3.2 要求启动健康态以全部核心服务 `health_check()` 返回 `True` 为准，因此九个核心服务协议（`IShellService` 与 `services.py` 里的八个）都声明 `health_check() -> bool`。
 22. **导入副作用探测的口径**：主守卫只跳过 `__name__ == "__main__"` 的分支体，`!=` 形式与守卫的 else 分支照常检查；顶层 `if` 的条件表达式同样按副作用记号检查；记号按标识符分词匹配（`runtime_checkable` 不算 `run`）。
+23. **Wave 1 集成接线与 CCR 裁定**：
+    - **CCR-1（`ComputeJob` / `ComputeResult` 入契约）暂不采纳**：契约规范 §1 的 `compute.py` 清单不含这两个类型，R4 在 `compute_backends.py` 内的同名定义与 `refresh_pipeline` 鸭子兼容且仓库内无 `isinstance` 依赖；多插件确需共享时再走 CCR 提升。
+    - **CCR-2（`IDataService` 扩展面）改为事件接线**：R4 的 `load_source` / 轴重设 / 绘制比例 / 视图与页面绑定等方法保留在具体服务上，不扩冻结协议；跨插件协作一律走事件——新增 `data.source_loaded`、`data.source_unloaded`（工作区据此登记/移除数据源）、`kernel.plugin_deactivated`、`kernel.plugin_reloaded`（外壳据此刷新槽位、画布据此按 owner 清理叠加层与显示钩子）。
+    - R5 的 `acquire_overlay_layer(owner_plugin_id=...)` 可选参数与 `release_owner` / `reload_owner_views` / `notify_page_updated` / `refresh_volume_display` 具体方法同样不扩协议，由画布插件订阅内核生命周期事件自行调用。
+    - R3 的删除保护用「数据源根页标记 + 可选 `is_protected` 属性」双通道，`PageTypeProvider` 冻结契约未改；`owner_plugin_id` 取提供者可选属性，缺省空串。
+
+24. **Merge Gate 1 独立审查后的裁定（2026-12-16）**：
+    - **核心提供者写路径不得进服务注册表**：注册表只暴露只读快照服务 `kernel.provider_status`；写操作走 `kernel.provider_admin`，由内核在服务代理上按**调用方实例**鉴权（仅 `builtin.shell` 可调用，其他插件得到 `not_authorized`）。服务代理不得把非可调用属性原样返回给调用方。
+    - **归属身份在平台边界注入**：内核服务代理在跨插件调用期间设置调用方 `plugin_id` 上下文（`bandscope/kernel/caller.py`）；画布在未显式给 owner 时按该上下文归属叠加层与工具；工作区建页时页型归属取内核只读服务 `kernel.extension_owners.contribution_owner(extension_point, item)`。纯契约一致的插件（不声明任何非契约属性）停用后必须零残留。
+    - **新增事件 `kernel.plugin_activated`**：工作区据此在画布提供者（重新）激活后重新挂载已绑定视图。
+    - **共享通用控件不复制**：`bandscope/ui/{day_night_switch,toast}.py` 按核销矩阵 §2.2 属于保留的共享 UI 控件库，`builtin.shell` 不得保留副本或分叉副本，改为从 `bandscope.ui` 导入。
+    - **Wave 5 迁移清单补 UI 业务控件**：守护测试新增 `LEGACY_UI_BUSINESS_MODULES`（核销矩阵 §2.2 标注「分别迁入对应随附插件」的 `bandscope/ui/*` 业务控件），严格模式下要求它们已迁入插件；当前 `builtin.workspace` / `builtin.canvas` 只是包装它们，属 Wave 5 必须完成的迁移。
+
+25. **Merge Gate 1 第二轮审查后的补充裁定（2026-12-16）**：
+    - **服务代理不得持有实例属性**：注册表、调用方与服务 ID 全部放进闭包，代理类 `__slots__ = ()`；`__getattr__` 拒绝所有 `_` 开头名字，属性代理与拒绝代理同样处理；`settings_store()` 等返回对象也要带封口与调用方上下文。停用后保留的原始对象必须抛 `StalePluginInstanceError`。
+    - **页型与工具回调拿到贡献方自己的 `PluginContext`**：内核在 `kernel.extension_owners` 上提供 `contribution_context(extension_point, item)`，按调用方实例鉴权（仅 `builtin.workspace` 与 `builtin.canvas` 可用）。
+    - **插件停用/重载时的视图生命周期归工作区**：工作区订阅内核停用/重载/激活事件，对归属该插件的页面卸载视图并销毁控制器与控件、**保留页面记录**（缺插件占位页由 Wave 3 的 R8 提供）；激活或重载时重新挂载并重建控制器。画布不再自行用旧父控件重挂视图。
+    - **外壳不得复制共享控件实现**：`builtin.shell` 的 toast 只能在 `bandscope.ui.toast` 之上做最小扩展（调用 `super()`，不复制实现、不导入下划线私有名字）；外壳同时订阅 `kernel.plugin_activated` 刷新槽位。
+26. **Merge Gate 1 第三轮审查后的补充裁定（2026-12-16）**：
+    - **所有贡献回调一律拿贡献方自己的 `PluginContext`**：`kernel.extension_owners.contribution_context` 的调用方鉴权扩展到 `builtin.shell`（槽位、区域、设置页、菜单动作工厂）；外壳绝不传 `None` 或自己的 ctx。拿不到贡献方上下文时失败关闭（记警告并跳过该工厂），不得静默回退到宿主上下文。
+    - **贡献项不得携带平台服务的绑定方法**：shell / workspace / updates 自己贡献的工厂必须是模块级函数，内部用传入的 ctx 取服务；`ctx.contributions()` 返回的条目因此不含 `__self__`。
+    - **`window()` 返回封口门面**：不暴露 `_service` 等内部属性；内核引导改用内部方法或经门面。
+    - **未知调用方默认拒绝**：`current_caller_plugin_id() is None` 一律视为越权；内核在调用插件钩子与自身内部路径时显式设置调用方上下文；外壳的 `provider_admin` / `plugin_admin` / `bind_provider_admin` / `bind_plugin_admin` 在服务代理层按调用方实例鉴权。
+    - **威胁模型边界**：进程内 Python 无法防御蓄意内省（`__closure__`、`gc` 等）；本项目保证的是「文档化 API 路径上不可越权」，蓄意内省不在防护范围内，其前提是用户只安装可信插件（与 D4「仅限用户在设置页显式切换」一致）。
+27. **Merge Gate 1 第四轮审查后的补充裁定（2026-12-16）**：
+    - **`open_settings()` 必须返回 `None`**（与冻结契约一致）：不得把设置对话框或页面对象交给调用方；外壳自己的界面与测试改用内部访问器。
+    - **`window()` / `ensure_window()` / `show_recovery_notice()` 是内核内部入口**：只允许 `builtin.shell` 与内核内部路径调用，插件调用方得到 `not_authorized`；窗口门面改为显式只读显示白名单，不转发 `close` / `deleteLater` / `setParent` / `window` 等破坏性方法。
+    - **特权页面对象不得暴露特权句柄**：提供者设置页的确认处理器由外壳在构造时注入，不提供公开的 `set_confirm_handler`；插件管理后端与更新设置页的特权入口不得出现在插件可见对象上（即使 `kernel.plugin_admin` 尚未注册，也按「一旦注册即会被利用」封口）。
+    - **插件不得发布内核保留主题**：`ctx.publish` 对 `kernel.*` 生命周期主题返回 `not_authorized`，这些事件只能由内核发布（第四轮审查实测：伪造 `kernel.plugin_deactivated` 可让工作区卸载受害插件的视图）。
+    - **UI 驱动的特权操作不是安全边界**：进程内无法区分「真人点击」与「插件驱动控件」。本项目保证的是——插件**不能通过服务/上下文 API** 执行特权操作（切换核心提供者、安装、目录外导出），特权操作必须经宿主 UI 并弹出人工确认。插件若能触达宿主控件（例如经自己贡献控件的父链遍历），它就能像用户一样驱动 UI；这属于「用户只安装可信插件」前提下的残余风险。真正的强隔离需要把特权操作放进独立进程，属维护者后续决策，不在 Wave 1 范围。
+    - **系统排查要求**：每轮返工必须列出插件可通过文档化 API 取得的所有对象，逐个判断是否携带宿主权限或可驱动特权 UI，并给出处置。
+28. **Merge Gate 1 第五轮审查后的补充裁定（2026-12-16）**：
+    - **事件发布权按命名空间归属**：`kernel.*` 只能由内核发布；`workspace.*` / `data.*` / `shell.*` / `canvas.*` 只能由**当前提供该核心服务的插件**发布；其余插件只能发布自己命名空间（`<plugin_id>.*`）的主题，越权发布返回 `not_authorized`。归属必须按注册表当前提供者动态判定，不得写死 `builtin.*`（D4 允许外部替代提供者）。
+    - **外部插件调用核心服务一律契约白名单**：服务代理对非「当前提供者 / 内核」的调用方，只放行冻结契约里声明的方法；任何非契约方法（含 R4 的 `load_source` / `unload_source` / 轴重设 / 绘制比例 / 视图与页面绑定等）一律 `not_authorized`。确需开放的非契约方法必须由 R0 逐条批准并写进本条。
+    - **`attach_view` / `detach_view` 只允许当前工作区提供者调用**，返回值收敛为 `PageViewController` 协议形状（不暴露 `host` / `surface` / `controller` / `provider` 等内部属性）。
+    - **叠加层归属不得由调用方指定**：`acquire_overlay_layer` 的显式 `owner_plugin_id` 一律以调用方上下文为准（忽略或校验不一致即拒绝），防止冒用他人归属规避停用清理。
+    - **归属判定动态化**：`CORE_SERVICE_OWNER_PLUGINS` / `EXTENSION_CONTEXT_ALLOWED_PLUGINS` 改为按注册表当前提供者判定，确保 D4 的外部替代提供者能发布自己的服务事件、调用自己的非契约方法并取得贡献方上下文。
+29. **Merge Gate 1 第六轮审查通过后的遗留加固项（不阻塞，Wave 2+ 处理）**：
+    - **事件命名空间前缀碰撞**：`publish` 只校验主题是否以 `plugin_id + "."` 开头；ID 为 `builtin` 的外部插件（`validate_plugin_id` 只拒绝 `builtin.` 前缀）可以发布 `builtin.updates.source_changed` 等他人命名空间的主题。当前无实际影响（生产代码只订阅核心服务与 `kernel.*` 事件），加固方案：保留裸 `builtin` ID，或按「最长匹配的活动 plugin_id 必须等于发布者」判定。
+    - **`submit_task` 的 `owner_plugin_id` 由调用方自报**：外部插件可把任务归属写成别的插件；`LocalComputeService.seal_owner` 目前没有生产调用方，「实例封口防迟到写回」尚未生效（代次校验已生效）。加固方案：经代理调用时按调用方上下文绑定 owner，并把 `kernel.plugin_deactivated` 接到 `seal_owner`。
+    - **冻结契约方法本身是信任边界**：契约白名单意味着任何插件都能调用 `workspace.delete_page` / `close_view` / `switch_source`、`shell.set_theme` / `execute_command`、`canvas.activate_tool` / `set_view_focused`、`data.register_derived_volume`、`compute.submit_task` 等状态变更方法。这符合裁定与冻结协议，但维护者应知道契约面就是信任面。
+    - **外壳窗口入口写死 `builtin.shell`**：`window` / `ensure_window` / `show_recovery_notice` 的代理授权只认 `builtin.shell`，D4 的外部替代外壳提供者无法经代理调用（自身直接调用不受影响）。Wave 6 若要验收替代外壳，需改为按当前提供者动态判定。
+
+30. **冒烟「干净退出」的基线口径（2026-12-16）**：`test_08_clean_shutdown_zero_residue` 的线程、定时器与顶层控件基线改在 `setUpClass`（本类第一个用例之前）采集，断言只覆盖本类启动后**新增**的对象。原因是同进程全量回归（`tests/integration` 1434 项）里其他测试模块会遗留活动定时器与顶层控件，进程级绝对断言会被它们触发；单独跑冒烟时没有别的模块，所以此前一直通过。该口径测的仍是「Wave 1 运行时停用后不得新增泄漏」，不是放宽断言。

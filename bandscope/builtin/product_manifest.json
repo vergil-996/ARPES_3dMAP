@@ -56,7 +56,7 @@
       "id": "builtin.shell",
       "directory": "shell",
       "title": "外壳界面",
-      "status": "in_progress",
+      "status": "implemented",
       "required": true,
       "owner": "R2-Shell",
       "provides_services": [
@@ -71,7 +71,7 @@
       "id": "builtin.workspace",
       "directory": "workspace",
       "title": "多数据源工作区与两级空白视图",
-      "status": "in_progress",
+      "status": "implemented",
       "required": true,
       "owner": "R3-Workspace",
       "provides_services": [
@@ -86,7 +86,7 @@
       "id": "builtin.data",
       "directory": "data",
       "title": "数据源与计算调度",
-      "status": "in_progress",
+      "status": "implemented",
       "required": true,
       "owner": "R4-DataCompute",
       "provides_services": [
@@ -106,7 +106,7 @@
       "id": "builtin.canvas",
       "directory": "canvas",
       "title": "2D/3D 渲染面、原图交互路由与叠加层引擎",
-      "status": "in_progress",
+      "status": "implemented",
       "required": true,
       "owner": "R5-Canvas",
       "provides_services": [
@@ -121,7 +121,7 @@
       "id": "builtin.updates",
       "directory": "updates",
       "title": "更新源与官方插件目录",
-      "status": "in_progress",
+      "status": "implemented",
       "required": false,
       "owner": "R2-Shell",
       "provides_services": [

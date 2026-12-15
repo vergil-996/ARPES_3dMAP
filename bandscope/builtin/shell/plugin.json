@@ -1,0 +1,44 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.shell",
+  "name": "外壳界面",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:ShellPlugin",
+  "description": "主窗口骨架、稳定 UI 槽位与锚点宿主、命令与主题、设置窗口、插件管理与核心服务提供者管理。",
+  "author": "BandScope",
+  "provides_services": [
+    {
+      "service_id": "core.shell",
+      "version": "2.0",
+      "role": "core_provider"
+    }
+  ],
+  "consumes_services": [
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.updates",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "top_toolbar.right"
+    ],
+    "settings_pages": [
+      "builtin.shell:plugins",
+      "builtin.shell:providers"
+    ]
+  },
+  "permissions": [
+    "shell_ui",
+    "workspace_read"
+  ],
+  "selftest": {}
+}

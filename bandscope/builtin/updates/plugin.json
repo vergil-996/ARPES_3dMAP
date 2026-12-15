@@ -1,0 +1,29 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.updates",
+  "name": "更新源与官方插件目录",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:UpdatesPlugin",
+  "description": "GitHub 与 MatElab 更新源、官方插件目录验签缓存与更新设置页。",
+  "author": "BandScope",
+  "provides_services": [
+    {
+      "service_id": "core.updates",
+      "version": "2.0",
+      "role": "core_provider"
+    }
+  ],
+  "consumes_services": [],
+  "contributes": {
+    "settings_pages": [
+      "builtin.updates:settings"
+    ]
+  },
+  "permissions": [
+    "network_update",
+    "settings_storage"
+  ],
+  "selftest": {}
+}
