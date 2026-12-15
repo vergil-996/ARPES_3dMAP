@@ -276,7 +276,10 @@ def measure(source: Snapshot, args, check=lambda: None) -> Measurement:
             check()
             current = frame if i == 0 else _frame(source, i, i)
             if current[2] != frame[2]:
-                raise Rejected("stale_target")
+                raise Rejected("stale_target", reason="scan_changed", field="revision",
+                               executed=False, requires_user=False,
+                               next_action="扫描帧在计算期间发生变化：请调用 describe_page 重新读取同一页面"
+                                           "与帧范围，核对后再只重试该步骤，不要沿用旧 revision。")
             stats = _stats(*_samples(current, windows, boxes, roi_axes, domain))
             counts.append(stats["valid"])
             values.append(stats["total"] if stats["valid"] else np.nan)

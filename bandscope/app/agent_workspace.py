@@ -90,7 +90,10 @@ def manage_view(w, target, args):
         w.request_refresh(RefreshCause.DATA_SOURCE, immediate=True)
         summary = "已请求刷新"
     else:
-        raise Rejected("stale_target")
+        raise Rejected("stale_target", reason="target_changed", field="page_id",
+                       executed=False, requires_user=False,
+                       next_action="当前页面不能执行该视图动作：请先调用 describe_page 或 get_workspace "
+                                   "核对页面与视图状态，再只重试该步骤。")
     if action in ("new", "open", "activate", "switch_source", "zoom", "unzoom"):
         if not ws.view_for_page(pid) or ws.current_page_id != pid:
             raise Rejected("view_not_open")

@@ -130,6 +130,64 @@ def _clip(text, where, truncations):
     return cut + f"…[已截断 {lost} 字节]"
 
 
+_SOURCE_KEYS = frozenset({"source", "source_code", "code", "script", "content"})
+_IMAGE_KEYS = frozenset({"image", "images", "image_data", "image_url", "png", "data_url",
+                         "base64", "attachment", "attachments"})
+_ARRAY_KEYS = frozenset({"values", "data", "array", "samples", "trace"})
+_BASE64_TEXT = re.compile(r"[A-Za-z0-9+/]{512,}={0,2}")
+
+
+def _number_count(value, depth=0):
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return 1
+    if isinstance(value, list) and depth < 4:
+        total = 0
+        for item in value:
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                total += 1
+            elif isinstance(item, list):
+                nested = _number_count(item, depth + 1)
+                if nested == 0:
+                    return 0
+                total += nested
+            else:
+                return 0
+        return total
+    return 0
+
+
+def _strip_sensitive(value, key="", scan_base64=True):
+    """Remove full source code, image payloads and raw numeric arrays before redaction."""
+    if isinstance(value, dict):
+        clean = {}
+        for name, item in value.items():
+            lowered = name.lower() if isinstance(name, str) else ""
+            if lowered in _SOURCE_KEYS and isinstance(item, str) and (
+                    len(item) > 80 or "\n" in item or lowered in ("source", "source_code", "script")):
+                clean[name] = "<源码已省略>"
+                continue
+            if lowered in _IMAGE_KEYS and item not in (None, "", False):
+                clean[name] = "<图片已省略>"
+                continue
+            if _number_count(item) > 32:
+                clean[name] = {"omitted": "raw_array", "length": _number_count(item)}
+                continue
+            clean[name] = _strip_sensitive(item, lowered, scan_base64)
+        return clean
+    if isinstance(value, list):
+        if _number_count(value) > 32:
+            return {"omitted": "raw_array", "length": _number_count(value)}
+        return [_strip_sensitive(item, key, scan_base64) for item in value]
+    if isinstance(value, str):
+        if value.startswith("data:image/"):
+            return "<图片已省略>"
+        if scan_base64 and len(value) >= 512 and _BASE64_TEXT.fullmatch(value):
+            return "<数据已省略>"
+    return value
+
+
 def _clean(value, secrets, hits, truncations, where):
     """A redacted copy of one JSON value; oversized strings are cut and listed."""
     if isinstance(value, str):
@@ -175,6 +233,16 @@ def _entry_lines(entry):
         decision = "已允许" if entry.get("approved") else "已拒绝"
         extra = f"（{who}{recipient}）" if who or recipient else ""
         return [f"{head} **{decision}** {entry.get('name', '')}{extra}", ""]
+    if kind in ("question", "plan", "goal", "plugin", "skill", "choice"):
+        labels = {"question": "提问", "plan": "计划", "goal": "目标", "plugin": "插件",
+                  "skill": "Skill", "choice": "选择"}
+        rest = {key: value for key, value in entry.items() if key not in ("kind", "time", "turn")}
+        lines = [f"{head} **{labels[kind]}**"]
+        if isinstance(entry.get("text"), str) and entry["text"].strip():
+            lines += ["", entry["text"]]
+        if rest:
+            lines += ["", "```json", _pretty(rest), "```"]
+        return lines + [""]
     if kind == "tool":
         if entry.get("origin") == "mcp":
             origin = "外部 MCP" + (f"（{entry['client']}）" if entry.get("client") else "")
@@ -227,6 +295,8 @@ def transcript(record):
                          f" · 摘要 {'成功' if item.get('summarized') else '失败'}"
                          f" · 摘要 tokens {item.get('summary_tokens', 0)}")
         lines.append("")
+    if record.get("task"):
+        lines += ["## 任务记录", "", "```json", _pretty(record["task"]), "```", ""]
     lines += ["## 时间线", ""]
     for entry in record.get("entries") or []:
         lines += _entry_lines(entry)
@@ -308,7 +378,20 @@ def build(session, *, note="", secrets=(), context=None, generated_at=None):
     """The redacted files of one session. Raises ValueError when the record cannot fit."""
     generated_at = time.time() if generated_at is None else float(generated_at)
     hits, truncations = {}, []
-    record = _clean(jsonable(session.to_dict()), tuple(secrets), hits, truncations, "session")
+    data = jsonable(session.to_dict())
+    for entry in data.get("entries") or []:
+        if isinstance(entry, dict) and entry.get("kind") in (
+                "question", "plan", "goal", "plugin", "skill", "choice"):
+            sanitized = _strip_sensitive(entry)
+            entry.clear()
+            entry.update(sanitized)
+        elif isinstance(entry, dict) and entry.get("kind") == "tool":
+            for field in ("args", "result"):
+                if isinstance(entry.get(field), dict):
+                    entry[field] = _strip_sensitive(entry[field], scan_base64=False)
+    if isinstance(data.get("task"), dict):
+        data["task"] = _strip_sensitive(data["task"])
+    record = _clean(data, tuple(secrets), hits, truncations, "session")
     note = (note or "").strip()[:2000]
     files = {"README.txt": _README.encode("utf-8"),
              "note.txt": note.encode("utf-8"),

@@ -52,17 +52,30 @@ class WindowBridge(QObject):
                 sock.deleteLater()
                 continue
             self.socket = sock
-            self.protocol = Protocol(self._authorize, self.report)
+            self.protocol = Protocol(self._authorize, self._report_tool)
             sock.setReadBufferSize(MAX_LINE + 1)
             sock.disconnected.connect(lambda s=sock: self._drop(s))
             sock.readyRead.connect(self._read)
             self._read()
+
+    def _report_tool(self, name, args, data):
+        self.report(name, args, data)
+        session = self.protocol.session if self.protocol is not None else None
+        hook = getattr(session, "on_reported", None)
+        if callable(hook):
+            try:
+                hook(name, args, data, self.protocol.client if self.protocol is not None else "")
+            except Exception:
+                pass
 
     def _authorize(self, client):
         # Reconnects always require fresh local approval. Keep only the operation
         # receipts of this grant, never a live session or its permissions.
         session = self.pair(client)
         if session is not None:
+            lock = getattr(session, "lock_to_analysis", None)
+            if callable(lock):
+                lock()
             scope = (client, session.sources, session.mode, session.directory)
             if scope == self._client:
                 session.history.update(self._completed)

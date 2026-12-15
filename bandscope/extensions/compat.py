@@ -97,7 +97,7 @@ MIGRATION_CAPABILITIES = (CAPABILITY_VOLUME_MIGRATION_OVERLAY,)
 #: 4 已移出：入场叠加层从 API 5 起要求每粒子落位进度（``VolumeIntroPoints.landing``），
 #: 宿主按它逐体素点亮真实体素。API 4 的点集没有这个字段，继续接受只会让宿主对着
 #: 缺少落位信息的点集播放，因此声明 4 的插件由统一的兼容判定直接拒绝并说明原因。
-SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 5})
+SUPPORTED_API_VERSIONS = frozenset({1, 2, 3, 5, 6})
 
 #: 宿主声明支持的能力集合。插件声明的能力必须全部在这里。
 SUPPORTED_CAPABILITIES = frozenset(

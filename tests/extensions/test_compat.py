@@ -171,7 +171,7 @@ class MigrationCapabilityTests(unittest.TestCase):
         self.assertEqual(
             MIGRATION_CAPABILITIES, (CAPABILITY_VOLUME_MIGRATION_OVERLAY,)
         )
-        self.assertEqual(SUPPORTED_API_VERSIONS, frozenset({1, 2, 3, 5}))
+        self.assertEqual(SUPPORTED_API_VERSIONS, frozenset({1, 2, 3, 5, 6}))
 
     def test_plugin_declaring_the_migration_capability_is_accepted(self):
         result = verdict(

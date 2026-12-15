@@ -17,6 +17,7 @@ from PyQt5.QtGui import QColor, QPainter, QPen, QPolygon, QRadialGradient, QRegi
 from PyQt5.QtWidgets import QApplication, QMenu, QWidget
 
 from bandscope.ui import theme
+from bandscope.ui.agent_common import card_waits_for_user, task_state_kind
 from bandscope.ui.floating_layer import layer_blocked
 
 IDLE = "idle"
@@ -39,12 +40,53 @@ LAMP_ON = "#FFFFFF"
 
 def activity_state(dialog):
     """窗口此刻对外呈现的状态与一行说明；只读，不改任何状态。"""
-    if (getattr(dialog, "_card", None) is not None or getattr(dialog, "_pending", None) is not None
-            or getattr(dialog, "_confirming", False)):
+    if getattr(dialog, "_confirming", False):
         name = getattr(dialog, "_awaiting_name", "")
         return WAITING, f"正在等你确认：{name}" if name else "正在等你确认"
-    if dialog.turn is not None:
-        return WORKING, "正在思考…" if dialog.replies is not None else "正在执行工具调用"
+    snapshot = getattr(dialog, "_snapshot", None)
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    kind = task_state_kind(snapshot.get("state"))
+    cards = getattr(dialog, "_cards", None) or {}
+    latest_plan = None
+    getter = getattr(dialog, "_latest_plan_id", None)
+    if callable(getter):
+        try:
+            latest_plan = getter()
+        except Exception:
+            latest_plan = None
+    for card_id, card in cards.items():
+        if not isinstance(card, dict) or not card_waits_for_user(card):
+            continue
+        if card.get("kind") == "plan" and latest_plan is not None and card_id != latest_plan:
+            continue
+        card_kind = card.get("kind")
+        if card_kind == "question":
+            return WAITING, "正在等你回答"
+        if card_kind == "plan":
+            return WAITING, "正在等你确认计划"
+        if card_kind == "choice":
+            return WAITING, "正在等你选择"
+        if card_kind == "skill_preview":
+            return WAITING, "正在等你确认 Skill"
+        if card_kind == "permission":
+            return WAITING, "正在等你确认"
+    if kind == "waiting_answer":
+        return WAITING, "正在等你回答"
+    if kind == "waiting_plan":
+        return WAITING, "正在等你确认计划"
+    if kind == "waiting_approval":
+        return WAITING, "正在等你确认"
+    if kind == "waiting_background":
+        return WORKING, "正在后台计算…"
+    if kind == "preparing":
+        return WORKING, "正在准备任务"
+    if kind == "paused":
+        return IDLE, "已暂停"
+    if snapshot.get("running"):
+        return WORKING, "正在思考…"
+    if kind == "running":
+        return WORKING, "正在思考…"
     if time.monotonic() - getattr(dialog, "_mcp_seen", 0.0) < MCP_FLASH_SECONDS:
         return WORKING, "外部 MCP 客户端正在操作"
     if getattr(dialog, "_unread", False):
@@ -189,6 +231,14 @@ class AgentPet(_StateGlyph):
         self.update()
 
     def _context_share(self):
+        getter = getattr(self.dialog, "context_usage", None)
+        if callable(getter):
+            try:
+                used, window = getter()
+            except Exception:
+                used, window = 0, 0
+            if window and window > 0:
+                return min(1.0, max(0.0, used / window))
         current = getattr(self.dialog, "current", None)
         window = getattr(getattr(self.dialog, "config", None), "context_tokens", 0) or 0
         if current is None or window <= 0:

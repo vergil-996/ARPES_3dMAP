@@ -207,10 +207,11 @@ class AgentVision(unittest.TestCase):
         isolated_agent(self.window, self.root)
         self.window.open_agent()
         dialog = self.window.agent_dialog
-        dialog.sources.add(self.source)
+        dialog._toggle_source(self.source, True)
         for mode in ("auto", "always"):
             with self.subTest(mode=mode):
                 dialog.mode.setCurrentIndex(dialog.mode.findData(mode))
+                self.app.processEvents()
                 self.check_stdio_image(dialog, mode)
 
     def check_stdio_image(self, dialog, mode):
@@ -223,7 +224,7 @@ class AgentVision(unittest.TestCase):
                 name="observe_plot", arguments=dict(self.args, indices=[0, 1, 2, 3, 4, 5]))),
         ]
         with patch.object(dialog, "_confirm", return_value=True) as confirm, \
-                patch.object(dialog, "_approve", wraps=dialog._approve) as approve, \
+                patch.object(dialog, "_approve_mcp", wraps=dialog._approve_mcp) as approve, \
                 ThreadPoolExecutor(max_workers=1) as reader, \
                 subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -274,57 +275,71 @@ class AgentVision(unittest.TestCase):
         with patch("bandscope.ui.agent_dialog.list_models", return_value=[MODEL]):
             self.window.open_agent()
         dialog = self.window.agent_dialog
-        dialog.sources.add(self.source)
+        dialog._toggle_source(self.source, True)
         dialog.mode.setCurrentIndex(dialog.mode.findData(mode))
+        self.app.processEvents()
         dialog.prompt.setPlainText("查看切片")
         bodies, approvals = [], []
         original = Turn.request
 
         def transport(settings, body, timeout, on_delta):
-            bodies.append(body)
+            bodies.append(json.loads(json.dumps(body)))
             if len(bodies) <= 2:
                 if len(bodies) == 1:
                     args = dict(self.args, indices=[4])
                 else:
-                    caption = json.loads(body["messages"][-1]["content"][0]["text"])
+                    last = body["messages"][-1]
+                    content = last["content"]
+                    if isinstance(content, list):
+                        text = next((item.get("text", "") for item in content
+                                     if item.get("type") == "text"), "")
+                    else:
+                        text = content
+                    caption = json.loads(text)
                     args = dict(self.args, image_id=caption["image_id"], region=[.3, .2, .6, .5])
                 call = dict(id=f"call_{len(bodies)}", type="function",
                             function=dict(name="observe_plot", arguments=json.dumps(args)))
                 return {"choices": [{"message": {"content": "", "role": "assistant", "tool_calls": [call]}}]}
             return {"choices": [{"message": {"content": "ok"}}]}
 
-        def allow():
-            modal = self.app.activeModalWidget()
-            if modal is not None:
-                approvals.append("unexpected modal")
-                modal.reject()
-            card = dialog._card
-            if card is not None and card.allow.isEnabled():
-                labels = card.findChildren(QLabel)
-                approvals.append((any(label.pixmap() is not None for label in labels),
-                                  any("均值" in label.text() for label in labels)))
-                card.allow.click()
+        def approve_pending():
+            controller = dialog.controller
+            for card_id in list(controller.snapshot().get("pending_cards") or []):
+                record = controller._permission_cards.get(card_id)
+                card = controller._cards.get(card_id)
+                if record and record.get("status") == "open" and card \
+                        and card.get("kind") == "permission":
+                    approvals.append((card.get("id"), card.get("details")))
+                    controller.approve(card_id)
 
-        ticker = QTimer(interval=60)
-        ticker.timeout.connect(allow)
-        ticker.start()
-        with patch.object(Turn, "request", lambda turn, on_delta=None: original(turn, on_delta, transport)):
-            dialog.start()
-            deadline = time.monotonic() + 8
-            while dialog.turn and time.monotonic() < deadline:
+        def request(turn, on_delta=None):
+            return original(turn, on_delta, transport)
+
+        with patch.object(Turn, "request", request):
+            self.assertTrue(dialog.start())
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                approve_pending()
                 self.app.processEvents()
+                if dialog.controller.snapshot()["state"] in ("done", "stopped", "paused") \
+                        and dialog.controller._request is None:
+                    break
                 time.sleep(.01)
-        ticker.stop()
-        self.assertIsNone(dialog.turn)
-        self.assertEqual(approvals, expected)
-        cards = dialog.feed.findChildren(_Approval)
-        self.assertEqual(len(cards), len(expected))
-        for card in cards:
-            detail = "\n".join(label.text() for label in card.findChildren(QLabel))
-            for word in ("请求发送图片", "observe_plot", ENDPOINT, MODEL, "KiB", "已允许"):
-                self.assertIn(word, detail)
-        self.assertEqual([e["name"] for e in dialog.current.entries if e["kind"] == "approval"],
-                         ["observe_plot"] * len(expected))
+        self.assertEqual(dialog.controller.snapshot()["state"], "done")
+        self.assertEqual(len(approvals), len(expected))
+        permission_cards = [card for card in dialog.controller._cards.values()
+                            if card.get("kind") == "permission"]
+        self.assertEqual(len(permission_cards), len(expected))
+        for card in permission_cards:
+            self.assertEqual(card["title"], "发送图像给模型")
+            self.assertEqual(card["status"], "approved")
+            self.assertTrue(card["preview"].get("image"))
+        pixmaps = [label for label in dialog.feed.findChildren(QLabel)
+                   if label.pixmap() is not None and not label.pixmap().isNull()]
+        self.assertEqual(len(pixmaps), len(expected))
+        approval_names = [e["name"] for e in dialog.controller._ensure_session().entries
+                          if e.get("kind") == "approval"]
+        self.assertEqual(approval_names, ["observe_plot"] * len(expected))
         self.assertEqual(len(bodies), 3)
         self.assertEqual(json.dumps(bodies[2]).count("data:image"), 1)
         image = bodies[1]["messages"][-1]["content"][1]["image_url"]["url"]

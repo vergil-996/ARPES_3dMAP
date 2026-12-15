@@ -151,10 +151,11 @@ class AgentSessionExportTests(unittest.TestCase):
         self.assertEqual(self.config.export_directory(), "")
 
     def test_no_export_while_a_turn_runs_or_for_an_unsaved_session(self):
-        self.panel.turn = object()
+        panel = self.panel
+        panel._apply_snapshot(dict(panel._snapshot, running=True, state="running"))
         self.assertIsNone(self._menu(1))
-        self.panel.turn = None
-        self.panel.fresh.click()
+        panel._apply_snapshot(dict(panel._snapshot, running=False, state="idle"))
+        panel.fresh.click()
         self.assertIsNone(self._menu(0))
 
     def test_a_key_of_an_unsaved_provider_is_masked_too(self):

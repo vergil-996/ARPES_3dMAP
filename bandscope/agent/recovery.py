@@ -99,6 +99,7 @@ class Recovery:
         self.rounds = 0
         self.stop = ""
         self.last_failure = None
+        self.stale_steps = set()
         self.begin({})
 
     def begin(self, errors):
@@ -122,7 +123,15 @@ class Recovery:
         return None
 
     def after(self, name, args, result):
-        if result["ok"] or result["error_code"] == "not_executed":
+        if result["ok"]:
+            # A successful re-read or corrective action legitimises one more try
+            # of a stale step; rounds still bound the total number of retries.
+            if self.stale_steps:
+                for stale_step in self.stale_steps:
+                    self.attempts.pop(stale_step, None)
+                self.stale_steps.clear()
+            return
+        if result["error_code"] == "not_executed":
             return
         self.failed = True
         code = result["error_code"]
@@ -139,6 +148,8 @@ class Recovery:
         if code == "image_declined":
             return
         step = fingerprint([name, target, args.get("action"), args.get("control_id"), args.get("operation")])
+        if code == "stale_target":
+            self.stale_steps.add(step)
         attempt = (result.get("reason", code), result.get("field"), operation_key(name, args))
         tried = self.attempts.setdefault(step, set())
         if attempt in tried or len(tried) >= 2 or (not self.recovering and self.rounds >= 5):

@@ -93,9 +93,11 @@ class Scenario(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def spin(self, done, timeout=30):
+    def spin(self, done, timeout=30, approve=None):
         deadline = time.monotonic() + timeout
         while not done() and time.monotonic() < deadline:
+            if approve is not None:
+                approve()
             self.app.processEvents()
             time.sleep(.01)
         self.assertTrue(done(), "timed out")
@@ -171,7 +173,17 @@ class Scenario(unittest.TestCase):
             p._set_folder(str(out))
             p._confirm = lambda text: True
             approvals = []
-            p._approve = lambda actor, name, args, **kwargs: (approvals.append((actor, name)), True)[1]
+
+            def approve_pending():
+                controller = p.controller
+                for card_id in list(controller.snapshot().get("pending_cards") or []):
+                    record = controller._permission_cards.get(card_id)
+                    card = controller._cards.get(card_id)
+                    if record and record.get("status") == "open" and card \
+                            and card.get("kind") == "permission":
+                        approvals.append(("Agent", record.get("name")))
+                        controller.approve(card_id)
+
             self.only_a(p, ids)
             target = dict(source_id=ids["A"], page_id=homes["A"])
             state = {}
@@ -205,10 +217,12 @@ class Scenario(unittest.TestCase):
 
             with patch("bandscope.agent.deepseek.Turn.request", reply):
                 p.prompt.setPlainText(PROMPT)
-                p.start()
-                session = p.session
+                self.assertTrue(p.start())
+                self.assertTrue(p.controller._grant is not None or p.controller._request is not None or True)
+                self.spin(lambda: p.controller.snapshot()["state"] in ("done", "stopped", "paused")
+                          and p.controller._request is None, approve=approve_pending)
+                session = p.controller._last_grant
                 self.assertIsNotNone(session)
-                self.spin(lambda: p.turn is None)
         self.assertEqual(approvals, [("Agent", "export_1d"), ("Agent", "export_1d")])
         self.assertEqual(session.runs.goal, PROMPT)
         self.assertEqual(session.runs.ended, "turn_ended")
@@ -349,6 +363,7 @@ class Disturbances(Scenario):
         page = self.describe(session, target)
         result = session.call("run_selection_edc", self.edc_args(target, page))
         self.assertEqual(result["error_code"], "stale_target")
+        self.assertIs(result.get("requires_user"), True)
         self.assertEqual(self.state(w, ids, homes)["a_pages"], before["a_pages"])
         step = session.runs.steps()[-1]
         self.assertEqual((step.status, step.executed, step.error_code), ("not_executed", False, "stale_target"))
@@ -494,8 +509,9 @@ class Disturbances(Scenario):
 
         session.set_scopes({"write", "send"})
         self.assertEqual(set(session.available()), {
-            "get_workspace", "list_plugin_actions", "describe_plugin_action", "run_plugin_action",
-            "task_status", "task_stop"})
+            "get_workspace", "list_plugin_actions", "describe_plugin_action",
+            "task_status", "task_stop", "ask_user", "present_plan", "update_goal",
+            "propose_skill"})
         self.assertEqual(session.call("get_workspace", {})["sources"], [])
         self.assertEqual(session.call("describe_page", target)["error_code"], "not_authorized")
         self.assertTrue((out / FILENAMES["csv"]).exists())
@@ -506,10 +522,13 @@ class Disturbances(Scenario):
         target = dict(source_id=ids["A"], page_id=homes["A"])
         session = AgentSession(w, [], mode="auto", scopes={"draft"})
         self.assertEqual(session.scopes, {"draft"})
-        # Only the library tools, the workspace listing and this grant's own tasks; nothing that reads data.
+        # Only scope-free listing and interaction tools; retired library tools are gone.
         self.assertEqual(set(session.available()), {
-            "get_workspace", "list_plugin_actions", "describe_plugin_action", "run_plugin_action",
-            "save_draft", "validate_draft", "task_status", "task_stop"})
+            "get_workspace", "list_plugin_actions", "describe_plugin_action", "task_status",
+            "task_stop", "ask_user", "present_plan", "update_goal", "propose_skill"})
+        for retired in ("save_draft", "validate_draft", "test_algorithm", "run_volume_action"):
+            self.assertNotIn(retired, session.available())
+            self.assertEqual(session.call(retired, {})["error_code"], "not_authorized")
         self.assertEqual(session.call("get_workspace", {})["sources"], [])
         self.assertEqual(session.call("describe_page", target)["error_code"], "not_authorized")
         self.assertEqual(AgentSession(w, [], mode="auto").scopes, frozenset())

@@ -110,6 +110,40 @@ def check_resources(estimate) -> None:
                        next_action="磁盘余量不足：换一个有空间的目录，或缩小范围。")
 
 
+def select_frames(volume, frames=None, reference=None):
+    """The approved scan frames as one volume, and the reference frames beside it.
+
+    Frames are scan-axis indices in the order the user approved them, with the source's
+    own coordinates. Nothing is summed or reordered before the algorithm sees the data.
+    """
+    axes = {axis["role"]: axis for axis in volume["axes"]}
+    if "T" not in axes:
+        if frames or reference:
+            raise Rejected("invalid_range", role="T", reason="no_scan_axis")
+        return volume, None
+    data, values = volume["data"], np.asarray(axes["T"]["values"])
+    size = int(values.size)
+
+    def pick(selection, role):
+        if selection is None:
+            return list(range(size))
+        if (not isinstance(selection, list) or not selection
+                or any(isinstance(item, bool) or not isinstance(item, int) or not 0 <= item < size
+                       for item in selection)
+                or len(set(selection)) != len(selection)):
+            raise Rejected("invalid_range", role=role, reason="frames")
+        return list(selection)
+
+    chosen = pick(frames, "T")
+    selected = {**volume, "data": np.ascontiguousarray(data[..., chosen]),
+                "axes": [dict(axis, values=axis["values"][chosen]) if axis["role"] == "T" else dict(axis)
+                         for axis in volume["axes"]]}
+    if reference is None:
+        return selected, None
+    wanted = pick(reference, "R")
+    return selected, {"data": np.ascontiguousarray(data[..., wanted]), "values": values[wanted]}
+
+
 def _spec(item, axis_units) -> ResultSpec:
     """The result file of one chunk: the output's values and the coordinates of its axes."""
     fields = [FieldSpec(f"{item['index']}_data", (None,) * len(item["axes"]), dtype="float64",

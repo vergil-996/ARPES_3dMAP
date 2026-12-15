@@ -21,7 +21,13 @@ from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
 from bandscope.app.qt_bootstrap import configure_qt_plugin_path
 from bandscope.extensions.api import PluginRecord
 from bandscope.extensions import plugin_dialog as plugin_dialog_module
-from bandscope.extensions.plugin_dialog import SETTINGS_COLUMN, PluginManagerPanel, status_text
+from bandscope.extensions.plugin_dialog import (
+    ACTIONS_COLUMN,
+    COLUMNS,
+    SETTINGS_COLUMN,
+    PluginManagerPanel,
+    status_text,
+)
 from bandscope.extensions.plugin_manager import InstallSource, PluginManager
 from bandscope.extensions.trust import SOURCE_LOCAL
 from tests.support.plugins import (
@@ -519,16 +525,22 @@ class PluginSettingsEntryTests(unittest.TestCase):
         )
         return panel.table.cellWidget(row, SETTINGS_COLUMN)
 
-    def test_manager_keeps_installed_catalog_sandbox_and_personal_tabs(self):
+    def test_manager_keeps_only_installed_and_catalog_tabs_with_project_actions(self):
         install_fake(self.root, PLUGIN_ID)
         panel, _session = self._panel(self._manager())
 
         self.assertEqual(
             [panel.tabs.tabText(index) for index in range(panel.tabs.count())],
-            ["已安装", "官方插件", "开发中", "个人插件"],
+            ["已安装", "官方插件"],
         )
-        self.assertEqual(panel.table.columnCount(), 4)
+        self.assertFalse(hasattr(panel, "sandbox_tab"))
+        self.assertFalse(hasattr(panel, "personal_tab"))
+        self.assertEqual(panel.btn_open_projects.text(), "打开制作目录")
+        self.assertEqual(panel.btn_import_folder.text(), "从文件夹导入")
+        self.assertEqual(panel.btn_install.text(), "安装插件…")
+        self.assertEqual(panel.table.columnCount(), len(COLUMNS))
         self.assertEqual(panel.table.horizontalHeaderItem(SETTINGS_COLUMN).text(), "设置")
+        self.assertEqual(panel.table.horizontalHeaderItem(ACTIONS_COLUMN).text(), "操作")
 
     def test_entry_appears_only_for_plugins_declaring_settings(self):
         install_fake(self.root, PLUGIN_ID)

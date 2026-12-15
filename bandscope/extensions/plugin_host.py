@@ -17,27 +17,60 @@
 """
 from __future__ import annotations
 
+import os
+import threading
 import time
 import uuid
 import copy
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional
 
 import numpy as np
 from PyQt5.QtCore import QCoreApplication, QObject, QTimer, pyqtSlot
 
-from bandscope.extensions.analysis_host import AnalysisTaskRunner
+from bandscope.extensions.analysis_host import AnalysisTaskRunner, NumericTaskRunner
 from bandscope.extensions.api import (
+    ACTION_KIND_CURVE,
+    ACTION_KIND_CURVES,
+    ACTION_KIND_MAP2D,
+    ACTION_KIND_VOLUME3D,
+    ACTION_KIND_VOLUME4D,
+    ACTION_KINDS,
     ANALYSIS_ARRAY_ORDER,
     ANALYSIS_CAPABILITIES,
+    DEFAULT_NUMERIC_TASK_TIMEOUT,
+    ERROR_CANCELLED,
+    ERROR_INPUT_UNAVAILABLE,
+    ERROR_INVALID_ACTION_ID,
+    ERROR_INVALID_BINDING,
+    ERROR_INVALID_DECLARATION,
+    ERROR_INVALID_PARAMS,
+    ERROR_PLUGIN_ERROR,
+    ERROR_PLUGIN_NOT_LOADED,
+    ERROR_RESOURCE_LIMIT,
+    ERROR_RESULT_REGISTER_FAILED,
+    ERROR_STALE_INSTANCE,
+    ERROR_TASK_BUSY,
+    ERROR_TIMEOUT,
+    ERROR_UNDECLARED_CAPABILITY,
+    ERROR_UNKNOWN_ACTION,
+    ERROR_UNKNOWN_PLUGIN,
+    ERROR_WRONG_INPUT_KIND,
     INTRO_CAPABILITIES,
-    MIGRATION_CAPABILITIES,
     MAX_INTRO_DURATION,
     MAX_INTRO_POINTS,
+    MAX_NUMERIC_INPUT_BYTES,
+    MAX_NUMERIC_OUTPUT_BYTES,
     MIN_INTRO_DURATION,
     MIN_INTRO_POINTS,
+    MIGRATION_CAPABILITIES,
+    PAGE_ACTION_KINDS,
+    SIDE_EFFECT_CREATES_PAGE,
+    SIDE_EFFECT_READ_ONLY,
+    SIDE_EFFECT_WRITES_FILE,
     SOURCE_FILE,
     TRANSITION_CAPABILITIES,
     TRANSITION_KIND_ENTER,
@@ -45,21 +78,36 @@ from bandscope.extensions.api import (
     TRANSITION_KIND_MIGRATE_IN,
     TRANSITION_KIND_MIGRATE_OUT,
     TRANSITION_KINDS,
+    VOLUME_ACTION_KINDS,
+    VOLUME_ROLES_3D,
+    VOLUME_ROLES_4D,
+    ActionDeclarationError,
     AnalysisInput2D,
     AnalysisResultError,
     AnalysisTaskHandle,
     AnalysisUnavailable,
     EnergyAxisSpec,
+    NumericAxis,
+    NumericInput,
+    NumericTaskHandle,
+    PluginActionError,
     PluginContext,
     PluginError,
     PluginHostV2,
     PluginHostV3,
     PluginHostV5,
+    PluginHostV6,
     VolumeIntroError,
     VolumeIntroSource,
+    action_parameters_digest,
     align_multiplier_to_voxels,
+    format_action_id,
+    parse_action_id,
     read_only_array,
+    validate_action_declaration,
+    validate_action_parameters,
     validate_analysis_curve,
+    validate_and_describe_numeric_output,
     validate_volume_intro_points,
 )
 from bandscope.extensions.derived_host import DerivedPageController
@@ -173,6 +221,78 @@ class _HostBridge(PluginHostV5):
         return self._session.replay_volume_intro(self._plugin_id)
 
 
+class _HostBridgeV6(_HostBridge, PluginHostV6):
+    """API 6 插件拿到的宿主句柄：在旧接口上增加动作输入与数值任务。"""
+
+    api_version = 6
+
+    def _require_live(self) -> None:
+        if not self._live():
+            raise PluginActionError(
+                ERROR_STALE_INSTANCE,
+                "插件实例已失效，宿主句柄已封口。",
+                reason="stale_instance",
+            )
+
+    # -- v6 -------------------------------------------------------------
+    def capture_numeric_input(
+        self,
+        kind: str,
+        *,
+        source_id: str = "",
+        page_id: str = "",
+        ranges=None,
+        frames=None,
+        reference_frames=None,
+        output_kind: Optional[str] = None,
+    ):
+        self._require_live()
+        return self._session.capture_numeric_input(
+            self._plugin_id,
+            kind,
+            source_id=source_id,
+            page_id=page_id,
+            ranges=ranges,
+            frames=frames,
+            reference_frames=reference_frames,
+            output_kind=output_kind,
+        )
+
+    def submit_numeric_task(
+        self,
+        action_id: str,
+        inputs,
+        params=None,
+        *,
+        work=None,
+        title: str = "",
+        timeout=None,
+        trial: bool = False,
+    ):
+        self._require_live()
+        return self._session.submit_numeric_task(
+            self._plugin_id,
+            action_id,
+            inputs,
+            params,
+            work=work,
+            title=title,
+            timeout=timeout,
+            trial=trial,
+            owner=self._instance_token,
+        )
+
+    def cancel_numeric_task(self, handle) -> bool:
+        if not self._live():
+            return False
+        return self._session.cancel_numeric_task(
+            self._plugin_id, handle, owner=self._instance_token
+        )
+
+    def numeric_task_status(self, handle):
+        return self._session.numeric_task_status(handle)
+
+
 def _region_operation(region) -> str:
     """裁剪/擦除记录的操作类型；页面参数里存的是 ``CropSelection.to_dict()``。"""
     if isinstance(region, Mapping):
@@ -206,6 +326,30 @@ class _AnalysisGateway(QObject):
     @pyqtSlot(str, str)
     def on_busy(self, plugin_id, reason) -> None:
         self._session.on_analysis_busy(plugin_id, reason)
+
+
+class _NumericGateway(QObject):
+    """把数值任务信号带回主线程的接收者。"""
+
+    def __init__(self, session: "PluginSession", parent=None):
+        super().__init__(parent)
+        self._session = session
+
+    @pyqtSlot(object, object, object)
+    def on_succeeded(self, handle, validated, summary) -> None:
+        self._session.on_numeric_succeeded(handle, validated, summary)
+
+    @pyqtSlot(object, str, str, object)
+    def on_failed(self, handle, code, message, details) -> None:
+        self._session._discard_numeric_context(handle)
+
+    @pyqtSlot(object, str)
+    def on_cancelled(self, handle, reason) -> None:
+        self._session._discard_numeric_context(handle)
+
+    @pyqtSlot(object, str)
+    def on_timed_out(self, handle, message) -> None:
+        self._session._discard_numeric_context(handle)
 
 
 #: 入场帧循环的间隔（毫秒）。进度按真实流逝时间算，帧率波动不会改变总时长。
@@ -550,6 +694,90 @@ class InstanceReplacement:
     candidate: object = None
 
 
+class _LazyVolumeReader:
+    """宿主持有的惰性体数据窗口读取器；每次调用只复制一个块。"""
+
+    def __init__(self, data, roles, ranges, shape, frames=None):
+        self._data = data
+        self.roles = tuple(str(role) for role in roles)
+        self._ranges = {
+            str(role): (int(pair[0]), int(pair[1]))
+            for role, pair in dict(ranges or {}).items()
+        }
+        self.shape = tuple(int(value) for value in shape)
+        self.dtype = np.asarray(data).dtype
+        self._frames = (
+            None
+            if frames is None
+            else np.asarray([int(frame) for frame in frames], dtype=np.int64)
+        )
+
+    def read(self, axis_role, start, stop):
+        role_text = None if axis_role is None else str(axis_role)
+        if role_text is not None and role_text not in self.roles:
+            raise PluginActionError(
+                ERROR_INVALID_BINDING,
+                f"未知的块轴 {role_text!r}。",
+                axis=role_text,
+                roles=list(self.roles),
+            )
+        begin = end = None
+        expected = list(self.shape)
+        slices = []
+        for position, role in enumerate(self.roles):
+            if role == "T":
+                if self._frames is None:
+                    raise PluginActionError(
+                        ERROR_INVALID_BINDING, "四维体数据缺少扫描帧。", axis=role
+                    )
+                slices.append(self._frames)
+                continue
+            low, high = self._ranges[role]
+            if role_text is not None and role == role_text:
+                try:
+                    begin, end = int(start), int(stop)
+                except (TypeError, ValueError) as exc:
+                    raise PluginActionError(
+                        ERROR_INVALID_BINDING, "分块下标必须是整数。", axis=role
+                    ) from exc
+                local_size = high - low + 1
+                if begin < 0 or end < begin or end >= local_size:
+                    raise PluginActionError(
+                        ERROR_INVALID_BINDING,
+                        f"分块下标 {begin}~{end} 超出轴 {role} 的窗口范围 0~{local_size - 1}。",
+                        axis=role,
+                        start=begin,
+                        stop=end,
+                        size=local_size,
+                    )
+                slices.append(slice(low + begin, low + end + 1))
+                expected[position] = end - begin + 1
+            else:
+                slices.append(slice(low, high + 1))
+        if role_text == "T":
+            t_position = self.roles.index("T")
+            expected[t_position] = int(self.shape[t_position])
+        try:
+            block = np.asarray(self._data[tuple(slices)])
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                f"读取体数据分块失败：{type(exc).__name__}: {exc}",
+                axis=role_text,
+            ) from exc
+        if tuple(int(value) for value in block.shape) != tuple(expected):
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                "体数据分块形状与轴窗口不一致。",
+                axis=role_text,
+                shape=[int(value) for value in block.shape],
+                expected=list(expected),
+            )
+        result = np.array(block, copy=True)
+        result.setflags(write=False)
+        return result
+
+
 class PluginSession:
     """一个主窗口对应一个会话。"""
 
@@ -613,6 +841,15 @@ class PluginSession:
         self._analysis_runner.failed.connect(self._analysis_gateway.on_failed)
         self._analysis_runner.cancelled.connect(self._analysis_gateway.on_cancelled)
         self._analysis_runner.busy.connect(self._analysis_gateway.on_busy)
+        # API 6 数值任务：进度、取消与超时由 NumericTaskRunner 管理；成功结果回到主线程登记。
+        self._numeric_runner = NumericTaskRunner()
+        self._numeric_gateway = _NumericGateway(self)
+        self._numeric_runner.succeeded.connect(self._numeric_gateway.on_succeeded)
+        self._numeric_runner.failed.connect(self._numeric_gateway.on_failed)
+        self._numeric_runner.cancelled.connect(self._numeric_gateway.on_cancelled)
+        self._numeric_runner.timed_out.connect(self._numeric_gateway.on_timed_out)
+        self._numeric_contexts: Dict[str, Dict[str, Any]] = {}
+        self._numeric_owners: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -637,12 +874,19 @@ class PluginSession:
         self._settings_panels.clear()
         self._snapshots.clear()
         self._analysis_runner.shutdown()
+        self._numeric_runner.shutdown()
+        self._numeric_contexts.clear()
+        self._numeric_owners.clear()
         self._finish_shutdown()
 
     def _finish_shutdown(self):
         # 有界等待超时后仍在运行的工作函数可能还会相对导入。等它真正退出后
         # 再在 GUI 线程释放实例及模块，绝不在工作线程拆 Qt 面板。
-        if any(self._analysis_runner.owner_active(slot.token) for slot in self._slots.values()):
+        if any(
+            self._analysis_runner.owner_active(slot.token)
+            or self._numeric_runner.owner_active(slot.token)
+            for slot in self._slots.values()
+        ):
             QTimer.singleShot(100, self._finish_shutdown)
             return
         # 仍在退出的旧实例：先摘下记录再释放，仍然恰好一次。
@@ -666,10 +910,27 @@ class PluginSession:
         slot = self._slot_for(key)
         token = slot.token if slot is not None else ""
         bridge = self._hosts.get(key)
-        if bridge is None or bridge.instance_token != token:
-            bridge = _HostBridge(self, key, token)
+        if bridge is None or bridge.instance_token != token or (
+            token and not isinstance(bridge, self._bridge_class(key))
+        ):
+            bridge = self._new_bridge(key, token)
             self._hosts[key] = bridge
         return bridge
+
+    def _bridge_class(self, plugin_id: str):
+        """声明 API 6 的插件拿 V6 宿主句柄，旧 API 插件保持原句柄类与行为。"""
+        record = self.manager.record(str(plugin_id or ""))
+        manifest = getattr(record, "manifest", None) if record is not None else None
+        if manifest is None:
+            return _HostBridge
+        try:
+            api_version = int(getattr(manifest, "api_version", 0) or 0)
+        except (TypeError, ValueError):
+            api_version = 0
+        return _HostBridgeV6 if api_version >= 6 else _HostBridge
+
+    def _new_bridge(self, plugin_id: str, token: str = ""):
+        return self._bridge_class(plugin_id)(self, str(plugin_id or ""), str(token or ""))
 
     # ------------------------------------------------------------------
     # 实例归属
@@ -1089,6 +1350,7 @@ class PluginSession:
         self.cancel_volume_migration()
         # 先取消：正在跑的任务会在检查点退出，晚到的结果也会被数据代次核对丢弃。
         self._analysis_runner.cancel_all()
+        self._numeric_runner.cancel_all()
         # 派生结果按冻结来源重算，新数据下旧来源与缓存一律作废。
         self._derived.clear_cache()
         self.reset_panel_state()
@@ -1439,6 +1701,2077 @@ class PluginSession:
         return int(current or 0) != int(snapshot.data_generation)
 
     # ------------------------------------------------------------------
+    # 可调用动作与数值任务（API 6）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _numeric_error_receipt(
+        code, message, *, action_id="", request_id="", trial=False, details=None,
+        binding=None, plugin_id="", plugin_version="", status="rejected",
+    ):
+        action_text = str(action_id or "")
+        plugin_text = str(plugin_id or "")
+        local_text = ""
+        if action_text:
+            try:
+                parsed_plugin, parsed_action = parse_action_id(action_text)
+                plugin_text = plugin_text or parsed_plugin
+                local_text = parsed_action
+            except PluginActionError:
+                local_text = ""
+        return {
+            "ok": False,
+            "status": str(status or "rejected"),
+            "code": str(code or "invalid_request"),
+            "message": str(message or code or "失败"),
+            "request_id": str(request_id or ""),
+            "action_id": action_text,
+            "plugin_id": plugin_text,
+            "plugin_action_id": local_text,
+            "plugin_version": str(plugin_version or ""),
+            "task_id": "",
+            "trial": bool(trial),
+            "binding": copy.deepcopy(binding) if binding is not None else None,
+            "validation": None,
+            "provenance": None,
+            "result": None,
+            "details": copy.deepcopy(dict(details or {})),
+        }
+
+    @staticmethod
+    def _public_action(plugin_id, declaration, plugin_version):
+        full = format_action_id(plugin_id, declaration.action_id)
+        return {
+            "action_id": full,
+            "plugin_id": str(plugin_id),
+            "plugin_action_id": str(declaration.action_id),
+            "plugin_version": str(plugin_version or ""),
+            "title": str(declaration.title or declaration.action_id),
+            "description": str(declaration.description or ""),
+            "input_kinds": list(declaration.inputs),
+            "parameters": [parameter.to_mapping() for parameter in declaration.params],
+            "output_kind": str(declaration.output),
+            "side_effect": str(declaration.side_effect),
+        }
+
+    def _declared_actions_for_record(self, record):
+        declarations = {}
+        invalid = {}
+        manifest = getattr(record, "manifest", None)
+        instance = getattr(record, "instance", None)
+        if manifest is None and instance is not None:
+            manifest = getattr(instance, "manifest", None)
+        try:
+            api_version = int(getattr(manifest, "api_version", 0) or 0)
+        except (TypeError, ValueError):
+            api_version = 0
+        if api_version < 6 or instance is None:
+            return declarations, invalid, ""
+        method = getattr(instance, "numeric_actions", None)
+        if not callable(method):
+            return declarations, invalid, ""
+        try:
+            raw = method()
+            if raw is None:
+                raw = ()
+            raw_items = list(raw)
+        except Exception as exc:
+            return declarations, invalid, f"读取动作声明失败：{type(exc).__name__}: {exc}"
+        for item in raw_items:
+            candidate_id = ""
+            if isinstance(item, Mapping):
+                candidate_id = str(item.get("action_id") or "")
+            else:
+                candidate_id = str(getattr(item, "action_id", "") or "")
+            try:
+                declaration = validate_action_declaration(item, plugin_id=str(record.plugin_id))
+            except PluginActionError as exc:
+                if candidate_id:
+                    invalid[candidate_id] = exc.message
+                else:
+                    invalid[""] = exc.message
+                continue
+            if declaration.action_id in declarations or declaration.action_id in invalid:
+                declarations.pop(declaration.action_id, None)
+                invalid[declaration.action_id] = f"动作 id {declaration.action_id} 重复声明或前一条声明无效。"
+                continue
+            declarations[declaration.action_id] = declaration
+        return declarations, invalid, ""
+
+    def _resolve_numeric_action(self, action_id):
+        plugin_id, local_id = parse_action_id(action_id)
+        full_id = f"plugin:{plugin_id}:{local_id}"
+        record = self.manager.record(plugin_id)
+        if record is None:
+            raise PluginActionError(
+                ERROR_UNKNOWN_PLUGIN,
+                f"找不到插件 {plugin_id!r}。",
+                plugin_id=plugin_id,
+                action_id=full_id,
+            )
+        instance = getattr(record, "instance", None)
+        manifest = getattr(record, "manifest", None)
+        if manifest is None and instance is not None:
+            manifest = getattr(instance, "manifest", None)
+        try:
+            api_version = int(getattr(manifest, "api_version", 0) or 0)
+        except (TypeError, ValueError):
+            api_version = 0
+        open_record = False
+        try:
+            open_record = bool(getattr(record, "ready", False)) and instance is not None and self.record_is_open(record)
+        except Exception:
+            open_record = False
+        if not open_record:
+            kind, detail = self.plugin_lifecycle(plugin_id)
+            message = detail or str(getattr(record, "load_error", "") or f"插件 {plugin_id!r} 当前没有加载。")
+            raise PluginActionError(
+                ERROR_PLUGIN_NOT_LOADED,
+                message,
+                plugin_id=plugin_id,
+                action_id=full_id,
+                state=kind,
+            )
+        if api_version < 6:
+            raise PluginActionError(
+                ERROR_UNDECLARED_CAPABILITY,
+                f"插件 {plugin_id!r} 的接口版本为 {api_version}，没有声明 API 6 可调用动作能力。",
+                plugin_id=plugin_id,
+                action_id=full_id,
+                api_version=api_version,
+            )
+        declarations, invalid, error = self._declared_actions_for_record(record)
+        if error:
+            raise PluginActionError(
+                ERROR_INVALID_DECLARATION, error, plugin_id=plugin_id, action_id=full_id
+            )
+        if local_id in declarations:
+            declaration = declarations[local_id]
+        elif local_id in invalid:
+            raise PluginActionError(
+                ERROR_INVALID_DECLARATION,
+                invalid[local_id],
+                plugin_id=plugin_id,
+                action_id=full_id,
+            )
+        else:
+            raise PluginActionError(
+                ERROR_UNKNOWN_ACTION,
+                f"插件 {plugin_id!r} 没有声明动作 {local_id!r}。",
+                plugin_id=plugin_id,
+                action_id=full_id,
+            )
+        slot = self._slot_for(plugin_id)
+        token = slot.token if slot is not None and not slot.sealed else ""
+        if not token or not self._token_is_live(plugin_id, token):
+            raise PluginActionError(
+                ERROR_STALE_INSTANCE,
+                "插件实例已失效，请使用当前实例。",
+                plugin_id=plugin_id,
+                action_id=full_id,
+                reason="stale_instance",
+            )
+        return {
+            "plugin_id": plugin_id,
+            "local_action_id": local_id,
+            "action_id": full_id,
+            "record": record,
+            "instance": instance,
+            "instance_token": token,
+            "declaration": declaration,
+            "plugin_version": self._plugin_version(plugin_id),
+            "api_version": api_version,
+        }
+
+    def list_actions(self):
+        """已加载 API 6 插件公开且通过校验的动作声明（JSON 安全列表）。"""
+        actions = []
+        try:
+            records = sorted(self.manager.ready_plugins(), key=lambda item: str(item.plugin_id))
+        except Exception:
+            records = []
+        for record in records:
+            if not self.record_is_open(record):
+                continue
+            manifest = getattr(record, "manifest", None) or getattr(
+                getattr(record, "instance", None), "manifest", None
+            )
+            try:
+                api_version = int(getattr(manifest, "api_version", 0) or 0)
+            except (TypeError, ValueError):
+                api_version = 0
+            if api_version < 6:
+                continue
+            declarations, _invalid, error = self._declared_actions_for_record(record)
+            if error:
+                continue
+            version = self._plugin_version(record.plugin_id)
+            for local_id in sorted(declarations):
+                try:
+                    actions.append(
+                        self._public_action(record.plugin_id, declarations[local_id], version)
+                    )
+                except PluginActionError:
+                    continue
+        actions.sort(key=lambda item: item["action_id"])
+        return actions
+
+    def describe_action(self, action_id: str):
+        """返回一个动作的公开声明，或带具体错误码的缺口。"""
+        try:
+            ctx = self._resolve_numeric_action(action_id)
+        except PluginActionError as exc:
+            return {
+                "ok": False,
+                "code": exc.code,
+                "message": exc.message,
+                "details": copy.deepcopy(exc.details),
+                "action_id": str(action_id or ""),
+            }
+        return {
+            "ok": True,
+            "action": self._public_action(ctx["plugin_id"], ctx["declaration"], ctx["plugin_version"]),
+        }
+
+    def run_action(
+        self,
+        action_id: str,
+        source_id: str = "",
+        page_id: str = "",
+        params: Optional[Mapping[str, Any]] = None,
+        *,
+        trial: bool = False,
+        request_id: str = "",
+        ranges=None,
+        frames=None,
+        reference_frames=None,
+        timeout: Optional[float] = None,
+    ):
+        """按插件 id + 动作 id 分派一次已声明动作，返回 JSON 安全回执。"""
+        raw_action_id = str(action_id or "")
+        try:
+            ctx = self._resolve_numeric_action(action_id)
+        except PluginActionError as exc:
+            return self._numeric_error_receipt(
+                exc.code,
+                exc.message,
+                action_id=raw_action_id,
+                request_id=request_id,
+                trial=trial,
+                details=exc.details,
+            )
+        full_id = ctx["action_id"]
+        declaration = ctx["declaration"]
+        try:
+            if len(declaration.inputs) != 1:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND,
+                    f"动作 {full_id} 声明了 {len(declaration.inputs)} 个输入；run_action 只绑定一个来源或页面输入。",
+                    input_count=len(declaration.inputs),
+                )
+            resolved_params = validate_action_parameters(declaration, params)
+            numeric_input = self.capture_numeric_input(
+                ctx["plugin_id"],
+                declaration.inputs[0],
+                source_id=source_id,
+                page_id=page_id,
+                ranges=ranges,
+                frames=frames,
+                reference_frames=reference_frames,
+                output_kind=declaration.output,
+            )
+            handle = self._start_numeric_action(
+                ctx,
+                [numeric_input],
+                resolved_params,
+                trial=bool(trial),
+                request_id=str(request_id or ""),
+                timeout=timeout,
+                work=None,
+            )
+        except PluginActionError as exc:
+            return self._numeric_error_receipt(
+                exc.code,
+                exc.message,
+                action_id=full_id,
+                request_id=request_id,
+                trial=trial,
+                details=exc.details,
+                plugin_id=ctx["plugin_id"],
+                plugin_version=ctx["plugin_version"],
+            )
+        except Exception as exc:
+            return self._numeric_error_receipt(
+                ERROR_PLUGIN_ERROR,
+                f"{type(exc).__name__}: {exc}",
+                action_id=full_id,
+                request_id=request_id,
+                trial=trial,
+                details={"type": type(exc).__name__},
+                plugin_id=ctx["plugin_id"],
+                plugin_version=ctx["plugin_version"],
+            )
+        self._wait_numeric_handle(handle, timeout=timeout)
+        return handle.receipt
+
+    def submit_numeric_task(
+        self,
+        plugin_id: str,
+        action_id: str,
+        inputs,
+        params: Optional[Mapping[str, Any]] = None,
+        *,
+        work=None,
+        title: str = "",
+        timeout: Optional[float] = None,
+        trial: bool = False,
+        owner: Optional[str] = None,
+    ):
+        """按已声明动作提交数值任务；供插件宿主句柄与分派共用。"""
+        plugin_id = str(plugin_id or "")
+        token = self._current_token(plugin_id) if owner is None else str(owner or "")
+        if not token or not self._token_is_live(plugin_id, token):
+            raise PluginActionError(
+                ERROR_STALE_INSTANCE,
+                "插件实例已失效，不能提交数值任务。",
+                plugin_id=plugin_id,
+                reason="stale_instance",
+            )
+        action_text = str(action_id or "")
+        if action_text.startswith("plugin:"):
+            parsed_plugin, parsed_action = parse_action_id(action_text)
+            if parsed_plugin != plugin_id:
+                raise PluginActionError(
+                    ERROR_UNKNOWN_ACTION,
+                    f"动作标识属于插件 {parsed_plugin!r}，与当前插件 {plugin_id!r} 不一致。",
+                    plugin_id=plugin_id,
+                    action_id=action_text,
+                )
+            full_id = action_text
+        else:
+            try:
+                full_id = format_action_id(plugin_id, action_text)
+            except PluginActionError as exc:
+                raise PluginActionError(
+                    ERROR_INVALID_ACTION_ID, exc.message, plugin_id=plugin_id, action_id=action_text
+                ) from exc
+        ctx = self._resolve_numeric_action(full_id)
+        if ctx["instance_token"] != token:
+            raise PluginActionError(
+                ERROR_STALE_INSTANCE,
+                "插件实例已失效，不能提交数值任务。",
+                plugin_id=plugin_id,
+                action_id=full_id,
+                reason="stale_instance",
+            )
+        declaration = ctx["declaration"]
+        resolved_params = validate_action_parameters(declaration, params)
+        if isinstance(inputs, NumericInput):
+            input_items = (inputs,)
+        elif isinstance(inputs, (list, tuple)):
+            input_items = tuple(inputs)
+        else:
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                "数值任务 inputs 必须是一个 NumericInput 或它们的序列。",
+                action_id=full_id,
+            )
+        if len(input_items) != len(declaration.inputs):
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                f"动作 {full_id} 需要 {len(declaration.inputs)} 个输入，收到 {len(input_items)} 个。",
+                expected_kinds=list(declaration.inputs),
+                input_count=len(input_items),
+            )
+        for index, (item, expected_kind) in enumerate(zip(input_items, declaration.inputs)):
+            if not isinstance(item, NumericInput):
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND,
+                    f"第 {index + 1} 个输入必须是 NumericInput。",
+                    index=index,
+                )
+            if item.kind != expected_kind:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND,
+                    f"动作 {full_id} 第 {index + 1} 个输入需要 {expected_kind}，收到 {item.kind}。",
+                    input_kind=item.kind,
+                    expected_kind=expected_kind,
+                    index=index,
+                )
+            input_items = input_items[:index] + (self._freeze_numeric_input(item),) + input_items[index + 1:]
+        return self._start_numeric_action(
+            ctx,
+            input_items,
+            resolved_params,
+            title=title,
+            timeout=timeout,
+            trial=bool(trial),
+            request_id="",
+            work=work,
+        )
+
+    def cancel_numeric_task(self, plugin_id: str, handle, *, owner: Optional[str] = None) -> bool:
+        if not isinstance(handle, NumericTaskHandle):
+            return False
+        if str(handle.plugin_id) != str(plugin_id or ""):
+            return False
+        if owner is not None and not self._token_is_live(str(plugin_id or ""), str(owner or "")):
+            return False
+        return bool(self._numeric_runner.cancel(handle))
+
+    def numeric_task_status(self, handle) -> Dict[str, Any]:
+        if not isinstance(handle, NumericTaskHandle):
+            raise PluginActionError(ERROR_INVALID_PARAMS, "numeric_task_status 需要 NumericTaskHandle。")
+        receipt = handle.receipt
+        return {
+            "task_id": handle.task_id,
+            "action_id": handle.action_id,
+            "plugin_id": handle.plugin_id,
+            "plugin_version": handle.plugin_version,
+            "status": handle.status,
+            "done": handle.done(),
+            "cancelled": handle.cancelled,
+            "progress": handle.progress,
+            "message": handle.progress_message,
+            "code": str(receipt.get("code") or ""),
+            "error": str(receipt.get("message") or ""),
+        }
+
+    def _discard_numeric_context(self, handle) -> None:
+        task_id = str(getattr(handle, "task_id", "") or "")
+        if not task_id:
+            return
+        self._numeric_contexts.pop(task_id, None)
+        self._numeric_owners.pop(task_id, None)
+
+    def _freeze_numeric_input(self, item: NumericInput) -> NumericInput:
+        lazy = bool(getattr(item, "lazy", False)) and not bool(getattr(item, "materialized", False))
+        data = None
+        if lazy:
+            shape = tuple(int(value) for value in item.shape)
+            dtype = np.dtype(item.dtype)
+            nbytes = int(item.nbytes)
+            if dtype == object or not np.issubdtype(dtype, np.number):
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "数值输入 data 必须是数值数组。", input_kind=item.kind
+                )
+        else:
+            try:
+                data = np.asarray(item.data)
+            except Exception as exc:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, f"数值输入 data 不是数组：{exc}", input_kind=item.kind
+                ) from exc
+            if data.dtype == object or not np.issubdtype(data.dtype, np.number):
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "数值输入 data 必须是数值数组。", input_kind=item.kind
+                )
+            shape = tuple(int(value) for value in data.shape)
+            nbytes = int(data.nbytes)
+        ndim = len(shape)
+        if item.kind == ACTION_KIND_CURVE:
+            if ndim != 1 or len(item.axes) != 1:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "curve 输入必须是一维数组并带一条 x 轴。", input_kind=item.kind, shape=list(shape)
+                )
+        elif item.kind == ACTION_KIND_CURVES:
+            if ndim != 2 or len(item.axes) != 1 or len(item.series_labels) != shape[0]:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "curves 输入必须是 [曲线数, 点数] 并带一条 x 轴与等量标签。", input_kind=item.kind, shape=list(shape)
+                )
+        elif item.kind == ACTION_KIND_MAP2D:
+            if ndim != 2 or len(item.axes) != 2:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "map2d 输入必须是二维数组并带 x/y 两条轴。", input_kind=item.kind, shape=list(shape)
+                )
+            if shape != (int(np.asarray(item.axes[0].values).size), int(np.asarray(item.axes[1].values).size)):
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "map2d 输入形状与 x/y 轴长度不一致。", input_kind=item.kind, shape=list(shape)
+                )
+        elif item.kind in VOLUME_ACTION_KINDS:
+            expected = list(VOLUME_ROLES_3D if item.kind == ACTION_KIND_VOLUME3D else VOLUME_ROLES_4D)
+            roles = [str(axis.role) for axis in item.axes]
+            expected_shape = tuple(int(np.asarray(axis.values).size) for axis in item.axes)
+            if roles != expected or ndim != len(expected) or shape != expected_shape:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, "体数据输入的角色、维度或形状不一致。", input_kind=item.kind, roles=roles, shape=list(shape)
+                )
+        else:
+            raise PluginActionError(ERROR_WRONG_INPUT_KIND, f"未知的输入类型 {item.kind!r}。", input_kind=item.kind)
+        if nbytes > MAX_NUMERIC_INPUT_BYTES:
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"数值输入占用 {nbytes} 字节，超过上限 {MAX_NUMERIC_INPUT_BYTES}。",
+                bytes=int(nbytes),
+                limit=MAX_NUMERIC_INPUT_BYTES,
+            )
+        if not lazy and data.flags.writeable:
+            data = np.array(data, copy=True)
+            data.setflags(write=False)
+        axes = []
+        for axis in item.axes:
+            values = np.asarray(axis.values)
+            if values.flags.writeable:
+                values = np.array(values, copy=True)
+                values.setflags(write=False)
+            axes.append(
+                NumericAxis(
+                    role=str(axis.role),
+                    values=values,
+                    label=str(axis.label or ""),
+                    unit=str(axis.unit or ""),
+                    source=str(axis.source or SOURCE_FILE),
+                )
+            )
+        if lazy:
+            return item._frozen_with(axes=tuple(axes))
+        return item._frozen_with(data=data, axes=tuple(axes))
+
+    def _start_numeric_action(
+        self, ctx, inputs, resolved_params, *, title="", timeout=None,
+        trial=False, request_id="", work=None,
+    ) -> NumericTaskHandle:
+        plugin_id = ctx["plugin_id"]
+        token = ctx["instance_token"]
+        declaration = ctx["declaration"]
+        full_id = ctx["action_id"]
+        local_id = ctx["local_action_id"]
+        if not self._token_is_live(plugin_id, token):
+            raise PluginActionError(
+                ERROR_STALE_INSTANCE,
+                "插件实例已失效，不能启动数值任务。",
+                plugin_id=plugin_id,
+                action_id=full_id,
+                reason="stale_instance",
+            )
+        if timeout is None:
+            seconds = float(DEFAULT_NUMERIC_TASK_TIMEOUT)
+        else:
+            try:
+                seconds = float(timeout)
+            except (TypeError, ValueError) as exc:
+                raise PluginActionError(
+                    ERROR_INVALID_PARAMS, "timeout 必须是有限正数（秒）。", param="timeout"
+                ) from exc
+            if not np.isfinite(seconds) or seconds <= 0:
+                raise PluginActionError(
+                    ERROR_INVALID_PARAMS, "timeout 必须是有限正数（秒）。", param="timeout"
+                )
+        reason = self._numeric_runner.busy_reason(plugin_id)
+        if reason:
+            raise PluginActionError(ERROR_TASK_BUSY, reason, plugin_id=plugin_id, action_id=full_id)
+        input_items = self._normalize_numeric_inputs(declaration, inputs, full_id)
+        first = input_items[0]
+        per_input = []
+        for item in input_items:
+            ranges_binding = None
+            if item.ranges:
+                ranges_binding = {
+                    str(role): [int(pair[0]), int(pair[1])]
+                    for role, pair in sorted(item.ranges.items(), key=lambda entry: str(entry[0]))
+                }
+            frames_binding = None
+            reference_binding = None
+            if item.kind == ACTION_KIND_VOLUME4D:
+                frames_binding = [int(frame) for frame in item.frames]
+                reference_binding = [int(frame) for frame in item.reference_frames]
+            per_input.append({
+                "input_kind": item.kind,
+                "source_id": str(item.source_id or ""),
+                "page_id": str(item.page_id or ""),
+                "source_title": str(item.source_title or ""),
+                "page_title": str(item.page_title or ""),
+                "snapshot_id": str(item.snapshot_id or ""),
+                "data_generation": int(item.data_generation or 0),
+                "scope_id": str(item.scope_id or "full"),
+                "ranges": ranges_binding,
+                "frames": frames_binding,
+                "reference_frames": reference_binding,
+                "shape": [int(value) for value in item.shape],
+            })
+        binding = {
+            "source_id": per_input[0]["source_id"],
+            "page_id": per_input[0]["page_id"],
+            "source_title": per_input[0]["source_title"],
+            "page_title": per_input[0]["page_title"],
+            "snapshot_id": per_input[0]["snapshot_id"],
+            "data_generation": per_input[0]["data_generation"],
+            "input_kind": per_input[0]["input_kind"],
+            "ranges": copy.deepcopy(per_input[0]["ranges"]),
+            "frames": copy.deepcopy(per_input[0]["frames"]),
+            "reference_frames": copy.deepcopy(per_input[0]["reference_frames"]),
+            "inputs": copy.deepcopy(per_input),
+            "plugin_id": plugin_id,
+            "plugin_version": ctx["plugin_version"],
+            "action_id": full_id,
+            "instance_token": token,
+        }
+        digest = action_parameters_digest(resolved_params)
+        provenance = {
+            "method": "plugin_action",
+            "plugin_id": plugin_id,
+            "plugin_version": ctx["plugin_version"],
+            "action_id": full_id,
+            "plugin_action_id": local_id,
+            "parameters": copy.deepcopy(resolved_params),
+            "parameters_digest": digest,
+            "source_id": binding["source_id"],
+            "page_id": binding["page_id"],
+            "source_title": binding["source_title"],
+            "page_title": binding["page_title"],
+            "input_kind": binding["input_kind"],
+            "data_generation": binding["data_generation"],
+            "snapshot_id": binding["snapshot_id"],
+            "ranges": copy.deepcopy(binding["ranges"]),
+            "frames": copy.deepcopy(binding["frames"]),
+            "reference_frames": copy.deepcopy(binding["reference_frames"]),
+            "instance_token": token,
+            "request_id": str(request_id or ""),
+            "trial": bool(trial),
+        }
+        task_id = uuid.uuid4().hex
+        provenance["task_id"] = task_id
+        source_label = first.page_title or first.source_title or first.source_id or ""
+        default_title = (
+            f"{source_label} · {declaration.title or local_id}"
+            if source_label
+            else str(declaration.title or local_id)
+        )
+        task_title = str(title or "") or default_title
+        base_receipt = {
+            "ok": False,
+            "status": "queued",
+            "code": "",
+            "message": "",
+            "request_id": str(request_id or ""),
+            "action_id": full_id,
+            "plugin_id": plugin_id,
+            "plugin_action_id": local_id,
+            "plugin_version": ctx["plugin_version"],
+            "task_id": task_id,
+            "trial": bool(trial),
+            "binding": copy.deepcopy(binding),
+            "validation": None,
+            "provenance": None,
+            "result": None,
+            "details": {},
+        }
+        handle = NumericTaskHandle(
+            task_id=task_id,
+            plugin_id=plugin_id,
+            action_id=full_id,
+            plugin_version=ctx["plugin_version"],
+            binding=binding,
+            title=task_title,
+            timeout=seconds,
+            base_receipt=base_receipt,
+        )
+        instance = ctx["instance"]
+        if work is None:
+            entry = getattr(instance, "compute_numeric_action", None)
+            if not callable(entry):
+                raise PluginActionError(
+                    ERROR_UNDECLARED_CAPABILITY,
+                    f"插件 {plugin_id!r} 未提供 compute_numeric_action 计算入口。",
+                    plugin_id=plugin_id,
+                    action_id=full_id,
+                )
+
+            def runner_work(cancel, progress, _entry=entry, _local=local_id, _inputs=input_items):
+                return _entry(_local, _inputs, copy.deepcopy(resolved_params), cancel, progress)
+        else:
+            if not callable(work):
+                raise PluginActionError(
+                    ERROR_UNDECLARED_CAPABILITY,
+                    "数值任务的计算入口必须可调用。",
+                    plugin_id=plugin_id,
+                    action_id=full_id,
+                )
+
+            def runner_work(cancel, progress, _entry=work, _inputs=input_items):
+                return _entry(_inputs, copy.deepcopy(resolved_params), cancel, progress)
+        output_kind = declaration.output
+
+        def validate_output(raw):
+            return validate_and_describe_numeric_output(raw, output_kind)
+
+        context = {
+            "handle": handle,
+            "plugin_id": plugin_id,
+            "instance": instance,
+            "instance_token": token,
+            "declaration": declaration,
+            "action_id": full_id,
+            "local_action_id": local_id,
+            "plugin_version": ctx["plugin_version"],
+            "params": copy.deepcopy(resolved_params),
+            "parameters_digest": digest,
+            "inputs": input_items,
+            "title": task_title,
+            "trial": bool(trial),
+            "request_id": str(request_id or ""),
+            "binding": copy.deepcopy(binding),
+            "provenance": provenance,
+        }
+        self._numeric_contexts[task_id] = context
+        self._numeric_owners[task_id] = token
+        submitted = self._numeric_runner.submit(
+            handle, runner_work, validate=validate_output, timeout=seconds, owner=token
+        )
+        if submitted is None:
+            self._numeric_contexts.pop(task_id, None)
+            self._numeric_owners.pop(task_id, None)
+            reason = self._numeric_runner.busy_reason(plugin_id) or "数值任务未能进入队列。"
+            raise PluginActionError(ERROR_TASK_BUSY, reason, plugin_id=plugin_id, action_id=full_id)
+        return handle
+
+    def _normalize_numeric_inputs(self, declaration, inputs, full_id):
+        if isinstance(inputs, NumericInput):
+            items = (inputs,)
+        elif isinstance(inputs, (list, tuple)):
+            items = tuple(inputs)
+        else:
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                "数值任务 inputs 必须是一个 NumericInput 或它们的序列。",
+                action_id=full_id,
+            )
+        if len(items) != len(declaration.inputs):
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                f"动作 {full_id} 需要 {len(declaration.inputs)} 个输入，收到 {len(items)} 个。",
+                expected_kinds=list(declaration.inputs),
+                input_count=len(items),
+            )
+        normalized = []
+        for index, (item, expected_kind) in enumerate(zip(items, declaration.inputs)):
+            if not isinstance(item, NumericInput):
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND, f"第 {index + 1} 个输入必须是 NumericInput。", index=index
+                )
+            if item.kind != expected_kind:
+                raise PluginActionError(
+                    ERROR_WRONG_INPUT_KIND,
+                    f"动作 {full_id} 第 {index + 1} 个输入需要 {expected_kind}，收到 {item.kind}。",
+                    input_kind=item.kind,
+                    expected_kind=expected_kind,
+                    index=index,
+                )
+            normalized.append(self._freeze_numeric_input(item))
+        return tuple(normalized)
+
+    def on_numeric_succeeded(self, handle, validated, summary) -> None:
+        task_id = str(getattr(handle, "task_id", "") or "")
+        ctx = self._numeric_contexts.get(task_id)
+        if ctx is None:
+            return
+        if handle.done():
+            self._discard_numeric_context(handle)
+            return
+        if self._closing:
+            self._discard_numeric_context(handle)
+            handle._fail(ERROR_CANCELLED, "会话已关闭，结果已丢弃。", status="cancelled")
+            return
+        if handle.cancelled:
+            self._discard_numeric_context(handle)
+            handle._fail(ERROR_CANCELLED, "数值任务已取消。", status="cancelled")
+            return
+        if not self._token_is_live(ctx["plugin_id"], ctx["instance_token"]):
+            self._discard_numeric_context(handle)
+            handle._fail(
+                ERROR_STALE_INSTANCE,
+                "插件实例已失效，结果已丢弃。",
+                status="failed",
+                details={"reason": "stale_instance"},
+            )
+            return
+        try:
+            result_ref = self._apply_numeric_side_effect(ctx, handle, validated, summary)
+        except PluginActionError as exc:
+            self._discard_numeric_context(handle)
+            handle._fail(exc.code, exc.message, status="failed", details=exc.details)
+            return
+        except Exception as exc:
+            self._discard_numeric_context(handle)
+            handle._fail(
+                ERROR_RESULT_REGISTER_FAILED,
+                f"结果登记失败：{type(exc).__name__}: {exc}",
+                status="failed",
+                details={"type": type(exc).__name__},
+            )
+            return
+        provenance = copy.deepcopy(ctx["provenance"])
+        provenance["title"] = str(ctx["title"])
+        receipt = {
+            "ok": True,
+            "status": "succeeded",
+            "code": "",
+            "message": "",
+            "request_id": ctx["request_id"],
+            "action_id": ctx["action_id"],
+            "plugin_id": ctx["plugin_id"],
+            "plugin_action_id": ctx["local_action_id"],
+            "plugin_version": ctx["plugin_version"],
+            "task_id": handle.task_id,
+            "trial": bool(ctx["trial"]),
+            "binding": copy.deepcopy(ctx["binding"]),
+            "validation": copy.deepcopy(summary),
+            "provenance": provenance,
+            "result": copy.deepcopy(result_ref),
+            "details": {},
+        }
+        self._discard_numeric_context(handle)
+        handle._succeed(receipt, validated)
+
+    def _apply_numeric_side_effect(self, ctx, handle, validated, summary):
+        declaration = ctx["declaration"]
+        kind = declaration.output
+        trial = bool(ctx["trial"])
+        side_effect = declaration.side_effect
+        label = str(summary.get("label") or "")
+        unit = str(summary.get("unit") or "")
+        base_title = str(ctx["title"] or "")
+        result_ref = {
+            "kind": kind,
+            "trial": trial,
+            "registered": False,
+            "page_id": "",
+            "source_id": "",
+            "path": "",
+            "reopened": None,
+            "title": base_title,
+            "label": label,
+            "unit": unit,
+            "shape": list(summary.get("shape") or []),
+            "side_effect": side_effect,
+        }
+        if trial or side_effect == SIDE_EFFECT_READ_ONLY:
+            return result_ref
+        if side_effect == SIDE_EFFECT_CREATES_PAGE:
+            page_ref = self._register_numeric_page(ctx, validated, summary)
+            result_ref.update({
+                "registered": True,
+                "page_id": page_ref["page_id"],
+                "title": page_ref["title"],
+                "page_kind": page_ref.get("page_kind", ""),
+                "source_page_id": page_ref.get("source_page_id", ""),
+                "source_title": page_ref.get("source_title", ""),
+            })
+            return result_ref
+        if side_effect == SIDE_EFFECT_WRITES_FILE:
+            opened = self._save_numeric_volume(ctx, validated, summary)
+            result_ref.update({
+                "registered": True,
+                "source_id": str(opened.get("source_id", "") or ""),
+                "page_id": str(opened.get("page_id", "") or ""),
+                "path": str(opened.get("path", "") or ""),
+                "reopened": copy.deepcopy(opened.get("reopened")),
+                "title": str(opened.get("title") or base_title),
+                "owning_source_id": str(ctx["binding"].get("source_id") or ""),
+            })
+            return result_ref
+        raise PluginActionError(ERROR_INVALID_DECLARATION, f"未知的副作用 {side_effect!r}。")
+
+    def _numeric_analysis_meta(self, ctx, input_item, summary, title, provenance):
+        binding = ctx["binding"]
+        source_page_id = str(binding.get("page_id") or input_item.page_id or "")
+        source_title = str(input_item.page_title or input_item.source_title or "")
+        return {
+            "plugin_id": ctx["plugin_id"],
+            "plugin_version": ctx["plugin_version"],
+            "action_id": ctx["action_id"],
+            "plugin_action_id": ctx["local_action_id"],
+            "method": "plugin_action",
+            "task_id": str(ctx["handle"].task_id),
+            "snapshot_id": str(binding.get("snapshot_id") or input_item.snapshot_id or ""),
+            "data_generation": int(input_item.data_generation or 0),
+            "source_page_id": source_page_id,
+            "source_id": str(binding.get("source_id") or input_item.source_id or ""),
+            "source_title": source_title,
+            "source_description": input_item.describe(),
+            "scope_id": str(input_item.scope_id or "full"),
+            "params": copy.deepcopy(ctx["params"]),
+            "submitted_params": copy.deepcopy(ctx["params"]),
+            "parameters_digest": ctx["parameters_digest"],
+            "source_recipe_id": (
+                input_item.source.get("recipe_id") if isinstance(input_item.source, Mapping) else None
+            ),
+            "request_id": str(ctx["request_id"] or ""),
+            "binding": copy.deepcopy(binding),
+            "provenance": copy.deepcopy(provenance),
+            "trial": False,
+        }
+
+    def _register_numeric_page(self, ctx, validated, summary):
+        kind = ctx["declaration"].output
+        input_item = ctx["inputs"][0]
+        source_page_id = str(ctx["binding"].get("page_id") or input_item.page_id or "")
+        if not source_page_id:
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED, "缺少来源页面，无法登记结果页。", kind=kind
+            )
+        source_title = str(input_item.page_title or input_item.source_title or "")
+        title = (
+            str(getattr(validated, "title", "") or "")
+            or str(ctx["title"] or "")
+            or f"{source_title or '插件'} · {ctx['local_action_id']}"
+        )
+        scope_id = str(input_item.scope_id or "full")
+        provenance = copy.deepcopy(ctx["provenance"])
+        provenance["title"] = title
+        analysis_meta = self._numeric_analysis_meta(ctx, input_item, summary, title, provenance)
+        window = self.window
+        if kind == ACTION_KIND_CURVE:
+            params = {
+                "curve_kind": "plugin_curve",
+                ANALYSIS_PARAMS_KEY: analysis_meta,
+                "base_curve": {
+                    "recipe_id": analysis_meta.get("source_recipe_id"),
+                    "curve_kind": "plugin_curve",
+                    "title": title,
+                    "source_title": source_title,
+                    "label": title,
+                    "xlabel": validated.x_axis_label(),
+                    "x_data": [float(value) for value in np.asarray(validated.x, dtype=float).reshape(-1)],
+                    "y_data": [float(value) for value in np.asarray(validated.y, dtype=float).reshape(-1)],
+                },
+            }
+            method = getattr(window, "add_plugin_result_page", None)
+        elif kind == ACTION_KIND_CURVES:
+            x_data = [float(value) for value in np.asarray(validated.x, dtype=float).reshape(-1)]
+            series = [
+                {
+                    "label": str(item.label),
+                    "x_data": x_data,
+                    "y_data": [float(value) for value in np.asarray(item.y, dtype=float).reshape(-1)],
+                }
+                for item in validated.series
+            ]
+            params = {
+                "plugin_analysis": analysis_meta,
+                "curves": {
+                    "xlabel": validated.x_axis_label(),
+                    "ylabel": validated.y_axis_label(),
+                    "series": series,
+                },
+            }
+            method = getattr(window, "add_plugin_curves_page", None)
+        elif kind == ACTION_KIND_MAP2D:
+            params = {
+                "plugin_analysis": analysis_meta,
+                "map": {
+                    "x": [float(value) for value in np.asarray(validated.x, dtype=float).reshape(-1)],
+                    "y": [float(value) for value in np.asarray(validated.y, dtype=float).reshape(-1)],
+                    "data": np.asarray(validated.data, dtype=float).tolist(),
+                    "xlabel": validated.x_axis_label(),
+                    "ylabel": validated.y_axis_label(),
+                    "value_label": str(validated.value_label),
+                    "value_unit": str(validated.value_unit),
+                    "x_unit": str(validated.x_unit),
+                    "y_unit": str(validated.y_unit),
+                },
+            }
+            method = getattr(window, "add_plugin_map_page", None)
+        else:
+            raise PluginActionError(
+                ERROR_INVALID_DECLARATION,
+                f"creates_page 副作用不支持输出类型 {kind}。",
+                kind=kind,
+            )
+        if not callable(method):
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED, f"宿主缺少登记 {kind} 结果页的入口。", kind=kind
+            )
+        try:
+            created = method(
+                title=title,
+                source_page_id=source_page_id,
+                source_title=source_title,
+                data_scope_id=scope_id,
+                params=params,
+            )
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED,
+                f"结果页登记失败：{type(exc).__name__}: {exc}",
+                kind=kind,
+                type=type(exc).__name__,
+            ) from exc
+        if created is None:
+            raise PluginActionError(ERROR_RESULT_REGISTER_FAILED, "宿主未创建结果页。", kind=kind)
+        page_id = created if isinstance(created, str) else str(getattr(created, "page_id", "") or "")
+        if not page_id:
+            raise PluginActionError(ERROR_RESULT_REGISTER_FAILED, "结果页缺少 page_id。", kind=kind)
+        actual_title = str(getattr(created, "title", title) or title)
+        page_kind = str(getattr(created, "page_kind", "") or "")
+        return {
+            "page_id": page_id,
+            "title": actual_title,
+            "page_kind": page_kind,
+            "source_page_id": source_page_id,
+            "source_title": source_title,
+        }
+
+    def _numeric_results_dir(self):
+        window = self.window
+        raw = None
+        namespace = getattr(window, "__dict__", None)
+        if isinstance(namespace, dict):
+            raw = namespace.get("plugin_results_dir")
+        if raw is None:
+            try:
+                raw = getattr(window, "plugin_results_dir", None)
+            except Exception:
+                raw = None
+        if callable(raw):
+            try:
+                raw = raw()
+            except Exception:
+                raw = None
+        if not raw:
+            settings = getattr(window, "settings", None)
+            if settings is not None and hasattr(settings, "value"):
+                try:
+                    raw = settings.value("plugins/results_directory", "")
+                except Exception:
+                    raw = ""
+        if not raw:
+            base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+            raw = os.path.join(base, "BandScope", "plugin-results")
+        folder = Path(str(raw))
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _save_numeric_volume(self, ctx, validated, summary):
+        declaration = ctx["declaration"]
+        kind = declaration.output
+        binding = ctx["binding"]
+        source_id = str(binding.get("source_id") or "")
+        if not source_id:
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED,
+                "体数据结果缺少来源数据源标识，无法登记原源。",
+                kind=kind,
+            )
+        try:
+            from bandscope.app.volume_results import save_and_open
+            from bandscope.agent.tools import Rejected
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED, f"体数据结果登记入口不可用：{exc}", kind=kind
+            ) from exc
+        volume_kind = "volume_4d" if kind == ACTION_KIND_VOLUME4D else "volume_3d"
+        title = (
+            str(getattr(validated, "title", "") or "")
+            or str(ctx["title"] or "")
+            or f"{ctx['plugin_id']} {ctx['local_action_id']}"
+        )
+        axes = []
+        for axis in validated.axes:
+            axes.append({
+                "role": str(axis.role),
+                "values": np.asarray(axis.values, dtype=np.float64).reshape(-1),
+                "unit": str(axis.unit or ""),
+                "label": str(axis.label or ""),
+            })
+        result = {
+            "name": str(validated.name or title),
+            "kind": volume_kind,
+            "label": str(validated.label or summary.get("label") or ""),
+            "unit": str(validated.unit or summary.get("unit") or ""),
+            "axes": axes,
+            "data": validated.data,
+        }
+        scan_points = []
+        for axis in validated.axes:
+            if str(axis.role) == "T":
+                scan_points = [
+                    float(value) for value in np.asarray(axis.values, dtype=np.float64).reshape(-1)
+                ]
+        analysis_params = {
+            "action_id": ctx["action_id"],
+            "plugin_action_id": ctx["local_action_id"],
+            "method": "plugin_action",
+            "parameters": copy.deepcopy(ctx["params"]),
+            "parameters_digest": ctx["parameters_digest"],
+            "request_id": str(ctx["request_id"] or ""),
+        }
+        analysis = {
+            "plugin_id": ctx["plugin_id"],
+            "plugin_version": ctx["plugin_version"],
+            "source_id": source_id,
+            "title": title,
+            "params": analysis_params,
+            "scan_points": scan_points,
+        }
+        try:
+            folder = self._numeric_results_dir()
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED,
+                f"无法准备结果目录：{type(exc).__name__}: {exc}",
+                kind=kind,
+            ) from exc
+        filename = f"{ctx['plugin_id']}-{ctx['local_action_id']}-{ctx['handle'].task_id}.npz"
+        try:
+            opened = save_and_open(
+                self.window,
+                result,
+                directory=str(folder),
+                filename=filename,
+                analysis=analysis,
+            )
+        except Rejected as exc:
+            code = getattr(exc, "code", "result_register_failed") or "result_register_failed"
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED,
+                f"体数据结果另存或打开失败：{code}",
+                kind=kind,
+                reason=code,
+                rejected=copy.deepcopy(getattr(exc, "details", {})),
+            ) from exc
+        except PluginActionError:
+            raise
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_RESULT_REGISTER_FAILED,
+                f"体数据结果另存或打开失败：{type(exc).__name__}: {exc}",
+                kind=kind,
+                type=type(exc).__name__,
+            ) from exc
+        opened = dict(opened or {})
+        opened.setdefault("title", title)
+        return opened
+
+    def _wait_numeric_handle(self, handle, timeout=None) -> None:
+        wait_seconds = float(timeout if timeout is not None else DEFAULT_NUMERIC_TASK_TIMEOUT)
+        deadline = time.monotonic() + max(0.1, wait_seconds) + 5.0
+        app = QCoreApplication.instance()
+        pump = app is not None and threading.current_thread() is threading.main_thread()
+        if pump:
+            while not handle.done() and time.monotonic() < deadline:
+                app.processEvents()
+                if handle.done():
+                    break
+                time.sleep(0.002)
+            app.processEvents()
+        else:
+            handle.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if not handle.done():
+            handle._fail(
+                ERROR_TIMEOUT,
+                f"数值任务超时（超过 {wait_seconds:g} 秒）。",
+                status="timeout",
+                details={"timeout": wait_seconds},
+            )
+            try:
+                self._numeric_runner.cancel(handle)
+            except Exception:
+                pass
+
+
+
+    def capture_numeric_input(
+        self,
+        plugin_id: str,
+        kind: str,
+        *,
+        source_id: str = "",
+        page_id: str = "",
+        ranges=None,
+        frames=None,
+        reference_frames=None,
+        output_kind: Optional[str] = None,
+    ) -> NumericInput:
+        """抓取一份只读数值输入（curve / curves / map2d / volume3d / volume4d）。"""
+        kind_text = str(kind or "")
+        if kind_text not in ACTION_KINDS:
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                f"未知的输入类型 {kind!r}；可用：{'、'.join(ACTION_KINDS)}。",
+                input_kind=kind_text,
+            )
+        if kind_text in VOLUME_ACTION_KINDS:
+            return self._capture_volume_input(
+                plugin_id, kind_text, source_id, page_id, ranges, frames, reference_frames,
+                output_kind=output_kind,
+            )
+        if ranges not in (None, {}, ()) or frames not in (None, (), []) or reference_frames not in (None, (), []):
+            raise PluginActionError(
+                ERROR_INVALID_BINDING,
+                "只有体数据输入支持 ranges / frames / reference_frames。",
+                input_kind=kind_text,
+            )
+        spec = self._resolve_numeric_page_spec(page_id)
+        if spec is None:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                f"找不到页面 {page_id or '当前页'}。",
+                page_id=str(page_id or ""),
+            )
+        context = self._numeric_page_context(spec)
+        actual_kind = self._page_input_kind(spec, context)
+        if actual_kind is None:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                "来源页面没有可读取的数值内容。",
+                page_id=str(getattr(spec, "page_id", "") or ""),
+            )
+        if actual_kind != kind_text:
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                f"动作需要 {kind_text} 输入，但来源页面是 {actual_kind}。",
+                input_kind=kind_text,
+                source_kind=actual_kind,
+                page_id=str(getattr(spec, "page_id", "") or ""),
+            )
+        resolved_source_id, manager = self._numeric_source_id(source_id, spec)
+        if kind_text == ACTION_KIND_CURVE:
+            item = self._curve_input_from_page(plugin_id, spec, context, resolved_source_id, manager)
+        elif kind_text == ACTION_KIND_CURVES:
+            item = self._curves_input_from_page(plugin_id, spec, context, resolved_source_id, manager)
+        else:
+            item = self._map_input_from_page(plugin_id, spec, context, resolved_source_id, manager)
+        data = np.asarray(item.data)
+        if int(data.nbytes) > MAX_NUMERIC_INPUT_BYTES:
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"数值输入占用 {data.nbytes} 字节，超过上限 {MAX_NUMERIC_INPUT_BYTES}。",
+                bytes=int(data.nbytes),
+                limit=MAX_NUMERIC_INPUT_BYTES,
+            )
+        return item
+
+    def _resolve_numeric_page_spec(self, page_id):
+        page_key = str(page_id or "")
+        window = self.window
+        workspace = getattr(window, "left_workspace", None)
+        spec = None
+        if page_key and workspace is not None:
+            getter = getattr(workspace, "page_by_id", None)
+            if callable(getter):
+                try:
+                    spec = getter(page_key)
+                except Exception:
+                    spec = None
+            if spec is None:
+                specs = getattr(workspace, "page_specs", None)
+                if isinstance(specs, Mapping):
+                    spec = specs.get(page_key)
+        if page_key and spec is None:
+            manager = self._source_manager(window)
+            if manager is not None:
+                try:
+                    owner = manager.owner_of(page_key)
+                except Exception:
+                    owner = None
+                if owner is not None:
+                    getter = getattr(window, "_session_page_by_id", None)
+                    if callable(getter):
+                        try:
+                            spec = getter(owner, page_key)
+                        except Exception:
+                            spec = None
+        if spec is None and not page_key and workspace is not None:
+            getter = getattr(workspace, "current_spec", None)
+            if callable(getter):
+                try:
+                    spec = getter()
+                except Exception:
+                    spec = None
+            if spec is None:
+                getter = getattr(workspace, "home_spec", None)
+                if callable(getter):
+                    try:
+                        spec = getter()
+                    except Exception:
+                        spec = None
+        return spec
+
+    def _numeric_source_id(self, source_id, spec):
+        manager = self._source_manager(self.window)
+        if source_id:
+            return str(source_id), manager
+        if manager is not None:
+            if spec is not None:
+                try:
+                    owner = manager.owner_of(getattr(spec, "page_id", ""))
+                except Exception:
+                    owner = None
+                if owner:
+                    return str(owner), manager
+            active = getattr(manager, "active_id", None)
+            if active:
+                return str(active), manager
+        return "", manager
+
+    def _numeric_page_context(self, spec):
+        window = self.window
+        page_kind = str(getattr(spec, "page_kind", "") or "")
+        specialized = {
+            "plugin_curve": "_get_plugin_curve_context",
+            "plugin_curves": "_get_plugin_curves_context",
+            "plugin_map": "_get_plugin_map_context",
+        }
+        getter_name = specialized.get(page_kind)
+        if getter_name:
+            getter = getattr(window, getter_name, None)
+            if callable(getter):
+                try:
+                    context = getter(spec)
+                except Exception:
+                    context = None
+                if context is not None:
+                    return context
+        getter = getattr(window, "_compute_render_context", None)
+        if callable(getter):
+            try:
+                context = getter(spec)
+            except Exception:
+                context = None
+            if context is not None:
+                return context
+        workspace = getattr(window, "left_workspace", None)
+        current = None
+        if workspace is not None:
+            getter = getattr(workspace, "current_spec", None)
+            if callable(getter):
+                try:
+                    current = getter()
+                except Exception:
+                    current = None
+        if current is not None and str(getattr(current, "page_id", "") or "") == str(getattr(spec, "page_id", "") or ""):
+            return getattr(window, "current_render_context", None)
+        context = getattr(window, "current_render_context", None)
+        if context is not None and current is None:
+            return context
+        return None
+
+    @staticmethod
+    def _page_input_kind(spec, context):
+        view = str(context.get("view") or "") if isinstance(context, Mapping) else ""
+        if view == "1d":
+            return ACTION_KIND_CURVE
+        if view == "1d_comparison":
+            return ACTION_KIND_CURVES
+        if view in ("plugin_map", "2d"):
+            return ACTION_KIND_MAP2D
+        page_kind = str(getattr(spec, "page_kind", "") or "")
+        if page_kind == "plugin_curve":
+            return ACTION_KIND_CURVE
+        if page_kind == "plugin_curves":
+            return ACTION_KIND_CURVES
+        if page_kind == "plugin_map":
+            return ACTION_KIND_MAP2D
+        params = getattr(spec, "params", None)
+        if isinstance(params, Mapping):
+            if "base_curve" in params:
+                return ACTION_KIND_CURVE
+            if "curves" in params:
+                return ACTION_KIND_CURVES
+            if "map" in params:
+                return ACTION_KIND_MAP2D
+        return None
+
+    def _numeric_page_meta(self, plugin_id, spec, context, source_id, manager):
+        page_id = str(getattr(spec, "page_id", "") or "")
+        page_title = str(getattr(spec, "title", "") or "")
+        if not page_title and isinstance(context, Mapping):
+            page_title = str(context.get("title") or "")
+        source_title = str(source_id or "")
+        if manager is not None and source_id:
+            try:
+                session = manager.get(source_id)
+                if session is not None:
+                    source_title = str(getattr(session, "alias", "") or source_id)
+            except Exception:
+                pass
+        return {
+            "plugin_id": str(plugin_id or ""),
+            "source_id": str(source_id or ""),
+            "source_title": source_title,
+            "page_id": page_id,
+            "page_title": page_title,
+            "snapshot_id": uuid.uuid4().hex,
+            "data_generation": int(getattr(self.window, "shared_denoise_version", 0) or 0),
+            "scope_id": str(getattr(spec, "data_scope_id", "full") or "full"),
+        }
+
+    def _curve_input_from_page(self, plugin_id, spec, context, source_id, manager):
+        meta = self._numeric_page_meta(plugin_id, spec, context, source_id, manager)
+        x_raw = None
+        y_raw = None
+        x_label = ""
+        value_label = "Intensity"
+        source_meta = {}
+        if isinstance(context, Mapping) and "x_data" in context and "y_data" in context:
+            if str(context.get("view") or "") in ("1d", ""):
+                x_raw = context.get("x_data")
+                y_raw = context.get("y_data")
+                x_label = str(context.get("xlabel") or "")
+                value_label = str(context.get("ylabel") or "Intensity")
+                source_meta = {"view": "1d", "title": str(context.get("title") or "")}
+        if x_raw is None:
+            params = getattr(spec, "params", None)
+            if isinstance(params, Mapping) and isinstance(params.get("base_curve"), Mapping):
+                base = params["base_curve"]
+                x_raw = base.get("x_data")
+                y_raw = base.get("y_data")
+                x_label = str(base.get("xlabel") or "")
+                value_label = str(base.get("ylabel") or "Intensity")
+                source_meta = {"view": "1d", "snapshot": "base_curve"}
+        if x_raw is None or y_raw is None:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, "一维曲线页面缺少 x / y 数据。", page_id=meta["page_id"]
+            )
+        try:
+            x = np.asarray(x_raw, dtype=np.float64)
+            y = np.asarray(y_raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, f"一维曲线页面不是数值数组：{exc}", page_id=meta["page_id"]
+            ) from exc
+        if x.ndim != 1 or y.ndim != 1 or x.size == 0 or x.size != y.size:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                "一维曲线页面的 x / y 形状无效或长度不一致。",
+                page_id=meta["page_id"],
+            )
+        axes = (
+            NumericAxis(
+                role="x",
+                values=read_only_array(x),
+                label=x_label or "x",
+                unit="",
+                source=SOURCE_FILE,
+            ),
+        )
+        return NumericInput(
+            kind=ACTION_KIND_CURVE,
+            data=read_only_array(y),
+            axes=axes,
+            value_label=value_label,
+            value_unit="",
+            source=source_meta,
+            **meta,
+        )
+
+    def _curves_input_from_page(self, plugin_id, spec, context, source_id, manager):
+        meta = self._numeric_page_meta(plugin_id, spec, context, source_id, manager)
+        x_raw = None
+        rows_raw = []
+        labels = []
+        x_label = ""
+        value_label = "Intensity"
+        source_meta = {}
+        if isinstance(context, Mapping) and str(context.get("view") or "") == "1d_comparison":
+            raw_curves = context.get("curves") or ()
+            if isinstance(raw_curves, (list, tuple)) and raw_curves:
+                for item in raw_curves:
+                    if not isinstance(item, Mapping):
+                        raise PluginActionError(
+                            ERROR_INPUT_UNAVAILABLE,
+                            "曲线组页面含无效的曲线条目。",
+                            page_id=meta["page_id"],
+                        )
+                    rows_raw.append((item.get("x_data"), item.get("y_data")))
+                    labels.append(str(item.get("label") or item.get("title") or ""))
+                x_label = str(context.get("xlabel") or "")
+                value_label = str(context.get("ylabel") or "Intensity")
+                source_meta = {"view": "1d_comparison", "curve_count": len(rows_raw)}
+        if not rows_raw:
+            params = getattr(spec, "params", None)
+            if isinstance(params, Mapping) and "curves" in params:
+                snapshot = None
+                try:
+                    from bandscope.app.plugin_result_pages import normalize_curves
+                    snapshot = normalize_curves(params)
+                except Exception:
+                    snapshot = None
+                if snapshot is not None:
+                    x_raw = snapshot["x"]
+                    for index, item in enumerate(snapshot["series"]):
+                        rows_raw.append((snapshot["x"], item["y_data"]))
+                        labels.append(str(item.get("label") or f"曲线 {index + 1}"))
+                    x_label = str(snapshot.get("xlabel") or "")
+                    value_label = str(snapshot.get("ylabel") or "Intensity")
+                    source_meta = {"view": "1d_comparison", "snapshot": "curves"}
+                elif isinstance(params.get("curves"), Mapping):
+                    raw_spec = params["curves"]
+                    series = raw_spec.get("series") or ()
+                    if isinstance(series, (list, tuple)) and series:
+                        for item in series:
+                            if not isinstance(item, Mapping):
+                                raise PluginActionError(
+                                    ERROR_INPUT_UNAVAILABLE,
+                                    "曲线组页面含无效的曲线条目。",
+                                    page_id=meta["page_id"],
+                                )
+                            rows_raw.append((item.get("x_data"), item.get("y_data")))
+                            labels.append(str(item.get("label") or ""))
+                        x_label = str(raw_spec.get("xlabel") or "")
+                        value_label = str(raw_spec.get("ylabel") or "Intensity")
+                        source_meta = {"view": "1d_comparison", "snapshot": "curves"}
+        if not rows_raw:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, "曲线组页面缺少曲线数据。", page_id=meta["page_id"]
+            )
+        try:
+            x = np.asarray(x_raw if x_raw is not None else rows_raw[0][0], dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, f"曲线组 x 坐标不是数值数组：{exc}", page_id=meta["page_id"]
+            ) from exc
+        if x.ndim != 1 or x.size == 0:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, "曲线组 x 坐标必须是一维非空数组。", page_id=meta["page_id"]
+            )
+        rows = []
+        normalized_labels = []
+        for index, (raw_x, raw_y) in enumerate(rows_raw):
+            try:
+                xi = np.asarray(raw_x, dtype=np.float64)
+                yi = np.asarray(raw_y, dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE,
+                    f"曲线组第 {index + 1} 条曲线不是数值数组：{exc}",
+                    page_id=meta["page_id"],
+                ) from exc
+            if xi.ndim != 1 or yi.ndim != 1 or xi.size != x.size or yi.size != x.size or not np.array_equal(xi, x):
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE,
+                    "曲线组各条曲线必须共用同一条 x 坐标且与 y 等长。",
+                    page_id=meta["page_id"],
+                    index=index,
+                )
+            rows.append(yi)
+            label = labels[index] if index < len(labels) and labels[index] else f"曲线 {index + 1}"
+            normalized_labels.append(label)
+        stacked = np.stack(rows, axis=0)
+        axes = (
+            NumericAxis(
+                role="x",
+                values=read_only_array(x),
+                label=x_label or "x",
+                unit="",
+                source=SOURCE_FILE,
+            ),
+        )
+        return NumericInput(
+            kind=ACTION_KIND_CURVES,
+            data=read_only_array(stacked),
+            axes=axes,
+            series_labels=tuple(normalized_labels),
+            value_label=value_label,
+            value_unit="",
+            source=source_meta,
+            **meta,
+        )
+
+    def _map_input_from_page(self, plugin_id, spec, context, source_id, manager):
+        meta = self._numeric_page_meta(plugin_id, spec, context, source_id, manager)
+        context_view = str(context.get("view") or "") if isinstance(context, Mapping) else ""
+        x_raw = None
+        y_raw = None
+        data_raw = None
+        x_label = "x"
+        y_label = "y"
+        x_unit = ""
+        y_unit = ""
+        value_label = "Intensity"
+        value_unit = ""
+        source_meta = {}
+        if context_view == "plugin_map" and isinstance(context, Mapping):
+            x_raw = context.get("x")
+            y_raw = context.get("y")
+            data_raw = context.get("data")
+            x_label = str(context.get("xlabel") or "x")
+            y_label = str(context.get("ylabel") or "y")
+            x_unit = str(context.get("x_unit") or "")
+            y_unit = str(context.get("y_unit") or "")
+            x_label = PluginSession._strip_unit_suffix(x_label, x_unit)
+            y_label = PluginSession._strip_unit_suffix(y_label, y_unit)
+            value_label = str(context.get("value_label") or "Intensity")
+            value_unit = str(context.get("value_unit") or "")
+            source_meta = {"view": "plugin_map"}
+        if data_raw is None:
+            params = getattr(spec, "params", None)
+            if isinstance(params, Mapping) and isinstance(params.get("map"), Mapping):
+                snapshot = None
+                try:
+                    from bandscope.app.plugin_result_pages import normalize_map
+                    snapshot = normalize_map(params)
+                except Exception:
+                    snapshot = None
+                raw_map = params["map"]
+                if snapshot is not None:
+                    x_raw = snapshot["x"]
+                    y_raw = snapshot["y"]
+                    data_raw = snapshot["data"]
+                    x_label = str(snapshot.get("xlabel") or "x")
+                    y_label = str(snapshot.get("ylabel") or "y")
+                    x_unit = str(snapshot.get("x_unit") or "")
+                    y_unit = str(snapshot.get("y_unit") or "")
+                    x_label = PluginSession._strip_unit_suffix(x_label, x_unit)
+                    y_label = PluginSession._strip_unit_suffix(y_label, y_unit)
+                    value_label = str(snapshot.get("value_label") or "Intensity")
+                    value_unit = str(snapshot.get("value_unit") or "")
+                else:
+                    x_raw = raw_map.get("x")
+                    y_raw = raw_map.get("y")
+                    data_raw = raw_map.get("data")
+                    x_label = str(raw_map.get("xlabel") or "x")
+                    y_label = str(raw_map.get("ylabel") or "y")
+                    x_unit = str(raw_map.get("x_unit") or "")
+                    y_unit = str(raw_map.get("y_unit") or "")
+                    x_label = PluginSession._strip_unit_suffix(x_label, x_unit)
+                    y_label = PluginSession._strip_unit_suffix(y_label, y_unit)
+                    value_label = str(raw_map.get("value_label") or "Intensity")
+                    value_unit = str(raw_map.get("value_unit") or "")
+                source_meta = {"view": "plugin_map", "snapshot": "map"}
+        if data_raw is None and context_view == "2d" and isinstance(context, Mapping):
+            try:
+                data_ctx = np.asarray(context.get("data"), dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE, f"二维页面数据不是数值数组：{exc}", page_id=meta["page_id"]
+                ) from exc
+            if data_ctx.ndim != 2 or data_ctx.size == 0:
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE, "二维页面数据不是二维数组。", page_id=meta["page_id"]
+                )
+            coords = context.get("coords") or {}
+            plot_axes = context.get("plot_axes") or {}
+            bounds = context.get("plot_logical_bounds") or {}
+            x_key = str(plot_axes.get("x_key") or "")
+            y_key = str(plot_axes.get("y_key") or "")
+            x_values = self._slice_axis(
+                coords.get(x_key), bounds.get("x_low"), bounds.get("x_up"), data_ctx.shape[0]
+            )
+            y_values = self._slice_axis(
+                coords.get(y_key), bounds.get("y_low"), bounds.get("y_up"), data_ctx.shape[1]
+            )
+            if x_values is None or y_values is None:
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE,
+                    "页面坐标与二维结果维度不一致。",
+                    page_id=meta["page_id"],
+                )
+            data_ctx, x_values, y_values = PluginSession._display_orientation(
+                data_ctx, x_values, y_values, context, self.window
+            )
+            _, x_unit_meta = self._coordinate_meta(self.window, x_key)
+            _, y_unit_meta = self._coordinate_meta(self.window, y_key)
+            core = getattr(self.window, "core", None)
+            x_raw = x_values
+            y_raw = y_values
+            data_raw = data_ctx
+            x_label = str(plot_axes.get("x_label") or x_key or "x")
+            y_label = str(plot_axes.get("y_label") or y_key or "y")
+            x_unit = str(x_unit_meta or "")
+            y_unit = str(y_unit_meta or "")
+            value_label = str(context.get("value_label") or getattr(core, "quantity_label", "") or "Intensity")
+            value_unit = str(context.get("value_unit") or getattr(core, "quantity_unit", "") or "")
+            source_meta = {
+                "view": "2d",
+                "plot_logical_bounds": copy.deepcopy(dict(bounds)),
+                "slice_info": copy.deepcopy(dict(context.get("slice_info") or {})),
+                "data_order": ANALYSIS_ARRAY_ORDER,
+            }
+        if x_raw is None or y_raw is None or data_raw is None:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, "二维结果页面缺少 x / y / data。", page_id=meta["page_id"]
+            )
+        try:
+            x = np.asarray(x_raw, dtype=np.float64)
+            y = np.asarray(y_raw, dtype=np.float64)
+            data = np.asarray(data_raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, f"二维结果不是数值数组：{exc}", page_id=meta["page_id"]
+            ) from exc
+        if (
+            x.ndim != 1
+            or y.ndim != 1
+            or x.size == 0
+            or y.size == 0
+            or data.ndim != 2
+            or data.shape != (x.size, y.size)
+        ):
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                f"二维结果形状 {list(data.shape)} 与坐标（{int(x.size)}×{int(y.size)}）不一致。",
+                page_id=meta["page_id"],
+            )
+        axes = (
+            NumericAxis(
+                role="x",
+                values=read_only_array(x),
+                label=x_label or "x",
+                unit=x_unit,
+                source=SOURCE_FILE if x_unit else SOURCE_INDEX,
+            ),
+            NumericAxis(
+                role="y",
+                values=read_only_array(y),
+                label=y_label or "y",
+                unit=y_unit,
+                source=SOURCE_FILE if y_unit else SOURCE_INDEX,
+            ),
+        )
+        return NumericInput(
+            kind=ACTION_KIND_MAP2D,
+            data=read_only_array(data),
+            axes=axes,
+            value_label=value_label or "Intensity",
+            value_unit=value_unit,
+            source=source_meta,
+            **meta,
+        )
+
+    @staticmethod
+    def _strip_unit_suffix(label, unit):
+        text = str(label or "")
+        unit_text = str(unit or "").strip()
+        if unit_text and text.endswith(f" ({unit_text})"):
+            trimmed = text[: -(len(unit_text) + 3)].strip()
+            if trimmed:
+                return trimmed
+        return text
+
+    def _source_quantity(self, manager, source_key):
+        core = None
+        if manager is not None:
+            try:
+                if manager.is_active(source_key):
+                    core = getattr(self.window, "core", None)
+                else:
+                    session = manager.get(source_key)
+                    if session is not None:
+                        core = (getattr(session, "state", None) or {}).get("core")
+            except Exception:
+                core = None
+        return (
+            str(getattr(core, "quantity_label", "") or ""),
+            str(getattr(core, "quantity_unit", "") or ""),
+        )
+
+    def _check_volume_resource_estimate(self, axes, output_kind):
+        """Capture 前复用 agent_volume 的估算与检查；拒绝时带上完整估算。"""
+        try:
+            from bandscope.app import agent_volume
+            from bandscope.agent.tools import Rejected
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"体数据资源估算入口不可用：{exc}",
+                output_kind=str(output_kind or ""),
+            ) from exc
+        shape = tuple(int(np.asarray(axis.values).size) for axis in axes)
+        if not shape or any(size <= 0 for size in shape):
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, "体数据输入窗口为空。", shape=list(shape)
+            )
+        roles = [str(axis.role) for axis in axes]
+        wanted = list(
+            VOLUME_ROLES_3D if output_kind == ACTION_KIND_VOLUME3D else VOLUME_ROLES_4D
+        )
+        output_roles = wanted if all(role in roles for role in wanted) else roles
+        placeholder = np.broadcast_to(np.zeros(1, dtype=np.float32), shape)
+        volume = {
+            "data": placeholder,
+            "axes": [{"role": str(axis.role), "values": axis.values} for axis in axes],
+        }
+        items = {"outputs": [{"axes": list(output_roles)}]}
+        try:
+            estimate = agent_volume.estimate_resources(volume, items, directory=None)
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"无法估算体数据任务资源：{type(exc).__name__}: {exc}",
+                output_kind=str(output_kind or ""),
+                shape=list(shape),
+            ) from exc
+        estimate = {str(key): value for key, value in dict(estimate).items()}
+        try:
+            agent_volume.check_resources(estimate)
+        except Rejected as exc:
+            details = copy.deepcopy(dict(getattr(exc, "details", {}) or {}))
+            extra = {
+                str(key): value
+                for key, value in details.items()
+                if key not in ("estimate", "reason")
+            }
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"体数据任务超过资源上限：{getattr(exc, 'code', 'resource_limit')}",
+                estimate=estimate,
+                output_kind=str(output_kind or ""),
+                reason=str(getattr(exc, "code", "resource_limit") or "resource_limit"),
+                **extra,
+            ) from exc
+        if int(estimate.get("input_bytes", 0)) > MAX_NUMERIC_INPUT_BYTES:
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"体数据输入估算占用 {estimate['input_bytes']} 字节，超过上限 {MAX_NUMERIC_INPUT_BYTES}。",
+                estimate=estimate,
+                output_kind=str(output_kind or ""),
+                kind="input",
+                limit=MAX_NUMERIC_INPUT_BYTES,
+                bytes=int(estimate["input_bytes"]),
+            )
+        if int(estimate.get("output_bytes", 0)) > MAX_NUMERIC_OUTPUT_BYTES:
+            raise PluginActionError(
+                ERROR_RESOURCE_LIMIT,
+                f"体数据输出估算占用 {estimate['output_bytes']} 字节，超过上限 {MAX_NUMERIC_OUTPUT_BYTES}。",
+                estimate=estimate,
+                output_kind=str(output_kind or ""),
+                kind="output",
+                limit=MAX_NUMERIC_OUTPUT_BYTES,
+                bytes=int(estimate["output_bytes"]),
+            )
+        return estimate
+
+    def _capture_volume_input(
+        self, plugin_id, kind, source_id, page_id, ranges, frames, reference_frames,
+        *, output_kind=None,
+    ):
+        manager = self._source_manager(self.window)
+        if manager is None:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                "当前窗口没有可读取体数据的数据源管理。",
+                input_kind=kind,
+            )
+        source_key = str(source_id or "") or str(getattr(manager, "active_id", "") or "")
+        if not source_key:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, "没有可读取体数据的数据源。", input_kind=kind
+            )
+        try:
+            from bandscope.app import volume_source as volume_source_module
+            from bandscope.agent.tools import Rejected
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE, f"体数据读取入口不可用：{exc}", input_kind=kind
+            ) from exc
+        try:
+            source_manager, session = volume_source_module._session(self.window, source_key)
+            core = volume_source_module._core(self.window, source_manager, session)
+            source_data, axes_raw = volume_source_module._volume(core)
+            chosen_lists = volume_source_module._ranges(ranges, axes_raw)
+        except Rejected as exc:
+            code = getattr(exc, "code", "source_unavailable") or "source_unavailable"
+            details = copy.deepcopy(getattr(exc, "details", {}) or {})
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                f"无法读取体数据输入：{code}",
+                input_kind=kind,
+                source_id=source_key,
+                reason=code,
+                details=details,
+            ) from exc
+        except PluginActionError:
+            raise
+        except Exception as exc:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                f"无法读取体数据输入：{type(exc).__name__}: {exc}",
+                input_kind=kind,
+                source_id=source_key,
+            ) from exc
+        if source_manager is not None:
+            manager = source_manager
+        axes_raw = [dict(axis) for axis in (axes_raw or ())]
+        roles = [str(axis.get("role") or "") for axis in axes_raw]
+        expected_roles = list(VOLUME_ROLES_3D if kind == ACTION_KIND_VOLUME3D else VOLUME_ROLES_4D)
+        if roles != expected_roles:
+            source_kind = ACTION_KIND_VOLUME4D if "T" in roles else ACTION_KIND_VOLUME3D
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                f"动作需要 {kind} 体数据，但来源是 {source_kind}。",
+                input_kind=kind,
+                source_kind=source_kind,
+                source_id=source_key,
+                roles=roles,
+            )
+        effective = {}
+        for role in roles:
+            pair = chosen_lists.get(role) if isinstance(chosen_lists, Mapping) else None
+            if pair is None:
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE, f"体数据输入缺少轴 {role} 的范围。", input_kind=kind
+                )
+            try:
+                low, high = int(pair[0]), int(pair[1])
+            except (TypeError, ValueError, IndexError) as exc:
+                raise PluginActionError(
+                    ERROR_INPUT_UNAVAILABLE, f"体数据轴 {role} 的范围无效。", input_kind=kind
+                ) from exc
+            effective[str(role)] = (low, high)
+        full_shape = tuple(
+            int(np.asarray(axis.get("values")).reshape(-1).size) for axis in axes_raw
+        )
+        source_data = np.asarray(source_data)
+        if source_data.ndim != len(roles) or tuple(int(v) for v in source_data.shape) != full_shape:
+            raise PluginActionError(
+                ERROR_INPUT_UNAVAILABLE,
+                "体数据源数组形状与轴长度不一致。",
+                input_kind=kind,
+                source_id=source_key,
+            )
+        frames_tuple = ()
+        reference_tuple = ()
+
+        def frame_list(value, field):
+            if isinstance(value, (str, bytes, Mapping)):
+                raise PluginActionError(
+                    ERROR_INVALID_BINDING, f"{field} 必须是整数序列。", field=field
+                )
+            try:
+                items = list(value)
+            except TypeError as exc:
+                raise PluginActionError(
+                    ERROR_INVALID_BINDING, f"{field} 必须是整数序列。", field=field
+                ) from exc
+            result = []
+            for item in items:
+                if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                    raise PluginActionError(
+                        ERROR_INVALID_BINDING, f"{field} 只能包含整数帧号。", field=field
+                    )
+                result.append(int(item))
+            if not result:
+                raise PluginActionError(
+                    ERROR_INVALID_BINDING, f"{field} 不能为空。", field=field
+                )
+            if len(set(result)) != len(result):
+                raise PluginActionError(
+                    ERROR_INVALID_BINDING, f"{field} 不能包含重复帧号。", field=field
+                )
+            return sorted(result)
+
+        if kind == ACTION_KIND_VOLUME3D:
+            if frames not in (None, (), []) or reference_frames not in (None, (), []):
+                raise PluginActionError(
+                    ERROR_INVALID_BINDING,
+                    "三维体数据输入不支持 frames / reference_frames。",
+                    input_kind=kind,
+                )
+        else:
+            t_axis_index = roles.index("T")
+            t_values_full = np.asarray(
+                axes_raw[t_axis_index].get("values"), dtype=np.float64
+            ).reshape(-1)
+            offset, high = effective.get("T", (0, int(t_values_full.size) - 1))
+            requested_frames = frame_list(frames, "frames") if frames is not None else None
+            if requested_frames is None:
+                actual_frames = list(range(offset, high + 1))
+            else:
+                for frame in requested_frames:
+                    if frame < offset or frame > high:
+                        raise PluginActionError(
+                            ERROR_INVALID_BINDING,
+                            f"帧号 {frame} 超出允许范围 {offset}~{high}。",
+                            field="frames",
+                            frame=frame,
+                            minimum=offset,
+                            maximum=high,
+                        )
+                actual_frames = requested_frames
+            requested_reference = (
+                frame_list(reference_frames, "reference_frames")
+                if reference_frames is not None
+                else []
+            )
+            for frame in requested_reference:
+                if frame not in actual_frames:
+                    raise PluginActionError(
+                        ERROR_INVALID_BINDING,
+                        f"参考帧 {frame} 不在本次选中的扫描帧内。",
+                        field="reference_frames",
+                        frame=frame,
+                        frames=list(actual_frames),
+                    )
+            frames_tuple = tuple(actual_frames)
+            reference_tuple = tuple(requested_reference)
+        axes = []
+        window_shape = []
+        for position, role in enumerate(roles):
+            values_full = np.asarray(
+                axes_raw[position].get("values"), dtype=np.float64
+            ).reshape(-1)
+            low, high = effective[role]
+            if role == "T":
+                selected = values_full[np.asarray(frames_tuple, dtype=np.int64)]
+                values = np.array(selected, dtype=np.float64, copy=True).reshape(-1)
+            else:
+                values = np.array(values_full[low : high + 1], dtype=np.float64, copy=True).reshape(-1)
+            window_shape.append(int(values.size))
+            axes.append(
+                NumericAxis(
+                    role=str(axes_raw[position].get("role") or role),
+                    values=read_only_array(values),
+                    label=str(axes_raw[position].get("label") or ""),
+                    unit=str(axes_raw[position].get("unit") or ""),
+                    source=str(axes_raw[position].get("source") or SOURCE_INDEX),
+                )
+            )
+        # 估算必须在构造输入/读取任何块之前完成；超限直接返回 resource_limit 与估算明细。
+        estimate = self._check_volume_resource_estimate(axes, output_kind or kind)
+        reader = _LazyVolumeReader(
+            source_data,
+            roles,
+            effective,
+            window_shape,
+            frames=frames_tuple if kind == ACTION_KIND_VOLUME4D else None,
+        )
+        value_label, value_unit = self._source_quantity(manager, source_key)
+        source_title = source_key
+        try:
+            session_obj = manager.get(source_key) if manager is not None else None
+            if session_obj is not None:
+                source_title = str(getattr(session_obj, "alias", "") or source_key)
+        except Exception:
+            pass
+        page_title = ""
+        if page_id:
+            spec = self._resolve_numeric_page_spec(page_id)
+            if spec is not None:
+                page_title = str(getattr(spec, "title", "") or "")
+        source_meta = {
+            "axis_roles": list(roles),
+            "ranges": {role: [int(pair[0]), int(pair[1])] for role, pair in effective.items()},
+            "frames": [int(frame) for frame in frames_tuple],
+            "reference_frames": [int(frame) for frame in reference_tuple],
+            "volume_kind": kind,
+            "estimate": copy.deepcopy(estimate),
+            "lazy": True,
+        }
+        return NumericInput(
+            kind=kind,
+            data=None,
+            axes=tuple(axes),
+            value_label=value_label,
+            value_unit=value_unit,
+            plugin_id=str(plugin_id or ""),
+            source_id=str(source_key),
+            source_title=source_title,
+            page_id=str(page_id or ""),
+            page_title=page_title,
+            snapshot_id=uuid.uuid4().hex,
+            data_generation=int(getattr(self.window, "shared_denoise_version", 0) or 0),
+            scope_id="full",
+            frames=frames_tuple,
+            reference_frames=reference_tuple,
+            ranges=dict(effective),
+            scan_axis=None,
+            source=source_meta,
+            volume_reader=reader,
+        )
+
+
+    # ------------------------------------------------------------------
     # 能力 6：派生结果与插件设置（API 3）
     # ------------------------------------------------------------------
     @property
@@ -1743,6 +4076,7 @@ class PluginSession:
             slot.sealed = True
             self._retired[key] = slot
             self._analysis_runner.cancel_owner(key, slot.token)
+            self._numeric_runner.cancel_owner(key, slot.token)
         # 记录上还挂着同一个已封口的旧实例就是超时后的重试：再等它一次，不重复取消。
         waiting = retired if retired is not None else slot
         replacement = InstanceReplacement(
@@ -1751,7 +4085,10 @@ class PluginSession:
             candidate=candidate,
             deadline=time.monotonic() + max(0, int(timeout_ms)) / 1000.0,
         )
-        if waiting is not None and self._analysis_runner.owner_active(waiting.token):
+        if waiting is not None and (
+            self._analysis_runner.owner_active(waiting.token)
+            or self._numeric_runner.owner_active(waiting.token)
+        ):
             self._replacements[key] = replacement
             self._start_replace_timer()
             return replacement
@@ -1762,7 +4099,10 @@ class PluginSession:
         """推进替换与旧实例收尾（定时器与测试都走这里）。"""
         now = time.monotonic()
         for key, slot in list(self._retired.items()):
-            active = self._analysis_runner.owner_active(slot.token)
+            active = (
+                self._analysis_runner.owner_active(slot.token)
+                or self._numeric_runner.owner_active(slot.token)
+            )
             replacement = self._replacements.get(key)
             if replacement is not None:
                 if not active:
@@ -1853,7 +4193,7 @@ class PluginSession:
         instance = record.instance
         new_slot = _InstanceSlot(key, uuid.uuid4().hex, instance)
         self._slots[key] = new_slot
-        self._hosts[key] = _HostBridge(self, key, new_slot.token)
+        self._hosts[key] = self._new_bridge(key, new_slot.token)
         self._failed.pop(key, None)
         self._derived.invalidate_plugin(key)
         page_render = self._page_render if self._page_render is not None else self._analysis_page()
@@ -1952,6 +4292,10 @@ class PluginSession:
             if owner == token:
                 self._snapshots.pop(task_id, None)
                 self._recipe_submissions.pop(task_id, None)
+        for task_id, owner in list(self._numeric_owners.items()):
+            if owner == token:
+                self._numeric_contexts.pop(task_id, None)
+                self._numeric_owners.pop(task_id, None)
         # 句柄与归属。
         bridge = self._hosts.get(key)
         if bridge is not None and bridge.instance_token == token:

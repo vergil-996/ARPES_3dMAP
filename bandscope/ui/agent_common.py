@@ -1,15 +1,31 @@
 """Small widgets and messages shared by the agent chat window and its settings page."""
 from __future__ import annotations
 
-from PyQt5.QtCore import QSize, Qt, QUrl, pyqtSignal
+from PyQt5.QtCore import QPoint, QRect, QSize, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QTextBrowser,
-    QToolButton, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox,
+    QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
 from bandscope.agent.tools import Rejected
 from bandscope.ui import theme
+from bandscope.ui.ui_controls import ChevronComboBox
+
+
+class WheelLockedComboBox(ChevronComboBox):
+    """滚轮不改值：事件留给外层页面，控件只响应点击、键盘和程序设置。"""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class WheelLockedSpinBox(QSpinBox):
+    """滚轮不改值：与 WheelLockedComboBox 相同。"""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
 
 _HINTS = {
     "unpaired_calls": "工具编号缺失或重复，本批没有执行。",
@@ -74,6 +90,200 @@ _HINTS = {
 }
 
 
+# ------------------------------------------------------------------ task state
+
+WAITING_STATES = ("waiting_answer", "waiting_approval", "waiting_plan")
+
+_STATE_ALIASES = {
+    "idle": "idle", "空闲": "idle",
+    "preparing": "preparing", "准备": "preparing", "准备中": "preparing",
+    "running": "running", "executing": "running", "执行": "running", "执行中": "running",
+    "waiting_answer": "waiting_answer", "waiting_answer_user": "waiting_answer",
+    "waiting_user_answer": "waiting_answer", "等待回答": "waiting_answer", "等待用户回答": "waiting_answer",
+    "waiting_approval": "waiting_approval", "waiting_permission": "waiting_approval",
+    "waiting_confirm": "waiting_approval", "等待操作许可": "waiting_approval",
+    "等待许可": "waiting_approval", "等待确认": "waiting_approval",
+    "waiting_plan": "waiting_plan", "waiting_plan_approval": "waiting_plan",
+    "等待计划批准": "waiting_plan", "等待计划": "waiting_plan",
+    "waiting_background": "waiting_background", "等待后台结果": "waiting_background",
+    "等待后台": "waiting_background", "后台": "waiting_background",
+    "paused": "paused", "暂停": "paused", "已暂停": "paused",
+    "blocked": "blocked", "受阻": "blocked",
+    "done": "done", "completed": "done", "complete": "done", "完成": "done", "已完成": "done",
+    "stopped": "stopped", "cancelled": "stopped", "canceled": "stopped",
+    "停止": "stopped", "已停止": "stopped",
+}
+
+
+def task_state_kind(state):
+    """Classify a controller task state (English key or Chinese label) into one bucket."""
+    if state is None:
+        return "idle"
+    key = str(state).strip().lower()
+    if key in _STATE_ALIASES:
+        return _STATE_ALIASES[key]
+    for marker, kind in (("等待回答", "waiting_answer"), ("等待用户", "waiting_answer"),
+                         ("等待操作许可", "waiting_approval"), ("等待确认", "waiting_approval"),
+                         ("等待许可", "waiting_approval"), ("等待计划", "waiting_plan"),
+                         ("等待后台", "waiting_background"), ("后台", "waiting_background"),
+                         ("暂停", "paused"), ("受阻", "blocked"), ("完成", "done"),
+                         ("停止", "stopped"), ("取消", "stopped"), ("准备", "preparing")):
+        if marker in str(state):
+            return kind
+    if "wait" in key and "plan" in key:
+        return "waiting_plan"
+    if "wait" in key and ("approval" in key or "permission" in key or "confirm" in key):
+        return "waiting_approval"
+    if "wait" in key and "answer" in key:
+        return "waiting_answer"
+    if "wait" in key and "background" in key:
+        return "waiting_background"
+    if "paus" in key:
+        return "paused"
+    if "stop" in key or "cancel" in key:
+        return "stopped"
+    if "done" in key or "complete" in key or "finish" in key:
+        return "done"
+    if "block" in key or "fail" in key or "error" in key:
+        return "blocked"
+    if "run" in key or "execut" in key or "think" in key:
+        return "running"
+    return "running"
+
+
+def snapshot_sources(snapshot):
+    """Selected source ids in a snapshot, tolerating set/list/tuple or a bare string."""
+    value = (snapshot or {}).get("sources")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [str(key) for key, enabled in value.items() if enabled]
+    try:
+        return [str(item) for item in value]
+    except TypeError:
+        return []
+
+
+def snapshot_skill_ids(snapshot):
+    value = (snapshot or {}).get("skills")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    try:
+        return [str(item) for item in value]
+    except TypeError:
+        return []
+
+
+def snapshot_pending_cards(snapshot):
+    value = (snapshot or {}).get("pending_cards")
+    if value is None:
+        return []
+    if isinstance(value, int) and not isinstance(value, bool):
+        return [None] * max(0, value)
+    if isinstance(value, str):
+        return [value]
+    try:
+        return list(value)
+    except TypeError:
+        return []
+
+
+def card_waits_for_user(card):
+    """True when a card payload is still waiting for an explicit user decision."""
+    if not isinstance(card, dict):
+        return False
+    kind = card.get("kind")
+    status = str(card.get("status") or "").lower()
+    if kind == "question":
+        return status in ("", "open")
+    if kind == "choice":
+        return status in ("", "open")
+    if kind == "skill_preview":
+        return status in ("", "open")
+    if kind == "permission":
+        return status in ("", "open")
+    if kind == "plan":
+        return status in ("", "draft", "pending", "proposed")
+    return False
+
+
+# ------------------------------------------------------------------- flow layout
+
+class _FlowLayout(QLayout):
+    """Left-to-right layout whose children wrap to the next line when space runs out."""
+
+    def __init__(self, parent=None, margin=0, h_spacing=6, v_spacing=4):
+        super().__init__(parent)
+        self._items = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+        if parent is not None:
+            self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    def _do_layout(self, rect, test_only):
+        margins = self.contentsMargins()
+        left = rect.x() + margins.left()
+        top = rect.y() + margins.top()
+        right = rect.right() - margins.right()
+        x, y, line_height = left, top, 0
+        for item in self._items:
+            size = item.sizeHint()
+            next_x = x + size.width() + self._h_spacing
+            if next_x - self._h_spacing > right + 1 and line_height > 0:
+                x = left
+                y += line_height + self._v_spacing
+                next_x = x + size.width() + self._h_spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), size))
+            x = next_x
+            line_height = max(line_height, size.height())
+        return y + line_height - rect.y() + margins.bottom()
+
+
 def format_tokens(value):
     """1,000,000 reads as 1M and 12,345 as 12.3K."""
     if value >= 1_000_000:
@@ -86,6 +296,7 @@ def format_tokens(value):
 def _button(title, callback, kind="secondary"):
     button = QPushButton(title)
     button.setAutoDefault(False)
+    button.setDefault(False)
     button.setCursor(Qt.PointingHandCursor)
     button.clicked.connect(callback)
     theme.style_push_button(button, kind)
@@ -96,6 +307,7 @@ def _icon_button(name, tip, callback, kind="quiet"):
     button = QPushButton()
     button.setProperty("compactIconButton", True)
     button.setAutoDefault(False)
+    button.setDefault(False)
     button.setCursor(Qt.PointingHandCursor)
     button.setToolTip(tip)
     button.setAccessibleName(tip)
@@ -195,11 +407,33 @@ def _request(turn, replies, on_delta):
 
 
 class _Prompt(QPlainTextEdit):
-    """Enter sends, Shift+Enter starts a new line."""
+    """Enter sends, Shift+Enter starts a new line; an open candidate list handles keys first."""
 
     submitted = pyqtSignal()
+    compositionChanged = pyqtSignal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.key_handler = None
+        self._composing = False
+
+    def is_composing(self):
+        return self._composing
+
+    def inputMethodEvent(self, event):
+        composing = bool(event.preeditString())
+        if composing != self._composing:
+            self._composing = composing
+            self.compositionChanged.emit(composing)
+        super().inputMethodEvent(event)
 
     def keyPressEvent(self, event):
+        if self._composing:
+            super().keyPressEvent(event)
+            return
+        if self.key_handler is not None and self.key_handler(event):
+            event.accept()
+            return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
             self.submitted.emit()
             return
@@ -276,7 +510,7 @@ class _Fold(QWidget):
         self.toggle.setArrowType(Qt.RightArrow)
         self.toggle.setStyleSheet(
             f"QToolButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
-            " font-size: 12px; padding: 2px 4px; text-align: left; }}"
+            " font-size: 12px; padding: 2px 4px; text-align: left; }"
             f"QToolButton:hover {{ color: {theme.TEXT_1}; }}")
         self.toggle.toggled.connect(self._fold)
         self.body = body
@@ -297,7 +531,7 @@ def _plot_label(pixmap, *, max_height=360):
 
 
 class _Approval(QFrame):
-    """Inline grant request. The turn waits until one of its buttons is pressed."""
+    """Inline grant request kept for compatibility; the dual-mode window uses cards."""
 
     decided = pyqtSignal(bool)
 
@@ -373,3 +607,37 @@ def _line(text):
     label.setAlignment(Qt.AlignCenter)
     label.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 12px;")
     return label
+
+
+class _MissingSkillStore:
+    """Stand-in when the Skill store module is unavailable: no Skills, writes refuse."""
+
+    def list(self):
+        return []
+
+    def get(self, skill_id):
+        return None
+
+    def damaged(self):
+        return []
+
+    def save(self, *args, **kwargs):
+        raise RuntimeError("Skill store unavailable")
+
+    def rename(self, *args, **kwargs):
+        raise RuntimeError("Skill store unavailable")
+
+    def delete(self, *args, **kwargs):
+        return False
+
+
+def open_skill_store(root=None):
+    """Return the user Skill store, or an empty stand-in while the module is absent."""
+    try:
+        from bandscope.agent.skills import SkillStore
+    except Exception:
+        return _MissingSkillStore()
+    try:
+        return SkillStore(root)
+    except Exception:
+        return _MissingSkillStore()

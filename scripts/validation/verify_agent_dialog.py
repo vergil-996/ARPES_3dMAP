@@ -1,3 +1,6 @@
+# 已下线（2026-12-15）：本脚本依赖旧 AgentDialog 内部结构（turn / _request / _card / _pending 等），
+# 这些入口已随双模式改造移除，直接运行会失败。对应验收由 scripts/validation/verify_agent_dual_mode.py 覆盖。
+# 保留仅供历史参考，不再维护。
 """Offscreen snapshots of the Agent window and its settings page. Synthetic data, no network."""
 import argparse
 import json

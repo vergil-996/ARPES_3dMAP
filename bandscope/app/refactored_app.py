@@ -298,9 +298,6 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
     def __init__(self):
         super().__init__()
         self.settings = QSettings("ARPES", "ARPES_3dMAP")
-        # The personal plugin library is read on demand; creating it touches no file.
-        from bandscope.agent.personal import PersonalLibrary
-        self._personal_library = PersonalLibrary()
         theme.initialize_theme(self.settings.value("ui/theme", "light", type=str))
         theme.apply_app_font()
         theme.apply_siui_palette()  # 必须先于任何 SiUI 控件创建
@@ -4753,6 +4750,28 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             self._agent_config = config
         return config
 
+    @property
+    def project_host(self):
+        """Agent 窗口与插件管理共用的插件工程宿主；扩展不可用时为 None。"""
+        if "_project_host" not in self.__dict__:
+            host = None
+            if self.__dict__.get("plugin_session") is not None:
+                try:
+                    from bandscope.app.agent_projects import ProjectHost
+
+                    host = ProjectHost(self)
+                except Exception:
+                    host = None
+            self._project_host = host
+        return self._project_host
+
+    def _continue_plugin_authoring(self, plugin_id):
+        """插件管理「继续修改」：打开 Agent 窗口，切到插件制作并绑定该作品。"""
+        self.open_agent()
+        dialog = self.__dict__.get("agent_dialog")
+        if dialog is not None and hasattr(dialog, "continue_authoring"):
+            dialog.continue_authoring(plugin_id)
+
     def open_agent(self):
         from bandscope.ui.agent_dialog import AgentDialog
 
@@ -4773,11 +4792,16 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
             if session is not None:
                 from bandscope.extensions.plugin_dialog import PluginManagerPanel
 
+                host = self.project_host
                 plugin_panel = PluginManagerPanel(
                     self,
                     session,
                     catalog_client_provider=self.update_controller.create_catalog_client,
+                    project_store=getattr(host, "store", None) if host is not None else None,
+                    trial_manager=getattr(host, "trials", None) if host is not None else None,
                 )
+                self._plugin_panel = plugin_panel
+                plugin_panel.continue_authoring_requested.connect(self._continue_plugin_authoring)
                 # 更新源改变后，面板要丢弃旧源的在途结果并按新源重新取目录。
                 self.update_controller.source_changed.connect(plugin_panel.on_source_changed)
             from bandscope.ui.agent_settings import AgentSettingsPanel
@@ -10401,6 +10425,19 @@ class My3DAnalyzer(TimeIntervalMixin, SourceWorkspaceMixin, BlenderRecipeMixin, 
         self.backend_manager.clear_caches()
         if hasattr(self, "volume_session"):
             self.volume_session.clear(render=False)
+        host = self.__dict__.get("_project_host")
+        if host is not None:
+            try:
+                host.shutdown()
+            except Exception:
+                pass
+        panel = self.__dict__.get("_plugin_panel")
+        if panel is not None:
+            try:
+                panel.end_trials()
+            except RuntimeError:
+                # 面板已随设置窗口销毁。
+                pass
         session = self.__dict__.get("plugin_session")
         if session is not None:
             # 让插件拿到 release()：卡片没卸下来、外部资源没关都会拖住进程退出。

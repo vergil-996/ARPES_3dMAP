@@ -9,6 +9,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 from bandscope.agent.credentials import Provider, ProviderStore
 from bandscope.agent.deepseek import DEFAULT_CONTEXT, MAX_CONTEXT, MIN_CONTEXT, Settings
 from bandscope.agent.sessions import SessionStore
+from bandscope.agent.skills import SkillStore
 from bandscope.agent.tools import Rejected
 
 MAX_STEPS = 500
@@ -30,11 +31,13 @@ class AgentConfig(QObject):
 
     changed = pyqtSignal()
 
-    def __init__(self, settings=None, store=None, sessions=None, parent=None):
+    def __init__(self, settings=None, store=None, sessions=None, parent=None, skill_store=None):
         super().__init__(parent)
         self._settings = settings
         self.store = store if store is not None else ProviderStore()
         self.sessions = sessions if sessions is not None else SessionStore()
+        self.skill_store = skill_store if skill_store is not None else SkillStore()
+        self.effort = "max"
         self.providers = []
         self.active_id = None
         self.unavailable = False

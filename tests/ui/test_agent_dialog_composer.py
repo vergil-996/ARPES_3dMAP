@@ -110,8 +110,11 @@ class ComposerTests(unittest.TestCase):
         self.assertLessEqual(abs(ring.geometry().center().y() - send.geometry().center().y()), 2)
         # 输入框里只有提问框和这一行控件，下面不再叠一行文字。
         self.assertEqual(ring.parentWidget().layout().count(), 2)
-        p.current.context_tokens = 420_000
-        p.current.tokens = 84
+        # 用量以控制器持有的会话为准；没有真实控制器时退回视图自己的会话。
+        session = getattr(p.controller, "session", None) or p.current
+        session.context_tokens = 420_000
+        session.tokens = 84
+        p._read_snapshot()
         p._sync_usage()
         self.assertEqual(p.usage.label, "42%")
         self.assertIn("上下文 420K / 1M", p.usage.toolTip())

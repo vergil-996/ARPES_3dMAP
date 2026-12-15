@@ -232,7 +232,10 @@ def widgets(session, args):
     if key.startswith("canvas."):
         c = _surfaces(w).get(key)
         if c is None:
-            raise Rejected("stale_target")
+            raise Rejected("stale_target", reason="control_missing", field="control_id",
+                           executed=False, requires_user=False,
+                           next_action="画布目标已变化：请重新调用 inspect_controls(section='canvas') "
+                                       "获取最新控件后再只重试该步骤。")
         _pointer(c, parse(args["value"]))
         return dict(ok=True, summary="已向画布发送手势", page_id=w.left_workspace.current_page_id)
     for token, c, info in _inventory(w):
@@ -246,7 +249,10 @@ def widgets(session, args):
             if (w.source_manager.active_id != args["source_id"]
                     or w.left_workspace.current_page_id != args["page_id"]
                     or not any(t == key and item is c and current == info for t, item, current in _inventory(w))):
-                raise Rejected("stale_target")
+                raise Rejected("stale_target", reason="control_changed", field="control_id",
+                               executed=False, requires_user=True,
+                               next_action="确认期间页面或控件已变化，已拒绝本次操作；"
+                                           "请重新核对当前页面与控件后再决定是否执行。")
         if isinstance(c, QAbstractButton) or info["area"] in ("menu", "command"):
             return dict(ok=True, summary=_defer_click(session, args, c, info), dispatched=True)
         _apply(c, info, args["value"])

@@ -18,8 +18,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from PyQt5.QtCore import QModelIndex, Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtCore import QModelIndex, Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtGui import QColor, QDesktopServices
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QGridLayout,
@@ -35,8 +35,6 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from bandscope.extensions.personal_panel import PersonalPanel
-from bandscope.extensions.sandbox_panel import SandboxPanel
 from bandscope.ui.file_dialogs import RememberingFileDialog as QFileDialog
 import bandscope.ui.theme as theme
 from bandscope.extensions.catalog import (
@@ -69,6 +67,8 @@ from bandscope.extensions.plugin_manager import (
     inspect_archive,
 )
 from bandscope.extensions.plugin_settings_dialog import PluginSettingsDialog
+from bandscope.extensions.projects import ProjectError, ProjectStore
+from bandscope.extensions.trial import TrialManager
 from bandscope.extensions.trust import (
     SOURCE_LOCAL,
     SOURCE_OFFICIAL,
@@ -81,13 +81,15 @@ PACKAGE_FILTER = f"BandScope 插件包 (*{PLUGIN_SUFFIX})"
 #: 列表里每列的含义与宽度；「状态」列随面板宽度伸缩，其余列固定宽度。
 COLUMNS = (
     ("名称", 200),
-    ("版本", 80),
-    ("状态", 300),
-    ("设置", 96),
+    ("版本", 72),
+    ("状态", 230),
+    ("设置", 78),
+    ("操作", 350),
 )
-#: 状态列与设置入口列的索引：设置入口在每一行末尾，状态列仍排在第三列。
+#: 状态列、设置入口列与操作列的索引；保持既有列序不变，只在末尾追加操作列。
 STATUS_COLUMN = 2
 SETTINGS_COLUMN = 3
+ACTIONS_COLUMN = 4
 
 #: 官方插件页的列。
 CATALOG_COLUMNS = (
@@ -166,14 +168,31 @@ def status_text(record) -> str:
 
 
 class PluginManagerPanel(QWidget):
-    """可嵌入设置窗口的插件管理面板。"""
+    """可嵌入设置窗口的插件管理面板：只保留「已安装」「官方插件」两页。"""
 
-    def __init__(self, window, session, *, catalog_client=None, catalog_client_provider=None):
+    #: 用户点击某个已安装条目上的「继续修改」时发出，携带插件 id。
+    continue_authoring_requested = pyqtSignal(str)
+
+    def __init__(
+        self,
+        window,
+        session,
+        *,
+        catalog_client=None,
+        catalog_client_provider=None,
+        project_store=None,
+        trial_manager=None,
+    ):
         # 宿主只用于提示；不是 QWidget 时（测试桩）退化成无父控件。
         super().__init__(window if isinstance(window, QWidget) else None)
         self._host_window = window
         self.session = session
         self.manager: PluginManager = session.manager
+        self._project_store = project_store
+        self._explicit_project_store = project_store is not None
+        self.trial_manager = trial_manager
+        self._owned_trial_manager = None
+        self.last_imported_project = None
         self.setStyleSheet(
             f"QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
             f"QTableWidget {{ color: {theme.TEXT_1}; background-color: {theme.BG_2};"
@@ -231,6 +250,19 @@ class PluginManagerPanel(QWidget):
         self.location_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.location_label)
 
+        top_actions = QHBoxLayout()
+        top_actions.setSpacing(8)
+        self.btn_open_projects = self._button(
+            "打开制作目录", "secondary", self.on_open_projects_directory
+        )
+        self.btn_import_folder = self._button(
+            "从文件夹导入", "secondary", self.on_import_folder
+        )
+        top_actions.addWidget(self.btn_open_projects)
+        top_actions.addWidget(self.btn_import_folder)
+        top_actions.addStretch(1)
+        layout.addLayout(top_actions)
+
         self.tabs = QTabWidget(self)
         self.tabs.setStyleSheet(
             f"QTabWidget::pane {{ border: none; background: transparent; }}"
@@ -243,11 +275,6 @@ class PluginManagerPanel(QWidget):
         )
         self.tabs.addTab(self._build_installed_tab(), "已安装")
         self._catalog_tab_index = self.tabs.addTab(self._build_catalog_tab(), "官方插件")
-        self.sandbox_tab = SandboxPanel(self)
-        self.tabs.addTab(self.sandbox_tab, "开发中")
-        # 个人插件是独立的修订库：不经过 PluginManager / PluginStore，也不参与启动加载。
-        self.personal_tab = PersonalPanel(self, window=self._host_window)
-        self.tabs.addTab(self.personal_tab, "个人插件")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -438,6 +465,277 @@ class PluginManagerPanel(QWidget):
             return (True, False, f"未加载：{record.load_error}")
         return (True, False, "重启加载完成后可用。")
 
+
+    # ------------------------------------------------------------------ 制作工程入口与来源
+    def _store(self) -> ProjectStore:
+        if self._project_store is None:
+            root = getattr(self.manager, "root", None)
+            self._project_store = ProjectStore(
+                extension_root=Path(root) if root else None
+            )
+        return self._project_store
+
+    def _associated_source(self, plugin_id, record):
+        try:
+            return self._store().local_source_for(str(plugin_id), record)
+        except Exception:
+            return None
+
+    def _source_marker(self, record) -> str:
+        source = dict(getattr(record, "source", {}) or {})
+        if source.get("kind") == SOURCE_OFFICIAL and source.get("verified"):
+            return "官方"
+        if self._associated_source(record.plugin_id, record) is not None:
+            return "Agent 制作"
+        return "本地导入"
+
+    def install_location(self, plugin_id):
+        record = self.manager.record(str(plugin_id))
+        root = Path(self.manager.root)
+        if record is not None and getattr(record, "path", ""):
+            candidate = root / record.path
+            if candidate.exists():
+                return candidate
+        candidate = root / "installed" / str(plugin_id)
+        if candidate.exists():
+            return candidate
+        return root if root.exists() else None
+
+    def open_install_location(self, plugin_id) -> bool:
+        target = self.install_location(plugin_id)
+        if target is None:
+            self._report("无法打开存放位置", "找不到该插件的已安装内容目录。")
+            return False
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        return True
+
+    def open_source_location(self, plugin_id) -> bool:
+        record = self.manager.record(str(plugin_id))
+        source = (
+            self._associated_source(plugin_id, record)
+            if record is not None
+            else None
+        )
+        if source is None or not Path(source).is_dir():
+            self._report("无法打开源码位置", "没有确认关联到本机制作源码。")
+            return False
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(source)))
+        return True
+
+    def continue_authoring(self, plugin_id) -> None:
+        self.continue_authoring_requested.emit(str(plugin_id))
+
+    def projects_directory(self):
+        return self._store().root
+
+    def open_projects_directory(self):
+        directory = self._store().root
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._report("无法打开制作目录", f"{type(exc).__name__}: {exc}")
+            return None
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+        return directory
+
+    def on_open_projects_directory(self):
+        return self.open_projects_directory()
+
+    def on_import_folder(self):
+        if self._closing:
+            return None
+        directory = QFileDialog.getExistingDirectory(self, "选择包含 plugin.json 的插件源码目录", "")
+        if not directory:
+            return None
+        return self.import_project_folder(directory)
+
+    def import_project_folder(self, directory):
+        """从文件夹导入工程到制作目录，并让用户选择试用、继续修改或关闭。"""
+        try:
+            info = self._store().import_folder(Path(directory))
+        except ProjectError as exc:
+            if exc.code == "conflict" and exc.kind == "exists":
+                plugin_id = exc.plugin_id or (
+                    exc.existing.plugin_id if exc.existing is not None else ""
+                )
+                if not self.confirm_continue_existing(exc.existing, plugin_id):
+                    return None
+                try:
+                    info = self._store().get(plugin_id)
+                except ProjectError as inner:
+                    self._report("导入未完成", str(inner))
+                    return None
+                return self._offer_imported_project(info)
+            self._report("导入失败", str(exc))
+            return None
+        except Exception as exc:
+            self._report("导入失败", f"{type(exc).__name__}: {exc}")
+            return None
+        return self._offer_imported_project(info)
+
+    def confirm_continue_existing(self, info, plugin_id="") -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("工程已存在")
+        box.setIcon(QMessageBox.Question)
+        label = getattr(info, "name", "") or plugin_id
+        box.setText(f"制作目录中已存在工程「{label}」{getattr(info, 'version', '')}".strip())
+        box.setInformativeText(
+            "不会覆盖已有源码，也不会改动插件 ID。是否继续打开已有作品？"
+        )
+        accept = box.addButton("继续已有作品", QMessageBox.AcceptRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec_()
+        return box.clickedButton() is accept
+
+    def _offer_imported_project(self, info):
+        self.last_imported_project = info
+        choice = self.offer_imported_project(info)
+        if choice == "trial":
+            self.trial_project(str(info.plugin_id))
+        elif choice == "continue":
+            self.continue_authoring(str(info.plugin_id))
+        return info
+
+    def offer_imported_project(self, info) -> str:
+        box = QMessageBox(self)
+        box.setWindowTitle("导入插件工程")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"「{info.name}」{info.version} 已保存到插件制作目录。")
+        box.setInformativeText(
+            f"插件 ID：{info.plugin_id}\n制作目录：{info.path}\n\n"
+            "可以立即在本窗口试用（仅本次有效、不会安装），"
+            "或转到插件制作继续对话修改。"
+        )
+        trial = box.addButton("试用", QMessageBox.AcceptRole)
+        continue_button = box.addButton("继续修改", QMessageBox.ActionRole)
+        close = box.addButton("关闭", QMessageBox.RejectRole)
+        box.setDefaultButton(continue_button)
+        box.setEscapeButton(close)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is trial:
+            return "trial"
+        if clicked is continue_button:
+            return "continue"
+        return "close"
+
+    def _trial_manager(self):
+        if self.trial_manager is not None:
+            return self.trial_manager
+        session = self.session
+        if not callable(getattr(session, "replace_instance", None)):
+            return None
+        if getattr(session, "manager", None) is None:
+            return None
+        if self._owned_trial_manager is None:
+            self._owned_trial_manager = TrialManager(session, self._store())
+        return self._owned_trial_manager
+
+    def trial_project(self, plugin_id):
+        manager = self._trial_manager()
+        if manager is None:
+            self._report("无法试用", "当前面板没有可用的插件会话，不能热加载。")
+            return None
+        result = manager.load(str(plugin_id), confirm=self.confirm_project_trial)
+        if result.state == "loaded":
+            self._report(
+                "已热加载",
+                result.message
+                + "\n关闭主窗口后失效；需要长期使用请安装或导出插件。",
+                warning=False,
+            )
+        elif result.state == "rejected":
+            if "未确认" in result.message or "确认过程" in result.message:
+                return result
+            self._report("试用未加载", result.message)
+        else:
+            self._report("试用未加载", result.message)
+        return result
+
+    def confirm_project_trial(self, revision) -> bool:
+        info = revision.manifest
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("确认运行可信源码")
+        dialog.setIcon(QMessageBox.Warning)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(f"在本窗口试用「{info.name}」{info.version}（{info.plugin_id}）？")
+        dialog.setInformativeText(
+            f"{revision.directory}\n修订 {revision.digest[:16]}\n\n"
+            "这会在 BandScope 进程内直接运行 Python 代码，可访问你的文件和网络。"
+            "试用仅在本窗口有效，不会写入安装登记表；请先审阅本次源码。"
+        )
+        dialog.setDetailedText(
+            f"SHA-256\n{revision.digest}\n\n声明能力\n" + "\n".join(info.capabilities)
+        )
+        allow = dialog.addButton("信任并运行", QMessageBox.AcceptRole)
+        cancel = dialog.addButton("取消", QMessageBox.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        try:
+            dialog.exec_()
+            return dialog.clickedButton() is allow
+        finally:
+            dialog.deleteLater()
+
+    def _action_button(self, plugin_id, action):
+        row = self._row_for_plugin(str(plugin_id))
+        if row < 0:
+            return None
+        widget = self.table.cellWidget(row, ACTIONS_COLUMN)
+        if widget is None:
+            return None
+        for button in widget.findChildren(QPushButton):
+            if button.property("action") == action:
+                return button
+        return None
+
+    def _clear_action_widgets(self):
+        for row in range(self.table.rowCount()):
+            if self.table.cellWidget(row, ACTIONS_COLUMN) is not None:
+                self.table.setCellWidget(row, ACTIONS_COLUMN, None)
+
+    def _install_action_buttons(self, row, record):
+        plugin_id = str(record.plugin_id)
+        container = QWidget(self.table)
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(4)
+        open_button = self._button(
+            "打开存放位置",
+            "secondary",
+            lambda _checked=False, pid=plugin_id: self.open_install_location(pid),
+        )
+        open_button.setProperty("pluginId", plugin_id)
+        open_button.setProperty("action", "open_location")
+        target = self.install_location(plugin_id)
+        open_button.setEnabled(target is not None)
+        if target is not None:
+            open_button.setToolTip(str(target))
+        layout.addWidget(open_button)
+        source_path = self._associated_source(plugin_id, record)
+        if source_path is not None:
+            source_button = self._button(
+                "打开源码位置",
+                "secondary",
+                lambda _checked=False, pid=plugin_id: self.open_source_location(pid),
+            )
+            source_button.setProperty("pluginId", plugin_id)
+            source_button.setProperty("action", "open_source")
+            source_button.setToolTip(str(source_path))
+            layout.addWidget(source_button)
+            continue_button = self._button(
+                "继续修改",
+                "secondary",
+                lambda _checked=False, pid=plugin_id: self.continue_authoring(pid),
+            )
+            continue_button.setProperty("pluginId", plugin_id)
+            continue_button.setProperty("action", "continue_authoring")
+            layout.addWidget(continue_button)
+        layout.addStretch(1)
+        self.table.setCellWidget(row, ACTIONS_COLUMN, container)
+
     def _clear_settings_buttons(self):
         """摘掉旧的行内设置按钮，交给 Qt 释放，避免刷新后残留上一轮的控件。"""
         for row in range(self.table.rowCount()):
@@ -534,14 +832,14 @@ class PluginManagerPanel(QWidget):
     def refresh(self, *, select=None):
         previous = self._selected_plugin_id()
         records = [r for r in self.manager.plugins() if getattr(r, "origin", "installed") == "installed"]
-        self.sandbox_tab.refresh()
-        self.personal_tab.refresh()
         self.table.blockSignals(True)
         self._clear_settings_buttons()
+        self._clear_action_widgets()
         self.table.setRowCount(len(records))
         for row, record in enumerate(records):
+            base_name = record.manifest.name if record.manifest else (record.plugin_id)
             name_item = QTableWidgetItem(
-                record.manifest.name if record.manifest else (record.plugin_id)
+                f"{base_name}（{self._source_marker(record)}）"
             )
             # 名称项保存插件 id：刷新重排后按 id 恢复选择，操作也按 id 定位，
             # 不依赖易变的行号。
@@ -558,6 +856,7 @@ class PluginManagerPanel(QWidget):
                 status.setForeground(QColor(theme.WARNING))
             self.table.setItem(row, 2, status)
             self._install_settings_button(row, record)
+            self._install_action_buttons(row, record)
         target = select if select is not None else previous
         if target is not None:
             for row, record in enumerate(records):
@@ -701,7 +1000,7 @@ class PluginManagerPanel(QWidget):
 
         existing = self.manager.record(manifest.plugin_id)
         if getattr(existing, "origin", "") == "sandbox":
-            self._report("插件 ID 冲突", "请先在「开发中」卸载同 ID 的开发插件。")
+            self._report("插件 ID 冲突", "请先结束同 ID 插件的本地试用，再安装正式插件包。")
             return
         if existing is not None and existing.pending_removal:
             if not self._confirm_cancel_uninstall(manifest):
@@ -910,13 +1209,9 @@ class PluginManagerPanel(QWidget):
         self._render_catalog()
 
     def _on_tab_changed(self, index):
-        """打开官方页时后台取一次目录；开发中与个人插件页不显示安装操作。"""
-        page = self.tabs.widget(index)
-        own_actions = page is not self.sandbox_tab and page is not self.personal_tab
-        self.installed_buttons.setVisible(own_actions)
-        self.location_label.setVisible(own_actions)
-        if page is self.personal_tab:
-            self.personal_tab.refresh()
+        """打开官方页时后台取一次目录；两页都显示安装位置与已安装操作栏。"""
+        self.installed_buttons.setVisible(True)
+        self.location_label.setVisible(True)
         if index != self._catalog_tab_index or self._catalog_requested:
             return
         self._catalog_requested = True
@@ -1114,7 +1409,7 @@ class PluginManagerPanel(QWidget):
         if entry is None or not match.can_install:
             return
         if getattr(self.manager.record(plugin_id), "origin", "") == "sandbox":
-            self._report("插件 ID 冲突", "请先在「开发中」卸载同 ID 的开发插件。")
+            self._report("插件 ID 冲突", "请先结束同 ID 插件的本地试用，再安装正式插件。")
             return
         if not self._confirm_catalog_install(entry, record):
             return
@@ -1276,6 +1571,13 @@ class PluginManagerPanel(QWidget):
             return thread.isRunning()
         return False
 
+    def end_trials(self) -> None:
+        """主窗口关闭时结束本面板自己发起的临时试用；不删除源码，不动已安装副本。"""
+        manager = self._owned_trial_manager
+        self._owned_trial_manager = None
+        if manager is not None:
+            manager.shutdown()
+
     def shutdown(self, wait_ms: int = 2000) -> None:
         """释放短期资源；可重复调用，面板再次显示后可继续使用。
 
@@ -1299,7 +1601,6 @@ class PluginManagerPanel(QWidget):
             shutil.rmtree(download_dir, ignore_errors=True)
         self._catalog_requested = False
         self._close_settings_dialogs()
-        self.personal_tab.shutdown()
         self.btn_catalog_refresh.setEnabled(True)
 
     # ------------------------------------------------------------------ 事件

@@ -333,7 +333,9 @@ class AgentScience(unittest.TestCase):
             self.item.coords["delay"], 1, 1, locked=True, axis_key="delay").as_dict()
         changed = self.session.call("preview", ref)
         self.assertEqual(changed["reason"], "scan_changed")
-        self.assertTrue(changed["requires_user"])
+        self.assertFalse(changed["requires_user"])
+        self.assertIn("describe_page", changed["next_action"])
+        self.assertIn("只重试该步骤", changed["next_action"])
         boxes = self.window.selection_controller.page_selections
         page = self.target["page_id"]
         box = CropSelection("3d", ("X", "Y", "E"), (-.1, .1, -.2, .2, -1., 1.))
@@ -344,7 +346,8 @@ class AgentScience(unittest.TestCase):
         result = self.session.call("run_selection_edc", dict(
             self.target, revision=before["revision"], request_id="new", register=True, selection_ids=["1"]))
         self.assertEqual(result["reason"], "selections_changed")
-        self.assertTrue(result["requires_user"])
+        self.assertFalse(result["requires_user"])
+        self.assertIn("describe_page", result["next_action"])
 
     def test_changing_grant_while_confirming_cancels_publication(self):
         ref = self.temp(**self.scan)

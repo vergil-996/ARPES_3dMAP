@@ -14,12 +14,14 @@ from pathlib import Path
 
 import numpy as np
 
+from bandscope.agent import policy
 from bandscope.agent.grants import REAL, SEND, checked, default_scopes, missing_scopes
 from bandscope.agent.recovery import fingerprint, operation_key
 from bandscope.agent.runs import RunLog, StepRecord, status_of
 from bandscope.agent.tasks import TaskRegistry
 from bandscope.agent.tools import (
     TOOLS, TARGET, LIBRARY_TOOLS, Rejected, catalog_digest, failure, invalid, is_write, required_scopes,
+    toolset,
 )
 from bandscope.app.agent_memory import TaskMemory, remember, stale
 from bandscope.app.agent_workspace import create_result, manage_view
@@ -45,7 +47,19 @@ from bandscope.core.result_1d import CURVE_1D_PAGE_KINDS
 from bandscope.processing.edc_operation import AXIS_PAGE_KINDS, EdcOperationError
 
 
-MODES = ("ask", "auto", "always")
+MODES = policy.LEVELS
+
+#: Tool families whose executors live in registered host handlers.
+HANDLER_TOOLS = frozenset({
+    "query_plugin_api", "list_projects", "find_project", "read_project_file",
+    "write_project_file", "delete_project_file", "diff_project", "check_project",
+    "test_project", "load_project", "reload_project",
+    "list_plugin_actions", "describe_plugin_action", "run_plugin_action",
+    "run_oneshot_code",
+})
+
+#: Workspace writes whose page is locked during a confirmation.
+_LOCKED_WRITES = frozenset({"manage_view", "create_result", "operate_control"})
 
 
 def _digest(value):
@@ -54,6 +68,23 @@ def _digest(value):
             return hashlib.sha256(obj.tobytes()).hexdigest()
         return repr(obj)
     return hashlib.sha256(json.dumps(value, default=convert, sort_keys=True).encode()).hexdigest()[:24]
+
+
+_STALE_DEFAULT_ACTION = ("目标或输入版本已变化：请先用 describe_page 或 inspect_controls 重新读取当前页面与控件，"
+                         "核对变化后只重试该步骤，不要沿用旧 revision 或旧目标。")
+
+
+def _rejected_receipt(exc):
+    """Render a raised Rejected receipt; every stale_target receipt stays consistent."""
+    if exc.code != "stale_target":
+        return exc.receipt()
+    details = dict(exc.details)
+    details.setdefault("reason", "target_changed")
+    details.setdefault("field", "revision")
+    details.setdefault("executed", False)
+    details.setdefault("requires_user", False)
+    details.setdefault("next_action", _STALE_DEFAULT_ACTION)
+    return failure("stale_target", **details)
 
 
 def _axis(core, key):
@@ -142,7 +173,7 @@ class AgentSession:
 
     def __init__(self, window, sources, directory=None, *, mode="auto", confirm=None, approve_image=None,
                  memory=None, show_preview=None, goal="", scopes=None, extra_scopes=()):
-        if mode not in MODES:
+        if mode not in policy.LEVELS:
             raise ValueError("Unknown permission level")
         self.window = window
         self.confirm = confirm
@@ -162,7 +193,17 @@ class AgentSession:
         self._fixed_scopes = None if scopes is None else checked(scopes)
         self._extra_scopes = checked(extra_scopes)
         self._depth = 0
-        self.flow_runs = {}
+        self._confirm_guard = False
+        self.policy = mode
+        self.mode = mode
+        self.work_mode = "analysis"
+        self.builtin = None
+        self.oneshot = False
+        self.plugin_actions = ()
+        self.chat_only = False
+        self.interaction_tools = True
+        self.handlers = {}
+        self.policy_log = []
         self.runs = RunLog("run-" + secrets.token_hex(8), goal=goal, catalog=catalog_digest())
         self.tasks = TaskRegistry()
         self.update(sources, directory, mode)
@@ -175,8 +216,91 @@ class AgentSession:
         self._reset()
         self.sources = frozenset(sources)
         self.directory = Path(directory).resolve(strict=True) if directory else None
+        self.policy = mode
         self.mode = mode
         self._note_grant()
+
+    def set_policy(self, level):
+        """Change only the confirmation policy; receipts, results, history and queues stay intact."""
+        if level not in policy.LEVELS:
+            raise ValueError("Unknown permission level")
+        before = self.policy
+        if level == before:
+            return None
+        self.policy = level
+        self.mode = level
+        record = {"kind": "level", "time": time.time(), "before": before, "after": level,
+                  "epoch": self._epoch, "affected": [], "outcome": "changed"}
+        self.policy_log.append(record)
+        if len(self.policy_log) > 512:
+            del self.policy_log[:-512]
+        return record
+
+    def set_handlers(self, mapping):
+        """Register host executors for authoring, plugin-action and one-off tools."""
+        if mapping is None:
+            self.handlers = {}
+            return
+        if not isinstance(mapping, dict):
+            raise TypeError("handlers must be a mapping")
+        self.handlers = {name: handler for name, handler in mapping.items()
+                         if isinstance(name, str) and name and callable(handler)}
+
+    def set_context(self, work_mode="analysis", builtin=None, oneshot=False, plugin_actions=(),
+                    chat_only=False):
+        """Set the tool vocabulary context; toolset() stays the single source of truth."""
+        if work_mode not in ("analysis", "authoring"):
+            raise ValueError("Unknown work mode")
+        if builtin not in (None, "plan", "goal"):
+            raise ValueError("Unknown built-in Skill")
+        self.work_mode = work_mode
+        self.builtin = builtin
+        self.oneshot = bool(oneshot)
+        if isinstance(plugin_actions, dict):
+            values = list(plugin_actions.keys())
+        else:
+            values = list(plugin_actions or ())
+        self.plugin_actions = tuple(sorted({str(value) for value in values
+                                            if isinstance(value, str) and value}))
+        self.chat_only = bool(chat_only)
+        return self
+
+    def lock_to_analysis(self):
+        """Narrow a paired MCP session to analysis tools and loaded-plugin actions only."""
+        self.work_mode = "analysis"
+        self.builtin = None
+        self.oneshot = False
+        self.interaction_tools = False
+        return self
+
+    def op_class(self, name, args):
+        return policy.classify(name, args if isinstance(args, dict) else {})
+
+    def decision(self, name, args):
+        """(decision, op_class) for one concrete call under the current level."""
+        op_class = self.op_class(name, args)
+        return policy.decide(self.policy, op_class), op_class
+
+    def confirmation_needed(self, name, args):
+        """True when the host must ask the user before running this call."""
+        if not isinstance(name, str):
+            return False
+        decision, _cls = self.decision(name, args)
+        if decision != "ask":
+            return False
+        # Lookup is read-only and self-checks inside the widget layer only for toolbar commands.
+        if name == "operate_control" and self.policy == "auto":
+            return False
+        return True
+
+    def _log_decision(self, name, op_class, decision, approved=None, detail=""):
+        entry = {"kind": "decision", "time": time.time(), "tool": str(name or "")[:64],
+                 "op_class": str(op_class or "")[:32], "decision": decision, "level": self.policy,
+                 "approved": approved, "detail": str(detail or "")[:200]}
+        self.policy_log.append(entry)
+        if len(self.policy_log) > 512:
+            del self.policy_log[:-512]
+        return entry
 
     def _reset(self):
         """Invalidate what the previous grant produced, including its running tasks."""
@@ -190,17 +314,14 @@ class AgentSession:
         self._image_bytes = 0
         self._plots.clear()
         self._outgoing.clear()
-        self.flow_runs.clear()
         self.tasks.cancel_all()
-        # A grant is one making task: its synthetic test budget starts over with it.
-        self.synthetic_tests = 0
         self.task_results = {}
 
     def _note_grant(self):
         granted = default_scopes(self.sources, self.directory, self.approve_image) | self._extra_scopes
         self.scopes = self._fixed_scopes if self._fixed_scopes is not None else granted
         self.runs.grant(self._epoch, sources=sorted(self.sources), has_directory=self.directory is not None,
-                        mode=self.mode, scopes=self.scopes)
+                        mode=self.policy, scopes=self.scopes)
 
     def set_scopes(self, scopes):
         """Change the granted authorizations. Each one is checked on its own from now on."""
@@ -226,10 +347,22 @@ class AgentSession:
             self.runs.end("turn_ended" if end_turn else "revoked")
 
     def available(self):
-        tools = {k: v for k, v in TOOLS.items()
-                 if self.active and not missing_scopes(self.scopes, v.scopes)
-                 and (self.directory or k not in ("export_1d", "export_map"))
-                 and (self.approve_image or k != "observe_plot")}
+        """Offered tools for this session context, filtered by the current grant."""
+        if not self.active:
+            return {}
+        offered = toolset(self.work_mode, self.builtin, oneshot=self.oneshot,
+                           plugin_actions=self.plugin_actions, chat_only=self.chat_only)
+        tools = {}
+        for k, v in offered.items():
+            if not self.interaction_tools and v.interaction:
+                continue
+            if missing_scopes(self.scopes, v.scopes):
+                continue
+            if k in ("export_1d", "export_map") and not self.directory:
+                continue
+            if k == "observe_plot" and not self.approve_image:
+                continue
+            tools[k] = v
         if self.local and "observe_plot" in tools:
             tool = tools["observe_plot"]
             tools["observe_plot"] = replace(tool, required=tuple(TARGET), description=tool.description +
@@ -303,6 +436,9 @@ class AgentSession:
             if name not in tools:
                 return failure("not_authorized")
             tools[name].validate(args)
+            if tools[name].interaction:
+                # Interaction tools are handled by the task controller; a bare session never runs them.
+                return failure("not_executed", reason="interaction", executed=False)
             missing = missing_scopes(self.scopes, required_scopes(name, args))
             if missing:
                 if missing == (SEND,):
@@ -311,7 +447,8 @@ class AgentSession:
             if "source_id" in args and args["source_id"] not in self.sources:
                 return failure("not_authorized")
             if "revision" in args and not re.fullmatch(r"[0-9a-f]{24}", args["revision"]):
-                raise stale("invalid_revision", "先调用 describe_page，下一批使用真实 revision，禁止占位符。",
+                raise stale("invalid_revision",
+                            "先调用 describe_page 获取真实 revision，下一批只重试该步骤，禁止占位符。",
                             decision=False)
             key = args.get("request_id")
             if key in self.history:
@@ -320,7 +457,7 @@ class AgentSession:
             if len(self.history) >= 512:
                 return failure("session_limit")
             write = is_write(name, args)
-            if write and self.memory.uncertain:
+            if write and name not in self.handlers and self.memory.uncertain:
                 return failure("write_unknown", executed=False)
             step = operation_key(name, args) if write else None
             if name == "commit_result" and args["result_id"] in self.results:
@@ -332,37 +469,61 @@ class AgentSession:
             destination = None
             if name in ("export_1d", "export_map"):
                 destination = self._destination(args)
-            # Images and scientific submissions need the rendered plot or measured values
-            # on the approval card. Ask once, when those are available.
+            # Confirmation follows the unified policy; images and commit_result confirm
+            # through their own card-ready points so the rendered plot or measured values are shown.
+            op_class = policy.classify(name, args)
+            decision = policy.decide(self.policy, op_class)
+            if decision == "click":
+                self._log_decision(name, op_class, "click")
+                return failure("user_action_required", executed=False,
+                               next_action="该操作只能由用户在界面上点击完成。")
             sends_image = name == "observe_plot" or (name == "preview" and args.get("image"))
-            if (self.mode == "ask" and not sends_image and name != "commit_result") or (
-                    self.mode == "auto" and (name in ("export_1d", "export_map")
-                                              or args.get("action") == "delete_page")):
+            central_ask = (decision == "ask" and not sends_image and name != "commit_result"
+                           and not (name == "operate_control" and self.policy == "auto"))
+            confirmed = False
+            if central_ask:
                 locked = None
-                if write and "revision" not in args:
+                if write and "revision" not in args and name in _LOCKED_WRITES:
                     locked = self._execute("describe_page", args)
                 if not self.confirm or not self.confirm(name, args):
+                    self._log_decision(name, op_class, "ask", False)
                     return failure("declined")
+                self._log_decision(name, op_class, "ask", True)
+                confirmed = True
                 if locked:
                     self.recheck(locked)
+            elif decision == "auto":
+                self._log_decision(name, op_class, "auto", True)
             self._check()
-            if write and "source_id" in args:
-                source = self.window.source_manager.get(args["source_id"])
-                if source is None:
-                    return failure("source_not_found", executed=False)
-                original_pages = set(source.page_ids)
-                writing = True
-            trace["executed"] = True
-            result = self._execute(name, args)
-            self._check()
-            if key and result["ok"]:
-                self.history[key] = (_digest([name, args]), result)
-                if write and "page_id" in args and name not in LIBRARY_TOOLS and (
-                        self.local or name == "commit_result"):
-                    self.memory.completed(step, name, args, result, destination)
-            return result
+            previous_guard = self._confirm_guard
+            self._confirm_guard = confirmed
+            try:
+                if name in self.handlers:
+                    trace["executed"] = True
+                    result = self._call_handler(name, args)
+                    self._check()
+                    if key and result["ok"]:
+                        self.history[key] = (_digest([name, args]), result)
+                    return result
+                if write and "source_id" in args:
+                    source = self.window.source_manager.get(args["source_id"])
+                    if source is None:
+                        return failure("source_not_found", executed=False)
+                    original_pages = set(source.page_ids)
+                    writing = True
+                trace["executed"] = True
+                result = self._execute(name, args)
+                self._check()
+                if key and result["ok"]:
+                    self.history[key] = (_digest([name, args]), result)
+                    if write and "page_id" in args and name not in LIBRARY_TOOLS and (
+                            self.local or name == "commit_result"):
+                        self.memory.completed(step, name, args, result, destination)
+                return result
+            finally:
+                self._confirm_guard = previous_guard
         except Rejected as exc:
-            return exc.receipt()
+            return _rejected_receipt(exc)
         except EdcOperationError as exc:
             return failure(exc.code)
         except FileExistsError:
@@ -382,9 +543,18 @@ class AgentSession:
             if outer:
                 self.busy = False
 
-    def library(self):
-        """The window's personal plugin library, or None when the host has none."""
-        return self.window.__dict__.get("_personal_library")
+    def _call_handler(self, name, args):
+        try:
+            result = self.handlers[name](args)
+        except Rejected as exc:
+            return _rejected_receipt(exc)
+        except Exception:
+            return failure("operation_failed", executed=None if is_write(name, args) else False)
+        if not isinstance(result, dict):
+            return failure("operation_failed")
+        if "ok" not in result:
+            result = dict(result, ok=not result.get("error_code"))
+        return result
 
     def _workspace(self):
         manager = self.window.source_manager
@@ -456,8 +626,9 @@ class AgentSession:
 
     def _execute(self, name, args):
         if name in LIBRARY_TOOLS:
-            from bandscope.app.agent_flows import library_call
-            return library_call(self, name, args)
+            return failure("not_authorized", executed=False)
+        if name in HANDLER_TOOLS:
+            return failure("not_executed", reason="handler_unavailable", executed=False)
         if name == "task_status":
             self.tasks.reap()
             status = self.tasks.query(args["task_id"])
@@ -475,7 +646,15 @@ class AgentSession:
             return manage_view(self.window, target, args)
         if name in ("create_result", "inspect_controls", "operate_control"):
             if not target.is_current_page or not self.window.left_workspace.view_for_page(pid):
-                raise stale("focus_changed", "目标页已失焦，请核对原页，不能改用焦点页。", field="page_id")
+                if self._confirm_guard:
+                    raise stale("focus_changed",
+                                "确认期间目标页已失焦，已拒绝该操作；请重新核对原页后再决定是否执行。",
+                                decision=True, field="page_id")
+                raise stale("focus_changed",
+                            "目标页已失焦：请先用 manage_view 的 activate 重新激活原页面"
+                            "（source_id 与 page_id 保持不变），不要改用当前焦点页，再只重试该步骤；"
+                            "如当前工具没有 manage_view，请如实说明并请用户切回原页。",
+                            decision=False, field="page_id")
             if name == "create_result":
                 return create_result(self, target, args["action"], args.get("axis", "E"))
             from bandscope.app.agent_controls import controls
@@ -485,7 +664,8 @@ class AgentSession:
         page = self._describe(target, entries)
         if name == "describe_page":
             return page
-        self.memory.check_revision(args.get("revision", page["revision"]), page["revision"])
+        self.memory.check_revision(args.get("revision", page["revision"]), page["revision"],
+                                   pending_confirmation=bool(self._confirm_guard))
         if name not in page["actions"]:
             raise Rejected("unsupported_page_kind")
         if name == "observe_plot":
@@ -521,7 +701,9 @@ class AgentSession:
                 reference = self.memory.plots.get(fingerprint(args["image_id"]))
                 redrawn = bool(reference)
             if not reference or reference[0] != page["revision"]:
-                raise stale("image_expired", "图片引用已过期，重新核对原页并按原层号取图，不沿用旧点。",
+                raise stale("image_expired",
+                            "图片引用已过期：请重新调用 describe_page 核对原页，并按原层号重新取图，"
+                            "只重试该步骤，不沿用旧点。",
                             decision=False, field="image_id")
             _, panels, origin = reference
             if origin is not None:
@@ -565,7 +747,9 @@ class AgentSession:
             if not reference and self.local:
                 reference = self.memory.plots.get(fingerprint(args["image_id"]))
             if not reference or reference[0] != page["revision"]:
-                raise stale("image_expired", "图片引用已过期，重新核对原页后取整图。",
+                raise stale("image_expired",
+                            "图片引用已过期：请重新调用 describe_page 核对原页后重新取整图，"
+                            "并只重试该步骤。",
                             decision=False, field="image_id")
         spec = target.spec
         params = dict(getattr(spec, "params", None) or {})
@@ -592,11 +776,11 @@ class AgentSession:
         if page["source_id"] not in self.sources:
             raise Rejected("revoked")
         current = self._execute("describe_page", {key: page[key] for key in ("source_id", "page_id")})
-        self.memory.check_revision(page["revision"], current["revision"])
+        self.memory.check_revision(page["revision"], current["revision"], pending_confirmation=True)
 
     @property
     def needs_image_confirmation(self):
-        return self.mode != "always"
+        return policy.decide(self.policy, policy.SENSITIVE) != "auto"
 
     def approve_plot(self, page, png, panels, metadata, redrawn=False, *, origin=None, tool="observe_plot"):
         # A supported recipient and an open image channel are required even in always mode.

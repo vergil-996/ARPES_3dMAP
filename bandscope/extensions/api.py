@@ -22,6 +22,11 @@
 from __future__ import annotations
 
 import abc
+import concurrent.futures
+import copy
+import hashlib
+import json
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
@@ -557,6 +562,22 @@ class Plugin(abc.ABC):
         self, source: "VolumeIntroSource", *, completed: bool
     ) -> None:
         """本端迁移结束时调用一次；``completed`` 为假表示被取消、打断或出错。"""
+
+    # -- API 6：可调用动作与数值任务（默认不声明动作） ---------------------
+    def numeric_actions(self) -> Sequence["PluginAction"]:
+        """插件公开的数值动作声明；宿主校验后用于列表、描述与分派。"""
+        return ()
+
+    def compute_numeric_action(self, action_id, inputs, params, cancel, progress):
+        """执行一个已声明动作的纯数值计算入口。
+
+        ``action_id`` 是插件自己声明的局部动作 ID（不含 ``plugin:`` 前缀）；
+        ``inputs`` 是按声明顺序给出的 :class:`NumericInput` 元组；``params`` 是
+        宿主按声明校验并补齐默认值后的纯数据字典；``cancel`` 是 :class:`CancelToken`；
+        ``progress`` 是 ``progress(fraction, message="")`` 可调用对象。返回值必须
+        与动作声明的 ``output`` 一致。
+        """
+        raise NotImplementedError("该插件没有实现 compute_numeric_action。")
 
 
 @dataclass
@@ -1506,3 +1527,1818 @@ class PluginHostV5(PluginHostV4):
     """
 
     api_version = 5
+
+
+# ---------------------------------------------------------------------------
+# 可调用动作与数值任务（API 6）
+# ---------------------------------------------------------------------------
+
+API_VERSION_V6 = 6
+
+#: 完整动作 id 的格式：plugin:<plugin_id>:<action_id>。
+_ACTION_PLUGIN_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,47}")
+_ACTION_LOCAL_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
+_ACTION_ID_RE = re.compile(
+    r"plugin:(?P<plugin_id>[a-z][a-z0-9_-]{1,47}):(?P<action_id>[a-z][a-z0-9_]{0,47})"
+)
+_PARAMETER_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
+
+ACTION_KIND_CURVE = "curve"
+ACTION_KIND_CURVES = "curves"
+ACTION_KIND_MAP2D = "map2d"
+ACTION_KIND_VOLUME3D = "volume3d"
+ACTION_KIND_VOLUME4D = "volume4d"
+ACTION_KINDS = (
+    ACTION_KIND_CURVE,
+    ACTION_KIND_CURVES,
+    ACTION_KIND_MAP2D,
+    ACTION_KIND_VOLUME3D,
+    ACTION_KIND_VOLUME4D,
+)
+PAGE_ACTION_KINDS = (ACTION_KIND_CURVE, ACTION_KIND_CURVES, ACTION_KIND_MAP2D)
+VOLUME_ACTION_KINDS = (ACTION_KIND_VOLUME3D, ACTION_KIND_VOLUME4D)
+
+SIDE_EFFECT_READ_ONLY = "read_only"
+SIDE_EFFECT_CREATES_PAGE = "creates_page"
+SIDE_EFFECT_WRITES_FILE = "writes_file"
+ACTION_SIDE_EFFECTS = (
+    SIDE_EFFECT_READ_ONLY,
+    SIDE_EFFECT_CREATES_PAGE,
+    SIDE_EFFECT_WRITES_FILE,
+)
+
+PARAMETER_TYPE_NUMBER = "number"
+PARAMETER_TYPE_INTEGER = "integer"
+PARAMETER_TYPE_BOOLEAN = "boolean"
+PARAMETER_TYPE_STRING = "string"
+PARAMETER_TYPE_CHOICE = "choice"
+ACTION_PARAMETER_TYPES = (
+    PARAMETER_TYPE_NUMBER,
+    PARAMETER_TYPE_INTEGER,
+    PARAMETER_TYPE_BOOLEAN,
+    PARAMETER_TYPE_STRING,
+    PARAMETER_TYPE_CHOICE,
+)
+
+VOLUME_ROLES_3D = ("X", "Y", "E")
+VOLUME_ROLES_4D = ("X", "Y", "E", "T")
+
+DEFAULT_NUMERIC_TASK_TIMEOUT = 60.0
+MAX_NUMERIC_TASKS = 8
+MAX_NUMERIC_INPUT_BYTES = 512 * 1024 * 1024
+MAX_NUMERIC_OUTPUT_BYTES = 512 * 1024 * 1024
+MAX_NUMERIC_POINTS = 200_000
+MAX_NUMERIC_CURVES = 12
+MAX_NUMERIC_MAP_CELLS = 4_000_000
+PREVIEW_VALUES = 8
+
+ERROR_INVALID_ACTION_ID = "invalid_action_id"
+ERROR_UNKNOWN_PLUGIN = "unknown_plugin"
+ERROR_UNKNOWN_ACTION = "unknown_action"
+ERROR_PLUGIN_NOT_LOADED = "plugin_not_loaded"
+ERROR_UNDECLARED_CAPABILITY = "undeclared_capability"
+ERROR_INVALID_DECLARATION = "invalid_declaration"
+ERROR_WRONG_INPUT_KIND = "wrong_input_kind"
+ERROR_INVALID_PARAMS = "invalid_params"
+ERROR_INVALID_BINDING = "invalid_binding"
+ERROR_STALE_INSTANCE = "stale_instance"
+ERROR_INPUT_UNAVAILABLE = "input_unavailable"
+ERROR_TASK_BUSY = "task_busy"
+ERROR_CANCELLED = "cancelled"
+ERROR_TIMEOUT = "timeout"
+ERROR_RESOURCE_LIMIT = "resource_limit"
+ERROR_PLUGIN_ERROR = "plugin_error"
+ERROR_OUTPUT_WRONG_KIND = "output_wrong_kind"
+ERROR_OUTPUT_WRONG_SHAPE = "output_wrong_shape"
+ERROR_OUTPUT_NON_MONOTONIC = "output_non_monotonic_coordinates"
+ERROR_OUTPUT_NON_FINITE_COORDS = "output_non_finite_coordinates"
+ERROR_OUTPUT_NON_FINITE_VALUES = "output_non_finite_values"
+ERROR_OUTPUT_INVALID_AXES = "output_invalid_axes"
+ERROR_OUTPUT_INVALID_UNIT = "output_invalid_unit"
+ERROR_OUTPUT_INVALID_LABEL = "output_invalid_label"
+ERROR_OUTPUT_EMPTY = "output_empty"
+ERROR_OUTPUT_TOO_LARGE = "output_too_large"
+ERROR_OUTPUT_INVALID_PARAMS = "output_invalid_params"
+ERROR_RESULT_REGISTER_FAILED = "result_register_failed"
+
+
+class PluginActionError(PluginError):
+    """动作声明、参数、输入、分派或任务失败；带稳定的错误码。"""
+
+    def __init__(self, code, message="", *, details=None, **extra):
+        self.code = str(code or "invalid_request")
+        self.message = str(message or self.code)
+        merged = dict(details or {})
+        merged.update(extra)
+        self.details = merged
+        super().__init__(self.message)
+
+
+class ActionDeclarationError(PluginActionError):
+    """动作声明数据不合法。"""
+
+
+class NumericOutputError(PluginActionError):
+    """数值输出不符合声明契约。"""
+
+
+class NumericTaskError(PluginActionError):
+    """数值任务失败、取消或超时。"""
+
+    def __init__(self, code, message="", *, status="failed", details=None, **extra):
+        self.status = str(status or "failed")
+        super().__init__(code, message, details=details, **extra)
+
+
+@dataclass(frozen=True)
+class ActionParameter:
+    """动作参数声明：名称、类型、单位、默认值与范围/选项。"""
+
+    name: str
+    type: str = PARAMETER_TYPE_NUMBER
+    unit: str = ""
+    default: Any = None
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    choices: Tuple[Any, ...] = ()
+    required: bool = False
+    description: str = ""
+
+    def to_mapping(self) -> Dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "type": str(self.type),
+            "unit": str(self.unit or ""),
+            "default": self.default,
+            "minimum": None if self.minimum is None else float(self.minimum),
+            "maximum": None if self.maximum is None else float(self.maximum),
+            "choices": list(self.choices),
+            "required": bool(self.required),
+            "description": str(self.description or ""),
+        }
+
+
+@dataclass(frozen=True)
+class PluginAction:
+    """插件公开的一个可调用动作；声明先经宿主校验才会生效。"""
+
+    action_id: str
+    inputs: Tuple[str, ...] = (ACTION_KIND_CURVE,)
+    params: Tuple[ActionParameter, ...] = ()
+    output: str = ACTION_KIND_CURVE
+    side_effect: str = SIDE_EFFECT_READ_ONLY
+    title: str = ""
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class NumericAxis:
+    """一条数值轴：角色、只读坐标、标签与单位。"""
+
+    role: str
+    values: np.ndarray
+    label: str = ""
+    unit: str = ""
+    source: str = SOURCE_FILE
+
+    @property
+    def axis_label(self) -> str:
+        return _axis_label(self.label or self.role, self.unit)
+
+    def to_mapping(self) -> Dict[str, Any]:
+        values = np.asarray(self.values).reshape(-1)
+        return {
+            "role": str(self.role),
+            "label": str(self.label or ""),
+            "unit": str(self.unit or ""),
+            "source": str(self.source or SOURCE_INDEX),
+            "size": int(values.size),
+            "start": float(values[0]) if values.size else None,
+            "end": float(values[-1]) if values.size else None,
+        }
+
+
+def _freeze_input_array(values) -> np.ndarray:
+    array = np.array(values, copy=True)
+    array.setflags(write=False)
+    return array
+
+
+def _raise_if_cancel_requested(cancel) -> None:
+    if cancel is None:
+        return
+    method = getattr(cancel, "raise_if_cancelled", None)
+    if callable(method):
+        method()
+        return
+    if bool(getattr(cancel, "cancelled", False)):
+        raise AnalysisCancelled("数值任务已取消。")
+
+
+_UNCHANGED_INPUT = object()
+
+
+@dataclass(frozen=True)
+class NumericBlock:
+    """体数据输入的一个只读分块；start/stop 是输入窗口内该轴的闭区间下标。"""
+
+    index: int
+    axis: str
+    start: int
+    stop: int
+    data: np.ndarray
+    axis_values: np.ndarray
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return tuple(int(value) for value in np.asarray(self.data).shape)
+
+    @property
+    def size(self) -> int:
+        return int(self.stop - self.start + 1)
+
+
+class NumericInput:
+    """交给数值动作计算入口的只读输入。
+
+    体数据输入默认由宿主惰性持有：捕获时不复制整个窗口，插件通过
+    blocks(axis, size, overlap=0, cancel=None) 逐块读取；访问 data 属性时才
+    按需物化整个窗口。
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        data: Any = None,
+        axes: Tuple[NumericAxis, ...] = (),
+        series_labels: Tuple[str, ...] = (),
+        value_label: str = "",
+        value_unit: str = "",
+        plugin_id: str = "",
+        source_id: str = "",
+        source_title: str = "",
+        page_id: str = "",
+        page_title: str = "",
+        snapshot_id: str = "",
+        data_generation: int = 0,
+        scope_id: str = "full",
+        frames: Tuple[int, ...] = (),
+        reference_frames: Tuple[int, ...] = (),
+        ranges: Optional[Mapping[str, Tuple[int, int]]] = None,
+        scan_axis: Optional[ScanAxisSpec] = None,
+        source: Optional[Mapping[str, Any]] = None,
+        *,
+        volume_reader=None,
+    ):
+        self.kind = str(kind or "")
+        self._data = data
+        self._volume_reader = volume_reader
+        self.axes = tuple(axes or ())
+        self.series_labels = tuple(series_labels or ())
+        self.value_label = str(value_label or "")
+        self.value_unit = str(value_unit or "")
+        self.plugin_id = str(plugin_id or "")
+        self.source_id = str(source_id or "")
+        self.source_title = str(source_title or "")
+        self.page_id = str(page_id or "")
+        self.page_title = str(page_title or "")
+        self.snapshot_id = str(snapshot_id or "")
+        self.data_generation = int(data_generation or 0)
+        self.scope_id = str(scope_id or "full")
+        self.frames = tuple(int(frame) for frame in (frames or ()))
+        self.reference_frames = tuple(int(frame) for frame in (reference_frames or ()))
+        self.ranges = dict(ranges or {})
+        self.scan_axis = scan_axis
+        self.source = dict(source or {})
+
+    @property
+    def lazy(self) -> bool:
+        """是否由宿主惰性持有（捕获时不复制整个窗口）。"""
+        return self._volume_reader is not None
+
+    @property
+    def materialized(self) -> bool:
+        """整窗数组是否已经被物化。"""
+        return self._data is not None
+
+    @property
+    def data(self) -> np.ndarray:
+        if self._data is None:
+            if self._volume_reader is None:
+                raise PluginActionError(ERROR_INPUT_UNAVAILABLE, "数值输入缺少数据。")
+            materialized = _freeze_input_array(self._volume_reader.read(None, 0, 0))
+            self._data = materialized
+        return self._data
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        if self._data is not None:
+            return tuple(int(value) for value in np.asarray(self._data).shape)
+        if self._volume_reader is not None:
+            return tuple(int(value) for value in getattr(self._volume_reader, "shape", ()))
+        return ()
+
+    @property
+    def dtype(self):
+        if self._data is not None:
+            return np.asarray(self._data).dtype
+        if self._volume_reader is not None:
+            return np.dtype(getattr(self._volume_reader, "dtype", np.float64))
+        return np.dtype(np.float64)
+
+    @property
+    def nbytes(self) -> int:
+        shape = self.shape
+        if not shape:
+            return 0
+        itemsize = int(np.dtype(self.dtype).itemsize)
+        total = 1
+        for size in shape:
+            total *= int(size)
+        return int(total * itemsize)
+
+    @property
+    def reference_positions(self) -> Tuple[int, ...]:
+        positions = []
+        for frame in self.reference_frames:
+            for index, current in enumerate(self.frames):
+                if int(current) == int(frame):
+                    positions.append(index)
+                    break
+        return tuple(positions)
+
+    def axis(self, role_or_index):
+        if isinstance(role_or_index, (int, np.integer)) and not isinstance(role_or_index, bool):
+            return self.axes[int(role_or_index)]
+        key = str(role_or_index)
+        for axis in self.axes:
+            if str(axis.role) == key:
+                return axis
+        raise KeyError(key)
+
+    def describe(self) -> str:
+        parts = [self.page_title or self.source_title or self.page_id or self.source_id or self.kind]
+        if self.shape:
+            parts.append("×".join(str(value) for value in self.shape))
+        if self.frames:
+            parts.append("帧 " + ",".join(str(frame) for frame in self.frames))
+        return " · ".join(part for part in parts if part)
+
+    def _block_axis(self, axis):
+        if isinstance(axis, (int, np.integer)) and not isinstance(axis, bool):
+            index = int(axis)
+            if index < 0 or index >= len(self.axes):
+                raise PluginActionError(
+                    ERROR_INVALID_BINDING,
+                    f"块轴下标 {index} 超出范围 0~{len(self.axes) - 1}。",
+                    axis=index,
+                )
+            return index, str(self.axes[index].role)
+        key = str(axis or "")
+        for index, item in enumerate(self.axes):
+            if str(item.role) == key:
+                return index, str(item.role)
+        upper = key.upper()
+        for index, item in enumerate(self.axes):
+            if str(item.role).upper() == upper:
+                return index, str(item.role)
+        roles = [str(item.role) for item in self.axes]
+        raise PluginActionError(
+            ERROR_INVALID_BINDING,
+            f"未知的块轴 {axis!r}；可用：{'、'.join(roles) or '（无）'}。",
+            axis=key,
+            roles=roles,
+        )
+
+    def _read_block_direct(self, role: str, start: int, stop: int) -> np.ndarray:
+        if self._volume_reader is not None:
+            return _freeze_input_array(self._volume_reader.read(role, int(start), int(stop)))
+        data = self.data
+        slices = []
+        for item in self.axes:
+            if str(item.role) == role:
+                slices.append(slice(int(start), int(stop) + 1))
+            else:
+                slices.append(slice(None))
+        return _freeze_input_array(data[tuple(slices)])
+
+    def blocks(self, axis, size: int, *, overlap: int = 0, cancel=None):
+        """按轴分块读取只读体数据窗口；start/stop 为闭区间局部下标。
+
+        每次只读取并返回一个块，内存占用受块大小约束。四维体数据的扫描轴 T
+        永远不会被切开：请求沿 T 分块时 size 被忽略，只返回一个包含全部已选
+        扫描帧的块（start=0, stop=len(frames)-1）。cancel 可为 CancelToken，
+        每块读取前检查取消。
+        """
+        if self.kind not in VOLUME_ACTION_KINDS:
+            raise PluginActionError(
+                ERROR_WRONG_INPUT_KIND,
+                "只有三维或四维体数据输入支持分块读取。",
+                input_kind=self.kind,
+            )
+        if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or int(size) <= 0:
+            raise PluginActionError(ERROR_INVALID_BINDING, "分块大小 size 必须是正整数。", size=size)
+        size_value = int(size)
+        if isinstance(overlap, bool) or not isinstance(overlap, (int, np.integer)) or int(overlap) < 0:
+            raise PluginActionError(ERROR_INVALID_BINDING, "overlap 必须是非负整数。", overlap=overlap)
+        overlap_value = int(overlap)
+        if overlap_value >= size_value:
+            raise PluginActionError(
+                ERROR_INVALID_BINDING,
+                "overlap 必须小于分块大小。",
+                size=size_value,
+                overlap=overlap_value,
+            )
+        axis_index, role = self._block_axis(axis)
+        axis_length = int(np.asarray(self.axes[axis_index].values).size)
+        if axis_length <= 0:
+            windows = []
+        elif role == "T" and self.kind == ACTION_KIND_VOLUME4D:
+            windows = [(0, axis_length - 1)]
+        else:
+            windows = []
+            step = size_value - overlap_value
+            start = 0
+            while start < axis_length:
+                stop = min(axis_length - 1, start + size_value - 1)
+                windows.append((start, stop))
+                if stop >= axis_length - 1:
+                    break
+                start += step
+
+        def iterate():
+            for block_index, (start, stop) in enumerate(windows):
+                _raise_if_cancel_requested(cancel)
+                block_data = self._read_block_direct(role, start, stop)
+                axis_values = _freeze_input_array(
+                    np.asarray(self.axes[axis_index].values)[start : stop + 1]
+                )
+                yield NumericBlock(
+                    index=block_index,
+                    axis=role,
+                    start=start,
+                    stop=stop,
+                    data=block_data,
+                    axis_values=axis_values,
+                )
+
+        return iterate()
+
+    def _frozen_with(self, *, data=_UNCHANGED_INPUT, axes=None) -> "NumericInput":
+        new_data = self._data if data is _UNCHANGED_INPUT else data
+        return NumericInput(
+            kind=self.kind,
+            data=new_data,
+            axes=tuple(self.axes if axes is None else axes),
+            series_labels=self.series_labels,
+            value_label=self.value_label,
+            value_unit=self.value_unit,
+            plugin_id=self.plugin_id,
+            source_id=self.source_id,
+            source_title=self.source_title,
+            page_id=self.page_id,
+            page_title=self.page_title,
+            snapshot_id=self.snapshot_id,
+            data_generation=self.data_generation,
+            scope_id=self.scope_id,
+            frames=self.frames,
+            reference_frames=self.reference_frames,
+            ranges=self.ranges,
+            scan_axis=self.scan_axis,
+            source=self.source,
+            volume_reader=self._volume_reader,
+        )
+
+
+@dataclass(frozen=True)
+class NumericCurveSeries:
+    """曲线组里的一条曲线。"""
+
+    label: str
+    y: Sequence[float]
+
+
+@dataclass(frozen=True)
+class NumericCurvesResult:
+    """曲线组数值结果。"""
+
+    x: Sequence[float]
+    series: Sequence[NumericCurveSeries]
+    x_label: str = "x"
+    x_unit: str = ""
+    y_label: str = "Intensity"
+    y_unit: str = ""
+    title: str = ""
+    params: Mapping[str, Any] = field(default_factory=dict)
+
+    def x_axis_label(self) -> str:
+        return _axis_label(self.x_label, self.x_unit)
+
+    def y_axis_label(self) -> str:
+        return _axis_label(self.y_label, self.y_unit)
+
+
+@dataclass(frozen=True)
+class NumericMap2D:
+    """二维数值结果；data 形状为 [len(x), len(y)]。"""
+
+    x: Sequence[float]
+    y: Sequence[float]
+    data: np.ndarray
+    x_label: str = "x"
+    y_label: str = "y"
+    x_unit: str = ""
+    y_unit: str = ""
+    value_label: str = "Intensity"
+    value_unit: str = ""
+    title: str = ""
+    params: Mapping[str, Any] = field(default_factory=dict)
+
+    def x_axis_label(self) -> str:
+        return _axis_label(self.x_label, self.x_unit)
+
+    def y_axis_label(self) -> str:
+        return _axis_label(self.y_label, self.y_unit)
+
+
+@dataclass(frozen=True)
+class NumericVolumeResult:
+    """三维或四维数值结果；kind 可留空，由动作声明的输出类型决定。"""
+
+    data: np.ndarray
+    axes: Sequence[NumericAxis]
+    kind: str = ""
+    label: str = ""
+    unit: str = ""
+    name: str = ""
+    title: str = ""
+    params: Mapping[str, Any] = field(default_factory=dict)
+
+
+def format_action_id(plugin_id, action_id) -> str:
+    """校验并格式化完整动作 id：plugin:<plugin_id>:<action_id>。"""
+    plugin_text = str(plugin_id or "")
+    action_text = str(action_id or "")
+    if not _ACTION_PLUGIN_ID_RE.fullmatch(plugin_text):
+        raise ActionDeclarationError(
+            ERROR_INVALID_ACTION_ID,
+            f"插件 id {plugin_text!r} 不符合动作标识格式。",
+            plugin_id=plugin_text,
+        )
+    if not _ACTION_LOCAL_ID_RE.fullmatch(action_text):
+        raise ActionDeclarationError(
+            ERROR_INVALID_ACTION_ID,
+            f"动作 id {action_text!r} 只能由小写字母、数字和下划线组成，且以字母开头（1~48 字符）。",
+            action_id=action_text,
+        )
+    return f"plugin:{plugin_text}:{action_text}"
+
+
+def parse_action_id(value) -> Tuple[str, str]:
+    """解析 plugin:<plugin_id>:<action_id>；不合法时抛出带错误码的异常。"""
+    if not isinstance(value, str):
+        raise PluginActionError(ERROR_INVALID_ACTION_ID, "动作标识必须是字符串。")
+    match = _ACTION_ID_RE.fullmatch(value)
+    if match is None:
+        raise PluginActionError(
+            ERROR_INVALID_ACTION_ID,
+            f"动作标识 {value!r} 格式应为 plugin:<插件 id>:<动作 id>。",
+            action_id=str(value),
+        )
+    return match.group("plugin_id"), match.group("action_id")
+
+
+def _json_scalar(value, *, field: str, code: str):
+    if value is None or isinstance(value, (str, bool)):
+        return value
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (float, np.floating)) and not isinstance(value, bool):
+        number = float(value)
+        if not np.isfinite(number):
+            raise ActionDeclarationError(code, f"{field} 必须是有限数值。", field=field)
+        return number
+    raise ActionDeclarationError(code, f"{field} 必须是 JSON 标量。", field=field)
+
+
+def _same_choice(left, right) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return float(left) == float(right)
+    return type(left) is type(right) and left == right
+
+
+def _coerce_parameter(raw, index: int) -> ActionParameter:
+    if isinstance(raw, ActionParameter):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"第 {index + 1} 个参数声明必须是 ActionParameter 或映射。",
+            index=index,
+        )
+    allowed = {
+        "name", "type", "unit", "default", "minimum", "maximum", "min", "max",
+        "choices", "required", "description",
+    }
+    unknown = sorted(str(key) for key in raw if key not in allowed)
+    if unknown:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"参数声明含未知字段：{', '.join(unknown)}。",
+            fields=unknown,
+        )
+    minimum = raw.get("minimum", raw.get("min"))
+    maximum = raw.get("maximum", raw.get("max"))
+    choices = raw.get("choices", ())
+    if isinstance(choices, (list, tuple)):
+        choices = tuple(choices)
+    else:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            "参数 choices 必须是列表或元组。",
+            parameter=str(raw.get("name") or ""),
+        )
+    return ActionParameter(
+        name=str(raw.get("name") or ""),
+        type=str(raw.get("type") or PARAMETER_TYPE_NUMBER),
+        unit=str(raw.get("unit") or ""),
+        default=raw.get("default"),
+        minimum=minimum,
+        maximum=maximum,
+        choices=choices,
+        required=bool(raw.get("required", False)),
+        description=str(raw.get("description") or ""),
+    )
+
+
+def _validate_parameter_value(parameter: ActionParameter, value, *, error_code: str):
+    kind = parameter.type
+    name = parameter.name
+    if kind == PARAMETER_TYPE_NUMBER:
+        if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+            raise PluginActionError(error_code, f"参数 {name} 必须是数值。", param=name, reason="wrong_type")
+        number = float(value)
+        if not np.isfinite(number):
+            raise PluginActionError(error_code, f"参数 {name} 必须是有限数值。", param=name, reason="not_finite")
+    elif kind == PARAMETER_TYPE_INTEGER:
+        if isinstance(value, bool):
+            raise PluginActionError(error_code, f"参数 {name} 必须是整数。", param=name, reason="wrong_type")
+        if isinstance(value, (int, np.integer)):
+            number = int(value)
+        elif isinstance(value, (float, np.floating)) and np.isfinite(value) and float(value).is_integer():
+            number = int(value)
+        else:
+            raise PluginActionError(error_code, f"参数 {name} 必须是整数。", param=name, reason="wrong_type")
+    elif kind == PARAMETER_TYPE_BOOLEAN:
+        if not isinstance(value, (bool, np.bool_)):
+            raise PluginActionError(error_code, f"参数 {name} 必须是布尔值。", param=name, reason="wrong_type")
+        return bool(value)
+    elif kind == PARAMETER_TYPE_STRING:
+        if not isinstance(value, str):
+            raise PluginActionError(error_code, f"参数 {name} 必须是字符串。", param=name, reason="wrong_type")
+        return str(value)
+    elif kind == PARAMETER_TYPE_CHOICE:
+        for choice in parameter.choices:
+            if _same_choice(value, choice):
+                return choice
+        raise PluginActionError(
+            error_code,
+            f"参数 {name} 的取值不在允许选项内。",
+            param=name,
+            reason="not_in_choices",
+        )
+    else:
+        raise PluginActionError(error_code, f"参数 {name} 的类型 {kind!r} 不受支持。", param=name)
+
+    if kind in (PARAMETER_TYPE_NUMBER, PARAMETER_TYPE_INTEGER):
+        if parameter.minimum is not None and number < parameter.minimum:
+            raise PluginActionError(
+                error_code,
+                f"参数 {name} 小于允许下限 {parameter.minimum}。",
+                param=name,
+                reason="out_of_range",
+                minimum=float(parameter.minimum),
+            )
+        if parameter.maximum is not None and number > parameter.maximum:
+            raise PluginActionError(
+                error_code,
+                f"参数 {name} 大于允许上限 {parameter.maximum}。",
+                param=name,
+                reason="out_of_range",
+                maximum=float(parameter.maximum),
+            )
+    return number
+
+
+def _validate_parameter(parameter: ActionParameter, index: int) -> ActionParameter:
+    if not isinstance(parameter, ActionParameter):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, f"第 {index + 1} 个参数不是 ActionParameter。")
+    name = str(parameter.name or "")
+    if not _PARAMETER_NAME_RE.fullmatch(name):
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"参数名 {name!r} 只能由小写字母、数字和下划线组成，且以字母开头。",
+            param=name,
+        )
+    kind = str(parameter.type or "")
+    if kind not in ACTION_PARAMETER_TYPES:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"参数 {name} 的类型 {kind!r} 不受支持；可用：{'、'.join(ACTION_PARAMETER_TYPES)}。",
+            param=name,
+        )
+    if not isinstance(parameter.unit, str):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, f"参数 {name} 的 unit 必须是字符串。", param=name)
+    if not isinstance(parameter.description, str):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, f"参数 {name} 的 description 必须是字符串。", param=name)
+    if not isinstance(parameter.required, bool):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, f"参数 {name} 的 required 必须是布尔值。", param=name)
+    choices = tuple(parameter.choices or ())
+    if kind == PARAMETER_TYPE_CHOICE:
+        if not choices:
+            raise ActionDeclarationError(
+                ERROR_INVALID_DECLARATION,
+                f"选项参数 {name} 必须提供非空 choices。",
+                param=name,
+            )
+        normalized_choices = []
+        for choice in choices:
+            value = _json_scalar(choice, field=f"参数 {name} 的 choices", code=ERROR_INVALID_DECLARATION)
+            if value is None:
+                raise ActionDeclarationError(ERROR_INVALID_DECLARATION, f"参数 {name} 的选项不能为 null。", param=name)
+            if any(_same_choice(value, existing) for existing in normalized_choices):
+                raise ActionDeclarationError(ERROR_INVALID_DECLARATION, f"参数 {name} 的选项重复。", param=name)
+            normalized_choices.append(value)
+        choices = tuple(normalized_choices)
+    elif choices:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"只有 choice 类型参数可以声明 choices（参数 {name}）。",
+            param=name,
+        )
+    minimum = parameter.minimum
+    maximum = parameter.maximum
+    if kind in (PARAMETER_TYPE_NUMBER, PARAMETER_TYPE_INTEGER):
+        bounds = []
+        for key, value in (("minimum", minimum), ("maximum", maximum)):
+            if value is None:
+                bounds.append(None)
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+                raise ActionDeclarationError(
+                    ERROR_INVALID_DECLARATION,
+                    f"参数 {name} 的 {key} 必须是数值。",
+                    param=name,
+                )
+            number = float(value)
+            if not np.isfinite(number):
+                raise ActionDeclarationError(
+                    ERROR_INVALID_DECLARATION,
+                    f"参数 {name} 的 {key} 必须是有限数值。",
+                    param=name,
+                )
+            bounds.append(number)
+        minimum, maximum = bounds
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise ActionDeclarationError(
+                ERROR_INVALID_DECLARATION,
+                f"参数 {name} 的 minimum 不能大于 maximum。",
+                param=name,
+            )
+    elif minimum is not None or maximum is not None:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"只有数值/整数参数可以声明 minimum/maximum（参数 {name}）。",
+            param=name,
+        )
+    if parameter.required and parameter.default is not None:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"必填参数 {name} 不应同时声明 default。",
+            param=name,
+        )
+    if not parameter.required and parameter.default is None:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"可选参数 {name} 必须声明 default。",
+            param=name,
+        )
+    default = parameter.default
+    if default is not None:
+        try:
+            default = _validate_parameter_value(
+                ActionParameter(
+                    name=name, type=kind, unit=parameter.unit, default=None,
+                    minimum=minimum, maximum=maximum, choices=choices,
+                    required=parameter.required, description=parameter.description,
+                ),
+                default,
+                error_code=ERROR_INVALID_DECLARATION,
+            )
+        except PluginActionError as exc:
+            details = {key: value for key, value in dict(exc.details).items() if key != "param"}
+            raise ActionDeclarationError(
+                ERROR_INVALID_DECLARATION,
+                f"参数 {name} 的默认值不合法：{exc.message}",
+                param=name,
+                **details,
+            ) from exc
+    return ActionParameter(
+        name=name,
+        type=kind,
+        unit=parameter.unit,
+        default=default,
+        minimum=minimum,
+        maximum=maximum,
+        choices=choices,
+        required=parameter.required,
+        description=parameter.description,
+    )
+
+
+def validate_action_declaration(declaration, *, plugin_id: str = "") -> PluginAction:
+    """校验并归一化一个动作声明；不合法时抛 ActionDeclarationError。"""
+    if isinstance(declaration, PluginAction):
+        action_id = declaration.action_id
+        inputs = declaration.inputs
+        params = declaration.params
+        output = declaration.output
+        side_effect = declaration.side_effect
+        title = declaration.title
+        description = declaration.description
+    elif isinstance(declaration, Mapping):
+        allowed = {
+            "action_id", "inputs", "input_kinds", "params", "parameters",
+            "output", "output_kind", "side_effect", "side_effects", "title", "description",
+        }
+        unknown = sorted(str(key) for key in declaration if key not in allowed)
+        if unknown:
+            raise ActionDeclarationError(
+                ERROR_INVALID_DECLARATION,
+                f"动作声明含未知字段：{', '.join(unknown)}。",
+                fields=unknown,
+            )
+        action_id = declaration.get("action_id")
+        inputs = declaration.get("inputs", declaration.get("input_kinds", (ACTION_KIND_CURVE,)))
+        params = declaration.get("params", declaration.get("parameters", ()))
+        output = declaration.get("output", declaration.get("output_kind", ACTION_KIND_CURVE))
+        side_effect = declaration.get("side_effect")
+        if side_effect is None and "side_effects" in declaration:
+            raw_effects = declaration.get("side_effects")
+            if isinstance(raw_effects, str):
+                side_effect = raw_effects
+            elif isinstance(raw_effects, (list, tuple)) and raw_effects:
+                side_effect = raw_effects[0]
+        title = declaration.get("title", "")
+        description = declaration.get("description", "")
+    else:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"动作声明必须是 PluginAction 或映射，收到 {type(declaration).__name__}。",
+        )
+    if plugin_id and not _ACTION_PLUGIN_ID_RE.fullmatch(str(plugin_id)):
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"插件 id {plugin_id!r} 不符合动作标识格式。",
+            plugin_id=str(plugin_id),
+        )
+    action_id = str(action_id or "")
+    if not _ACTION_LOCAL_ID_RE.fullmatch(action_id):
+        raise ActionDeclarationError(
+            ERROR_INVALID_ACTION_ID,
+            f"动作 id {action_id!r} 只能由小写字母、数字和下划线组成，且以字母开头（1~48 字符），不能含冒号。",
+            action_id=action_id,
+        )
+    if isinstance(inputs, str):
+        inputs = (inputs,)
+    if not isinstance(inputs, (list, tuple)):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, "inputs 必须是输入类型序列。", action_id=action_id)
+    input_kinds = []
+    for item in inputs:
+        kind = str(item or "")
+        if kind not in ACTION_KINDS:
+            raise ActionDeclarationError(
+                ERROR_INVALID_DECLARATION,
+                f"动作 {action_id} 声明了不支持的输入类型 {item!r}；可用：{'、'.join(ACTION_KINDS)}。",
+                action_id=action_id,
+                input_kind=str(item),
+            )
+        input_kinds.append(kind)
+    if not 1 <= len(input_kinds) <= 4:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"动作 {action_id} 的输入数量必须在 1~4 之间。",
+            action_id=action_id,
+        )
+    output = str(output or "")
+    if output not in ACTION_KINDS:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"动作 {action_id} 声明了不支持的输出类型 {output!r}。",
+            action_id=action_id,
+            output_kind=output,
+        )
+    side_effect = str(side_effect or "")
+    if side_effect not in ACTION_SIDE_EFFECTS:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"动作 {action_id} 声明了不支持的副作用 {side_effect!r}；可用：{'、'.join(ACTION_SIDE_EFFECTS)}。",
+            action_id=action_id,
+            side_effect=side_effect,
+        )
+    if output in VOLUME_ACTION_KINDS and side_effect != SIDE_EFFECT_WRITES_FILE:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"三维/四维结果动作 {action_id} 必须声明 writes_file 副作用（宿主另存 NPZ 并打开）。",
+            action_id=action_id,
+        )
+    if side_effect == SIDE_EFFECT_CREATES_PAGE and output not in PAGE_ACTION_KINDS:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"动作 {action_id} 的 creates_page 副作用只适用于一维/曲线组/二维结果。",
+            action_id=action_id,
+        )
+    if side_effect == SIDE_EFFECT_WRITES_FILE and output not in VOLUME_ACTION_KINDS:
+        raise ActionDeclarationError(
+            ERROR_INVALID_DECLARATION,
+            f"动作 {action_id} 的 writes_file 副作用只适用于三维/四维结果。",
+            action_id=action_id,
+        )
+    if isinstance(params, Mapping) or isinstance(params, (str, bytes)):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, "params 必须是参数声明序列。", action_id=action_id)
+    try:
+        raw_params = list(params or ())
+    except TypeError as exc:
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, "params 必须是参数声明序列。", action_id=action_id) from exc
+    normalized_params = []
+    seen = set()
+    for index, raw in enumerate(raw_params):
+        parameter = _validate_parameter(_coerce_parameter(raw, index), index)
+        if parameter.name in seen:
+            raise ActionDeclarationError(
+                ERROR_INVALID_DECLARATION,
+                f"动作 {action_id} 的参数 {parameter.name} 重复声明。",
+                action_id=action_id,
+                param=parameter.name,
+            )
+        seen.add(parameter.name)
+        normalized_params.append(parameter)
+    if not isinstance(title, str) or not isinstance(description, str):
+        raise ActionDeclarationError(ERROR_INVALID_DECLARATION, "title 与 description 必须是字符串。", action_id=action_id)
+    return PluginAction(
+        action_id=action_id,
+        inputs=tuple(input_kinds),
+        params=tuple(normalized_params),
+        output=output,
+        side_effect=side_effect,
+        title=title,
+        description=description,
+    )
+
+
+def validate_action_parameters(declaration: PluginAction, params) -> Dict[str, Any]:
+    """按动作声明校验参数、补齐默认值并返回纯数据字典。"""
+    if not isinstance(declaration, PluginAction):
+        raise PluginActionError(ERROR_INVALID_DECLARATION, "动作声明无效。")
+    if params is None:
+        values = {}
+    elif isinstance(params, Mapping):
+        values = dict(params)
+    else:
+        raise PluginActionError(ERROR_INVALID_PARAMS, "动作参数必须是字典。")
+    declared = {parameter.name: parameter for parameter in declaration.params}
+    unknown = sorted(str(key) for key in values if key not in declared)
+    if unknown:
+        raise PluginActionError(
+            ERROR_INVALID_PARAMS,
+            f"动作 {declaration.action_id} 不接受未声明的参数：{', '.join(unknown)}。",
+            unknown=unknown,
+        )
+    resolved: Dict[str, Any] = {}
+    for parameter in declaration.params:
+        if parameter.name in values:
+            raw = values[parameter.name]
+        elif parameter.required:
+            raise PluginActionError(
+                ERROR_INVALID_PARAMS,
+                f"缺少必填参数 {parameter.name}。",
+                param=parameter.name,
+                reason="missing",
+            )
+        else:
+            raw = parameter.default
+        resolved[parameter.name] = _validate_parameter_value(
+            parameter, raw, error_code=ERROR_INVALID_PARAMS
+        )
+    try:
+        json.dumps(resolved, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise PluginActionError(ERROR_INVALID_PARAMS, f"动作参数无法序列化：{exc}") from exc
+    return resolved
+
+
+def action_parameters_digest(params) -> str:
+    """解析后参数的稳定摘要（用于来源登记与复现）。"""
+    text = json.dumps(
+        dict(params or {}),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _check_vector_ndim(values, field: str, *, code=ERROR_OUTPUT_WRONG_SHAPE):
+    array = np.asarray(values)
+    if array.ndim != 1:
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_SHAPE,
+            f"{field} 必须是一维数组，收到形状 {list(array.shape)}。",
+            field=field,
+            shape=[int(value) for value in array.shape],
+        )
+    try:
+        return np.array(array, dtype=np.float64, copy=True)
+    except (TypeError, ValueError) as exc:
+        raise NumericOutputError(code, f"{field} 不是数值数组：{exc}", field=field) from exc
+
+
+def _check_finite(values, error_code: str, message: str, **details):
+    array = np.asarray(values)
+    if not np.all(np.isfinite(array)):
+        bad = int(array.size - np.isfinite(array).sum())
+        raise NumericOutputError(error_code, message, non_finite=bad, total=int(array.size), **details)
+
+
+def _check_monotonic(values, *, axis_role: str, field: str):
+    array = np.asarray(values, dtype=np.float64)
+    if array.size > 1:
+        steps = np.diff(array)
+        if not (np.all(steps > 0) or np.all(steps < 0)):
+            raise NumericOutputError(
+                ERROR_OUTPUT_NON_MONOTONIC,
+                f"坐标 {axis_role} 必须严格单调（递增或递减），不能重复或反向。",
+                axis=axis_role,
+                field=field,
+            )
+
+
+def _check_unit(value, field: str, *, code=ERROR_OUTPUT_INVALID_UNIT) -> str:
+    if not isinstance(value, str):
+        raise NumericOutputError(code, f"{field} 必须是字符串。", field=field)
+    return value
+
+
+def _check_label(value, field: str, *, allow_empty: bool = True, default=None) -> str:
+    if value is None and default is not None:
+        value = default
+    if not isinstance(value, str):
+        raise NumericOutputError(ERROR_OUTPUT_INVALID_LABEL, f"{field} 必须是字符串。", field=field)
+    text = str(value)
+    if not allow_empty and not text.strip():
+        raise NumericOutputError(ERROR_OUTPUT_INVALID_LABEL, f"{field} 不能为空。", field=field)
+    return text
+
+
+def _json_params(value, field: str = "params") -> Dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise NumericOutputError(ERROR_OUTPUT_INVALID_PARAMS, f"{field} 必须是字典。", field=field)
+    try:
+        text = json.dumps(dict(value), ensure_ascii=False, allow_nan=False)
+        return json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise NumericOutputError(
+            ERROR_OUTPUT_INVALID_PARAMS,
+            f"{field} 必须是可 JSON 序列化的普通数据：{exc}",
+            field=field,
+        ) from exc
+
+
+def _check_output_bytes(arrays, field: str):
+    total = sum(int(np.asarray(array).nbytes) for array in arrays)
+    if total > MAX_NUMERIC_OUTPUT_BYTES:
+        raise NumericOutputError(
+            ERROR_OUTPUT_TOO_LARGE,
+            f"{field} 占用 {total} 字节，超过上限 {MAX_NUMERIC_OUTPUT_BYTES}。",
+            bytes=total,
+            limit=MAX_NUMERIC_OUTPUT_BYTES,
+        )
+
+
+def _validate_curve_output(output) -> AnalysisCurve1D:
+    if not isinstance(output, AnalysisCurve1D):
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_KIND,
+            f"curve 动作必须返回 AnalysisCurve1D，收到 {type(output).__name__}。",
+            expected_kind=ACTION_KIND_CURVE,
+            actual=type(output).__name__,
+        )
+    x = _check_vector_ndim(output.x, "x")
+    y = _check_vector_ndim(output.y, "y")
+    if x.size == 0 or y.size == 0:
+        raise NumericOutputError(ERROR_OUTPUT_EMPTY, "一维曲线结果为空。")
+    if x.size != y.size:
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_SHAPE,
+            f"一维曲线 x（{x.size}）与 y（{y.size}）长度不一致。",
+            x_size=int(x.size),
+            y_size=int(y.size),
+        )
+    if x.size > MAX_NUMERIC_POINTS:
+        raise NumericOutputError(
+            ERROR_OUTPUT_TOO_LARGE,
+            f"一维曲线点数 {x.size} 超过上限 {MAX_NUMERIC_POINTS}。",
+            points=int(x.size),
+            limit=MAX_NUMERIC_POINTS,
+        )
+    _check_finite(x, ERROR_OUTPUT_NON_FINITE_COORDS, "一维曲线 x 坐标含非有限值。", axis="x")
+    _check_finite(y, ERROR_OUTPUT_NON_FINITE_VALUES, "一维曲线 y 含非有限值（不允许 NaN 或无穷）。", field="y")
+    _check_monotonic(x, axis_role="x", field="x")
+    _check_output_bytes((x, y), "一维曲线")
+    return AnalysisCurve1D(
+        x=read_only_array(x),
+        y=read_only_array(y),
+        x_label=_check_label(output.x_label, "x_label", default="x"),
+        x_unit=_check_unit(output.x_unit, "x_unit"),
+        y_label=_check_label(output.y_label, "y_label", default="Intensity"),
+        y_unit=_check_unit(output.y_unit, "y_unit"),
+        title=_check_label(output.title, "title", default=""),
+        params=_json_params(output.params),
+    )
+
+
+def _validate_curves_output(output) -> NumericCurvesResult:
+    if not isinstance(output, NumericCurvesResult):
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_KIND,
+            f"curves 动作必须返回 NumericCurvesResult，收到 {type(output).__name__}。",
+            expected_kind=ACTION_KIND_CURVES,
+            actual=type(output).__name__,
+        )
+    x = _check_vector_ndim(output.x, "x")
+    if x.size < 2:
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_SHAPE,
+            "曲线组 x 坐标至少需要 2 个点。",
+            minimum_points=2,
+            size=int(x.size),
+        )
+    if x.size > MAX_NUMERIC_POINTS:
+        raise NumericOutputError(
+            ERROR_OUTPUT_TOO_LARGE,
+            f"曲线组点数 {x.size} 超过上限 {MAX_NUMERIC_POINTS}。",
+            points=int(x.size),
+            limit=MAX_NUMERIC_POINTS,
+        )
+    _check_finite(x, ERROR_OUTPUT_NON_FINITE_COORDS, "曲线组 x 坐标含非有限值。", axis="x")
+    _check_monotonic(x, axis_role="x", field="x")
+    if isinstance(output.series, (str, bytes, Mapping)):
+        raise NumericOutputError(ERROR_OUTPUT_WRONG_SHAPE, "曲线组 series 必须是曲线序列。", field="series")
+    raw_series = list(output.series or ())
+    if not 1 <= len(raw_series) <= MAX_NUMERIC_CURVES:
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_SHAPE,
+            f"曲线组必须包含 1~{MAX_NUMERIC_CURVES} 条曲线，收到 {len(raw_series)} 条。",
+            series_count=len(raw_series),
+            limit=MAX_NUMERIC_CURVES,
+        )
+    normalized_series = []
+    rows = []
+    for index, item in enumerate(raw_series):
+        if isinstance(item, NumericCurveSeries):
+            label = item.label
+            raw_y = item.y
+        elif isinstance(item, Mapping):
+            label = item.get("label")
+            raw_y = item.get("y", item.get("y_data"))
+        else:
+            raise NumericOutputError(
+                ERROR_OUTPUT_WRONG_KIND,
+                f"曲线组第 {index + 1} 条曲线必须是 NumericCurveSeries 或映射。",
+                index=index,
+            )
+        label_text = _check_label(label, f"series[{index}].label", default=f"曲线 {index + 1}")
+        if not label_text.strip():
+            label_text = f"曲线 {index + 1}"
+        y = _check_vector_ndim(raw_y, f"series[{index}].y")
+        if y.size != x.size:
+            raise NumericOutputError(
+                ERROR_OUTPUT_WRONG_SHAPE,
+                f"曲线组第 {index + 1} 条曲线长度 {y.size} 与 x 长度 {x.size} 不一致。",
+                index=index,
+                expected_size=int(x.size),
+                size=int(y.size),
+            )
+        _check_finite(
+            y,
+            ERROR_OUTPUT_NON_FINITE_VALUES,
+            f"曲线组第 {index + 1} 条曲线含非有限值（不允许 NaN 或无穷）。",
+            field=f"series[{index}].y",
+            index=index,
+        )
+        rows.append(y)
+        normalized_series.append(NumericCurveSeries(label=label_text, y=read_only_array(y)))
+    stacked = np.stack(rows, axis=0)
+    _check_output_bytes((x, stacked), "曲线组")
+    return NumericCurvesResult(
+        x=read_only_array(x),
+        series=tuple(normalized_series),
+        x_label=_check_label(output.x_label, "x_label", default="x"),
+        x_unit=_check_unit(output.x_unit, "x_unit"),
+        y_label=_check_label(output.y_label, "y_label", default="Intensity"),
+        y_unit=_check_unit(output.y_unit, "y_unit"),
+        title=_check_label(output.title, "title", default=""),
+        params=_json_params(output.params),
+    )
+
+
+def _validate_map_output(output) -> NumericMap2D:
+    if not isinstance(output, NumericMap2D):
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_KIND,
+            f"map2d 动作必须返回 NumericMap2D，收到 {type(output).__name__}。",
+            expected_kind=ACTION_KIND_MAP2D,
+            actual=type(output).__name__,
+        )
+    x = _check_vector_ndim(output.x, "x")
+    y = _check_vector_ndim(output.y, "y")
+    for name, axis in (("x", x), ("y", y)):
+        if axis.size < 2:
+            raise NumericOutputError(
+                ERROR_OUTPUT_WRONG_SHAPE,
+                f"二维结果 {name} 坐标至少需要 2 个点。",
+                axis=name,
+                minimum_points=2,
+                size=int(axis.size),
+            )
+        if axis.size > MAX_NUMERIC_POINTS:
+            raise NumericOutputError(
+                ERROR_OUTPUT_TOO_LARGE,
+                f"二维结果 {name} 坐标点数 {axis.size} 超过上限 {MAX_NUMERIC_POINTS}。",
+                axis=name,
+                points=int(axis.size),
+                limit=MAX_NUMERIC_POINTS,
+            )
+    _check_finite(x, ERROR_OUTPUT_NON_FINITE_COORDS, "二维结果 x 坐标含非有限值。", axis="x")
+    _check_finite(y, ERROR_OUTPUT_NON_FINITE_COORDS, "二维结果 y 坐标含非有限值。", axis="y")
+    _check_monotonic(x, axis_role="x", field="x")
+    _check_monotonic(y, axis_role="y", field="y")
+    try:
+        data = np.asarray(output.data, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise NumericOutputError(ERROR_OUTPUT_WRONG_SHAPE, f"二维结果 data 不是数值数组：{exc}", field="data") from exc
+    if data.ndim != 2 or data.shape != (x.size, y.size):
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_SHAPE,
+            f"二维结果形状 {list(data.shape)} 与坐标（{x.size}×{y.size}）不一致。",
+            shape=[int(value) for value in data.shape],
+            expected_shape=[int(x.size), int(y.size)],
+        )
+    if int(data.size) > MAX_NUMERIC_MAP_CELLS:
+        raise NumericOutputError(
+            ERROR_OUTPUT_TOO_LARGE,
+            f"二维结果单元格数 {data.size} 超过上限 {MAX_NUMERIC_MAP_CELLS}。",
+            cells=int(data.size),
+            limit=MAX_NUMERIC_MAP_CELLS,
+        )
+    _check_finite(data, ERROR_OUTPUT_NON_FINITE_VALUES, "二维结果 data 含非有限值（不允许 NaN 或无穷）。", field="data")
+    data = np.array(data, dtype=np.float64, copy=True)
+    _check_output_bytes((x, y, data), "二维结果")
+    return NumericMap2D(
+        x=read_only_array(x),
+        y=read_only_array(y),
+        data=read_only_array(data),
+        x_label=_check_label(output.x_label, "x_label", default="x"),
+        y_label=_check_label(output.y_label, "y_label", default="y"),
+        x_unit=_check_unit(output.x_unit, "x_unit"),
+        y_unit=_check_unit(output.y_unit, "y_unit"),
+        value_label=_check_label(output.value_label, "value_label", allow_empty=False),
+        value_unit=_check_unit(output.value_unit, "value_unit"),
+        title=_check_label(output.title, "title", default=""),
+        params=_json_params(output.params),
+    )
+
+
+def _validate_volume_output(output, kind: str) -> NumericVolumeResult:
+    if not isinstance(output, NumericVolumeResult):
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_KIND,
+            f"{kind} 动作必须返回 NumericVolumeResult，收到 {type(output).__name__}。",
+            expected_kind=kind,
+            actual=type(output).__name__,
+        )
+    declared_kind = str(getattr(output, "kind", "") or "")
+    if declared_kind and declared_kind != kind:
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_KIND,
+            f"动作声明输出 {kind}，结果却声明为 {declared_kind}。",
+            expected_kind=kind,
+            actual_kind=declared_kind,
+        )
+    expected_roles = VOLUME_ROLES_3D if kind == ACTION_KIND_VOLUME3D else VOLUME_ROLES_4D
+    if isinstance(output.axes, (str, bytes, Mapping)):
+        raise NumericOutputError(ERROR_OUTPUT_INVALID_AXES, "体数据 axes 必须是轴序列。", field="axes")
+    raw_axes = list(output.axes or ())
+    if len(raw_axes) != len(expected_roles):
+        raise NumericOutputError(
+            ERROR_OUTPUT_INVALID_AXES,
+            f"{kind} 必须给出 {len(expected_roles)} 条轴（{'、'.join(expected_roles)}），收到 {len(raw_axes)} 条。",
+            roles=[
+                str(getattr(item, "role", item.get("role") if isinstance(item, Mapping) else ""))
+                for item in raw_axes
+            ],
+            expected=list(expected_roles),
+        )
+    axes = []
+    seen_roles = set()
+    for index, item in enumerate(raw_axes):
+        if isinstance(item, NumericAxis):
+            role = item.role
+            values = item.values
+            label = item.label
+            unit = item.unit
+            source = item.source
+        elif isinstance(item, Mapping):
+            role = item.get("role")
+            values = item.get("values")
+            label = item.get("label", "")
+            unit = item.get("unit", "")
+            source = item.get("source", SOURCE_FILE)
+        else:
+            raise NumericOutputError(
+                ERROR_OUTPUT_INVALID_AXES,
+                f"第 {index + 1} 条轴必须是 NumericAxis 或映射。",
+                index=index,
+            )
+        role_text = str(role or "").strip()
+        if role_text not in expected_roles:
+            raise NumericOutputError(
+                ERROR_OUTPUT_INVALID_AXES,
+                f"轴角色 {role_text!r} 不属于 {kind} 的允许角色（{'、'.join(expected_roles)}）。",
+                role=role_text,
+                expected=list(expected_roles),
+            )
+        if role_text in seen_roles:
+            raise NumericOutputError(ERROR_OUTPUT_INVALID_AXES, f"轴角色 {role_text} 重复。", role=role_text)
+        seen_roles.add(role_text)
+        if values is None:
+            raise NumericOutputError(ERROR_OUTPUT_INVALID_AXES, f"轴 {role_text} 缺少坐标 values。", axis=role_text)
+        raw = np.asarray(values)
+        if raw.ndim != 1:
+            raise NumericOutputError(
+                ERROR_OUTPUT_INVALID_AXES,
+                f"轴 {role_text} 的坐标必须是一维数组，收到形状 {list(raw.shape)}。",
+                axis=role_text,
+                shape=[int(value) for value in raw.shape],
+            )
+        try:
+            coordinate = np.array(raw, dtype=np.float64, copy=True)
+        except (TypeError, ValueError) as exc:
+            raise NumericOutputError(
+                ERROR_OUTPUT_INVALID_AXES, f"轴 {role_text} 的坐标不是数值数组：{exc}", axis=role_text
+            ) from exc
+        if coordinate.size == 0:
+            raise NumericOutputError(ERROR_OUTPUT_EMPTY, f"轴 {role_text} 的坐标为空。", axis=role_text)
+        _check_finite(
+            coordinate,
+            ERROR_OUTPUT_NON_FINITE_COORDS,
+            f"轴 {role_text} 的坐标含非有限值。",
+            axis=role_text,
+        )
+        _check_monotonic(coordinate, axis_role=role_text, field="values")
+        axes.append(
+            NumericAxis(
+                role=role_text,
+                values=read_only_array(coordinate),
+                label=_check_label(label, f"axes[{index}].label", default=""),
+                unit=_check_unit(unit, f"axes[{index}].unit"),
+                source=str(source or SOURCE_FILE),
+            )
+        )
+    if seen_roles != set(expected_roles):
+        missing = sorted(set(expected_roles) - seen_roles)
+        raise NumericOutputError(
+            ERROR_OUTPUT_INVALID_AXES,
+            f"{kind} 缺少轴角色：{'、'.join(missing)}。",
+            missing=missing,
+            expected=list(expected_roles),
+        )
+    try:
+        data = np.asarray(output.data, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise NumericOutputError(ERROR_OUTPUT_WRONG_SHAPE, f"体数据 data 不是数值数组：{exc}", field="data") from exc
+    expected_shape = tuple(int(axis.values.size) for axis in axes)
+    if data.ndim != len(axes) or tuple(int(value) for value in data.shape) != expected_shape:
+        raise NumericOutputError(
+            ERROR_OUTPUT_WRONG_SHAPE,
+            f"体数据形状 {list(data.shape)} 与轴长度 {list(expected_shape)} 不一致。",
+            shape=[int(value) for value in data.shape],
+            expected_shape=[int(value) for value in expected_shape],
+        )
+    _check_finite(data, ERROR_OUTPUT_NON_FINITE_VALUES, "体数据 data 含非有限值（不允许 NaN 或无穷）。", field="data")
+    data = np.array(data, dtype=np.float64, copy=True)
+    _check_output_bytes((data, *[axis.values for axis in axes]), "体数据")
+    return NumericVolumeResult(
+        data=read_only_array(data),
+        axes=tuple(axes),
+        kind=kind,
+        label=_check_label(output.label, "label", default=""),
+        unit=_check_unit(output.unit, "unit"),
+        name=_check_label(output.name, "name", default=""),
+        title=_check_label(output.title, "title", default=""),
+        params=_json_params(output.params),
+    )
+
+
+def validate_numeric_output(output, kind: str):
+    """校验数值输出并转成只读的宿主拥有结果；不合格时抛 NumericOutputError。"""
+    kind_text = str(kind or "")
+    if kind_text == ACTION_KIND_CURVE:
+        return _validate_curve_output(output)
+    if kind_text == ACTION_KIND_CURVES:
+        return _validate_curves_output(output)
+    if kind_text == ACTION_KIND_MAP2D:
+        return _validate_map_output(output)
+    if kind_text == ACTION_KIND_VOLUME3D:
+        return _validate_volume_output(output, ACTION_KIND_VOLUME3D)
+    if kind_text == ACTION_KIND_VOLUME4D:
+        return _validate_volume_output(output, ACTION_KIND_VOLUME4D)
+    raise NumericOutputError(
+        ERROR_OUTPUT_WRONG_KIND,
+        f"未知的输出类型 {kind!r}。",
+        expected_kind=kind_text,
+    )
+
+
+def _array_digest(values) -> str:
+    array = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
+    return hashlib.sha256(array.astype("<f8", copy=False).tobytes(order="C")).hexdigest()
+
+
+def _array_preview(values) -> list:
+    array = np.asarray(values, dtype=np.float64).reshape(-1)
+    return [float(value) for value in array[:PREVIEW_VALUES]]
+
+
+def _axis_summary(axis: NumericAxis, *, size: Optional[int] = None) -> Dict[str, Any]:
+    values = np.asarray(axis.values, dtype=np.float64).reshape(-1)
+    return {
+        "role": str(axis.role),
+        "label": str(axis.label or ""),
+        "unit": str(axis.unit or ""),
+        "source": str(axis.source or SOURCE_INDEX),
+        "size": int(values.size if size is None else size),
+        "start": float(values[0]) if values.size else None,
+        "end": float(values[-1]) if values.size else None,
+        "monotonic": True,
+    }
+
+
+def describe_numeric_result(kind: str, result) -> Dict[str, Any]:
+    """生成可 JSON 序列化的结果校验摘要（形状、坐标、单位、有限值与摘要）。"""
+    kind_text = str(kind or "")
+    if kind_text == ACTION_KIND_CURVE:
+        data = np.asarray(result.y, dtype=np.float64)
+        label, unit = str(result.y_label), str(result.y_unit)
+        axes = [
+            NumericAxis(
+                role="x", values=result.x, label=str(result.x_label),
+                unit=str(result.x_unit), source=SOURCE_FILE,
+            )
+        ]
+        series_labels = []
+        shape = [int(data.size)]
+    elif kind_text == ACTION_KIND_CURVES:
+        rows = [np.asarray(item.y, dtype=np.float64) for item in result.series]
+        data = np.stack(rows, axis=0)
+        label, unit = str(result.y_label), str(result.y_unit)
+        axes = [
+            NumericAxis(
+                role="x", values=result.x, label=str(result.x_label),
+                unit=str(result.x_unit), source=SOURCE_FILE,
+            )
+        ]
+        series_labels = [str(item.label) for item in result.series]
+        shape = [int(data.shape[0]), int(data.shape[1])]
+    elif kind_text == ACTION_KIND_MAP2D:
+        data = np.asarray(result.data, dtype=np.float64)
+        label, unit = str(result.value_label), str(result.value_unit)
+        axes = [
+            NumericAxis(
+                role="x", values=result.x, label=str(result.x_label),
+                unit=str(result.x_unit), source=SOURCE_FILE,
+            ),
+            NumericAxis(
+                role="y", values=result.y, label=str(result.y_label),
+                unit=str(result.y_unit), source=SOURCE_FILE,
+            ),
+        ]
+        series_labels = []
+        shape = [int(value) for value in data.shape]
+    elif kind_text in VOLUME_ACTION_KINDS:
+        data = np.asarray(result.data, dtype=np.float64)
+        label, unit = str(result.label), str(result.unit)
+        axes = list(result.axes)
+        series_labels = []
+        shape = [int(value) for value in data.shape]
+    else:
+        raise NumericOutputError(ERROR_OUTPUT_WRONG_KIND, f"未知的输出类型 {kind!r}。")
+    finite = int(np.isfinite(data).sum())
+    total = int(data.size)
+    return {
+        "kind": kind_text,
+        "shape": shape,
+        "axes": [_axis_summary(axis) for axis in axes],
+        "series_labels": series_labels,
+        "label": label,
+        "unit": unit,
+        "finite": finite,
+        "total": total,
+        "missing": int(total - finite),
+        "min": float(np.min(data)) if total else None,
+        "max": float(np.max(data)) if total else None,
+        "values_sha256": _array_digest(data),
+        "preview": _array_preview(data),
+    }
+
+
+def validate_and_describe_numeric_output(output, kind: str):
+    validated = validate_numeric_output(output, kind)
+    return validated, describe_numeric_result(kind, validated)
+
+
+@dataclass(frozen=True)
+class NumericTaskOutcome:
+    """数值任务的结果对象（同时挂在 handle.result() 与 handle.outcome 上）。"""
+
+    task_id: str
+    status: str
+    ok: bool
+    code: str = ""
+    message: str = ""
+    receipt: Mapping[str, Any] = field(default_factory=dict)
+    result: Any = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
+_TERMINAL_TASK_STATUSES = ("succeeded", "failed", "cancelled", "timeout")
+
+
+class NumericTaskHandle:
+    """一次宿主管理的数值任务句柄：任务 id、进度、取消与结果 future。"""
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        plugin_id: str,
+        action_id: str,
+        plugin_version: str = "",
+        binding: Optional[Mapping[str, Any]] = None,
+        title: str = "",
+        timeout: Optional[float] = None,
+        base_receipt: Optional[Mapping[str, Any]] = None,
+    ):
+        self.task_id = str(task_id)
+        self.plugin_id = str(plugin_id)
+        self.action_id = str(action_id)
+        self.plugin_version = str(plugin_version or "")
+        self._binding = copy.deepcopy(dict(binding or {}))
+        self.title = str(title or "")
+        self.timeout = None if timeout is None else float(timeout)
+        self._cancel = CancelToken()
+        self._future = concurrent.futures.Future()
+        self._lock = threading.Lock()
+        self._status = "queued"
+        self._progress = 0.0
+        self._message = ""
+        self._receipt = None
+        self._outcome = None
+        base = copy.deepcopy(dict(base_receipt or {}))
+        base.setdefault("ok", False)
+        base.setdefault("status", "queued")
+        base.setdefault("code", "")
+        base.setdefault("message", "")
+        base.setdefault("request_id", "")
+        base.setdefault("action_id", self.action_id)
+        base.setdefault("plugin_id", self.plugin_id)
+        base.setdefault("plugin_version", self.plugin_version)
+        base.setdefault("task_id", self.task_id)
+        base.setdefault("trial", False)
+        base.setdefault("binding", copy.deepcopy(self._binding))
+        base.setdefault("validation", None)
+        base.setdefault("provenance", None)
+        base.setdefault("result", None)
+        base.setdefault("details", {})
+        self._base_receipt = base
+
+    def _is_terminal_locked(self) -> bool:
+        return self._status in _TERMINAL_TASK_STATUSES
+
+    @property
+    def binding(self) -> Dict[str, Any]:
+        return copy.deepcopy(self._binding)
+
+    @property
+    def cancel_token(self) -> CancelToken:
+        return self._cancel
+
+    @property
+    def cancelled(self) -> bool:
+        return bool(self._cancel.cancelled) or self.status in ("cancelled", "timeout")
+
+    @property
+    def status(self) -> str:
+        with self._lock:
+            return self._status
+
+    @property
+    def progress(self) -> float:
+        with self._lock:
+            return float(self._progress)
+
+    @property
+    def progress_message(self) -> str:
+        with self._lock:
+            return self._message
+
+    @property
+    def result_future(self):
+        """兼容别名：底层 concurrent.futures.Future。"""
+        return self._future
+
+    @property
+    def future(self):
+        return self._future
+
+    @property
+    def outcome(self) -> Optional[NumericTaskOutcome]:
+        with self._lock:
+            return self._outcome
+
+    @property
+    def receipt(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._receipt is not None:
+                return copy.deepcopy(self._receipt)
+            receipt = copy.deepcopy(self._base_receipt)
+            receipt["status"] = self._status
+            receipt["progress"] = float(self._progress)
+            receipt["progress_message"] = self._message
+            return receipt
+
+    def done(self) -> bool:
+        with self._lock:
+            return self._is_terminal_locked()
+
+    def cancel(self) -> None:
+        self._cancel.cancel()
+
+    def report_progress(self, fraction, message: str = "") -> float:
+        try:
+            value = float(fraction)
+        except (TypeError, ValueError):
+            return self.progress
+        if not np.isfinite(value):
+            return self.progress
+        value = min(1.0, max(0.0, value))
+        with self._lock:
+            if self._is_terminal_locked():
+                return float(self._progress)
+            if value > self._progress:
+                self._progress = value
+            if message is not None:
+                self._message = str(message)
+            return float(self._progress)
+
+    def _set_status(self, status: str) -> None:
+        with self._lock:
+            if not self._is_terminal_locked():
+                self._status = str(status)
+
+    def _fail(self, code: str, message: str = "", *, status: str = "failed", details=None) -> bool:
+        status_text = str(status or "failed")
+        if status_text not in _TERMINAL_TASK_STATUSES or status_text == "succeeded":
+            status_text = "failed"
+        error_code = str(code or "failed")
+        error_message = str(message or error_code)
+        error_details = copy.deepcopy(dict(details or {}))
+        with self._lock:
+            if self._is_terminal_locked():
+                return False
+            self._status = status_text
+            receipt = copy.deepcopy(self._base_receipt)
+            receipt.update(
+                {
+                    "ok": False,
+                    "status": status_text,
+                    "code": error_code,
+                    "message": error_message,
+                    "details": copy.deepcopy(error_details),
+                }
+            )
+            self._receipt = receipt
+            outcome = NumericTaskOutcome(
+                task_id=self.task_id,
+                status=status_text,
+                ok=False,
+                code=error_code,
+                message=error_message,
+                receipt=copy.deepcopy(receipt),
+                result=None,
+                details=copy.deepcopy(error_details),
+            )
+            self._outcome = outcome
+        self._future.set_exception(
+            NumericTaskError(error_code, error_message, status=status_text, details=error_details)
+        )
+        return True
+
+    def _succeed(self, receipt: Mapping[str, Any], result) -> bool:
+        with self._lock:
+            if self._is_terminal_locked():
+                return False
+            self._status = "succeeded"
+            self._progress = 1.0
+            final = copy.deepcopy(dict(receipt))
+            final.update({"ok": True, "status": "succeeded", "code": "", "message": ""})
+            self._receipt = final
+            outcome = NumericTaskOutcome(
+                task_id=self.task_id,
+                status="succeeded",
+                ok=True,
+                code="",
+                message="",
+                receipt=copy.deepcopy(final),
+                result=result,
+                details={},
+            )
+            self._outcome = outcome
+        self._future.set_result(outcome)
+        return True
+
+    def add_done_callback(self, callback) -> None:
+        self._future.add_done_callback(callback)
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        done, _pending = concurrent.futures.wait([self._future], timeout=timeout)
+        return bool(done)
+
+    def result(self, timeout: Optional[float] = None) -> NumericTaskOutcome:
+        return self._future.result(timeout=timeout)
+
+    def __await__(self):
+        import asyncio
+
+        return asyncio.wrap_future(self._future).__await__()
+
+
+class PluginHostV6(PluginHostV5):
+    """API 6 宿主：向后兼容旧接口，增加可调用动作与宿主管理的数值任务。"""
+
+    api_version = 6
+
+    @abc.abstractmethod
+    def capture_numeric_input(
+        self,
+        kind: str,
+        *,
+        source_id: str = "",
+        page_id: str = "",
+        ranges=None,
+        frames=None,
+        reference_frames=None,
+        output_kind: Optional[str] = None,
+    ) -> NumericInput:
+        """抓取一份只读数值输入（curve / curves / map2d / volume3d / volume4d）。"""
+
+    @abc.abstractmethod
+    def submit_numeric_task(
+        self,
+        action_id: str,
+        inputs,
+        params: Optional[Mapping[str, Any]] = None,
+        *,
+        work=None,
+        title: str = "",
+        timeout: Optional[float] = None,
+        trial: bool = False,
+    ) -> NumericTaskHandle:
+        """按已声明动作提交一次宿主管理的数值任务，返回句柄。
+
+        inputs 是一个或一组 NumericInput；work 为空时调用插件的
+        compute_numeric_action；给出时签名为 work(inputs, params, cancel, progress)。
+        """
+
+    @abc.abstractmethod
+    def cancel_numeric_task(self, handle: NumericTaskHandle) -> bool:
+        """请求取消数值任务；返回是否找到了未结束的任务。"""
+
+    @abc.abstractmethod
+    def numeric_task_status(self, handle: NumericTaskHandle) -> Dict[str, Any]:
+        """返回任务的 JSON 安全状态摘要（状态、进度、消息、错误码）。"""

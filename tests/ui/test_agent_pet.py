@@ -10,19 +10,28 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QPushButton, QWidget
 
 from bandscope.agent.credentials import Provider, ProviderStore
 from bandscope.agent.deepseek import ENDPOINT, MODEL
 from bandscope.agent.sessions import SessionStore
+from bandscope.agent.skills import SkillStore
 from bandscope.ui import theme
-from bandscope.ui.agent_common import _Approval
 from bandscope.ui.agent_config import AgentConfig
 from bandscope.ui.agent_dialog import AgentDialog
 from bandscope.ui.agent_pet import IDLE, UNREAD, WAITING, WORKING, AgentPet, AgentStateMark, attach_state_mark
 from tests.support.agent import MemoryStore
+from tests.ui.test_agent_dialog_binding import FakeController
+
+QUESTION_CARD = {
+    "kind": "question", "id": "pet-question", "status": "open",
+    "questions": [{"id": "q", "prompt": "继续吗？", "context": "", "selection": "single",
+                   "options": [{"id": "a", "label": "继续", "reason": "", "recommended": True},
+                               {"id": "b", "label": "暂停", "reason": "", "recommended": False}],
+                   "allow_text": False, "unit": ""}],
+}
 
 
 class _NoSources:
@@ -76,29 +85,16 @@ class _Host(QWidget):
         dialog.activateWindow()
 
 
-class _Turn:
-    """_finish() 只读回合的累计量与 report()；不发起任何请求。"""
-
-    messages = []
-    tokens = 0
-    used = 0
-    last_call_id = ""
-
-    def report(self):
-        return {"model": "deepseek-flash", "endpoint_host": "api.deepseek.com", "effort": "max",
-                "instruction": "测试提示", "prompt_fingerprint": "0" * 16, "tool_fingerprint": "1" * 16,
-                "tools": [], "context_window": 1_000_000, "steps_limit": 0, "budget": 0,
-                "requests": [], "compactions": [], "recovery_rounds": 0, "tokens": 0, "context_tokens": 0}
-
-
 def _dialog(case):
-    """一个隔离的 Agent 窗口：内存凭据、临时会话目录、离屏宿主。"""
+    """一个隔离的 Agent 窗口：内存凭据、临时会话目录、离屏宿主与替身控制器。"""
     tmp = tempfile.TemporaryDirectory()
     case.addCleanup(tmp.cleanup)
     store = MemoryStore()
     provider = Provider(ProviderStore.new_id(), "DeepSeek", ENDPOINT, MODEL, "test-only")
     store.save(provider)
-    config = AgentConfig(store=store, sessions=SessionStore(Path(tmp.name) / "sessions"))
+    skill_store = SkillStore(Path(tmp.name) / "skills")
+    config = AgentConfig(store=store, sessions=SessionStore(Path(tmp.name) / "sessions"),
+                         skill_store=skill_store)
     host = _Host(config, _Settings())
     host.resize(1200, 800)
     host.show()
@@ -106,12 +102,14 @@ def _dialog(case):
     models = patch("bandscope.ui.agent_dialog.list_models", lambda key, endpoint, timeout=30: [MODEL])
     models.start()
     case.addCleanup(models.stop)
-    panel = AgentDialog(host)
+    controller = FakeController(host, config)
+    panel = AgentDialog(host, controller=controller, skill_store=skill_store)
+    controller.listener = panel._on_event
     host.agent_dialog = panel
     case.addCleanup(panel.close)
     QApplication.instance().processEvents()
     panel.pet._app_active = lambda: True  # 离屏环境里应用拿不到激活状态
-    return panel, host, provider
+    return panel, host, provider, controller
 
 
 def _mouse(kind, widget, pos, button=Qt.LeftButton, buttons=Qt.LeftButton):
@@ -174,22 +172,36 @@ class _DialogCase(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.panel, self.host, self.provider = _dialog(self)
+        self.panel, self.host, self.provider, self.controller = _dialog(self)
 
 
 class ActivityTests(_DialogCase):
-    def test_states_come_from_the_window_fields(self):
-        panel = self.panel
+    def test_states_come_from_controller_snapshot_and_pending_cards(self):
+        panel, controller = self.panel, self.controller
+        panel.show()
+        self.app.processEvents()
         self.assertEqual(panel.activity(), (IDLE, "空闲"))
-        panel.turn = _Turn()
-        self.assertEqual(panel.activity(), (WORKING, "正在执行工具调用"))
-        panel.replies = object()
+        controller.update(running=True, state="preparing", can_stop=True)
+        self.assertEqual(panel.activity(), (WORKING, "正在准备任务"))
+        controller.update(running=True, state="running")
         self.assertEqual(panel.activity(), (WORKING, "正在思考…"))
-        panel._card, panel._pending, panel._awaiting_name = object(), object(), "export_1d"
+        controller.update(running=True, state="waiting_background")
+        self.assertEqual(panel.activity(), (WORKING, "正在后台计算…"))
+        controller.update(running=True, state="waiting_answer")
+        self.assertEqual(panel.activity(), (WAITING, "正在等你回答"))
+        controller.update(running=True, state="waiting_approval")
+        self.assertEqual(panel.activity(), (WAITING, "正在等你确认"))
+        controller.update(running=True, state="waiting_plan")
+        self.assertEqual(panel.activity(), (WAITING, "正在等你确认计划"))
+        controller.update(running=True, state="running")
+        controller.push_card(QUESTION_CARD)
+        self.assertEqual(panel.activity(), (WAITING, "正在等你回答"))
+        controller.push_card(dict(QUESTION_CARD, status="answered"))
+        controller.update(running=False, state="idle", can_stop=False)
+        self.assertEqual(panel.activity(), (IDLE, "空闲"))
+        panel._confirming, panel._awaiting_name = True, "export_1d"
         self.assertEqual(panel.activity(), (WAITING, "正在等你确认：export_1d"))
-        panel._card = panel._pending = None
-        panel._awaiting_name = ""
-        panel.turn = panel.replies = None
+        panel._confirming, panel._awaiting_name = False, ""
         panel._mcp_seen = time.monotonic()
         self.assertEqual(panel.activity(), (WORKING, "外部 MCP 客户端正在操作"))
         panel._mcp_seen = 0.0
@@ -197,48 +209,49 @@ class ActivityTests(_DialogCase):
         self.assertEqual(panel.activity(), (UNREAD, "回复已完成，点开查看"))
 
     def test_finish_while_hidden_leaves_an_unread_mark_that_showing_clears(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel._record({"kind": "assistant", "text": "已改好"})
-        panel.turn = _Turn()
+        controller.update(running=True, state="running", can_stop=True)
         panel.hide()
-        panel._finish()
-        self.assertEqual(panel.activity(), (UNREAD, "回复已完成，点开查看"))
+        controller.update(running=False, state="done", can_stop=False)
+        self.assertEqual(panel.activity(), (UNREAD, "任务已完成，点开查看"))
         self.assertEqual(panel.pet._state, UNREAD)
-        self.assertIn("回复已完成", panel.pet.toolTip())
+        self.assertIn("已完成", panel.pet.toolTip())
         panel.show()
         self.app.processEvents()
         self.assertEqual(panel.activity()[0], IDLE)
 
     def test_a_notice_ends_the_turn_as_an_unread_stop(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel.hide()
-        panel.turn = _Turn()
-        panel._record({"kind": "notice", "text": "已停止 · 你已拒绝本次操作。"})
-        panel._finish()
+        controller.update(running=True, state="running", can_stop=True)
+        controller.push_notice("已停止 · 你已拒绝本次操作。")
+        controller.update(running=False, state="stopped", can_stop=False)
         self.assertEqual(panel.activity(), (UNREAD, "已停止 · 你已拒绝本次操作。"))
 
     def test_finish_while_visible_leaves_no_mark(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel.show()
-        panel.turn = _Turn()
-        panel._finish()
+        self.app.processEvents()
+        controller.update(running=True, state="running", can_stop=True)
+        controller.update(running=False, state="done", can_stop=False)
         self.assertEqual(panel.activity()[0], IDLE)
 
     def test_external_tool_call_reads_as_working_for_a_moment(self):
         panel = self.panel
-        panel._report("describe_page", {"page_id": "p"}, {"ok": True, "kind": "3d", "selection_ids": []}, "mcp")
+        panel._report("describe_page", {"page_id": "p"},
+                      {"ok": True, "kind": "3d", "selection_ids": []}, "mcp")
         self.assertEqual(panel.activity(), (WORKING, "外部 MCP 客户端正在操作"))
         panel._mcp_seen = time.monotonic() - 5
         self.assertEqual(panel.activity()[0], IDLE)
 
 
 class SurfaceTests(_DialogCase):
-    def test_minimize_folds_into_the_pet_and_keeps_the_turn(self):
-        panel = self.panel
+    def test_minimize_folds_into_the_pet_and_keeps_the_task(self):
+        panel, controller = self.panel, self.controller
         panel.show()
         self.app.processEvents()
-        turn = _Turn()
-        panel.turn = turn
+        controller.update(running=True, state="running", can_stop=True)
         bridge = panel.bridge
         panel.config.set_temp_key(self.provider.id, "session-only")
         panel.showMinimized()
@@ -248,7 +261,7 @@ class SurfaceTests(_DialogCase):
         self.assertFalse(panel.isMinimized())
         self.assertEqual(panel.surface, "pet")
         self.assertTrue(panel.pet.isVisible())
-        self.assertIs(panel.turn, turn)
+        self.assertTrue(controller.snapshot()["running"])
         self.assertIs(panel.bridge, bridge)
         self.assertEqual(panel.config.temp_keys.get(self.provider.id), "session-only")
 
@@ -279,33 +292,28 @@ class SurfaceTests(_DialogCase):
         self.assertEqual(panel.config.temp_keys, {})
 
     def test_pending_card_reads_as_waiting_while_collapsed(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel.show()
+        self.app.processEvents()
         panel.collapse()
-        seen = {}
-
-        def decide():
-            seen["state"] = panel.activity()[0]
-            seen["surface"] = panel.surface
-            seen["pet"] = panel.pet._state
-            panel._card._decide(True)
-
-        QTimer.singleShot(0, decide)
-        panel._approve("Agent", "export_1d", {"filename": "a.csv"})
+        controller.push_card(QUESTION_CARD)
+        seen = {"state": panel.activity()[0], "surface": panel.surface, "pet": panel.pet._state}
         self.assertEqual(seen, {"state": WAITING, "surface": "pet", "pet": WAITING})
+        controller.push_card(dict(QUESTION_CARD, status="answered"))
         self.assertEqual(panel.activity()[0], IDLE)
 
     def test_reopening_scrolls_to_the_pending_card(self):
-        panel = self.panel
-        card = _Approval("Agent 请求执行 export_1d", "{}")
-        panel._add(card)
-        panel._card = card
-        panel.turn = _Turn()  # 卡片挂起时回合一定在跑，重新显示不会重载会话
-        panel.hide_pet()
+        panel, controller = self.panel, self.controller
+        panel.show()
+        self.app.processEvents()
+        controller.push_card(QUESTION_CARD)
+        panel.collapse()
+        self.app.processEvents()
         with patch.object(panel.scroll, "ensureWidgetVisible") as ensure:
             panel.show()
             self.app.processEvents()
-        ensure.assert_called_once_with(card)
+        ensure.assert_called_once()
+        self.assertIs(ensure.call_args[0][0], panel._waiting_widget)
 
     def test_confirm_while_collapsed_returns_to_the_window_first(self):
         panel = self.panel
@@ -325,26 +333,25 @@ class SurfaceTests(_DialogCase):
         self.assertEqual(panel.activity()[0], IDLE)
 
     def test_waiting_while_hidden_notifies_once_per_entry(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel.hide_pet()
-        panel._card, panel._pending, panel._awaiting_name = object(), object(), "export_1d"
-        panel._emit_activity()
+        controller.update(running=True, state="waiting_approval", can_stop=True)
         panel._emit_activity()
         self.assertEqual(self.host.toast_manager.shown,
-                         [("Agent 正在等你确认：export_1d", "info", "Agent")])
-        panel._card = panel._pending = None
-        panel._awaiting_name = ""
+                         [("Agent 正在等你确认", "info", "Agent")])
+        controller.update(state="running")
         panel._emit_activity()
-        panel._card, panel._pending = object(), object()
+        controller.update(state="waiting_answer")
         panel._emit_activity()
         self.assertEqual(len(self.host.toast_manager.shown), 2)
+        self.assertEqual(self.host.toast_manager.shown[-1],
+                         ("Agent 正在等你回答", "info", "Agent"))
 
     def test_waiting_with_the_pet_or_window_on_screen_does_not_notify(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel.show()
         panel.collapse()
-        panel._card, panel._pending = object(), object()
-        panel._emit_activity()
+        controller.update(running=True, state="waiting_approval", can_stop=True)
         panel._surface = "window"
         panel._emit_activity()
         self.assertEqual(self.host.toast_manager.shown, [])
@@ -478,19 +485,20 @@ class ScopeTests(_DialogCase):
 class LampTests(_DialogCase):
     def _state(self, name):
         """把窗口摆成指定状态并让灯珠跟上。"""
-        panel = self.panel
-        panel._card = panel._pending = None
+        panel, controller = self.panel, self.controller
         panel._confirming = False
         panel._awaiting_name = ""
         panel._unread = False
         panel._mcp_seen = 0.0
-        panel.turn = panel.replies = None
         if name == WORKING:
-            panel.turn = _Turn()
+            controller.update(running=True, state="running", can_stop=True)
         elif name == WAITING:
-            panel._card = panel._pending = object()
+            controller.update(running=True, state="waiting_approval", can_stop=True)
         elif name == UNREAD:
+            controller.update(running=False, state="idle", can_stop=False)
             panel._unread = True
+        else:
+            controller.update(running=False, state="idle", can_stop=False)
         panel._emit_activity()
         return panel.pet
 
@@ -568,9 +576,9 @@ class MaskTests(_DialogCase):
         self.assertFalse(mask.contains(QPoint(1, pet.HEIGHT - 1)))
 
     def test_waiting_enlarges_the_figure_and_keeps_the_corners_free(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         panel.collapse()
-        panel._card = panel._pending = object()
+        controller.update(running=True, state="waiting_approval", can_stop=True)
         panel._emit_activity()
         pet = panel.pet
         _converge(pet)
@@ -598,7 +606,7 @@ class RingTests(_DialogCase):
 
 class MarkTests(_DialogCase):
     def test_mark_shows_only_while_the_pet_is_hidden_and_busy(self):
-        panel = self.panel
+        panel, controller = self.panel, self.controller
         button = QPushButton("Agent")
         button.setFixedSize(74, 32)
         self.addCleanup(button.deleteLater)
@@ -607,9 +615,11 @@ class MarkTests(_DialogCase):
         self.assertIs(attach_state_mark(button, panel), mark)
         self.assertIsInstance(mark, AgentStateMark)
         self.assertFalse(mark.isVisible())
+        panel.show()
+        self.app.processEvents()
         panel.hide_pet()
         self.assertFalse(mark.isVisible())
-        panel.turn = _Turn()
+        controller.update(running=True, state="running", can_stop=True)
         panel._emit_activity()
         self.assertTrue(mark.isVisible())
         self.assertEqual(mark._state, WORKING)
@@ -617,7 +627,7 @@ class MarkTests(_DialogCase):
         panel._emit_activity()
         self.assertFalse(mark.isVisible())
         panel._surface = "hidden"
-        panel.turn = None
+        controller.update(running=False, state="idle", can_stop=False)
         panel._emit_activity()
         self.assertFalse(mark.isVisible())
 

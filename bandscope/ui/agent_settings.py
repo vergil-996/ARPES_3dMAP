@@ -6,22 +6,38 @@ from urllib.parse import urlsplit
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPlainTextEdit, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from bandscope.agent.credentials import Provider, ProviderStore, default_name
 from bandscope.agent.deepseek import ENDPOINT, MAX_CONTEXT, MIN_CONTEXT, MODEL, list_models
 from bandscope.agent.tools import Rejected
 from bandscope.ui import theme
-from bandscope.ui.agent_common import _HINTS, _button, _card, _note, _style_form
+from bandscope.ui.agent_common import (
+    _HINTS, WheelLockedComboBox, WheelLockedSpinBox, _button, _card, _note, _style_form,
+    open_skill_store,
+)
 from bandscope.ui.agent_config import MAX_SESSION_TOKENS, MAX_STEPS
-from bandscope.ui.ui_controls import ChevronComboBox
 
 PRESETS = (("DeepSeek", ENDPOINT), ("OpenAI", "https://api.openai.com/v1"),
            ("OpenRouter", "https://openrouter.ai/api/v1"),
            ("本机 Ollama", "http://localhost:11434/v1"), ("自定义", ""))
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+BUILTIN_SKILL_NAMES = ("计划模式", "目标模式")
+SKILL_EMPTY_TEXT = ("还没有保存的 Skill。完成一次分析后，可以在对话里说"
+                    "『把刚才的流程保存为 Skill』。")
+_SKILL_ERRORS = {
+    "name_conflict": "另一个 Skill 已使用这个名称，请换一个名称。",
+    "reserved_name": "「计划模式」「目标模式」是内置 Skill 名称，不能使用。",
+    "invalid_name": "请填写 1–60 个字符的名称。",
+    "invalid_summary": "请填写 1–200 个字符的简介。",
+    "invalid_body": "执行说明不能为空，长度不超过 20000 个字符。",
+    "invalid_content": "内容包含不能保存的绝对路径、密钥或数据标识。",
+    "not_found": "这个 Skill 已不存在，请刷新列表。",
+    "damaged": "原 Skill 文件已损坏，无法覆盖。",
+    "write_failed": "写入失败，请检查磁盘空间和文件权限。",
+}
 
 
 class AgentSettingsPanel(QWidget):
@@ -30,7 +46,7 @@ class AgentSettingsPanel(QWidget):
     models_ready = pyqtSignal(str, list)
     models_failed = pyqtSignal(str, str)
 
-    def __init__(self, config, dialog_provider=None, parent=None):
+    def __init__(self, config, dialog_provider=None, parent=None, skill_store=None):
         super().__init__(parent)
         self.config = config
         self.dialog_provider = dialog_provider or (lambda: None)
@@ -38,13 +54,30 @@ class AgentSettingsPanel(QWidget):
         self.draft = False
         self._loading = False
         self._connected = None
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        self._skills = {}
+        self._selected_skill_id = None
+        self._editing_skill = False
+        if skill_store is None:
+            skill_store = getattr(config, "skill_store", None)
+        self.skill_store = skill_store if skill_store is not None else open_skill_store()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.general_page = QWidget()
+        layout = QVBoxLayout(self.general_page)
+        layout.setContentsMargins(0, 12, 14, 0)
         layout.setSpacing(16)
         layout.addWidget(self._service_card())
         layout.addWidget(self._limits_card())
         layout.addWidget(self._mcp_card())
         layout.addStretch(1)
+        self.skill_page = self._skill_page()
+        self.tabs.addTab(self.general_page, "模型与授权")
+        self.tabs.addTab(self.skill_page, "Skill")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        outer.addWidget(self.tabs)
         self.models_ready.connect(self._apply_models)
         self.models_failed.connect(self._models_failed)
         self.config.changed.connect(self._reload)
@@ -75,14 +108,14 @@ class AgentSettingsPanel(QWidget):
 
         form = QFormLayout()
         form.setSpacing(8)
-        self.preset = ChevronComboBox()
+        self.preset = WheelLockedComboBox()
         for label, _endpoint in PRESETS:
             self.preset.addItem(label)
         self.name = QLineEdit()
         self.endpoint = QLineEdit()
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.Password)
-        self.model = ChevronComboBox()
+        self.model = WheelLockedComboBox()
         self.model.setEditable(True)
         self.model.setInsertPolicy(QComboBox.NoInsert)
         self.model.lineEdit().setPlaceholderText("从服务读取，或手动输入模型名")
@@ -262,15 +295,15 @@ class AgentSettingsPanel(QWidget):
         row.addWidget(self.folder, 1)
         row.addWidget(_button("选择目录", self._folder))
         row.addWidget(_button("撤销", lambda: self.config.set_directory(None), "quiet"))
-        self.context = QSpinBox()
+        self.context = WheelLockedSpinBox()
         self.context.setRange(MIN_CONTEXT, MAX_CONTEXT)
         self.context.setSingleStep(10_000)
         self.context.setGroupSeparatorShown(True)
         self.context.setSuffix(" tokens")
-        self.steps = QSpinBox()
+        self.steps = WheelLockedSpinBox()
         self.steps.setRange(0, MAX_STEPS)
         self.steps.setSpecialValueText("不限")
-        self.session_tokens = QSpinBox()
+        self.session_tokens = WheelLockedSpinBox()
         self.session_tokens.setRange(0, MAX_SESSION_TOKENS)
         self.session_tokens.setSingleStep(100_000)
         self.session_tokens.setGroupSeparatorShown(True)
@@ -287,7 +320,7 @@ class AgentSettingsPanel(QWidget):
         box.addLayout(form)
         box.addWidget(_note("上下文长度默认 1,000,000 tokens，接近上限时自动压缩较早的对话。"
                             "单轮请求上限和单会话最大 token 默认为不限，与主流 coding agent 相同。"
-                            "「始终授权」会直接向模型或已配对的 MCP 客户端发送授权数据源的图片，"
+                            "「始终允许」会直接向模型或已配对的 MCP 客户端发送授权数据源的图片，"
                             "并将导出文件写入所选目录。登记科研结果仍需确认。"))
         self.context.valueChanged.connect(self._limits_changed)
         self.steps.valueChanged.connect(self._limits_changed)
@@ -371,6 +404,239 @@ class AgentSettingsPanel(QWidget):
         for button in (self.enable, self.copy, self.revoke):
             button.setEnabled(True)
 
+    # -------------------------------------------------------------------- Skill
+
+    def _skill_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 12, 14, 0)
+        layout.setSpacing(10)
+        self.skill_notice = _note("")
+        self.skill_notice.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.skill_notice)
+        self.skill_damaged = _note("")
+        self.skill_damaged.setStyleSheet(f"color: {theme.WARNING}; font-size: 12px;")
+        self.skill_damaged.hide()
+        layout.addWidget(self.skill_damaged)
+        self.skill_empty_panel = QWidget()
+        empty_layout = QVBoxLayout(self.skill_empty_panel)
+        empty_layout.setContentsMargins(20, 20, 20, 20)
+        empty_layout.addStretch(1)
+        self.skill_empty_label = QLabel(SKILL_EMPTY_TEXT)
+        self.skill_empty_label.setWordWrap(True)
+        self.skill_empty_label.setAlignment(Qt.AlignCenter)
+        self.skill_empty_label.setTextFormat(Qt.PlainText)
+        self.skill_empty_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 13px;")
+        empty_layout.addWidget(self.skill_empty_label)
+        empty_layout.addStretch(1)
+        layout.addWidget(self.skill_empty_panel, 1)
+        self.skill_content = QWidget()
+        content = QHBoxLayout(self.skill_content)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(12)
+        self.skill_list = QListWidget()
+        self.skill_list.setAccessibleName("用户保存的 Skill")
+        self.skill_list.setMinimumWidth(170)
+        self.skill_list.setMaximumWidth(230)
+        self.skill_list.currentItemChanged.connect(self._skill_selected)
+        content.addWidget(self.skill_list)
+        detail = QVBoxLayout()
+        detail.setSpacing(8)
+        self.skill_title = QLabel("")
+        self.skill_title.setStyleSheet(theme.card_title_qss())
+        self.skill_title.setWordWrap(True)
+        detail.addWidget(self.skill_title)
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.skill_name = QLineEdit()
+        self.skill_name.setReadOnly(True)
+        self.skill_summary = QLineEdit()
+        self.skill_body = QPlainTextEdit()
+        self.skill_body.setMinimumHeight(180)
+        for field in (self.skill_name, self.skill_summary, self.skill_body):
+            field.setStyleSheet(theme.value_input_qss())
+        form.addRow("名称", self.skill_name)
+        form.addRow("简介", self.skill_summary)
+        form.addRow("执行说明", self.skill_body)
+        _style_form(form)
+        detail.addLayout(form)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.skill_edit_button = _button("编辑", self._skill_edit)
+        self.skill_save_button = _button("保存", self._skill_save, "primary")
+        self.skill_cancel_button = _button("取消", self._skill_cancel, "quiet")
+        self.skill_rename_button = _button("重命名", self._skill_rename)
+        self.skill_delete_button = _button("删除", self._skill_delete, "danger")
+        row.addWidget(self.skill_edit_button)
+        row.addWidget(self.skill_save_button)
+        row.addWidget(self.skill_cancel_button)
+        row.addStretch(1)
+        row.addWidget(self.skill_rename_button)
+        row.addWidget(self.skill_delete_button)
+        detail.addLayout(row)
+        detail.addStretch(1)
+        content.addLayout(detail, 1)
+        layout.addWidget(self.skill_content, 1)
+        self.skill_content.hide()
+        self._set_skill_editing(False)
+        return page
+
+    def _tab_changed(self, index):
+        if self.tabs.widget(index) is self.skill_page:
+            self.refresh_skills()
+
+    def show_skill_page(self):
+        """Switch to the Skill tab and reload its list."""
+        self.tabs.setCurrentWidget(self.skill_page)
+        self.refresh_skills()
+
+    def refresh_skills(self):
+        skills = []
+        try:
+            skills = list(self.skill_store.list())
+        except Exception:
+            skills = []
+        skills = [item for item in skills if getattr(item, "name", "") not in BUILTIN_SKILL_NAMES]
+        self._skills = {item.id: item for item in skills}
+        self.skill_list.blockSignals(True)
+        self.skill_list.clear()
+        for item in sorted(skills, key=lambda skill: (skill.name.casefold(), skill.id)):
+            row = QListWidgetItem(item.name)
+            row.setData(Qt.UserRole, item.id)
+            if getattr(item, "summary", ""):
+                row.setToolTip(item.summary)
+            self.skill_list.addItem(row)
+        self.skill_list.blockSignals(False)
+        damaged = []
+        try:
+            damaged = list(self.skill_store.damaged())
+        except Exception:
+            damaged = []
+        if damaged:
+            self.skill_damaged.setText(f"有 {len(damaged)} 个 Skill 文件无法读取，已保留原文件。")
+            self.skill_damaged.show()
+        else:
+            self.skill_damaged.hide()
+        if not skills:
+            self._selected_skill_id = None
+            self._set_skill_editing(False)
+            self.skill_content.hide()
+            self.skill_empty_panel.show()
+            return
+        self.skill_empty_panel.hide()
+        self.skill_content.show()
+        row_index = 0
+        for index in range(self.skill_list.count()):
+            if self.skill_list.item(index).data(Qt.UserRole) == self._selected_skill_id:
+                row_index = index
+                break
+        self.skill_list.blockSignals(True)
+        self.skill_list.setCurrentRow(row_index)
+        self.skill_list.blockSignals(False)
+        skill_id = self.skill_list.item(row_index).data(Qt.UserRole)
+        self._show_skill(self._skills.get(skill_id))
+
+    def _selected_skill(self):
+        if self._selected_skill_id is None:
+            return None
+        return self._skills.get(self._selected_skill_id)
+
+    def _skill_selected(self, current, _previous):
+        if current is None:
+            return
+        skill = self._skills.get(current.data(Qt.UserRole))
+        self._set_skill_editing(False)
+        self._show_skill(skill)
+
+    def _show_skill(self, skill):
+        if skill is None:
+            return
+        self._selected_skill_id = skill.id
+        self.skill_title.setText(skill.name)
+        self.skill_name.setText(skill.name)
+        self.skill_summary.setText(skill.summary)
+        self.skill_body.setPlainText(skill.body)
+        self._set_skill_editing(False)
+
+    def _set_skill_editing(self, editing):
+        self._editing_skill = bool(editing)
+        self.skill_summary.setReadOnly(not editing)
+        self.skill_body.setReadOnly(not editing)
+        self.skill_name.setReadOnly(True)
+        self.skill_edit_button.setVisible(not editing)
+        self.skill_rename_button.setVisible(not editing)
+        self.skill_delete_button.setVisible(not editing)
+        self.skill_save_button.setVisible(editing)
+        self.skill_cancel_button.setVisible(editing)
+        self.skill_edit_button.setEnabled(not editing)
+
+    def _skill_edit(self):
+        if self._selected_skill() is None:
+            return
+        self.skill_notice.clear()
+        self._set_skill_editing(True)
+        self.skill_summary.setFocus()
+
+    def _skill_cancel(self):
+        skill = self._selected_skill()
+        if skill is not None:
+            self._show_skill(skill)
+        else:
+            self._set_skill_editing(False)
+        self.skill_notice.clear()
+
+    @staticmethod
+    def _skill_error(exc):
+        code = getattr(exc, "code", "")
+        return _SKILL_ERRORS.get(code, "保存失败：" + str(exc))
+
+    def _skill_save(self):
+        skill = self._selected_skill()
+        if skill is None or not self._editing_skill:
+            return
+        summary = self.skill_summary.text().strip()
+        body = self.skill_body.toPlainText().strip()
+        try:
+            self.skill_store.save(skill.name, summary, body, skill_id=skill.id, replace=True)
+        except Exception as exc:
+            self.skill_notice.setText(self._skill_error(exc))
+            return
+        self._set_skill_editing(False)
+        self.refresh_skills()
+        self.skill_notice.setText("已保存修改。")
+
+    def _skill_rename(self):
+        skill = self._selected_skill()
+        if skill is None:
+            return
+        name, accepted = QInputDialog.getText(self, "重命名 Skill", "名称", text=skill.name)
+        name = name.strip()
+        if not accepted or not name or name == skill.name:
+            return
+        try:
+            self.skill_store.rename(skill.id, name)
+        except Exception as exc:
+            self.skill_notice.setText(self._skill_error(exc))
+            return
+        self.refresh_skills()
+        self.skill_notice.setText("已重命名。")
+
+    def _skill_delete(self):
+        skill = self._selected_skill()
+        if skill is None:
+            return
+        if not self._confirm(f"删除 Skill「{skill.name}」？此操作无法撤销。"):
+            return
+        try:
+            self.skill_store.delete(skill.id)
+        except Exception as exc:
+            self.skill_notice.setText(self._skill_error(exc))
+            return
+        self._selected_skill_id = None
+        self._set_skill_editing(False)
+        self.refresh_skills()
+        self.skill_notice.setText("已删除。")
+
     # ------------------------------------------------------------------- shared
 
     def _reload(self):
@@ -401,3 +667,5 @@ class AgentSettingsPanel(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._sync_external()
+        if self.tabs.currentWidget() is self.skill_page:
+            self.refresh_skills()

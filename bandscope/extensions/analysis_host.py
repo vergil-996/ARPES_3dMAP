@@ -15,17 +15,25 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import uuid
 from typing import Callable, Dict, List, Mapping, Optional
 
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from bandscope.extensions.api import (
+    DEFAULT_NUMERIC_TASK_TIMEOUT,
+    ERROR_CANCELLED,
+    ERROR_PLUGIN_ERROR,
+    ERROR_STALE_INSTANCE,
+    ERROR_TIMEOUT,
     MAX_ANALYSIS_QUEUE,
+    MAX_NUMERIC_TASKS,
     AnalysisCancelled,
     AnalysisInput2D,
     AnalysisTaskHandle,
     CancelToken,
+    PluginActionError,
 )
 
 
@@ -294,3 +302,379 @@ class AnalysisTaskRunner(QObject):
         if thread is not None and thread.is_alive():
             thread.join(timeout=max(0, wait_ms) / 1000.0)
         self._thread = None
+
+
+
+# ---------------------------------------------------------------------------
+# 数值任务执行器（API 6）
+# ---------------------------------------------------------------------------
+
+
+class _NumericTask:
+    __slots__ = (
+        "handle",
+        "work",
+        "validate",
+        "plugin_id",
+        "task_id",
+        "owner",
+        "token",
+        "timeout",
+        "started",
+        "done",
+        "owner_cancelled",
+        "timed_out",
+        "timer",
+        "thread",
+    )
+
+    def __init__(self, handle, work, validate, plugin_id, task_id, owner, timeout):
+        self.handle = handle
+        self.work = work
+        self.validate = validate
+        self.plugin_id = str(plugin_id or "")
+        self.task_id = str(task_id or "")
+        self.owner = str(owner or "")
+        self.token = handle.cancel_token
+        self.timeout = float(timeout if timeout is not None else DEFAULT_NUMERIC_TASK_TIMEOUT)
+        self.started = False
+        self.done = False
+        self.owner_cancelled = False
+        self.timed_out = False
+        self.timer = None
+        self.thread = None
+
+
+class NumericTaskRunner(QObject):
+    """API 6 数值任务线程池：每个任务独立守护线程，宿主控制进度、取消与超时。
+
+    与 AnalysisTaskRunner 相同，工作函数只做纯数值计算，不碰 Qt 控件；
+    成功结果通过队列信号回到主线程由 PluginSession 校验登记。失败、取消与
+    超时已经在工作线程/计时器线程解析到句柄上，主线程只做清理与通知。
+    """
+
+    #: 成功：(handle, 已校验结果, 结果摘要)，主线程负责建页/另存并解析句柄。
+    succeeded = pyqtSignal(object, object, object)
+    #: 失败：(handle, 错误码, 可展示原因, 详情)。
+    failed = pyqtSignal(object, str, str, object)
+    cancelled = pyqtSignal(object, str)
+    timed_out = pyqtSignal(object, str)
+    progressed = pyqtSignal(object, float, str)
+    busy = pyqtSignal(str, str)
+
+    def __init__(self, parent=None, *, max_active: int = MAX_NUMERIC_TASKS):
+        super().__init__(parent)
+        self.max_active = max(1, int(max_active))
+        self._lock = threading.Lock()
+        self._unfinished = {}
+        self._tasks = {}
+        self._closing = False
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._unfinished)
+
+    def busy_reason(self, plugin_id: str) -> str:
+        key = str(plugin_id or "")
+        with self._lock:
+            if key in self._unfinished:
+                return "上一个数值任务还没有结束，请等它完成或取消后再试。"
+            if len(self._unfinished) >= self.max_active:
+                return f"数值任务并发上限为 {self.max_active} 个，请稍后再试。"
+        return ""
+
+    def submit(self, handle, work, *, validate, timeout=None, owner=""):
+        key = str(getattr(handle, "plugin_id", "") or "")
+        seconds = float(timeout if timeout is not None else DEFAULT_NUMERIC_TASK_TIMEOUT)
+        task_id = str(getattr(handle, "task_id", "") or "")
+        task = _NumericTask(handle, work, validate, key, task_id, owner, seconds)
+        reason = ""
+        with self._lock:
+            if self._closing:
+                return None
+            if key in self._unfinished:
+                reason = "上一个数值任务还没有结束，请等它完成或取消后再试。"
+            elif len(self._unfinished) >= self.max_active:
+                reason = f"数值任务并发上限为 {self.max_active} 个，请稍后再试。"
+            else:
+                self._unfinished[key] = handle
+                self._tasks[task_id] = task
+        if reason:
+            self.busy.emit(key, reason)
+            return None
+        handle._set_status("queued")
+        thread = threading.Thread(
+            target=self._run,
+            args=(task,),
+            name=f"bandscope-numeric-{task_id[:8]}",
+            daemon=True,
+        )
+        task.thread = thread
+        timer = threading.Timer(seconds, self._on_timeout, args=(task,))
+        timer.daemon = True
+        task.timer = timer
+        thread.start()
+        timer.start()
+        return handle
+
+    # -- 工作线程 --------------------------------------------------------
+    def _run(self, task: _NumericTask) -> None:
+        handle = task.handle
+        try:
+            with self._lock:
+                task.started = True
+                already = task.done
+            if already:
+                return
+            handle._set_status("running")
+            if task.token.cancelled or task.owner_cancelled:
+                self._finish_cancelled_or_stale(task)
+                return
+
+            def progress(fraction, message=""):
+                if task.done:
+                    return handle.progress
+                value = handle.report_progress(fraction, message)
+                if not self._closing and not task.done:
+                    self.progressed.emit(handle, value, handle.progress_message)
+                return value
+
+            try:
+                raw = task.work(task.token, progress)
+            except AnalysisCancelled:
+                self._finish_cancelled_or_stale(task)
+                return
+            except PluginActionError as exc:
+                if task.owner_cancelled:
+                    self._finish_cancelled_or_stale(task)
+                else:
+                    self._finish_failure(task, exc.code, exc.message, exc.details)
+                return
+            except Exception as exc:
+                if task.owner_cancelled:
+                    self._finish_cancelled_or_stale(task)
+                else:
+                    self._finish_failure(
+                        task,
+                        ERROR_PLUGIN_ERROR,
+                        f"{type(exc).__name__}: {exc}",
+                        {"type": type(exc).__name__},
+                    )
+                return
+
+            with self._lock:
+                if task.done:
+                    return
+                if task.owner_cancelled:
+                    cancelled = True
+                    state = "stale"
+                elif task.token.cancelled:
+                    cancelled = True
+                    state = "cancelled"
+                else:
+                    cancelled = False
+                    state = ""
+            if cancelled:
+                self._finish_cancelled_or_stale(task, stale=(state == "stale"))
+                return
+
+            try:
+                validated = task.validate(raw)
+                if isinstance(validated, tuple) and len(validated) == 2:
+                    validated_result, summary = validated
+                else:
+                    validated_result, summary = validated, None
+            except PluginActionError as exc:
+                self._finish_failure(task, exc.code, exc.message, exc.details)
+                return
+            except Exception as exc:
+                self._finish_failure(
+                    task,
+                    "output_wrong_shape",
+                    f"结果校验失败：{type(exc).__name__}: {exc}",
+                    {"type": type(exc).__name__},
+                )
+                return
+
+            with self._lock:
+                if task.done:
+                    return
+                if task.owner_cancelled:
+                    stale = True
+                else:
+                    stale = False
+                if stale or task.token.cancelled:
+                    cancelled_after_validate = True
+                else:
+                    cancelled_after_validate = False
+                    self._take_done_locked(task)
+                timer = None if cancelled_after_validate else task.timer
+            if cancelled_after_validate:
+                self._finish_cancelled_or_stale(task, stale=stale)
+                return
+            if timer is not None:
+                timer.cancel()
+            if not self._closing:
+                self.succeeded.emit(handle, validated_result, summary)
+        finally:
+            with self._lock:
+                self._tasks.pop(task.task_id, None)
+
+    def _take_done_locked(self, task: _NumericTask) -> None:
+        task.done = True
+        if self._unfinished.get(task.plugin_id) is task.handle:
+            self._unfinished.pop(task.plugin_id, None)
+
+    def _finish_failure(self, task: _NumericTask, code: str, message: str, details=None) -> None:
+        handle = task.handle
+        details = dict(details or {})
+        with self._lock:
+            if task.done:
+                return
+            if task.owner_cancelled:
+                stale = True
+            else:
+                stale = False
+                task.done = True
+                if self._unfinished.get(task.plugin_id) is handle:
+                    self._unfinished.pop(task.plugin_id, None)
+            timer = task.timer
+        if stale:
+            self._finish_cancelled_or_stale(task, stale=True)
+            return
+        if timer is not None:
+            timer.cancel()
+        handle._fail(code, message, status="failed", details=details)
+        if not self._closing:
+            self.failed.emit(handle, str(code), str(message or code), details)
+
+    def _finish_cancelled_or_stale(self, task: _NumericTask, *, stale: bool = False) -> None:
+        handle = task.handle
+        with self._lock:
+            if task.done:
+                return
+            task.done = True
+            stale = bool(stale or task.owner_cancelled)
+            if self._unfinished.get(task.plugin_id) is handle:
+                self._unfinished.pop(task.plugin_id, None)
+            timer = task.timer
+        if timer is not None:
+            timer.cancel()
+        if stale:
+            message = "插件实例已失效，数值任务已作废。"
+            handle._fail(ERROR_STALE_INSTANCE, message, status="failed", details={"reason": "stale_instance"})
+            if not self._closing:
+                self.failed.emit(handle, ERROR_STALE_INSTANCE, message, {"reason": "stale_instance"})
+        else:
+            message = "数值任务已取消。"
+            handle._fail(ERROR_CANCELLED, message, status="cancelled", details={})
+            if not self._closing:
+                self.cancelled.emit(handle, message)
+
+    def _on_timeout(self, task: _NumericTask) -> None:
+        handle = task.handle
+        with self._lock:
+            if task.done:
+                return
+            task.done = True
+            task.timed_out = True
+            if self._unfinished.get(task.plugin_id) is handle:
+                self._unfinished.pop(task.plugin_id, None)
+        task.token.cancel()
+        message = f"数值任务超时（超过 {task.timeout:g} 秒）。"
+        handle._fail(ERROR_TIMEOUT, message, status="timeout", details={"timeout": float(task.timeout)})
+        if not self._closing:
+            self.timed_out.emit(handle, message)
+
+    # -- 取消、归属查询与关闭 -------------------------------------------
+    def cancel(self, handle) -> bool:
+        if handle is None:
+            return False
+        task_id = str(getattr(handle, "task_id", "") or "")
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.done:
+                return False
+            task.token.cancel()
+            return True
+
+    def cancel_owner(self, plugin_id: str, owner: str) -> int:
+        key = str(plugin_id or "")
+        owner_key = str(owner or "")
+        if not owner_key:
+            return 0
+        count = 0
+        with self._lock:
+            for task in self._tasks.values():
+                if task.plugin_id != key or task.owner != owner_key or task.done:
+                    continue
+                task.owner_cancelled = True
+                task.token.cancel()
+                count += 1
+        return count
+
+    def cancel_all(self) -> int:
+        count = 0
+        with self._lock:
+            for task in self._tasks.values():
+                if task.done:
+                    continue
+                task.token.cancel()
+                count += 1
+        return count
+
+    def owner_active(self, owner: str) -> bool:
+        key = str(owner or "")
+        if not key:
+            return False
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in tasks:
+            if task.owner != key:
+                continue
+            thread = task.thread
+            if thread is not None and thread.is_alive():
+                return True
+        return False
+
+    def owner_task_ids(self, owner: str):
+        key = str(owner or "")
+        if not key:
+            return []
+        with self._lock:
+            return [
+                task.task_id
+                for task in self._tasks.values()
+                if task.owner == key
+            ]
+
+    def shutdown(self, wait_ms: int = 2000) -> None:
+        with self._lock:
+            self._closing = True
+            tasks = list(self._tasks.values())
+            for task in tasks:
+                task.token.cancel()
+                if task.timer is not None:
+                    task.timer.cancel()
+            threads = [task.thread for task in tasks if task.thread is not None]
+        deadline = time.monotonic() + max(0, int(wait_ms)) / 1000.0
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if thread.is_alive():
+                thread.join(timeout=remaining)
+        with self._lock:
+            for task in list(self._tasks.values()):
+                if task.done:
+                    continue
+                task.done = True
+                if self._unfinished.get(task.plugin_id) is task.handle:
+                    self._unfinished.pop(task.plugin_id, None)
+                task.handle._fail(
+                    ERROR_CANCELLED,
+                    "会话已关闭，数值任务已取消。",
+                    status="cancelled",
+                    details={},
+                )
+            self._unfinished.clear()

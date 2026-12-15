@@ -187,15 +187,21 @@ def main() -> int:
         window.open_plugin_manager() is plugin_panel and window.settings_dialog is settings,
     )
     check(
-        "插件管理包含已安装、官方插件与开发中三个页签",
-        plugin_panel.tabs.count() == 3
+        "插件管理只保留已安装与官方插件两个页签",
+        plugin_panel.tabs.count() == 2
         and [plugin_panel.tabs.tabText(i) for i in range(plugin_panel.tabs.count())]
-        == ["已安装", "官方插件", "开发中"],
+        == ["已安装", "官方插件"],
     )
     check(
-        "已安装列表末尾提供设置入口列",
-        plugin_panel.table.columnCount() == 4
-        and plugin_panel.table.horizontalHeaderItem(3).text() == "设置",
+        "插件管理提供打开制作目录与从文件夹导入",
+        plugin_panel.btn_open_projects.text() == "打开制作目录"
+        and plugin_panel.btn_import_folder.text() == "从文件夹导入",
+    )
+    check(
+        "已安装列表提供名称、版本、状态、设置与操作列",
+        plugin_panel.table.columnCount() == 5
+        and [plugin_panel.table.horizontalHeaderItem(i).text() for i in range(5)]
+        == ["名称", "版本", "状态", "设置", "操作"],
     )
     check(
         "未声明设置能力的插件没有设置入口",

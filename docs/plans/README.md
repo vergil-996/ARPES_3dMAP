@@ -2,8 +2,9 @@
 
 本索引只列尚待设计或实施的工作；按任务选择对应计划，不批量读取本目录。
 
-- [BandScope Agent 化分阶段实施计划](agent-roadmap.md) · [产品与架构设计](../architecture/agent-integration.md)
-- [BandScope 插件制作模式分阶段实施计划](agent-plugin-creation.md)（Agent 制作流程插件和算法插件、个人插件库、三维与四维数据处理；阶段 1 已实施（2026-12-14），待验收，状态见[阶段 1 交付记录](agent-plugin-creation-stage1.md)；阶段 2 已实施（2026-12-14），待验收，其中 2C 源码环境已通过、冻结包未验证，状态见[阶段 2 交付记录](agent-plugin-creation-stage2.md)与[阶段 2C 交付记录](agent-plugin-creation-stage2c.md)；阶段 3 已实施（2026-12-14，源码环境；冻结包未验证，真实实验数据未使用），状态见[阶段 3 交付记录](agent-plugin-creation-stage3.md)；阶段 4（4A 曲线组与二维图、4B 三维四维另存并打开）已实施，状态见[阶段 4 交付记录](agent-plugin-creation-stage4.md)；阶段 5（跨帧联合计算）已实施，界面面板未做，状态见[阶段 5 交付记录](agent-plugin-creation-stage5.md)；阶段 6（集成验收）在源码环境、合成数据下完成，冻结包与原生窗口验收未做，状态见[阶段 6 交付记录](agent-plugin-creation-stage6.md)）
+- [BandScope Agent 总体实施计划](agent-dual-mode.md)（当前主记录：双模式、Skill、主动澄清、目标执行、热切换授权、标准插件 API 6 与一次性计算）
+- ~~[Agent 原路线图](agent-roadmap.md)~~ · ~~[产品与架构设计](../architecture/agent-integration.md)~~（历史记录；产品、授权和工具范围以当前主记录为准）
+- ~~[上一版插件制作计划](agent-plugin-creation.md)~~（已由 [BandScope Agent 总体实施计划](agent-dual-mode.md) 取代，仅作历史记录；原实现与验收记录 [1](agent-plugin-creation-stage1.md)、[2](agent-plugin-creation-stage2.md)、[2C](agent-plugin-creation-stage2c.md)、[3](agent-plugin-creation-stage3.md)、[4](agent-plugin-creation-stage4.md)、[5](agent-plugin-creation-stage5.md)、[6](agent-plugin-creation-stage6.md) 保留追溯；个人插件库、草稿／合成测试授权与旧制作流程已下线）
 - [Agent 通用科研分析优化计划](agent-scientific-analysis.md)（模型识图、[工具调用失败后的恢复](agent-scientific-analysis.md#p0-工具调用失败后的恢复)、只读探索、选区验证、一次性科研编程）
 - [Agent 会话导出（内部测试反馈用）](agent-session-export.md)（已实施（2026-12-13），改动未提交；会话右键菜单加「导出…」，导出所选会话的脱敏压缩包；条目补时间与轮次、每轮元数据、通知错误码；定向回归 179 项通过，真实窗口导出与人工检查未执行，状态见主记录）
 - [BandScope 解耦总计划](decoupling-roadmap.md)（A–E 五个方向及后续子计划入口）
@@ -20,7 +21,7 @@
 - [视图圆角：二维画布裁剪与三维画布描边浮窗](view-rounded-corners.md)（已实施，已随 v1.26.0 发布 GitHub 与 MatElab（2026-12-10）；二维画布与快照按圆角裁剪、空白页四角留空，三维原生画布由输入透明的顶层描边浮窗盖住四角；定向 70 项通过；真实窗口 120 项通过（含三维视图四角的屏幕像素与系统层命中测试）、3 项失败来自另一处正在进行的「多视图放大」改动；发布前全量回归 3293 项通过，状态见主记录）
 - [专注画布改为多视图放大](view-zoom-focus.md)（已实施，已随 v1.26.0 发布 GitHub 与 MatElab（2026-12-10）；专注画布不再隐藏分析与页面侧栏：单一视图下按钮收起，多视图下放大当前视图为唯一视图、再点一次回到多视图，放大时点左侧标签换视图、恢复后聚焦对应标签视图；验证状态见主记录）
 - [2D 切片页左上角：数据体迷你体渲染 + 切片范围标记](slice-locator-overlay.md)（已实施，已随 v1.26.0 发布 GitHub 与 MatElab（2026-12-10）；轴积分切片页与单层切片页左上角叠加迷你体渲染与整块范围标记；2026-12-08 改版：拖拽与主 3D 视图同一套轨迹球手势（左键旋转可翻面、Ctrl+左键滚转、滚轮推拉，不提供平移），右下角图标收起、收起后左上角留展开按钮且不跨页；自动化 82 项（含与 VTK 逐步对比）、全量回归 3057 项与 WSe₂ 真实窗口验收 30 项通过；人工视觉复核与冻结包验收未执行，状态见主记录）
-- [插件沙箱通道与会话内热加载（阶段 0）](plugin-sandbox-hot-reload.md)（Agent 化阶段 4，可信开发插件）
+- ~~[插件沙箱通道与会话内热加载（阶段 0）](plugin-sandbox-hot-reload.md)~~（已由 [BandScope Agent 总体实施计划](agent-dual-mode.md) 取代；旧「开发中」页签与旧沙箱面板已下线，可信源码试用改由插件制作工程与试用管理提供）
 
 - [体素蜂群多视图适配：底座隔离、双向切页过渡与双视图定向迁移](voxel-swarm-multiview-adaptation.md)（已实施，已随 v1.26.0 发布 GitHub 与 MatElab（2026-12-10）；按视图隔离叠加层与运行态、V2 继承 V1 观察朝向并居中缩放、裁剪/裁空开新视图统一走双视图“传送门”定向迁移 + V1 无粒子平滑长回、单视图与放大模式支持含兄弟裁剪页在内的双向差集过渡；真实窗口验收 55 项通过，人工视觉复核与归档待办）
 - [体素蜂群过渡连续性：显示映射滑移 + 父页→子页退场](volume-swarm-transition-continuity.md)（已实施，已随 v1.26.0 发布 GitHub 与 MatElab（2026-12-10）；切换裁剪 / 裁空页与父页时整幅画面按上一页与新页的逐体素显示数组连续过渡，父页 → 子页同样播放退场；验证状态见主记录）

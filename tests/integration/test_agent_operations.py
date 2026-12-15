@@ -102,6 +102,73 @@ class AgentOperations(unittest.TestCase):
         self.assertEqual(self.session.call("run_selection_edc", dict(self.args, request_id="late"))
                          ["error_code"], "stale_target")
 
+    def test_stale_revision_is_recoverable_with_describe_page_guidance(self):
+        old_revision = self.page["revision"]
+        self.assertTrue(self.window.activate_source(self.sid))
+        self.window.core.coords["E"][0] += .01
+        stale = self.session.call("run_selection_edc", dict(self.args, request_id="stale-old"))
+        self.assertEqual(stale["error_code"], "stale_target")
+        self.assertIs(stale["requires_user"], False)
+        self.assertEqual(stale["executed"], False)
+        self.assertIn("describe_page", stale["next_action"])
+        self.assertIn("只重试该步骤", stale["next_action"])
+        fresh = self.call("describe_page", self.target)
+        self.assertNotEqual(fresh["revision"], old_revision)
+        retried = self.call("run_selection_edc", dict(self.target, revision=fresh["revision"],
+                                                       request_id="stale-new"))
+        self.assertNotEqual(retried["result_page_id"], "")
+
+    def test_focus_changed_is_recoverable_after_reactivating_original_page(self):
+        self.assertTrue(self.window.activate_source(self.sid))
+        created = self.call("run_selection_edc", dict(self.args, register=True, request_id="focus-1"))
+        self.call("manage_view", {"source_id": self.sid, "page_id": created["result_page_id"],
+                                  "action": "open", "request_id": "focus-open"})
+        self.assertEqual(self.window.left_workspace.current_spec().page_id, created["result_page_id"])
+        stale = self.session.call("inspect_controls", self.target)
+        self.assertEqual(stale["error_code"], "stale_target")
+        self.assertEqual(stale["reason"], "focus_changed")
+        self.assertIs(stale["requires_user"], False)
+        self.assertIn("manage_view", stale["next_action"])
+        self.assertIn("activate", stale["next_action"])
+        self.assertIn("不要改用当前焦点页", stale["next_action"])
+        self.call("manage_view", dict(self.target, action="activate", request_id="focus-activate"))
+        inspected = self.call("inspect_controls", self.target)
+        self.assertTrue(inspected["ok"])
+
+    def test_set_policy_and_handlers_preserve_grant(self):
+        session = self.session
+        before_history = dict(session.history)
+        record = session.set_policy("ask")
+        self.assertEqual(record["before"], "always")
+        self.assertEqual(record["after"], "ask")
+        self.assertEqual(session.mode, "ask")
+        self.assertEqual(session.history, before_history)
+        self.assertTrue(session.active)
+        session.confirm = lambda name, args: True
+        self.assertEqual(self.call("describe_page", self.target)["page_id"], self.pid)
+        calls = []
+        session.set_handlers({"query_plugin_api": lambda args: (calls.append(dict(args)) or
+                                                               {"ok": True, "summary": "api"})})
+        session.set_context("authoring", None, oneshot=False, plugin_actions=())
+        self.assertEqual(set(session.available()), {
+            "query_plugin_api", "list_projects", "find_project", "read_project_file",
+            "write_project_file", "delete_project_file", "diff_project", "check_project",
+            "test_project", "load_project", "reload_project", "ask_user", "present_plan",
+            "update_goal", "propose_skill", "task_status", "task_stop"})
+        session.confirm = lambda name, args: True
+        result = session.call("query_plugin_api", {"query": "PluginHost"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(calls, [{"query": "PluginHost"}])
+        self.assertTrue(any(entry.get("kind") == "decision" and entry.get("tool") == "query_plugin_api"
+                            and entry.get("level") == "ask"
+                            for entry in session.policy_log))
+        # A handler requiring confirmation is declined when confirm refuses.
+        session.confirm = lambda name, args: False
+        self.assertEqual(session.call("query_plugin_api", {"query": "again"})["error_code"],
+                         "declined")
+        self.assertEqual(len(calls), 1)
+        session.revoke()
+
     def test_grants_and_declines(self):
         ask = AgentSession(self.window, [self.sid], mode="ask", confirm=lambda *args: False)
         self.assertEqual(ask.call("get_workspace", {})["error_code"], "declined")

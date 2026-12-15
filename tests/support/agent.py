@@ -3,6 +3,7 @@ from pathlib import Path
 
 from bandscope.agent.credentials import _validate
 from bandscope.agent.sessions import SessionStore
+from bandscope.agent.skills import SkillStore
 from bandscope.ui.agent_config import AgentConfig
 
 
@@ -48,6 +49,7 @@ class MemoryStore:
 def isolated_agent(window, root, *, store=None):
     """Give a test window its own providers and sessions."""
     config = AgentConfig(window.settings, store=store or MemoryStore(),
-                         sessions=SessionStore(Path(root) / "sessions"))
+                         sessions=SessionStore(Path(root) / "sessions"),
+                         skill_store=SkillStore(Path(root) / "skills"))
     window._agent_config = config
     return config

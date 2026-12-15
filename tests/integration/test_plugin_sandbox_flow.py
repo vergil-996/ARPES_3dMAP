@@ -7,9 +7,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from PyQt5.QtWidgets import QApplication, QLabel
+from PyQt5.QtWidgets import QApplication
 
 from bandscope.extensions.api import PluginError
 from tests.support.plugins import make_source_plugin, manifest_payload
@@ -192,40 +192,6 @@ class SandboxFlow(unittest.TestCase):
         self.wait(lambda: self.manager.record(KEY) is None)
         self.assertEqual(old.released, 1)
         self.assertNotIn(type(old).__module__, sys.modules)
-
-    def test_read_only_registry_ui_and_real_swarm_settings(self):
-        self.manager.registry_error = "broken"
-        directory = self.copy_example("voxel_swarm_intro")
-        panel = self.window.open_plugin_manager()
-        tab = panel.sandbox_tab
-        panel.tabs.setCurrentWidget(tab)
-        tab.confirm = self.accept
-        panel._report = Mock()
-        with patch("bandscope.extensions.sandbox_panel.QFileDialog.getExistingDirectory",
-                   return_value=str(directory)):
-            tab.load_button.click()
-        self.assertEqual(tab.table.rowCount(), 1, panel._report.call_args)
-        key = "voxel_swarm_intro"
-        self.assertEqual(tab.selected().plugin_id, key)
-        self.assertIsNone(panel._installed_record(key))
-        self.assertEqual(panel.table.rowCount(), 0)
-        self.assertTrue(tab.settings_button.isEnabled())
-        tab.settings_button.click()
-        dialog = panel._settings_dialogs[key]
-        old = tab.selected().instance
-        path = directory / "settings_panel.py"
-        path.write_text(path.read_text(encoding="utf-8").replace('QLabel("体素蜂群入场"', 'QLabel("新版蜂群"'),
-                        encoding="utf-8")
-        tab.reload_button.click()
-        self.assertNotIn(key, panel._settings_dialogs)
-        self.assertFalse(dialog.isVisible())
-        self.assertIsNot(old, tab.selected().instance)
-        tab.settings_button.click()
-        self.assertIn("新版蜂群", [l.text() for l in panel._settings_dialogs[key].findChildren(QLabel)])
-        tab.unload_button.click()
-        self.assertEqual(tab.table.rowCount(), 0)
-        self.assertNotIn(key, panel._settings_dialogs)
-        self.assertFalse(panel._report.called, panel._report.call_args)
 
     def test_existing_numerical_page_survives_derived_reload_and_unload(self):
         path = self.root / "sample.npz"

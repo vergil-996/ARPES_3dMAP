@@ -16,11 +16,15 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from bandscope.agent.tools import LIBRARY_TOOLS, TOOLS
 from bandscope.app_metadata import APP_NAME
 
 VERSION = 1
 _ID = re.compile(r"[0-9a-f]{32}")
-_KINDS = ("user", "assistant", "reasoning", "tool", "notice", "approval")
+_PROJECT_ID = re.compile(r"[a-z][a-z0-9_-]{1,47}")
+_KINDS = ("user", "assistant", "reasoning", "tool", "notice", "approval",
+          "question", "plan", "goal", "plugin", "skill", "choice", "permission")
+_CARD_KINDS = ("question", "plan", "goal", "plugin", "skill", "choice", "permission")
 _MAX_FILE = 16 * 1024 * 1024
 _MAX_TEXT = 2 * 1024 * 1024
 _MAX_RESULT = 400 * 1024
@@ -80,6 +84,14 @@ def _call(call):
             "function": {"name": function["name"], "arguments": function["arguments"]}}
 
 
+def _non_replayable(name):
+    """Interaction and retired tools stay visible as history but are never replayed."""
+    if name in LIBRARY_TOOLS:
+        return True
+    spec = TOOLS.get(name)
+    return bool(spec is not None and spec.interaction)
+
+
 def replayable(messages):
     """Longest prefix that a service accepts again: every tool call keeps its results."""
     out, index = [], 0
@@ -96,8 +108,10 @@ def replayable(messages):
                 if result["role"] != "tool" or result["tool_call_id"] != call_id:
                     break
                 paired += 1
-            safe = []
+            safe, safe_results = [], []
             for call, result in zip(calls[:paired], results):
+                if _non_replayable(call["function"]["name"]):
+                    continue
                 try:
                     body = json.loads(result["content"])
                 except (ValueError, RecursionError):
@@ -105,9 +119,10 @@ def replayable(messages):
                 if isinstance(body, dict) and body.get("ok") is False:
                     call = dict(call, function=dict(call["function"], arguments="{}"))
                 safe.append(call)
+                safe_results.append(result)
             if safe:
                 out.append(dict(message, tool_calls=safe))
-                out.extend(results[:paired])
+                out.extend(safe_results)
             if paired != len(ids):
                 break
             index += 1 + len(ids)
@@ -207,6 +222,25 @@ def tool_entry(name, args, result, summary="", origin="agent", time=0.0, *,
     return entry
 
 
+def _card_entry(entry, kind):
+    """A structured transcript entry for plan, goal, question, plugin, Skill or choice records."""
+    try:
+        clean = json.loads(json.dumps(entry, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(clean, dict):
+        return None
+    clean["kind"] = kind
+    size = len(json.dumps(clean, ensure_ascii=False).encode())
+    if size > _MAX_RESULT:
+        return {"kind": kind, "truncated": True, "bytes": size}
+    clean.pop("time", None)
+    _add(clean, "time", _stamp(entry.get("time")))
+    clean.pop("turn", None)
+    _add(clean, "turn", _index(entry.get("turn")))
+    return clean
+
+
 def _entry(entry):
     if not isinstance(entry, dict) or entry.get("kind") not in _KINDS:
         return None
@@ -218,9 +252,24 @@ def _entry(entry):
         clean = {"kind": kind, "text": text}
         if kind == "notice":
             _add(clean, "code", _short(entry.get("code"), 64))
+        if kind == "user":
+            # Keep the fields the controller uses to identify a user message and
+            # its task context so reloading a session never creates a second copy.
+            _add(clean, "id", _short(entry.get("id"), 200))
+            builtin = entry.get("builtin")
+            if builtin in ("plan", "goal"):
+                clean["builtin"] = builtin
+            skills = entry.get("skills")
+            if isinstance(skills, list):
+                names = [item for item in skills[:32]
+                         if isinstance(item, str) and 0 < len(item) <= 80]
+                if names:
+                    clean["skills"] = names
         _add(clean, "time", _stamp(entry.get("time")))
         _add(clean, "turn", _index(entry.get("turn")))
         return clean
+    if kind in _CARD_KINDS:
+        return _card_entry(entry, kind)
     if not isinstance(entry.get("name"), str) or not entry["name"]:
         return None
     try:
@@ -331,6 +380,21 @@ def _prompts(value):
     return clean
 
 
+def _task(value):
+    """A bounded JSON-safe task record, or None when absent or unusable."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        clean = json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(clean, dict):
+        return None
+    if len(json.dumps(clean, ensure_ascii=False).encode()) > _MAX_RESULT:
+        return None
+    return clean
+
+
 @dataclass
 class Session:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -343,13 +407,17 @@ class Session:
     entries: list = field(default_factory=list)
     turns: list = field(default_factory=list)    # one observation record per finished turn
     prompts: dict = field(default_factory=dict)  # system prompt text by fingerprint
+    work_mode: str = "analysis"
+    project_id: str = ""                      # bound plugin project in authoring mode
+    task: dict | None = None                   # TaskRecord.to_dict() snapshot
     saved: bool = False
 
     def to_dict(self):
         return {"version": VERSION, "id": self.id, "title": self.title, "created": self.created,
                 "updated": self.updated, "tokens": self.tokens, "context_tokens": self.context_tokens,
                 "messages": self.messages, "entries": self.entries, "turns": self.turns,
-                "prompts": self.prompts}
+                "prompts": self.prompts, "work_mode": self.work_mode,
+                "project_id": self.project_id, "task": self.task}
 
     @classmethod
     def from_dict(cls, data, session_id):
@@ -372,6 +440,11 @@ class Session:
         turns = [_turn(turn) for turn in raw] if isinstance(raw, list) else []
         session.turns = [turn for turn in turns if turn is not None]
         session.prompts = _prompts(data.get("prompts"))
+        mode = data.get("work_mode")
+        session.work_mode = mode if mode in ("analysis", "authoring") else "analysis"
+        project = data.get("project_id")
+        session.project_id = project if isinstance(project, str) and _PROJECT_ID.fullmatch(project) else ""
+        session.task = _task(data.get("task"))
         session.saved = True
         return session
 

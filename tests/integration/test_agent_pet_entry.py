@@ -19,21 +19,6 @@ from tests.support.agent import MemoryStore, isolated_agent
 from tests.support.view_recipe import control_window
 
 
-class _Turn:
-    """只带累计量的回合替身：让状态判定落到「工作中」；关闭时 _finish() 还会读 report()。"""
-
-    messages = []
-    tokens = 0
-    used = 0
-    last_call_id = ""
-
-    def report(self):
-        return {"model": MODEL, "endpoint_host": "api.deepseek.com", "effort": "max",
-                "instruction": "测试提示", "prompt_fingerprint": "0" * 16, "tool_fingerprint": "1" * 16,
-                "tools": [], "context_window": 1_000_000, "steps_limit": 0, "budget": 0,
-                "requests": [], "compactions": [], "recovery_rounds": 0, "tokens": 0, "context_tokens": 0}
-
-
 class TopBarEntryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -97,7 +82,9 @@ class TopBarEntryTests(unittest.TestCase):
         self.assertFalse(mark.isVisible())
         dialog.hide_pet()
         self.assertFalse(mark.isVisible())
-        dialog.turn = _Turn()
+        snapshot = dialog.controller.snapshot()
+        dialog._on_event({"type": "state", "snapshot": {**snapshot, "running": True,
+                                                       "state": "running", "can_stop": True}})
         dialog._emit_activity()
         self.assertTrue(mark.isVisible())
         self.assertEqual(mark._state, WORKING)

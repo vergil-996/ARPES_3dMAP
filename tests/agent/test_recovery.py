@@ -6,9 +6,14 @@ from unittest.mock import Mock
 from bandscope.agent.deepseek import Settings, Turn
 from bandscope.agent.sessions import clean_history, tool_entry
 from bandscope.agent.tools import Rejected, TOOLS, failure
+from bandscope.app.agent_memory import TaskMemory, remember
 
 
 TARGET = dict(source_id="s", page_id="p", revision="a" * 24)
+
+
+def echo(settings, body, timeout, on_delta):
+    return body
 
 
 def response(*calls):
@@ -181,3 +186,94 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("checks", last["measured"])
         self.assertIn("checks", profile)
         self.assertEqual(peaks["candidates"][0]["points"], [point])
+
+
+STALE_RECEIPT = {
+    "ok": False, "error_code": "stale_target", "reason": "scan_changed",
+    "field": "revision", "executed": False, "requires_user": False,
+    "next_action": "请调用 describe_page 获取新的 revision 后只重试该步骤。",
+}
+
+
+def stale_batch(turn, *calls):
+    batch_calls = [dict(id=str(index), function=dict(
+        name=name, arguments=json.dumps(args)))
+        for index, (name, args) in enumerate(calls)]
+    turn.receive({"choices": [{"message": {"role": "assistant", "tool_calls": batch_calls}}]})
+
+
+class StaleRecoveryTests(unittest.TestCase):
+    def test_recoverable_stale_retries_after_describe_and_is_bounded(self):
+        turn = Turn(Settings("fixture"), TOOLS, "继续")
+        host = Mock()
+
+        def call(name, args):
+            if name == "describe_page":
+                return {"ok": True}
+            return dict(STALE_RECEIPT)
+
+        host.call.side_effect = call
+        measure = dict(TARGET, operation="stats")
+        results = None
+        for _ in range(6):
+            stale_batch(turn, ("describe_page", {"source_id": "s", "page_id": "p"}),
+                        ("measure", measure))
+            results = [turn.execute_next(host)[2] for _ in range(2)]
+            if turn.recovery.stop:
+                break
+        self.assertEqual(results[-1]["error_code"], "stale_target")
+        self.assertEqual(turn.recovery.stop, "recovery_limit")
+        self.assertEqual(turn.recovery.rounds, 5)
+        with self.assertRaisesRegex(Rejected, "recovery_limit"):
+            turn.request(transport=echo)
+
+    def test_recoverable_stale_without_correction_hits_attempt_limit(self):
+        turn = Turn(Settings("fixture"), TOOLS, "继续")
+        host = Mock()
+        host.call.return_value = dict(STALE_RECEIPT)
+        args = dict(TARGET, operation="stats")
+        for _ in range(2):
+            stale_batch(turn, ("measure", args))
+            turn.execute_next(host)
+        self.assertEqual(turn.recovery.rounds, 1)
+        self.assertEqual(turn.recovery.stop, "recovery_limit")
+
+    def test_requires_user_stale_target_stops_the_turn(self):
+        turn = Turn(Settings("fixture"), TOOLS, "继续")
+        host = Mock()
+        host.call.return_value = dict(STALE_RECEIPT, requires_user=True,
+                                      reason="selections_changed")
+        args = dict(TARGET, operation="stats")
+        stale_batch(turn, ("measure", args))
+        result = turn.execute_next(host)[2]
+        self.assertEqual(result["error_code"], "stale_target")
+        self.assertEqual(turn.recovery.stop, "stale_target")
+        with self.assertRaisesRegex(Rejected, "stale_target"):
+            turn.request(transport=echo)
+
+    def test_check_revision_guidance_and_pending_confirmation_stop(self):
+        memory = TaskMemory()
+        before = {"target": ("s", "p"), "instance": 1, "scan": "a", "axes": "a",
+                  "selections": "a", "page": "a"}
+        after = dict(before, selections="b")
+        remember(memory.versions, "old", before)
+        remember(memory.versions, "new", after)
+        with self.assertRaises(Rejected) as ctx:
+            memory.check_revision("old", "new")
+        receipt = ctx.exception.receipt()
+        self.assertEqual(receipt["error_code"], "stale_target")
+        self.assertEqual(receipt["reason"], "selections_changed")
+        self.assertFalse(receipt["requires_user"])
+        self.assertIn("describe_page", receipt["next_action"])
+        self.assertIn("只重试该步骤", receipt["next_action"])
+        with self.assertRaises(Rejected) as pending_ctx:
+            memory.check_revision("old", "new", pending_confirmation=True)
+        pending = pending_ctx.exception.receipt()
+        self.assertTrue(pending["requires_user"])
+        self.assertEqual(pending["next_action"], "原选区已变或编号已被复用，请确认实际选区。")
+        with self.assertRaises(Rejected) as unknown_ctx:
+            memory.check_revision("other", "new")
+        self.assertFalse(unknown_ctx.exception.receipt()["requires_user"])
+        with self.assertRaises(Rejected) as unknown_pending:
+            memory.check_revision("other", "new", pending_confirmation=True)
+        self.assertTrue(unknown_pending.exception.receipt()["requires_user"])

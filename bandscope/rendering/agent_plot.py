@@ -129,7 +129,10 @@ def _maps(context, args, previous, flip):
     selected = None
     if previous:
         if previous.layers != panels[0].layers or previous.flip != panels[0].flip:
-            raise Rejected("stale_target")
+            raise Rejected("stale_target", reason="image_expired", field="image_id",
+                           executed=False, requires_user=False,
+                           next_action="原图面板与当前页面版本不匹配：请重新调用 describe_page 核对原页，"
+                                       "并按新的 image_id 重新取图，只重试该步骤。")
         selected = previous.locate(coords, args["region"])
         panels = [previous.zoom(selected) if args.get("zoom") else previous]
     images = []
@@ -137,7 +140,10 @@ def _maps(context, args, previous, flip):
         slices = []
         for (start, stop), (lower, upper) in zip((panel.horizontal, panel.vertical), limits):
             if not lower <= start <= stop <= upper:
-                raise Rejected("stale_target")
+                raise Rejected("stale_target", reason="image_expired", field="image_id",
+                               executed=False, requires_user=False,
+                               next_action="原图面板范围与当前坐标不匹配：请重新调用 describe_page 核对原页，"
+                                           "并按新的 image_id 重新取图，只重试该步骤。")
             slices.append(slice(start - lower, stop - lower + 1))
         values = frame[tuple(slices)]
         if values.size * len(panels) > 3_000_000:

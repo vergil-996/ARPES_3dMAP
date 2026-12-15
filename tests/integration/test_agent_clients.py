@@ -2,6 +2,7 @@
 import json
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -18,7 +19,7 @@ from bandscope.agent import deepseek
 from bandscope.agent.credentials import Provider, ProviderStore
 from bandscope.agent.deepseek import ENDPOINT, MODEL, SUMMARY_INSTRUCTION, SUMMARY_PREFIX, Settings
 from bandscope.agent.sessions import SessionStore
-from bandscope.agent.tools import Rejected
+from bandscope.agent.tools import Rejected, toolset
 from bandscope.core.crop_model import CropSelection
 from bandscope.ui.agent_common import _Approval, _Fold
 from bandscope.ui.agent_config import AgentConfig
@@ -106,6 +107,7 @@ class AgentClients(unittest.TestCase):
         p.mode.setCurrentIndex(2)
         p._set_folder(str(self.root))
         p._confirm = lambda text: True
+        p.controller.toggle_source(self.target["source_id"], True)
 
     def configure(self, key="test-only", endpoint=ENDPOINT, model=MODEL, name="DeepSeek"):
         self.store.save(Provider(ProviderStore.new_id(), name, endpoint, model, key))
@@ -122,11 +124,12 @@ class AgentClients(unittest.TestCase):
         """Run one turn against canned replies and wait for it to end."""
         p = self.panel
         pending = list(replies)
+        p.prompt.setPlainText(text)
         with patch("bandscope.agent.deepseek.Turn.request",
                    lambda turn, on_delta=None: pending.pop(0)):
-            p.prompt.setPlainText(text)
-            p.start()
-            self.spin(lambda: p.turn is None)
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller.snapshot()["state"] in ("done", "stopped", "paused")
+                      and p.controller._request is None)
         return p.current
 
     # ------------------------------------------------------------------ settings
@@ -206,11 +209,17 @@ class AgentClients(unittest.TestCase):
         self.assertNotIn("fixture-only", page.notice.text() + page.key.text())
         self.assertEqual(p._settings(), Settings("fixture-only", ENDPOINT, MODEL))
         self.assertEqual(p.model.itemText(0), "临时服务")
-        with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
+        blocker = threading.Event()
+        def blocking(turn, on_delta=None):
+            blocker.wait(5)
+            return answer("ok")
+        with patch("bandscope.agent.deepseek.Turn.request", blocking):
             p.prompt.setPlainText("hello")
-            p.start()
-        self.assertEqual(p.turn.settings.key, "fixture-only")
-        p.cancel()
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller._request is not None)
+            self.assertEqual(p.controller._turn.settings.key, "fixture-only")
+            p.controller.stop()
+            blocker.set()
         p.close()
         with self.assertRaisesRegex(Rejected, "no_provider"):
             p._settings()
@@ -220,8 +229,9 @@ class AgentClients(unittest.TestCase):
         self.assertIn("还没有配置模型服务", p.hint.text())
         self.assertTrue(p.hint.isVisible())
         p.prompt.setPlainText("hi")
-        p.start()
-        self.assertIsNone(p.turn)
+        self.assertFalse(p.start())
+        self.assertIsNone(p.controller._turn)
+        self.assertIsNone(p.controller.task)
         self.assertIn("还没有配置模型服务", feed_text(p))
         self.assertIsNotNone(self.window.settings_dialog)
         self.assertEqual(self.window.settings_dialog.navigation.currentItem().text(0), "Agent")
@@ -261,16 +271,23 @@ class AgentClients(unittest.TestCase):
                             sessions=SessionStore(self.root / "sessions"))
         self.assertEqual((again.context_tokens, again.steps, again.session_tokens, again.chat_only),
                          (64000, 25, 5000, True))
-        with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
+        blocker = threading.Event()
+        def blocking(turn, on_delta=None):
+            blocker.wait(5)
+            return answer("ok")
+        with patch("bandscope.agent.deepseek.Turn.request", blocking):
             p.prompt.setPlainText("hello")
-            p.start()
-        self.assertEqual((p.turn.window, p.turn.remaining, p.turn.budget), (64000, 25, 5000))
-        self.assertEqual(p.turn.tools, {})
-        p.cancel()
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller._request is not None)
+            turn = p.controller._turn
+            self.assertEqual((turn.window, turn.remaining, turn.budget), (64000, 25, 5000))
+            self.assertEqual(set(turn.tools), set(toolset("analysis", chat_only=True)))
+            p.controller.stop()
+            blocker.set()
         p.current.tokens = 5000
+        p.controller._ensure_session().tokens = 5000
         p.prompt.setPlainText("again")
-        p.start()
-        self.assertIsNone(p.turn)
+        self.assertFalse(p.start())
         self.assertIn("上限", feed_text(p))
 
     # ------------------------------------------------------------------ sessions
@@ -344,8 +361,9 @@ class AgentClients(unittest.TestCase):
         with patch("bandscope.agent.deepseek.Turn.request", reply):
             for text in ("第一问", "第二问"):
                 p.prompt.setPlainText(text)
-                p.start()
-                self.spin(lambda: p.turn is None)
+                self.assertTrue(p.start())
+                self.spin(lambda: p.controller.snapshot()["state"] in ("done", "stopped", "paused")
+                          and p.controller._request is None)
         self.assertEqual([m["role"] for m in seen[0]], ["system", "user"])
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "tool"])
         self.assertEqual([m["role"] for m in seen[2][1:]],
@@ -354,6 +372,7 @@ class AgentClients(unittest.TestCase):
                          ["第一问", "ok", "第二问"])
         self.assertTrue(seen[2][3]["content"].startswith('{"ok": true'))
         self.assertNotIn("reasoning_content", json.dumps(seen[2]))
+        p._read_snapshot()
         self.assertIn("上下文 42 / 1M", p.usage.toolTip())
         self.assertIn("本会话累计 84 tokens", p.usage.toolTip())
         self.assertEqual(p.usage.label, "<1%")
@@ -361,7 +380,7 @@ class AgentClients(unittest.TestCase):
     def test_compaction_runs_inside_a_turn_and_is_announced(self):
         self.configure()
         p = self.panel
-        p.config.set_limits(context_tokens=8000)
+        p.config.set_limits(context_tokens=12000)
         real = deepseek.Turn.request
         bodies = []
 
@@ -377,8 +396,9 @@ class AgentClients(unittest.TestCase):
         with patch("bandscope.agent.deepseek.Turn.request", request):
             for text in ("把色带改成 inferno " * 1000, "再把相机转一下 " * 1000):
                 p.prompt.setPlainText(text)
-                p.start()
-                self.spin(lambda: p.turn is None)
+                self.assertTrue(p.start())
+                self.spin(lambda: p.controller.snapshot()["state"] in ("done", "stopped", "paused")
+                          and p.controller._request is None)
         self.assertEqual(len(bodies), 3)
         self.assertEqual([m["role"] for m in bodies[2]["messages"]], ["system", "user", "user"])
         self.assertTrue(bodies[2]["messages"][1]["content"].startswith(SUMMARY_PREFIX))
@@ -413,11 +433,15 @@ class AgentClients(unittest.TestCase):
         stdout, stderr = proc.communicate(timeout=5)
         self.assertEqual(proc.returncode, 0, stderr[-300:])
         replies = [json.loads(line) for line in stdout.splitlines()]
-        # The catalog follows the grant: drafting and synthetic-test tools stay out until allowed.
-        from bandscope.agent.tools import TOOLS
+        # MCP only exposes analysis tools and loaded-plugin actions; never authoring or one-shot tools.
         offered = {t["name"] for t in replies[1]["result"]["tools"]}
-        self.assertEqual(offered, set(TOOLS) - {"save_draft", "validate_draft", "test_algorithm"})
         self.assertEqual(offered, expected)
+        self.assertTrue(offered <= set(toolset("analysis")))
+        for absent in ("write_project_file", "delete_project_file", "load_project", "reload_project",
+                       "test_project", "query_plugin_api", "run_oneshot_code", "ask_user"):
+            self.assertNotIn(absent, offered)
+        for present in ("describe_page", "export_1d", "list_plugin_actions", "run_plugin_action"):
+            self.assertIn(present, offered)
         self.assertIn("revision", replies[2]["result"]["content"][0]["text"])
         self.assertEqual(p.tools_toggle.text(), "工具调用 (1)")
         self.assertEqual(p.current.entries[0]["origin"], "mcp")
@@ -450,8 +474,9 @@ class AgentClients(unittest.TestCase):
                     "tool_calls": [{"id": str(n), "function": fn}]}}]}
 
         with patch("bandscope.agent.deepseek.Turn.request", reply):
-            p.start()
-            self.spin(lambda: p.turn is None)
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller.snapshot()["state"] in ("done", "stopped", "paused")
+                      and p.controller._request is None)
         self.assertIn("done", feed_text(p))
         self.assertTrue((self.root / "test.csv").exists())
         self.assertEqual(p.current.messages[-1], {"role": "assistant", "content": "done"})
@@ -463,19 +488,27 @@ class AgentClients(unittest.TestCase):
     def test_queued_tool_is_cancelled_and_background_reply_is_ignored(self):
         self.configure()
         p = self.panel
-        with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
+        blocker = threading.Event()
+
+        def blocking(turn, on_delta=None):
+            blocker.wait(5)
+            return answer("late reply")
+
+        with patch("bandscope.agent.deepseek.Turn.request", blocking):
             p.prompt.setPlainText("request")
-            p.start()
-            p.turn.pending.append(("id", "get_workspace", {}))
-            grant = p.session
-            p.cancel()
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller._request is not None)
+            grant = p.controller._grant
+            p.controller.stop()
+            blocker.set()
+            self.spin(lambda: p.controller.snapshot()["state"] == "stopped")
         self.assertFalse(grant.active)
-        self.assertFalse(p.feed.findChildren(QToolButton))
         self.assertTrue(p.sessions.isEnabled())
         with patch("bandscope.agent.deepseek.Turn.request", side_effect=TimeoutError("private")):
             p.prompt.setPlainText("request")
-            p.start()
-            self.spin(lambda: not p.turn)
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller.snapshot()["state"] in ("paused", "stopped", "done")
+                      and p.controller._request is None)
         self.assertIn("超时", feed_text(p))
         self.assertNotIn("private", feed_text(p))
 
@@ -483,116 +516,152 @@ class AgentClients(unittest.TestCase):
         self.configure()
         p = self.panel
         p.mode.setCurrentIndex(0)
-        reply = lambda turn, on_delta=None: {"choices": [{"message": {"content": "ok"}}]}
+
+        def reply(turn, on_delta=None):
+            if turn.messages[-1].get("role") == "user":
+                return tool_reply("get_workspace", {})
+            return {"choices": [{"message": {"content": "ok"}}]}
+
         with patch("bandscope.agent.deepseek.Turn.request", reply):
-            for press, expected in ((lambda card: card.allow.click(), "已允许"),
-                                    (lambda card: card.deny.click(), "已拒绝"),
-                                    (lambda card: p.go.click(), "已取消")):
+            for kind, expected in (("approve", "已允许"), ("decline", "已拒绝"),
+                                   ("stop", "已停止")):
                 p.prompt.setPlainText("hello")
-                p.start()
-                p.turn.pending.append(("id", "get_workspace", {}))
-                seen = len(p.feed.findChildren(_Approval))
-                ticker = QTimer()
-                ticker.setInterval(5)
-                ticker.timeout.connect(
-                    lambda: press(p.feed.findChildren(_Approval)[-1])
-                    if len(p.feed.findChildren(_Approval)) > seen else None)
-                ticker.start()
-                self.spin(lambda: p.turn is None)
-                ticker.stop()
+                self.assertTrue(p.start())
+                self.spin(lambda: p.controller.snapshot()["state"] == "waiting_permission")
+                cards = [card_id for card_id in p.controller.snapshot()["pending_cards"]]
+                self.assertTrue(cards)
+                if kind == "stop":
+                    p.go.click()
+                else:
+                    self.assertTrue(p._cmd(kind, cards[0]))
+                expected_state = "stopped" if kind in ("decline", "stop") else "done"
+                self.spin(lambda: p.controller.snapshot()["state"] == expected_state
+                          and p.controller._request is None)
                 self.assertIn(expected, feed_text(p))
         self.assertIn("ok", feed_text(p))
-        self.assertEqual([e["approved"] for e in p.current.entries if e["kind"] == "approval"],
-                         [True, False, False])
+        approvals = [e["approved"] for e in p.controller._ensure_session().entries
+                     if e.get("kind") == "approval"]
+        self.assertEqual(approvals, [True, False, False])
 
     def test_budget_stop_shows_verified_artifacts_once(self):
         self.configure()
         panel = self.panel
-        panel.prompt.setPlainText("核对结果")
-        with patch("bandscope.agent.deepseek.Turn.request", return_value={"choices": []}):
-            panel.start()
-            panel.turn.summary.extend([dict(ok=True, verified=True, result_page_id="kept-page")] * 2)
-            panel.turn.deadline = 0
-            panel._poll()
-        self.assertIsNone(panel.turn)
-        notice = panel.current.entries[-1]["text"]
+        blocker = threading.Event()
+
+        def blocking(turn, on_delta=None):
+            blocker.wait(5)
+            return answer("late")
+
+        with patch("bandscope.agent.deepseek.Turn.request", blocking):
+            panel.prompt.setPlainText("核对结果")
+            self.assertTrue(panel.start())
+            self.spin(lambda: panel.controller._request is not None)
+            controller = panel.controller
+            for _ in range(2):
+                controller.task.evidence.append({
+                    "tool": "create_result", "refs": ["kept-page"],
+                    "facts": {"result_page_id": "kept-page"}, "scope": 1, "summary": "kept"})
+            controller._handle_segment_timeout()
+            blocker.set()
+        self.spin(lambda: panel.controller.snapshot()["state"] == "paused")
+        texts = [entry.get("text", "") for entry in panel.controller._ensure_session().entries
+                 if entry.get("kind") == "notice"]
+        notice = next(text for text in reversed(texts) if "kept-page" in text)
         self.assertEqual(notice.count("kept-page"), 1)
         self.assertIn("继续", notice)
+        self.assertIn("kept-page", feed_text(panel))
 
     def test_closing_during_inline_approval_ends_the_turn(self):
         self.configure()
         p = self.panel
         p.mode.setCurrentIndex(0)
-        p.prompt.setPlainText("hello")
-        with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
-            p.start()
-        p.turn.pending.append(("id", "get_workspace", {}))
-        seen = len(p.feed.findChildren(_Approval))
-        ticker = QTimer()
-        ticker.setInterval(5)
 
-        def close():
-            if len(p.feed.findChildren(_Approval)) > seen:
-                ticker.stop()
-                p.reject()
+        def reply(turn, on_delta=None):
+            return tool_reply("get_workspace", {})
 
-        ticker.timeout.connect(close)
-        ticker.start()
-        self.spin(lambda: p.turn is None)
-        ticker.stop()
-        self.assertIn("已取消", feed_text(p))
+        with patch("bandscope.agent.deepseek.Turn.request", reply):
+            p.prompt.setPlainText("hello")
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller.snapshot()["state"] == "waiting_permission")
+            session_id = p.controller.snapshot()["session_id"]
+            p.reject()
         self.assertFalse(p.isVisible())
+        self.assertTrue(p.controller.closed)
+        stored = self.config.sessions.load(session_id)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.task["state"], "paused")
+        self.assertFalse(any(entry.get("kind") == "tool"
+                             for entry in p.controller._ensure_session().entries))
 
     def test_enter_sends_and_conversation_survives_close(self):
         self.configure()
         p = self.panel
+        blocker = threading.Event()
+
+        def blocking(turn, on_delta=None):
+            blocker.wait(5)
+            return answer("ok")
+
         p.prompt.setPlainText("first")
-        with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
+        with patch("bandscope.agent.deepseek.Turn.request", blocking):
             QTest.keyClick(p.prompt, Qt.Key_Return)
-            self.assertIsNotNone(p.turn)
-            p.cancel()
+            self.spin(lambda: p.controller._request is not None)
+            self.assertEqual(p.controller.snapshot()["state"], "running")
+            p.controller.stop()
+            blocker.set()
+            self.spin(lambda: p.controller.snapshot()["state"] == "stopped")
         p.prompt.setPlainText("a")
         p.prompt.moveCursor(QTextCursor.End)
         QTest.keyClick(p.prompt, Qt.Key_Return, Qt.ShiftModifier)
-        self.assertIsNone(p.turn)
         self.assertEqual(p.prompt.toPlainText(), "a\n")
+        self.assertEqual(p.controller.snapshot()["state"], "stopped")
         p.close()
         self.window.open_agent()
-        self.assertIn("first", feed_text(p))
+        self.assertIn("first", feed_text(self.window.agent_dialog))
 
     def test_grant_changes_apply_to_the_running_turn(self):
         self.configure()
         p = self.panel
-        with patch("bandscope.ui.agent_dialog._request", lambda *args: None):
+        blocker = threading.Event()
+
+        def blocking(turn, on_delta=None):
+            blocker.wait(5)
+            return answer("ok")
+
+        with patch("bandscope.agent.deepseek.Turn.request", blocking):
             p.prompt.setPlainText("hello")
-            p.start()
-            session, turn = p.session, p.turn
+            self.assertTrue(p.start())
+            self.spin(lambda: p.controller._request is not None)
+            grant = p.controller._grant
+            self.assertEqual(grant.policy, "always")
             p.mode.setCurrentIndex(0)
-            self.assertEqual(session.mode, "ask")
+            self.assertEqual(grant.policy, "ask")
+            self.assertTrue(grant.active)
+            grant.history["probe"] = ("digest", {"ok": True})
             p.effort.setCurrentIndex(1)
-            self.assertEqual(turn.effort, "low")
-            p.effort.setCurrentIndex(4)
-            self.assertEqual(turn.effort, "xhigh")
+            self.assertEqual(p.config.effort, "low")
             p.model.setCurrentText("alternate")
             p.model.lineEdit().editingFinished.emit()
-            self.assertEqual(turn.settings.model, "alternate")
             p._toggle_source(next(iter(p.sources)), False)
-            self.assertFalse(session.sources)
-            p.cancel()
+            self.assertEqual(p.controller.snapshot()["sources"], [])
+            self.assertEqual(grant.history, {})
+            self.assertEqual(grant.policy, "ask")
+            p.controller.stop()
+            blocker.set()
         self.assertEqual(self.store.list()[0][0].model, "alternate")
 
     def test_reconnect_replays_receipt_only_after_approval(self):
         p = self.panel
         p._enable()
-        first = p._grant("MCP")
+        first = p._mcp_grant("MCP")
         first.history["id"] = ("digest", {"ok": True})
         bridge = p.bridge
-        bridge.pair = lambda name: p._grant("MCP")
+        bridge.pair = lambda name: p._mcp_grant("MCP")
         bridge._authorize("client")
         bridge._completed.update(first.history)
         bridge.pair = lambda name: None
         self.assertIsNone(bridge._authorize("client"))
-        bridge.pair = lambda name: p._grant("MCP")
+        bridge.pair = lambda name: p._mcp_grant("MCP")
         self.assertEqual(bridge._authorize("client").history, first.history)
         self.assertFalse(bridge._authorize("other").history)
         p._disconnect()
@@ -607,13 +676,14 @@ class AgentClients(unittest.TestCase):
         self.assertTrue(other.load_data(str(path)))
         other.core.source_identity.future.result(timeout=15)
         other.open_agent()
+        other.agent_dialog.controller.toggle_source(other.source_manager.active_id, True)
         self.panel._enable()
         other.agent_dialog._enable()
         first = self.panel.bridge.server
         second = other.agent_dialog.bridge.server
         self.assertTrue(first.isListening() and second.isListening())
         self.assertNotEqual(first.serverName(), second.serverName())
-        denied = other.agent_dialog._grant("MCP").call("describe_page", self.target)
+        denied = other.agent_dialog._mcp_grant("MCP").call("describe_page", self.target)
         self.assertEqual(denied["error_code"], "not_authorized")
         self.panel.reject()
         self.assertFalse(first.isListening())

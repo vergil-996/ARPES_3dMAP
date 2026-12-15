@@ -2,7 +2,7 @@
 
 ## 接口与目录
 
-插件源码放 `plugins/<id>/`，包含 `plugin.json`、`README.md`、入口模块和功能资源；测试放 `tests/plugins/<id>/`。现有平带插件（渲染效果）、二维积分演示插件（分析任务）与 EDC 瀑布图插件（派生结果与集成动作）分别作为三类示例。
+插件源码放 `plugins/<id>/`，包含 `plugin.json`、`README.md`、入口模块和功能资源；测试放 `tests/plugins/<id>/`。现有平带插件（渲染效果，API 1）、二维积分演示插件（分析任务，API 2）、EDC 瀑布图插件（派生结果与集成动作，API 3）与体素蜂群入场插件（体数据叠加层，API 5）分别作为各类示例；API 6 动作与数值任务的离线参考和范例随应用分发（`bandscope.extensions.api_reference`，可由制作工具 `query_plugin_api` 查询）。
 
 ```python
 from bandscope.extensions.api import (
@@ -10,6 +10,9 @@ from bandscope.extensions.api import (
     PluginHostV2, AnalysisInput2D, AnalysisCurve1D,  # API 2：分析任务
     PluginHostV3, DerivedInput2D, DerivedWaterfallResult, IntegrationAction,  # API 3：派生结果
     PluginHostV5, VolumeIntroSource, VolumeIntroPoints,  # API 5：体数据入场叠加层
+    PluginHostV6, PluginAction, ActionParameter,  # API 6：可调用动作与数值任务
+    NumericInput, NumericBlock, NumericTaskHandle,  # API 6：只读输入、分块与任务句柄
+    NumericCurvesResult, NumericMap2D, NumericVolumeResult,  # API 6：数值结果
 )
 from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwitch
 ```
@@ -20,7 +23,7 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 
 ## 版本与兼容声明
 
-- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 5}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。4 已移出：入场点集从 API 5 起必须带每粒子落位进度，声明 4 的插件由同一套判定直接拒绝。
+- `api_version` 是整数。宿主声明**支持集合**，当前为 `{1, 2, 3, 5, 6}`；插件声明的版本必须落在集合里，不能因为主程序小版本接近就认定兼容。4 已移出：入场点集从 API 5 起必须带每粒子落位进度，声明 4 的插件由同一套判定直接拒绝。API 6 在保留 API 1、2、3、5 行为的基础上新增 `PluginHostV6`，提供可调用动作、数值任务、只读块读取与结果校验。
 - `requires_app` 是裸版本（如 `1.12.2`）时按精确版本匹配，旧清单原样解释、不自动放宽；带运算符时按 [PEP 440 范围](https://packaging.pypa.io/en/stable/specifiers.html)解析，例如 `>=1.9.0,<2.0.0`。范围写法只有 1.12.2 起的主程序能解析：更早的主程序仍按精确匹配比较，看到范围声明会直接判为不兼容，因此放宽范围要配合新版主程序发布。
 - `capabilities` 里每一项都必须由宿主支持，缺一不可：
 
@@ -36,6 +39,8 @@ from bandscope.extensions.ui import theme, ActionButton, SyncedSlider, SyncedSwi
 | `volume_intro_overlay` | 加载数据后播放一次体数据入场叠加层，粒子落位即点亮真实体素（API 5） |
 | `volume_transition_overlay` | 裁剪 / 裁空之后播放退场、切回来源页时播放吸回：被去掉或新出现的体素以蜂群形式过渡（API 5） |
 | `volume_migration_overlay` | 平铺多视图下裁剪 / 裁空新建三维视图时，保留的体素从来源视图定向流出、再从目标视图边界涌入落位（API 5） |
+
+`capabilities` 仍须是非空列表且每一项都由宿主支持；API 6 的可调用动作由 `Plugin.numeric_actions()` 声明，不另设能力标识，清单声明 `api_version: 6` 时宿主向插件提供 `PluginHostV6`。
 
 安装、启动加载、构建脚本、官方目录筛选与主程序升级评估共用同一套判定函数（`bandscope.extensions.compat`），同一份声明到哪儿都是同一个结论和同一句原因。构建脚本会在打包前用当前宿主核对一遍：不通过就不出包。
 
@@ -204,22 +209,93 @@ class Plugin(Plugin):
 - `volume_migration_frame` 收到的是整段迁移的**全局进度**（0~1），不是本端窗口内的局部进度；插件用 `flow_phase` 换算到自己的时间窗口。实现同样应当是 `(source, progress)` 的纯函数。
 - 点集校验与入场、过渡同一套：`landing` 必填（流出不使用，填 0 即可），`alpha` 可选。涌入端第 0 帧的 `landing` 与 `targets` 一一对应，宿主据此在 V2 里绑定到达场、逐体素点亮；流出端宿主只画粒子，粒子离开视口后剔除。
 - 宿主负责两视图的掏空与长回、双端叠加层、时钟与成对收尾；插件只交回纯数据，不接触 VTK、视图几何或时钟。任一端被取消或出错都会成对调用一次 `on_volume_migration_finished(..., completed=False)`。
-- 未声明 `volume_migration_overlay` 的插件不会收到迁移钩子；`SUPPORTED_API_VERSIONS` 不变（仍为 `{1, 2, 3, 5}`），新增能力与字段都是向后兼容的加法。
+- 未声明 `volume_migration_overlay` 的插件不会收到迁移钩子；`SUPPORTED_API_VERSIONS` 为 `{1, 2, 3, 5, 6}`（API 5 行为不变，新增能力与字段都是向后兼容的加法）。
 
-## 沙箱（会话内）加载
+### 可调用动作与数值任务（API 6）
 
-这条通道供本地开发使用。**源码会在 BandScope 进程内执行，拥有当前用户的文件、网络等权限。** 会话和模块隔离只用于管理版本，无法限制 Python 权限。请审阅完整目录，尤其是模型生成的草稿。助手与 MCP 都不能代替用户确认可信源码。
+API 6 由 `PluginHostV6` 提供，旧 API 1、2、3、5 的行为保持不变。插件通过覆盖 `numeric_actions()` 声明动作、通过 `compute_numeric_action()` 提供纯数值实现，让 Agent、MCP 与宿主界面可以按声明分派；完整动作 id 为 `plugin:<plugin_id>:<action_id>`。
 
-1. 打开「设置 → 应用管理 → 插件管理 → 开发中」，选择「从文件夹加载…」，选中直接包含 `plugin.json` 的目录。例如可用 `plugins/voxel_swarm_intro` 的副本。当前窗口已有同 ID 的安装或开发记录时会拒绝加载，停用的安装记录也占用该 ID。
-2. 核对名称、版本、目录、修订与能力，再点「信任并运行」。选中开发记录可打开目录或进入它提供的设置面板。宿主只记住上次选择的目录，重启不会自动加载。插件主动保存的默认参数仍按插件 ID 持久化。
-3. 在编辑器里保存修改，点「重载」并确认本次修订。开发时可以保持版本号不变，发布仍须遵守正式版本规则。预检或确认失败时旧实例继续运行。旧实例退出后新版导入或挂载出错，记录会显示「未运行」，修复后可再次重载。
-4. 点「卸载」结束本次试用。源码、已生成的数值结果与其他插件保留。想长期使用需按下节打包并走安装流程。开发插件不写安装登记表，不参与升级和回滚。同 ID 正式包要等开发记录卸载后才能安装。
+```python
+from bandscope.extensions.api import (
+    Plugin as BasePlugin, PluginAction, ActionParameter, AnalysisCurve1D,
+)
 
-宿主检查清单、入口、依赖与兼容性。目录最多 512 个文件、共 64 MiB，不支持符号链接和联接点，忽略 `.git`、`__pycache__` 及 Python 字节码。确认前后按相对路径和内容核对 SHA-256，实际导入使用独立临时副本。用包内相对导入和 `__file__` 定位资源，不要把持久数据写回副本。每次重载和每个窗口有独立的模块名。
+class Plugin(BasePlugin):
+    def numeric_actions(self):
+        return (
+            PluginAction(
+                action_id="shift_curve",
+                inputs=("curve",),
+                params=(ActionParameter("offset", type="number", unit="a.u.",
+                                        default=0.5, minimum=-5.0, maximum=5.0),),
+                output="curve",
+                side_effect="creates_page",
+                title="平移曲线",
+            ),
+        )
+
+    def compute_numeric_action(self, action_id, inputs, params, cancel, progress):
+        cancel.raise_if_cancelled()
+        source = inputs[0]
+        axis = source.axis("x")
+        result = AnalysisCurve1D(
+            x=axis.values,
+            y=source.data + float(params["offset"]),
+            x_label=axis.label or "E", x_unit=axis.unit or "",
+            y_label="Shifted", y_unit="a.u.",
+            title=str(source.page_title or "曲线") + " shifted",
+            params=dict(params),
+        )
+        progress(1.0, "done")
+        return result
+```
+
+约定：
+
+- **动作声明。** `PluginAction(action_id, inputs=("curve",), params=(), output="curve", side_effect="read_only", title="", description="")`，也可返回映射，字段允许 `action_id`、`inputs`（或 `input_kinds`）、`params`（或 `parameters`）、`output`（或 `output_kind`）、`side_effect`（或 `side_effects` 首项）、`title`、`description`。
+  - `action_id` 是局部 id，匹配 `[a-z][a-z0-9_]{0,47}`，不含冒号；完整 id 必须形如 `plugin:<plugin_id>:<action_id>`。
+  - `inputs` 为 1–4 个输入类型，取值 `curve` / `curves` / `map2d` / `volume3d` / `volume4d`；`output` 为其中一种。
+  - `side_effect` 取值 `read_only` / `creates_page` / `writes_file`：`creates_page` 只适用于 `curve`/`curves`/`map2d`，`writes_file` 只适用于 `volume3d`/`volume4d` 且三维、四维输出必须声明 `writes_file`；`read_only` 不建页也不写文件。
+  - `ActionParameter` / 参数字典字段：`name`、`type`（`number` / `integer` / `boolean` / `string` / `choice`）、`unit`、`default`、`minimum`、`maximum`、`choices`、`required`、`description`。宿主按声明校验参数、拒绝未知字段并补齐默认值；声明不合法的动作不会被列出或分派。
+- **计算入口。** `compute_numeric_action(action_id, inputs, params, cancel, progress)` 收到插件自己的局部 `action_id`、按声明顺序排列的只读 `NumericInput` 元组、校验并补齐默认值后的纯数据 `params`、协作取消令牌 `cancel`（`cancel.cancelled` / `cancel.raise_if_cancelled()`）与进度回调 `progress(fraction, message="")`。返回与声明 `output` 一致的结果对象：`curve` → `AnalysisCurve1D`，`curves` → `NumericCurvesResult`（1–12 条 `NumericCurveSeries`），`map2d` → `NumericMap2D`（`data` 形状为 `(len(x), len(y))`），`volume3d` / `volume4d` → `NumericVolumeResult`（轴角色分别为 X/Y/E 与 X/Y/E/T）。`work` 参数或覆盖入口也可用于宿主管理的数值任务。
+- **数值任务接口（`PluginHostV6`）。**
+  - `capture_numeric_input(kind, *, source_id="", page_id="", ranges=None, frames=None, reference_frames=None, output_kind=None) -> NumericInput` 抓取授权来源的只读输入（`curve` / `curves` / `map2d` / `volume3d` / `volume4d`），包含只读数组、`NumericAxis`（角色／标签／单位／来源）、系列标签、页面与快照标识、范围、扫描帧、参考帧、扫描轴等元数据。
+  - `submit_numeric_task(action_id, inputs, params=None, *, work=None, title="", timeout=None, trial=False) -> NumericTaskHandle` 由宿主在工作线程运行一次已声明动作并管理进度、取消、超时与资源限制；`cancel_numeric_task(handle)` 请求取消，`numeric_task_status(handle)` 返回 JSON 安全的状态／进度／消息／错误码摘要，句柄支持 `wait`／`result`／完成回调与异步等待。默认超时 60 秒，同时最多 8 个任务；取消与超时都会丢弃迟到结果。旧实例被替换后其宿主桥接封口，旧任务不能继续提交结果。
+- **分块读取与资源估算。** 体数据 `NumericInput` 默认由宿主惰性持有：捕获时不复制整个窗口，只有访问 `data` 时才按需物化整个窗口；插件通常应使用 `blocks(axis, size, *, overlap=0, cancel=None)`，按轴逐块读取只读 `NumericBlock`（`index`、`axis`、`start`／`stop` 闭区间局部下标、`data`、`axis_values`），并在循环中检查取消。四维体数据的扫描轴 `T` 永远不会被切开：请求沿 `T` 分块时 `size` 被忽略，只返回一个包含全部已选扫描帧的块（`start=0`、`stop=len(frames)-1`）；跨帧联合计算因此保持完整扫描序列。宿主在抓取体数据输入前按声明输出估算输入、临时、输出与重开内存及磁盘余量（复用体数据分块与资源估算），超限时返回 `resource_limit`，不会先读取整块数据；输入／输出上限 512 MiB，一维／坐标点数上限 200,000，曲线组最多 12 条，二维单元格上限 4,000,000。
+- **输出校验与登记。** 宿主校验形状、秩、坐标严格单调且有限、单位与标签、有效值（允许的 NaN 规则、拒绝无穷）与大小上限，错误码包含 `output_wrong_kind`、`output_wrong_shape`、`output_non_monotonic_coordinates`、`output_non_finite_coordinates`、`output_non_finite_values`、`output_invalid_axes`、`output_invalid_unit`、`output_invalid_label`、`output_empty`、`output_too_large`、`output_invalid_params` 与 `result_register_failed`。页面类输出登记为带来源、插件版本、动作 id、参数摘要与绑定页面／快照／帧／范围的结果页；三维、四维输出由宿主先写临时文件、重开核对、不覆盖地提交为新 NPZ，校验后打开为独立数据源，原数据源保持不变。`trial=true` 只做计算与校验，压制建页与写文件副作用。
+- **分派与可见性。** 宿主对已加载插件提供 `list_actions()`、`describe_action(action_id)`、`run_action(...)`（Agent／MCP 工具分别为 `list_plugin_actions`、`describe_plugin_action`、`run_plugin_action`）；只有当前已加载且动作声明通过校验的 API 6 插件出现在列表与分派中。常见错误码：`invalid_action_id`、`unknown_plugin`、`unknown_action`、`plugin_not_loaded`、`undeclared_capability`、`wrong_input_kind`、`invalid_params`、`input_unavailable`、`task_busy`、`cancelled`、`timeout`、`resource_limit`、`plugin_error`。
+- 数值结果与页面输出沿用统一的结果约束：单位只如实转述、不自动补 `eV`／`Å⁻¹`（时间轴缺省 `fs`）；绑定页面轴的动作参数或输出若声明 `axis_unit`，必须与页面轴单位一致。
+
+## 插件工程、试用与安装
+
+可信源码（开发者手写或 Agent 制作）走同一套标准插件协议、工程目录和试用规则。**源码会在 BandScope 进程内执行，拥有当前用户的文件、网络等权限。** 会话与模块隔离只用于管理版本，无法限制 Python 权限；每次首次加载和重载都必须由用户核对完整源码后确认。
+
+### 工程目录
+
+- 制作工程默认保存在 `%LOCALAPPDATA%\BandScope\plugin-projects\<plugin_id>\`（测试可用 `BANDSCOPE_PROJECT_ROOT` 覆盖），是一份可编辑源码树，含标准 `plugin.json`、Python 源码、界面资源与 README。工程可以直接在对话的「插件制作」模式创建，也可以在「设置 → 应用管理 → 插件管理」上方「从文件夹导入」复制已有目录；导入先复制到临时副本，检查清单、入口、路径、链接、大小与依赖后再原子提交，原目录保持不变，目标已存在时不覆盖也不改插件 ID，且不会自动加载。
+- 每次成功创建、导入、写入、删除与恢复会在 `.revisions/<plugin_id>/<编号>/` 留下完整快照（最多保留 50 份），`.index.json` 记录修订、导出／安装历史与本地源码关联；扫描工程只读清单和索引，不导入 Python。写入前核对基线摘要，文件被外部改动或另一窗口同时编辑时返回 `conflict` 与差异而不覆盖；检查失败不加载，可恢复编辑。
+- 会话与工程分开保存：关闭聊天或删除会话不删除工程；结束试用、卸载或删除工程也不删除已安装副本。
+- **用户操作边界。** 安装、导出、选择外部文件夹只由用户在界面点击触发；Agent 工具只能查询公开 API、创建／查找／读写／删除当前工程文件、查看差异、静态检查、合成自测、加载与重载，不能自行安装或导出。
+
+### 试用与实例生命周期
+
+1. 在 Agent 窗口「插件制作」模式加载或重载工程，或在插件管理导入后选择「试用」。每次首次加载和每次重载都要确认本次源码修订。试用只在当前窗口有效：不写正式安装登记表、不写正式版本的健康或回滚记录，重启不会因制作目录里有源码而自动运行。
+2. 每个插件 ID 同时只挂一个实例。制作工程与已安装插件同 ID 时，试用会临时替换当前窗口的运行实例，保留正式安装记录与源码；结束试用后重新挂接原安装版本。加载前先静态检查并复核内容摘要，再停止旧任务、释放旧面板与实例；每次成功加载保留一份已确认内容副本，新版本加载失败时自动恢复上一版，恢复也失败则如实显示「未运行」并可重试。
+3. 在编辑器或 Agent 中保存修改后点「重载」；试用中不要求每次改版本号，安装或导出时才按下面规则自动提升补丁版本。预检或确认失败时旧实例继续运行。
+4. 结束试用或关闭主窗口会释放试用实例；源码、已生成的数值结果与其他插件保留。宿主检查清单、入口、依赖与兼容性：目录最多 512 个文件、共 64 MiB，不支持符号链接和联接点，忽略 `.git`、`__pycache__` 及 Python 字节码。确认前后按相对路径和内容核对 SHA-256，实际导入使用独立临时副本。用包内相对导入和 `__file__` 定位资源，不要把持久数据写回副本；每次重载和每个窗口有独立的模块名。
+
+### 合成自测约定
+
+插件工程可带可选的受限进程数值测试，供 `test_project` 和插件卡的测试状态使用：
+
+- `tests/selftest.json` 声明测试（schema 1）；`tests/selftest.py`（或由 `entry` 指定的工程内相对 `.py` 路径）提供入口函数 `run(inputs, params) -> dict`。
+- `selftest.json` 字段：`schema=1`、`entry`（默认 `tests/selftest.py`）、`function`（默认 `run`）、`timeout`（1–30 秒，默认 20）、`tests`（1–16 个互异名称用例）。每个用例含 `name`、`inputs`（名称 → 标量或嵌套数值列表，转 float64）、`params`（JSON 对象）、`expected`（名称 → 非空期望数值数组）与可选 `rtol`／`atol`（默认 `1e-6`／`1e-9`）。合成输入直接写在 JSON 的 `inputs` 中，不要把测试数据命名为 `.npz`／`.csv`（打包时会排除）。
+- 运行前先做静态检查，再把当前工程复制到临时工作目录，在受限进程（Windows AppContainer + Job Object，只使用合成数据，不读取实验数据，不降级为普通 Python）逐用例执行。测试结果写入 `result.npz`，经 `worker_output` 校验（float64、形状与期望一致、不允许对象 dtype 或额外字段、拒绝无穷）后与 `expected` 用 `allclose(..., equal_nan=True)` 比较。`tests/selftest.json` 与测试入口 `.py` 文件符合打包白名单，会随标准包一起分发。
+- 没有 `tests/selftest.json` 的工程不做数值测试：`test_project` 返回 `state="not_run"` 并列出实际完成的静态检查，不伪造通过；隔离不可用时返回 `state="not_run"`、`error_code="isolation_unavailable"` 与原因；失败时返回 `state="failed"`、`error_code="test_failed"` 和每个用例的精简原因。测试状态只对应当前工程内容摘要，内容改变后旧结果不再沿用。
 
 ### 实例退出约定
 
-- 宿主在替换前停止接收旧实例请求，关闭其设置窗口、移除卡片、结束动画并使派生缓存失效。每个成功创建并接管的实例只调用一次 `release()`，之后宿主不再向它派发事件。
+- 宿主在替换前停止接收旧实例请求，关闭其设置窗口、移除卡片、结束动画并使派生缓存失效。每个成功创建并接管的实例只调用一次 `release()`，之后宿主不再向它派发事件。试用加载、重载与结束同样走这一替换约定；加载失败回退到上一内容副本或原安装版本。
 - 在 `release()` 中断开宿主信号、停止定时器并释放自管资源。不得遗留后台线程、其他模块里的全局引用或 `atexit` 回调。
 - 后台分析要定期检查 `CancelToken`。任务超时后宿主保留模块直至工作函数退出。卸载会在任务结束后自动收尾，重载需待退出后再次确认。
 
@@ -236,7 +312,7 @@ python -m unittest discover -s tests/plugins -t . -v
 python -m unittest tests.integration.test_integration_context_menu tests.integration.test_plugin_derived_flow tests.integration.test_plugin_analysis_flow -v
 ```
 
-`.bsplugin` 单独发布；基础安装包不得包含具体插件源码（两套 spec 都检查 `plugins` 模块名与源目录泄漏），宿主依赖也不重复打入插件包。
+打包逻辑统一由 `bandscope.extensions.packaging` 提供，命令行 `scripts/release/build_plugin.py` 直接委托该服务（安装版不调用仓库脚本，应用内导出与命令行为同一套规则）：只收白名单后缀 `.py .json .md .txt .png .svg .qss`，排除隐藏目录／缓存／字节码／实验数据／凭据／对话与历史等私有内容，条目顺序、权限位与时间固定，因此同一份内容重复打包得到同一摘要；打包时按当前宿主重新判定兼容性并重开验包（清单可解析、路径安全、入口存在、内容一致、未夹带主程序依赖）。`.bsplugin` 单独发布；基础安装包不得包含具体插件源码（两套 spec 都检查 `plugins` 模块名与源目录泄漏），宿主依赖也不重复打入插件包。`tests/extensions/test_plugin_packaging.py` 检查重复打包摘要与副作用，`tests/extensions/test_plugin_packaging_service.py` 与 `tests/integration/test_plugin_packaging.py` 覆盖白名单、重开验包、补丁版本提升、导出与干净环境安装。
 
 ## 来源验证与官方目录
 
@@ -250,7 +326,7 @@ python -m unittest tests.integration.test_integration_context_menu tests.integra
 
 ## 安装与登记表
 
-安装、启用 / 停用与卸载都在「设置 → 应用管理 → 插件管理」内嵌页完成；选中左侧二级页即显示，不再打开独立功能窗口。正式安装使用「已安装」「官方插件」页签，已安装插件的参数设置从「已安装」列表条目末尾的「设置」入口进入；安装、启用 / 停用与卸载均重启后生效；确认操作只改登记表里的期望配置，当前会话已加载的实例保持不变。已安装内容按内容摘要不可变保存；扩展包不得包含 `__pycache__` / `.pyc`，宿主加载插件时也不会把字节码缓存写进安装目录。
+安装、启用 / 停用与卸载都在「设置 → 应用管理 → 插件管理」内嵌页完成；选中左侧二级页即显示，不再打开独立功能窗口。「插件管理」只保留「已安装」「官方插件」两页，上方提供「打开制作目录」「从文件夹导入」，原「安装插件…」仍只安装正式 `.bsplugin` 包；已安装列表按名称／版本／状态／设置／操作分列，声明 `plugin_settings` 的插件从「设置」列打开设置对话框，操作列提供「打开存放位置」，确认关联本机源码时另有「打开源码位置」「继续修改」。旧「开发中」与「个人插件」页签及旧流程／算法库入口已下线，磁盘上已有的 `%LOCALAPPDATA%\BandScope\personal` 文件保留、不迁移也不删除。安装、启用 / 停用与卸载均重启后生效；确认操作只改登记表里的期望配置，当前会话已加载的实例保持不变；安装当前正在试用的工程时当前窗口继续使用试用实例，下次启动加载正式安装版本，来源为本地未验证。已安装内容按内容摘要不可变保存；扩展包不得包含 `__pycache__` / `.pyc`，宿主加载插件时也不会把字节码缓存写进安装目录。
 
 登记表为 schema v2，与 v1 不混用：迁移 v1 时会留下 `registry.json.v1.bak` 备份。降级到不理解 v2 的旧版主程序之前，必须先按该备份恢复登记表与内容目录，不能让旧版实例直接读写当前登记表。
 
