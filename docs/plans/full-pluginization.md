@@ -1,6 +1,6 @@
 # BandScope 2.0 全面插件化架构改造与实施总计划
 
-2026-12-15 · 待实施（规划已定稿，待固化前置基线后开工） · [计划索引](README.md) · [模块地图](../architecture/repository-map.md)
+2026-12-16 · 实施中（Gate 0 已完成；Wave 0 已通过第四轮独立审查，checkpoint 待提交） · [计划索引](README.md) · [模块地图](../architecture/repository-map.md)
 
 > **本计划套件面向多 Agent 并行交付，要求边界绝对明确、契约可机检、验收无歧义。**
 > 任何接手本计划的 Agent 必须先读本文与配套三份规范，再按各自认领角色的任务书开工：
@@ -137,8 +137,9 @@ flowchart TB
 
 | 波次 / 阶段 | 状态 | 责任人 | 基线 / 合入提交 | 验收证据摘要 | 阻塞与未执行项 |
 |---|---|---|---|---|---|
-| 规划与契约设计 | 已完成（2026-12-15） | 架构规划 | `6433d5512ca6`（含未提交并行会话改动） | 4 份规范文档定稿并登记至 `docs/plans/README.md` | 待执行 Gate 0 固化未提交基线 |
-| Wave 0 基线与契约冻结 | 未开始 | `R0-Integrator` | — | — | 待固化并行会话改动为干净基线 |
+| 规划与契约设计 | 已完成（2026-12-15） | 架构规划 | `6433d5512ca6` | 4 份规范文档定稿并登记至 `docs/plans/README.md` | — |
+| Gate 0 基线固化 | 已完成（2026-12-16） | `R0-Integrator` | **`8302f03becb3`**（`6433d55` + 86 项并行会话改动：56 改 + 30 新增） | 提交前人工核对（无留档）：`compileall` 通过、差异未含密钥、无其他会话在改该工作区；`plugins/band_reconstruct/`（仅 `__pycache__`）已清理；分段基线回归 11 目录 **4480 项全绿**（日志 `.local/logs/v2-gate0/`）；科学分析合成数值基线 26 项写入 `.local/outputs/v2-baseline/`（`scripts/validation/v2_numeric_baseline.py`，`--compare` 可复核） | `tests/plugins/band_reconstruct/` 同为仅含 `__pycache__` 的残留目录，不在本次授权清理范围；回归与基线提交并行、部分目录在提交后完成，全部在同一工作树内容上运行；数值基线在提交后重新采集以记录基线 SHA |
+| Wave 0 契约冻结与静态守护 | 已完成（2026-12-16） | `R0-Integrator` | 本提交即 Wave 0 checkpoint（SHA 由下一提交写回本表） | `bandscope/contracts/` 10 个模块（`2.0-rc1`）、`bandscope/builtin/product_manifest.json`（15 个随附插件全部 `planned`）、`tests/architecture/test_pluginization_invariants.py` 50 项中 47 项通过、3 项按设计跳过（内核目录尚未建立 1 项、Wave 5 严格模式门禁 2 项） | 三轮独立对抗审查均判 FAIL：首轮 2 阻断 + 8 主要（契约缺口与相对导入层级错误），第二轮 2 阻断 + 4 主要（`from .. import X` 未展开、探测器漏别名与查表、缺 `health_check()`），第三轮 1 阻断 + 2 主要（绝对 `from X import Y` 未展开、§8 第 18 条夸大、契约层 Qt 隔离漏判）。三轮意见均已返工；第四轮独立对抗审查判定 **PASS**（无阻断缺陷），其列出的非阻断改进（契约层动态导入漏判、§8 引用错误、通配导入、getattr 形式动态导入）已在提交前修掉 |
 | Wave 1 微内核与基础服务 | 未开始 | `R1`–`R5` + `R0` | — | — | 依赖 Wave 0 |
 | Wave 2 显示/去噪/原图工具 | 未开始 | `R6A`–`R6C` + `R0` | — | — | 依赖 Wave 1 |
 | Wave 3 分析/定标/配方/导出 | 未开始 | `R7`–`R8` + `R0` | — | — | 依赖 Wave 2 |
@@ -148,6 +149,35 @@ flowchart TB
 
 ## 7. 下一步
 
-1. 维护者先审查并提交当前工作区中 [`agent-parallel-sessions.md`](agent-parallel-sessions.md) 的未提交改动（完成 Gate 0）。
-2. 启动 `R0-Integrator` 执行 **Wave 0**（按 [`full-pluginization-contracts.md`](full-pluginization-contracts.md) 落地 `bandscope/contracts/` 初始契约文件与架构守护测试），冻结 `contracts v2.0-rc1`。
-3. 依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 1 的 5 名角色 Agent。
+1. Wave 0 独立对抗审查通过后本地提交 checkpoint（契约 `2.0-rc1` 冻结）。
+2. 依据 [`full-pluginization-workstreams.md`](full-pluginization-workstreams.md) 并行派发 Wave 1 的 5 名角色 Agent（`R1-Kernel`、`R2-Shell`、`R3-Workspace`、`R4-DataCompute`、`R5-Canvas`），基线 SHA 取 Wave 0 checkpoint。
+3. Merge Gate 1：垂直切片端到端冒烟 + 核心提供者崩溃回退演练 + 独立对抗审查。
+
+---
+
+## 8. R0 裁定记录（Wave 0 · 2026-12-16）
+
+契约冻结为 `2.0-rc1`。以下裁定在实施中生效，如需推翻须按 CCR 流程处理：
+
+1. **清单模型唯一化**：`PluginManifestV2` 的数据结构定义在 `bandscope/contracts/plugin.py`，`bandscope/kernel/manifest.py` 只负责解析与静态校验；打包、目录、Agent 契约自省与架构守护测试一律复用同一模型，避免出现第二份清单定义。
+2. **回执错误码细分**：工作区回执使用 `source_not_found` / `page_not_found` / `view_not_found` 三个细分码，不使用契约文档 §4.2 示例里的笼统 `not_found`；成功码为 `ok`。
+3. **画布工具激活接口**：`ICanvasService` 增补 `activate_tool` / `deactivate_tool` / `active_tool`。扩展点 `ext.canvas_tools` 只负责注册，互斥组仲裁与输入权归属必须由画布服务统一持有。
+4. **随附清单条目状态**：`product_manifest.json` 每个条目带 `status`（`planned` / `in_progress` / `implemented`）。`planned` 不得存在目录，`in_progress` 允许存在未完成目录，`implemented` 必须有合规 `plugin.json`（入口符号、服务声明与自测文件都要核对）；守护测试强制一致。清单暂不含校验和字段（规范 §1 提到「校验和」），待随附插件落地后由 R0 补 `checksum` 与对应校验。
+5. **导入零副作用为静态代理**：守护测试禁止模块顶层与类体出现裸调用、循环、with、非导入回退的 try、产生菜单/工具/线程/定时器/注册的构造调用，以及未列入 `PURE_DECORATOR_CALLS` 的装饰器调用。它无法判断任意函数调用是否纯净，也不把纯同步原语（如模块级锁）算作副作用。共享纯库现有 4 处存量登记在 `IMPORT_SIDE_EFFECT_ALLOWLIST`，每条都必须仍然违规（债务还清即须移除），并在 Wave 5 严格模式（`BANDSCOPE_INVARIANTS_STRICT=1`）下清零。
+6. **零业务特判的扫描范围与存量**：`page_kind` 检查覆盖通用层与共享纯库（`PAGE_KIND_SCAN_DIRS`），识别比较、成员判断、`match`、按 `page_kind` 索引或 `.get()` 查询字面量字典（含局部字典与内联字典）、引用字面量容器或标量字符串常量、以及由页型表达式赋值得到的别名变量；字段名不叫 `page_kind` 的 `kind` 属性在与已知页型字面量比较时同样判定（含 `match` 分支与标量字符串常量）。共享纯库现有 9 个文件、26 处存量登记在 `PAGE_KIND_ALLOWLIST`（每条带命中数与责任角色，命中数变化即失败）；配方迁移器 `core/view_recipe.py` 以显式文件清单豁免。
+7. **插件上下文可读扩展点**：`PluginContext` 增补 `contributions(extension_point)`。分派逻辑必须经它读注册表，插件不得自行维护第二份清单。
+8. **外壳结构性区域**：新增扩展点 `ext.shell_regions` 与 `REGION_IDS`（`region.left.pages`、`region.center.views`），由 `builtin.workspace` 贡献页面树面板与视图网格；`IShellService.contribute_region` 负责承载。契约规范 §1 使用的 `SlotSpec` 与 `SlotContribution` 是同一结构的别名。
+9. **设置页扩展点**：新增 `ext.settings_pages`，贡献项为 `SettingsPageSpec`（`category` 取 `settings.categories` 槽位下的锚点 ID）。
+10. **画布视图挂载**：`ICanvasService` 增补 `attach_view` / `detach_view` / `set_view_focused` / `attached_views`。视图网格经它们向画布要渲染面，画布按 `ext.page_types` 解析页型并宿主视图控制器。
+11. **离屏测试面扩展点**：新增 `ext.canvas_test_surfaces` 与 `CanvasTestSurface` / `OffscreenCanvas2DTestSurface` / `OffscreenCanvas3DTestSurface` / `CanvasTestSurfaceProvider`。内核不得导入 `bandscope/builtin/*`，因此自测宿主只能经扩展点取得 2D/3D 测试面；3D 测试面禁止在 `offscreen` 平台嵌入原生 Win32 QVTK 窗口。
+12. **分块读取的归属**：按规范 §4.3 原文，分块读取由数据快照自身提供（`DataSnapshot.blocks(axis, size, overlap, cancel)`，经 `block_source` 注入），不在 `IDataService` 上；沿扫描轴 `T` 永不切分。
+13. **Agent 工具必须可执行**：`AgentToolContribution` 必须且只能提供 `handler` 或 `command_id` 之一，`to_dict()` 不含 `handler`；否则 Agent 拿到贡献后无法调用。
+14. **三档授权矩阵入契约**：规范 §4.6.3 的 10 类 × 3 档完整编码为 `AUTHORIZATION_MATRIX` 与 `authorization_decision()`，守护测试逐格锁定；Agent/MCP 的 JSON 统一使用枚举小写取值。
+15. **任务提交必填项**：`IComputeService.submit_task` 的 `owner_plugin_id` 与 `data_generation` 为必填关键字参数（与规范一致），不得给默认值——省略它们会让取消与过期代次守卫失效。
+16. **契约层的类型口径**：指针阶段、按键、3D 显示口径、`PageTypeProvider.surface_kind` 与数据抓取/射线采样的 `scope` 都用 `Literal`；`PageTypeProvider` 的 `data` / `cancel` / `ctx` / `export_payload` 用具体类型。契约层除 `ui.py` 外不得导入 PyQt5（`ui.py` 也只允许 PyQt5，不允许 vtk/pyvista/matplotlib/siui），因此 `create_view_controller` 的 `parent_widget` 保持 `Any`（实现方按 QWidget 处理）。
+17. **键盘手势范围**：2.0-rc1 只覆盖指针事件与 Esc 等强制取消时机（`FORCED_CANCEL_REASONS`），规范未定义键盘手势扩展点；如需扩展按 CCR 处理。
+18. **Wave 5 退役清单**：守护测试的 `LEGACY_FILES` 共 25 条。其中 10 条由测试从核销矩阵解析「退役删除 / 彻底拆解并删除」行强制核对覆盖（3 个根兼容模块、`refactored_app.py` 与 6 个 `extensions/` 旧宿主模块）；其余 15 条（迁入内核或随附插件的模块，含 `qt_bootstrap.py`、`agent/policy.py` 与其余 `extensions/` 模块）由 R0 手工维护，严格模式下同样要求已删除。
+19. **数值基线口径**：`scripts/validation/v2_numeric_baseline.py` 只使用 Wave 5 之后仍存在的纯库入口，不依赖 `refactored_app.py`；摘要口径为 `shape + dtype + SHA256(C 连续字节)`，含 uuid 的元数据不进摘要。`fixture.*` 与 `axis_integral.sum` 由脚本自身计算（后者与应用内整页求和同式），其余 23 项来自公开数值入口。`--compare` 校验存储数组与清单摘要一致、逐项比较 `meta`、报告未登记数组。UI 路径的 DOS 与切片积分为 float32 累加，纯库 `measure` 为 float64，Wave 3 比对须按容差而非逐位相等。
+20. **Agent 工具扩展点命名**：规范 §4.6.1 与实现统一使用 `agent.tools`；核销矩阵 §2.2、§4 与任务书 R9 里出现的 `ext.agent_tools` 视为同一扩展点的简写，不另设第二个 ID。
+21. **核心服务健康自检**：规范 §3.2 要求启动健康态以全部核心服务 `health_check()` 返回 `True` 为准，因此九个核心服务协议（`IShellService` 与 `services.py` 里的八个）都声明 `health_check() -> bool`。
+22. **导入副作用探测的口径**：主守卫只跳过 `__name__ == "__main__"` 的分支体，`!=` 形式与守卫的 else 分支照常检查；顶层 `if` 的条件表达式同样按副作用记号检查；记号按标识符分词匹配（`runtime_checkable` 不算 `run`）。

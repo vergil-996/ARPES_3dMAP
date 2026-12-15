@@ -1,0 +1,525 @@
+# -*- coding: utf-8 -*-
+"""核心服务 ID、扩展点 ID、事件主题、工作区数据模型与八大核心服务的 Protocol。
+
+纯数据模块：零 Qt/VTK 导入，导入无副作用。跨模块类型只在 ``TYPE_CHECKING`` 下
+引用，运行期不产生循环导入。``IShellService`` 属于界面契约，位于 ``ui.py``。
+
+R0 裁定（Wave 0 冻结）：
+- 清单模型 ``PluginManifestV2`` 的唯一定义在 ``plugin.py``，内核解析器复用它。
+- 回执错误码统一采用 ``errors.ErrorCode`` 的细分取值（``source_not_found`` /
+  ``page_not_found`` / ``view_not_found``），不再使用笼统的 ``not_found``。
+- ``ICanvasService`` 增补工具激活/查询方法（``activate_tool`` / ``deactivate_tool`` /
+  ``active_tool``）：扩展点只负责注册，仲裁与互斥必须由画布服务统一持有。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+
+if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
+    from bandscope.contracts.agent import AgentToolContribution, SelfTestReport
+    from bandscope.contracts.canvas import (
+        CanvasTool,
+        OverlayLayerHandle,
+        OverlaySpec,
+        PageViewController,
+        PointerEvent2D,
+        PointerEvent3D,
+        RayProfile3D,
+        RaySegment3D,
+    )
+    from bandscope.contracts.compute import CancelToken, ProgressCallback, TaskHandle
+    from bandscope.contracts.data import (
+        AxisSpec,
+        DataScopeLiteral,
+        DataSnapshot,
+        NumericVolumeResult,
+        SourceReceipt,
+    )
+    from bandscope.contracts.persistence import (
+        ExportPayload,
+        ExportReceipt,
+        PageStateEnvelope,
+        PersistenceReceipt,
+        RecipeSchema8,
+    )
+
+# --------------------------------------------------------------------------- 服务 ID
+
+CORE_SHELL = "core.shell"
+CORE_WORKSPACE = "core.workspace"
+CORE_DATA = "core.data"
+CORE_COMPUTE = "core.compute"
+CORE_CANVAS = "core.canvas"
+CORE_PERSISTENCE = "core.persistence"
+CORE_EXPORT = "core.export"
+CORE_UPDATES = "core.updates"
+CORE_AGENT = "core.agent"
+
+#: 缺失即无法运行的核心服务。
+REQUIRED_CORE_SERVICES: Tuple[str, ...] = (
+    CORE_SHELL,
+    CORE_WORKSPACE,
+    CORE_DATA,
+    CORE_COMPUTE,
+    CORE_CANVAS,
+    CORE_PERSISTENCE,
+    CORE_EXPORT,
+)
+
+#: 可降级运行的核心服务（无在线更新 / 无助手面板）。
+OPTIONAL_CORE_SERVICES: Tuple[str, ...] = (CORE_UPDATES, CORE_AGENT)
+
+ALL_CORE_SERVICES: Tuple[str, ...] = REQUIRED_CORE_SERVICES + OPTIONAL_CORE_SERVICES
+
+#: 核心服务契约版本。
+SERVICE_CONTRACT_VERSION = "2.0"
+
+# --------------------------------------------------------------------------- 扩展点
+
+EXT_UI_SLOTS = "ui.slot"
+EXT_PAGE_TYPES = "ext.page_types"
+EXT_CANVAS_TOOLS = "ext.canvas_tools"
+EXT_EXPORTERS = "ext.exporters"
+EXT_AGENT_TOOLS = "agent.tools"
+EXT_VOLUME_DISPLAY_HOOKS = "ext.volume_display_hooks"
+#: 外壳结构性区域（左侧页面树面板、中央视图网格）。
+EXT_SHELL_REGIONS = "ext.shell_regions"
+#: 设置窗口的设置页贡献。
+EXT_SETTINGS_PAGES = "ext.settings_pages"
+#: 离屏自测用的画布测试面（内核不得导入 builtin，只能经扩展点取用）。
+EXT_CANVAS_TEST_SURFACES = "ext.canvas_test_surfaces"
+
+ALL_EXTENSION_POINTS: Tuple[str, ...] = (
+    EXT_UI_SLOTS,
+    EXT_PAGE_TYPES,
+    EXT_CANVAS_TOOLS,
+    EXT_EXPORTERS,
+    EXT_AGENT_TOOLS,
+    EXT_VOLUME_DISPLAY_HOOKS,
+    EXT_SHELL_REGIONS,
+    EXT_SETTINGS_PAGES,
+    EXT_CANVAS_TEST_SURFACES,
+)
+
+# --------------------------------------------------------------------------- 事件主题
+
+EVENT_SHELL_THEME_CHANGED = "shell.theme_changed"
+EVENT_WORKSPACE_SOURCE_CHANGED = "workspace.source_changed"
+EVENT_WORKSPACE_PAGE_CREATED = "workspace.page_created"
+EVENT_WORKSPACE_PAGE_UPDATED = "workspace.page_updated"
+EVENT_WORKSPACE_PAGE_DELETED = "workspace.page_deleted"
+EVENT_WORKSPACE_VIEW_OPENED = "workspace.view_opened"
+EVENT_WORKSPACE_VIEW_CLOSED = "workspace.view_closed"
+EVENT_WORKSPACE_FOCUS_CHANGED = "workspace.focus_changed"
+EVENT_CANVAS_VOLUME_LOADED = "canvas.volume_loaded"
+EVENT_CANVAS_VOLUME_TRANSITION = "canvas.volume_transition"
+EVENT_CANVAS_VOLUME_MIGRATION = "canvas.volume_migration"
+
+#: 视图槽位硬上限。
+MAX_VIEWS = 6
+
+
+# --------------------------------------------------------------------------- 工作区数据模型
+
+
+@dataclass(frozen=True)
+class SourceRecord:
+    """一个数据源会话。"""
+
+    source_id: str
+    display_name: str
+    file_path: Optional[str]
+    shape: Tuple[int, ...]
+    dims: Tuple[str, ...]
+    is_active: bool
+    data_generation: int
+
+
+@dataclass(frozen=True)
+class PageRecord:
+    """页面树里的一条页面记录。``page_kind`` 必须在 ``ext.page_types`` 注册。"""
+
+    page_id: str
+    source_id: Optional[str]
+    parent_page_id: Optional[str]
+    page_kind: str
+    owner_plugin_id: str
+    title: str
+    is_custom_title: bool = False
+    state_version: int = 1
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+    created_at: float = 0.0
+
+
+class ViewState(str, Enum):
+    """视图槽位状态。"""
+
+    BOUND = "bound"
+    EMPTY = "empty"
+
+
+@dataclass(frozen=True)
+class ViewRecord:
+    """六格视图网格里的一个视口。"""
+
+    view_id: str
+    slot_index: int
+    view_state: ViewState
+    page_id: Optional[str] = None
+    source_id: Optional[str] = None
+    is_focused: bool = False
+    is_zoomed: bool = False
+
+
+@dataclass(frozen=True)
+class WorkspaceReceipt:
+    """工作区操作的结构化回执。
+
+    ``page_registered`` / ``view_opened`` / ``focused`` 必须分别给出，
+    登记结果页与打开新视图绝不混为一谈。
+    """
+
+    ok: bool
+    code: str
+    message: str
+    source_id: Optional[str] = None
+    page_id: Optional[str] = None
+    view_id: Optional[str] = None
+    page_registered: bool = False
+    view_opened: bool = False
+    focused: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "code": self.code,
+            "message": self.message,
+            "source_id": self.source_id,
+            "page_id": self.page_id,
+            "view_id": self.view_id,
+            "page_registered": self.page_registered,
+            "view_opened": self.view_opened,
+            "focused": self.focused,
+        }
+
+
+# --------------------------------------------------------------------------- 服务协议
+
+
+class IWorkspaceService(Protocol):
+    """``core.workspace``：数据源会话、页面树、视图网格与两级空白视图。
+
+    硬约束：``MAX_VIEWS = 6``；``close_view`` 只关视口不删页面；
+    ``delete_page`` 级联删除子页、保护主页并清理对应打开视图。
+    严禁出现按业务 ``page_kind`` 硬编码的分支。
+    """
+
+    def open_empty_view(self, *, activate: bool = True) -> WorkspaceReceipt:
+        """Level 1：新增未绑定页面的空视图槽。
+
+        不向页面树插入节点，不参与配方保存与导出；已满 6 格时返回
+        ``view_limit`` 且绝不覆盖已有视图。
+        """
+
+    def attach_page_to_view(self, view_id: str, page_id: str, *, activate: bool = True) -> WorkspaceReceipt:
+        ...
+
+    def duplicate_page(
+        self,
+        page_id: Optional[str] = None,
+        *,
+        open_view: bool = True,
+        activate: bool = True,
+        title: Optional[str] = None,
+        fail_on_view_limit: bool = False,
+    ) -> WorkspaceReceipt:
+        """复制出独立页面（独立参数与显示状态，共享只读原始数据体）。
+
+        省略 ``page_id`` 时取当前聚焦视口绑定的页面；聚焦视口为空槽或无页面时
+        返回 ``no_source_page``。``open_view=True`` 且满 6 格时，默认仍保留已登记
+        副本并返回 ``page_registered=True, view_opened=False, code="view_limit"``；
+        ``fail_on_view_limit=True`` 时改为预检拒绝。
+        """
+
+    def create_page(
+        self,
+        page_kind: str,
+        *,
+        source_id: Optional[str] = None,
+        parent_page_id: Optional[str] = None,
+        params: Optional[Mapping[str, Any]] = None,
+        title: str = "",
+        open_view: bool = False,
+        activate: bool = False,
+        target_view_id: Optional[str] = None,
+    ) -> WorkspaceReceipt:
+        """通用建页。``page_kind`` 必须已注册于 ``ext.page_types``。
+
+        ``activate=False`` 时只在页面树或后台指定槽登记，绝不抢走用户当前焦点视图。
+        """
+
+    def list_sources(self) -> Sequence[SourceRecord]:
+        ...
+
+    def active_source_id(self) -> Optional[str]:
+        ...
+
+    def switch_source(self, source_id: str) -> WorkspaceReceipt:
+        ...
+
+    def list_pages(self, source_id: Optional[str] = None) -> Sequence[PageRecord]:
+        ...
+
+    def get_page(self, page_id: str) -> Optional[PageRecord]:
+        ...
+
+    def rename_page(self, page_id: str, title: str) -> WorkspaceReceipt:
+        ...
+
+    def delete_page(self, page_id: str) -> WorkspaceReceipt:
+        ...
+
+    def list_views(self) -> Sequence[ViewRecord]:
+        ...
+
+    def active_view(self) -> Optional[ViewRecord]:
+        ...
+
+    def active_page(self) -> Optional[PageRecord]:
+        ...
+
+    def open_page_in_new_view(self, page_id: str, *, activate: bool = True) -> WorkspaceReceipt:
+        ...
+
+    def activate_view(self, view_id: str) -> WorkspaceReceipt:
+        ...
+
+    def activate_page(self, page_id: str) -> WorkspaceReceipt:
+        ...
+
+    def swap_views(self, view_a: str, view_b: str) -> WorkspaceReceipt:
+        ...
+
+    def close_view(self, view_id: str) -> WorkspaceReceipt:
+        ...
+
+    def set_view_zoomed(self, view_id: str, zoomed: bool) -> WorkspaceReceipt:
+        ...
+
+    def health_check(self) -> bool:
+        """启动健康自检；内核要求全部核心服务返回 True 才算进入健康态。"""
+
+
+class IDataService(Protocol):
+    """``core.data``：只读数据抓取与派生体登记。"""
+
+    def capture_view_data(
+        self,
+        view_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        *,
+        scope: "DataScopeLiteral" = "displayed_current",
+    ) -> "DataSnapshot":
+        """按口径抓取只读快照。原始强度永远只读。"""
+
+    def list_axes(self, source_id: str) -> Sequence["AxisSpec"]:
+        ...
+
+    # 分块读取由快照自身提供：`DataSnapshot.blocks(axis, size=..., overlap=..., cancel=...)`，
+    # 沿扫描轴 ``T`` 永不切分。
+
+    def register_derived_volume(
+        self, result: "NumericVolumeResult", *, activate: bool = False
+    ) -> "SourceReceipt":
+        """原子写临时 NPZ → 重开核对 → 不覆盖提交 → 打开为独立数据源。"""
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""
+
+
+class IComputeService(Protocol):
+    """``core.compute``：后台任务、取消、进度与资源预算。"""
+
+    def submit_task(
+        self,
+        fn: Any,
+        *,
+        inputs: Mapping[str, Any],
+        params: Mapping[str, Any],
+        title: str = "",
+        owner_plugin_id: str,
+        data_generation: int,
+        timeout: float = 60.0,
+        heavy: bool = False,
+        on_finished: Optional[Any] = None,
+    ) -> "TaskHandle":
+        ...
+
+    def active_backend(self) -> str:
+        ...
+
+    def is_cuda_available(self) -> bool:
+        ...
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""
+
+
+class ICanvasService(Protocol):
+    """``core.canvas``：渲染面、2D/3D 输入路由、相机仲裁与叠加层引擎。"""
+
+    def acquire_overlay_layer(
+        self, view_id: str, layer_id: str, *, z_order: int = 50
+    ) -> "OverlayLayerHandle":
+        ...
+
+    def map_2d_viewport_to_data(
+        self, view_id: str, vx: float, vy: float
+    ) -> Optional[Tuple[float, float]]:
+        ...
+
+    def map_2d_data_to_viewport(
+        self, view_id: str, x: float, y: float
+    ) -> Optional[Tuple[float, float]]:
+        ...
+
+    def pick_3d_ray(self, view_id: str, vx: float, vy: float) -> "RaySegment3D":
+        ...
+
+    def sample_volume_along_ray(
+        self,
+        view_id: str,
+        ray: "RaySegment3D",
+        *,
+        samples: int = 256,
+        scope: "DataScopeLiteral" = "displayed_current",
+    ) -> "RayProfile3D":
+        ...
+
+    def map_3d_world_to_data(
+        self, view_id: str, xyz: Tuple[float, float, float]
+    ) -> Optional[Tuple[float, float, float]]:
+        ...
+
+    def map_3d_data_to_world(
+        self, view_id: str, data_xyz: Tuple[float, float, float]
+    ) -> Optional[Tuple[float, float, float]]:
+        ...
+
+    def map_3d_world_to_display(
+        self, view_id: str, xyz: Tuple[float, float, float]
+    ) -> Optional[Tuple[float, float]]:
+        ...
+
+    def activate_tool(self, view_id: str, tool_id: str) -> bool:
+        """激活已注册的原图工具；同互斥组的旧工具自动被抢占。"""
+
+    def deactivate_tool(self, view_id: str, *, reason: str) -> None:
+        ...
+
+    def active_tool(self, view_id: str) -> Optional["CanvasTool"]:
+        ...
+
+    def attach_view(self, view_id: str, page: "PageRecord", parent_widget: Any) -> "PageViewController":
+        """为视图挂载渲染面：按 ``ext.page_types`` 解析页型并宿主其视图控制器。
+
+        ``parent_widget`` 为宿主传入的父控件（QWidget 或等价物）。
+        """
+
+    def detach_view(self, view_id: str, *, reason: str = "") -> None:
+        """卸载渲染面，强制取消活动工具并清理该视图上的全部叠加层。"""
+
+    def set_view_focused(self, view_id: str, focused: bool) -> None:
+        ...
+
+    def attached_views(self) -> Sequence[str]:
+        ...
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""
+
+
+class IPersistenceService(Protocol):
+    """``core.persistence``：配方 Schema 8 存取与缺失插件无损占位。"""
+
+    def schema_version(self) -> int:
+        ...
+
+    def save_recipe(self, target_path: Optional[str] = None) -> "PersistenceReceipt":
+        """``view_state == "empty"`` 的视口不写入配方页面列表。"""
+
+    def load_recipe(self, source_path: str) -> "PersistenceReceipt":
+        ...
+
+    def capture_page_state(self, page_id: str) -> "PageStateEnvelope":
+        ...
+
+    def restore_page_state(self, envelope: "PageStateEnvelope") -> WorkspaceReceipt:
+        ...
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""
+
+
+class IExportService(Protocol):
+    """``core.export``：按页型声明的导出格式写出文件。"""
+
+    def list_formats(self, page_id: str) -> Sequence[str]:
+        ...
+
+    def export_page(
+        self,
+        page_id: str,
+        format_id: str,
+        target_path: str,
+        *,
+        overwrite: bool = False,
+    ) -> "ExportReceipt":
+        """不支持的格式返回 ``unsupported_format``，零静默降级。"""
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""
+
+
+class IAgentService(Protocol):
+    """``core.agent``：动态工具目录、契约自省与离屏自测入口。
+
+    会话级接口由 ``builtin.agent`` 自身经 ``ext.agent_tools`` 与界面贡献暴露，
+    不属于内核必须托管的最小面。
+    """
+
+    def list_tools(self) -> Sequence["AgentToolContribution"]:
+        ...
+
+    def inspect_plugin_contracts(self, topic: str = "") -> str:
+        ...
+
+    def test_plugin_interaction(self, project_id: str, *, timeout: float = 45.0) -> "SelfTestReport":
+        ...
+
+    def authorization_level(self) -> str:
+        ...
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""
+
+
+class IUpdateService(Protocol):
+    """``core.updates``：更新源与官方插件目录。缺失时降级为无在线更新。"""
+
+    def current_source(self) -> str:
+        ...
+
+    def available_sources(self) -> Sequence[str]:
+        ...
+
+    def check_for_update(self) -> Mapping[str, Any]:
+        ...
+
+    def fetch_official_catalog(self) -> Mapping[str, Any]:
+        ...
+
+    def health_check(self) -> bool:
+        """启动健康自检。"""

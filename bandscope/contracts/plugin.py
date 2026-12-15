@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""插件协议 2.0：清单、基类、上下文与资源句柄。
+
+纯数据模块：零 Qt/VTK 导入，导入无副作用。随附插件与外部插件实现完全相同的
+``BandScopePlugin`` 接口；``origin`` 由内核按发现路径与验签结果赋值，
+插件在 ``plugin.json`` 里自填的来源或权限声明一律不被信任。
+"""
+from __future__ import annotations
+
+import abc
+import logging
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
+
+#: 清单版本号。2.0 彻底废弃旧版整数 ``api_version``（1/2/3/5/6/7）。
+MANIFEST_VERSION = 2
+
+#: 首版支持的插件协议版本。
+API_VERSION = "2.0"
+
+#: 2.0 插件统一声明的应用版本范围。
+REQUIRES_APP = ">=2.0.0,<3.0.0"
+
+#: 仅 ``origin == "bundled"`` 可用的插件 ID 前缀。
+RESERVED_ID_PREFIX = "builtin."
+
+#: 插件 ID 命名规则。
+PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
+
+
+class PluginOrigin(str, Enum):
+    """插件来源分级，由内核赋值。"""
+
+    BUNDLED = "bundled"
+    OFFICIAL_SIGNED = "official_signed"
+    LOCAL_UNSIGNED = "local_unsigned"
+    TRIAL = "trial"
+
+
+class ServiceRole(str, Enum):
+    """``provides_services`` 的角色。"""
+
+    EXTENSION = "extension"
+    CORE_PROVIDER = "core_provider"
+
+
+class Disposable:
+    """一次注册（服务、扩展点、事件订阅、叠加层……）的释放句柄。
+
+    释放幂等：重复调用只生效一次。内核按 LIFO 逆序释放插件实例追踪的全部句柄。
+    """
+
+    __slots__ = ("_release", "_released", "label")
+
+    def __init__(self, release: Callable[[], None], *, label: str = "") -> None:
+        self._release = release
+        self._released = False
+        self.label = label
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._release()
+
+    def __enter__(self) -> "Disposable":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+def noop_disposable(label: str = "") -> Disposable:
+    """不需要释放动作的注册句柄。"""
+    return Disposable(lambda: None, label=label)
+
+
+@dataclass(frozen=True)
+class ServiceDeclaration:
+    """``provides_services`` / ``consumes_services`` 的单条声明。"""
+
+    service_id: str
+    version: str
+    role: ServiceRole = ServiceRole.EXTENSION
+    optional: bool = False
+
+
+@dataclass(frozen=True)
+class PluginContributions:
+    """``contributes`` 段：插件向各扩展点声明的贡献 ID。"""
+
+    ui_slots: Tuple[str, ...] = ()
+    page_types: Tuple[str, ...] = ()
+    canvas_tools: Tuple[str, ...] = ()
+    exporters: Tuple[str, ...] = ()
+    agent_tools: Tuple[str, ...] = ()
+    settings_pages: Tuple[str, ...] = ()
+    volume_display_hooks: Tuple[str, ...] = ()
+    shell_regions: Tuple[str, ...] = ()
+    canvas_test_surfaces: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SelfTestDeclaration:
+    """``selftest`` 段：数值自测与离屏交互自测入口。"""
+
+    numeric: Optional[str] = None
+    interaction: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PluginManifestV2:
+    """``plugin.json``（``manifest_version: 2``）解析后的纯数据形态。
+
+    R0 裁定：本结构是清单的唯一数据定义，由 ``bandscope/kernel/manifest.py``
+    负责解析与静态校验，其余模块（打包、目录、Agent 契约自省、架构守护测试）
+    一律复用它，避免出现第二份清单模型。
+    """
+
+    id: str
+    name: str
+    version: str
+    entry_point: str
+    description: str = ""
+    author: str = ""
+    manifest_version: int = MANIFEST_VERSION
+    api_version: str = API_VERSION
+    requires_app: str = REQUIRES_APP
+    provides_services: Tuple[ServiceDeclaration, ...] = ()
+    consumes_services: Tuple[ServiceDeclaration, ...] = ()
+    contributes: PluginContributions = field(default_factory=PluginContributions)
+    permissions: Tuple[str, ...] = ()
+    selftest: SelfTestDeclaration = field(default_factory=SelfTestDeclaration)
+    #: 由内核按发现路径与验签结果赋值，不取自 ``plugin.json``。
+    origin: Optional[PluginOrigin] = None
+
+    @property
+    def declares_core_provider(self) -> bool:
+        return any(
+            isinstance(item, ServiceDeclaration)
+            and item.role is ServiceRole.CORE_PROVIDER
+            and item.service_id.startswith("core.")
+            for item in self.provides_services
+        )
+
+
+@dataclass(frozen=True)
+class StateSnapshot:
+    """热重载或提供者切换时传递的轻量状态快照。
+
+    ``payload`` 必须是纯 JSON 兼容字典。
+    """
+
+    plugin_id: str
+    instance_token: str
+    schema_version: int
+    payload: Mapping[str, Any]
+
+
+@runtime_checkable
+class PluginSettingsStore(Protocol):
+    """按 ``plugin_id`` 隔离的持久化键值存储。"""
+
+    def get(self, key: str, default: Any = None) -> Any:
+        ...
+
+    def set(self, key: str, value: Any) -> None:
+        ...
+
+    def delete(self, key: str) -> None:
+        ...
+
+    def all(self) -> Mapping[str, Any]:
+        ...
+
+    def clear(self) -> None:
+        ...
+
+
+@runtime_checkable
+class PluginContext(Protocol):
+    """内核在 ``activate()`` 时交给插件的唯一上下文。
+
+    所有注册返回的 ``Disposable`` 都由上下文自动追踪；``activate`` 抛异常时
+    内核逆序释放本次已注册的全部句柄，保证零半残留。插件进入 ``deactivating`` /
+    ``inactive`` 之后，任何滞后回调经 ``get_service`` 取得的句柄都会立即抛
+    ``StalePluginInstanceError`` 或返回 ``stale_instance`` 回执。
+    """
+
+    plugin_id: str
+    version: str
+    origin: PluginOrigin
+    is_trial: bool
+    instance_token: str
+    #: 只读资源根目录；禁止写入临时副本目录。
+    data_dir: Path
+    logger: logging.Logger
+
+    def get_service(self, service_id: str, *, required: bool = True) -> Any:
+        ...
+
+    def register_service(self, service_id: str, impl: Any, *, version: str) -> Disposable:
+        ...
+
+    def contribute(self, extension_point: str, item: Any) -> Disposable:
+        ...
+
+    def contributions(self, extension_point: str) -> Sequence[Any]:
+        """只读查询扩展点当前的全部贡献项（按注册顺序）。
+
+        插件的分派逻辑（页面构造、工具解析、导出器选择等）必须经这里读取注册表，
+        不得自行维护第二份清单。
+        """
+
+    def subscribe(self, event_topic: str, handler: Callable[..., None]) -> Disposable:
+        ...
+
+    def publish(self, event_topic: str, payload: Mapping[str, Any]) -> None:
+        ...
+
+    def track(self, disposable: Disposable) -> Disposable:
+        ...
+
+    def settings_store(self) -> PluginSettingsStore:
+        ...
+
+
+class BandScopePlugin(abc.ABC):
+    """所有随附插件与外部插件的唯一公共基类。不强制任何 UI 面板方法。"""
+
+    @abc.abstractmethod
+    def activate(self, ctx: PluginContext) -> None:
+        """注册服务、扩展点、UI 贡献与事件订阅。
+
+        若本方法抛异常，内核自动逆序释放本次已注册的全部句柄。
+        """
+
+    def deactivate(self) -> None:
+        """可选清理钩子（停止自管资源）。
+
+        内核在调用之后会自动封口 ``PluginContext`` 并释放全部由上下文追踪的
+        ``Disposable``。每个实例保证至多调用一次。
+        """
+        return None
+
+    def export_state(self) -> Optional[Dict[str, Any]]:
+        """可选：热重载（Trial Reload）或提供者切换时的轻量可序列化状态快照。
+
+        必须返回纯 JSON 兼容字典并带 ``schema_version``。
+        """
+        return None
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """可选：在热重载新实例 ``activate()`` 之后由内核调用。
+
+        若抛出异常，内核记录告警并让新实例保持干净默认态，不得导致重载失败崩溃。
+        """
+        return None
+
+
+def validate_plugin_id(plugin_id: str, *, origin: Optional[PluginOrigin] = None) -> List[str]:
+    """返回插件 ID 的问题列表（空列表表示通过）。纯函数，便于内核与测试复用。"""
+    problems: List[str] = []
+    if not isinstance(plugin_id, str) or not PLUGIN_ID_PATTERN.match(plugin_id):
+        problems.append("id 必须匹配 ^[a-z][a-z0-9_.-]{1,63}$")
+        return problems
+    if plugin_id.startswith(RESERVED_ID_PREFIX) and origin is not PluginOrigin.BUNDLED:
+        problems.append("builtin.* 前缀仅允许出现在 origin == bundled 的随附插件中")
+    return problems

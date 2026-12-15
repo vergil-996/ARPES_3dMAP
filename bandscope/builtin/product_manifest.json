@@ -1,0 +1,244 @@
+{
+  "manifest_version": 2,
+  "product": "BandScope",
+  "contracts_version": "2.0-rc1",
+  "target_app_version": "2.0.0",
+  "note": "Wave 0 骨架：随附插件目录尚未建立，全部条目 status=planned。实现落地后由 R0-Integrator 改为 implemented 并补 checksum。",
+  "core_services": [
+    {
+      "service_id": "core.shell",
+      "required": true,
+      "default_provider": "builtin.shell"
+    },
+    {
+      "service_id": "core.workspace",
+      "required": true,
+      "default_provider": "builtin.workspace"
+    },
+    {
+      "service_id": "core.data",
+      "required": true,
+      "default_provider": "builtin.data"
+    },
+    {
+      "service_id": "core.compute",
+      "required": true,
+      "default_provider": "builtin.data"
+    },
+    {
+      "service_id": "core.canvas",
+      "required": true,
+      "default_provider": "builtin.canvas"
+    },
+    {
+      "service_id": "core.persistence",
+      "required": true,
+      "default_provider": "builtin.persistence"
+    },
+    {
+      "service_id": "core.export",
+      "required": true,
+      "default_provider": "builtin.export"
+    },
+    {
+      "service_id": "core.updates",
+      "required": false,
+      "default_provider": "builtin.updates"
+    },
+    {
+      "service_id": "core.agent",
+      "required": false,
+      "default_provider": "builtin.agent"
+    }
+  ],
+  "bundled_plugins": [
+    {
+      "id": "builtin.shell",
+      "directory": "shell",
+      "title": "外壳界面",
+      "status": "planned",
+      "required": true,
+      "owner": "R2-Shell",
+      "provides_services": [
+        {
+          "service_id": "core.shell",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.workspace",
+      "directory": "workspace",
+      "title": "多数据源工作区与两级空白视图",
+      "status": "planned",
+      "required": true,
+      "owner": "R3-Workspace",
+      "provides_services": [
+        {
+          "service_id": "core.workspace",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.data",
+      "directory": "data",
+      "title": "数据源与计算调度",
+      "status": "planned",
+      "required": true,
+      "owner": "R4-DataCompute",
+      "provides_services": [
+        {
+          "service_id": "core.data",
+          "version": "2.0",
+          "role": "core_provider"
+        },
+        {
+          "service_id": "core.compute",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.canvas",
+      "directory": "canvas",
+      "title": "2D/3D 渲染面、原图交互路由与叠加层引擎",
+      "status": "planned",
+      "required": true,
+      "owner": "R5-Canvas",
+      "provides_services": [
+        {
+          "service_id": "core.canvas",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.updates",
+      "directory": "updates",
+      "title": "更新源与官方插件目录",
+      "status": "planned",
+      "required": false,
+      "owner": "R2-Shell",
+      "provides_services": [
+        {
+          "service_id": "core.updates",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.display_controls",
+      "directory": "display_controls",
+      "title": "显示控制",
+      "status": "planned",
+      "required": false,
+      "owner": "R6A-DisplayDenoise",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.denoise",
+      "directory": "denoise",
+      "title": "去噪",
+      "status": "planned",
+      "required": false,
+      "owner": "R6A-DisplayDenoise",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.crop_selection",
+      "directory": "crop_selection",
+      "title": "裁剪与框选",
+      "status": "planned",
+      "required": false,
+      "owner": "R6B-CropSelection",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.local_enhancement",
+      "directory": "local_enhancement",
+      "title": "局部增强",
+      "status": "planned",
+      "required": false,
+      "owner": "R6C-EnhancementSlicing",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.slicing",
+      "directory": "slicing",
+      "title": "切片与路径切片",
+      "status": "planned",
+      "required": false,
+      "owner": "R6C-EnhancementSlicing",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.spectral_analysis",
+      "directory": "spectral_analysis",
+      "title": "能谱分析",
+      "status": "planned",
+      "required": false,
+      "owner": "R7-SpectralCalib",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.calibration",
+      "directory": "calibration",
+      "title": "动量与能量定标",
+      "status": "planned",
+      "required": false,
+      "owner": "R7-SpectralCalib",
+      "provides_services": []
+    },
+    {
+      "id": "builtin.persistence",
+      "directory": "persistence",
+      "title": "配方持久化",
+      "status": "planned",
+      "required": true,
+      "owner": "R8-PersistenceExport",
+      "provides_services": [
+        {
+          "service_id": "core.persistence",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.export",
+      "directory": "export",
+      "title": "导出",
+      "status": "planned",
+      "required": true,
+      "owner": "R8-PersistenceExport",
+      "provides_services": [
+        {
+          "service_id": "core.export",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    },
+    {
+      "id": "builtin.agent",
+      "directory": "agent",
+      "title": "Agent 2.0",
+      "status": "planned",
+      "required": false,
+      "owner": "R9-AgentMaker",
+      "provides_services": [
+        {
+          "service_id": "core.agent",
+          "version": "2.0",
+          "role": "core_provider"
+        }
+      ]
+    }
+  ]
+}

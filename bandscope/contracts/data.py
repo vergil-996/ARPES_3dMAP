@@ -1,0 +1,243 @@
+# -*- coding: utf-8 -*-
+"""只读数据快照与结果数据结构。
+
+纯数据模块：零 Qt/VTK 导入，导入无副作用。原始实验强度永远只读；所有快照都
+显式区分「当前显示页数据（单帧或时间区间求和）」与「原始帧序列」。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Dict, Literal, Mapping, Optional, Protocol, Sequence, Tuple
+
+import numpy as np
+
+from bandscope.contracts.errors import ContractError, ErrorCode
+
+if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
+    from bandscope.contracts.compute import CancelToken, NumericBlock
+
+
+class DataScope(str, Enum):
+    """数据抓取口径。"""
+
+    #: 当前视图正在呈现的数据状态：4D 单帧显示返回该帧三维体与帧元数据；
+    #: 时间区间求和返回求和后的三维体与区间元数据；2D 切片返回含裁剪/旋转/去噪
+    #: 语义的真实物理坐标二维数组。
+    DISPLAYED_CURRENT = "displayed_current"
+    #: 该页未经过显示映射（色阶/翻转）的原始物理数值，保留裁剪、时间区间与掩膜语义。
+    PAGE_RAW = "page_raw"
+    #: 所属数据源完整的 3D/4D 原始只读体（惰性分块持有）。
+    SOURCE_RAW = "source_raw"
+
+
+#: 数据抓取口径的字面量形态（`DataScope` 成员是同值字符串，可直接传入）。
+DataScopeLiteral = Literal["displayed_current", "page_raw", "source_raw"]
+
+
+class DataKind(str, Enum):
+    """快照的数据形态。"""
+
+    CURVE_1D = "1d"
+    MAP_2D = "2d"
+    VOLUME_3D = "3d"
+    VOLUME_4D = "4d"
+
+
+def as_readonly(array: np.ndarray) -> np.ndarray:
+    """返回共享内存的只读视图，不改变调用方原数组的可写标志。"""
+    view = np.asarray(array)
+    if not view.flags.writeable:
+        return view
+    readonly = view.view()
+    readonly.flags.writeable = False
+    return readonly
+
+
+class BlockSource(Protocol):
+    """惰性分块数据源。沿扫描轴 ``T`` 永不切分。"""
+
+    def blocks(
+        self,
+        axis: str,
+        size: int,
+        overlap: int = 0,
+        cancel: Optional["CancelToken"] = None,
+    ) -> Sequence["NumericBlock"]:
+        ...
+
+
+@dataclass(frozen=True)
+class AxisSpec:
+    """一条物理轴的完整描述。
+
+    无单位时 ``unit == ""``，绝不擅自补 ``eV`` 或 ``Å⁻¹``。
+    """
+
+    role: str
+    label: str
+    unit: str
+    values: np.ndarray
+    is_monotonic: bool
+    is_uniform: bool
+    is_flipped_display: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "values", as_readonly(self.values))
+
+
+@dataclass(frozen=True)
+class ScanAxisSpec:
+    """扫描轴（时间、温度、角度……）的描述。
+
+    仅 ``scan_type == "time"`` 且缺单位时，按实验室约定转述为 ``"fs"``。
+    """
+
+    scan_type: str
+    label: str
+    unit: str
+    values: np.ndarray
+    is_monotonic: bool
+    frame_count: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "values", as_readonly(self.values))
+
+
+@dataclass(frozen=True)
+class DataSnapshot:
+    """一次只读数据抓取的结果。``array`` 与 ``mask`` 恒为只读视图。"""
+
+    scope: DataScope
+    kind: DataKind
+    source_id: str
+    array: np.ndarray
+    axes: Tuple[AxisSpec, ...]
+    data_generation: int
+    page_id: Optional[str] = None
+    view_id: Optional[str] = None
+    scan: Optional[ScanAxisSpec] = None
+    #: 4D 单帧显示时的当前帧索引。
+    frame_index: Optional[int] = None
+    #: 时间区间求和时的物理区间。
+    time_interval: Optional[Tuple[float, float]] = None
+    rotation_deg: float = 0.0
+    e_flipped: bool = False
+    z_rotated: bool = False
+    mask: Optional[np.ndarray] = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: 仅 ``source_raw`` 口径提供；其他口径为 None。
+    block_source: Optional[BlockSource] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "array", as_readonly(self.array))
+        if self.mask is not None:
+            object.__setattr__(self, "mask", as_readonly(self.mask))
+
+    def blocks(
+        self,
+        axis: str,
+        size: int,
+        overlap: int = 0,
+        cancel: Optional["CancelToken"] = None,
+    ) -> Sequence["NumericBlock"]:
+        """按块读取原始体；沿扫描轴 ``T`` 永不切分。"""
+        if self.block_source is None:
+            raise ContractError(
+                ErrorCode.INPUT_UNAVAILABLE,
+                "该快照不支持分块读取（只有 source_raw 口径提供分块数据源）。",
+            )
+        return self.block_source.blocks(axis, size=size, overlap=overlap, cancel=cancel)
+
+    @property
+    def is_read_only(self) -> bool:
+        return not self.array.flags.writeable
+
+    @property
+    def is_full_frame_sequence(self) -> bool:
+        """是否为原始完整帧序列（区别于当前显示帧或时间区间求和）。"""
+        return self.scope is DataScope.SOURCE_RAW and self.kind is DataKind.VOLUME_4D
+
+
+@dataclass(frozen=True)
+class Curve:
+    """一维曲线结果。"""
+
+    x: np.ndarray
+    y: np.ndarray
+    x_label: str = ""
+    x_unit: str = ""
+    y_label: str = ""
+    y_unit: str = ""
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "x", as_readonly(self.x))
+        object.__setattr__(self, "y", as_readonly(self.y))
+
+
+@dataclass(frozen=True)
+class Map2D:
+    """二维数值结果，``array`` 形状为 ``(ny, nx)``。"""
+
+    array: np.ndarray
+    x: AxisSpec
+    y: AxisSpec
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "array", as_readonly(self.array))
+
+
+@dataclass(frozen=True)
+class Volume3D:
+    """三维体结果，``array`` 形状为 ``(nx, ny, nE)``。"""
+
+    array: np.ndarray
+    axes: Tuple[AxisSpec, AxisSpec, AxisSpec]
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "array", as_readonly(self.array))
+
+
+@dataclass(frozen=True)
+class Volume4D:
+    """四维体结果，``array`` 形状为 ``(nx, ny, nE, nT)``。"""
+
+    array: np.ndarray
+    axes: Tuple[AxisSpec, AxisSpec, AxisSpec]
+    scan: ScanAxisSpec
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "array", as_readonly(self.array))
+
+
+@dataclass(frozen=True)
+class NumericVolumeResult:
+    """交给 ``IDataService.register_derived_volume`` 另存为独立数据源的派生体。"""
+
+    volume: Any
+    title: str = ""
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SourceReceipt:
+    """数据源操作的结构化回执。"""
+
+    ok: bool
+    code: str
+    message: str
+    source_id: Optional[str] = None
+    file_path: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "code": self.code,
+            "message": self.message,
+            "source_id": self.source_id,
+            "file_path": self.file_path,
+        }
