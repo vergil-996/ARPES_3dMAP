@@ -76,7 +76,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bandscope.builtin.agent.tools import Rejected
+from .tools import Rejected
 
 
 MAX_RESULT_BYTES = 32 * 1024 ** 2

@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from bandscope.builtin.agent.tools import Rejected, failure, invalid, is_write
+from .tools import Rejected, failure, invalid, is_write
 
 
 def fingerprint(value):

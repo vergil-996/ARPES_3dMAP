@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bandscope.builtin.agent.tools import LIBRARY_TOOLS, TOOLS
+from .tools import LIBRARY_TOOLS, TOOLS
 from bandscope.app_metadata import APP_NAME
 
 VERSION = 1

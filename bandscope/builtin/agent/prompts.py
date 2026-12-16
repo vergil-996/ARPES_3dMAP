@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from bandscope.builtin.agent.task_state import STATE_LABELS
+from .task_state import STATE_LABELS
 
 COMMON = (
     "先明确用户要得到的结果、作用对象、约束和完成标准。优先用已获准的低成本只读操作查明已知事实，"

@@ -18,9 +18,9 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from bandscope.builtin.agent.recovery import fingerprint
-from bandscope.builtin.agent.sessions import jsonable
-from bandscope.builtin.agent.tools import TOOLS
+from .recovery import fingerprint
+from .sessions import jsonable
+from .tools import TOOLS
 from bandscope.app_metadata import APP_NAME, APP_VERSION, current_build_flavor
 
 EXPORT_VERSION = 1

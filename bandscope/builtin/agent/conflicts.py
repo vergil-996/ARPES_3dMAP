@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from bandscope.builtin.agent.target import target_label
+from .target import target_label
 
 EFFECT_READ = "read"
 EFFECT_DISPLAY = "display"

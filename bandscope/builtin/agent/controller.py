@@ -1426,6 +1426,11 @@ class ChatController:
             )
             self._finish_call(call_id, name, args, result)
             return
+        if self._turn is not None:
+            admitted_error = self._turn.admission_result(call_id)
+            if admitted_error is not None:
+                self._process_tool_result(call_id, name, args, admitted_error)
+                return
         if name in _DEFERRED_TOOLS and getattr(self.runtime, "jobs", None) is not None:
             if self._begin_deferred_call(call_id, name, args):
                 return

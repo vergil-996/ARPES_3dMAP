@@ -6,7 +6,7 @@ import secrets
 from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
-from bandscope.builtin.agent.mcp import Protocol
+from .mcp import Protocol
 
 MAX_LINE = 256 * 1024
 

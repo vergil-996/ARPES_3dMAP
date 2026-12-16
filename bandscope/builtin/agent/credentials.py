@@ -16,8 +16,8 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from bandscope.builtin.agent.deepseek import Settings
-from bandscope.builtin.agent.tools import Rejected
+from .deepseek import Settings
+from .tools import Rejected
 
 _GENERIC = 1
 _LOCAL_MACHINE = 2  # persist across logons for this user on this computer
