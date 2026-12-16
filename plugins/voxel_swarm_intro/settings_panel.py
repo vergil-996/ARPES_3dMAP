@@ -18,7 +18,8 @@ from typing import Dict, Tuple
 from PyQt5.QtCore import QSignalBlocker, QSize, pyqtSignal
 from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from bandscope.extensions.ui import ActionButton, SyncedSlider, SyncedSwitch, theme
+from bandscope.ui import theme
+from bandscope.ui.ui_controls import ActionButton, SyncedSlider, SyncedSwitch
 
 from .swarm import (
     DEFAULT_DURATION,
@@ -179,6 +180,7 @@ class SwarmSettingsPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.switch_enabled = SyncedSwitch(self)
+        self.switch_enabled.setObjectName("swarm_enabled_switch")
         # 开关是自绘控件，轨道圆角半径取高度的一半；按它自己的尺寸提示固定（应用字体下
         # 约 51×32）。写成更小的固定高度会被控件的最小尺寸提示顶回去，渲染成一个圆。
         self.switch_enabled.setFixedSize(self.switch_enabled.sizeHint())
@@ -198,6 +200,7 @@ class SwarmSettingsPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.switch_exit = SyncedSwitch(self)
+        self.switch_exit.setObjectName("swarm_exit_switch")
         self.switch_exit.setFixedSize(self.switch_exit.sizeHint())
         self.switch_exit.setToolTip(
             "裁剪 / 裁空之后，被去掉的体素以蜂群形式散出视野外；关闭后直接显示结果。"
@@ -226,6 +229,7 @@ class SwarmSettingsPanel(QWidget):
         block.addLayout(head)
 
         slider = SyncedSlider(self)
+        slider.setObjectName("swarm_slider_" + spec.name)
         slider.setRange(spec.to_raw(spec.minimum), spec.to_raw(spec.maximum))
         slider.setFixedHeight(32)
         slider.setMinimumWidth(SLIDER_MIN_WIDTH)
@@ -244,6 +248,7 @@ class SwarmSettingsPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         self.btn_reset = ActionButton(self)
+        self.btn_reset.setObjectName("swarm_reset_button")
         self.btn_reset.setFixedHeight(30)
         self.btn_reset.setText("恢复默认")
         self.btn_reset.setToolTip(

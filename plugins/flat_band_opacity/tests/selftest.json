@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "entry": "numeric_selftest.py",
+  "function": "run",
+  "timeout": 10,
+  "tests": [
+    {
+      "name": "single_band_gaussian",
+      "inputs": {
+        "energy": [
+          -0.2,
+          0,
+          0.2,
+          0.5
+        ]
+      },
+      "params": {
+        "background": 0.2,
+        "bands": [
+          {
+            "center": 0.2,
+            "fwhm": 0.4,
+            "gain": 0.8,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "multiplier": [
+          0.25,
+          0.6000000000000001,
+          1,
+          0.368179283050743
+        ]
+      },
+      "rtol": 0.000001,
+      "atol": 1e-9
+    },
+    {
+      "name": "overlapping_bands_use_max",
+      "inputs": {
+        "energy": [
+          0,
+          0.1,
+          0.2
+        ]
+      },
+      "params": {
+        "background": 0.1,
+        "bands": [
+          {
+            "center": 0,
+            "fwhm": 0.2,
+            "gain": 0.8,
+            "enabled": true
+          },
+          {
+            "center": 0.1,
+            "fwhm": 0.2,
+            "gain": 0.6,
+            "enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "multiplier": [
+          0.9,
+          0.7,
+          0.4
+        ]
+      },
+      "rtol": 0.000001,
+      "atol": 1e-9
+    }
+  ]
+}

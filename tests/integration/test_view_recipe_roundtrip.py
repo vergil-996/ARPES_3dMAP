@@ -927,7 +927,7 @@ class RecipeRoundtripTests(unittest.TestCase):
     def test_matching_derived_plugin_recomputes_from_original_data(self):
         from bandscope.app_metadata import APP_VERSION
         from bandscope.extensions.plugin_manager import PluginManager, install_package
-        from scripts.release.build_plugin import build as build_package
+        from tests.support.legacy_plugins import build_legacy_package as build_package
         from tests.support.plugins import synthetic_source
         root = Path(self.temp.name)
         archive = build_package("edc_waterfall", root / "release", APP_VERSION)

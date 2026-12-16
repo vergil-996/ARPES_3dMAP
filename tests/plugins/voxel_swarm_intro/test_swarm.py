@@ -5,7 +5,10 @@ import unittest
 
 import numpy as np
 
-from bandscope.extensions.api import VolumeIntroSource, validate_volume_intro_points
+from tests.plugins.voxel_swarm_intro._voxel_test_support import (
+    SwarmSource as VolumeIntroSource,
+    validate_volume_intro_points,
+)
 from plugins.voxel_swarm_intro.swarm import (
     DEFAULT_POINTS,
     LANDING_SPAN,

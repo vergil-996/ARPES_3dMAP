@@ -1,48 +1,50 @@
 # -*- coding: utf-8 -*-
-"""「体素蜂群入场」扩展入口。
+"""「体素蜂群入场」2.0 插件入口。
 
-职责边界：
-
-* 持有 :class:swarm.SwarmParams（总开关、时长、粒子数、磁力、旋进、散开范围、
-  粒子尺寸）。参数只在设置面板里编辑，面板只是它的一层视图。
-* 实现协议里的入场、过渡与双视图迁移钩子：声明点数与时长、按宿主给的目标体素
-  准备粒子状态、按进度交回纯数据点集。
-* **不碰渲染、不碰 VTK、不改强度数组**：点集交给宿主校验和绘制，真实体素的显隐
-  与淡入也由宿主负责。
-
-参数归属：
-
-* 参数是**插件级设置**，唯一入口是插件管理里本插件条目末尾的「设置」（声明
-  plugin_settings 能力）。宿主打开对话框前先用保存的默认值复位，这里由
-  restore_settings 接收；「保存为新建默认值」经 export_settings 取走当前参数。
-* 关闭对话框时宿主释放面板：未保存的改动在这里丢弃，参数回到已保存的默认值。
-* 参数不再随页面保存：export_state 不再产出页面参数，restore_state 忽略旧页面与
-  复现文件里保存的值。
+* 订阅 ``canvas.volume_loaded`` / ``canvas.volume_transition`` /
+  ``canvas.volume_migration`` 事件；
+* 经 ``core.canvas.acquire_overlay_layer`` 获取 3D 声明式叠加层（不传
+  ``owner_plugin_id``，归属由调用方上下文决定），提交 ``ParticleCloud3D`` 粒子帧与
+  逐体素 alpha 揭示通道；
+* 参数是插件级设置，经 ``ext.settings_pages`` 贡献设置页并写入
+  ``ctx.settings_store()``；停用/重载时停止时钟并释放全部叠加层句柄；
+* 只读输入，不改动原始强度数组。
 """
 from __future__ import annotations
 
+import re
+import time
+import weakref
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+import numpy as np
+from PyQt5.QtCore import QCoreApplication, QObject, QTimer
 from PyQt5.QtWidgets import QWidget
 
-from bandscope.extensions.api import (
-    CAPABILITY_VOLUME_INTRO_OVERLAY,
-    CAPABILITY_VOLUME_MIGRATION_OVERLAY,
-    CAPABILITY_VOLUME_TRANSITION_OVERLAY,
-    TRANSITION_KIND_ENTER,
-    TRANSITION_KIND_EXIT,
-    TRANSITION_KIND_MIGRATE_IN,
-    TRANSITION_KIND_MIGRATE_OUT,
-    Plugin,
-    VolumeIntroPoints,
-    VolumeIntroSource,
+from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
+from bandscope.contracts.canvas import OverlayStyle, ParticleCloud3D
+from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.plugin import BandScopePlugin, PluginContext
+from bandscope.contracts.services import (
+    CORE_CANVAS,
+    CORE_SHELL,
+    CORE_WORKSPACE,
+    EVENT_CANVAS_VOLUME_LOADED,
+    EVENT_CANVAS_VOLUME_MIGRATION,
+    EVENT_CANVAS_VOLUME_TRANSITION,
+    EVENT_KERNEL_PLUGIN_ACTIVATED,
+    EVENT_KERNEL_PLUGIN_RELOADED,
+    EXT_AGENT_TOOLS,
+    EXT_SETTINGS_PAGES,
 )
+from bandscope.contracts.ui import SettingsPageSpec
 
+from .settings_page import SETTINGS_PAGE_ID, SwarmSettingsPage
 from .swarm import (
-    SCHEMA_VERSION,
-    ExitState,
+    INTRO_SHAPE_CUBE,
     SwarmParams,
-    SwarmState,
+    SwarmSource,
     build_exit,
     build_migrate_in,
     build_migrate_out,
@@ -53,340 +55,711 @@ from .swarm import (
     swarm_frame,
 )
 
-LEVEL_INFO = "info"
-LEVEL_WARNING = "warning"
+PLUGIN_ID = "voxel_swarm_intro"
+PLUGIN_VERSION = "2.0.0"
+COMMAND_SET_PARAMS = "voxel_swarm_intro:set_params"
+COMMAND_CLEAR = "voxel_swarm_intro:clear_overlays"
+LAYER_Z_ORDER = 80
+_PARTICLE_FADE_SPAN = 0.12
+
+_RUNTIMES: Dict[str, "VoxelSwarmRuntime"] = {}
 
 
-def _migration_kind(source) -> Optional[str]:
-    """迁移来源的方向；不是迁移钩子的 kind 时返回 None。"""
-    kind = str(getattr(source, "kind", ""))
-    if kind in (TRANSITION_KIND_MIGRATE_OUT, TRANSITION_KIND_MIGRATE_IN):
-        return kind
+def _runtime_for(ctx: Any) -> Optional["VoxelSwarmRuntime"]:
+    token = str(getattr(ctx, "instance_token", "") or "")
+    runtime = _RUNTIMES.get(token)
+    if runtime is not None:
+        return runtime
+    plugin_id = str(getattr(ctx, "plugin_id", "") or "")
+    for candidate in _RUNTIMES.values():
+        if candidate.plugin_id == plugin_id:
+            return candidate
     return None
 
 
-class VoxelSwarmIntroPlugin(Plugin):
-    """插件主体。参数是插件级设置，唯一入口是插件管理里本插件的「设置」。"""
+def create_swarm_settings_page(parent: Optional[QWidget], ctx: PluginContext) -> QWidget:
+    parent_widget = parent if isinstance(parent, QWidget) else None
+    runtime = _runtime_for(ctx)
+    page = SwarmSettingsPage(parent_widget, runtime)
+    if runtime is not None:
+        try:
+            page.panel.set_params(runtime.params)
+        except Exception:
+            pass
+    return page
 
-    def __init__(self):
-        self._host = None
-        self._params = SwarmParams()
-        self._settings_panel: Optional[QWidget] = None
-        self._swarm: Optional[SwarmState] = None
-        #: 正在准备的退场 / 吸回粒子状态；按来源 token 归属。
-        self._exit: Optional[ExitState] = None
-        self._enter: Optional[SwarmState] = None
-        #: 双视图迁移的粒子状态：``(source_token, kind)`` → 流出 / 涌入状态。
-        #: 流出端与涌入端属于两个视图、两个 token，必须同时存活互不覆盖。
-        self._migrations: Dict[Tuple[str, str], Any] = {}
-        self._defaults_loaded = False
 
-    # ------------------------------------------------------------------
-    # 协议：面板
-    # ------------------------------------------------------------------
-    def create_panel(self, host):
-        """不提供三维视图「外观」页卡片：返回 None，宿主按「无面板」处理。
+def _at_least_tuple3(value: Any, default: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    try:
+        items = list(value)
+    except TypeError:
+        return default
+    if len(items) != 3:
+        return default
+    try:
+        return tuple(float(v) for v in items)  # type: ignore[return-value]
+    except (TypeError, ValueError):
+        return default
 
-        仍然接下宿主句柄并载入已保存的默认值：入场与过渡准备失败时的提示要靠它，
-        参数也要在第一次渲染之前就位。
-        """
-        self._host = host
-        self._load_saved_defaults_once()
+
+def _shape_tuple(value: Any, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    try:
+        items = list(value)
+    except TypeError:
+        return default
+    if len(items) != 3:
+        return default
+    try:
+        return tuple(max(1, int(v)) for v in items)  # type: ignore[return-value]
+    except (TypeError, ValueError):
+        return default
+
+
+def build_source_from_payload(
+    payload: Mapping[str, Any],
+    *,
+    kind: str,
+    plugin_id: str,
+    view_id: str = "",
+) -> Optional[SwarmSource]:
+    """从事件载荷解析只读来源；缺少目标体素时返回 None（不抛异常）。"""
+    body = payload if isinstance(payload, Mapping) else {}
+    inner = body.get("source") if isinstance(body.get("source"), Mapping) else body
+    payload_map: Dict[str, Any] = dict(body)
+    payload_map.update(dict(inner))
+    targets_raw = payload_map.get("targets")
+    if targets_raw is None:
         return None
+    try:
+        targets = np.ascontiguousarray(np.asarray(targets_raw, dtype=np.float32))
+    except (TypeError, ValueError):
+        return None
+    if targets.ndim != 2 or targets.shape[1] != 3 or targets.shape[0] == 0 or not np.all(np.isfinite(targets)):
+        return None
+    count = int(targets.shape[0])
+    weights_raw = payload_map.get("weights")
+    if weights_raw is None:
+        weights = np.zeros(count, dtype=np.float32)
+    else:
+        try:
+            weights = np.ascontiguousarray(np.asarray(weights_raw, dtype=np.float32).reshape(-1))
+        except (TypeError, ValueError):
+            return None
+        if weights.size != count or not np.all(np.isfinite(weights)):
+            return None
+    shape = _shape_tuple(payload_map.get("shape"), (32, 32, 32))
+    full_shape = _shape_tuple(payload_map.get("full_shape"), shape)
+    spacing = _at_least_tuple3(payload_map.get("spacing"), (1.0, 1.0, 1.0))
+    origin = _at_least_tuple3(payload_map.get("origin"), (0.0, 0.0, 0.0))
+    flow_direction = payload_map.get("flow_direction")
+    if flow_direction is not None:
+        flow_direction = _at_least_tuple3(flow_direction, (1.0, 0.0, 0.0))
+    try:
+        flow_distance = float(payload_map.get("flow_distance") or 0.0)
+    except (TypeError, ValueError):
+        flow_distance = 0.0
+    phase_raw = payload_map.get("flow_phase")
+    flow_phase = (0.0, 1.0)
+    if isinstance(phase_raw, (list, tuple)) and len(phase_raw) == 2:
+        try:
+            flow_phase = (float(phase_raw[0]), float(phase_raw[1]))
+        except (TypeError, ValueError):
+            flow_phase = (0.0, 1.0)
+    source_id = str(payload_map.get("source_id") or "")
+    page_id = str(payload_map.get("page_id") or "")
+    token = str(
+        payload_map.get("source_token")
+        or payload_map.get("token")
+        or f"{kind}:{view_id}:{source_id}:{page_id}"
+    )
+    return SwarmSource(
+        plugin_id=plugin_id,
+        source_token=token,
+        page_id=page_id,
+        page_title=str(payload_map.get("page_title") or ""),
+        full_shape=full_shape,
+        shape=shape,
+        spacing=spacing,
+        origin=origin,
+        targets=targets,
+        weights=weights,
+        kind=kind,
+        flow_direction=flow_direction,
+        flow_distance=flow_distance,
+        flow_phase=flow_phase,
+    )
 
-    def create_settings_panel(self, host):
-        """参数面板；宿主挂进插件管理里本插件的设置对话框并负责释放。"""
-        # 延迟导入：与外观页卡片一样，只有真正要建面板时才导入控件类。
-        from .settings_panel import SwarmSettingsPanel
 
-        self._host = host
-        self._load_saved_defaults_once()
-        panel = SwarmSettingsPanel(self._params)
-        panel.changed.connect(self._on_params_changed)
-        # 面板销毁就是对话框关闭：只对当前这块面板生效，旧面板的销毁不能覆盖新面板的改动。
-        panel.destroyed.connect(
-            lambda *_args, closed=panel: self._on_settings_panel_destroyed(closed)
+def _token_slug(token: str) -> str:
+    text = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(token or ""))[:48]
+    return text or "run"
+
+
+def _frame_alpha(points: Any, kind: str, progress: float, count: int) -> np.ndarray:
+    raw_alpha = getattr(points, "alpha", None)
+    if raw_alpha is not None:
+        try:
+            array = np.asarray(raw_alpha, dtype=np.float32).reshape(-1)
+            if array.size == count:
+                return np.clip(array, 0.0, 1.0)
+        except (TypeError, ValueError):
+            pass
+    if kind in ("intro", "enter", "migrate_in"):
+        landing = getattr(points, "landing", None)
+        if landing is not None:
+            try:
+                values = np.asarray(landing, dtype=np.float64).reshape(-1)
+            except (TypeError, ValueError):
+                values = None
+            if values is not None and values.size == count:
+                p = float(np.clip(progress, 0.0, 1.0))
+                alpha = np.where(
+                    p <= values,
+                    1.0,
+                    np.clip(1.0 - (p - values) / _PARTICLE_FADE_SPAN, 0.0, 1.0),
+                )
+                return alpha.astype(np.float32)
+    return np.ones(count, dtype=np.float32)
+
+
+@dataclass
+class _SwarmRun:
+    view_id: str
+    layer_id: str
+    kind: str
+    token: str
+    duration: float
+    state: Any
+    layer: Any
+    frame_func: Any
+    landing: Optional[np.ndarray]
+    progress: float = 0.0
+    frame_count: int = 0
+
+    @property
+    def key(self) -> Tuple[str, str]:
+        return (self.view_id, self.layer_id)
+
+
+class VoxelSwarmRuntime:
+    """事件到粒子帧的运行时：参数、活动运行与叠加层句柄归属。"""
+
+    def __init__(
+        self,
+        ctx: PluginContext,
+        *,
+        shell: Any = None,
+        workspace: Any = None,
+        canvas: Any = None,
+    ) -> None:
+        self.ctx = ctx
+        self.plugin_id = str(getattr(ctx, "plugin_id", PLUGIN_ID))
+        self.shell = shell
+        self.workspace = workspace
+        self.canvas = canvas
+        self.params = SwarmParams()
+        self._settings_pages: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._runs: Dict[Tuple[str, str], _SwarmRun] = {}
+        self._timer: Optional[QTimer] = None
+        self._last_tick = 0.0
+        self._closed = False
+        self.last_warning = ""
+        self._load_params()
+
+    def _load_params(self) -> None:
+        try:
+            stored = self.ctx.settings_store().get("params")
+        except Exception:
+            stored = None
+        if isinstance(stored, Mapping):
+            self.params = SwarmParams.from_state(stored)
+
+    def register_settings_page(self, page: Any) -> None:
+        if not self._closed:
+            self._settings_pages.add(page)
+
+    def unregister_settings_page(self, page: Any) -> None:
+        self._settings_pages.discard(page)
+
+    @property
+    def active_runs(self) -> tuple:
+        return tuple(self._runs.values())
+
+    def run_summaries(self) -> list:
+        return [
+            {
+                "view_id": run.view_id,
+                "layer_id": run.layer_id,
+                "kind": run.kind,
+                "token": run.token,
+                "progress": float(run.progress),
+                "duration": float(run.duration),
+                "frame_count": int(run.frame_count),
+                "point_count": int(run.state.targets.shape[0]),
+            }
+            for run in self._runs.values()
+        ]
+
+    # ------------------------------------------------------------------ 参数
+    def update_params(self, params: Any, *, persist: bool = True) -> Dict[str, Any]:
+        if self._closed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
+        candidate = params.clamped() if isinstance(params, SwarmParams) else SwarmParams.from_state(params)
+        previous = self.params.to_state()
+        changed = candidate.to_state() != previous
+        self.params = candidate
+        if persist:
+            try:
+                self.ctx.settings_store().set("params", candidate.to_state())
+            except Exception:
+                pass
+        if changed:
+            self.clear_runs()
+        for page in list(self._settings_pages):
+            try:
+                page.panel.set_params(candidate)
+            except Exception:
+                pass
+        return {"ok": True, "code": "ok", "params": candidate.to_state()}
+
+    def set_params_from_payload(self, payload: Any) -> Dict[str, Any]:
+        if isinstance(payload, Mapping) and isinstance(payload.get("params"), Mapping):
+            return self.update_params(payload.get("params"))
+        return self.update_params(payload if isinstance(payload, Mapping) else {})
+
+    # ------------------------------------------------------------------ 事件
+    def handle_loaded(self, payload: Any = None) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        params = self.params.clamped()
+        if not params.enabled:
+            return
+        self._start_run(payload, "intro", params, float(params.duration))
+
+    def handle_transition(self, payload: Any = None) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        params = self.params.clamped()
+        kind = str(payload.get("kind") or "enter").strip().lower()
+        if kind == "exit":
+            if not params.exit_enabled:
+                return
+            self._start_run(payload, "exit", params, float(params.exit_duration))
+        elif kind == "enter":
+            if not params.enabled:
+                return
+            self._start_run(payload, "enter", params, float(params.duration))
+        else:
+            return
+
+    def handle_migration(self, payload: Any = None) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return
+        params = self.params.clamped()
+        if not params.exit_enabled:
+            return
+        kind = str(payload.get("kind") or payload.get("direction") or "migrate_in").strip().lower()
+        if kind not in ("migrate_out", "migrate_in"):
+            return
+        self._start_run(payload, kind, params, float(params.exit_duration))
+
+    def _active_view_id(self) -> str:
+        workspace = self.workspace
+        if workspace is None:
+            return ""
+        try:
+            view = workspace.active_view()
+        except Exception:
+            return ""
+        return str(getattr(view, "view_id", "") or "")
+
+    def _start_run(self, payload: Mapping[str, Any], kind: str, params: SwarmParams, duration: float) -> Optional[_SwarmRun]:
+        canvas = self.canvas
+        if canvas is None:
+            return None
+        view_id = str(payload.get("view_id") or "").strip()
+        if not view_id:
+            view_id = self._active_view_id()
+        if not view_id:
+            return None
+        source = build_source_from_payload(payload, kind=kind, plugin_id=self.plugin_id, view_id=view_id)
+        if source is None:
+            self._warn("蜂群准备失败：事件载荷缺少可用的目标体素。")
+            return None
+        try:
+            if kind in ("intro", "enter"):
+                state = build_swarm(source, params)
+                frame_func = swarm_frame
+                landing = state.targets
+            elif kind == "exit":
+                state = build_exit(source, params)
+                frame_func = exit_frame
+                landing = None
+            elif kind == "migrate_out":
+                state = build_migrate_out(source, params)
+                frame_func = migrate_out_frame
+                landing = None
+            elif kind == "migrate_in":
+                state = build_migrate_in(source, params)
+                frame_func = migrate_in_frame
+                landing = state.targets
+            else:
+                return None
+        except Exception as exc:
+            self._warn(f"蜂群准备失败：{exc}")
+            return None
+        token = str(source.source_token)
+        layer_id = f"voxel_swarm_intro:{kind}:{_token_slug(token)}"
+        key = (view_id, layer_id)
+        existing = self._runs.get(key)
+        if existing is not None:
+            self._finish_run(existing, completed=False)
+        try:
+            layer = canvas.acquire_overlay_layer(view_id, layer_id, z_order=LAYER_Z_ORDER)
+        except Exception as exc:
+            self._warn(f"获取叠加层失败：{exc}")
+            return None
+        if layer is None or not callable(getattr(layer, "set_items", None)):
+            return None
+        run = _SwarmRun(
+            view_id=view_id,
+            layer_id=layer_id,
+            kind=kind,
+            token=token,
+            duration=max(float(duration), 1e-6),
+            state=state,
+            layer=layer,
+            frame_func=frame_func,
+            landing=landing,
         )
-        self._settings_panel = panel
-        return panel
-
-    # ------------------------------------------------------------------
-    # 协议：设置（plugin_settings）
-    # ------------------------------------------------------------------
-    def export_settings(self) -> Dict[str, Any]:
-        """当前参数；宿主「保存为新建默认值」时取走。"""
-        return self._params.to_state()
-
-    def restore_settings(self, state: Mapping[str, Any]) -> None:
-        """按宿主保存的默认值复位参数；没有保存过就回到出厂默认。"""
-        payload = dict(state or {})
-        self._warn_newer_schema(payload)
-        self._apply_params(SwarmParams.from_state(payload))
-
-    # ------------------------------------------------------------------
-    # 协议：入场叠加层（API 5）
-    # ------------------------------------------------------------------
-    def volume_intro_point_count(self) -> int:
-        params = self._params.clamped()
-        return int(params.points) if params.enabled else 0
-
-    def volume_intro_duration(self) -> float:
-        return float(self._params.clamped().duration)
-
-    def on_volume_intro_started(self, source: VolumeIntroSource) -> None:
-        try:
-            self._swarm = build_swarm(source, self._params)
-        except Exception as exc:
-            self._swarm = None
-            self._notify(f"蜂群准备失败，本次不播放入场效果：{exc}", LEVEL_WARNING)
-
-    def volume_intro_frame(
-        self, source: VolumeIntroSource, progress: float
-    ) -> Optional[VolumeIntroPoints]:
-        state = self._swarm
-        if state is None or state.source_token != str(source.source_token):
-            # 状态不属于这次入场（宿主换了数据，或准备阶段失败）：按协议返回 None。
+        self._runs[key] = run
+        self._submit_frame(run, 0.0)
+        if key not in self._runs:
             return None
-        try:
-            return swarm_frame(state, progress)
-        except Exception as exc:
-            self._notify(f"蜂群帧生成失败：{exc}", LEVEL_WARNING)
+        self._ensure_timer()
+        return run
+
+    def _frame_cloud(self, run: _SwarmRun, progress: float) -> Optional[ParticleCloud3D]:
+        points = run.frame_func(run.state, progress)
+        positions = np.ascontiguousarray(np.asarray(points.positions, dtype=np.float32))
+        if positions.ndim != 2 or positions.shape[1] != 3:
             return None
-
-    def on_volume_intro_finished(
-        self, source: VolumeIntroSource, *, completed: bool
-    ) -> None:
-        if self._swarm is not None and self._swarm.source_token == str(source.source_token):
-            self._swarm = None
-
-    # ------------------------------------------------------------------
-    # 协议：体数据过渡叠加层（API 5）
-    # ------------------------------------------------------------------
-    def volume_transition_point_count(self, kind: str) -> int:
-        params = self._params.clamped()
-        if kind == TRANSITION_KIND_EXIT:
-            return int(params.points) if params.exit_enabled else 0
-        if kind == TRANSITION_KIND_ENTER:
-            return int(params.points) if params.enabled else 0
-        return 0
-
-    def volume_transition_duration(self, kind: str) -> float:
-        params = self._params.clamped()
-        if kind == TRANSITION_KIND_EXIT:
-            return float(params.exit_duration)
-        if kind == TRANSITION_KIND_ENTER:
-            return float(params.duration)
-        return 0.0
-
-    def on_volume_transition_started(self, source: VolumeIntroSource) -> None:
+        count = int(positions.shape[0])
+        alpha = _frame_alpha(points, run.kind, progress, count)
+        scalars = getattr(points, "scalars", None)
+        if scalars is not None:
+            scalars = np.ascontiguousarray(np.asarray(scalars, dtype=np.float32).reshape(-1))
+            if scalars.size != count:
+                scalars = None
+        landing = None
+        if run.landing is not None:
+            landing = np.ascontiguousarray(np.asarray(run.landing, dtype=np.float32))
+            if landing.shape != positions.shape:
+                landing = None
+        shape = "cube" if str(getattr(points, "shape", INTRO_SHAPE_CUBE)) == INTRO_SHAPE_CUBE else "point"
         try:
-            if str(getattr(source, "kind", "")) == TRANSITION_KIND_EXIT:
-                self._exit = build_exit(source, self._params)
-            else:
-                self._enter = build_swarm(source, self._params)
+            return ParticleCloud3D(
+                id=f"voxel_swarm_intro:{run.kind}",
+                positions=positions,
+                landing=landing,
+                scalars=scalars,
+                alpha=alpha,
+                size=float(getattr(points, "size", 1.0) or 1.0),
+                shape=shape,
+                style=OverlayStyle(
+                    color="#ff8a00",
+                    alpha=float(np.clip(float(getattr(points, "opacity", 1.0) or 1.0), 0.0, 1.0)),
+                    z_order=LAYER_Z_ORDER,
+                    label="voxel_swarm_intro",
+                ),
+            )
         except Exception as exc:
-            self._exit = None
-            self._enter = None
-            self._notify(f"蜂群准备失败，本次不播放过渡效果：{exc}", LEVEL_WARNING)
-
-    def volume_transition_frame(
-        self, source: VolumeIntroSource, progress: float
-    ) -> Optional[VolumeIntroPoints]:
-        exiting = str(getattr(source, "kind", "")) == TRANSITION_KIND_EXIT
-        state = self._exit if exiting else self._enter
-        if state is None or state.source_token != str(source.source_token):
-            # 状态不属于这次过渡（宿主换了数据，或准备阶段失败）：按协议返回 None。
-            return None
-        try:
-            return exit_frame(state, progress) if exiting else swarm_frame(state, progress)
-        except Exception as exc:
-            self._notify(f"蜂群帧生成失败：{exc}", LEVEL_WARNING)
+            self._warn(f"粒子帧构造失败：{exc}")
             return None
 
-    def on_volume_transition_finished(
-        self, source: VolumeIntroSource, *, completed: bool
-    ) -> None:
-        token = str(source.source_token)
-        if self._exit is not None and self._exit.source_token == token:
-            self._exit = None
-        if self._enter is not None and self._enter.source_token == token:
-            self._enter = None
+    def _submit_frame(self, run: _SwarmRun, progress: float) -> bool:
+        if self._closed:
+            return False
+        cloud = self._frame_cloud(run, progress)
+        if cloud is None:
+            self._finish_run(run, completed=False)
+            return False
+        try:
+            run.layer.set_items([cloud])
+        except Exception as exc:
+            self._warn(f"粒子帧提交失败：{exc}")
+            self._finish_run(run, completed=False)
+            return False
+        run.progress = float(progress)
+        run.frame_count += 1
+        return True
 
-    # ------------------------------------------------------------------
-    # 协议：双视图定向迁移叠加层（API 5）
-    # ------------------------------------------------------------------
-    def volume_migration_point_count(self) -> int:
-        """双视图迁移的粒子数；关闭「裁剪 / 裁空退场」开关时不参与迁移。
+    def _finish_run(self, run: _SwarmRun, *, completed: bool) -> None:
+        self._runs.pop(run.key, None)
+        layer = run.layer
+        run.layer = None
+        if layer is not None:
+            try:
+                layer.clear()
+            except Exception:
+                pass
+            try:
+                layer.release()
+            except Exception:
+                pass
+        if not self._runs:
+            self._stop_timer()
 
-        迁移属于过渡类效果，复用退场开关；入场主开关只管加载后的入场，不影响迁移。
-        """
-        params = self._params.clamped()
-        return int(params.points) if params.exit_enabled else 0
+    def clear_runs(self) -> int:
+        runs = list(self._runs.values())
+        for run in runs:
+            self._finish_run(run, completed=False)
+        self._runs.clear()
+        self._stop_timer()
+        return len(runs)
 
-    def volume_migration_duration(self) -> float:
-        """迁移时间轴复用退场时长：整段接力要短促，停留太久会显得拖沓。"""
-        return float(self._params.clamped().exit_duration)
+    # ------------------------------------------------------------------ 时钟
+    def _ensure_timer(self) -> None:
+        if self._timer is None:
+            timer = QTimer()
+            timer.setInterval(16)
+            timer.timeout.connect(self._on_tick)
+            self._timer = timer
+        self._last_tick = time.monotonic()
+        if QCoreApplication.instance() is not None and not self._timer.isActive():
+            try:
+                self._timer.start()
+            except Exception:
+                pass
 
-    def on_volume_migration_started(self, source: VolumeIntroSource) -> None:
-        """按方向准备流出 / 涌入状态，按 (token, kind) 存放。"""
-        kind = _migration_kind(source)
-        if kind is None:
+    def _stop_timer(self) -> None:
+        timer = self._timer
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    timer.stop()
+            except Exception:
+                pass
+
+    def _on_tick(self) -> None:
+        if self._closed:
             return
-        key = (str(source.source_token), kind)
+        now = time.monotonic()
+        delta = max(0.0, now - self._last_tick)
+        self._last_tick = now
+        self.step_animations(delta)
+
+    def step_animations(self, delta: float) -> int:
+        """推进全部活动运行；返回仍未结束的运行数量。"""
+        if self._closed:
+            return 0
         try:
-            if kind == TRANSITION_KIND_MIGRATE_OUT:
-                self._migrations[key] = build_migrate_out(source, self._params)
+            amount = float(delta)
+        except (TypeError, ValueError):
+            return len(self._runs)
+        if amount <= 0.0:
+            return len(self._runs)
+        for run in list(self._runs.values()):
+            duration = max(float(run.duration), 1e-6)
+            progress = min(1.0, float(run.progress) + amount / duration)
+            if progress >= 1.0 - 1e-9:
+                self._finish_run(run, completed=True)
             else:
-                self._migrations[key] = build_migrate_in(source, self._params)
-        except Exception as exc:
-            self._migrations.pop(key, None)
-            self._notify(f"蜂群迁移准备失败，本次不播放迁移效果：{exc}", LEVEL_WARNING)
+                self._submit_frame(run, progress)
+        return len(self._runs)
 
-    def volume_migration_frame(
-        self, source: VolumeIntroSource, progress: float
-    ) -> Optional[VolumeIntroPoints]:
-        kind = _migration_kind(source)
-        if kind is None:
-            return None
-        token = str(source.source_token)
-        state = self._migrations.get((token, kind))
-        if state is None or state.source_token != token:
-            # 状态不属于这一端（宿主换了数据，或准备阶段失败）：按协议返回 None。
-            return None
-        try:
-            if kind == TRANSITION_KIND_MIGRATE_OUT:
-                return migrate_out_frame(state, progress)
-            return migrate_in_frame(state, progress)
-        except Exception as exc:
-            self._notify(f"蜂群帧生成失败：{exc}", LEVEL_WARNING)
-            return None
+    def _warn(self, message: str) -> None:
+        self.last_warning = str(message)
+        logger = getattr(self.ctx, "logger", None)
+        if logger is not None:
+            try:
+                logger.warning(message)
+            except Exception:
+                pass
 
-    def on_volume_migration_finished(
-        self, source: VolumeIntroSource, *, completed: bool
-    ) -> None:
-        kind = _migration_kind(source)
-        if kind is None:
+    # ------------------------------------------------------------------ 状态
+    def snapshot_state(self) -> Dict[str, Any]:
+        return {"schema_version": 1, "params": self.params.to_state()}
+
+    def restore_snapshot(self, state: Mapping[str, Any]) -> None:
+        if not isinstance(state, Mapping):
             return
-        self._migrations.pop((str(source.source_token), kind), None)
+        raw = state.get("params") if isinstance(state.get("params"), Mapping) else state
+        try:
+            params = SwarmParams.from_state(raw)
+        except Exception:
+            return
+        self.update_params(params, persist=False)
+        for page in list(self._settings_pages):
+            try:
+                page.panel.set_params(self.params)
+            except Exception:
+                pass
 
-    # ------------------------------------------------------------------
-    # 协议：状态
-    # ------------------------------------------------------------------
-    def export_state(self) -> Dict[str, Any]:
-        """参数不再随页面保存：统一由插件管理里的设置入口维护。"""
-        return {}
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.clear_runs()
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            try:
+                timer.timeout.disconnect(self._on_tick)
+            except Exception:
+                pass
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+        self._settings_pages.clear()
+
+
+def make_agent_tools() -> tuple:
+    return (
+        AgentToolContribution(
+            tool_id="voxel_swarm_intro:set_params",
+            title="设置体素蜂群入场参数",
+            description_plain="更新体素蜂群入场的总开关、时长、粒子数、磁力、旋进、散开范围、尺寸与退场开关。",
+            command_id=COMMAND_SET_PARAMS,
+            parameters_schema={
+                "type": "object",
+                "properties": {"params": {"type": "object", "description": "SwarmParams 字典"}},
+                "required": [],
+                "additionalProperties": True,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("把体素蜂群粒子数调到 20000",),
+        ),
+        AgentToolContribution(
+            tool_id="voxel_swarm_intro:clear_overlays",
+            title="清除体素蜂群叠加层",
+            description_plain="立即停止全部正在播放的体素蜂群入场 / 过渡 / 迁移叠加层。",
+            command_id=COMMAND_CLEAR,
+            parameters_schema={"type": "object", "properties": {}, "required": []},
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("清除当前体素蜂群动画",),
+        ),
+    )
+
+
+class VoxelSwarmIntroPlugin(BandScopePlugin):
+    """体素蜂群入场 2.0 插件。"""
+
+    def __init__(self) -> None:
+        self._ctx: Optional[PluginContext] = None
+        self._runtime: Optional[VoxelSwarmRuntime] = None
+        self._commands: Dict[str, Any] = {}
+
+    @property
+    def runtime(self) -> Optional[VoxelSwarmRuntime]:
+        return self._runtime
+
+    def activate(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+        runtime = VoxelSwarmRuntime(
+            ctx,
+            shell=ctx.get_service(CORE_SHELL, required=False),
+            workspace=ctx.get_service(CORE_WORKSPACE, required=False),
+            canvas=ctx.get_service(CORE_CANVAS, required=False),
+        )
+        self._runtime = runtime
+        _RUNTIMES[ctx.instance_token] = runtime
+        ctx.contribute(
+            EXT_SETTINGS_PAGES,
+            SettingsPageSpec(
+                page_id=SETTINGS_PAGE_ID,
+                title="体素蜂群入场",
+                category="anchor:settings.plugins",
+                factory=create_swarm_settings_page,
+                order=40.0,
+            ),
+        )
+        for tool in make_agent_tools():
+            ctx.contribute(EXT_AGENT_TOOLS, tool)
+        ctx.subscribe(EVENT_CANVAS_VOLUME_LOADED, runtime.handle_loaded)
+        ctx.subscribe(EVENT_CANVAS_VOLUME_TRANSITION, runtime.handle_transition)
+        ctx.subscribe(EVENT_CANVAS_VOLUME_MIGRATION, runtime.handle_migration)
+        ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
+        ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
+        self._ensure_commands()
+
+    def _on_kernel_event(self, _payload: Any = None) -> None:
+        self._ensure_commands()
+
+    def _ensure_commands(self) -> None:
+        ctx = self._ctx
+        runtime = self._runtime
+        if ctx is None or runtime is None:
+            return
+        try:
+            shell = ctx.get_service(CORE_SHELL, required=False)
+        except Exception:
+            shell = None
+        if shell is None:
+            return
+        for disposable in list(self._commands.values()):
+            try:
+                disposable.release()
+            except Exception:
+                pass
+        self._commands.clear()
+
+        def _set_params(**kwargs):
+            return runtime.set_params_from_payload(kwargs)
+
+        def _clear(**_kwargs):
+            return {"ok": True, "code": "ok", "cleared": runtime.clear_runs()}
+
+        for command_id, title, handler in (
+            (COMMAND_SET_PARAMS, "设置体素蜂群入场参数", _set_params),
+            (COMMAND_CLEAR, "清除体素蜂群叠加层", _clear),
+        ):
+            try:
+                disposable = shell.register_command(command_id, title, handler)
+            except Exception:
+                continue
+            try:
+                ctx.track(disposable)
+            except Exception:
+                pass
+            self._commands[command_id] = disposable
+
+    def deactivate(self) -> None:
+        for disposable in list(self._commands.values()):
+            try:
+                disposable.release()
+            except Exception:
+                pass
+        self._commands.clear()
+        runtime = self._runtime
+        self._runtime = None
+        ctx = self._ctx
+        self._ctx = None
+        if ctx is not None:
+            _RUNTIMES.pop(ctx.instance_token, None)
+        if runtime is not None:
+            runtime.close()
+
+    def export_state(self) -> Optional[Dict[str, Any]]:
+        runtime = self._runtime
+        if runtime is None:
+            return {"schema_version": 1, "params": SwarmParams().to_state()}
+        return runtime.snapshot_state()
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
-        """旧页面与复现文件里保存的参数不再生效；容忍并忽略。"""
-        return None
+        runtime = self._runtime
+        if runtime is not None:
+            runtime.restore_snapshot(state)
 
-    def reset_for_new_data(self) -> None:
-        """换数据时只清掉绑定旧数据的粒子状态；参数与数据无关，保持不变。"""
-        self._swarm = None
-        self._exit = None
-        self._enter = None
-        self._migrations.clear()
-
-    def release(self) -> None:
-        self._swarm = None
-        self._exit = None
-        self._enter = None
-        self._migrations.clear()
-        self._settings_panel = None
-        self._host = None
-
-    # ------------------------------------------------------------------
-    # 内部
-    # ------------------------------------------------------------------
-    def _load_saved_defaults_once(self) -> None:
-        """第一次拿到宿主句柄时载入「保存为新建默认值」的参数。"""
-        if self._defaults_loaded:
-            return
-        self._defaults_loaded = True
-        saved = self._saved_defaults()
-        if saved:
-            self._params = SwarmParams.from_state(saved)
-
-    def _saved_defaults(self) -> Dict[str, Any]:
-        host = self._host
-        if host is None:
-            return {}
-        try:
-            return dict(host.defaults() or {})
-        except Exception:
-            return {}
-
-    def _apply_params(self, params: SwarmParams) -> None:
-        """换成新参数；确实变了才丢掉已准备的粒子，并同步仍然开着的设置面板。"""
-        previous = self._params.to_state()
-        self._params = params
-        if params.to_state() != previous:
-            # 参数变了：下一次入场、过渡与迁移按新参数重新准备粒子。
-            self._swarm = None
-            self._exit = None
-            self._enter = None
-            self._migrations.clear()
-        panel = self._live_settings_panel()
-        if panel is not None:
-            panel.set_params(params)
-
-    def _warn_newer_schema(self, payload: Mapping[str, Any]) -> None:
-        try:
-            schema = int(payload.get("schema", SCHEMA_VERSION))
-        except (TypeError, ValueError):
-            schema = SCHEMA_VERSION
-        if schema > SCHEMA_VERSION:
-            self._notify(
-                "保存的设置来自更新的插件版本，已按当前版本尽力恢复。",
-                LEVEL_WARNING,
-            )
-
-    def _live_settings_panel(self):
-        panel = self._settings_panel
-        if panel is None:
-            return None
-        try:
-            panel.isVisible()
-        except RuntimeError:
-            # 面板所属的窗口已经销毁：丢开引用即可。
-            self._settings_panel = None
-            return None
-        return panel
-
-    def _on_params_changed(self) -> None:
-        # 参数变了：下一次入场、过渡与迁移按新参数重新准备粒子。
-        self._swarm = None
-        self._exit = None
-        self._enter = None
-        self._migrations.clear()
-
-    def _on_settings_panel_destroyed(self, panel) -> None:
-        """设置对话框关闭：未保存的改动丢弃，参数回到已保存的默认值。"""
-        if self._settings_panel is not panel:
-            return
-        self._settings_panel = None
-        try:
-            self._apply_params(SwarmParams.from_state(self._saved_defaults()))
-        except Exception:
-            pass
-
-    def _notify(self, message: str, level: str = LEVEL_INFO) -> None:
-        host = self._host
-        if host is None:
-            return
-        try:
-            host.notify(message, level=level)
-        except Exception:
-            pass
-
-
-#: 清单 entry_point 指向的名字；保留一个显式别名便于阅读。
-PluginClass = VoxelSwarmIntroPlugin
 
 __all__ = [
+    "COMMAND_CLEAR",
+    "COMMAND_SET_PARAMS",
     "VoxelSwarmIntroPlugin",
-    "PluginClass",
-    CAPABILITY_VOLUME_INTRO_OVERLAY,
-    CAPABILITY_VOLUME_MIGRATION_OVERLAY,
-    CAPABILITY_VOLUME_TRANSITION_OVERLAY,
-]
+    "VoxelSwarmRuntime",
+    "build_source_from_payload",
+    "create_swarm_settings_page",
+    "make_agent_tools",
+];

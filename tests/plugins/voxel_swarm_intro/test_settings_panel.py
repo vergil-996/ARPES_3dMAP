@@ -32,9 +32,6 @@ from plugins.voxel_swarm_intro.swarm import (
 class PanelTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from bandscope.app.qt_bootstrap import configure_qt_plugin_path
-
-        configure_qt_plugin_path()
         cls.app = QApplication.instance() or QApplication([])
 
     def make_panel(self, params=None):

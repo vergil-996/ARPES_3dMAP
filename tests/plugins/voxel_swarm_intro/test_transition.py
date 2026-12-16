@@ -7,13 +7,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from bandscope.extensions.api import (
+from tests.plugins.voxel_swarm_intro._voxel_test_support import (
+    FakeCanvas,
     TRANSITION_KIND_ENTER,
     TRANSITION_KIND_EXIT,
-    VolumeIntroSource,
+    SwarmSource as VolumeIntroSource,
+    event_payload,
+    make_runtime,
     validate_volume_intro_points,
 )
-from plugins.voxel_swarm_intro.entry import VoxelSwarmIntroPlugin
 from plugins.voxel_swarm_intro.swarm import (
     DEFAULT_DURATION,
     DEFAULT_EXIT_DURATION,
@@ -105,60 +107,84 @@ class ExitMotionTests(unittest.TestCase):
         )
 
 
-class TransitionHookTests(unittest.TestCase):
-    def setUp(self):
-        self.plugin = VoxelSwarmIntroPlugin()
+class TransitionEventTests(unittest.TestCase):
+    TARGETS = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    WEIGHTS = np.array([0.1, 0.4, 0.7, 1.0], dtype=np.float32)
 
-    def test_declarations_follow_the_kind_and_the_switches(self):
-        self.assertEqual(
-            self.plugin.volume_transition_point_count(TRANSITION_KIND_EXIT), DEFAULT_POINTS
-        )
-        self.assertEqual(
-            self.plugin.volume_transition_point_count(TRANSITION_KIND_ENTER), DEFAULT_POINTS
-        )
-        self.assertAlmostEqual(
-            self.plugin.volume_transition_duration(TRANSITION_KIND_EXIT), DEFAULT_EXIT_DURATION
-        )
-        self.assertAlmostEqual(
-            self.plugin.volume_transition_duration(TRANSITION_KIND_ENTER), DEFAULT_DURATION
-        )
-        self.assertEqual(self.plugin.volume_transition_point_count("sideways"), 0)
-        self.assertEqual(self.plugin.volume_transition_duration("sideways"), 0.0)
-        self.plugin.restore_settings({"exit_enabled": False})
-        self.assertEqual(self.plugin.volume_transition_point_count(TRANSITION_KIND_EXIT), 0)
-        self.assertEqual(
-            self.plugin.volume_transition_point_count(TRANSITION_KIND_ENTER), DEFAULT_POINTS
-        )
+    def payload(self, token, kind):
+        return event_payload("view-1", token, targets=self.TARGETS, weights=self.WEIGHTS, kind=kind)
+
+    def test_switches_and_durations_follow_the_parameters(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        self.assertEqual(runtime.params.points, DEFAULT_POINTS)
+        runtime.update_params({"enabled": False})
+        runtime.handle_loaded(self.payload("intro-off", "intro"))
+        self.assertEqual(runtime.active_runs, ())
+        runtime.update_params({"enabled": True, "exit_enabled": False})
+        runtime.handle_transition(self.payload("exit-off", TRANSITION_KIND_EXIT))
+        self.assertEqual(runtime.active_runs, ())
+        runtime.handle_transition(self.payload("enter-on", TRANSITION_KIND_ENTER))
+        self.assertEqual(len(runtime.active_runs), 1)
+        self.assertAlmostEqual(runtime.active_runs[0].duration, float(runtime.params.duration))
+        runtime.clear_runs()
+        runtime.update_params({"exit_enabled": True})
+        runtime.handle_transition(self.payload("exit-on", TRANSITION_KIND_EXIT))
+        self.assertEqual(len(runtime.active_runs), 1)
+        self.assertAlmostEqual(runtime.active_runs[0].duration, float(runtime.params.exit_duration))
+        self.assertEqual(runtime.handle_transition({"view_id": "view-1", "kind": "sideways"}), None)
+        self.assertEqual(len(runtime.active_runs), 1)
 
     def test_exit_frames_need_a_prepared_state_and_are_released_on_finish(self):
-        source = make_source(token="exit-token")
-        self.assertIsNone(self.plugin.volume_transition_frame(source, 0.5))
-        self.plugin.on_volume_transition_started(source)
-        frame = self.plugin.volume_transition_frame(source, 0.5)
-        self.assertIsNotNone(frame)
-        self.assertEqual(frame.alpha.shape, (source.point_count,))
-        self.assertTrue(np.all(frame.landing == 0.0))
-        # 另一个来源的帧请求按协议拒绝。
-        self.assertIsNone(self.plugin.volume_transition_frame(make_source(token="other"), 0.5))
-        self.plugin.on_volume_transition_finished(source, completed=True)
-        self.assertIsNone(self.plugin.volume_transition_frame(source, 0.5))
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_transition(self.payload("exit-token", TRANSITION_KIND_EXIT))
+        self.assertEqual(len(runtime.active_runs), 1)
+        run = runtime.active_runs[0]
+        layer = canvas.layers[(run.view_id, run.layer_id)]
+        self.assertEqual(layer.set_calls, 1)
+        cloud = layer.items[0]
+        self.assertEqual(cloud.positions.shape, (4, 3))
+        self.assertIsNone(cloud.landing)
+        self.assertEqual(cloud.alpha.shape, (4,))
+        runtime.step_animations(float(runtime.params.exit_duration) * 0.5)
+        self.assertEqual(len(runtime.active_runs), 1)
+        self.assertGreaterEqual(layer.set_calls, 2)
+        self.assertGreaterEqual(run.frame_count, 2)
+        runtime.step_animations(float(runtime.params.exit_duration) + 0.1)
+        self.assertEqual(runtime.active_runs, ())
+        self.assertEqual(layer.items, [])
+        self.assertGreaterEqual(layer.released, 1)
+        # 另一次事件重新获取图层并正常播放。
+        runtime.handle_transition(self.payload("other", TRANSITION_KIND_EXIT))
+        self.assertEqual(len(runtime.active_runs), 1)
 
     def test_enter_lands_on_the_targets_and_is_released(self):
-        source = make_source(token="enter-token", kind=TRANSITION_KIND_ENTER)
-        self.plugin.on_volume_transition_started(source)
-        frame = self.plugin.volume_transition_frame(source, 1.0)
-        np.testing.assert_array_equal(frame.positions, source.targets)
-        self.plugin.on_volume_transition_finished(source, completed=False)
-        self.assertIsNone(self.plugin.volume_transition_frame(source, 0.5))
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_transition(self.payload("enter-token", TRANSITION_KIND_ENTER))
+        run = runtime.active_runs[0]
+        cloud = runtime._frame_cloud(run, 1.0)
+        np.testing.assert_array_equal(np.asarray(cloud.positions), self.TARGETS)
+        self.assertIsNotNone(cloud.landing)
+        np.testing.assert_array_equal(np.asarray(cloud.landing), self.TARGETS)
+        layer = canvas.layers[(run.view_id, run.layer_id)]
+        runtime.step_animations(float(runtime.params.duration) + 0.1)
+        self.assertEqual(runtime.active_runs, ())
+        self.assertEqual(layer.items, [])
+        self.assertGreaterEqual(layer.released, 1)
 
-    def test_parameter_change_and_new_data_drop_the_states(self):
-        source = make_source(token="t1")
-        self.plugin.on_volume_transition_started(source)
-        self.plugin.restore_settings({"points": 20000})
-        self.assertIsNone(self.plugin.volume_transition_frame(source, 0.5))
-        self.plugin.on_volume_transition_started(source)
-        self.plugin.reset_for_new_data()
-        self.assertIsNone(self.plugin.volume_transition_frame(source, 0.5))
+    def test_parameter_change_and_clear_drop_the_states(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_transition(self.payload("t1", TRANSITION_KIND_EXIT))
+        self.assertEqual(len(runtime.active_runs), 1)
+        runtime.update_params({"points": 20000})
+        self.assertEqual(runtime.active_runs, ())
+        runtime.handle_transition(self.payload("t1", TRANSITION_KIND_EXIT))
+        self.assertEqual(len(runtime.active_runs), 1)
+        self.assertEqual(runtime.clear_runs(), 1)
+        self.assertEqual(runtime.active_runs, ())
 
 
 class ExitParamTests(unittest.TestCase):

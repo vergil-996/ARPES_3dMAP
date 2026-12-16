@@ -1,119 +1,671 @@
 # -*- coding: utf-8 -*-
-"""「EDC 瀑布图」扩展入口（API 3）。
+"""「EDC 瀑布图」2.0 插件入口。
 
-插件只做四件事，别的都归宿主：
-
-1. 注册一个创建动作（稳定键 ``create``）：新宿主显示在当前页视图右键的
-   「处理分析」菜单，旧宿主显示在「其他积分」下拉；
-2. 冻结来源后计算派生结果（:mod:`edc` 的纯数值 + 自动标题）；
-3. 在插件管理里提供设置界面（自动 / 手动 k 步长）；
-4. 维护一份设置状态，供宿主「保存为新建默认值」与「应用到当前瀑布图」。
-
-插件不建页面、不绘图、不碰 VTK、不写文件，也不改动任何强度数组。
+* 贡献 ``canvas.context_menu``（``anchor:ctx.analysis_submenu``，``order=20.0``）；
+* 注册自定义派生页型 ``edc_waterfall:waterfall``（参数更新、配方序列化与导出）；
+* 贡献插件设置页（分类 ``anchor:settings.plugins``）；
+* 只调用冻结契约声明的服务方法，不改动原始强度数组。
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Sequence
+import copy
+import weakref
+from typing import Any, Dict, Mapping, Optional, Tuple
 
-from bandscope.extensions.api import (
-    IntegrationAction,
-    Plugin,
-    PluginContext,
+import numpy as np
+from PyQt5.QtWidgets import QAction, QWidget
+
+from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
+from bandscope.contracts.data import DataKind
+from bandscope.contracts.errors import BandScopeError, ContractError, ErrorCode
+from bandscope.contracts.plugin import BandScopePlugin, PluginContext
+from bandscope.contracts.services import (
+    CORE_CANVAS,
+    CORE_DATA,
+    CORE_SHELL,
+    CORE_WORKSPACE,
+    EVENT_KERNEL_PLUGIN_ACTIVATED,
+    EVENT_KERNEL_PLUGIN_RELOADED,
+    EXT_AGENT_TOOLS,
+    EXT_PAGE_TYPES,
+    EXT_SETTINGS_PAGES,
+    EXT_UI_SLOTS,
+)
+from bandscope.contracts.ui import AnchorSpec, SettingsPageSpec, SlotContribution, VisibilityPredicate
+
+from . import edc
+from .edc import (
+    AxisView,
+    Input2D,
+    MODE_AUTO,
+    Source2D,
+    compute_waterfall,
+    result_to_page_params,
+)
+from .settings_page import SETTINGS_PAGE_ID, EdcSettingsPage
+from .waterfall_page import (
+    PAGE_KIND,
+    WaterfallPageProvider,
 )
 
-from .edc import MODE_AUTO, compute_waterfall
-from .settings_panel import EdcSettingsPanel
-
-#: 创建动作：新宿主按当前页合法性加入视图右键的「处理分析」菜单，旧宿主加入「其他积分」下拉。
-#: 排序权重 20 让 EDC 瀑布图落在迁移前的位置（能级态密度之后）。
+PLUGIN_ID = "edc_waterfall"
+PLUGIN_VERSION = "2.0.0"
 ACTION_CREATE = "create"
 ACTION_LABEL = "EDC瀑布图"
 ACTION_ORDER = 20.0
+SLOT_CREATE_ACTION = "edc_waterfall:create_action"
+COMMAND_CREATE = "edc_waterfall:create"
+DEFAULT_SETTINGS = {"k_step_mode": MODE_AUTO, "k_step": 0.01}
+
+_RUNTIMES: Dict[str, "EdcWaterfallRuntime"] = {}
 
 
-class EdcWaterfallPlugin(Plugin):
-    """EDC 瀑布图插件。"""
+def _runtime_for(ctx: Any) -> Optional["EdcWaterfallRuntime"]:
+    token = str(getattr(ctx, "instance_token", "") or "")
+    runtime = _RUNTIMES.get(token)
+    if runtime is not None:
+        return runtime
+    plugin_id = str(getattr(ctx, "plugin_id", "") or "")
+    for candidate in _RUNTIMES.values():
+        if candidate.plugin_id == plugin_id:
+            return candidate
+    return None
 
-    def __init__(self):
-        #: 当前设置状态；面板存活时以面板为准，不在时沿用这里保存的副本。
-        self._settings: Dict[str, Any] = {"k_step_mode": MODE_AUTO, "k_step": 0.01}
-        self._panel: Optional[EdcSettingsPanel] = None
-        self.host = None
 
-    # ------------------------------------------------------------------ 面板
-    def create_panel(self, host):
-        """本插件不参与 3D 渲染，没有渲染控制卡片；设置界面另见
-        :meth:`create_settings_panel`（挂在插件管理里）。"""
-        return None
+def edc_waterfall_action_factory(ctx: PluginContext):
+    """模块级动作工厂：``canvas.context_menu · after(anchor:ctx.analysis_submenu)``。"""
+    runtime = _runtime_for(ctx)
+    action = QAction(ACTION_LABEL)
+    action.setObjectName(SLOT_CREATE_ACTION)
+    action.setToolTip("从当前 X/Y 积分二维结果页生成 EDC 瀑布图")
+    action.triggered.connect(lambda _checked=False, rt=runtime: rt.create_waterfall() if rt is not None else None)
+    return action
 
-    # ------------------------------------------------------------------ 动作
-    def integration_actions(self) -> Sequence[IntegrationAction]:
-        return (IntegrationAction(ACTION_CREATE, ACTION_LABEL, ACTION_ORDER),)
 
-    # ------------------------------------------------------------------ 计算
-    def compute_derived_result(self, source):
-        return compute_waterfall(source)
+def create_edc_waterfall_settings_page(parent: Optional[QWidget], ctx: PluginContext) -> QWidget:
+    parent_widget = parent if isinstance(parent, QWidget) else None
+    runtime = _runtime_for(ctx)
+    page = EdcSettingsPage(parent_widget, runtime)
+    state = runtime.settings if runtime is not None else DEFAULT_SETTINGS
+    try:
+        page.panel.restore(state)
+    except Exception:
+        pass
+    return page
 
-    # ------------------------------------------------------------------ 设置
-    def restore_settings(self, state: Mapping[str, Any]) -> None:
-        """恢复保存的默认值；容忍缺失与多余字段。"""
-        payload = dict(state or {})
-        if payload:
-            self._settings = {
-                "k_step_mode": str(payload.get("k_step_mode") or self._settings["k_step_mode"]),
-                "k_step": payload.get("k_step", self._settings["k_step"]),
-            }
-        panel = self._settings_panel()
-        if panel is not None:
-            try:
-                panel.restore(self._settings)
-            except RuntimeError:
-                self._panel = None
 
-    def export_settings(self) -> Mapping[str, Any]:
-        """当前设置状态：优先读面板，面板不在时用内部副本。"""
-        panel = self._settings_panel()
-        if panel is not None:
-            try:
-                self._settings = dict(panel.export_state())
-            except RuntimeError:
-                self._panel = None
-        return dict(self._settings)
+def _axis_view(spec: Any, key: str, fallback_label: str) -> AxisView:
+    values = np.asarray(getattr(spec, "values", ()), dtype=np.float64).reshape(-1)
+    unit = str(getattr(spec, "unit", "") or "")
+    label = str(getattr(spec, "label", "") or fallback_label)
+    return AxisView(
+        key=str(getattr(spec, "role", "") or key),
+        label=label,
+        values=values,
+        unit=unit,
+        source="file" if unit else "index",
+    )
 
-    def create_settings_panel(self, host):
-        """新建设置面板；宿主负责挂载与生命周期。"""
-        self.host = host
-        panel = EdcSettingsPanel(self._settings, on_changed=self._remember_settings)
-        self._panel = panel
-        return panel
 
-    def _remember_settings(self, state: Dict[str, Any]) -> None:
-        self._settings = dict(state)
+def _page_params(page: Any) -> Dict[str, Any]:
+    provenance = getattr(page, "provenance", None)
+    if isinstance(provenance, Mapping):
+        params = provenance.get("params")
+        if isinstance(params, Mapping):
+            return dict(params)
+    return {}
 
-    def _settings_panel(self) -> Optional[EdcSettingsPanel]:
-        panel = self._panel
-        if panel is None:
+
+def _normalize_crop_rect(raw: Any) -> Optional[Tuple[int, int, int, int]]:
+    if isinstance(raw, Mapping):
+        keys = ("x_low", "x_up", "y_low", "y_up")
+        if all(key in raw for key in keys):
+            raw = [raw[key] for key in keys]
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            return tuple(int(v) for v in raw)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _axis_spec_by_role(snapshot: Any) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for axis in tuple(getattr(snapshot, "axes", ()) or ()):
+        role = str(getattr(axis, "role", "") or "").upper()
+        if role in ("X", "Y", "E"):
+            result[role] = axis
+    return result
+
+
+def build_waterfall_input(
+    snapshot: Any,
+    page: Any,
+    data: Any,
+    settings: Mapping[str, Any],
+) -> Input2D:
+    """从当前二维结果快照构造 ``Input2D``（原始坐标排列，[k, E]）。
+
+    优先识别 ``role == "E"`` 的坐标轴；X/Y 积分页的二维结果按约定是
+    ``axes=(k, E)``、数组形状 ``(nE, nk)``，因此这里转置为 ``[k, E]``。
+    """
+    if snapshot is None:
+        raise ValueError("当前没有可读取的二维结果快照。")
+    if getattr(snapshot, "kind", None) is not DataKind.MAP_2D:
+        raise ValueError("EDC 瀑布图需要二维结果页（MAP_2D 快照）。")
+    array = np.asarray(getattr(snapshot, "array", ()), dtype=np.float64)
+    axes = tuple(getattr(snapshot, "axes", ()) or ())
+    if array.ndim != 2 or len(axes) < 2:
+        raise ValueError("当前二维结果缺少完整的坐标轴信息。")
+    x_spec, y_spec = axes[0], axes[1]
+    energy_index: Optional[int] = None
+    for index, spec in enumerate((x_spec, y_spec)):
+        if str(getattr(spec, "role", "") or "").upper() == "E":
+            energy_index = index
+            break
+    if energy_index is None:
+        for index, spec in enumerate((x_spec, y_spec)):
+            label = str(getattr(spec, "label", "") or "").strip().lower()
+            if label in ("e", "energy") or label.startswith("energy"):
+                energy_index = index
+                break
+    if energy_index is None:
+        energy_index = 1
+    k_index = 1 - energy_index
+    k_spec = axes[k_index]
+    e_spec = axes[energy_index]
+    if energy_index == 1:
+        data_ke = np.ascontiguousarray(array.T)
+    else:
+        data_ke = np.ascontiguousarray(array)
+    k_values = np.asarray(getattr(k_spec, "values", ()), dtype=np.float64).reshape(-1)
+    e_values = np.asarray(getattr(e_spec, "values", ()), dtype=np.float64).reshape(-1)
+    if data_ke.shape != (k_values.size, e_values.size):
+        raise ValueError(
+            f"二维结果数组形状 {array.shape} 与动量/能量轴长度（k={k_values.size}, E={e_values.size}）不一致。"
+        )
+    metadata = dict(getattr(snapshot, "metadata", {}) or {})
+    params = _page_params(page)
+    axis_index_raw = metadata.get("axis_index", params.get("axis_index"))
+    try:
+        axis_index = int(axis_index_raw)
+    except (TypeError, ValueError):
+        axis_index = 0
+    if axis_index not in (0, 1):
+        raise ValueError("EDC 瀑布图需要 X / Y 积分结果页（二维结果必须包含能量轴）。")
+    integrated_role = "X" if axis_index == 0 else "Y"
+    low_raw = metadata.get("low", params.get("low"))
+    up_raw = metadata.get("up", params.get("up"))
+    mid_raw = metadata.get("mid", params.get("mid"))
+    try:
+        low = int(low_raw) if low_raw is not None else 0
+        up = int(up_raw) if up_raw is not None else max(low, 0)
+        mid = int(mid_raw) if mid_raw is not None else (low + up) // 2
+    except (TypeError, ValueError):
+        low, up, mid = 0, 0, 0
+    source_snapshot = None
+    source_3d = params.get("source_3d")
+    source_page_id = params.get("source_page_id") or (
+        source_3d.get("source_page_id") if isinstance(source_3d, Mapping) else None
+    )
+    if data is not None and source_page_id:
+        try:
+            source_snapshot = data.capture_view_data(page_id=str(source_page_id), scope="displayed_current")
+        except Exception:
+            source_snapshot = None
+    source_axes = _axis_spec_by_role(source_snapshot) if source_snapshot is not None else {}
+    integrated_spec = source_axes.get(integrated_role)
+    k_role = str(getattr(k_spec, "role", "") or "").upper()
+    e_role = str(getattr(e_spec, "role", "") or "E").upper()
+    if integrated_spec is not None:
+        integrated_values = np.asarray(getattr(integrated_spec, "values", ()), dtype=np.float64).reshape(-1)
+        integrated_label = str(getattr(integrated_spec, "label", "") or integrated_role)
+        integrated_unit = str(getattr(integrated_spec, "unit", "") or "")
+    else:
+        size = max(low, up, mid) + 1
+        integrated_values = np.arange(max(size, 1), dtype=np.float64)
+        integrated_label = integrated_role
+        integrated_unit = ""
+    k_full_spec = source_axes.get(k_role) if k_role in ("X", "Y", "E") else None
+    e_full_spec = source_axes.get(e_role) if e_role in ("X", "Y", "E") else None
+    k_full_values = (
+        np.asarray(getattr(k_full_spec, "values", ()), dtype=np.float64).reshape(-1)
+        if k_full_spec is not None
+        else k_values
+    )
+    e_full_values = (
+        np.asarray(getattr(e_full_spec, "values", ()), dtype=np.float64).reshape(-1)
+        if e_full_spec is not None
+        else e_values
+    )
+    crop_rect = _normalize_crop_rect(params.get("crop_rect"))
+    source_title = str(getattr(page, "title", "") or metadata.get("title") or "二维结果")
+    aggregation = str(metadata.get("aggregation") or "single_volume")
+    source_mode = "time_integral" if aggregation == "time_interval_sum" else "frame"
+    time_range = metadata.get("time_range")
+    time_low = time_up = 0
+    if isinstance(time_range, (list, tuple)) and len(time_range) == 2:
+        try:
+            time_low, time_up = int(time_range[0]), int(time_range[1])
+        except (TypeError, ValueError):
+            time_low = time_up = 0
+    try:
+        frame_index = int(metadata.get("frame_index") or 0)
+    except (TypeError, ValueError):
+        frame_index = 0
+    source = Source2D(
+        plugin_id=PLUGIN_ID,
+        action_id=ACTION_CREATE,
+        source_page_id=str(getattr(page, "page_id", "") or metadata.get("source_page_id") or ""),
+        source_page_kind=str(getattr(page, "page_kind", "") or ""),
+        axis_index=axis_index,
+        integral_low=low,
+        integral_up=up,
+        integral_mid=mid,
+        source_mode=source_mode,
+        frame_index=frame_index,
+        time_low=time_low,
+        time_up=time_up,
+        time_interval=(
+            tuple(float(v) for v in snapshot.time_interval)
+            if getattr(snapshot, "time_interval", None) is not None
+            else None
+        ),
+        scope_id="full",
+        crop_rect=crop_rect,
+        source_title=source_title,
+        data_generation=int(getattr(snapshot, "data_generation", 0) or 0),
+    )
+    k_axis = _axis_view(k_spec, k_role or "Y", "k")
+    e_axis = _axis_view(e_spec, e_role, "E")
+    k_axis_full = AxisView(
+        key=k_axis.key,
+        label=k_axis.label,
+        values=k_full_values,
+        unit=k_axis.unit,
+        source=k_axis.source,
+    )
+    e_axis_full = AxisView(
+        key=e_axis.key,
+        label=e_axis.label,
+        values=e_full_values,
+        unit=e_axis.unit,
+        source=e_axis.source,
+    )
+    integrated_axis = AxisView(
+        key=integrated_role,
+        label=integrated_label,
+        values=integrated_values,
+        unit=integrated_unit,
+        source="file" if integrated_unit else "index",
+    )
+    return Input2D(
+        plugin_id=PLUGIN_ID,
+        source=source,
+        params=dict(settings or {}),
+        data=data_ke,
+        k_axis=k_axis,
+        e_axis=e_axis,
+        k_axis_full=k_axis_full,
+        e_axis_full=e_axis_full,
+        integrated_axis=integrated_axis,
+        source_title=source_title,
+        data_generation=int(getattr(snapshot, "data_generation", 0) or 0),
+    )
+
+
+class EdcWaterfallRuntime:
+    """插件设置、派生页创建与资源归属。"""
+
+    def __init__(
+        self,
+        ctx: PluginContext,
+        *,
+        shell: Any = None,
+        workspace: Any = None,
+        data: Any = None,
+        canvas: Any = None,
+    ) -> None:
+        self.ctx = ctx
+        self.plugin_id = str(getattr(ctx, "plugin_id", PLUGIN_ID))
+        self.shell = shell
+        self.workspace = workspace
+        self.data = data
+        self.canvas = canvas
+        self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self._settings_pages: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._closed = False
+        self._load_settings()
+
+    def _load_settings(self) -> None:
+        try:
+            stored = self.ctx.settings_store().get("settings")
+        except Exception:
+            stored = None
+        if isinstance(stored, Mapping):
+            self.settings = self._normalize_settings(stored)
+
+    @staticmethod
+    def _normalize_settings(state: Any) -> Dict[str, Any]:
+        payload = dict(state or {}) if isinstance(state, Mapping) else {}
+        mode = str(payload.get("k_step_mode") or MODE_AUTO)
+        if mode not in edc.MODE_CHOICES:
+            mode = MODE_AUTO
+        try:
+            step = float(payload.get("k_step", edc.DEFAULT_STEP))
+        except (TypeError, ValueError):
+            step = edc.DEFAULT_STEP
+        step = min(max(step, float(edc.MIN_STEP)), float(edc.MAX_STEP))
+        return {"k_step_mode": mode, "k_step": step}
+
+    def update_settings(self, state: Mapping[str, Any]) -> Dict[str, Any]:
+        normalized = self._normalize_settings(state)
+        self.settings = normalized
+        try:
+            self.ctx.settings_store().set("settings", dict(normalized))
+        except Exception:
+            pass
+        return dict(normalized)
+
+    def register_settings_page(self, page: Any) -> None:
+        if not self._closed:
+            self._settings_pages.add(page)
+
+    def unregister_settings_page(self, page: Any) -> None:
+        self._settings_pages.discard(page)
+
+    def _notify(self, message: str, level: str = "info") -> None:
+        shell = self.shell
+        if shell is None:
+            return
+        try:
+            shell.show_toast(level, message)
+        except Exception:
+            pass
+
+    def _active_page(self):
+        if self.workspace is None:
             return None
         try:
-            panel.isVisible()
-        except RuntimeError:
-            # 面板所属的窗口已经销毁：丢开引用即可。
-            self._panel = None
+            return self.workspace.active_page()
+        except Exception:
             return None
-        return panel
 
-    # ------------------------------------------------------------------ 其他钩子
-    def on_context_changed(self, context: PluginContext) -> None:
-        # 本插件不参与渲染，只在动作与设置里工作。
+    def _active_view_id(self) -> str:
+        if self.workspace is None:
+            return ""
+        try:
+            view = self.workspace.active_view()
+        except Exception:
+            return ""
+        return str(getattr(view, "view_id", "") or "")
+
+    def capture_snapshot(self, page: Any):
+        view_id = self._active_view_id()
+        if self.canvas is not None and view_id:
+            try:
+                snapshot = self.canvas.capture_view_snapshot(view_id)
+            except Exception:
+                snapshot = None
+            if snapshot is not None and getattr(snapshot, "kind", None) is DataKind.MAP_2D:
+                return snapshot
+        if self.data is not None:
+            page_id = str(getattr(page, "page_id", "") or "")
+            if page_id:
+                try:
+                    return self.data.capture_view_data(page_id=page_id, scope="page_raw")
+                except Exception:
+                    pass
         return None
 
-    def reset_for_new_data(self) -> None:
-        # 冻结来源随页面走，插件本身没有与旧数据绑定的状态。
+    def _valid_source_id(self, page: Any, snapshot: Any) -> Optional[str]:
+        candidates = [
+            getattr(page, "source_id", None) if page is not None else None,
+            getattr(snapshot, "source_id", None),
+        ]
+        known = set()
+        if self.workspace is not None:
+            try:
+                known = {str(item.source_id) for item in (self.workspace.list_sources() or ())}
+            except Exception:
+                known = set()
+        for candidate in candidates:
+            text = str(candidate or "").strip()
+            if not text:
+                continue
+            if not known or text in known:
+                return text
         return None
 
-    def release(self) -> None:
-        self._panel = None
-        self.host = None
+    def create_waterfall(self) -> Dict[str, Any]:
+        if self._closed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
+        page = self._active_page()
+        if page is None:
+            message = "请先打开一张二维积分结果页，再生成 EDC 瀑布图。"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": message}
+        snapshot = self.capture_snapshot(page)
+        if snapshot is None:
+            message = "当前页面没有可读取的二维结果快照。"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": message}
+        try:
+            input2d = build_waterfall_input(snapshot, page, self.data, self.settings)
+            result = compute_waterfall(input2d)
+            params = result_to_page_params(result, input2d)
+        except ValueError as exc:
+            self._notify(f"无法生成 EDC 瀑布图：{exc}", "warning")
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc)}
+        except Exception as exc:
+            self._notify(f"无法生成 EDC 瀑布图：{exc}", "warning")
+            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": str(exc)}
+        if self.workspace is None:
+            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": "工作区服务不可用。"}
+        source_id = self._valid_source_id(page, snapshot)
+        source_page_id = str(getattr(page, "page_id", "") or "")
+        try:
+            receipt = self.workspace.create_page(
+                PAGE_KIND,
+                source_id=source_id,
+                parent_page_id=source_page_id or None,
+                params=params,
+                title=result.title,
+                open_view=True,
+                activate=True,
+            )
+        except BandScopeError as exc:
+            self._notify(f"无法登记 EDC 瀑布图页面：{exc.message}", "warning")
+            return {"ok": False, "code": exc.code.value, "message": exc.message}
+        except Exception as exc:
+            self._notify(f"无法登记 EDC 瀑布图页面：{exc}", "warning")
+            return {"ok": False, "code": ErrorCode.ACTIVATION_FAILED.value, "message": str(exc)}
+        if receipt is None:
+            return {"ok": False, "code": ErrorCode.ACTIVATION_FAILED.value, "message": "建页没有返回回执。"}
+        ok = bool(getattr(receipt, "ok", False)) or bool(getattr(receipt, "page_registered", False))
+        page_id = getattr(receipt, "page_id", None)
+        if ok and page_id:
+            return {
+                "ok": True,
+                "code": str(getattr(receipt, "code", "ok") or "ok"),
+                "page_id": str(page_id),
+                "view_id": getattr(receipt, "view_id", None),
+                "view_opened": bool(getattr(receipt, "view_opened", False)),
+                "title": result.title,
+            }
+        code = str(getattr(receipt, "code", "") or ErrorCode.ACTIVATION_FAILED.value)
+        message = str(getattr(receipt, "message", "") or "登记 EDC 瀑布图页面失败。")
+        self._notify(message, "warning")
+        return {"ok": False, "code": code, "message": message, "page_id": page_id}
+
+    def snapshot_state(self) -> Dict[str, Any]:
+        return {"schema_version": 1, "settings": dict(self.settings)}
+
+    def restore_snapshot(self, state: Mapping[str, Any]) -> None:
+        if not isinstance(state, Mapping):
+            return
+        raw = state.get("settings") if isinstance(state.get("settings"), Mapping) else state
+        self.settings = self._normalize_settings(raw)
+        for page in list(self._settings_pages):
+            try:
+                page.panel.restore(self.settings)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._settings_pages.clear()
 
 
-__all__ = ["EdcWaterfallPlugin", "ACTION_CREATE", "ACTION_LABEL"]
+def make_agent_tools() -> tuple:
+    return (
+        AgentToolContribution(
+            tool_id="edc_waterfall:create",
+            title="生成 EDC 瀑布图",
+            description_plain="从当前 X/Y 积分二维结果页创建 EDC 瀑布图派生页，冻结来源并按 k 步长最近邻抽样、逐曲线归一化。",
+            command_id=COMMAND_CREATE,
+            parameters_schema={"type": "object", "properties": {}, "required": []},
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("把当前积分结果页生成 EDC 瀑布图",),
+        ),
+    )
+
+
+class EdcWaterfallPlugin(BandScopePlugin):
+    """EDC 瀑布图 2.0 插件。"""
+
+    def __init__(self) -> None:
+        self._ctx: Optional[PluginContext] = None
+        self._runtime: Optional[EdcWaterfallRuntime] = None
+        self._provider: Optional[WaterfallPageProvider] = None
+        self._commands: Dict[str, Any] = {}
+
+    @property
+    def runtime(self) -> Optional[EdcWaterfallRuntime]:
+        return self._runtime
+
+    @property
+    def provider(self) -> Optional[WaterfallPageProvider]:
+        return self._provider
+
+    def activate(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+        runtime = EdcWaterfallRuntime(
+            ctx,
+            shell=ctx.get_service(CORE_SHELL, required=False),
+            workspace=ctx.get_service(CORE_WORKSPACE, required=False),
+            data=ctx.get_service(CORE_DATA, required=False),
+            canvas=ctx.get_service(CORE_CANVAS, required=False),
+        )
+        self._runtime = runtime
+        _RUNTIMES[ctx.instance_token] = runtime
+        provider = WaterfallPageProvider()
+        self._provider = provider
+        ctx.contribute(EXT_PAGE_TYPES, provider)
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id=SLOT_CREATE_ACTION,
+                slot_id="canvas.context_menu",
+                anchor=AnchorSpec(relative_to="anchor:ctx.analysis_submenu", position="after"),
+                order=ACTION_ORDER,
+                when=VisibilityPredicate(has_source=True),
+                action_factory=edc_waterfall_action_factory,
+            ),
+        )
+        ctx.contribute(
+            EXT_SETTINGS_PAGES,
+            SettingsPageSpec(
+                page_id=SETTINGS_PAGE_ID,
+                title="EDC 瀑布图",
+                category="anchor:settings.plugins",
+                factory=create_edc_waterfall_settings_page,
+                order=30.0,
+            ),
+        )
+        for tool in make_agent_tools():
+            ctx.contribute(EXT_AGENT_TOOLS, tool)
+        ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
+        ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
+        self._ensure_commands()
+
+    def _on_kernel_event(self, _payload: Any = None) -> None:
+        self._ensure_commands()
+
+    def _ensure_commands(self) -> None:
+        ctx = self._ctx
+        runtime = self._runtime
+        if ctx is None or runtime is None:
+            return
+        try:
+            shell = ctx.get_service(CORE_SHELL, required=False)
+        except Exception:
+            shell = None
+        if shell is None:
+            return
+        for disposable in list(self._commands.values()):
+            try:
+                disposable.release()
+            except Exception:
+                pass
+        self._commands.clear()
+
+        def _create(**_kwargs):
+            return runtime.create_waterfall()
+
+        try:
+            disposable = shell.register_command(COMMAND_CREATE, "生成 EDC 瀑布图", _create)
+        except Exception:
+            disposable = None
+        if disposable is not None:
+            try:
+                ctx.track(disposable)
+            except Exception:
+                pass
+            self._commands[COMMAND_CREATE] = disposable
+
+    def deactivate(self) -> None:
+        for disposable in list(self._commands.values()):
+            try:
+                disposable.release()
+            except Exception:
+                pass
+        self._commands.clear()
+        runtime = self._runtime
+        self._runtime = None
+        ctx = self._ctx
+        self._ctx = None
+        if ctx is not None:
+            _RUNTIMES.pop(ctx.instance_token, None)
+        self._provider = None
+        if runtime is not None:
+            runtime.close()
+
+    def export_state(self) -> Optional[Dict[str, Any]]:
+        runtime = self._runtime
+        if runtime is None:
+            return {"schema_version": 1, "settings": dict(DEFAULT_SETTINGS)}
+        return runtime.snapshot_state()
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        runtime = self._runtime
+        if runtime is not None:
+            runtime.restore_snapshot(state)
+
+
+__all__ = [
+    "ACTION_CREATE",
+    "ACTION_LABEL",
+    "COMMAND_CREATE",
+    "EdcWaterfallPlugin",
+    "EdcWaterfallRuntime",
+    "PAGE_KIND",
+    "SLOT_CREATE_ACTION",
+    "WaterfallPageProvider",
+    "build_waterfall_input",
+    "create_edc_waterfall_settings_page",
+    "edc_waterfall_action_factory",
+    "make_agent_tools",
+];

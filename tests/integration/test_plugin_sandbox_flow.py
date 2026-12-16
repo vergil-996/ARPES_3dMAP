@@ -61,7 +61,10 @@ class SandboxFlow(unittest.TestCase):
         return self.manager.record(result.plugin_id).instance
 
     def copy_example(self, name):
-        path = Path(__file__).resolve().parents[2] / "plugins" / name
+        # 仓库里的 plugins/ 已是 2.0；旧 1.x 宿主测试复制 1.x 源码夹具。
+        from tests.support.legacy_plugins import legacy_plugin_dir
+
+        path = legacy_plugin_dir(name)
         return shutil.copytree(path, self.root / name, ignore=shutil.ignore_patterns("__pycache__"))
 
     def wait(self, predicate):

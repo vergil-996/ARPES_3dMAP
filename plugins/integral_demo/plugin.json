@@ -1,15 +1,65 @@
 {
+  "manifest_version": 2,
   "id": "integral_demo",
   "name": "二维积分演示",
-  "version": "1.0.1",
-  "api_version": 2,
-  "requires_app": ">=1.12.2,<2.0.0",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
   "entry_point": "entry:IntegralDemoPlugin",
-  "capabilities": [
-    "data_snapshot_2d",
-    "analysis_task",
-    "result_curve_1d"
+  "description": "演示最小分析插件 2.0：抓取当前二维结果快照，在后台沿指定轴积分，登记 builtin:generic_curve 一维曲线结果页。只读取数据，不改动原始强度、色阶或导出数值。",
+  "author": "BandScope",
+  "provides_services": [],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.compute",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
   ],
-  "description": "演示最小分析插件接口：抓取当前二维结果的只读快照，在后台沿指定轴积分，交回一维曲线由宿主建结果页。只读取数据，不改动原始强度、色阶或导出数值。",
-  "author": "BandScope"
+  "contributes": {
+    "ui_slots": [
+      "integral_demo:card"
+    ],
+    "page_types": [],
+    "canvas_tools": [],
+    "exporters": [],
+    "agent_tools": [
+      "integral_demo:analyze",
+      "integral_demo:cancel"
+    ],
+    "settings_pages": [],
+    "volume_display_hooks": [],
+    "shell_regions": [],
+    "canvas_test_surfaces": []
+  },
+  "permissions": [
+    "read_data",
+    "compute",
+    "workspace_read",
+    "workspace_write"
+  ],
+  "selftest": {
+    "numeric": "tests/selftest.json",
+    "interaction": "tests/ui_selftest.py"
+  }
 }

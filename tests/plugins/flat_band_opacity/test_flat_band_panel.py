@@ -13,13 +13,16 @@ from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.extensions.api import SOURCE_FILE, SOURCE_INDEX, EnergyAxisSpec
 from bandscope.ui.numeric_wheel import install_numeric_wheel_filter
 from plugins.flat_band_opacity.controls import FlatBandPanel
+SOURCE_FILE = "file"
+SOURCE_INDEX = "index"
+
 from plugins.flat_band_opacity.effect import (
     DEFAULT_BACKGROUND,
     DEFAULT_GAIN,
     EffectState,
+    EnergyAxisView,
     MAX_BANDS,
     suggested_fwhm,
 )
@@ -27,21 +30,17 @@ from plugins.flat_band_opacity.effect import (
 
 def axis(values=None, unit="eV", source=SOURCE_FILE):
     values = np.linspace(-1.0, 1.0, 101) if values is None else np.asarray(values, float)
-    return EnergyAxisSpec(
-        values=values,
-        unit=unit,
-        source=source,
-        roi_range=(float(values.min()), float(values.max())),
-        full_range=(float(values.min()), float(values.max())),
+    return EnergyAxisView.from_values(
+        values,
+        unit=unit or "",
+        label="E",
+        source="file" if source == SOURCE_FILE else "index",
     )
 
 
 class PanelTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from bandscope.app.qt_bootstrap import configure_qt_plugin_path
-
-        configure_qt_plugin_path()
         cls.app = QApplication.instance() or QApplication([])
         install_numeric_wheel_filter(cls.app)
 

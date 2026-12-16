@@ -33,7 +33,10 @@ from bandscope.kernel import projects as projects_module
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_TIMEOUT_SECONDS = 45.0
-DEFAULT_MEMORY_MB = 512
+#: 离屏自测子进程的 Job Object 内存限额。实测全量随附引导（15 个随附插件 + Qt）下
+#: 512 MiB 必崩（0xC00000FD / 0xC0000409）、768 MiB 出现 MemoryError、1024 MiB 随附插件
+#: 部分缺失，2048 MiB 下四个官方插件自测全部通过（Wave 4 R9/R10 实测）。
+DEFAULT_MEMORY_MB = 2048
 DEFAULT_MAX_PROCESSES = 4
 MAX_DETAIL_TEXT = 6000
 

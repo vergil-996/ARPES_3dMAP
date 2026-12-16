@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "entry": "numeric_selftest.py",
+  "function": "run",
+  "timeout": 10,
+  "tests": [
+    {
+      "name": "integrate_along_x_yields_y_curve",
+      "inputs": {
+        "data": [
+          [
+            1,
+            2,
+            3,
+            4
+          ],
+          [
+            5,
+            6,
+            7,
+            8
+          ],
+          [
+            9,
+            10,
+            11,
+            12
+          ]
+        ]
+      },
+      "params": {
+        "axis": "x"
+      },
+      "expected": {
+        "curve": [
+          10,
+          26,
+          42
+        ]
+      },
+      "rtol": 1e-9,
+      "atol": 1e-12
+    },
+    {
+      "name": "integrate_along_y_yields_x_curve",
+      "inputs": {
+        "data": [
+          [
+            1,
+            2,
+            3,
+            4
+          ],
+          [
+            5,
+            6,
+            7,
+            8
+          ],
+          [
+            9,
+            10,
+            11,
+            12
+          ]
+        ]
+      },
+      "params": {
+        "axis": "y"
+      },
+      "expected": {
+        "curve": [
+          15,
+          18,
+          21,
+          24
+        ]
+      },
+      "rtol": 1e-9,
+      "atol": 1e-12
+    }
+  ]
+}

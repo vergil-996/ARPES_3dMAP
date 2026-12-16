@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 # 挂载测试会真正创建插件面板；离屏平台必须在导入 Qt 之前定好。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -23,9 +24,14 @@ from bandscope.extensions.api import (
 from bandscope.extensions.plugin_host import PluginSession
 from bandscope.extensions.plugin_manager import PluginManager
 from tests.support.plugins import install_synthetic
+from scripts.release import build_plugin
 from scripts.release.build_plugin import build as build_package
 
 PLUGIN_ID = "flat_band_opacity"
+
+#: 1.x 版平带插件源码夹具：仓库里的 ``plugins/`` 已在 Wave 4 重写为 2.0，
+#: 旧 1.x 宿主测试改打这份保留的 1.x 源（Wave 5 随旧宿主与本目录一并删除）。
+LEGACY_PLUGIN_ROOT = Path(__file__).resolve().parent / "_legacy_plugins"
 
 
 class AlignTests(unittest.TestCase):
@@ -175,7 +181,8 @@ class SessionTestCase(unittest.TestCase):
         self._previous = os.environ.get("BANDSCOPE_EXTENSION_ROOT")
         os.environ["BANDSCOPE_EXTENSION_ROOT"] = str(self.root)
         self.addCleanup(self._restore)
-        archive = build_package(PLUGIN_ID, self.root / "dist", APP_VERSION)
+        with mock.patch.object(build_plugin, "PLUGIN_SOURCE_ROOT", LEGACY_PLUGIN_ROOT):
+            archive = build_package(PLUGIN_ID, self.root / "dist", APP_VERSION)
         install_synthetic(archive, app_version=APP_VERSION)
 
     def _restore(self):

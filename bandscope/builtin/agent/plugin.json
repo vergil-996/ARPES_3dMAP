@@ -1,0 +1,87 @@
+{
+  "manifest_version": 2,
+  "id": "builtin.agent",
+  "name": "Agent 2.0",
+  "version": "2.0.0",
+  "api_version": "2.0",
+  "requires_app": ">=2.0.0,<3.0.0",
+  "entry_point": "entry:AgentPlugin",
+  "description": "Agent 2.0：多会话并行、目标绑定、冲突协调、动态工具目录（agent.tools）、受限一次性计算、本地 stdio MCP 桥接、插件制作模式 2.0（实时契约自省、离屏交互自测、统一三档授权与热加载回滚）。贡献顶栏按钮、状态栏悬浮灯珠、Agent 设置页与 Agent 工具目录。",
+  "author": "BandScope",
+  "provides_services": [
+    {
+      "service_id": "core.agent",
+      "version": "2.0",
+      "role": "core_provider"
+    }
+  ],
+  "consumes_services": [
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.workspace",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.data",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": false
+    },
+    {
+      "service_id": "core.compute",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.persistence",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "core.export",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    }
+  ],
+  "contributes": {
+    "ui_slots": [
+      "top_toolbar.right",
+      "statusbar.right",
+      "anchor:tb.agent",
+      "anchor:status.agent_pet"
+    ],
+    "page_types": [],
+    "canvas_tools": [],
+    "exporters": [],
+    "agent_tools": [
+      "builtin.agent:inspect_plugin_contracts",
+      "builtin.agent:test_plugin_interaction",
+      "builtin.agent:open_blank_view",
+      "builtin.agent:copy_view",
+      "builtin.agent:list_sessions",
+      "builtin.agent:create_session"
+    ],
+    "settings_pages": [
+      "builtin.agent:settings"
+    ],
+    "volume_display_hooks": [],
+    "shell_regions": [],
+    "canvas_test_surfaces": []
+  },
+  "permissions": [
+    "read_data",
+    "workspace_write",
+    "canvas_interact",
+    "agent_session"
+  ],
+  "selftest": {}
+}

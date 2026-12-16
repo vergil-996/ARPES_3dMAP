@@ -24,16 +24,80 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
-from bandscope.extensions.api import (
-    INTRO_SHAPE_CUBE,
-    VolumeIntroPoints,
-    VolumeIntroSource,
-)
+#: 叠加层的绘制形状：立方体（体素感）与点精灵（点数很大时的降级）。
+INTRO_SHAPE_CUBE = "cube"
+INTRO_SHAPE_POINT = "point"
+INTRO_SHAPES = (INTRO_SHAPE_CUBE, INTRO_SHAPE_POINT)
+
+
+@dataclass(frozen=True)
+class SwarmSource:
+    """2.0 事件载荷解析出的只读来源描述（与 1.x SwarmSource 同字段）。"""
+
+    plugin_id: str = "voxel_swarm_intro"
+    source_token: str = ""
+    page_id: str = ""
+    page_title: str = ""
+    full_shape: Tuple[int, int, int] = (0, 0, 0)
+    data_bounds: Tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+    shape: Tuple[int, int, int] = (0, 0, 0)
+    spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    targets: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.float32))
+    weights: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    max_points: int = 200000
+    kind: str = "intro"
+    flow_direction: Optional[Tuple[float, float, float]] = None
+    flow_distance: float = 0.0
+    flow_phase: Tuple[float, float] = (0.0, 1.0)
+
+    def __post_init__(self) -> None:
+        targets = np.ascontiguousarray(np.asarray(self.targets, dtype=np.float32))
+        if targets.ndim == 1 and targets.size == 0:
+            targets = np.zeros((0, 3), dtype=np.float32)
+        weights = np.ascontiguousarray(np.asarray(self.weights, dtype=np.float32).reshape(-1))
+        ro_targets = targets.view()
+        ro_targets.flags.writeable = False
+        ro_weights = weights.view()
+        ro_weights.flags.writeable = False
+        object.__setattr__(self, "targets", ro_targets)
+        object.__setattr__(self, "weights", ro_weights)
+
+    @property
+    def point_count(self) -> int:
+        return int(np.asarray(self.targets).shape[0])
+
+    @property
+    def extent(self) -> np.ndarray:
+        counts = np.asarray(self.shape, dtype=np.float64)
+        return np.maximum(counts - 1.0, 0.0) * np.asarray(self.spacing, dtype=np.float64)
+
+    @property
+    def center(self) -> np.ndarray:
+        return np.asarray(self.origin, dtype=np.float64) + 0.5 * self.extent
+
+    @property
+    def half_diagonal(self) -> float:
+        return float(0.5 * np.linalg.norm(self.extent))
+
+
+@dataclass(frozen=True)
+class SwarmPoints:
+    """一帧纯数据点集；entry 会把它转换为契约的 ParticleCloud3D 叠加层。"""
+
+    positions: np.ndarray
+    landing: np.ndarray
+    scalars: Optional[np.ndarray] = None
+    opacity: float = 1.0
+    size: float = 1.0
+    shape: str = INTRO_SHAPE_CUBE
+    alpha: Optional[np.ndarray] = None
+
 
 #: 参数 schema 版本；随页面状态保存，恢复时据此判断是否需要迁移。
 SCHEMA_VERSION = 2
@@ -290,7 +354,7 @@ def _uniform_rank(values) -> np.ndarray:
     return rank
 
 
-def _spatial_noise(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.ndarray:
+def _spatial_noise(rng, source: SwarmSource, targets: np.ndarray) -> np.ndarray:
     """低频随机场（粗网格随机数做三线性插值）：相邻体素的取值接近。"""
     count = int(targets.shape[0])
     origin = np.asarray(source.origin, dtype=np.float64)
@@ -313,7 +377,7 @@ def _spatial_noise(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.nd
     return field
 
 
-def _landing_progress(rng, source: VolumeIntroSource, targets: np.ndarray) -> np.ndarray:
+def _landing_progress(rng, source: SwarmSource, targets: np.ndarray) -> np.ndarray:
     """每个粒子的落位进度：在揭示窗口里大致均匀，并且空间上连贯。
 
     落位顺序取自一张低频随机场（粗网格随机数做三线性插值）：相邻体素的落位时间
@@ -325,7 +389,7 @@ def _landing_progress(rng, source: VolumeIntroSource, targets: np.ndarray) -> np
     return np.ascontiguousarray(REVEAL_START + LANDING_SPAN * rank, dtype=np.float32)
 
 
-def build_swarm(source: VolumeIntroSource, params: SwarmParams) -> SwarmState:
+def build_swarm(source: SwarmSource, params: SwarmParams) -> SwarmState:
     """按宿主给的目标体素准备全部粒子常量。
 
     随机种子来自参数而不是时间：同一份数据、同一组参数，每次播放的蜂群完全
@@ -364,7 +428,7 @@ def build_swarm(source: VolumeIntroSource, params: SwarmParams) -> SwarmState:
     )
 
 
-def swarm_frame(state: SwarmState, progress: float) -> VolumeIntroPoints:
+def swarm_frame(state: SwarmState, progress: float) -> SwarmPoints:
     """进度 `progress`（0~1）对应的一帧点集。"""
     params = state.params
     p = np.float32(np.clip(_finite(progress, 0.0), 0.0, 1.0))
@@ -393,7 +457,7 @@ def swarm_frame(state: SwarmState, progress: float) -> VolumeIntroPoints:
     mean_remaining = float(np.mean(remaining)) if remaining.size else 0.0
     size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_remaining)
     opacity = FADE_IN_START + (1.0 - FADE_IN_START) * min(1.0, float(p) / FADE_IN_SPAN)
-    return VolumeIntroPoints(
+    return SwarmPoints(
         positions=np.ascontiguousarray(positions, dtype=np.float32),
         landing=state.landing,
         scalars=np.ascontiguousarray(scalars, dtype=np.float32),
@@ -427,7 +491,7 @@ class ExitState:
     params: SwarmParams
 
 
-def build_exit(source: VolumeIntroSource, params: SwarmParams) -> ExitState:
+def build_exit(source: SwarmSource, params: SwarmParams) -> ExitState:
     """按宿主给的目标体素（被去掉的体素）准备退场粒子。
 
     随机种子来自参数：同一份数据、同一组参数，每次退场完全一致。
@@ -463,7 +527,7 @@ def build_exit(source: VolumeIntroSource, params: SwarmParams) -> ExitState:
     )
 
 
-def exit_frame(state: ExitState, progress: float) -> VolumeIntroPoints:
+def exit_frame(state: ExitState, progress: float) -> SwarmPoints:
     """进度 `progress`（0~1）对应的一帧退场点集。
 
     进度 0 时粒子严格落在目标体素上（与被去掉的体素重合）；随后按各自的出发延迟
@@ -498,7 +562,7 @@ def exit_frame(state: ExitState, progress: float) -> VolumeIntroPoints:
     size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_distance)
     fade = _smoothstep01((float(p) - EXIT_FADE_START) / max(1.0 - EXIT_FADE_START, 1e-6))
     alpha = np.full(state.targets.shape[0], np.float32(1.0 - fade), dtype=np.float32)
-    return VolumeIntroPoints(
+    return SwarmPoints(
         positions=np.ascontiguousarray(positions, dtype=np.float32),
         landing=np.zeros(state.targets.shape[0], dtype=np.float32),
         scalars=np.ascontiguousarray(scalars, dtype=np.float32),
@@ -509,7 +573,7 @@ def exit_frame(state: ExitState, progress: float) -> VolumeIntroPoints:
     )
 
 
-def _flow_axis(source: VolumeIntroSource) -> np.ndarray:
+def _flow_axis(source: SwarmSource) -> np.ndarray:
     """宿主给出的单位流向；缺失或退化时回退到 +X。"""
     fallback = np.asarray(DEFAULT_FLOW_DIRECTION, dtype=np.float64)
     raw = getattr(source, "flow_direction", None)
@@ -527,7 +591,7 @@ def _flow_axis(source: VolumeIntroSource) -> np.ndarray:
     return vector / norm
 
 
-def _flow_distance(source: VolumeIntroSource) -> float:
+def _flow_distance(source: SwarmSource) -> float:
     """宿主估算的逃逸距离；缺失或非正时按数据体半对角线兜底。"""
     try:
         half = float(source.half_diagonal)
@@ -544,7 +608,7 @@ def _flow_distance(source: VolumeIntroSource) -> float:
     return float(value)
 
 
-def _flow_phase(source: VolumeIntroSource) -> Tuple[float, float]:
+def _flow_phase(source: SwarmSource) -> Tuple[float, float]:
     """本侧在全局迁移时间轴里的起止窗口；非法声明回退到整段时间轴。"""
     raw = getattr(source, "flow_phase", (0.0, 1.0))
     try:
@@ -595,7 +659,7 @@ class MigrateOutState:
     params: SwarmParams
 
 
-def build_migrate_out(source: VolumeIntroSource, params: SwarmParams) -> MigrateOutState:
+def build_migrate_out(source: SwarmSource, params: SwarmParams) -> MigrateOutState:
     """准备定向流出的粒子常量。
 
     出发顺序沿 ``source.flow_direction`` 排序：投影越大（越靠近目标视图边界）的体素
@@ -648,7 +712,7 @@ def build_migrate_out(source: VolumeIntroSource, params: SwarmParams) -> Migrate
     )
 
 
-def migrate_out_frame(state: MigrateOutState, progress: float) -> VolumeIntroPoints:
+def migrate_out_frame(state: MigrateOutState, progress: float) -> SwarmPoints:
     """全局进度 ``progress``（0~1）对应的一帧流出点集。
 
     进度 0 时粒子严格落在被掏空的体素上；随着各自延迟结束，粒子沿
@@ -696,7 +760,7 @@ def migrate_out_frame(state: MigrateOutState, progress: float) -> VolumeIntroPoi
     )
     fade = fade_t * fade_t * (np.float32(3.0) - np.float32(2.0) * fade_t)
     alpha = np.ascontiguousarray(np.float32(1.0) - fade, dtype=np.float32)
-    return VolumeIntroPoints(
+    return SwarmPoints(
         positions=np.ascontiguousarray(positions, dtype=np.float32),
         landing=np.zeros(state.targets.shape[0], dtype=np.float32),
         scalars=np.ascontiguousarray(scalars, dtype=np.float32),
@@ -728,7 +792,7 @@ class MigrateInState:
     params: SwarmParams
 
 
-def build_migrate_in(source: VolumeIntroSource, params: SwarmParams) -> MigrateInState:
+def build_migrate_in(source: SwarmSource, params: SwarmParams) -> MigrateInState:
     """准备定向涌入的粒子常量。
 
     起点在 ``targets - flow_direction * flow_distance`` 附近、带轻微横向流束散度；
@@ -793,7 +857,7 @@ def build_migrate_in(source: VolumeIntroSource, params: SwarmParams) -> MigrateI
     )
 
 
-def migrate_in_frame(state: MigrateInState, progress: float) -> VolumeIntroPoints:
+def migrate_in_frame(state: MigrateInState, progress: float) -> SwarmPoints:
     """全局进度 ``progress``（0~1）对应的一帧涌入点集。
 
     粒子从目标体素反方向 ``flow_distance`` 处涌入，沿流向靠近；距离按磁力曲线
@@ -837,7 +901,7 @@ def migrate_in_frame(state: MigrateInState, progress: float) -> VolumeIntroPoint
     scalars = np.clip(state.weights + np.float32(FLIGHT_GLOW) * remaining, 0.0, 1.0)
     mean_remaining = float(np.mean(remaining)) if remaining.size else 0.0
     size = float(params.size) * (1.0 + FLIGHT_GROWTH * mean_remaining)
-    return VolumeIntroPoints(
+    return SwarmPoints(
         positions=np.ascontiguousarray(positions, dtype=np.float32),
         landing=state.landing,
         scalars=np.ascontiguousarray(scalars, dtype=np.float32),

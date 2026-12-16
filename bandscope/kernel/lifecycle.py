@@ -815,6 +815,44 @@ def _validate_state_snapshot(value: Any) -> Tuple[Optional[Dict[str, Any]], str]
 # --------------------------------------------------------------------------- 内核运行时
 
 
+class _SealedTrialHost:
+    """宿主注入给插件的试用门面：只暴露五个试用操作，**不暴露** ``TrialManager`` 本体。
+
+    ``TrialManager`` 公开保存 ``self.kernel``，直接注入等于把活的 ``KernelRuntime`` 交给插件，
+    插件可绕过契约白名单与 ``not_authorized`` 边界（Merge Gate 4 首轮审查 B2）。
+    门面只转发 ``status`` / ``load`` / ``reload`` / ``restore_previous`` / ``end``；
+    进程内 Python 防不住蓄意内省（§8 第 29 条），但公开面必须封口。
+    """
+
+    __slots__ = ("_load", "_reload", "_restore_previous", "_end", "_status")
+
+    def __init__(self, manager: Any) -> None:
+        self._load = manager.load
+        self._reload = manager.reload
+        self._restore_previous = manager.restore_previous
+        self._end = manager.end
+        self._status = manager.status
+
+    def load(self, project_dir: Any, *, confirmed_content_sha256: str, plugin_id: str) -> Any:
+        return self._load(
+            project_dir,
+            confirmed_content_sha256=confirmed_content_sha256,
+            plugin_id=plugin_id,
+        )
+
+    def reload(self, plugin_id: str, *, confirmed_content_sha256: str) -> Any:
+        return self._reload(plugin_id, confirmed_content_sha256=confirmed_content_sha256)
+
+    def restore_previous(self, plugin_id: str) -> Any:
+        return self._restore_previous(plugin_id)
+
+    def end(self, plugin_id: str) -> Any:
+        return self._end(plugin_id)
+
+    def status(self, plugin_id: Optional[str] = None) -> Any:
+        return self._status() if plugin_id is None else self._status(plugin_id)
+
+
 @dataclass(frozen=True)
 class _PluginSource:
     manifest: PluginManifestV2
@@ -1447,8 +1485,43 @@ class KernelRuntime:
         instance.mark_active()
         with self._lock:
             self._active_by_id[pid] = instance
+        self._inject_host_hooks(instance)
         self._publish_plugin_activated(instance)
         return instance
+
+    def _trial_manager(self) -> Any:
+        """按需创建内核侧试用管理器（宿主对象，不经服务代理暴露给插件）。"""
+        manager = getattr(self, "_trial_manager_instance", None)
+        if manager is None:
+            from bandscope.kernel import trial as trial_module
+
+            manager = trial_module.TrialManager(self)
+            self._trial_manager_instance = manager
+        return manager
+
+    def _sealed_trial_host(self) -> Any:
+        """按需创建封口试用门面（每个运行时一个；不把 ``TrialManager`` 本体交给插件）。"""
+        host = getattr(self, "_sealed_trial_host_instance", None)
+        if host is None:
+            host = _SealedTrialHost(self._trial_manager())
+            self._sealed_trial_host_instance = host
+        return host
+
+    def _inject_host_hooks(self, instance: PluginInstance) -> None:
+        """把内核侧宿主对象注入声明了可选钩子的插件（宿主→插件方向，不扩大插件可调用面）。
+
+        插件经冻结服务代理拿不到活的 ``KernelRuntime``；需要受授权保护的热加载能力时，
+        由内核在激活后注入**封口试用门面**（只暴露五个试用操作，不含 ``.kernel``；
+        插件侧仍必须走统一三档授权裁决）。
+        """
+        plugin = getattr(instance, "plugin", None)
+        binder = getattr(plugin, "bind_trial_manager", None)
+        if not callable(binder):
+            return
+        try:
+            binder(self._sealed_trial_host())
+        except Exception:  # noqa: BLE001 - 宿主钩子失败不得影响激活
+            _LOGGER.exception("注入试用门面失败（plugin_id=%s）", instance.plugin_id)
 
     def activate_manifest(
         self,

@@ -8,13 +8,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from scipy.spatial import cKDTree
 
-from bandscope.extensions.api import (
+from tests.plugins.voxel_swarm_intro._voxel_test_support import (
+    FakeCanvas,
     TRANSITION_KIND_MIGRATE_IN,
     TRANSITION_KIND_MIGRATE_OUT,
-    VolumeIntroSource,
+    SwarmSource as VolumeIntroSource,
+    event_payload,
+    make_runtime,
     validate_volume_intro_points,
 )
-from plugins.voxel_swarm_intro.entry import VoxelSwarmIntroPlugin
 from plugins.voxel_swarm_intro.swarm import (
     DEFAULT_EXIT_DURATION,
     DEFAULT_POINTS,
@@ -233,112 +235,126 @@ class MigrateInTests(unittest.TestCase):
         )
 
 
-class FakeHost:
-    def __init__(self):
-        self.notes = []
+class MigrationEventTests(unittest.TestCase):
+    TARGETS = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float32,
+    )
+    WEIGHTS = np.array([0.1, 0.4, 0.7, 1.0], dtype=np.float32)
 
-    def notify(self, message, *, level="info"):
-        self.notes.append((str(message), str(level)))
+    def payload(self, view_id, token, kind, **extra):
+        body = event_payload(view_id, token, targets=self.TARGETS, weights=self.WEIGHTS, kind=kind)
+        body.update(extra)
+        return body
 
-
-class MigrationHookTests(unittest.TestCase):
-    def setUp(self):
-        self.plugin = VoxelSwarmIntroPlugin()
-
-    def test_declarations_follow_the_switches(self):
-        self.assertEqual(self.plugin.volume_migration_point_count(), DEFAULT_POINTS)
-        self.assertAlmostEqual(
-            self.plugin.volume_migration_duration(), DEFAULT_EXIT_DURATION
-        )
-        # 迁移属于过渡类效果：由「裁剪 / 裁空退场」开关控制。
-        self.plugin.restore_settings({"exit_enabled": False})
-        self.assertEqual(self.plugin.volume_migration_point_count(), 0)
-        # 入场主开关只管加载后的入场，不参与迁移。
-        self.plugin.restore_settings({"enabled": False})
-        self.assertEqual(self.plugin.volume_migration_point_count(), DEFAULT_POINTS)
+    def test_switches_control_migration_events(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        self.assertEqual(runtime.params.points, DEFAULT_POINTS)
+        self.assertAlmostEqual(runtime.params.exit_duration, DEFAULT_EXIT_DURATION)
+        runtime.update_params({"exit_enabled": False})
+        runtime.handle_migration(self.payload("view-1", "mig-off", TRANSITION_KIND_MIGRATE_OUT))
+        self.assertEqual(runtime.active_runs, ())
+        runtime.update_params({"exit_enabled": True, "enabled": False})
+        runtime.handle_migration(self.payload("view-1", "mig-on", TRANSITION_KIND_MIGRATE_OUT))
+        self.assertEqual(len(runtime.active_runs), 1)
+        self.assertEqual(runtime.active_runs[0].kind, TRANSITION_KIND_MIGRATE_OUT)
 
     def test_out_and_in_states_coexist_and_finish_independently(self):
-        out_source = make_source(
-            token="view-v1", kind=TRANSITION_KIND_MIGRATE_OUT, phase=(0.0, 0.55)
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_migration(
+            self.payload("view-1", "view-v1", TRANSITION_KIND_MIGRATE_OUT, flow_phase=[0.0, 0.55])
         )
-        in_source = make_source(
-            token="view-v2", kind=TRANSITION_KIND_MIGRATE_IN, phase=(0.12, 0.92)
+        runtime.handle_migration(
+            self.payload("view-2", "view-v2", TRANSITION_KIND_MIGRATE_IN, flow_phase=[0.12, 0.92])
         )
-        self.plugin.on_volume_migration_started(out_source)
-        self.plugin.on_volume_migration_started(in_source)
-        out_frame = self.plugin.volume_migration_frame(out_source, 0.2)
-        in_frame = self.plugin.volume_migration_frame(in_source, 0.2)
-        self.assertIsNotNone(out_frame)
-        self.assertIsNotNone(in_frame)
-        self.assertTrue(np.all(out_frame.landing == 0.0))
-        self.assertGreater(float(in_frame.landing.min()), 0.0)
-        # 结束流入端不影响流出端。
-        self.plugin.on_volume_migration_finished(in_source, completed=True)
-        self.assertIsNone(self.plugin.volume_migration_frame(in_source, 0.2))
-        self.assertIsNotNone(self.plugin.volume_migration_frame(out_source, 0.2))
+        self.assertEqual(len(runtime.active_runs), 2)
+        out_run = next(run for run in runtime.active_runs if run.kind == TRANSITION_KIND_MIGRATE_OUT)
+        in_run = next(run for run in runtime.active_runs if run.kind == TRANSITION_KIND_MIGRATE_IN)
+        out_cloud = runtime._frame_cloud(out_run, 0.2)
+        in_cloud = runtime._frame_cloud(in_run, 0.2)
+        self.assertIsNotNone(out_cloud)
+        self.assertIsNotNone(in_cloud)
+        self.assertIsNone(out_cloud.landing)
+        self.assertIsNotNone(in_cloud.landing)
+        self.assertEqual(np.asarray(in_cloud.landing).shape, (4, 3))
+        runtime.step_animations(0.2)
+        self.assertEqual(len(runtime.active_runs), 2)
+        runtime._finish_run(in_run, completed=True)
+        self.assertEqual([run.kind for run in runtime.active_runs], [TRANSITION_KIND_MIGRATE_OUT])
+        runtime.step_animations(float(runtime.params.exit_duration) + 0.1)
+        self.assertEqual(runtime.active_runs, ())
 
     def test_the_same_token_in_both_directions_does_not_overwrite(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
         token = "shared-token"
-        out_source = make_source(
-            token=token, kind=TRANSITION_KIND_MIGRATE_OUT, phase=(0.0, 0.55)
+        runtime.handle_migration(
+            self.payload("view-1", token, TRANSITION_KIND_MIGRATE_OUT, flow_phase=[0.0, 0.55])
         )
-        in_source = make_source(
-            token=token, kind=TRANSITION_KIND_MIGRATE_IN, phase=(0.12, 0.92)
+        runtime.handle_migration(
+            self.payload("view-2", token, TRANSITION_KIND_MIGRATE_IN, flow_phase=[0.12, 0.92])
         )
-        self.plugin.on_volume_migration_started(out_source)
-        self.plugin.on_volume_migration_started(in_source)
-        out_frame = self.plugin.volume_migration_frame(out_source, 0.2)
-        in_frame = self.plugin.volume_migration_frame(in_source, 0.2)
-        self.assertIsNotNone(out_frame)
-        self.assertIsNotNone(in_frame)
-        self.assertTrue(np.all(out_frame.landing == 0.0))
-        self.assertGreater(float(in_frame.landing.min()), 0.0)
+        self.assertEqual(len(runtime.active_runs), 2)
+        layer_ids = sorted(run.layer_id for run in runtime.active_runs)
+        self.assertEqual(len(set(layer_ids)), 2)
+        self.assertEqual(
+            sorted(run.kind for run in runtime.active_runs),
+            sorted([TRANSITION_KIND_MIGRATE_OUT, TRANSITION_KIND_MIGRATE_IN]),
+        )
 
-    def test_a_frame_for_an_unprepared_token_or_direction_is_refused(self):
-        source = make_source(token="prepared", kind=TRANSITION_KIND_MIGRATE_OUT)
-        self.plugin.on_volume_migration_started(source)
-        other = make_source(token="other", kind=TRANSITION_KIND_MIGRATE_OUT)
-        self.assertIsNone(self.plugin.volume_migration_frame(other, 0.3))
-        flipped = make_source(token="prepared", kind=TRANSITION_KIND_MIGRATE_IN)
-        self.assertIsNone(self.plugin.volume_migration_frame(flipped, 0.3))
+    def test_bad_payload_or_unknown_kind_is_refused_with_warning(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_migration({"view_id": "view-1", "kind": TRANSITION_KIND_MIGRATE_OUT})
+        self.assertEqual(runtime.active_runs, ())
+        self.assertTrue(runtime.last_warning)
+        runtime.last_warning = ""
+        runtime.handle_migration(
+            self.payload("view-1", "x", "unknown-kind")
+        )
+        self.assertEqual(runtime.active_runs, ())
+        mismatched = event_payload("view-1", "y", targets=self.TARGETS, weights=[1.0, 2.0])
+        mismatched["kind"] = TRANSITION_KIND_MIGRATE_OUT
+        runtime.handle_migration(mismatched)
+        self.assertEqual(runtime.active_runs, ())
+        self.assertTrue(runtime.last_warning)
 
-    def test_migration_state_leaves_the_single_slots_alone(self):
-        source = make_source(kind=TRANSITION_KIND_MIGRATE_OUT)
-        intro = make_source(token="intro-token", kind="intro")
-        self.plugin.on_volume_intro_started(intro)
-        self.plugin.on_volume_migration_started(source)
-        self.assertIsNone(self.plugin._exit)
-        self.assertIsNone(self.plugin._enter)
-        self.assertIsNotNone(self.plugin.volume_intro_frame(intro, 0.5))
-        self.assertIsNotNone(self.plugin.volume_migration_frame(source, 0.2))
-        self.assertIsNotNone(self.plugin._swarm)
+    def test_migration_state_leaves_the_intro_run_alone(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_loaded(self.payload("view-1", "intro-token", "intro"))
+        runtime.handle_migration(
+            self.payload("view-2", "mig-token", TRANSITION_KIND_MIGRATE_OUT)
+        )
+        self.assertEqual(
+            sorted(run.kind for run in runtime.active_runs), ["intro", TRANSITION_KIND_MIGRATE_OUT]
+        )
+        runtime.step_animations(0.2)
+        self.assertEqual(len(runtime.active_runs), 2)
 
-    def test_parameter_change_and_new_data_drop_both_sides(self):
-        out_source = make_source(token="v1", kind=TRANSITION_KIND_MIGRATE_OUT)
-        in_source = make_source(token="v2", kind=TRANSITION_KIND_MIGRATE_IN)
-        self.plugin.on_volume_migration_started(out_source)
-        self.plugin.on_volume_migration_started(in_source)
-        self.plugin.restore_settings({"points": 20000})
-        self.assertIsNone(self.plugin.volume_migration_frame(out_source, 0.2))
-        self.assertIsNone(self.plugin.volume_migration_frame(in_source, 0.2))
-        self.plugin.on_volume_migration_started(out_source)
-        self.plugin.reset_for_new_data()
-        self.assertIsNone(self.plugin.volume_migration_frame(out_source, 0.2))
-
-    def test_release_drops_migration_states(self):
-        source = make_source(kind=TRANSITION_KIND_MIGRATE_OUT)
-        self.plugin.on_volume_migration_started(source)
-        self.plugin.release()
-        self.assertEqual(self.plugin._migrations, {})
-        self.assertIsNone(self.plugin.volume_migration_frame(source, 0.2))
+    def test_parameter_change_and_clear_drop_both_sides(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_migration(self.payload("view-1", "v1", TRANSITION_KIND_MIGRATE_OUT))
+        runtime.handle_migration(self.payload("view-2", "v2", TRANSITION_KIND_MIGRATE_IN))
+        self.assertEqual(len(runtime.active_runs), 2)
+        runtime.update_params({"points": 20000})
+        self.assertEqual(runtime.active_runs, ())
+        runtime.handle_migration(self.payload("view-1", "v1", TRANSITION_KIND_MIGRATE_OUT))
+        runtime.handle_migration(self.payload("view-2", "v2", TRANSITION_KIND_MIGRATE_IN))
+        self.assertEqual(runtime.clear_runs(), 2)
+        self.assertEqual(runtime.active_runs, ())
 
     def test_failed_preparation_warns_and_takes_no_part(self):
-        host = FakeHost()
-        self.plugin.create_panel(host)
-        source = make_source(count=0)
-        self.plugin.on_volume_migration_started(source)
-        self.assertIsNone(self.plugin.volume_migration_frame(source, 0.2))
-        self.assertTrue(any(level == "warning" for _text, level in host.notes))
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_migration(
+            event_payload("view-1", "empty", targets=np.zeros((0, 3)), weights=np.zeros(0), kind=TRANSITION_KIND_MIGRATE_OUT)
+        )
+        self.assertEqual(runtime.active_runs, ())
+        self.assertTrue(runtime.last_warning)
 
 
 if __name__ == "__main__":

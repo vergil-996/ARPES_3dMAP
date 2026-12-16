@@ -25,7 +25,7 @@ from bandscope.extensions.derived_host import (
 )
 from bandscope.extensions.plugin_host import PluginSession
 from bandscope.extensions.plugin_manager import PluginManager, install_package
-from scripts.release.build_plugin import build as build_package
+from tests.support.legacy_plugins import build_legacy_package as build_package
 from tests.support.pages import make_workspace, page_spec
 from tests.support.plugins import synthetic_source
 

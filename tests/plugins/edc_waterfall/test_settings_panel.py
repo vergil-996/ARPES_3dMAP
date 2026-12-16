@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""插件设置面板（Qt 离屏）：状态读写、模式联动与插件往返。"""
+"""插件设置面板（Qt 离屏）：状态读写、模式联动与回调。"""
 from __future__ import annotations
 
 import os
@@ -9,12 +9,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.app.qt_bootstrap import configure_qt_plugin_path
 from plugins.edc_waterfall import edc
-from plugins.edc_waterfall.entry import EdcWaterfallPlugin
 from plugins.edc_waterfall.settings_panel import EdcSettingsPanel
-
-configure_qt_plugin_path()
 
 
 class SettingsPanelTests(unittest.TestCase):
@@ -33,18 +29,17 @@ class SettingsPanelTests(unittest.TestCase):
             panel.export_state(), {"k_step_mode": "manual", "k_step": 0.25}
         )
 
-    def test_panel_forwards_one_edit_to_the_plugin_state(self):
-        plugin = EdcWaterfallPlugin()
+    def test_panel_forwards_edits_to_the_callback_state(self):
         received = []
-        panel = EdcSettingsPanel(plugin.export_settings(), on_changed=received.append)
-        plugin._panel = panel
+        panel = EdcSettingsPanel(
+            {"k_step_mode": edc.MODE_AUTO, "k_step": 0.01}, on_changed=received.append
+        )
         panel.combo_mode.setCurrentIndex(panel.combo_mode.findData(edc.MODE_MANUAL))
         panel.box_step.setValue(0.4)
-
         self.assertTrue(received)
-        state = plugin.export_settings()
-        self.assertEqual(state["k_step_mode"], "manual")
-        self.assertAlmostEqual(float(state["k_step"]), 0.4)
+        self.assertEqual(received[-1]["k_step_mode"], "manual")
+        self.assertAlmostEqual(float(received[-1]["k_step"]), 0.4)
+        self.assertEqual(panel.export_state(), received[-1])
 
     def test_restore_clamps_and_tolerates_missing_fields(self):
         panel = EdcSettingsPanel()

@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Mapping, Optional
 
 from PyQt5.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from bandscope.extensions.ui import theme
+from bandscope.ui import theme
 
 from .edc import MAX_STEP, MIN_STEP, MODE_AUTO, MODE_CHOICES, MODE_MANUAL, step_mode_label
 
@@ -38,6 +38,7 @@ class EdcSettingsPanel(QWidget):
         row.setSpacing(8)
 
         self.combo_mode = QComboBox(self)
+        self.combo_mode.setObjectName("edc_waterfall_mode_combo")
         self.combo_mode.setFixedHeight(28)
         for mode in MODE_CHOICES:
             self.combo_mode.addItem(step_mode_label(mode), mode)
@@ -49,6 +50,7 @@ class EdcSettingsPanel(QWidget):
         row.addWidget(self.combo_mode, 1)
 
         self.box_step = QDoubleSpinBox(self)
+        self.box_step.setObjectName("edc_waterfall_step_box")
         self.box_step.setFixedHeight(28)
         self.box_step.setDecimals(4)
         self.box_step.setRange(float(MIN_STEP), float(MAX_STEP))

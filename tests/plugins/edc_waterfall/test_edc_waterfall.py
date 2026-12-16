@@ -1,38 +1,39 @@
 # -*- coding: utf-8 -*-
-"""EDC 瀑布图插件的业务测试：采样、归一化、自动步长、标题与入口。
-
-全部使用合成数据，不依赖本机实验文件。宿主侧只出现公开协议类型
-（``DerivedInput2D`` 等），不触碰 Qt 与主窗口。
-"""
+"""EDC 瀑布图 2.0 插件：纯数值、采样、标题与设置/贡献。"""
 from __future__ import annotations
 
+import json
+import os
 import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 
-from bandscope.extensions.api import (
-    DerivedAxis,
-    DerivedInput2D,
-    DerivedSource2D,
-    SOURCE_FILE,
-    read_only_array,
-)
+from bandscope.contracts.services import EXT_AGENT_TOOLS, EXT_PAGE_TYPES, EXT_SETTINGS_PAGES, EXT_UI_SLOTS
 from plugins.edc_waterfall import edc
-from plugins.edc_waterfall.entry import (
-    ACTION_CREATE,
-    ACTION_LABEL,
-    EdcWaterfallPlugin,
-)
+from plugins.edc_waterfall.edc import AxisView, Input2D, Source2D
+from plugins.edc_waterfall.entry import EdcWaterfallPlugin
+from tests.support.plugin2_harness import HarnessKernel
 
 
-def axis(key, label, values, unit="", source=SOURCE_FILE):
-    return DerivedAxis(key=key, label=label, values=read_only_array(values), unit=unit, source=source)
+def read_only_array(values):
+    array = np.asarray(values, dtype=np.float64).reshape(-1)
+    view = array.view()
+    view.flags.writeable = False
+    return view
+
+
+def axis(key, label, values, unit="", source="file"):
+    return AxisView(key=key, label=label, values=read_only_array(values), unit=unit, source=source)
 
 
 def make_source(**overrides):
     payload = {
         "plugin_id": "edc_waterfall",
-        "action_id": ACTION_CREATE,
+        "action_id": "create",
         "source_page_id": "page-1",
         "source_page_kind": "axis_integral",
         "axis_index": 0,
@@ -49,7 +50,7 @@ def make_source(**overrides):
         "data_generation": 5,
     }
     payload.update(overrides)
-    return DerivedSource2D(**payload)
+    return Source2D(**payload)
 
 
 def make_input(*, k=None, data=None, e=None, params=None, source=None, k_full=None,
@@ -60,11 +61,11 @@ def make_input(*, k=None, data=None, e=None, params=None, source=None, k_full=No
         data if data is not None else np.tile(np.arange(e_values.size), (k_values.size, 1)),
         dtype=np.float64,
     )
-    return DerivedInput2D(
+    return Input2D(
         plugin_id="edc_waterfall",
         source=source or make_source(),
         params=dict(params or {}),
-        data=read_only_array(payload),
+        data=payload,
         k_axis=axis("Y", "ky", k_values, unit="1/Å"),
         e_axis=axis("E", "E", e_values, unit="eV"),
         k_axis_full=axis("Y", "ky", k_full if k_full is not None else np.linspace(-0.4, 0.4, 5), unit="1/Å"),
@@ -78,7 +79,6 @@ def make_input(*, k=None, data=None, e=None, params=None, source=None, k_full=No
 
 class AutoStepTests(unittest.TestCase):
     def test_median_spacing_of_full_axis(self):
-        # 三个间距 0.1/0.2/0.3：中位 0.2。
         values = np.array([0.0, 0.1, 0.3, 0.6])
         self.assertAlmostEqual(edc.auto_step(values), 0.2)
 
@@ -111,13 +111,11 @@ class SamplingTests(unittest.TestCase):
         indices = edc.nearest_axis_indices(values, 0.25)
         physical = values[indices]
         np.testing.assert_allclose(physical, np.sort(physical))
-        self.assertEqual(int(indices[-1]), 0)  # 物理最大 k（0.6）排最后
+        self.assertEqual(int(indices[-1]), 0)
 
     def test_nearest_sampling_of_non_uniform_axis(self):
         values = np.array([0.0, 0.05, 0.3, 0.9, 0.95])
         indices = edc.nearest_axis_indices(values, 0.3)
-        # 落点 0.0/0.3/0.6/0.9(+端点)：0.6 最近的是 0.9 之上的 0.3？不，
-        # 0.9 与 0.95 都比 0.6 近于 … 用物理值核对映射即可。
         for index in indices:
             self.assertIn(int(index), (0, 2, 3, 4))
         self.assertEqual(int(indices[0]), 0)
@@ -137,18 +135,13 @@ class NormalizationTests(unittest.TestCase):
         )
         self.assertEqual(result.curves.shape[0], 3)
         np.testing.assert_allclose(result.curves[0], [0.25, 0.5, 1.0])
-        # 全零曲线输出全零，不是 NaN。
         np.testing.assert_array_equal(result.curves[1], [0.0, 0.0, 0.0])
-        # 逐曲线归一化除以曲线最大值（不是绝对值最大值）：全负曲线会整体反号，
-        # 这是迁移前 ``_safe_curve_normalize`` 的既有行为，原样保留。
         np.testing.assert_allclose(result.curves[2], [4.0, 2.0, 1.0])
         np.testing.assert_allclose(result.raw_curves, data)
 
     def test_single_point_axis_is_rejected(self):
         with self.assertRaises(ValueError) as ctx:
-            edc.compute_waterfall(
-                make_input(k=np.array([0.0]), data=np.ones((1, 4)))
-            )
+            edc.compute_waterfall(make_input(k=np.array([0.0]), data=np.ones((1, 4))))
         self.assertIn("采样点不足", str(ctx.exception))
 
 
@@ -193,7 +186,6 @@ class ResultShapeTests(unittest.TestCase):
         self.assertTrue(result.title.startswith("EDC瀑布图 [ky, X中心"))
         self.assertIn("步长 0.200", result.title)
         self.assertIn("ky -0.2~0.2", result.title)
-        # 裁剪后缀按完整能量轴坐标生成（crop_rect 的 y 上是 0~3）。
         self.assertIn("E -1~0.5", result.title)
         self.assertTrue(result.plot_title.startswith("EDC Waterfall [ky, X center"))
         self.assertIn("step 0.200", result.plot_title)
@@ -205,7 +197,7 @@ class ResultShapeTests(unittest.TestCase):
 
     def test_ylabel_falls_back_without_unit_metadata(self):
         payload = make_input()
-        payload = DerivedInput2D(
+        payload = Input2D(
             plugin_id=payload.plugin_id,
             source=payload.source,
             params=payload.params,
@@ -218,42 +210,72 @@ class ResultShapeTests(unittest.TestCase):
         )
         self.assertEqual(edc.energy_label(payload), "Energy")
 
+    def test_result_page_params_round_trip(self):
+        result = edc.compute_waterfall(
+            make_input(params={"k_step_mode": "manual", "k_step": 0.5})
+        )
+        params = edc.result_to_page_params(result, make_input(params={"k_step_mode": "manual", "k_step": 0.5}))
+        restored = edc.params_to_result(params)
+        np.testing.assert_allclose(restored.curves, result.curves)
+        np.testing.assert_allclose(restored.raw_curves, result.raw_curves)
+        np.testing.assert_allclose(restored.k, result.k)
+        np.testing.assert_array_equal(restored.sample_indices, result.sample_indices)
+        self.assertEqual(restored.title, result.title)
+        self.assertEqual(restored.offset_step, result.offset_step)
+
 
 class PluginEntryTests(unittest.TestCase):
-    def test_manifest_version(self):
-        import json
-        from pathlib import Path
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
 
+    def test_manifest_is_v2(self):
         manifest = json.loads(
             (Path(__file__).resolve().parents[3] / "plugins" / "edc_waterfall" / "plugin.json").read_text(
                 encoding="utf-8"
             )
         )
-        self.assertEqual(manifest["version"], "1.0.2")
+        self.assertEqual(manifest["manifest_version"], 2)
+        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertEqual(manifest["api_version"], "2.0")
+        self.assertEqual(manifest["requires_app"], ">=2.0.0,<3.0.0")
+        self.assertEqual(manifest["contributes"]["page_types"], ["edc_waterfall:waterfall"])
+        self.assertEqual(manifest["contributes"]["ui_slots"], ["edc_waterfall:create_action"])
+        self.assertEqual(manifest["contributes"]["settings_pages"], ["edc_waterfall:settings"])
+        self.assertEqual(manifest["contributes"]["agent_tools"], ["edc_waterfall:create"])
 
-    def test_action_registration_and_compute_delegation(self):
+    def test_harness_activation_contributions_and_settings_state(self):
+        kernel = HarnessKernel()
         plugin = EdcWaterfallPlugin()
-        actions = plugin.integration_actions()
-        self.assertEqual(len(actions), 1)
-        self.assertEqual(actions[0].action_id, ACTION_CREATE)
-        self.assertEqual(actions[0].label, ACTION_LABEL)
-        self.assertEqual(actions[0].key("edc_waterfall"), "edc_waterfall:create")
+        instance = kernel.activate(plugin, plugin_id="edc_waterfall", version="2.0.0")
+        try:
+            kinds = [getattr(item, "page_kind", None) for item in kernel.contributions(EXT_PAGE_TYPES)]
+            self.assertIn("edc_waterfall:waterfall", kinds)
+            slots = [getattr(item, "item_id", "") for item in kernel.contributions(EXT_UI_SLOTS)]
+            self.assertIn("edc_waterfall:create_action", slots)
+            settings_pages = [getattr(item, "page_id", "") for item in kernel.contributions(EXT_SETTINGS_PAGES)]
+            self.assertIn("edc_waterfall:settings", settings_pages)
+            tools = [getattr(item, "tool_id", "") for item in kernel.contributions(EXT_AGENT_TOOLS)]
+            self.assertIn("edc_waterfall:create", tools)
 
-        result = plugin.compute_derived_result(
-            make_input(params={"k_step_mode": "manual", "k_step": 0.1})
-        )
-        self.assertEqual(result.k.size, result.curves.shape[0])
-
-    def test_settings_state_round_trip(self):
-        plugin = EdcWaterfallPlugin()
-        self.assertEqual(plugin.export_settings()["k_step_mode"], edc.MODE_AUTO)
-        plugin.restore_settings({"k_step_mode": "manual", "k_step": 0.05})
-        state = plugin.export_settings()
-        self.assertEqual(state["k_step_mode"], "manual")
-        self.assertAlmostEqual(float(state["k_step"]), 0.05)
-        # 缺失与多余字段都容忍。
-        plugin.restore_settings({"extra": 1})
-        self.assertEqual(plugin.export_settings()["k_step_mode"], "manual")
+            self.assertEqual(plugin.export_state()["schema_version"], 1)
+            self.assertEqual(plugin.runtime.settings["k_step_mode"], edc.MODE_AUTO)
+            plugin.runtime.update_settings({"k_step_mode": "manual", "k_step": 0.05})
+            state = plugin.export_state()
+            self.assertEqual(state["settings"]["k_step_mode"], "manual")
+            self.assertAlmostEqual(float(state["settings"]["k_step"]), 0.05)
+            plugin.restore_state({"settings": {"k_step_mode": "manual", "k_step": 0.08, "extra": 1}})
+            self.assertEqual(plugin.runtime.settings["k_step_mode"], "manual")
+            self.assertAlmostEqual(float(plugin.runtime.settings["k_step"]), 0.08)
+            plugin.restore_state({"settings": {"extra": 1}})
+            self.assertEqual(plugin.runtime.settings["k_step_mode"], edc.MODE_AUTO)
+        finally:
+            instance.deactivate()
+        self.assertEqual(kernel.contributions(EXT_PAGE_TYPES), [])
+        self.assertEqual(kernel.contributions(EXT_UI_SLOTS), [])
+        self.assertEqual(kernel.contributions(EXT_SETTINGS_PAGES), [])
+        self.assertEqual(kernel.contributions(EXT_AGENT_TOOLS), [])
+        self.assertFalse(instance.active)
 
 
 if __name__ == "__main__":

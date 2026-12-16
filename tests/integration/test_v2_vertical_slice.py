@@ -265,14 +265,20 @@ class Wave1VerticalSliceTests(_SliceCase):
         payload = last_json_line(result.stdout)
         self.assertTrue(payload["ok"], payload)
         self.assertFalse(payload["safe_mode"], payload)
-        # Wave 3 起 persistence / export 已落地并激活，只剩可选的 core.agent 待 Wave 4。
+        # Wave 4 起 agent 也已落地并激活：全部核心服务就绪，无挂起项。
         self.assertTrue(payload["healthy"], payload)
         self.assertTrue(WAVE1_PLUGINS.issubset(set(payload["activated"])), payload)
         self.assertTrue(
-            {"builtin.spectral_analysis", "builtin.calibration", "builtin.persistence", "builtin.export"}.issubset(set(payload["activated"])),
+            {
+                "builtin.spectral_analysis",
+                "builtin.calibration",
+                "builtin.persistence",
+                "builtin.export",
+                "builtin.agent",
+            }.issubset(set(payload["activated"])),
             payload,
         )
-        self.assertEqual(set(payload["pending_core"]), {"core.agent"}, payload)
+        self.assertEqual(set(payload["pending_core"]), set(), payload)
         self.assertEqual(payload["quarantined"], [])
         self.assertFalse((smoke_data / "kernel" / "boot_sentinel.json").exists())
         self.assertEqual(list(smoke_root.rglob("*.tmp")), [])
@@ -283,11 +289,17 @@ class Wave1VerticalSliceTests(_SliceCase):
         self.assertTrue(receipt.healthy, receipt.to_dict())
         self.assertTrue(WAVE1_PLUGINS.issubset(set(receipt.activated)), receipt.to_dict())
         self.assertTrue(
-            {"builtin.spectral_analysis", "builtin.calibration", "builtin.persistence", "builtin.export"}.issubset(set(receipt.activated)),
+            {
+                "builtin.spectral_analysis",
+                "builtin.calibration",
+                "builtin.persistence",
+                "builtin.export",
+                "builtin.agent",
+            }.issubset(set(receipt.activated)),
             receipt.to_dict(),
         )
         pending = set(receipt.pending_core)
-        self.assertEqual(pending, {"core.agent"})
+        self.assertEqual(pending, set())
 
         statuses = {item["service_id"]: item for item in runtime.core_service_status()}
         for service_id in WAVE1_CORE_SERVICES:
@@ -298,10 +310,9 @@ class Wave1VerticalSliceTests(_SliceCase):
                 impl = runtime.services.lookup(service_id)
                 self.assertIsNotNone(impl, service_id)
                 self.assertTrue(impl.health_check(), service_id)
-        for service_id in ("core.persistence", "core.export"):
+        for service_id in ("core.persistence", "core.export", "core.agent"):
             self.assertTrue(statuses[service_id]["active"], statuses[service_id])
             self.assertTrue(statuses[service_id]["healthy"], statuses[service_id])
-        self.assertFalse(statuses["core.agent"]["active"], statuses["core.agent"])
 
         self.assertIsNone(runtime.services.lookup("kernel.provider_policy"))
         status_service = runtime.services.lookup("kernel.provider_status")

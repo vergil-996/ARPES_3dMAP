@@ -35,6 +35,10 @@ from tests.support.plugins import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+#: 1.x 版平带插件源码夹具：仓库里的 ``plugins/`` 已在 Wave 4 重写为 2.0，
+#: 旧 1.x 宿主测试改打这份保留的 1.x 源（Wave 5 随旧宿主与本目录一并删除）。
+LEGACY_PLUGIN_ROOT = REPO_ROOT / "tests" / "extensions" / "_legacy_plugins"
+
 
 class ManagerTestCase(unittest.TestCase):
     def setUp(self):
@@ -329,10 +333,13 @@ class RealPackageTests(ManagerTestCase):
     """用仓库里的真实平带插件走一遍安装 → 加载。"""
 
     def build_real_package(self):
-        from scripts.release.build_plugin import build as build_package
+        from unittest import mock
+
+        from scripts.release import build_plugin
 
         output = self.root / "dist"
-        return build_package(PLUGIN_ID, output, APP_VERSION)
+        with mock.patch.object(build_plugin, "PLUGIN_SOURCE_ROOT", LEGACY_PLUGIN_ROOT):
+            return build_plugin.build(PLUGIN_ID, output, APP_VERSION)
 
     def test_real_package_installs_and_loads(self):
         archive = self.build_real_package()

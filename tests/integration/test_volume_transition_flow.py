@@ -31,7 +31,7 @@ from bandscope.extensions.volume_intro import (
     shifted_origin,
 )
 from plugins.voxel_swarm_intro.swarm import DEFAULT_EXIT_DURATION, DEFAULT_POINTS
-from scripts.release.build_plugin import build as build_package
+from tests.support.legacy_plugins import build_legacy_package as build_package
 from tests.support.plugins import INTRO_HOST_VERSION, install_synthetic
 from tests.support.volume_intro import (
     LEVELS,

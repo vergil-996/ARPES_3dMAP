@@ -30,6 +30,7 @@ from bandscope.builtin.canvas.surfaces import (
     ViewFrameHost,
     ensure_qt_application,
 )
+from bandscope.builtin.canvas.volume_events import VolumeEventPublisher
 from bandscope.contracts.canvas import (
     CanvasTool,
     EventAction,
@@ -115,6 +116,7 @@ class CanvasService:
         self._views: Dict[str, _AttachedView] = {}
         self._overlays = OverlayEngine(on_changed=self._on_overlays_changed)
         self._closed = False
+        self._volume_events = VolumeEventPublisher(self)
         self._theme_name = "light"
         self._suppressed_hooks: list = []
         try:
@@ -448,6 +450,7 @@ class CanvasService:
             return
         if isinstance(surface, BuiltinSurface3D):
             self._apply_volume_multiplier(attached)
+            self._volume_events.after_render(attached)
 
     # ---- 叠加层 -------------------------------------------------------
     def _on_overlays_changed(self, view_id: str) -> None:
@@ -774,6 +777,10 @@ class CanvasService:
         attached = self._views.pop(str(view_id), None)
         if attached is None:
             return
+        try:
+            self._volume_events.forget_view(attached.view_id)
+        except Exception:
+            self._logger.exception("视图卸载时清理体积事件状态失败（view_id=%s）", attached.view_id)
         cancel_reason = str(reason or "view_closed")
         try:
             attached.router.deactivate(cancel_reason)
@@ -966,6 +973,7 @@ class CanvasService:
             self.detach_view(view_id, reason="plugin_unloaded")
         self._overlays.clear_all()
         self._views.clear()
+        self._volume_events.shutdown()
         self._closed = True
 
 

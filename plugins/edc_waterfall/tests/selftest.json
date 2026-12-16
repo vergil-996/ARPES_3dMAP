@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "entry": "numeric_selftest.py",
+  "function": "run",
+  "timeout": 10,
+  "tests": [
+    {
+      "name": "manual_step_normalization",
+      "inputs": {
+        "k_axis": [
+          0,
+          0.5,
+          1
+        ],
+        "energy": [
+          -1,
+          0,
+          1,
+          2
+        ],
+        "data": [
+          [
+            1,
+            2,
+            4,
+            2
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            -1,
+            -0.5,
+            0
+          ]
+        ],
+        "integrated": [
+          0,
+          0.5,
+          1,
+          1.5,
+          2
+        ]
+      },
+      "params": {
+        "k_step_mode": "manual",
+        "k_step": 0.5,
+        "axis_index": 0,
+        "integral_low": 1,
+        "integral_up": 3,
+        "integral_mid": 2
+      },
+      "expected": {
+        "k": [
+          0,
+          0.5,
+          1
+        ],
+        "curves": [
+          [
+            0.25,
+            0.5,
+            1,
+            0.5
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            1,
+            -0.5,
+            -0.25,
+            0
+          ]
+        ],
+        "raw_curves": [
+          [
+            1,
+            2,
+            4,
+            2
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            -1,
+            -0.5,
+            0
+          ]
+        ],
+        "sample_indices": [
+          0,
+          1,
+          2
+        ]
+      },
+      "rtol": 0.000001,
+      "atol": 1e-9
+    }
+  ]
+}

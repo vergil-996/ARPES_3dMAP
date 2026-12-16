@@ -51,6 +51,84 @@ MAX_MULTIPLIER = 1.0 + MAX_GAIN
 _FWHM_FACTOR = 4.0 * math.log(2.0)
 
 
+@dataclass(frozen=True)
+class EnergyAxisView:
+    """2.0 契约下的能量轴只读视图（适配面板与预设提示的旧接口）。
+
+    ``AxisSpec`` / 体渲染显示钩子只提供 ``values``/``unit``/``label``；这里补出
+    旧面板需要的 ``display_unit``、``roi_range``、``sample_spacing()``，不引入
+    任何宿主或旧扩展协议依赖。
+    """
+
+    values: np.ndarray
+    unit: str = ""
+    label: str = "E"
+    source: str = "file"
+    roi_range: Tuple[float, float] = (0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        array = np.asarray(self.values, dtype=np.float64).reshape(-1)
+        readonly = array.view()
+        readonly.flags.writeable = False
+        object.__setattr__(self, "values", readonly)
+        low, high = self.roi_range
+        if not (math.isfinite(float(low)) and math.isfinite(float(high))) or float(low) == float(high) == 0.0:
+            if array.size:
+                object.__setattr__(self, "roi_range", (float(np.min(array)), float(np.max(array))))
+            else:
+                object.__setattr__(self, "roi_range", (0.0, 0.0))
+
+    @classmethod
+    def from_values(
+        cls,
+        values,
+        *,
+        unit: str = "",
+        label: str = "E",
+        source: Optional[str] = None,
+        roi_range: Optional[Tuple[float, float]] = None,
+        value_range: Optional[Tuple[float, float]] = None,
+    ) -> "EnergyAxisView":
+        array = np.asarray(values, dtype=np.float64).reshape(-1)
+        resolved_source = str(source) if source else ("file" if str(unit or "").strip() else "index")
+        if roi_range is None:
+            if value_range is not None:
+                roi_range = (float(value_range[0]), float(value_range[1]))
+            elif array.size:
+                roi_range = (float(np.min(array)), float(np.max(array)))
+            else:
+                roi_range = (0.0, 0.0)
+        return cls(
+            values=array,
+            unit=str(unit or ""),
+            label=str(label or "E"),
+            source=resolved_source,
+            roi_range=(float(roi_range[0]), float(roi_range[1])),
+        )
+
+    @property
+    def has_coordinates(self) -> bool:
+        return self.source == "file"
+
+    @property
+    def display_unit(self) -> str:
+        if self.source == "index":
+            return "index"
+        return str(self.unit or "").strip() or "坐标值"
+
+    @property
+    def axis_label(self) -> str:
+        return f"{self.label} ({self.display_unit})"
+
+    def sample_spacing(self) -> float:
+        values = np.asarray(self.values, dtype=np.float64).reshape(-1)
+        if values.size < 2:
+            return 0.0
+        diffs = np.abs(np.diff(values))
+        diffs = diffs[np.isfinite(diffs) & (diffs > 1e-12)]
+        return float(np.median(diffs)) if diffs.size else 0.0
+
+
 def gaussian(values, center: float, fwhm: float):
     """FWHM 参数化的单位高斯；中心处为 1，``center ± fwhm/2`` 处为 0.5。
 

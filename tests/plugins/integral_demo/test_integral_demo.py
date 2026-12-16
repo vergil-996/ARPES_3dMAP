@@ -1,74 +1,109 @@
 # -*- coding: utf-8 -*-
-"""「二维积分演示」插件：纯数值部分与面板行为。
-
-数值部分与 NumPy 参考计算逐项比较；面板用一个替身宿主驱动，不依赖主窗口。
-"""
+"""「二维积分演示」2.0：纯数值、卡片、异步任务、取消与代次守卫。"""
 from __future__ import annotations
 
+import json
 import os
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.extensions.api import (
-    AnalysisCancelled,
-    AnalysisCurve1D,
-    AnalysisInput2D,
-    AnalysisUnavailable,
-    CancelToken,
-    read_only_array,
-)
+from bandscope.contracts.compute import TaskState
+from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
+from bandscope.contracts.errors import TaskCancelledError
+from bandscope.contracts.services import EXT_AGENT_TOOLS, EXT_UI_SLOTS
+from bandscope.contracts.services import WorkspaceReceipt
+from plugins.integral_demo import analysis as demo_analysis
 from plugins.integral_demo.analysis import (
     AXIS_X,
     AXIS_Y,
+    CHUNK,
+    build_generic_curve_params,
     integrate_along,
     run_integral,
 )
-from plugins.integral_demo.entry import IntegralDemoPlugin
-from plugins.integral_demo.panel import IntegralDemoPanel
+from plugins.integral_demo.entry import IntegralDemoPlugin, IntegralDemoRuntime
+from plugins.integral_demo.panel import IntegralDemoCard
+from tests.support.plugin2_harness import HarnessKernel
 
 
-def make_snapshot(data=None, *, x=None, y=None) -> AnalysisInput2D:
-    data = np.asarray(data if data is not None else [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
-    x = np.asarray(x if x is not None else np.arange(data.shape[0]) * 0.5, dtype=float)
-    y = np.asarray(y if y is not None else np.arange(data.shape[1]) * 2.0, dtype=float)
-    return AnalysisInput2D(
-        plugin_id="integral_demo",
+class _Token:
+    def __init__(self, cancel_after=None):
+        self.cancelled = False
+        self.checks = 0
+        self.cancel_after = cancel_after
+
+    def cancel(self):
+        self.cancelled = True
+
+    def raise_if_cancelled(self):
+        self.checks += 1
+        if self.cancel_after is not None and self.checks >= int(self.cancel_after):
+            self.cancelled = True
+        if self.cancelled:
+            raise TaskCancelledError("cancelled")
+
+
+def make_snapshot(data=None, *, x=None, y=None, generation=7):
+    data = np.asarray(data if data is not None else [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float64)
+    ny, nx = data.shape
+    x = np.asarray(x if x is not None else np.arange(nx, dtype=float) * 0.5, dtype=float)
+    y = np.asarray(y if y is not None else np.arange(ny, dtype=float) * 2.0, dtype=float)
+    x_axis = AxisSpec("X", "kx", "1/Å", x, True, True)
+    y_axis = AxisSpec("Y", "E", "eV", y, True, True)
+    return DataSnapshot(
+        scope=DataScope.DISPLAYED_CURRENT,
+        kind=DataKind.MAP_2D,
+        source_id="source-1",
+        array=data,
+        axes=(x_axis, y_axis),
+        data_generation=int(generation),
         page_id="page-1",
-        page_title="kx-E 积分结果",
-        snapshot_id="snap-1",
-        data_generation=7,
-        data=read_only_array(data),
-        x=read_only_array(x),
-        y=read_only_array(y),
-        x_label="kx",
-        x_unit="1/Å",
-        y_label="E",
-        y_unit="eV",
-        title="kx-E 积分结果",
+        view_id="view-1",
     )
 
 
+def make_inputs(data=None, *, x=None, y=None, generation=7):
+    snapshot = make_snapshot(data, x=x, y=y, generation=generation)
+    x_axis, y_axis = snapshot.axes
+    return {
+        "data": snapshot.array,
+        "x_values": x_axis.values,
+        "y_values": y_axis.values,
+        "x_label": x_axis.label,
+        "x_unit": x_axis.unit,
+        "y_label": y_axis.label,
+        "y_unit": y_axis.unit,
+        "x_axis_key": "X",
+        "y_axis_key": "Y",
+        "source_title": "kx-E 积分结果",
+        "page_id": "page-1",
+        "data_generation": int(generation),
+    }, snapshot
+
+
 class IntegrateTests(unittest.TestCase):
-    def test_integrate_along_x_matches_numpy(self):
+    def test_integrate_along_x_sums_over_columns(self):
         data = np.arange(12.0).reshape(3, 4) ** 2
         result = integrate_along(data, AXIS_X)
-        np.testing.assert_array_equal(result, data.sum(axis=0))
-
-    def test_integrate_along_y_matches_numpy(self):
-        data = np.arange(12.0).reshape(3, 4) ** 2
-        result = integrate_along(data, AXIS_Y)
         np.testing.assert_array_equal(result, data.sum(axis=1))
 
-    def test_result_is_bitwise_identical(self):
+    def test_integrate_along_y_sums_over_rows(self):
+        data = np.arange(12.0).reshape(3, 4) ** 2
+        result = integrate_along(data, AXIS_Y)
+        np.testing.assert_array_equal(result, data.sum(axis=0))
+
+    def test_result_is_bitwise_identical_to_numpy(self):
         rng = np.random.default_rng(20261006)
         data = rng.random((17, 23))
         for axis in (AXIS_X, AXIS_Y):
             with self.subTest(axis=axis):
-                reference = data.sum(axis=0 if axis == AXIS_X else 1)
+                reference = data.sum(axis=1 if axis == AXIS_X else 0)
                 self.assertTrue(
                     np.array_equal(integrate_along(data, axis), reference),
                     "分块求和必须与 NumPy 参考逐位一致",
@@ -83,123 +118,340 @@ class IntegrateTests(unittest.TestCase):
             integrate_along(np.zeros(3), AXIS_X)
 
     def test_cancel_is_checked_between_chunks(self):
-        token = CancelToken()
+        token = _Token()
         token.cancel()
-        with self.assertRaises(AnalysisCancelled):
+        with self.assertRaises(TaskCancelledError):
             integrate_along(np.zeros((4, 4)), AXIS_X, cancel=token, chunk=1)
+        self.assertGreaterEqual(token.checks, 1)
+        token = _Token(cancel_after=2)
+        with self.assertRaises(TaskCancelledError):
+            integrate_along(np.zeros((4, 4)), AXIS_X, cancel=token, chunk=1)
+        self.assertGreaterEqual(token.checks, 2)
 
     def test_small_input_uses_a_single_chunk(self):
-        # 分块大小远大于常见二维结果：结果与直接 sum 完全相同，不引入额外舍入。
         data = np.arange(600.0).reshape(20, 30) / 7.0
-        self.assertTrue(np.array_equal(integrate_along(data, AXIS_X), data.sum(axis=0)))
+        self.assertTrue(np.array_equal(integrate_along(data, AXIS_X), data.sum(axis=1)))
+        self.assertTrue(np.array_equal(integrate_along(data, AXIS_Y), data.sum(axis=0)))
 
 
 class RunIntegralTests(unittest.TestCase):
     def test_curve_uses_the_other_axis_and_keeps_units(self):
-        snapshot = make_snapshot()
-        curve = run_integral(snapshot, {"axis": AXIS_X}, CancelToken())
-        self.assertIsInstance(curve, AnalysisCurve1D)
-        np.testing.assert_array_equal(curve.x, snapshot.y)
-        np.testing.assert_array_equal(curve.y, snapshot.data.sum(axis=0))
-        self.assertEqual(curve.x_label, "E")
-        self.assertEqual(curve.x_unit, "eV")
-        self.assertEqual(curve.y_label, "Intensity")
-        self.assertIn("沿 x 轴积分", curve.title)
-        self.assertEqual(curve.params["axis"], AXIS_X)
-        self.assertEqual(curve.params["source_page"], "page-1")
-        self.assertEqual(curve.params["source_shape"], list(snapshot.shape))
+        inputs, snapshot = make_inputs()
+        result = run_integral(inputs, {"axis": AXIS_X}, _Token())
+        np.testing.assert_array_equal(result["x_data"], snapshot.axes[1].values)
+        np.testing.assert_array_equal(result["y_data"], np.asarray(snapshot.array).sum(axis=1))
+        self.assertEqual(result["x_label"], "E")
+        self.assertEqual(result["x_unit"], "eV")
+        self.assertEqual(result["xlabel"], "E (eV)")
+        self.assertEqual(result["ylabel"], "Intensity (a.u.)")
+        self.assertIn("沿 x 轴积分", result["title"])
+        self.assertEqual(result["axis"], AXIS_X)
+        self.assertEqual(result["source_page"], "page-1")
+        self.assertEqual(result["source_shape"], [2, 3])
+        self.assertEqual(result["x_axis_key"], "Y")
 
     def test_integrate_along_y_returns_the_x_axis(self):
-        snapshot = make_snapshot()
-        curve = run_integral(snapshot, {"axis": AXIS_Y}, CancelToken())
-        np.testing.assert_array_equal(curve.x, snapshot.x)
-        self.assertEqual(curve.x_unit, "1/Å")
+        inputs, snapshot = make_inputs()
+        result = run_integral(inputs, {"axis": AXIS_Y}, _Token())
+        np.testing.assert_array_equal(result["x_data"], snapshot.axes[0].values)
+        self.assertEqual(result["x_unit"], "1/Å")
+        self.assertEqual(result["xlabel"], "kx (1/Å)")
+        self.assertEqual(result["x_axis_key"], "X")
 
     def test_source_intensity_is_untouched(self):
-        snapshot = make_snapshot()
-        before = snapshot.data.tobytes()
-        run_integral(snapshot, {"axis": AXIS_X}, CancelToken())
-        self.assertEqual(snapshot.data.tobytes(), before)
-        self.assertFalse(snapshot.data.flags.writeable)
+        inputs, snapshot = make_inputs()
+        before = snapshot.array.tobytes()
+        run_integral(inputs, {"axis": AXIS_X}, _Token())
+        self.assertEqual(snapshot.array.tobytes(), before)
+        self.assertFalse(snapshot.array.flags.writeable)
 
     def test_unknown_axis_raises(self):
+        inputs, _snapshot = make_inputs()
         with self.assertRaises(ValueError):
-            run_integral(make_snapshot(), {"axis": "q"}, CancelToken())
+            run_integral(inputs, {"axis": "q"}, _Token())
 
 
-class _StubHost:
-    """替身宿主：记录调用，按脚本返回快照或忙碌。"""
+class GenericCurveParamsTests(unittest.TestCase):
+    def test_build_params_matches_generic_curve_snapshot_shape(self):
+        inputs, _snapshot = make_inputs()
+        result = run_integral(inputs, {"axis": AXIS_X}, _Token())
+        params = build_generic_curve_params(result)
+        base = params["base_curve"]
+        self.assertEqual(base["curve_kind"], "plugin_curve")
+        self.assertEqual(len(base["x_data"]), len(base["y_data"]))
+        self.assertEqual(base["xlabel"], "E (eV)")
+        self.assertIn("沿 x 轴积分", base["title"])
+        self.assertEqual(params["plugin_analysis"]["axis"], AXIS_X)
+        self.assertEqual(params["plugin_analysis"]["source_page"], "page-1")
 
-    def __init__(self, snapshot=None, *, unavailable="", busy=False):
+
+class FakeSettingsStore:
+    def __init__(self):
+        self.values = {}
+
+    def get(self, key, default=None):
+        return self.values.get(key, default)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def delete(self, key):
+        self.values.pop(key, None)
+
+    def all(self):
+        return dict(self.values)
+
+    def clear(self):
+        self.values.clear()
+
+
+class FakeContext:
+    def __init__(self):
+        self.plugin_id = "integral_demo"
+        self.instance_token = "tok"
+        self._store = FakeSettingsStore()
+
+    def settings_store(self):
+        return self._store
+
+    def publish(self, topic, payload):
+        return None
+
+
+class FakePage:
+    def __init__(self, page_id="page-1", title="kx-E 积分结果"):
+        self.page_id = page_id
+        self.source_id = "source-1"
+        self.title = title
+        self.page_kind = "probe:map2d"
+        self.provenance = {"params": {}}
+
+
+class FakeWorkspace:
+    def __init__(self):
+        self.page = FakePage()
+        self.view = SimpleNamespace(view_id="view-1", page_id="page-1")
+        self.source_generation = 7
+        self.created = []
+        self.focused = "page-1"
+
+    def active_view(self):
+        return self.view
+
+    def active_page(self):
+        return self.page
+
+    def list_sources(self):
+        return [SimpleNamespace(source_id="source-1", data_generation=self.source_generation)]
+
+    def get_page(self, page_id):
+        return self.page if str(page_id) == self.page.page_id else None
+
+    def create_page(self, page_kind, **kwargs):
+        self.created.append((page_kind, dict(kwargs)))
+        new_page = FakePage("page-new", title=kwargs.get("title", ""))
+        new_page.page_kind = page_kind
+        return WorkspaceReceipt(
+            ok=True,
+            code="ok",
+            message="created",
+            source_id=kwargs.get("source_id"),
+            page_id=new_page.page_id,
+            view_id=None,
+            page_registered=True,
+            view_opened=False,
+            focused=False,
+        )
+
+
+class FakeCanvas:
+    def __init__(self, snapshot=None):
         self.snapshot = snapshot
-        self.unavailable = unavailable
-        self.busy = busy
-        self.submitted = []
-        self.cancelled = []
+        self.refreshed = []
 
-    def capture_analysis_input(self):
-        if self.unavailable:
-            raise AnalysisUnavailable(self.unavailable)
+    def capture_view_snapshot(self, view_id):
         return self.snapshot
 
-    def submit_analysis(self, snapshot, work, *, title="", params=None):
-        if self.busy:
-            return None
-        self.submitted.append((snapshot, work, title, params))
-        return object()
+    def attached_views(self):
+        return ("view-1",)
 
-    def cancel_analysis(self, handle):
-        self.cancelled.append(handle)
+    def refresh_view(self, view_id):
+        self.refreshed.append(view_id)
 
 
-class PanelTests(unittest.TestCase):
+class FakeData:
+    def __init__(self, snapshot=None):
+        self.snapshot = snapshot
+        self.calls = []
+
+    def capture_view_data(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.snapshot is None:
+            raise RuntimeError("unavailable")
+        return self.snapshot
+
+
+class FakeHandle:
+    def __init__(self, task_id, state=TaskState.SUCCEEDED, *, result=None, error_code=""):
+        self.task_id = task_id
+        self._state = state
+        self._result = result
+        self.error_code = error_code
+        self.error_message = ""
+        self.cancel_requested = 0
+
+    def cancel(self):
+        self.cancel_requested += 1
+        self._state = TaskState.CANCELLED
+        self.error_code = "cancelled"
+
+    def done(self):
+        return self._state in (
+            TaskState.SUCCEEDED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+            TaskState.TIMEOUT,
+        )
+
+    def state(self):
+        return self._state
+
+    def result(self, *, timeout=None):
+        if self._state is TaskState.SUCCEEDED:
+            return self._result
+        if self._state is TaskState.CANCELLED:
+            raise TaskCancelledError("cancelled")
+        raise RuntimeError("failed")
+
+
+class FakeCompute:
+    def __init__(self, *, auto_succeed=True, state=TaskState.SUCCEEDED):
+        self.auto_succeed = auto_succeed
+        self.state = state
+        self.submitted = []
+        self.handles = []
+
+    def submit_task(self, fn, *, inputs, params, title="", owner_plugin_id="", data_generation=0,
+                    timeout=60.0, heavy=False, on_finished=None):
+        self.submitted.append(
+            {"fn": fn, "inputs": inputs, "params": params, "title": title,
+             "owner_plugin_id": owner_plugin_id, "data_generation": data_generation}
+        )
+        if self.auto_succeed:
+            result = fn(inputs, params, _Token(), None)
+            handle = FakeHandle(f"task-{len(self.handles) + 1}", self.state, result=result)
+        else:
+            handle = FakeHandle(f"task-{len(self.handles) + 1}", self.state)
+        self.handles.append(handle)
+        return handle
+
+
+class RuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_run_submits_with_the_selected_axis(self):
-        host = _StubHost(make_snapshot())
-        panel = IntegralDemoPanel(host)
-        panel.combo_axis.setCurrentIndex(panel.combo_axis.findData(AXIS_Y))
-        panel.on_run()
+    def make_runtime(self, *, snapshot=None, auto_succeed=True):
+        workspace = FakeWorkspace()
+        snapshot = snapshot if snapshot is not None else make_snapshot()
+        canvas = FakeCanvas(snapshot)
+        data = FakeData(snapshot)
+        compute = FakeCompute(auto_succeed=auto_succeed)
+        runtime = IntegralDemoRuntime(
+            FakeContext(),
+            shell=None,
+            workspace=workspace,
+            data=data,
+            compute=compute,
+            canvas=canvas,
+        )
+        return runtime, workspace, canvas, data, compute
 
-        self.assertEqual(len(host.submitted), 1)
-        snapshot, work, title, params = host.submitted[0]
-        self.assertIs(snapshot, host.snapshot)
-        self.assertIs(work, run_integral)
-        self.assertEqual(params, {"axis": AXIS_Y})
-        self.assertIn("积分", title)
-        self.assertFalse(panel.btn_run.isEnabled())
-        self.assertTrue(panel.btn_cancel.isEnabled())
+    def test_run_analysis_registers_page_without_stealing_focus(self):
+        runtime, workspace, canvas, data, compute = self.make_runtime()
+        card = IntegralDemoCard(None, runtime)
+        self.addCleanup(card.deleteLater)
+        card.combo_axis.setCurrentIndex(card.combo_axis.findData(AXIS_Y))
+        self.assertEqual(runtime.last_axis, AXIS_Y)
+        result = runtime.run_analysis(card.selected_axis())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(compute.submitted), 1)
+        submitted = compute.submitted[0]
+        self.assertEqual(submitted["params"]["axis"], AXIS_Y)
+        self.assertEqual(submitted["owner_plugin_id"], "integral_demo")
+        self.assertIs(submitted["fn"], run_integral)
+        self.assertEqual(len(workspace.created), 1)
+        page_kind, kwargs = workspace.created[0]
+        self.assertEqual(page_kind, "builtin:generic_curve")
+        self.assertFalse(kwargs["open_view"])
+        self.assertFalse(kwargs["activate"])
+        self.assertEqual(workspace.focused, "page-1")
+        self.assertEqual(card.status.text(), "分析完成：结果页已加入左侧页面树。")
+        self.assertTrue(card.btn_run.isEnabled())
+        self.assertFalse(card.btn_cancel.isEnabled())
+        self.assertEqual(runtime.last_axis, AXIS_Y)
 
-    def test_unavailable_reason_is_shown(self):
-        host = _StubHost(unavailable="当前结果正在计算中，请等计算完成后重试。")
-        panel = IntegralDemoPanel(host)
-        panel.on_run()
-        self.assertIn("正在计算中", panel.status.text())
-        self.assertEqual(host.submitted, [])
+    def test_cancel_forwards_to_handle_and_sets_cancelled_status(self):
+        runtime, workspace, _canvas, _data, compute = self.make_runtime(auto_succeed=False)
+        compute.state = TaskState.RUNNING
+        card = IntegralDemoCard(None, runtime)
+        self.addCleanup(card.deleteLater)
+        runtime.run_analysis(AXIS_X)
+        self.assertFalse(card.btn_run.isEnabled())
+        self.assertTrue(card.btn_cancel.isEnabled())
+        result = runtime.cancel()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(compute.handles[0].cancel_requested, 1)
+        self.assertIn("取消", card.status.text())
+        runtime._on_task_finished_main(compute.handles[0])
+        self.assertEqual(workspace.created, [])
+        self.assertTrue(card.btn_run.isEnabled())
+        self.assertEqual(card.status.text(), "已取消。")
 
-    def test_busy_does_not_start_a_task(self):
-        host = _StubHost(make_snapshot(), busy=True)
-        panel = IntegralDemoPanel(host)
-        panel.on_run()
-        self.assertIn("稍后再试", panel.status.text())
-        self.assertTrue(panel.btn_run.isEnabled())
+    def test_busy_second_run_is_rejected(self):
+        runtime, _workspace, _canvas, _data, compute = self.make_runtime(auto_succeed=False)
+        compute.state = TaskState.RUNNING
+        self.assertTrue(runtime.run_analysis(AXIS_X)["ok"])
+        second = runtime.run_analysis(AXIS_X)
+        self.assertFalse(second["ok"])
+        self.assertEqual(second["code"], "task_busy")
+        self.assertEqual(len(compute.submitted), 1)
 
-    def test_cancel_forwards_to_the_host(self):
-        host = _StubHost(make_snapshot())
-        panel = IntegralDemoPanel(host)
-        panel.on_run()
-        panel.on_cancel()
-        self.assertEqual(len(host.cancelled), 1)
+    def test_unavailable_snapshot_reports_reason(self):
+        runtime, workspace, canvas, data, compute = self.make_runtime()
+        canvas.snapshot = None
+        data.snapshot = None
+        card = IntegralDemoCard(None, runtime)
+        self.addCleanup(card.deleteLater)
+        result = runtime.run_analysis(AXIS_X)
+        self.assertFalse(result["ok"])
+        self.assertEqual(compute.submitted, [])
+        self.assertEqual(workspace.created, [])
+        self.assertIn("二维结果页", card.status.text())
 
-    def test_finished_restores_the_buttons(self):
-        host = _StubHost(make_snapshot())
-        panel = IntegralDemoPanel(host)
-        panel.on_run()
-        panel.on_task_finished("分析完成：结果页已加入左侧页面树。")
-        self.assertTrue(panel.btn_run.isEnabled())
-        self.assertFalse(panel.btn_cancel.isEnabled())
+    def test_stale_generation_result_is_discarded(self):
+        runtime, workspace, _canvas, _data, compute = self.make_runtime(auto_succeed=False)
+        compute.state = TaskState.RUNNING
+        card = IntegralDemoCard(None, runtime)
+        self.addCleanup(card.deleteLater)
+        self.assertTrue(runtime.run_analysis(AXIS_X)["ok"])
+        workspace.source_generation = 8
+        submitted = compute.submitted[0]
+        result = submitted["fn"](submitted["inputs"], {"axis": AXIS_X}, _Token(), None)
+        late_handle = FakeHandle("task-1", TaskState.SUCCEEDED, result=result)
+        runtime._on_task_finished_main(late_handle)
+        self.assertEqual(workspace.created, [])
+        self.assertIn("代次", card.status.text())
+
+    def test_generation_helper_detects_changed_or_missing_source(self):
+        from plugins.integral_demo.entry import _source_generation_is_current
+
+        workspace = FakeWorkspace()
+        self.assertTrue(_source_generation_is_current(workspace, "source-1", 7))
+        self.assertFalse(_source_generation_is_current(workspace, "source-1", 6))
+        self.assertFalse(_source_generation_is_current(workspace, "missing", 7))
+        workspace.source_generation = 9
+        self.assertFalse(_source_generation_is_current(workspace, "source-1", 7))
 
 
 class PluginTests(unittest.TestCase):
@@ -207,42 +459,46 @@ class PluginTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_manifest_declares_the_analysis_capabilities(self):
-        import json
-        from pathlib import Path
-
+    def test_manifest_is_v2(self):
         manifest = json.loads(
             (Path(__file__).resolve().parents[3] / "plugins" / "integral_demo" / "plugin.json").read_text(
                 encoding="utf-8"
             )
         )
-        self.assertEqual(manifest["version"], "1.0.1")
-        self.assertEqual(manifest["api_version"], 2)
+        self.assertEqual(manifest["manifest_version"], 2)
+        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertEqual(manifest["api_version"], "2.0")
+        self.assertEqual(manifest["requires_app"], ">=2.0.0,<3.0.0")
+        self.assertEqual(manifest["contributes"]["ui_slots"], ["integral_demo:card"])
         self.assertEqual(
-            set(manifest["capabilities"]),
-            {"data_snapshot_2d", "analysis_task", "result_curve_1d"},
+            set(manifest["contributes"]["agent_tools"]),
+            {"integral_demo:analyze", "integral_demo:cancel"},
         )
+        self.assertEqual(manifest["selftest"], {"numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py"})
 
-    def test_panel_state_round_trips(self):
+    def test_harness_activation_state_and_release(self):
+        kernel = HarnessKernel()
         plugin = IntegralDemoPlugin()
-        host = _StubHost(make_snapshot())
-        panel = plugin.create_panel(host)
-        panel.combo_axis.setCurrentIndex(panel.combo_axis.findData(AXIS_Y))
-        plugin._remember_axis()
-
-        state = plugin.export_state()
-        self.assertEqual(state, {"axis": AXIS_Y})
-
-        plugin.restore_state({"axis": AXIS_X})
-        self.assertEqual(plugin._last_axis, AXIS_X)
-
-    def test_finished_callback_updates_the_panel(self):
-        plugin = IntegralDemoPlugin()
-        host = _StubHost(make_snapshot())
-        panel = plugin.create_panel(host)
-        panel.on_run()
-        plugin.on_analysis_finished(object(), "succeeded")
-        self.assertTrue(panel.btn_run.isEnabled())
+        instance = kernel.activate(plugin, plugin_id="integral_demo", version="2.0.0")
+        try:
+            slots = [
+                getattr(item, "item_id", "")
+                for item in kernel.contributions(EXT_UI_SLOTS)
+            ]
+            self.assertIn("integral_demo:card", slots)
+            tools = [getattr(item, "tool_id", "") for item in kernel.contributions(EXT_AGENT_TOOLS)]
+            self.assertIn("integral_demo:analyze", tools)
+            self.assertEqual(plugin.export_state(), {"schema_version": 1, "axis": AXIS_X})
+            plugin.restore_state({"axis": AXIS_Y})
+            self.assertEqual(plugin.last_axis, AXIS_Y)
+            self.assertEqual(plugin.export_state()["axis"], AXIS_Y)
+            plugin.runtime.set_last_axis(AXIS_X)
+            self.assertEqual(plugin.export_state()["axis"], AXIS_X)
+        finally:
+            instance.deactivate()
+        self.assertEqual(kernel.contributions(EXT_UI_SLOTS), [])
+        self.assertEqual(kernel.contributions(EXT_AGENT_TOOLS), [])
+        self.assertFalse(instance.active)
 
 
 if __name__ == "__main__":

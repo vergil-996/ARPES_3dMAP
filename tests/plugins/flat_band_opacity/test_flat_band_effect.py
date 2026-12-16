@@ -8,8 +8,10 @@ import unittest
 
 import numpy as np
 
-from bandscope.extensions.api import EnergyAxisSpec
+from bandscope.contracts.plugin import BandScopePlugin
 from plugins.flat_band_opacity.effect import (
+    EnergyAxisView,
+    EnergyAxisView as EnergyAxisSpec,
     DEFAULT_BACKGROUND,
     DEFAULT_GAIN,
     EffectState,
@@ -26,13 +28,7 @@ FWHM_TO_HALF = 4.0 * math.log(2.0)
 
 def axis(values):
     values = np.asarray(values, dtype=np.float64)
-    return EnergyAxisSpec(
-        values=values,
-        unit="eV",
-        source="coord",
-        roi_range=(float(values.min()), float(values.max())),
-        full_range=(float(values.min()), float(values.max())),
-    )
+    return EnergyAxisView.from_values(values, unit="eV", label="E", source="file")
 
 
 def make_band(center=None, fwhm=None, gain=DEFAULT_GAIN, enabled=True, band_id=None):
@@ -220,12 +216,11 @@ class StateTests(unittest.TestCase):
         self.assertEqual(preset["energy"]["unit"], "eV")
         self.assertIsNone(preset_unit_mismatch(preset, spec))
 
-        other = EnergyAxisSpec(
-            values=spec.values,
+        other = EnergyAxisView.from_values(
+            spec.values,
             unit="meV",
-            source="coord",
-            roi_range=spec.roi_range,
-            full_range=spec.full_range,
+            label="E",
+            source="file",
         )
         warning = preset_unit_mismatch(preset, other)
         self.assertIsNotNone(warning)
@@ -253,8 +248,13 @@ class RestoreRobustnessTests(unittest.TestCase):
 
     def _plugin(self):
         from plugins.flat_band_opacity.entry import FlatBandOpacityPlugin
+        from tests.support.plugin2_harness import HarnessKernel
 
-        return FlatBandOpacityPlugin()
+        kernel = HarnessKernel()
+        plugin = FlatBandOpacityPlugin()
+        instance = kernel.activate(plugin, plugin_id="flat_band_opacity", version="2.0.0")
+        self.addCleanup(instance.deactivate)
+        return plugin
 
     def test_schema_field_of_any_type_is_tolerated(self):
         plugin = self._plugin()
@@ -269,13 +269,15 @@ class RestoreRobustnessTests(unittest.TestCase):
         ):
             with self.subTest(payload=payload):
                 plugin.restore_state(payload)
-        self.assertEqual(plugin.export_state()["bands"], [])
+        exported = plugin.export_state()
+        self.assertEqual(exported["schema_version"], 1)
+        self.assertEqual(exported["state"]["bands"], [])
 
     def test_empty_and_none_states_are_ignored(self):
         plugin = self._plugin()
         plugin.restore_state({})
         plugin.restore_state(None)
-        self.assertEqual(plugin.export_state()["bands"], [])
+        self.assertEqual(plugin.export_state()["state"]["bands"], [])
 
 
 if __name__ == "__main__":

@@ -27,8 +27,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from bandscope.extensions.ui import theme
-from bandscope.extensions.ui import ActionButton, SyncedSlider, SyncedSwitch
+from bandscope.ui import theme
+from bandscope.ui.ui_controls import ActionButton, SyncedSlider, SyncedSwitch
 
 from .effect import (
     MAX_GAIN,
@@ -168,6 +168,7 @@ class BandRow(QWidget):
         self.switch.toggled.connect(self._on_enabled_toggled)
 
         self.field_center = NumberField(step=0.01, decimals=5, width=84, parent=self)
+        self.field_center.setObjectName("flat_band_center_field")
         self.field_center.setToolTip(
             "该条能带的能量中心。与坐标轴同单位；留空表示还没填写。"
         )
@@ -175,6 +176,7 @@ class BandRow(QWidget):
         self.field_center.edited.connect(self._on_center_edited)
 
         self.field_fwhm = NumberField(step=0.005, decimals=5, width=74, parent=self)
+        self.field_fwhm.setObjectName("flat_band_fwhm_field")
         self.field_fwhm.setToolTip(
             "覆盖厚度，用高斯半高全宽（FWHM）表示，与能量中心同单位。\n"
             "中心 ± 厚度/2 处的倍率是峰值的一半。"
@@ -183,6 +185,7 @@ class BandRow(QWidget):
         self.field_fwhm.edited.connect(self._on_fwhm_edited)
 
         self.field_gain = NumberField(step=0.1, decimals=3, width=64, parent=self)
+        self.field_gain.setObjectName("flat_band_gain_field")
         self.field_gain.setToolTip(
             f"该条在中心处额外增加的不透明度倍率，范围 {MIN_GAIN:g}–{MAX_GAIN:g}。\n"
             "分离良好的峰用 0.8：中心倍率 = 背景 0.2 + 0.8 = 1，主要靠压低背景突出能带。\n"
@@ -369,6 +372,7 @@ class FlatBandPanel(QWidget):
         layout.addLayout(self._build_switch_row())
 
         self.slider_background = SyncedSlider(self)
+        self.slider_background.setObjectName("flat_band_background_slider")
         self.slider_background.setRange(0, 100)
         self.slider_background.setFixedHeight(32)
         theme.style_accent_slider(self.slider_background)
@@ -393,6 +397,7 @@ class FlatBandPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.switch_enabled = SyncedSwitch(self)
+        self.switch_enabled.setObjectName("flat_band_enabled_switch")
         self.switch_enabled.setFixedSize(36, 20)
         self.switch_enabled.setChecked(bool(self.state.enabled))
         self.switch_enabled.setToolTip(
@@ -437,6 +442,7 @@ class FlatBandPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         self.btn_add = ActionButton(self)
+        self.btn_add.setObjectName("flat_band_add_button")
         self.btn_add.setFixedHeight(30)
         self.btn_add.setText("添加平带")
         self.btn_add.setToolTip("新增一条独立参数。条数由你决定，不预设固定数量。")
@@ -444,6 +450,7 @@ class FlatBandPanel(QWidget):
         self.btn_add.clicked.connect(self.add_band)
 
         self.btn_reset = ActionButton(self)
+        self.btn_reset.setObjectName("flat_band_reset_button")
         self.btn_reset.setFixedHeight(30)
         self.btn_reset.setText("重置显示参数")
         self.btn_reset.setToolTip(
@@ -453,12 +460,14 @@ class FlatBandPanel(QWidget):
         self.btn_reset.clicked.connect(self.reset_display_parameters)
 
         self.btn_export = ActionButton(self)
+        self.btn_export.setObjectName("flat_band_export_button")
         self.btn_export.setFixedHeight(30)
         self.btn_export.setText("导出预设")
         theme.style_push_button(self.btn_export, "secondary")
         self.btn_export.clicked.connect(self.preset_export_requested)
 
         self.btn_import = ActionButton(self)
+        self.btn_import.setObjectName("flat_band_import_button")
         self.btn_import.setFixedHeight(30)
         self.btn_import.setText("导入预设")
         theme.style_push_button(self.btn_import, "secondary")

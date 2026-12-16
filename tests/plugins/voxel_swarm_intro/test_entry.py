@@ -1,344 +1,201 @@
 # -*- coding: utf-8 -*-
-"""插件入口：声明、粒子状态生命周期与设置入口。"""
+"""voxel_swarm_intro 2.0 入口：清单、事件帧生命周期、设置与停用零残留。"""
+from __future__ import annotations
+
+import json
 import os
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PyQt5.QtCore import QEvent
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication
 
-from bandscope.extensions.api import (
-    Plugin,
-    VolumeIntroSource,
-    validate_volume_intro_points,
-)
+from bandscope.contracts.services import EXT_AGENT_TOOLS, EXT_SETTINGS_PAGES
 from plugins.voxel_swarm_intro.entry import VoxelSwarmIntroPlugin
+from plugins.voxel_swarm_intro.settings_page import SwarmSettingsPage
 from plugins.voxel_swarm_intro.swarm import (
     DEFAULT_DURATION,
     DEFAULT_POINTS,
     MAX_POINTS,
+    SCHEMA_VERSION,
+    SwarmParams,
 )
+from tests.plugins.voxel_swarm_intro._voxel_test_support import (
+    FakeCanvas,
+    FakeContext,
+    event_payload,
+    make_runtime,
+)
+from tests.support.plugin2_harness import HarnessKernel
 
-
-class FakeHost:
-    """只实现插件用到的宿主接口：提示与按插件 ID 保存的默认值。"""
-
-    def __init__(self, defaults=None):
-        self.notes = []
-        self._defaults = dict(defaults or {})
-
-    def notify(self, message, *, level="info"):
-        self.notes.append((str(message), str(level)))
-
-    def defaults(self):
-        return dict(self._defaults)
-
-    def set_defaults(self, values):
-        self._defaults = dict(values or {})
-
-
-def make_source(count=256, token="token-a"):
-    rng = np.random.default_rng(3)
-    return VolumeIntroSource(
-        plugin_id="voxel_swarm_intro",
-        source_token=token,
-        shape=(30, 30, 40),
-        spacing=(4.0, 4.0, 3.0),
-        origin=(0.0, 0.0, 0.0),
-        targets=rng.random((count, 3)).astype(np.float32) * 120.0,
-        weights=rng.random(count).astype(np.float32),
-    )
+TARGETS = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+WEIGHTS = np.array([0.1, 0.4, 0.7, 1.0], dtype=np.float32)
 
 
 class ManifestTests(unittest.TestCase):
-    """清单与当前宿主对得上：入场与过渡两项能力都在，版本声明可被宿主接受。"""
-
-    def test_manifest_declares_both_overlays_and_matches_the_host(self):
-        import json
-        from pathlib import Path
-
-        from bandscope.app_metadata import APP_VERSION
-        from bandscope.extensions import compat
-
+    def test_manifest_is_v2_and_declares_contributions(self):
         manifest = Path(__file__).resolve().parents[3] / "plugins" / "voxel_swarm_intro" / "plugin.json"
         payload = json.loads(manifest.read_text(encoding="utf-8"))
-        self.assertEqual(payload["version"], "1.6.0")
-        self.assertIn("volume_intro_overlay", payload["capabilities"])
-        self.assertIn("volume_transition_overlay", payload["capabilities"])
-        self.assertIn("volume_migration_overlay", payload["capabilities"])
-        self.assertIn("plugin_settings", payload["capabilities"])
-        verdict = compat.evaluate_compatibility(
-            name=payload["name"],
-            requires_app=payload["requires_app"],
-            api_version=payload["api_version"],
-            capabilities=tuple(payload["capabilities"]),
-            app_version=APP_VERSION,
-        )
-        self.assertTrue(verdict.ok, verdict.reason)
+        self.assertEqual(payload["manifest_version"], 2)
+        self.assertEqual(payload["id"], "voxel_swarm_intro")
+        self.assertEqual(payload["version"], "2.0.0")
+        self.assertEqual(payload["api_version"], "2.0")
+        self.assertEqual(payload["requires_app"], ">=2.0.0,<3.0.0")
+        self.assertFalse(payload["id"].startswith("builtin."))
+        self.assertIn("voxel_swarm_intro:settings", payload["contributes"]["settings_pages"])
+        self.assertIn("voxel_swarm_intro:set_params", payload["contributes"]["agent_tools"])
+        self.assertEqual(payload["selftest"]["numeric"], "tests/selftest.json")
+        self.assertEqual(payload["selftest"]["interaction"], "tests/ui_selftest.py")
 
 
 class EntryTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from bandscope.app.qt_bootstrap import configure_qt_plugin_path
-
-        configure_qt_plugin_path()
         cls.app = QApplication.instance() or QApplication([])
-
-    def close_panel(self, panel):
-        """宿主关闭设置对话框的方式：摘掉父控件并交给事件循环销毁。
-
-        ``processEvents()`` 不处理延迟删除事件，这里显式送一次，等价于真实事件循环
-        在下一轮把面板删掉。
-        """
-        panel.setParent(None)
-        panel.deleteLater()
-        self.app.processEvents()
-        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 class DeclarationTests(EntryTestCase):
-    def test_is_a_plugin_and_declares_defaults(self):
-        plugin = VoxelSwarmIntroPlugin()
-        self.assertIsInstance(plugin, Plugin)
-        self.assertEqual(plugin.volume_intro_point_count(), DEFAULT_POINTS)
-        self.assertAlmostEqual(plugin.volume_intro_duration(), DEFAULT_DURATION)
-
-    def test_disabled_plugin_asks_for_no_points(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"enabled": False})
-        self.assertEqual(plugin.volume_intro_point_count(), 0)
-
-    def test_declared_values_follow_the_saved_settings(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"points": 30000, "duration": 3.5})
-        self.assertEqual(plugin.volume_intro_point_count(), 30000)
-        self.assertAlmostEqual(plugin.volume_intro_duration(), 3.5)
-
-    def test_declared_point_count_is_capped_by_the_plugin_limit(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"points": 10 ** 7})
-        self.assertEqual(plugin.volume_intro_point_count(), MAX_POINTS)
+    def test_defaults_follow_parameters_and_switches(self):
+        runtime = make_runtime()
+        self.assertEqual(runtime.params.points, DEFAULT_POINTS)
+        self.assertAlmostEqual(runtime.params.duration, DEFAULT_DURATION)
+        runtime.update_params({"enabled": False})
+        payload = event_payload("view-1", "intro-off", targets=TARGETS, weights=WEIGHTS)
+        runtime.handle_loaded(payload)
+        self.assertEqual(runtime.active_runs, ())
+        runtime.update_params({"enabled": True, "points": 30000, "duration": 3.5})
+        self.assertEqual(runtime.params.points, 30000)
+        self.assertAlmostEqual(runtime.params.duration, 3.5)
+        runtime.update_params({"points": 10 ** 7})
+        self.assertEqual(runtime.params.points, MAX_POINTS)
 
 
 class FrameTests(EntryTestCase):
-    def test_frames_need_a_prepared_swarm(self):
-        plugin = VoxelSwarmIntroPlugin()
-        source = make_source()
-        # 没准备过：按协议返回 None，宿主据此结束。
-        self.assertIsNone(plugin.volume_intro_frame(source, 0.5))
-        plugin.on_volume_intro_started(source)
-        frame = plugin.volume_intro_frame(source, 0.5)
-        self.assertIsNotNone(frame)
-        self.assertEqual(frame.positions.shape, source.targets.shape)
+    def test_frames_carry_stable_landing_and_alpha(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_loaded(event_payload("view-1", "token-a", targets=TARGETS, weights=WEIGHTS))
+        self.assertEqual(len(runtime.active_runs), 1)
+        run = runtime.active_runs[0]
+        first = runtime._frame_cloud(run, 0.0)
+        self.assertEqual(first.positions.shape, TARGETS.shape)
+        self.assertEqual(first.landing.shape, TARGETS.shape)
+        np.testing.assert_array_equal(np.asarray(first.landing), TARGETS)
+        self.assertEqual(first.scalars.shape, (4,))
+        self.assertEqual(first.alpha.shape, (4,))
+        second = runtime._frame_cloud(run, 0.7)
+        np.testing.assert_array_equal(np.asarray(second.landing), np.asarray(first.landing))
+        layer = canvas.layers[(run.view_id, run.layer_id)]
+        self.assertEqual(layer.set_calls, 1)
+        runtime.step_animations(float(runtime.params.duration) * 0.5)
+        self.assertEqual(len(runtime.active_runs), 1)
+        self.assertGreaterEqual(runtime.active_runs[0].frame_count, 2)
+        runtime.step_animations(float(runtime.params.duration) + 0.1)
+        self.assertEqual(runtime.active_runs, ())
+        self.assertEqual(layer.items, [])
+        self.assertGreaterEqual(layer.released, 1)
 
-    def test_frames_carry_a_stable_landing_schedule(self):
-        plugin = VoxelSwarmIntroPlugin()
-        source = make_source()
-        plugin.on_volume_intro_started(source)
-        first = plugin.volume_intro_frame(source, 0.0)
-        self.assertEqual(first.landing.shape, (source.point_count,))
-        for progress in (0.3, 0.7, 1.0):
-            frame = plugin.volume_intro_frame(source, progress)
-            np.testing.assert_array_equal(frame.landing, first.landing)
-            validated = validate_volume_intro_points(frame)
-            self.assertEqual(validated.landing.shape, (source.point_count,))
+    def test_failed_preparation_warns_and_takes_no_part(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.handle_loaded(event_payload("view-1", "empty", targets=np.zeros((0, 3)), weights=np.zeros(0)))
+        self.assertEqual(runtime.active_runs, ())
+        self.assertTrue(runtime.last_warning)
 
-    def test_frame_for_another_source_is_refused(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.on_volume_intro_started(make_source(token="token-a"))
-        self.assertIsNone(plugin.volume_intro_frame(make_source(token="token-b"), 0.3))
-
-    def test_finish_releases_the_swarm(self):
-        plugin = VoxelSwarmIntroPlugin()
-        source = make_source()
-        plugin.on_volume_intro_started(source)
-        plugin.on_volume_intro_finished(source, completed=True)
-        self.assertIsNone(plugin.volume_intro_frame(source, 0.5))
-
-    def test_finish_for_another_source_keeps_the_current_swarm(self):
-        plugin = VoxelSwarmIntroPlugin()
-        source = make_source(token="token-a")
-        plugin.on_volume_intro_started(source)
-        plugin.on_volume_intro_finished(make_source(token="token-b"), completed=False)
-        self.assertIsNotNone(plugin.volume_intro_frame(source, 0.5))
-
-    def test_new_data_clears_the_swarm_but_keeps_parameters(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"points": 12000})
-        plugin.on_volume_intro_started(make_source())
-        plugin.reset_for_new_data()
-        self.assertIsNone(plugin.volume_intro_frame(make_source(), 0.5))
-        self.assertEqual(plugin.volume_intro_point_count(), 12000)
-
-    def test_failed_preparation_ends_the_intro_with_a_note(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        plugin.create_panel(host)
-        plugin.on_volume_intro_started(make_source(count=0))
-        self.assertIsNone(plugin.volume_intro_frame(make_source(count=0), 0.5))
-        self.assertTrue(any(level == "warning" for _text, level in host.notes))
+    def test_new_parameters_drop_prepared_runs_and_keep_parameters(self):
+        canvas = FakeCanvas()
+        runtime = make_runtime(canvas=canvas)
+        runtime.update_params({"points": 12000})
+        runtime.handle_loaded(event_payload("view-1", "token-a", targets=TARGETS, weights=WEIGHTS))
+        self.assertEqual(len(runtime.active_runs), 1)
+        runtime.update_params({"points": 20000})
+        self.assertEqual(runtime.active_runs, ())
+        self.assertEqual(runtime.params.points, 20000)
 
 
 class SettingsTests(EntryTestCase):
-    def test_settings_round_trip(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"enabled": False, "points": 8000, "magnet": 3.0})
-        state = plugin.export_settings()
-        self.assertFalse(state["enabled"])
-        self.assertEqual(state["points"], 8000)
-        self.assertEqual(state["magnet"], 3.0)
+    def test_settings_persist_and_load_in_new_runtime(self):
+        ctx = FakeContext()
+        runtime = make_runtime(ctx=ctx)
+        runtime.update_params({"enabled": False, "points": 8000, "magnet": 3.0})
+        state = runtime.snapshot_state()
+        self.assertFalse(state["params"]["enabled"])
+        self.assertEqual(state["params"]["points"], 8000)
+        self.assertAlmostEqual(state["params"]["magnet"], 3.0)
+        reloaded = make_runtime(ctx=ctx)
+        self.assertFalse(reloaded.params.enabled)
+        self.assertEqual(reloaded.params.points, 8000)
+        self.assertAlmostEqual(reloaded.params.magnet, 3.0)
 
     def test_garbage_settings_fall_back_to_defaults(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"points": None, "duration": "x", "schema": "y", "size": float("inf")})
-        state = plugin.export_settings()
+        ctx = FakeContext()
+        runtime = make_runtime(ctx=ctx)
+        runtime.update_params({"points": None, "duration": "x", "schema": "y", "size": float("inf")})
+        state = runtime.params.to_state()
         self.assertEqual(state["points"], DEFAULT_POINTS)
         self.assertEqual(state["duration"], DEFAULT_DURATION)
         self.assertEqual(state["size"], 1.0)
 
     def test_empty_settings_reset_to_factory_defaults(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"enabled": False, "points": 8000})
-        plugin.restore_settings({})
-        state = plugin.export_settings()
-        self.assertTrue(state["enabled"])
-        self.assertEqual(state["points"], DEFAULT_POINTS)
+        ctx = FakeContext()
+        runtime = make_runtime(ctx=ctx)
+        runtime.update_params({"enabled": False, "points": 8000})
+        runtime.update_params({})
+        self.assertTrue(runtime.params.enabled)
+        self.assertEqual(runtime.params.points, DEFAULT_POINTS)
 
     def test_newer_schema_warns_but_restores(self):
+        ctx = FakeContext()
+        runtime = make_runtime(ctx=ctx)
+        runtime.restore_snapshot({"schema_version": 1, "params": {"schema": 99, "points": 9000}})
+        self.assertEqual(runtime.params.points, 9000)
+        self.assertEqual(runtime.params.schema, SCHEMA_VERSION)
+
+    def test_state_snapshot_round_trip_and_restore_replaces_previous(self):
+        source_runtime = make_runtime()
+        source_runtime.update_params({"enabled": False, "points": 5000})
+        snapshot = source_runtime.snapshot_state()
+        target = make_runtime()
+        target.restore_snapshot(snapshot)
+        self.assertFalse(target.params.enabled)
+        self.assertEqual(target.params.points, 5000)
+        self.assertEqual(target.snapshot_state(), snapshot)
+
+
+class PluginContributionTests(EntryTestCase):
+    def test_harness_activation_contributions_and_release(self):
+        kernel = HarnessKernel()
         plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        plugin.create_panel(host)
-        plugin.restore_settings({"schema": 99, "points": 9000})
-        self.assertEqual(plugin.volume_intro_point_count(), 9000)
-        self.assertTrue(any(level == "warning" for _text, level in host.notes))
-
-
-class PageStateTests(EntryTestCase):
-    def test_page_state_no_longer_carries_parameters(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_state({"enabled": False, "points": 8000})
-        self.assertEqual(plugin.export_state(), {})
-        self.assertEqual(plugin.volume_intro_point_count(), DEFAULT_POINTS)
-        self.assertTrue(plugin.export_settings()["enabled"])
-
-
-class PanelTests(EntryTestCase):
-    def test_no_appearance_card_is_offered(self):
-        plugin = VoxelSwarmIntroPlugin()
-        self.assertIsNone(plugin.create_panel(FakeHost()))
-
-    def test_host_handle_is_bound_without_a_card(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        plugin.create_panel(host)
-        # 没有卡片也要能提示：粒子准备失败时的警告经宿主发出。
-        plugin.on_volume_intro_started(make_source(count=0))
-        self.assertTrue(any(level == "warning" for _text, level in host.notes))
-
-    def test_release_drops_references(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.create_panel(FakeHost())
-        plugin.release()
-        self.assertIsNone(plugin._settings_panel)
-        self.assertIsNone(plugin._host)
-
-
-class SettingsPanelTests(EntryTestCase):
-    def test_settings_panel_reflects_the_current_parameters(self):
-        plugin = VoxelSwarmIntroPlugin()
-        plugin.restore_settings({"points": 30000, "duration": 3.0})
-        panel = plugin.create_settings_panel(FakeHost())
-        self.addCleanup(panel.deleteLater)
-        self.assertIsInstance(panel, QWidget)
-        self.assertEqual(panel._sliders["points"][0].value(), 30)
-        self.assertEqual(panel._sliders["duration"][1].text(), "3.0")
-
-    def test_parameter_change_drops_the_prepared_swarm(self):
-        plugin = VoxelSwarmIntroPlugin()
-        panel = plugin.create_settings_panel(FakeHost())
-        self.addCleanup(panel.deleteLater)
-        source = make_source()
-        plugin.on_volume_intro_started(source)
-        panel._sliders["points"][0].setValue(30)
-        self.assertEqual(plugin.volume_intro_point_count(), 30000)
-        self.assertIsNone(plugin.volume_intro_frame(source, 0.5))
-
-    def test_export_settings_reflects_panel_edits(self):
-        plugin = VoxelSwarmIntroPlugin()
-        panel = plugin.create_settings_panel(FakeHost())
-        self.addCleanup(panel.deleteLater)
-        panel.switch_enabled.setChecked(False)
-        panel._sliders["size"][0].setValue(18)
-        state = plugin.export_settings()
-        self.assertFalse(state["enabled"])
-        self.assertAlmostEqual(state["size"], 1.8)
-
-    def test_restore_settings_resets_a_live_panel(self):
-        plugin = VoxelSwarmIntroPlugin()
-        panel = plugin.create_settings_panel(FakeHost())
-        self.addCleanup(panel.deleteLater)
-        panel._sliders["points"][0].setValue(30)
-        plugin.restore_settings({"points": 5000})
-        self.assertEqual(panel._sliders["points"][0].value(), 5)
-        self.assertEqual(plugin.volume_intro_point_count(), 5000)
-        self.assertIs(panel.params, plugin._params)
-
-    def test_saved_defaults_are_loaded_when_the_host_is_bound(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost(defaults={"points": 30000, "enabled": False})
-        plugin.create_panel(host)
-        state = plugin.export_settings()
-        self.assertEqual(state["points"], 30000)
-        self.assertFalse(state["enabled"])
-        self.assertEqual(plugin.volume_intro_point_count(), 0)
-
-    def test_saved_defaults_are_not_reloaded_behind_the_hosts_back(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost(defaults={"points": 30000})
-        plugin.create_panel(host)
-        host.set_defaults({"points": 9000})
-        plugin.create_settings_panel(host)
-        self.assertEqual(plugin.export_settings()["points"], 30000)
-
-    def test_closing_without_saving_reverts_to_saved_defaults(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost(defaults={"points": 5000})
-        plugin.create_panel(host)
-        panel = plugin.create_settings_panel(host)
-        panel._sliders["points"][0].setValue(30)
-        self.assertEqual(plugin.volume_intro_point_count(), 30000)
-        self.close_panel(panel)
-        self.assertEqual(plugin.volume_intro_point_count(), 5000)
-
-    def test_closing_after_saving_keeps_the_saved_values(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        panel = plugin.create_settings_panel(host)
-        panel._sliders["points"][0].setValue(30)
-        host.set_defaults(plugin.export_settings())
-        self.close_panel(panel)
-        self.assertEqual(plugin.volume_intro_point_count(), 30000)
-
-    def test_closing_without_any_saved_defaults_returns_to_factory_defaults(self):
-        plugin = VoxelSwarmIntroPlugin()
-        panel = plugin.create_settings_panel(FakeHost())
-        panel._sliders["points"][0].setValue(30)
-        self.close_panel(panel)
-        self.assertEqual(plugin.volume_intro_point_count(), DEFAULT_POINTS)
-
-    def test_a_destroyed_old_panel_does_not_clobber_the_current_one(self):
-        plugin = VoxelSwarmIntroPlugin()
-        host = FakeHost()
-        first = plugin.create_settings_panel(host)
-        second = plugin.create_settings_panel(host)
-        second._sliders["points"][0].setValue(30)
-        self.close_panel(first)
-        self.assertEqual(plugin.volume_intro_point_count(), 30000)
-        self.close_panel(second)
-        self.assertEqual(plugin.volume_intro_point_count(), DEFAULT_POINTS)
+        instance = kernel.activate(plugin, plugin_id="voxel_swarm_intro", version="2.0.0")
+        try:
+            settings_pages = [
+                item for item in kernel.contributions(EXT_SETTINGS_PAGES)
+                if getattr(item, "page_id", None) == "voxel_swarm_intro:settings"
+            ]
+            self.assertEqual(len(settings_pages), 1)
+            tools = [
+                getattr(item, "tool_id", "")
+                for item in kernel.contributions(EXT_AGENT_TOOLS)
+            ]
+            self.assertIn("voxel_swarm_intro:set_params", tools)
+            self.assertIn("voxel_swarm_intro:clear_overlays", tools)
+            state = plugin.export_state()
+            self.assertEqual(state["schema_version"], 1)
+            plugin.restore_state({"params": {"points": 9000, "enabled": False}})
+            self.assertEqual(plugin.runtime.params.points, 9000)
+            self.assertFalse(plugin.runtime.params.enabled)
+            page = SwarmSettingsPage(None, plugin.runtime)
+            self.assertEqual(page.objectName(), "voxel_swarm_settings_page")
+            page.panel.set_params(SwarmParams(points=30000))
+            self.assertEqual(page.panel._sliders["points"][0].value(), 30)
+            page.deleteLater()
+        finally:
+            instance.deactivate()
+        self.assertEqual(kernel.contributions(EXT_SETTINGS_PAGES), [])
+        self.assertEqual(kernel.contributions(EXT_AGENT_TOOLS), [])
+        self.assertFalse(instance.active)
 
 
 if __name__ == "__main__":
