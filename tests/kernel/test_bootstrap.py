@@ -135,6 +135,49 @@ class BootstrapTests(unittest.TestCase):
         )
         self.assertEqual(default_result.returncode, 0, msg=(default_result.stderr or "")[-2000:])
 
+    def test_start_py_routes_agent_mcp_and_kernel_bootstrap(self):
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env["PYTHONIOENCODING"] = "utf-8"
+        # 非法目标名：2.0 桥接直接拒绝（退出码 2），不创建 QApplication。
+        bad = subprocess.run(
+            [sys.executable, "start.py", "--agent-mcp", "not-a-bridge"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        self.assertEqual(bad.returncode, 2, msg=(bad.stderr or "")[-2000:] + bad.stdout)
+        # 正常路径：start.py 走微内核引导。
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            builtin_root = make_empty_bundled_root(base)
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    "start.py",
+                    "--smoke",
+                    "--data-root",
+                    str(base / "data"),
+                    "--bundled-root",
+                    str(builtin_root),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+        self.assertEqual(ok.returncode, 0, msg=(ok.stderr or "")[-2000:])
+        payload = _parse_last_json(ok.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["safe_mode"])
+
     def test_safe_recovery_window_shows_diagnostics_and_resets(self):
         from PyQt5 import QtWidgets
 

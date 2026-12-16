@@ -14,14 +14,17 @@ from bandscope.core.display_style import (
 STATE_KEY = "local_enhancement"
 RENDER_QUALITY_KEY = "render_quality"
 DEFAULT_STYLE = {"levels": (0.0, 50.0, 100.0), "opacity_mode": "线性"}
-DISPLAY_PAGE_KINDS = frozenset({
-    "home", "axis_integral", "axis_integral_crop",
-    "second_derivative", "plugin_derived",
-})
 
 
-def ensure_display_state(spec, *, legacy=False):
-    if spec is None or spec.page_kind not in DISPLAY_PAGE_KINDS:
+def ensure_display_state(spec, *, legacy=False, page_kinds=None):
+    """确保页面的显示态已创建/迁移。
+
+    ``page_kinds`` 由调用方或页型提供者声明哪些页型承载局部增强显示态；
+    为 ``None`` 表示调用方已确认当前页面适用。共享纯库不保留页型字面量白名单。
+    """
+    if spec is None:
+        return None
+    if page_kinds is not None and getattr(spec, "page_kind", None) not in page_kinds:
         return None
     state = spec.params.get(STATE_KEY)
     if state is None:

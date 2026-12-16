@@ -11,7 +11,20 @@ from bandscope.contracts.canvas import (
     EventAction,
 )
 from bandscope.contracts.data import DataSnapshot
-from bandscope.core.local_enhancement import adapt_regions, matching_regions, region_slices
+from bandscope.contracts.services import EXT_PAGE_TYPES
+from bandscope.core.display_style import (
+    new_display_style,
+    resolved_display_style,
+    same_display_style,
+)
+from bandscope.core.local_enhancement import (
+    adapt_regions,
+    defer_range_locks,
+    geometry,
+    matching_regions,
+    physical_bounds,
+    region_slices,
+)
 from bandscope.processing.local_enhancement import finite_range
 
 from . import state as state_module
@@ -65,6 +78,12 @@ class LocalEnhancementRuntime:
         self._tool_views: set = set()
         self._closed = False
         self._stats_pending_requests = 0
+        self._color_band_clipboard: Optional[Dict[str, Any]] = None
+        self._context_menu: Optional[Dict[str, Any]] = None
+        self._context_menu_target_cache: Optional[Dict[str, Any]] = None
+        self._context_menu_target_cached = False
+        self._display_style_observed: Dict[str, Any] = {}
+        self._state_write_depth = 0
         self.stats = EnhancementStatsCache(on_ready=self._on_stats_ready, logger=self._logger)
 
     # ------------------------------------------------------------------ 基础访问
@@ -147,6 +166,7 @@ class LocalEnhancementRuntime:
         wrote = False
         receipt = None
         if callable(updater):
+            self._state_write_depth += 1
             try:
                 receipt = updater(page_id, payload, recompute=bool(recompute))
                 ok = getattr(receipt, "ok", None)
@@ -155,6 +175,8 @@ class LocalEnhancementRuntime:
                 wrote = True if ok is None else bool(ok)
             except Exception:
                 wrote = False
+            finally:
+                self._state_write_depth = max(0, self._state_write_depth - 1)
         if wrote:
             self._fallback_states.pop(page_id, None)
             return receipt
@@ -540,6 +562,7 @@ class LocalEnhancementRuntime:
         self._write_state(page, state, recompute=False)
         self.sync_views_for_page(getattr(page, "page_id", ""))
         self.sync_cards()
+        self._publish_display_style_sync(page, None, state)
         self._publish("builtin.local_enhancement.selection_changed", {"page_id": str(getattr(page, "page_id", "")), "target_id": str(target_id or "")})
         return True
 
@@ -556,14 +579,21 @@ class LocalEnhancementRuntime:
         self.notify_page_changed(page, state)
         self.sync_views_for_page(page_id)
         self.sync_cards()
+        self._publish_display_style_sync(page, context, state)
         self._publish(
             "builtin.local_enhancement.region_added",
             {"page_id": page_id, "region_id": region["region_id"]},
         )
         return region
 
-    def delete_region(self, region_id: str) -> bool:
-        current = self._with_active(create=False)
+    def delete_region(self, region_id: str, *, page=None) -> bool:
+        if page is not None:
+            page = self._fresh_page(page)
+            context = self.context_for(page)
+            state = self.state_for(page, context, create=False) if context is not None else None
+            current = (page, context, state) if state is not None else None
+        else:
+            current = self._with_active(create=False)
         if current is None:
             return False
         page, _context, state = current
@@ -574,6 +604,7 @@ class LocalEnhancementRuntime:
         self.notify_page_changed(page, state)
         self.sync_views_for_page(page_id)
         self.sync_cards()
+        self._publish_display_style_sync(page, None, state)
         self._publish(
             "builtin.local_enhancement.region_deleted",
             {"page_id": page_id, "region_id": str(region_id)},
@@ -768,6 +799,11 @@ class LocalEnhancementRuntime:
         state = state or self.state_for(page, context, create=False)
         if state is None:
             return None
+        if self._has_pending_locks(state):
+            self.freeze_pending_locks(page, context=context, state=state, recompute=False)
+            state = self.state_for(page, context, create=False)
+            if state is None:
+                return None
         bg = None
         key = self._background_key(page, context, state)
         hit, value = self.stats.peek(str(getattr(page, "page_id", "")), key)
@@ -792,6 +828,648 @@ class LocalEnhancementRuntime:
                 background_locked_range = value
         return describe_enhancement(context, state, background_locked_range=background_locked_range)
 
+    # ------------------------------------------------------------------ 新页继承来源页增强状态
+    def _provider_for_page_kind(self, page_kind: Any) -> Any:
+        kind = str(page_kind or "")
+        if not kind:
+            return None
+        try:
+            for provider in tuple(self._ctx.contributions(EXT_PAGE_TYPES)):
+                if str(getattr(provider, "page_kind", "") or "") == kind:
+                    return provider
+        except Exception:
+            return None
+        return None
+
+    def _is_display_page(self, page) -> bool:
+        provider = self._provider_for_page_kind(getattr(page, "page_kind", ""))
+        if provider is None:
+            return False
+        return str(getattr(provider, "surface_kind", "") or "") in ("2d", "3d")
+
+    def _source_page_ids_for(self, page, params, payload) -> List[str]:
+        candidates: List[str] = []
+
+        def add(value: Any) -> None:
+            text = str(value or "").strip()
+            if text and text not in candidates:
+                candidates.append(text)
+
+        own_id = str(getattr(page, "page_id", "") or "")
+        if isinstance(params, Mapping):
+            add(params.get("source_page_id"))
+            for key in ("source_3d", "source", "path_source"):
+                block = params.get(key)
+                if isinstance(block, Mapping):
+                    add(block.get("source_page_id"))
+            for block in params.values():
+                if isinstance(block, Mapping):
+                    add(block.get("source_page_id"))
+        add(getattr(page, "parent_page_id", None))
+        if isinstance(payload, Mapping):
+            add(payload.get("parent_page_id"))
+            add(payload.get("source_page_id"))
+        return [value for value in candidates if value != own_id]
+
+    def _inherit_enhancement_state(self, page, payload=None) -> bool:
+        """新建显示页继承来源页的局部增强状态（延迟锁定）。"""
+        workspace = self._workspace
+        if page is None or workspace is None or not self._is_display_page(page):
+            return False
+        params = self.params_for(page)
+        if isinstance(params.get(STATE_KEY), Mapping):
+            return False
+        candidates: List[Any] = []
+        active = self.active_page()
+        if active is not None and str(getattr(active, "page_id", "") or "") != str(
+            getattr(page, "page_id", "") or ""
+        ):
+            candidates.append(active)
+        for source_id in self._source_page_ids_for(page, params, payload):
+            try:
+                source = workspace.get_page(source_id)
+            except Exception:
+                source = None
+            if source is not None:
+                candidates.append(source)
+        for source in candidates:
+            if source is page:
+                continue
+            source_state = self.params_for(source).get(STATE_KEY)
+            if not isinstance(source_state, Mapping) or not source_state:
+                continue
+            inherited = copy.deepcopy(dict(source_state))
+            inherited["regions"] = copy.deepcopy(list(source_state.get("regions") or []))
+            defer_range_locks(inherited)
+            page_id = str(getattr(page, "page_id", "") or "")
+            if not page_id:
+                return False
+            updater = getattr(workspace, "update_page_params", None)
+            if callable(updater):
+                try:
+                    updater(page_id, {STATE_KEY: inherited}, recompute=False)
+                    return True
+                except Exception:
+                    return False
+            return False
+        return False
+
+    def _maybe_inherit_enhancement(self, payload=None) -> bool:
+        if not isinstance(payload, Mapping):
+            return False
+        page_id = str(payload.get("page_id") or payload.get("view_id") or "")
+        if not page_id or self._workspace is None:
+            return False
+        try:
+            page = self._workspace.get_page(page_id)
+        except Exception:
+            page = None
+        try:
+            return self._inherit_enhancement_state(page, payload)
+        except Exception:
+            self._logger.exception("新页继承局部增强状态失败（page_id=%s）", page_id)
+            return False
+
+    # ------------------------------------------------------------------ 右键命中区域 / 色带目标
+    @staticmethod
+    def _outlined_regions(context, state):
+        regions = matching_regions(context, state.get("regions", []))
+        if state.get("show_all_regions"):
+            return list(regions)
+        selected_id = state.get("selected_id")
+        return [r for r in regions if r.get("region_id") == selected_id]
+
+    @staticmethod
+    def _convex_hull(points):
+        pts = sorted(set((float(x), float(y)) for x, y in points))
+        if len(pts) <= 1:
+            return pts
+
+        def cross(origin, a, b):
+            return ((a[0] - origin[0]) * (b[1] - origin[1])
+                    - (a[1] - origin[1]) * (b[0] - origin[0]))
+
+        lower = []
+        for point in pts:
+            while len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0:
+                lower.pop()
+            lower.append(point)
+        upper = []
+        for point in reversed(pts):
+            while len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0:
+                upper.pop()
+            upper.append(point)
+        return lower[:-1] + upper[:-1]
+
+    @staticmethod
+    def _point_in_convex_polygon(x, y, polygon):
+        if len(polygon) < 3:
+            return False
+        for index, (x1, y1) in enumerate(polygon):
+            x2, y2 = polygon[(index + 1) % len(polygon)]
+            if (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1) < -1e-6:
+                return False
+        return True
+
+    def region_at_2d_point(self, context, state, point):
+        if context is None or state is None or point is None:
+            return None
+        try:
+            x, y = float(point[0]), float(point[1])
+        except Exception:
+            return None
+        for region in reversed(self._outlined_regions(context, state)):
+            bounds = physical_bounds(context, region["bounds"])
+            if bounds[0] <= x <= bounds[1] and bounds[2] <= y <= bounds[3]:
+                return region
+        return None
+
+    def region_at_3d_viewport(self, view_id, context, state, viewport_xy):
+        canvas = self._canvas
+        if canvas is None or context is None or state is None or viewport_xy is None:
+            return None
+        try:
+            px, py = float(viewport_xy[0]), float(viewport_xy[1])
+        except Exception:
+            return None
+        candidates = []
+        for region in reversed(self._outlined_regions(context, state)):
+            bounds = tuple(float(v) for v in physical_bounds(context, region["bounds"]))
+            points = []
+            depth = 0.0
+            valid = True
+            for ix in (0, 1):
+                for iy in (0, 1):
+                    for ie in (0, 1):
+                        data_point = (bounds[ix], bounds[2 + iy], bounds[4 + ie])
+                        world = canvas.map_3d_data_to_world(str(view_id), data_point)
+                        if world is None:
+                            valid = False
+                            break
+                        display = canvas.map_3d_world_to_display(str(view_id), world)
+                        if display is None:
+                            valid = False
+                            break
+                        points.append((float(display[0]), float(display[1])))
+                        depth += float(display[2]) if len(display) > 2 else 0.0
+                    if not valid:
+                        break
+                if not valid:
+                    break
+            if not valid or len(points) < 8:
+                continue
+            if self._point_in_convex_polygon(px, py, self._convex_hull(points)):
+                candidates.append((depth / len(points), str(region.get("region_id") or "")))
+        return min(candidates)[1] if candidates else None
+
+    def _on_context_menu_requested(self, payload=None) -> None:
+        if not isinstance(payload, Mapping):
+            self._context_menu = None
+        else:
+            self._context_menu = dict(payload)
+        self._context_menu_target_cache = None
+        self._context_menu_target_cached = False
+
+    def _on_context_menu_closed(self, _payload=None) -> None:
+        self._context_menu = None
+        self._context_menu_target_cache = None
+        self._context_menu_target_cached = False
+
+    def has_context_menu_context(self) -> bool:
+        return isinstance(self._context_menu, Mapping)
+
+    def context_menu_target(self) -> Optional[Dict[str, Any]]:
+        """解析右键上下文中的区域 / 色带目标（按事件缓存）。"""
+        if self._context_menu_target_cached:
+            return None if self._context_menu_target_cache is None else dict(self._context_menu_target_cache)
+        self._context_menu_target_cached = True
+        payload = self._context_menu
+        result: Optional[Dict[str, Any]] = None
+        if isinstance(payload, Mapping):
+            page = self.page_for_reference(page_id=payload.get("page_id")) if payload.get("page_id") else self.active_page()
+            if page is not None:
+                view_id = str(payload.get("view_id") or "")
+                context = self.context_for(page, view_id=view_id or None)
+                state = self.state_for(page, context, create=False) if context is not None else None
+                if context is not None and state is not None:
+                    view_kind = str(payload.get("view_kind") or context.get("view") or "")
+                    region = None
+                    if view_kind == "2d":
+                        point = payload.get("data_xy")
+                        if point is None and payload.get("viewport_xy") is not None and self._canvas is not None:
+                            try:
+                                point = self._canvas.map_2d_viewport_to_data(
+                                    view_id, *payload.get("viewport_xy")
+                                )
+                            except Exception:
+                                point = None
+                        region = self.region_at_2d_point(context, state, point)
+                    elif view_kind == "3d":
+                        rid = self.region_at_3d_viewport(view_id, context, state, payload.get("viewport_xy"))
+                        region = region_by_id(state, rid) if rid else None
+                    band_target = None
+                    if region is not None:
+                        band_target = ("region", str(region.get("region_id")))
+                    else:
+                        band_target = self.current_color_band_target(state)
+                    result = {
+                        "page_id": str(getattr(page, "page_id", "") or ""),
+                        "view_id": view_id,
+                        "view_kind": view_kind,
+                        "region_id": str(region.get("region_id")) if region is not None else None,
+                        "label": str(region.get("label") or region.get("name") or "区域") if region is not None else "背景",
+                        "band_target": band_target,
+                    }
+        self._context_menu_target_cache = result
+        return None if result is None else dict(result)
+
+    def delete_context_region(self) -> bool:
+        target = self.context_menu_target()
+        if not target or not target.get("region_id"):
+            return False
+        page = self.page_for_reference(page_id=target.get("page_id"))
+        if page is None:
+            return False
+        return self.delete_region(str(target["region_id"]), page=page)
+
+    # ------------------------------------------------------------------ 色带复制 / 粘贴
+    def _band_region(self, target, state):
+        kind, region_id = target
+        if kind != "region" or state is None:
+            return None
+        return region_by_id(state, region_id)
+
+    def band_target_label(self, target, state=None) -> str:
+        kind, _region_id = target
+        if kind == "background":
+            return "背景"
+        region = self._band_region(target, state)
+        return str((region or {}).get("label") or (region or {}).get("name") or "区域")
+
+    def current_color_band_target(self, state=None):
+        if state is None:
+            return ("background", None)
+        if state.get("show_all_regions"):
+            return ("background", None)
+        region_id = state.get("selected_id")
+        if region_id and region_by_id(state, region_id) is not None:
+            return ("region", str(region_id))
+        return ("background", None)
+
+    @staticmethod
+    def _writable_band_style(container, key):
+        style = container.get(key)
+        if not isinstance(style, dict):
+            style = copy.deepcopy(new_display_style())
+            container[key] = style
+        return style
+
+    def band_target_style(self, target, state=None):
+        kind, region_id = target
+        if kind == "background":
+            style = state.get("background") if isinstance(state, dict) else None
+        else:
+            region = self._band_region(target, state)
+            if region is None:
+                return None
+            style = (
+                state.get("common_style")
+                if isinstance(state, dict) and state.get("common")
+                else region.get("style")
+            )
+        if not isinstance(style, Mapping):
+            return None
+        try:
+            levels = tuple(float(v) for v in style.get("levels", (0.0, 50.0, 100.0)))
+        except (TypeError, ValueError):
+            return None
+        return levels if len(levels) == 3 else None
+
+    def copy_color_band(self, target=None) -> bool:
+        page = self.active_page() or self.active_view_page()
+        if page is None:
+            return False
+        context = self.context_for(page)
+        state = self.state_for(page, context, create=False) if context is not None else None
+        if target is None:
+            target = self.current_color_band_target(state)
+        levels = self.band_target_style(target, state)
+        if levels is None:
+            return False
+        self._color_band_clipboard = {
+            "levels": levels,
+            "source": self.band_target_label(target, state),
+        }
+        self._publish(
+            "builtin.local_enhancement.color_band_copied",
+            {"levels": tuple(levels), "source": self._color_band_clipboard["source"]},
+        )
+        return True
+
+    @property
+    def color_band_clipboard(self):
+        return None if self._color_band_clipboard is None else dict(self._color_band_clipboard)
+
+    def paste_color_band(self, target=None) -> bool:
+        clipboard = self._color_band_clipboard
+        if not clipboard:
+            return False
+        levels = tuple(float(v) for v in clipboard.get("levels", ()))
+        if len(levels) != 3:
+            return False
+        page = self.active_page() or self.active_view_page()
+        if page is None:
+            return False
+        context = self.context_for(page)
+        state = self.state_for(page, context, create=False) if context is not None else None
+        if target is None:
+            target = self.current_color_band_target(state)
+        kind, _region_id = target
+        if state is None:
+            if kind != "background":
+                return False
+            params = self.params_for(page)
+            raw = params.get("display_style")
+            base = resolved_display_style(dict(raw)) if isinstance(raw, Mapping) else new_display_style()
+            if tuple(float(v) for v in base.get("levels", ())) == levels:
+                return False
+            style = new_display_style(
+                levels,
+                base.get("opacity_mode"),
+                base.get("colormap_range", (0.0, 1.0)),
+                base.get("opacity", {}).get("points"),
+                opacity_interpolation=base.get("opacity", {}).get("interpolation"),
+                opacity_segments=base.get("opacity", {}).get("segments"),
+            )
+            updated = self._write_display_style_params(page, style, recompute=True)
+            self._publish(
+                "builtin.local_enhancement.color_band_pasted",
+                {"page_id": str(getattr(page, "page_id", "")), "target": ["background", None]},
+            )
+            return bool(updated)
+        changed = False
+        if kind == "background":
+            style = self._writable_band_style(state, "background")
+        else:
+            region = self._band_region(target, state)
+            if region is None:
+                return False
+            if state.get("common"):
+                style = self._writable_band_style(state, "common_style")
+            else:
+                style = self._writable_band_style(region, "style")
+        current_levels = tuple(float(v) for v in style.get("levels", ())) if isinstance(style, Mapping) else ()
+        if current_levels != levels:
+            style["levels"] = levels
+            changed = True
+        if not changed:
+            return False
+        state["revision"] = int(state.get("revision", 0)) + 1
+        page_id = str(getattr(page, "page_id", "") or "")
+        self.notify_page_changed(page, state, recompute=True)
+        self.sync_views_for_page(page_id)
+        self.sync_cards()
+        self._publish(
+            "builtin.local_enhancement.color_band_pasted",
+            {
+                "page_id": page_id,
+                "target": [kind, None if kind == "background" else str(target[1])],
+                "levels": tuple(levels),
+            },
+        )
+        return True
+
+    def _write_display_style_params(self, page, style, *, recompute: bool = True) -> bool:
+        workspace = self._workspace
+        page_id = str(getattr(page, "page_id", "") or "")
+        if workspace is None or not page_id:
+            return False
+        updater = getattr(workspace, "update_page_params", None)
+        if not callable(updater):
+            return False
+        self._state_write_depth += 1
+        try:
+            updater(page_id, {"display_style": copy.deepcopy(dict(style))}, recompute=bool(recompute))
+        except Exception:
+            return False
+        finally:
+            self._state_write_depth = max(0, self._state_write_depth - 1)
+        self._display_style_observed[page_id] = copy.deepcopy(dict(style))
+        return True
+
+    # ------------------------------------------------------------------ 显示控件卡片联动
+    def _display_style_sync_payload(self, page, context, state) -> Dict[str, Any]:
+        selected = None if state.get("show_all_regions") else selected_region(state)
+        if selected is not None and state.get("common"):
+            style = state.get("common_style")
+            target = ("common", selected.get("region_id"))
+        elif selected is not None:
+            style = selected.get("style")
+            target = ("region", selected.get("region_id"))
+        elif state.get("show_all_regions"):
+            style = state.get("background")
+            target = ("show_all", None)
+        else:
+            style = state.get("background")
+            target = ("background", None)
+        style = style if isinstance(style, Mapping) else new_display_style()
+        params = self.params_for(page)
+        colormap = str(params.get("colormap") or "magma")
+        return {
+            "page_id": str(getattr(page, "page_id", "") or ""),
+            "target": [target[0], target[1]],
+            "style": copy.deepcopy(dict(style)),
+            "colormap": colormap,
+        }
+
+    def _publish_display_style_sync(self, page, context=None, state=None) -> None:
+        """把当前调整对象的样式广播给显示控件卡片（UI 回显，不写页面参数）。"""
+        if page is None:
+            return
+        context = context or self.context_for(page)
+        if context is None:
+            return
+        state = state or self.state_for(page, context, create=False)
+        if not isinstance(state, Mapping):
+            return
+        self._publish(
+            "builtin.local_enhancement.display_style_sync",
+            self._display_style_sync_payload(page, context, state),
+        )
+
+    @staticmethod
+    def _page_display_style(page):
+        provenance = getattr(page, "provenance", None)
+        params = None
+        if isinstance(provenance, Mapping):
+            params = provenance.get("params")
+        elif provenance is not None:
+            try:
+                params = provenance.get("params")
+            except Exception:
+                params = None
+        if not isinstance(params, Mapping):
+            return None
+        raw = params.get("display_style")
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            return resolved_display_style(dict(raw))
+        except Exception:
+            return copy.deepcopy(dict(raw))
+
+    def _remember_display_style_baseline(self, page) -> None:
+        if page is None:
+            return
+        page_id = str(getattr(page, "page_id", "") or "")
+        if not page_id or page_id in self._display_style_observed:
+            return
+        style = self._page_display_style(page) or new_display_style()
+        self._display_style_observed[page_id] = copy.deepcopy(dict(style))
+
+    def _on_display_controls_style_changed(self, payload=None) -> None:
+        if self._closed or not isinstance(payload, Mapping):
+            return False
+        # 显示控件回显（外部目标样式同步 / 页面参数回读）不是用户提交。
+        if payload.get("echo") is True:
+            return False
+        # 自身写回页面触发的 workspace.page_updated 会让显示控件回读并广播样式；
+        # 写回期间的广播不得反向提交到增强目标。
+        if self._state_write_depth > 0:
+            return False
+        page_id = str(payload.get("page_id") or "")
+        raw_style = payload.get("style")
+        if not page_id or not isinstance(raw_style, Mapping):
+            return False
+        workspace = self._workspace
+        if workspace is None:
+            return False
+        try:
+            page = workspace.get_page(page_id)
+        except Exception:
+            page = None
+        if page is None:
+            return False
+        try:
+            style = resolved_display_style(dict(raw_style))
+        except Exception:
+            style = copy.deepcopy(dict(raw_style))
+        observed = self._display_style_observed.get(page_id)
+        if payload.get("target") is not True:
+            # 显示控件在页面参数更新后会以当前页面样式广播 style_changed 做回显
+            # （refresh_page_state 不带 target 标记）。仅当广播样式与已观察的页面
+            # 样式不同，才视为用户在卡片上真正提交了新的显示样式。
+            params_style = self._page_display_style(page)
+            if observed is None:
+                baseline = params_style if params_style is not None else new_display_style()
+                if same_display_style(baseline, style):
+                    self._display_style_observed[page_id] = copy.deepcopy(dict(style))
+                    return False
+            elif same_display_style(observed, style):
+                return False
+            elif params_style is not None and same_display_style(params_style, style):
+                # 页面样式参数从未变化（或与广播一致），且与上次观察不同：视为真实编辑。
+                pass
+        context = self.context_for(page)
+        state = self.state_for(page, context, create=False) if context is not None else None
+        if state is None:
+            return False
+        targets = []
+        if state.get("show_all_regions"):
+            targets = [(state, "background")] + [
+                (region, "style") for region in state.get("regions", [])
+            ]
+            if state.get("common"):
+                targets.append((state, "common_style"))
+        else:
+            region = selected_region(state)
+            if region is not None and state.get("common"):
+                targets = [(state, "common_style")]
+            elif region is not None:
+                targets = [(region, "style")]
+            else:
+                targets = [(state, "background")]
+        changed = False
+        for container, key in targets:
+            current = container.get(key)
+            if same_display_style(current, style):
+                continue
+            container[key] = copy.deepcopy(dict(style))
+            changed = True
+        if not changed:
+            if payload.get("target") is not True:
+                self._display_style_observed[page_id] = copy.deepcopy(dict(style))
+            return False
+        state["revision"] = int(state.get("revision", 0)) + 1
+        if payload.get("target") is not True:
+            self._display_style_observed[page_id] = copy.deepcopy(dict(style))
+        # 「全部显示」下背景跟随页面 display_style（render_support 的口径）；
+        # 显示控件在外部目标模式下只发 target 标记的回显、不写页面样式，
+        # 这里统一提交背景时把页面样式同步过去。
+        if payload.get("target") is True and state.get("show_all_regions"):
+            self._write_display_style_params(page, style, recompute=False)
+        self.notify_page_changed(page, state, recompute=True)
+        self.sync_views_for_page(page_id)
+        self.sync_cards()
+        self._publish(
+            "builtin.local_enhancement.display_style_committed",
+            {"page_id": page_id, "style": copy.deepcopy(dict(style))},
+        )
+        return True
+
+    # ------------------------------------------------------------------ 延迟锁定结算
+    @staticmethod
+    def _has_pending_locks(state) -> bool:
+        if not isinstance(state, Mapping):
+            return False
+        if state.get("common_lock_pending"):
+            return True
+        return any(r.get("lock_pending") for r in state.get("regions", []))
+
+    def freeze_pending_locks(self, page, *, context=None, state=None, recompute: bool = True) -> bool:
+        if page is None:
+            return False
+        context = context or self.context_for(page)
+        state = state or self.state_for(page, context, create=False)
+        if context is None or state is None or not self._has_pending_locks(state):
+            return False
+        fields = resolve_display_fields(context, state, background_range=None)
+        if not fields:
+            return False
+        changed = False
+        for record in fields.get("regions", []):
+            if record.get("status") != "ready":
+                continue
+            region = region_by_id(state, record.get("region_id"))
+            if region is None:
+                continue
+            data_range = record.get("data_range")
+            if data_range is None or float(data_range[1]) <= float(data_range[0]):
+                continue
+            if not state.get("common") and region.pop("lock_pending", False):
+                region["locked_range"] = (float(data_range[0]), float(data_range[1]))
+                changed = True
+            if state.get("common") and state.pop("common_lock_pending", False):
+                state["common_locked_range"] = (float(data_range[0]), float(data_range[1]))
+                changed = True
+        if changed:
+            state["revision"] = int(state.get("revision", 0)) + 1
+            self._write_state(self._fresh_page(page), state, recompute=bool(recompute))
+        return changed
+
+    def _freeze_pending_for_page(self, page_id: str) -> None:
+        if self._workspace is None or not page_id:
+            return
+        try:
+            page = self._workspace.get_page(str(page_id))
+        except Exception:
+            page = None
+        if page is not None:
+            try:
+                self.freeze_pending_locks(page, recompute=False)
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------ 刷新桥与事件
     def notify_page_changed(self, page, state=None, *, recompute: bool = True):
         """经公开工作区契约写回页面参数并触发页型提供者重算。"""
@@ -810,10 +1488,29 @@ class LocalEnhancementRuntime:
         return self._write_state(page, state, recompute=recompute)
 
     def _on_workspace_focus(self, payload=None) -> None:
+        page = self.active_page()
+        if page is not None:
+            self._remember_display_style_baseline(page)
+            self._freeze_pending_for_page(str(getattr(page, "page_id", "") or ""))
         self.sync_cards()
         self.sync_all_views()
+        if page is not None:
+            self._publish_display_style_sync(page)
 
     def _on_workspace_page_created(self, payload=None) -> None:
+        try:
+            self._maybe_inherit_enhancement(payload)
+        except Exception:
+            self._logger.exception("处理新页创建事件失败")
+        if isinstance(payload, Mapping):
+            page_id = str(payload.get("page_id") or "")
+            if page_id and self._workspace is not None:
+                try:
+                    created = self._workspace.get_page(page_id)
+                except Exception:
+                    created = None
+                if created is not None:
+                    self._remember_display_style_baseline(created)
         self.sync_cards()
 
     def _on_workspace_page_updated(self, payload=None) -> None:
@@ -823,6 +1520,7 @@ class LocalEnhancementRuntime:
         if page_id:
             self._contexts.pop(page_id, None)
             self._context_keys.pop(page_id, None)
+            self._freeze_pending_for_page(page_id)
             self.sync_views_for_page(page_id)
         self.sync_cards()
 
@@ -836,6 +1534,7 @@ class LocalEnhancementRuntime:
             self._context_keys.pop(page_id, None)
             self._fallback_params.pop(page_id, None)
             self._fallback_states.pop(page_id, None)
+            self._display_style_observed.pop(page_id, None)
             self._publish("builtin.local_enhancement.page_released", {"page_id": page_id})
         self.sync_cards()
 
@@ -870,6 +1569,10 @@ class LocalEnhancementRuntime:
         self._fallback_params.clear()
         self._fallback_states.clear()
         self._tool_views.clear()
+        self._color_band_clipboard = None
+        self._context_menu = None
+        self._context_menu_target_cache = None
+        self._context_menu_target_cached = False
         for card in list(self._cards):
             try:
                 if hasattr(card, "detach_runtime"):

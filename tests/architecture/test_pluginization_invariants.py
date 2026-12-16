@@ -211,26 +211,11 @@ PURE_DECORATOR_CALLS: Tuple[str, ...] = (
 
 #: Wave 0 存量：共享纯库导入期的既有顶层语句。值为 (命中数, 原因)。严格模式下必须为空。
 #: 命中数必须与当前检测结果一致：文件里新增违规必须同步登记，债务还清必须移除条目。
-IMPORT_SIDE_EFFECT_ALLOWLIST: Dict[str, Tuple[int, str]] = {
-    "bandscope/ui/theme.py": (1, "导入期安装调色板（全局状态副作用）；Wave 5 前改为惰性安装"),
-    "bandscope/exporting/publication_renderers.py": (1, "导入期填充模块内渲染族表"),
-    "bandscope/processing/display_transfer.py": (1, "导入期构造传输函数名称表"),
-    "bandscope/exporting/publication_models.py": (1, "导入期构造可拖拽文本 ID 集合"),
-}
+IMPORT_SIDE_EFFECT_ALLOWLIST: Dict[str, Tuple[int, str]] = {}
 
 #: Wave 0 存量：共享纯库里既有的业务 page_kind 分派。值为 (命中数, 原因)。严格模式下必须为空。
 #: 每条都注明责任角色；债务还清（改为扩展点分派或随插件迁移）后必须移除本条目。
-PAGE_KIND_ALLOWLIST: Dict[str, Tuple[int, str]] = {
-    "bandscope/core/local_enhancement.py": (1, "DISPLAY_PAGE_KINDS 白名单判断哪些页型启用局部增强显示；R6C 改为由 PageTypeProvider 声明"),
-    "bandscope/core/result_1d.py": (8, "1D 曲线页型到横轴键、导出标题与样式的映射；R7 改为页型提供者声明"),
-    "bandscope/processing/edc_operation.py": (3, "EDC 冻结来源对 axis_integral_crop / home 等页型的判断；R7 随 builtin.spectral_analysis 迁移"),
-    "bandscope/processing/scientific_analysis.py": (4, "Snapshot.kind 即页型，对 home 的判断写死在测量入口；R7 改为由调用方声明页型"),
-    "bandscope/ui/page_tree.py": (1, "PAGE_KIND_ICONS 字面量页型→图标表；R3 迁入 builtin.workspace 时改为扩展点贡献"),
-    "bandscope/ui/result_workspace.py": (3, "结果工作区对 control_panel / time_integral 的特判；R3 迁入 builtin.workspace 时改为扩展点分派"),
-    "bandscope/exporting/blender_batch.py": (3, "批量导出对 home / second_derivative / plugin_derived 的特判；R8 改由 PageTypeProvider 承担"),
-    "bandscope/exporting/publication_export.py": (2, "出版导出对 control_panel / home 的特判；R8 改由 PageTypeProvider.export_payload 承担"),
-    "bandscope/exporting/publication_models.py": (1, "出版模型对 second_derivative 的特判；R8 同上"),
-}
+PAGE_KIND_ALLOWLIST: Dict[str, Tuple[int, str]] = {}
 
 #: 契约规范 §5 的错误码全集（含成功码 ok）。
 EXPECTED_ERROR_CODES: Tuple[str, ...] = (

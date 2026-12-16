@@ -40,7 +40,7 @@ class Map2DMappingTests(unittest.TestCase):
 
     def test_uses_real_figure_canvas_with_rounded_clip_and_agg(self):
         from bandscope.ui.mpl_canvas import BandScopeFigureCanvas
-        from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
+        from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
         surface, snapshot = self.make_surface()
         surface.set_map(snapshot)

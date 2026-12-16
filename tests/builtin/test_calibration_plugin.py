@@ -2,6 +2,7 @@
 """builtin.calibration 2.0 插件验收：快照对话框、派生数据源、导出回读与 Agent 工具。"""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
@@ -676,6 +677,598 @@ class CalibrationPluginTests(unittest.TestCase):
         gone = shell.execute_command("builtin.calibration:open_momentum_dialog")
         self.assertFalse(gone.ok)
         self.assertEqual(gone.code, "unknown_command")
+
+    # ------------------------------------------------------------------ 迁自 1.x 对话框回归（快照化）
+    def _momentum_dialog(self, snapshot, **kwargs):
+        from bandscope.builtin.calibration.dialogs import MomentumCalibrationDialog
+
+        dialog = MomentumCalibrationDialog(snapshot, **kwargs)
+        dialog.show()
+        self.app.processEvents()
+        dialog.canvas.draw()
+        self.app.processEvents()
+        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def _energy_dialog(self, snapshot, **kwargs):
+        from bandscope.builtin.calibration.dialogs import EnergyCalibrationDialog
+
+        dialog = EnergyCalibrationDialog(snapshot, **kwargs)
+        dialog.show()
+        self.app.processEvents()
+        dialog.canvas.draw()
+        self.app.processEvents()
+        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def _press_momentum_point(self, dialog, point):
+        x = float(dialog.core.logical_to_physical("X", point[0], clamp=False))
+        y = float(dialog.core.logical_to_physical("Y", point[1], clamp=False))
+        dialog._on_canvas_press(
+            SimpleNamespace(button=1, inaxes=dialog.axes, xdata=x, ydata=y)
+        )
+        self.app.processEvents()
+
+    def _press_energy_index(self, dialog, logical_index):
+        dialog._on_canvas_press(
+            SimpleNamespace(
+                button=1,
+                inaxes=dialog.axes,
+                xdata=0.0,
+                ydata=dialog._physical_energy(logical_index),
+            )
+        )
+        self.app.processEvents()
+
+    def test_momentum_dialog_slice_controls_undo_clear_and_preview(self):
+        from bandscope.ui.dual_range_slider import DualRangeSlider
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._momentum_dialog(snapshot, energy_index=1, scan_index=1)
+        raw = np.asarray(dialog.raw_data)
+        self.assertEqual(dialog.energy_index, 1)
+        self.assertEqual(dialog.scan_index, 1)
+        self.assertEqual(dialog.unit_edit.text(), "Å⁻¹")
+        self.assertIn("eV", dialog.energy_value_label.text())
+        self.assertIn("fs", dialog.scan_value_label.text())
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[:, :, 1, 1].T)
+        self.assertIsInstance(dialog.energy_slider, DualRangeSlider)
+        self.assertIsInstance(dialog.scan_slider, DualRangeSlider)
+        for slider, index in ((dialog.energy_slider, 1), (dialog.scan_slider, 1)):
+            self.assertEqual(slider.value(), index)
+            self.assertTrue(slider.interval.locked)
+            self.assertEqual(slider.interval.length, 0.0)
+            self.assertTrue(slider.lock_badge.isVisible())
+            self.assertFalse(hasattr(slider, "input_length"))
+        self.assertFalse(hasattr(dialog, "colorbar"))
+        self.assertEqual(len(dialog.figure.axes), 1)
+        self.assertEqual(dialog.image.get_cmap().name, "magma")
+        self.assertIn("区间中心", dialog.subtitle_label.text())
+
+        # 选点、替换 P2、撤销与清空
+        self._press_momentum_point(dialog, (1, 2))
+        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=1e-6)
+        self.assertIsNone(dialog.point_b)
+        self._press_momentum_point(dialog, (3, 0))
+        np.testing.assert_allclose(dialog.point_b, (3.0, 0.0), atol=1e-6)
+        self.assertEqual(len(dialog._selection_line.get_xdata()), 2)
+        self.assertEqual(len(dialog._markers.get_offsets()), 2)
+        self._press_momentum_point(dialog, (2, 1))
+        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=1e-6)
+        np.testing.assert_allclose(dialog.point_b, (2.0, 1.0), atol=1e-6)
+        self.assertIn("P2", dialog.point_b_label.text())
+        self.assertNotIn("尚未选择", dialog.point_b_label.text())
+        dialog.undo_button.click()
+        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=1e-6)
+        self.assertIsNone(dialog.point_b)
+        self.assertEqual(len(dialog._selection_line.get_xdata()), 0)
+        dialog.undo_button.click()
+        self.assertIsNone(dialog.point_a)
+        self.assertFalse(dialog.undo_button.isEnabled())
+        self.assertFalse(dialog.clear_button.isEnabled())
+        self._press_momentum_point(dialog, (0, 0))
+        self._press_momentum_point(dialog, (3, 2))
+        dialog.clear_button.click()
+        self.assertIsNone(dialog.point_a)
+        self.assertIsNone(dialog.point_b)
+        self.assertEqual(len(dialog._markers.get_offsets()), 0)
+
+        # 切片滑条切换预览帧且保留已选逻辑点
+        self._press_momentum_point(dialog, (1, 2))
+        dialog.energy_slider.setValue(0)
+        self.app.processEvents()
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[:, :, 0, 1].T)
+        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=1e-6)
+        dialog.scan_slider.setValue(0)
+        self.app.processEvents()
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[:, :, 0, 0].T)
+        np.testing.assert_allclose(dialog.point_a, (1.0, 2.0), atol=1e-6)
+
+    def test_momentum_slice_slider_center_popup_keeps_length(self):
+        from bandscope.builtin.calibration.dialogs import CalibrationSliceSlider
+
+        slider = CalibrationSliceSlider("E", np.linspace(-1.0, 1.0, 11), index=5)
+        self.addCleanup(slider.coordinate_popup.close)
+        self.addCleanup(slider.deleteLater)
+        slider.show()
+        self.app.processEvents()
+        slider.lock_badge.click()
+        self.app.processEvents()
+        self.assertFalse(slider.interval.locked)
+        slider.interval.set_low(-0.5)
+        slider.interval.set_up(0.5)
+        slider.sync(slider.space, slider.interval)
+        self.assertTrue(slider._has_center_handle())
+        changes = []
+        values = []
+        slider.intervalChanged.connect(lambda: changes.append(True))
+        slider.valueChanged.connect(values.append)
+        slider._show_popup("center")
+        popup = slider.coordinate_popup
+        self.assertTrue(popup.isVisible())
+        self.assertAlmostEqual(popup.value_edit.value(), slider.interval.center, delta=1e-3)
+        self.assertIn("中心", popup.value_edit.accessibleName())
+        popup.value_edit.setValue(0.2)
+        popup.value_edit.editingFinished.emit()
+        self.assertAlmostEqual(slider.interval.center, 0.2)
+        self.assertAlmostEqual(slider.interval.length, 1.0)
+        self.assertAlmostEqual(slider.interval.low, -0.3)
+        self.assertAlmostEqual(slider.interval.up, 0.7)
+        self.assertEqual(changes, [True])
+        self.assertEqual(values, [6])
+        self.assertFalse(popup.isVisible())
+        slider.close()
+
+    def test_momentum_dialog_zero_selection_and_zero_only_signal(self):
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._momentum_dialog(snapshot)
+        zero_applies = []
+        calibration_applies = []
+        dialog.zero_apply_requested.connect(lambda point: zero_applies.append(point))
+        dialog.apply_requested.connect(lambda *args: calibration_applies.append(args))
+        self.assertIsNone(dialog.zero_point)
+        self.assertFalse(dialog._zero_marker.get_visible())
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
+        dialog.zero_button.click()
+        self.assertTrue(dialog.zero_button.isChecked())
+        self._press_momentum_point(dialog, (1.0, 1.5))
+        self.assertFalse(dialog.zero_button.isChecked())
+        np.testing.assert_allclose(dialog.zero_point, (1.0, 1.5), atol=1e-6)
+        self.assertIsNone(dialog.point_a)
+        self.assertTrue(dialog._zero_marker.get_visible())
+        self.assertTrue(dialog.clear_zero_button.isEnabled())
+        self.assertIn("K0", dialog.zero_value_label.text())
+        self.assertTrue(dialog.apply_zero_button.isEnabled())
+        dialog.apply_zero_button.click()
+        self.assertEqual(len(zero_applies), 1)
+        np.testing.assert_allclose(zero_applies[0], (1.0, 1.5), atol=1e-6)
+        self.assertEqual(calibration_applies, [])
+        self.assertIn("保留当前定标比例", dialog.status_label.text())
+        # 选零后继续选点不改变零位
+        self._press_momentum_point(dialog, (0, 0))
+        np.testing.assert_allclose(dialog.point_a, (0.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(dialog.zero_point, (1.0, 1.5), atol=1e-6)
+        dialog.clear_zero_button.click()
+        self.assertIsNone(dialog.zero_point)
+        self.assertFalse(dialog._zero_marker.get_visible())
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
+    def test_momentum_dialog_apply_contract_invalidation_and_coincident(self):
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._momentum_dialog(snapshot)
+        applies = []
+        saves = []
+        dialog.apply_requested.connect(lambda *args: applies.append(args))
+        dialog.save_requested.connect(lambda: saves.append(True))
+        self.assertFalse(dialog.save_button.isEnabled())
+        dialog.apply_button.click()
+        self.assertEqual(applies, [])
+
+        self._press_momentum_point(dialog, (0, 0))
+        self._press_momentum_point(dialog, (3, 2))
+        np.testing.assert_allclose(dialog.point_a, (0.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(dialog.point_b, (3.0, 2.0), atol=1e-6)
+        result = dialog._calibration()
+        self.assertAlmostEqual(
+            dialog.distance_input.value(), result.source_distance, delta=1e-4
+        )
+        self.assertIn(f"{result.source_distance:.7g}", dialog.source_distance_label.text())
+        self.assertEqual(dialog.scale_label.text(), "1 ×")
+        dialog.distance_input.setValue(12.5)
+        dialog.unit_edit.setText("1/Å")
+        dialog.apply_button.click()
+        self.assertEqual(len(applies), 1)
+        point_a, point_b, target, unit = applies[0]
+        np.testing.assert_allclose(point_a, dialog.point_a, atol=1e-6)
+        np.testing.assert_allclose(point_b, dialog.point_b, atol=1e-6)
+        self.assertEqual((target, unit), (12.5, "1/Å"))
+        self.assertFalse(dialog.save_button.isEnabled())
+        dialog.set_applied(False, "应用未成功")
+        self.assertFalse(dialog.save_button.isEnabled())
+        self.assertEqual(dialog.status_label.text(), "应用未成功")
+        dialog.apply_button.click()
+        self.assertEqual(len(applies), 2)
+        dialog.set_applied(True)
+        self.assertTrue(dialog.save_button.isEnabled())
+        dialog.save_button.click()
+        self.assertEqual(saves, [True])
+        dialog.set_saved(True, "已写入测试路径")
+        self.assertEqual(dialog.status_label.text(), "已写入测试路径")
+        self.assertTrue(dialog.save_button.isEnabled())
+        dialog.set_saved(False)
+        self.assertTrue(dialog.save_button.isEnabled())
+
+        changes = (
+            ("point", lambda: self._press_momentum_point(dialog, (2, 1))),
+            ("zero", lambda: (dialog.zero_button.click(), self._press_momentum_point(dialog, (1, 1)))),
+            ("distance", lambda: dialog.distance_input.setValue(7.0)),
+            ("unit", lambda: dialog.unit_edit.setText("nm⁻¹")),
+            ("energy", lambda: dialog.energy_slider.setValue(1)),
+            ("scan", lambda: dialog.scan_slider.setValue(1)),
+        )
+        for name, change in changes:
+            with self.subTest(change=name):
+                dialog.set_applied(True)
+                self.assertTrue(dialog.save_button.isEnabled())
+                change()
+                self.app.processEvents()
+                self.assertFalse(dialog.save_button.isEnabled())
+                self.assertIn("重新应用", dialog.status_label.text())
+
+        # 重合两点：拒绝且不发应用信号
+        coincident = self._momentum_dialog(snapshot)
+        emitted = []
+        coincident.apply_requested.connect(lambda *args: emitted.append(args))
+        self._press_momentum_point(coincident, (1, 1))
+        coincident._points.append(coincident.point_a)
+        coincident._refresh_points()
+        coincident.apply_button.click()
+        self.assertEqual(emitted, [])
+        self.assertFalse(coincident.save_button.isEnabled())
+        self.assertTrue(coincident.status_label.text())
+
+    def test_momentum_dialog_missing_unit_suggestion_and_theme(self):
+        from matplotlib.colors import to_hex
+        from bandscope.ui import theme
+
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        axes = list(snapshot.axes)
+        axes[0] = dataclasses.replace(axes[0], unit="")
+        axes[1] = dataclasses.replace(axes[1], unit="")
+        bare = dataclasses.replace(snapshot, axes=tuple(axes))
+        bare_dialog = self._momentum_dialog(bare)
+        self.assertEqual(bare_dialog.unit_edit.text(), "Å⁻¹")
+        bare_dialog.close()
+
+        previous = theme.current_theme()
+        dialog = self._momentum_dialog(snapshot)
+        try:
+            for name in ("dark", "light"):
+                theme.set_theme(name)
+                self.app.processEvents()
+                self.assertEqual(
+                    to_hex(dialog.figure.get_facecolor()).upper(), theme.BG_1.upper()
+                )
+                self.assertIn(theme.BG_2, dialog.styleSheet())
+                self.assertIn(theme.TEXT_2, dialog.point_hint_label.styleSheet())
+                self.assertIn(theme.TEXT_1, dialog.title_label.styleSheet())
+                for axis_label in (dialog.axes.xaxis.label, dialog.axes.yaxis.label):
+                    self.assertEqual(
+                        to_hex(axis_label.get_color()).upper(), theme.TEXT_2.upper()
+                    )
+                self.assertEqual(
+                    to_hex(dialog.axes.spines["bottom"].get_edgecolor()).upper(),
+                    theme.BORDER_HEX.upper(),
+                )
+        finally:
+            theme.set_theme(previous)
+            self.app.processEvents()
+
+    def test_energy_dialog_slice_plane_flip_and_sliders(self):
+        from bandscope.ui.dual_range_slider import DualRangeSlider
+        import matplotlib.patheffects as path_effects
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._energy_dialog(snapshot, normal_index=1, scan_index=1)
+        raw = np.asarray(dialog.raw_data)
+        self.assertEqual(dialog.plane, "XZ")
+        self.assertEqual(dialog.normal_axis, "Y")
+        self.assertEqual(dialog.normal_index, 1)
+        self.assertEqual(dialog.scan_index, 1)
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[:, 1, :, 1].T)
+        self.assertEqual(dialog.unit_edit.text(), "eV")
+        for slider in (dialog.normal_slider, dialog.scan_slider):
+            self.assertIsInstance(slider, DualRangeSlider)
+            self.assertTrue(slider.interval.locked)
+            self.assertEqual(slider.interval.length, 0.0)
+            self.assertTrue(slider.lock_badge.isVisible())
+            self.assertFalse(hasattr(slider, "input_length"))
+        self.assertFalse(hasattr(dialog, "colorbar"))
+        self.assertEqual(len(dialog.figure.axes), 1)
+        self.assertEqual(dialog.image.get_cmap().name, "magma")
+        self.assertIn("不做区间平均或求和", dialog.slice_hint_label.text())
+        for line, annotation in (
+            (dialog.reference_line, dialog.reference_annotation),
+            (dialog.second_line, dialog.second_annotation),
+        ):
+            self.assertEqual(line.get_linestyle(), "--")
+            self.assertLess(line.get_xdata()[0], 0.0)
+            self.assertGreater(line.get_xdata()[-1], 1.0)
+            self.assertTrue(
+                any(
+                    isinstance(effect, path_effects.withStroke)
+                    for effect in line.get_path_effects()
+                )
+            )
+            self.assertIs(annotation.get_transform(), dialog.axes.transAxes)
+
+        # 平面切换、切片滑条与翻转不改变强度数据
+        original = np.array(fixture["data"], copy=True)
+        dialog.plane_combo.setCurrentText("YZ")
+        self.app.processEvents()
+        self.assertEqual(dialog.plane, "YZ")
+        self.assertEqual(dialog.normal_axis, "X")
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[1, :, :, 1].T)
+        dialog.normal_slider.setValue(2)
+        dialog.scan_slider.setValue(0)
+        self.app.processEvents()
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[2, :, :, 0].T)
+        dialog.plane_combo.setCurrentText("XZ")
+        self.app.processEvents()
+        self.assertEqual(dialog.normal_index, 1)
+        np.testing.assert_array_equal(dialog.image.get_array(), raw[:, 1, :, 0].T)
+        before = np.asarray(dialog.image.get_array()).copy()
+        dialog.flip_checkbox.setChecked(True)
+        self.app.processEvents()
+        self.assertTrue(dialog.axes.yaxis_inverted())
+        np.testing.assert_array_equal(dialog.image.get_array(), before)
+        dialog.flip_checkbox.setChecked(False)
+        self.app.processEvents()
+        self.assertFalse(dialog.axes.yaxis_inverted())
+        np.testing.assert_array_equal(np.asarray(dialog.raw_data), original)
+
+    def test_energy_dialog_zero_only_fractional_reverse_and_coincident(self):
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._energy_dialog(snapshot)
+        zero_applies = []
+        calibration_applies = []
+        dialog.zero_apply_requested.connect(lambda index: zero_applies.append(index))
+        dialog.apply_requested.connect(lambda *args: calibration_applies.append(args))
+        self.assertIsNone(dialog.zero_index)
+        self.assertFalse(dialog.zero_line.get_visible())
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
+        # 仅应用零点：忽略不重合的参考线与目标间距
+        reference = dialog.reference_index
+        second = dialog.second_index
+        dialog.set_second_index(dialog.reference_index)
+        dialog.spacing_input.setValue(7.0)
+        dialog.zero_button.click()
+        self.assertTrue(dialog.zero_button.isChecked())
+        self._press_energy_index(dialog, 2.25)
+        self.assertFalse(dialog.zero_button.isChecked())
+        self.assertAlmostEqual(dialog.zero_index, 2.25, delta=0.04)
+        self.assertTrue(dialog.zero_line.get_visible())
+        self.assertTrue(dialog.zero_handle.get_visible())
+        self.assertTrue(dialog.clear_zero_button.isEnabled())
+        self.assertIn("E0", dialog.zero_value_label.text())
+        self.assertEqual(dialog.reference_index, dialog.second_index)
+        self.assertTrue(dialog.apply_zero_button.isEnabled())
+        dialog.apply_zero_button.click()
+        self.assertEqual(len(zero_applies), 1)
+        self.assertAlmostEqual(zero_applies[0], 2.25, delta=0.04)
+        self.assertEqual(calibration_applies, [])
+        self.assertIn("保留当前定标比例", dialog.status_label.text())
+        dialog.clear_zero_button.click()
+        self.assertIsNone(dialog.zero_index)
+        self.assertFalse(dialog.zero_line.get_visible())
+        self.assertFalse(dialog.clear_zero_button.isEnabled())
+        self.assertFalse(dialog.apply_zero_button.isEnabled())
+
+        # 分数逻辑索引：均匀只读能量轴与信号
+        dialog.set_reference_index(1.5)
+        dialog.set_second_index(4.0)
+        dialog.spacing_input.setValue(0.25)
+        dialog.unit_edit.setText("meV")
+        result = dialog._calibration()
+        expected = (np.arange(fixture["data"].shape[2], dtype=np.float64) - 1.5) * 0.25 / 2.5
+        np.testing.assert_allclose(result.energy, expected)
+        self.assertFalse(result.energy.flags.writeable)
+        self.assertEqual(result.source_spacing, 2.5)
+        self.assertEqual(result.target_spacing, 0.25)
+        self.assertAlmostEqual(result.scale, 0.1)
+        self.assertIn("2.5", dialog.source_spacing_label.text())
+        self.assertIn("0.1", dialog.scale_label.text())
+        dialog.apply_button.click()
+        self.assertEqual(calibration_applies, [(1.5, 4.0, 0.25, "meV")])
+        self.assertFalse(dialog.save_button.isEnabled())
+
+        # 反向参考线顺序保留带符号能量方向
+        dialog.set_reference_index(4.0)
+        dialog.set_second_index(1.0)
+        dialog.spacing_input.setValue(0.5)
+        reversed_result = dialog._calibration()
+        expected_reversed = (
+            np.arange(fixture["data"].shape[2], dtype=np.float64) - 4.0
+        ) * 0.5 / -3.0
+        np.testing.assert_allclose(reversed_result.energy, expected_reversed)
+        self.assertLess(reversed_result.scale, 0.0)
+
+        # 重合参考线：拒绝且不发应用信号
+        coincident = self._energy_dialog(snapshot)
+        emitted = []
+        coincident.apply_requested.connect(lambda *args: emitted.append(args))
+        coincident.set_second_index(coincident.reference_index)
+        coincident.apply_button.click()
+        self.assertEqual(emitted, [])
+        self.assertFalse(coincident.save_button.isEnabled())
+        self.assertTrue(coincident.status_label.text())
+        self.assertEqual(coincident.source_spacing_label.text(), "–")
+
+
+    def test_energy_dialog_drags_lines_before_and_after_flip(self):
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._energy_dialog(snapshot)
+
+        def drag(name, target_index):
+            current = {
+                "reference": dialog.reference_index,
+                "second": dialog.second_index,
+                "zero": dialog.zero_index,
+            }[name]
+            x0, y0 = dialog._line_transform.transform(
+                (0.5, dialog._physical_energy(current))
+            )
+            x1, y1 = dialog._line_transform.transform(
+                (0.5, dialog._physical_energy(target_index))
+            )
+            dialog._on_canvas_press(
+                SimpleNamespace(
+                    button=1, inaxes=dialog.axes, x=x0, y=y0,
+                    xdata=0.0, ydata=dialog._physical_energy(current),
+                )
+            )
+            dialog._on_canvas_motion(
+                SimpleNamespace(
+                    button="none", inaxes=dialog.axes, x=x1, y=y1,
+                    xdata=0.0, ydata=dialog._physical_energy(target_index),
+                )
+            )
+            dialog._on_canvas_release(
+                SimpleNamespace(
+                    button=1, inaxes=dialog.axes, x=x1, y=y1,
+                    xdata=0.0, ydata=dialog._physical_energy(target_index),
+                )
+            )
+            self.app.processEvents()
+
+        drag("reference", 2.25)
+        self.assertAlmostEqual(dialog.reference_index, 2.25, delta=0.04)
+        self.assertIn("逻辑 2.2", dialog.reference_value_label.text())
+        dialog.flip_checkbox.setChecked(True)
+        self.app.processEvents()
+        dialog.canvas.draw()
+        self.app.processEvents()
+        drag("second", 0.5)
+        self.assertAlmostEqual(dialog.second_index, 0.5, delta=0.04)
+        self.assertTrue(dialog.axes.yaxis_inverted())
+        self.assertNotEqual(dialog.reference_index, dialog.second_index)
+
+    def test_energy_dialog_apply_save_invalidation_adopt_and_theme(self):
+        from matplotlib.colors import to_hex
+        from bandscope.ui import theme
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        dialog = self._energy_dialog(snapshot, normal_index=1, scan_index=1)
+        applies = []
+        saves = []
+        dialog.apply_requested.connect(lambda *args: applies.append(args))
+        dialog.save_requested.connect(lambda: saves.append(True))
+        dialog.set_applied(True)
+        self.assertTrue(dialog.save_button.isEnabled())
+        dialog.save_button.click()
+        self.assertEqual(saves, [True])
+        dialog.set_saved(True, "已写入测试路径")
+        self.assertEqual(dialog.status_label.text(), "已写入测试路径")
+        self.assertTrue(dialog.save_button.isEnabled())
+
+        changes = (
+            ("reference", lambda: dialog.set_reference_index(1.25)),
+            ("second", lambda: dialog.set_second_index(3.5)),
+            ("zero", lambda: (dialog.zero_button.click(), self._press_energy_index(dialog, 2.25))),
+            ("spacing", lambda: dialog.spacing_input.setValue(2.0)),
+            ("unit", lambda: dialog.unit_edit.setText("meV")),
+            ("plane", lambda: dialog.plane_combo.setCurrentText("YZ")),
+            ("normal", lambda: dialog.normal_slider.setValue(2)),
+            ("scan", lambda: dialog.scan_slider.setValue(0)),
+            ("flip", lambda: dialog.flip_checkbox.setChecked(True)),
+        )
+        for name, change in changes:
+            with self.subTest(change=name):
+                dialog.set_applied(True)
+                self.assertTrue(dialog.save_button.isEnabled())
+                change()
+                self.app.processEvents()
+                self.assertFalse(dialog.save_button.isEnabled())
+                self.assertIn("重新应用", dialog.status_label.text())
+
+        # 成功应用后采纳新快照坐标且不改原始数据
+        adopt = self._energy_dialog(snapshot, normal_index=1, scan_index=1)
+        adopt.set_reference_index(1.0)
+        adopt.set_second_index(4.0)
+        adopt.spacing_input.setValue(0.3)
+        adopt.unit_edit.setText("meV")
+        result = adopt._calibration()
+        axes = list(snapshot.axes)
+        axes[2] = dataclasses.replace(axes[2], values=result.energy, unit="meV")
+        calibrated = dataclasses.replace(snapshot, axes=tuple(axes))
+        old_mesh = adopt.image
+        adopt.set_applied(False, "尚未应用", snapshot=calibrated)
+        np.testing.assert_array_equal(adopt.energy, np.asarray(snapshot.axes[2].values))
+        self.assertIs(adopt.image, old_mesh)
+        adopt.set_applied(True, snapshot=calibrated)
+        np.testing.assert_array_equal(adopt.energy, result.energy)
+        np.testing.assert_array_equal(adopt.raw_data, fixture["data"])
+        self.assertIsNot(adopt.image, old_mesh)
+        np.testing.assert_array_equal(adopt.image.get_array(), np.asarray(fixture["data"])[:, 1, :, 1].T)
+        self.assertIn("E (meV)", adopt.axes.get_ylabel())
+        self.assertTrue(adopt.save_button.isEnabled())
+        # 重复应用时新间距按新快照坐标折算比例
+        adopt.set_reference_index(1.0)
+        adopt.set_second_index(4.0)
+        adopt.spacing_input.setValue(0.6)
+        self.assertAlmostEqual(float(adopt.scale_label.text().split()[0]), 0.2, places=4)
+
+        # 固定操作区与主题切换
+        self.assertIs(adopt.apply_button.parentWidget(), adopt.action_area)
+        self.assertIs(adopt.apply_zero_button.parentWidget(), adopt.action_area)
+        self.assertIs(adopt.save_button.parentWidget(), adopt.action_area)
+        previous = theme.current_theme()
+        try:
+            for name in ("dark", "light"):
+                theme.set_theme(name)
+                self.app.processEvents()
+                self.assertEqual(
+                    to_hex(adopt.figure.get_facecolor()).upper(), theme.BG_1.upper()
+                )
+                self.assertIn(theme.BG_2, adopt.styleSheet())
+                self.assertIn(theme.TEXT_1, adopt.title_label.styleSheet())
+                for axis_label in (adopt.axes.xaxis.label, adopt.axes.yaxis.label):
+                    self.assertEqual(
+                        to_hex(axis_label.get_color()).upper(), theme.TEXT_2.upper()
+                    )
+                self.assertEqual(
+                    to_hex(adopt.axes.spines["bottom"].get_edgecolor()).upper(),
+                    theme.BORDER_HEX.upper(),
+                )
+                for annotation in (adopt.reference_annotation, adopt.second_annotation):
+                    self.assertEqual(
+                        to_hex(annotation.get_bbox_patch().get_facecolor()).upper(),
+                        theme.BG_1.upper(),
+                    )
+        finally:
+            theme.set_theme(previous)
+            self.app.processEvents()
+
 
 
 if __name__ == "__main__":

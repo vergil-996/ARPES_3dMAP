@@ -11,6 +11,7 @@ SLOT_EXPORT_TOOLBAR = "builtin.export:toolbar_export"
 SLOT_BLENDER_TOOLBAR = "builtin.export:toolbar_blender"
 SLOT_TOOL_EXPORT = "builtin.export:floating_export"
 SLOT_MENU_EXPORT = "builtin.export:context_export"
+SLOT_LOAD_BLENDER_RECIPE = "builtin.export:context_load_blender_recipe"
 
 
 def _resolve(ctx: Any, service_id: str) -> Any:
@@ -154,7 +155,21 @@ def blender_toolbar_widget(parent: Any, ctx: Any) -> Any:
     return button
 
 
+def _show_blender_dialog(dialog: Any) -> Any:
+    show_export = getattr(dialog, "show_export", None)
+    try:
+        if callable(show_export):
+            show_export()
+        else:
+            dialog.show()
+    except Exception:
+        pass
+    return dialog
+
+
 def _open_blender_dialog(ctx: Any, button: Any = None) -> Any:
+    from .blender_project_dialog import BlenderProjectDialog
+
     dialog = getattr(button, "_blender_dialog", None) if button is not None else None
     if dialog is None:
         parent = None
@@ -163,24 +178,18 @@ def _open_blender_dialog(ctx: Any, button: Any = None) -> Any:
                 parent = button.window()
             except Exception:
                 parent = None
-        dialog = BlenderProjectDialog(parent, ctx)
+        dialog = BlenderProjectDialog(ctx, parent)
         if button is not None:
             button._blender_dialog = dialog
-    try:
-        dialog.show()
-    except Exception:
-        pass
-    return dialog
+    return _show_blender_dialog(dialog)
 
 
 def _run_blender_dialog(ctx: Any, parent: Any = None) -> Any:
     """打开 Blender 工程导出对话框（返回对话框实例，便于测试与复用）。"""
-    dialog = BlenderProjectDialog(parent, ctx)
-    try:
-        dialog.show()
-    except Exception:
-        pass
-    return dialog
+    from .blender_project_dialog import BlenderProjectDialog
+
+    dialog = BlenderProjectDialog(ctx, parent)
+    return _show_blender_dialog(dialog)
 
 
 def tool_export_widget(parent: Any, ctx: Any) -> Any:
@@ -208,342 +217,53 @@ def export_menu_action_factory(ctx: Any):
     return action
 
 
-class PublicationExportDialog:
-    """轻量出版图导出对话框：按页面声明的出版格式导出（懒导入 Qt）。"""
+def _run_load_blender_recipe(ctx: Any) -> Any:
+    try:
+        from PyQt5.QtWidgets import QFileDialog
+    except Exception:
+        return None
+    path, _selected = QFileDialog.getOpenFileName(
+        None,
+        "载入复现配置（视图 / Blender）",
+        "",
+        "Blender 复现配置 (*.blend.bsview.json *.bsview.json);;所有文件 (*)",
+    )
+    if not path:
+        return None
+    from .blender_project_dialog import load_recipe_by_format_dialog
 
-    def __init__(self, parent: Any = None, ctx: Any = None, page_id: str = "") -> None:
-        from PyQt5.QtWidgets import (
-            QComboBox,
-            QDialog,
-            QDialogButtonBox,
-            QDoubleSpinBox,
-            QFormLayout,
-            QLineEdit,
-            QVBoxLayout,
-        )
-
-        self._ctx = ctx
-        self._page_id = page_id or _active_page_id(ctx)
-        self._dialog = QDialog(parent)
-        self._dialog.setObjectName("publication_export_dialog")
-        self._dialog.setWindowTitle("出版图导出")
-        layout = QVBoxLayout(self._dialog)
-        form = QFormLayout()
-        self._format_combo = QComboBox(self._dialog)
-        formats = [fmt for fmt in _formats_for(ctx, self._page_id) if fmt in ("png", "pdf", "svg")]
-        self._format_combo.addItems(formats)
-        form.addRow("格式", self._format_combo)
-        self._dpi_spin = QDoubleSpinBox(self._dialog)
-        self._dpi_spin.setRange(72.0, 2400.0)
-        self._dpi_spin.setValue(300.0)
-        form.addRow("DPI", self._dpi_spin)
-        self._width_spin = QDoubleSpinBox(self._dialog)
-        self._width_spin.setRange(20.0, 300.0)
-        self._width_spin.setValue(89.0)
-        form.addRow("宽度 (mm)", self._width_spin)
-        self._path_edit = QLineEdit(self._dialog)
-        self._path_edit.setObjectName("publication_export_path")
-        form.addRow("输出路径", self._path_edit)
-        layout.addLayout(form)
-        from PyQt5.QtWidgets import QCheckBox
-        self._recipe_check = QCheckBox("同时保存视图配方旁车 (.bsview.json)", self._dialog)
-        self._recipe_check.setObjectName("publication_export_recipe_check")
-        self._recipe_check.setChecked(True)
-        layout.addWidget(self._recipe_check)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self._dialog)
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self._dialog.reject)
-        layout.addWidget(buttons)
-
-    def exec_(self) -> int:
-        return int(self._dialog.exec_())
-
-    def _on_accept(self) -> None:
-        if self._format_combo.count() == 0:
-            _toast(self._ctx, "warning", "当前页面类型未声明出版图导出格式（png/pdf/svg）。")
-            return
-        path = str(self._path_edit.text() or "").strip()
-        if not path:
-            return
-        fmt = str(self._format_combo.currentText() or "")
-        suffix = "." + fmt
-        if not os.path.splitext(path)[1]:
-            path += suffix
-        shell = _resolve(self._ctx, CORE_SHELL)
-        export_ok = False
-        if shell is not None:
-            try:
-                command = shell.execute_command(
-                    "builtin.export:export_page",
-                    page_id=self._page_id,
-                    format_id=fmt,
-                    target_path=path,
-                    overwrite=True,
-                )
-                receipt = getattr(command, "result", command)
-                export_ok = bool(getattr(command, "ok", True)) and bool(getattr(receipt, "ok", False))
-                if not export_ok:
-                    _toast(self._ctx, "error", str(getattr(receipt, "message", "") or "出版图导出失败。"))
-            except Exception as exc:
-                _toast(self._ctx, "error", f"出版图导出失败：{exc}")
-        else:
-            service = _resolve(self._ctx, CORE_EXPORT)
-            if service is not None:
-                try:
-                    receipt = service.export_page(self._page_id, fmt, path, overwrite=True)
-                    export_ok = bool(getattr(receipt, "ok", False))
-                    if not export_ok:
-                        _toast(self._ctx, "error", str(getattr(receipt, "message", "") or "出版图导出失败。"))
-                except Exception as exc:
-                    _toast(self._ctx, "error", f"出版图导出失败：{exc}")
-        if export_ok and self._recipe_check.isChecked():
-            from bandscope.core.view_recipe import sidecar_path
-            persistence = _resolve(self._ctx, CORE_PERSISTENCE)
-            if persistence is not None:
-                try:
-                    recipe_receipt = persistence.save_recipe(target_path=sidecar_path(path))
-                    if not getattr(recipe_receipt, "ok", False):
-                        _toast(
-                            self._ctx,
-                            "warning",
-                            str(getattr(recipe_receipt, "message", "") or "保存配方旁车失败。"),
-                        )
-                except Exception as exc:
-                    _toast(self._ctx, "warning", f"保存配方旁车失败：{exc}")
-            else:
-                _toast(self._ctx, "warning", "持久化服务不可用，未写入配方旁车。")
-        self._dialog.accept()
+    result, _dialog = load_recipe_by_format_dialog(ctx, str(path))
+    if result.get("ok"):
+        _toast(ctx, "info", str(result.get("message") or "复现配置已载入。"))
+    else:
+        _toast(ctx, "error", str(result.get("message") or "载入复现配置失败。"))
+    return result
 
 
-class CurveStyleEditor:
-    """轻量曲线样式编辑器（出版导出样式参数的界面承接）。"""
+def load_blender_recipe_menu_action(ctx: Any):
+    """模块级工厂：右键菜单「载入复现配置（视图 / Blender）…」。"""
+    from PyQt5.QtWidgets import QAction
 
-    def __init__(self, parent: Any = None, ctx: Any = None) -> None:
-        from PyQt5.QtWidgets import QDoubleSpinBox, QFormLayout, QLineEdit, QWidget
-
-        parent_widget = parent if isinstance(parent, QWidget) else None
-        self.widget = QWidget(parent_widget)
-        self.widget.setObjectName("curve_style_editor")
-        layout = QFormLayout(self.widget)
-        self.title_edit = QLineEdit(self.widget)
-        self.title_edit.setObjectName("curve_style_title")
-        layout.addRow("标题", self.title_edit)
-        self.linewidth_spin = QDoubleSpinBox(self.widget)
-        self.linewidth_spin.setRange(0.1, 10.0)
-        self.linewidth_spin.setSingleStep(0.1)
-        self.linewidth_spin.setValue(0.8)
-        layout.addRow("线宽", self.linewidth_spin)
-
-    def overrides(self) -> Dict[str, Any]:
-        result: Dict[str, Any] = {}
-        title = str(self.title_edit.text() or "").strip()
-        if title:
-            result["title_text"] = title
-        return result
+    action = QAction("载入复现配置（视图 / Blender）…")
+    action.setObjectName("load_blender_recipe_menu_action")
+    action.triggered.connect(lambda _checked=False, _ctx=ctx: _run_load_blender_recipe(_ctx))
+    return action
 
 
-class BlenderExportPanel:
-    """Blender 工程导出面板：选择 3D 页面、输出路径并启动真实工程任务。"""
-
-    def __init__(self, parent: Any = None, ctx: Any = None) -> None:
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import (
-            QCheckBox,
-            QHBoxLayout,
-            QLabel,
-            QLineEdit,
-            QListWidget,
-            QListWidgetItem,
-            QPushButton,
-            QVBoxLayout,
-            QWidget,
-        )
-
-        parent_widget = parent if isinstance(parent, QWidget) else None
-        self._ctx = ctx
-        self.last_result = None
-        self.widget = QWidget(parent_widget)
-        self.widget.setObjectName("blender_export_panel")
-        layout = QVBoxLayout(self.widget)
-        self.status_label = QLabel(self._status_text(), self.widget)
-        self.status_label.setObjectName("blender_export_status")
-        layout.addWidget(self.status_label)
-
-        blender_row = QHBoxLayout()
-        self.blender_path_edit = QLineEdit(self.widget)
-        self.blender_path_edit.setObjectName("blender_executable_path")
-        self.blender_path_edit.setPlaceholderText("Blender 可执行文件路径（留空自动探测）")
-        try:
-            store = ctx.settings_store() if ctx is not None else None
-            if store is not None:
-                self.blender_path_edit.setText(str(store.get("blender_path") or ""))
-        except Exception:
-            pass
-        blender_row.addWidget(QLabel("Blender", self.widget))
-        blender_row.addWidget(self.blender_path_edit)
-        self.detect_button = QPushButton("检测", self.widget)
-        self.detect_button.setObjectName("blender_detect_button")
-        self.detect_button.clicked.connect(self._on_detect)
-        blender_row.addWidget(self.detect_button)
-        layout.addLayout(blender_row)
-
-        self.page_list = QListWidget(self.widget)
-        self.page_list.setObjectName("blender_page_list")
-        try:
-            from . import blender as blender_support
-            candidates = blender_support.list_blender_candidate_pages(ctx)
-            if not candidates:
-                candidates = blender_support.list_blender_exportable_pages(ctx)
-        except Exception:
-            candidates = []
-        for index, record in enumerate(candidates):
-            item = QListWidgetItem(str(record.get("title") or record.get("page_id")))
-            item.setData(Qt.UserRole, str(record.get("page_id") or ""))
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if index == 0 else Qt.Unchecked)
-            self.page_list.addItem(item)
-        layout.addWidget(QLabel("3D 页面", self.widget))
-        layout.addWidget(self.page_list)
-
-        output_row = QHBoxLayout()
-        self.path_edit = QLineEdit(self.widget)
-        self.path_edit.setObjectName("blender_output_path")
-        self.path_edit.setPlaceholderText("输出 .blend 工程路径")
-        output_row.addWidget(QLabel("输出工程", self.widget))
-        output_row.addWidget(self.path_edit)
-        self.browse_button = QPushButton("浏览…", self.widget)
-        self.browse_button.setObjectName("blender_browse_button")
-        self.browse_button.clicked.connect(self._on_browse)
-        output_row.addWidget(self.browse_button)
-        layout.addLayout(output_row)
-
-        self.save_recipe_check = QCheckBox("同时保存 Blender 复现配置 (.blend.bsview.json)", self.widget)
-        self.save_recipe_check.setObjectName("blender_save_recipe_check")
-        self.save_recipe_check.setToolTip("需要页面具备可用的旧版科学配方；新页面默认不勾选。")
-        self.save_recipe_check.setChecked(False)
-        layout.addWidget(self.save_recipe_check)
-
-        self.export_button = QPushButton("开始导出", self.widget)
-        self.export_button.setObjectName("blender_export_button")
-        self.export_button.clicked.connect(lambda _checked=False: self.start_export())
-        layout.addWidget(self.export_button)
-
-    def _status_text(self) -> str:
-        try:
-            from . import blender as blender_support
-            preferred = ""
-            try:
-                preferred = str(self.blender_path_edit.text() or "").strip()
-            except Exception:
-                preferred = ""
-            capabilities = blender_support.blender_capabilities(preferred_path=preferred or None)
-        except Exception:
-            capabilities = {}
-        if capabilities.get("available"):
-            return f"Blender：{capabilities.get('executable')}"
-        error = str(capabilities.get("error") or "")
-        return "未检测到 Blender：请先安装或在设置中指定可执行文件路径。" + (f"（{error}）" if error else "")
-
-    def _on_detect(self) -> None:
-        preferred = str(self.blender_path_edit.text() or "").strip() or None
-        try:
-            from . import blender as blender_support
-            executable = blender_support.resolve_blender_executable(self._ctx, preferred)
-            if executable is None:
-                _toast(self._ctx, "warning", "未检测到有效的 Blender 可执行文件。")
-                return
-            self.blender_path_edit.setText(str(executable))
-            blender_support.remember_blender_executable(self._ctx, executable)
-            self.status_label.setText(self._status_text())
-            _toast(self._ctx, "info", f"已检测到 Blender：{executable}")
-        except Exception as exc:
-            _toast(self._ctx, "error", f"Blender 检测失败：{exc}")
-            return
-
-    def _on_browse(self) -> None:
-        try:
-            from PyQt5.QtWidgets import QFileDialog
-        except Exception:
-            return
-        path, _selected = QFileDialog.getSaveFileName(
-            self.widget,
-            "导出 Blender 工程",
-            str(self.path_edit.text() or ""),
-            "Blender 工程 (*.blend)",
-        )
-        if path:
-            if not str(path).lower().endswith(".blend"):
-                path = str(path) + ".blend"
-            self.path_edit.setText(str(path))
-
-    def selected_page_ids(self) -> List[str]:
-        from PyQt5.QtCore import Qt
-        selected = []
-        for index in range(self.page_list.count()):
-            item = self.page_list.item(index)
-            if item.checkState() == Qt.Checked:
-                page_id = str(item.data(Qt.UserRole) or "")
-                if page_id:
-                    selected.append(page_id)
-        return selected
-
-    def start_export(self, overwrite: bool = False) -> bool:
-        page_ids = self.selected_page_ids()
-        if not page_ids:
-            self.status_label.setText("请至少勾选一个 3D 页面。")
-            _toast(self._ctx, "warning", "请至少勾选一个 3D 页面。")
-            return False
-        path = str(self.path_edit.text() or "").strip()
-        if not path:
-            self.status_label.setText("请选择输出 .blend 工程路径。")
-            _toast(self._ctx, "warning", "请选择输出 .blend 工程路径。")
-            return False
-        if not path.lower().endswith(".blend"):
-            path = path + ".blend"
-            self.path_edit.setText(path)
-        try:
-            from . import blender as blender_support
-            self.status_label.setText("正在导出 Blender 工程…")
-            result = blender_support.export_blender_project(
-                self._ctx,
-                target_path=path,
-                page_ids=page_ids,
-                overwrite=bool(overwrite),
-                save_recipe=bool(self.save_recipe_check.isChecked()),
-                blender_path=str(self.blender_path_edit.text() or "").strip() or None,
-            )
-        except Exception as exc:
-            self.status_label.setText(f"Blender 导出失败：{exc}")
-            _toast(self._ctx, "error", f"Blender 导出失败：{exc}")
-            return False
-        self.last_result = result
-        self.status_label.setText(f"Blender 工程已导出：{result.blend_path}")
-        _toast(self._ctx, "info", f"Blender 工程已导出：{result.blend_path}")
-        return True
-
-
-class BlenderProjectDialog:
-    """Blender 工程导出对话框：嵌入真实导出面板并可直接启动任务。"""
-
-    def __init__(self, parent: Any = None, ctx: Any = None) -> None:
-        from PyQt5.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
-
-        self._ctx = ctx
-        self._dialog = QDialog(parent)
-        self._dialog.setObjectName("blender_project_dialog")
-        self._dialog.setWindowTitle("Blender 工程导出")
-        layout = QVBoxLayout(self._dialog)
-        self.panel = BlenderExportPanel(self._dialog, ctx)
-        layout.addWidget(self.panel.widget)
-        buttons = QDialogButtonBox(QDialogButtonBox.Close, self._dialog)
-        buttons.rejected.connect(self._dialog.reject)
-        layout.addWidget(buttons)
-
-    def show(self) -> None:
-        self._dialog.show()
-
-    def exec_(self) -> int:
-        return int(self._dialog.exec_())
+def __getattr__(name: str) -> Any:
+    """按需懒导入完整出版图/Blender 对话框与编辑器（保持插件入口零 Qt 导入）。"""
+    if name == "PublicationExportDialog":
+        from .publication_dialog import PublicationExportDialog as value
+    elif name == "CurveStyleEditor":
+        from .curve_style_editor import CurveStyleEditor as value
+    elif name == "BlenderExportPanel":
+        from .blender_panel import BlenderExportPanel as value
+    elif name == "BlenderProjectDialog":
+        from .blender_project_dialog import BlenderProjectDialog as value
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 __all__ = [
@@ -553,10 +273,12 @@ __all__ = [
     "PublicationExportDialog",
     "SLOT_BLENDER_TOOLBAR",
     "SLOT_EXPORT_TOOLBAR",
+    "SLOT_LOAD_BLENDER_RECIPE",
     "SLOT_MENU_EXPORT",
     "SLOT_TOOL_EXPORT",
     "blender_toolbar_widget",
     "export_menu_action_factory",
     "export_toolbar_widget",
+    "load_blender_recipe_menu_action",
     "tool_export_widget",
 ]

@@ -25,10 +25,19 @@ import numpy as np
 from PyQt5.QtCore import QObject, QRectF, Qt
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
+from matplotlib import transforms as mtransforms
 from matplotlib.figure import Figure
 
 import bandscope.ui.theme as theme
+from bandscope.builtin.canvas.axis_title_controller import (
+    AxisTitleController,
+    AxisTitleDialog,
+    AxisTitleState,
+    RESTORE_DEFAULT_TEXT,
+    axis_title_key,
+)
 from bandscope.builtin.canvas.geometry2d import Canvas2DMapper, Map2DTransform
+from bandscope.builtin.canvas.plot_coordinate_tooltip import PlotCoordinateTooltip
 from bandscope.builtin.canvas.geometry3d import VolumeGeometry
 from bandscope.contracts.canvas import (
     Box3D,
@@ -50,7 +59,7 @@ from bandscope.contracts.canvas import (
 )
 from bandscope.contracts.data import Curve, DataKind, DataSnapshot, Map2D
 from bandscope.ui.mpl_canvas import BandScopeFigureCanvas
-from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
+from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
 _LOGGER = logging.getLogger("bandscope.canvas.surfaces")
 
@@ -235,7 +244,7 @@ class ViewFrameHost(QWidget):
         if self._overlay_frame is not None:
             return
         try:
-            from bandscope.ui.view_frame_overlay import ViewFrameOverlay
+            from bandscope.ui.frame_overlay import ViewFrameOverlay
 
             self._overlay_frame = ViewFrameOverlay(
                 self, inset=0, ring_width=2, radius=self._radius
@@ -329,6 +338,35 @@ def _event_position(event: Any):
         except Exception:
             continue
     return 0.0, 0.0
+
+
+def _is_right_button_menu_event(event: Any) -> bool:
+    """识别右键按下 / 上下文菜单请求事件。"""
+    try:
+        from PyQt5.QtCore import QEvent, Qt as QtCore
+
+        event_type = event.type()
+        if event_type == QEvent.ContextMenu:
+            return True
+        if event_type == QEvent.MouseButtonPress:
+            return event.button() == QtCore.RightButton
+    except Exception:
+        pass
+    return False
+
+
+def _global_position(watched: Any, vx: float, vy: float) -> Any:
+    """把控件局部坐标换算成屏幕全局坐标；无法换算时退回局部坐标。"""
+    try:
+        from PyQt5.QtCore import QPoint
+
+        point = QPoint(int(round(float(vx))), int(round(float(vy))))
+        mapper = getattr(watched, "mapToGlobal", None)
+        if callable(mapper):
+            return mapper(point)
+        return point
+    except Exception:
+        return None
 
 
 def _phase_from_mouse_event(event: Any) -> Optional[str]:
@@ -625,11 +663,25 @@ def draw_overlay_items_2d(ax, items: Sequence[Any], transform: Optional[Map2DTra
 class BuiltinSurface2D:
     """内置 1D/2D 渲染面（真实 `BandScopeFigureCanvas`）。"""
 
-    def __init__(self, *, view_id: str = "", parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        *,
+        view_id: str = "",
+        parent: Optional[QWidget] = None,
+        axis_title_state: Optional[AxisTitleState] = None,
+    ) -> None:
         ensure_qt_application()
         self.view_id = str(view_id or "")
         self._closed = False
         self._focused = False
+        self._focus_known = False
+        self._page_id = ""
+        self._snapshot_page_id = ""
+        self._axis_keys: Optional[Tuple[str, str]] = None
+        self._axis_title_state = (
+            axis_title_state if isinstance(axis_title_state, AxisTitleState) else AxisTitleState()
+        )
+        self._slice_locator_host: Any = None
         self._e_flipped = False
         self._z_rotated = False
         self._rotation_deg = 0.0
@@ -641,6 +693,7 @@ class BuiltinSurface2D:
         self._overlay_artists: list = []
         self._dispatch_sink: Any = None
         self._escape_sink: Any = None
+        self._context_sink: Any = None
         self._event_bridge: Any = None
 
         self.figure = Figure(figsize=(5.0, 4.0), dpi=100.0, facecolor=theme.CANVAS_BG)
@@ -656,9 +709,87 @@ class BuiltinSurface2D:
                 _LOGGER.debug("2D 画布圆角半径设置失败", exc_info=True)
         self.ax = self.figure.add_subplot(111)
         self.ax.set_facecolor(theme.CANVAS_BG)
+        self._tooltip = PlotCoordinateTooltip(
+            self.canvas,
+            self.ax,
+            context_provider=self._tooltip_context,
+            active_provider=self._surface_active,
+        )
+        self._axis_title_controller = AxisTitleController(
+            self.canvas,
+            self.ax,
+            self._axis_title_state,
+            title_context=self._axis_title_context,
+            edit_request=self._request_axis_title_edit,
+            active_provider=self._surface_active,
+            cursor_sink=self._set_axis_title_cursor,
+            on_change=self._on_axis_title_changed,
+            draw=self._redraw_axis_titles,
+        )
 
     def widget(self) -> QWidget:
         return self.canvas
+
+    @property
+    def plot_coordinate_tooltip(self) -> PlotCoordinateTooltip:
+        return self._tooltip
+
+    @property
+    def axis_title_controller(self) -> AxisTitleController:
+        return self._axis_title_controller
+
+    @property
+    def axis_title_state(self) -> AxisTitleState:
+        return self._axis_title_state
+
+    @property
+    def slice_locator(self) -> Any:
+        host = self._slice_locator_host
+        return None if host is None else host.widget
+
+    def ensure_slice_locator_host(self, **kwargs: Any) -> Any:
+        """懒创建本视图的切片定位器宿主（`SliceLocatorHost`）。"""
+        if self._slice_locator_host is None:
+            from bandscope.builtin.canvas.slice_locator_host import SliceLocatorHost
+
+            self._slice_locator_host = SliceLocatorHost(self.canvas, **kwargs)
+        return self._slice_locator_host
+
+    def set_context_menu_sink(self, sink: Any) -> None:
+        """安装右键菜单回调 ``sink(view_id, global_pos, viewport_xy)``。"""
+        self._context_sink = sink
+        try:
+            self.canvas.setFocusPolicy(Qt.StrongFocus)
+            if self._event_bridge is None:
+                self._event_bridge = _EventBridge(self._filter_qt_event)
+                self.canvas.installEventFilter(self._event_bridge)
+        except Exception:
+            _LOGGER.exception("2D 画布右键菜单桥接安装失败（view_id=%s）", self.view_id)
+
+    def set_quality_config(self, quality_config: Any) -> None:
+        """把 3D 渲染质量配置转交给本视图的切片定位器宿主。"""
+        host = self._slice_locator_host
+        setter = getattr(host, "set_quality_config", None)
+        if callable(setter):
+            try:
+                setter(quality_config)
+            except Exception:
+                _LOGGER.debug("2D 视图转交渲染质量配置失败（view_id=%s）", self.view_id, exc_info=True)
+
+    def set_page_context(self, page_id: Any) -> None:
+        """宿主告知当前挂载的页面标识：轴标题按页面隔离，换页结束拖动并清气泡。"""
+        page_id = str(page_id or "")
+        if page_id == self._page_id:
+            return
+        self._page_id = page_id
+        self._axis_title_controller.reset_interaction()
+        self._tooltip.clear(redraw=False)
+        if self._map_record is not None or self._curve_record is not None:
+            self._apply_axis_titles()
+            try:
+                self.canvas.draw_idle()
+            except Exception:
+                pass
 
     @property
     def mapper(self) -> Optional[Canvas2DMapper]:
@@ -727,6 +858,14 @@ class BuiltinSurface2D:
                 if callable(self._escape_sink):
                     self._escape_sink()
                 return True
+            if _is_right_button_menu_event(event):
+                if callable(self._context_sink):
+                    vx, vy = _event_position(event)
+                    self._context_sink(
+                        self.view_id, _global_position(watched, vx, vy), (vx, vy)
+                    )
+                    return True
+                return False
             phase = _phase_from_mouse_event(event)
             if phase is None or not callable(self._dispatch_sink):
                 return False
@@ -775,6 +914,8 @@ class BuiltinSurface2D:
                 x_label=self._axis_label(model.x),
                 y_label=self._axis_label(model.y),
                 name=str(getattr(model, "name", "") or ""),
+                x_key=str(getattr(model.x, "role", "x") or "x"),
+                y_key=str(getattr(model.y, "role", "y") or "y"),
             )
             return
         if isinstance(model, Curve):
@@ -800,6 +941,127 @@ class BuiltinSurface2D:
             )
             return
         raise ValueError(f"无法在 2D 渲染面上呈现的渲染模型：{type(model).__name__}")
+
+    # ---- 坐标提示 / 轴标题 / 切片定位器 --------------------------------
+    def _surface_active(self) -> bool:
+        if self._closed:
+            return False
+        if not self._focus_known:
+            return True
+        return bool(self._focused)
+
+    def _tooltip_context(self) -> Optional[dict]:
+        if self._closed:
+            return None
+        if self._map_record is not None:
+            return {
+                "view": "2d",
+                "plot_axes": {
+                    "x_label": str(self._map_record.get("x_label") or ""),
+                    "y_label": str(self._map_record.get("y_label") or ""),
+                },
+            }
+        if self._curve_record is not None:
+            return {
+                "view": "1d",
+                "xlabel": str(self._curve_record.get("x_label") or ""),
+                "ylabel": str(self._curve_record.get("y_label") or ""),
+            }
+        return None
+
+    def _axis_title_context(self) -> Optional[dict]:
+        if self._closed or self._map_record is None:
+            return None
+        page_id = self._page_id or self._snapshot_page_id
+        if not page_id:
+            return None
+        keys = self._axis_keys or ("X", "Y")
+        return {
+            "key": axis_title_key(page_id, "2d", keys),
+            "defaults": {
+                "x": str(self._map_record.get("x_label") or ""),
+                "y": str(self._map_record.get("y_label") or ""),
+            },
+        }
+
+    def _request_axis_title_edit(self, axis, current_text, default_text):
+        dialog = AxisTitleDialog(
+            self.canvas,
+            axis_label="横" if axis == "x" else "纵",
+            text=current_text,
+            default_text=default_text,
+        )
+        try:
+            if dialog.exec_() != AxisTitleDialog.Accepted:
+                return None
+            if dialog.restored_default():
+                return RESTORE_DEFAULT_TEXT
+            return dialog.title_text()
+        finally:
+            dialog.deleteLater()
+
+    def _set_axis_title_cursor(self, cursor) -> None:
+        try:
+            self.canvas.setCursor(cursor if cursor is not None else Qt.ArrowCursor)
+        except Exception:
+            pass
+
+    def _on_axis_title_changed(self) -> None:
+        self._redraw_axis_titles()
+
+    def _redraw_axis_titles(self) -> None:
+        self._apply_axis_titles()
+        try:
+            self.canvas.draw_idle()
+        except Exception:
+            pass
+
+    _AUTO_LABEL_POSITIONS = {"x": (0.5, 0.0), "y": (0.0, 0.5)}
+
+    def _reset_axis_label(self, axis_key: str) -> None:
+        axis = self.ax.xaxis if axis_key == "x" else self.ax.yaxis
+        if axis_key == "x":
+            transform = mtransforms.blended_transform_factory(
+                self.ax.transAxes, mtransforms.IdentityTransform()
+            )
+        else:
+            transform = mtransforms.blended_transform_factory(
+                mtransforms.IdentityTransform(), self.ax.transAxes
+            )
+        axis.label.set_transform(transform)
+        axis.label.set_position(self._AUTO_LABEL_POSITIONS[axis_key])
+        axis._autolabelpos = True
+
+    def _apply_axis_titles(self) -> None:
+        record = self._map_record if self._map_record is not None else self._curve_record
+        if record is None:
+            return
+        context = self._axis_title_context()
+        if context is None:
+            titles = {
+                "x": str(record.get("x_label") or ""),
+                "y": str(record.get("y_label") or ""),
+            }
+            positions: Dict[str, Any] = {}
+        else:
+            titles = self._axis_title_state.resolve(context["key"], context["defaults"])
+            positions = {
+                axis: self._axis_title_state.position(context["key"], axis)
+                for axis in ("x", "y")
+                if self._axis_title_state.position(context["key"], axis) is not None
+            }
+        for axis_key in ("x", "y"):
+            axis = self.ax.xaxis if axis_key == "x" else self.ax.yaxis
+            axis.set_label_text(
+                str(titles.get(axis_key) or ""),
+                color=theme.TEXT_1,
+                fontfamily=theme.MPL_FONT_FAMILIES,
+            )
+            position = positions.get(axis_key)
+            if position is None:
+                self._reset_axis_label(axis_key)
+            else:
+                axis.set_label_coords(float(position[0]), float(position[1]))
 
     @staticmethod
     def _axis_label(axis: Any, *, x: Optional[bool] = None) -> str:
@@ -836,6 +1098,11 @@ class BuiltinSurface2D:
         z_rotated = bool(getattr(snapshot, "z_rotated", False))
         rotation_deg = float(getattr(snapshot, "rotation_deg", 0.0) or 0.0)
         self._snapshot = snapshot
+        self._snapshot_page_id = str(getattr(snapshot, "page_id", "") or "")
+        self._axis_keys = (
+            str(getattr(axes[0], "role", "x") or "x").upper(),
+            str(getattr(axes[1], "role", "y") or "y").upper(),
+        )
         metadata = getattr(snapshot, "metadata", None)
         metadata = metadata if isinstance(metadata, Mapping) else {}
         self.render_metadata = dict(metadata)
@@ -868,6 +1135,8 @@ class BuiltinSurface2D:
             metadata=metadata,
             x_label=self._axis_label(axes[0]),
             y_label=self._axis_label(axes[1]),
+            x_key=self._axis_keys[0],
+            y_key=self._axis_keys[1],
         )
 
     def render_map_arrays(
@@ -885,6 +1154,8 @@ class BuiltinSurface2D:
         x_label: str = "",
         y_label: str = "",
         name: str = "",
+        x_key: Optional[str] = None,
+        y_key: Optional[str] = None,
     ) -> None:
         data = np.asarray(array, dtype=np.float64)
         x_arr = np.asarray(x_values, dtype=np.float64).reshape(-1)
@@ -904,6 +1175,11 @@ class BuiltinSurface2D:
         self._rotation_deg = transform.rotation_deg
         self._z_rotated = bool(z_rotated) or abs(transform.rotation_deg % 360.0 - 90.0) < 1e-9
         metadata_map = dict(metadata) if isinstance(metadata, Mapping) else {}
+        axis_keys = (
+            str(x_key if x_key is not None else (self._axis_keys or ("X", "Y"))[0]).upper(),
+            str(y_key if y_key is not None else (self._axis_keys or ("X", "Y"))[1]).upper(),
+        )
+        self._axis_keys = axis_keys
         self._map_record = {
             "array": data.copy(),
             "x_values": x_arr.copy(),
@@ -916,9 +1192,13 @@ class BuiltinSurface2D:
             "x_label": x_label,
             "y_label": y_label,
             "name": name,
+            "x_key": axis_keys[0],
+            "y_key": axis_keys[1],
         }
         self._curve_record = None
         self._transform = transform
+        self._axis_title_controller.cancel_drag()
+        self._tooltip.clear(redraw=False)
         self.ax.clear()
         self.ax.set_facecolor(theme.CANVAS_BG)
         if rgba is not None:
@@ -935,6 +1215,7 @@ class BuiltinSurface2D:
             self.ax.tick_params(colors=theme.TEXT_2)
         except Exception:
             pass
+        self._apply_axis_titles()
         self._mapper = Canvas2DMapper(self.canvas, self.ax, transform)
         self._overlay_artists = []
         self.canvas.draw()
@@ -963,6 +1244,8 @@ class BuiltinSurface2D:
         self._map_record = None
         self._transform = None
         self._mapper = None
+        self._axis_title_controller.cancel_drag()
+        self._tooltip.clear(redraw=False)
         self.ax.clear()
         self.ax.set_facecolor(theme.CANVAS_BG)
         self.ax.plot(x_arr, y_arr, color=theme.ACCENT, linewidth=1.5)
@@ -976,6 +1259,7 @@ class BuiltinSurface2D:
             self.ax.tick_params(colors=theme.TEXT_2)
         except Exception:
             pass
+        self._apply_axis_titles()
         self._overlay_artists = []
         self.canvas.draw()
         self._redraw_overlays()
@@ -1043,7 +1327,12 @@ class BuiltinSurface2D:
             _LOGGER.debug("2D 画布主题刷新失败", exc_info=True)
 
     def set_focused(self, focused: bool) -> None:
-        self._focused = bool(focused)
+        focused = bool(focused)
+        self._focused = focused
+        self._focus_known = True
+        if not focused:
+            self._axis_title_controller.reset_interaction()
+            self._tooltip.clear()
 
     def export_view_state(self) -> Dict[str, Any]:
         return {
@@ -1075,6 +1364,8 @@ class BuiltinSurface2D:
                 x_label=record["x_label"],
                 y_label=record["y_label"],
                 name=record["name"],
+                x_key=record.get("x_key"),
+                y_key=record.get("y_key"),
             )
         else:
             self._e_flipped = e_flipped
@@ -1087,6 +1378,7 @@ class BuiltinSurface2D:
         self._closed = True
         self._dispatch_sink = None
         self._escape_sink = None
+        self._context_sink = None
         try:
             if self._event_bridge is not None:
                 self.canvas.removeEventFilter(self._event_bridge)
@@ -1094,6 +1386,22 @@ class BuiltinSurface2D:
         except Exception:
             pass
         self._event_bridge = None
+        try:
+            self._axis_title_controller.disconnect()
+        except Exception:
+            pass
+        try:
+            self._tooltip.disconnect()
+            self._tooltip.clear(redraw=False)
+        except Exception:
+            pass
+        host = self._slice_locator_host
+        self._slice_locator_host = None
+        if host is not None:
+            try:
+                host.shutdown()
+            except Exception:
+                pass
         self._clear_overlay_artists()
         self._overlay_items = ()
         try:
@@ -1144,7 +1452,13 @@ class BuiltinSurface3D:
     """
 
     def __init__(
-        self, *, view_id: str = "", parent: Optional[QWidget] = None, viewport_size=(800.0, 600.0)
+        self,
+        *,
+        view_id: str = "",
+        parent: Optional[QWidget] = None,
+        viewport_size=(800.0, 600.0),
+        axis_title_state: Optional[AxisTitleState] = None,
+        show_axes: bool = True,
     ) -> None:
         ensure_qt_application()
         self.view_id = str(view_id or "")
@@ -1156,7 +1470,15 @@ class BuiltinSurface3D:
         self._opacity_multiplier: Optional[np.ndarray] = None
         self._dispatch_sink: Any = None
         self._escape_sink: Any = None
+        self._context_sink: Any = None
         self._event_bridge: Any = None
+        self._quality_config: Any = None
+        self._axis_title_state = (
+            axis_title_state if isinstance(axis_title_state, AxisTitleState) else AxisTitleState()
+        )
+        self._page_id = ""
+        self._show_axes = bool(show_axes)
+        self._render_context_provider: Any = None
         self.native_backend = False
         self.plotter: Any = None
         self.volume_session: Any = None
@@ -1231,6 +1553,38 @@ class BuiltinSurface3D:
         return self._overlay_items
 
     @property
+    def axis_title_state(self) -> AxisTitleState:
+        return self._axis_title_state
+
+    @property
+    def show_axes(self) -> bool:
+        return bool(self._show_axes)
+
+    def set_page_context(self, page_id: Any) -> None:
+        """宿主告知当前挂载的页面标识：3D 轴标题按页面隔离。"""
+        page_id = str(page_id or "")
+        if page_id == self._page_id:
+            return
+        self._page_id = page_id
+        self._sync_native_volume()
+
+    def set_show_axes(self, show_axes: Any) -> None:
+        """切换 3D 坐标轴显示；原生后端立即重绘（离屏数学后端只记录状态）。"""
+        value = bool(show_axes)
+        if value == self._show_axes:
+            return
+        self._show_axes = value
+        self._sync_native_volume()
+
+    def refresh_axis_titles(self) -> None:
+        """轴标题会话状态变化后重画坐标轴。"""
+        self._sync_native_volume()
+
+    def set_render_context_provider(self, provider: Any) -> None:
+        """安装宿主提供的 3D 渲染上下文提供方（完整坐标 / 域 / 间距）。"""
+        self._render_context_provider = provider if callable(provider) else None
+
+    @property
     def volume_opacity_multiplier(self) -> Optional[np.ndarray]:
         return None if self._opacity_multiplier is None else self._opacity_multiplier.copy()
 
@@ -1248,6 +1602,26 @@ class BuiltinSurface3D:
                 target.installEventFilter(self._event_bridge)
         except Exception:
             _LOGGER.exception("3D 画布输入桥接安装失败")
+
+    def set_context_menu_sink(self, sink: Any) -> None:
+        """安装 3D 面右键菜单回调 ``sink(view_id, global_pos, viewport_xy)``。"""
+        self._context_sink = sink
+        try:
+            if self._event_bridge is None:
+                self._event_bridge = _EventBridge(self._filter_qt_event)
+            targets = [self._widget]
+            if self.plotter is not None:
+                targets.append(self.plotter)
+            for target in targets:
+                target.installEventFilter(self._event_bridge)
+        except Exception:
+            _LOGGER.exception("3D 画布右键菜单桥接安装失败（view_id=%s）", self.view_id)
+
+    def set_quality_config(self, quality_config: Any) -> None:
+        """更新 3D 渲染质量配置并立即重绘当前体渲染（预览/精确共用同一配置）。"""
+        self._quality_config = quality_config
+        if self.native_backend and self.volume_session is not None:
+            self._sync_native_volume()
 
     def _pointer_event_3d_from_qt(self, event: Any, phase: str):
         from bandscope.contracts.canvas import PointerEvent3D
@@ -1298,6 +1672,14 @@ class BuiltinSurface3D:
                 if callable(self._escape_sink):
                     self._escape_sink()
                 return True
+            if _is_right_button_menu_event(event):
+                if callable(self._context_sink):
+                    vx, vy = _event_position(event)
+                    self._context_sink(
+                        self.view_id, _global_position(watched, vx, vy), (vx, vy)
+                    )
+                    return True
+                return False
             phase = _phase_from_mouse_event(event)
             if phase is None or not callable(self._dispatch_sink):
                 return False
@@ -1476,7 +1858,7 @@ class BuiltinSurface3D:
         if camera is None:
             return
         try:
-            from bandscope.ui.camera_view_controls import vectors_from_pose
+            from bandscope.core.camera_pose import vectors_from_pose
 
             try:
                 focal_point = tuple(float(value) for value in camera.focal_point)
@@ -1497,6 +1879,156 @@ class BuiltinSurface3D:
         except Exception:
             _LOGGER.debug("3D 显示面应用相机位姿失败", exc_info=True)
 
+    _THREE_D_AXIS_KEYS = ("X", "Y", "E")
+    _THREE_D_AXIS_DEFAULTS = ("Kx", "Ky", "E (eV)")
+
+    @staticmethod
+    def _validated_domain(full_shape: Any, bounds: Any, shape: Tuple[int, ...]):
+        """校验 (full_shape, data_bounds) 与当前渲染数组形状一致；无效返回 None。"""
+        try:
+            if full_shape is None or isinstance(full_shape, (str, bytes)):
+                return None
+            full = tuple(int(size) for size in full_shape)
+            if len(full) != 3 or any(size <= 0 for size in full):
+                return None
+            if bounds is None:
+                candidate = tuple(value for size in full for value in (0, size - 1))
+            elif isinstance(bounds, (str, bytes)):
+                return None
+            else:
+                candidate = tuple(int(value) for value in bounds)
+                if len(candidate) != 6:
+                    return None
+            expected = tuple(
+                candidate[2 * axis + 1] - candidate[2 * axis] + 1 for axis in range(3)
+            )
+            if any(
+                candidate[2 * axis] < 0
+                or candidate[2 * axis + 1] < candidate[2 * axis]
+                or candidate[2 * axis + 1] >= full[axis]
+                for axis in range(3)
+            ):
+                return None
+            if expected != tuple(int(size) for size in shape):
+                return None
+            return candidate, full
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _snapshot_coords(snapshot: Any) -> Optional[Dict[str, np.ndarray]]:
+        axes = tuple(getattr(snapshot, "axes", ()) or ())
+        coords: Dict[str, np.ndarray] = {}
+        for index, role in enumerate(("X", "Y", "E")):
+            axis = axes[index] if index < len(axes) else None
+            if axis is None:
+                continue
+            try:
+                values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+            except (TypeError, ValueError):
+                continue
+            if values.size:
+                coords[role] = values
+        return coords or None
+
+    def _three_d_axis_titles_for_render(self) -> Tuple[str, str, str]:
+        defaults = dict(zip(self._THREE_D_AXIS_KEYS, self._THREE_D_AXIS_DEFAULTS))
+        try:
+            from bandscope.rendering.render_core import VisualEngine
+
+            titles = tuple(str(value) for value in VisualEngine.DEFAULT_3D_AXIS_TITLES)
+            if len(titles) == len(self._THREE_D_AXIS_KEYS):
+                defaults = dict(zip(self._THREE_D_AXIS_KEYS, titles))
+        except Exception:
+            pass
+        page_id = str(self._page_id or "")
+        if not page_id:
+            return tuple(defaults[axis] for axis in self._THREE_D_AXIS_KEYS)
+        try:
+            key = axis_title_key(page_id, "3d", self._THREE_D_AXIS_KEYS)
+            resolved = self._axis_title_state.resolve(key, defaults)
+        except Exception:
+            resolved = defaults
+        return tuple(str(resolved.get(axis, defaults[axis])) for axis in self._THREE_D_AXIS_KEYS)
+
+    @staticmethod
+    def _normalise_spacing(raw: Any, full_shape: Tuple[int, ...]) -> Optional[Tuple[float, float, float]]:
+        try:
+            if raw is not None:
+                values = tuple(float(value) for value in raw)
+                if len(values) == 3 and all(np.isfinite(value) and value > 0.0 for value in values):
+                    return values
+        except (TypeError, ValueError):
+            pass
+        try:
+            from bandscope.core.drawing_ratio import legacy_full_spacing
+
+            values = tuple(float(value) for value in legacy_full_spacing(full_shape))
+            if len(values) == 3 and all(np.isfinite(value) and value > 0.0 for value in values):
+                return values
+        except Exception:
+            pass
+        return None
+
+    def _render_context_for(self, shape: Tuple[int, ...]) -> Dict[str, Any]:
+        """组装 render 的 3D 轴参数：坐标 / 边界 / 完整形状 / 间距 / 标题。"""
+        snapshot = self._snapshot
+        metadata = self.render_metadata if isinstance(self.render_metadata, Mapping) else {}
+        domain = None
+        raw_source_shape = metadata.get("source_shape")
+        if isinstance(raw_source_shape, (list, tuple, np.ndarray)) and len(raw_source_shape) >= 3:
+            try:
+                metadata_full = tuple(int(value) for value in raw_source_shape[:3])
+            except (TypeError, ValueError):
+                metadata_full = None
+        else:
+            metadata_full = None
+        if metadata_full is not None:
+            domain = self._validated_domain(
+                metadata_full, metadata.get("crop_bounds"), shape
+            )
+        if domain is None:
+            domain = (
+                tuple(value for size in shape for value in (0, size - 1)),
+                tuple(shape),
+            )
+        provided: Dict[str, Any] = {}
+        provider = self._render_context_provider
+        if callable(provider):
+            try:
+                result = provider(snapshot)
+                if isinstance(result, Mapping):
+                    provided = dict(result)
+            except Exception:
+                _LOGGER.debug("3D 渲染上下文提供方失败，退回快照字段", exc_info=True)
+        if "data_bounds" in provided or "full_shape" in provided:
+            raw_full = provided.get("full_shape")
+            raw_bounds = provided.get("data_bounds")
+            if raw_full is None and raw_bounds is None:
+                validated = None
+            else:
+                candidate_full = raw_full if raw_full is not None else domain[1]
+                candidate_bounds = raw_bounds
+                if candidate_bounds is None and tuple(candidate_full) == tuple(domain[1]):
+                    candidate_bounds = domain[0]
+                validated = self._validated_domain(candidate_full, candidate_bounds, shape)
+            if validated is not None:
+                domain = validated
+        data_bounds, full_shape = domain
+        coords = provided.get("core_coords")
+        if not isinstance(coords, Mapping) or not all(
+            role in coords for role in self._THREE_D_AXIS_KEYS
+        ):
+            coords = self._snapshot_coords(snapshot)
+        spacing = self._normalise_spacing(provided.get("spacing"), full_shape)
+        return {
+            "core_coords": dict(coords) if isinstance(coords, Mapping) else None,
+            "data_bounds": data_bounds,
+            "full_shape": full_shape,
+            "spacing": spacing,
+            "axis_titles": self._three_d_axis_titles_for_render(),
+        }
+
     def _sync_native_volume(self) -> None:
         if not self.native_backend or self.volume_session is None or self._snapshot is None:
             return
@@ -1515,10 +2047,18 @@ class BuiltinSurface3D:
         cmap = str(self.render_metadata.get("colormap") or "magma")
         volume_data = self._rotate_display_volume(np.asarray(volume))
         display_fields = self._enhancement_fields_for(volume_data)
+        render_context = self._render_context_for(tuple(int(size) for size in np.asarray(volume_data).shape))
         try:
             kwargs: Dict[str, Any] = {
-                "show_axes": False,
+                "show_axes": bool(self._show_axes),
+                "core_coords": render_context.get("core_coords"),
+                "axis_titles": render_context.get("axis_titles"),
                 "cmap": cmap,
+                "quality": "exact",
+                "quality_config": self._quality_config,
+                "data_bounds": render_context.get("data_bounds"),
+                "full_shape": render_context.get("full_shape"),
+                "spacing": render_context.get("spacing"),
                 "include_zero": bool(display_fields.get("include_zero", False))
                 if isinstance(display_fields, Mapping)
                 else False,

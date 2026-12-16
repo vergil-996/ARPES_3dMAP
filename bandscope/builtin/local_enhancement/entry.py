@@ -31,8 +31,10 @@ from .state import DISPLAY_TARGET_ITEM_ID
 from .tool import RegionToolProvider
 from .widgets import (
     add_region_action_factory,
+    copy_color_band_action_factory,
     create_display_target_card,
     delete_region_action_factory,
+    paste_color_band_action_factory,
     toggle_lock_action_factory,
 )
 
@@ -189,6 +191,8 @@ class LocalEnhancementPlugin(BandScopePlugin):
             ("builtin.local_enhancement:menu_add_region", 10.0, add_region_action_factory),
             ("builtin.local_enhancement:menu_delete_region", 20.0, delete_region_action_factory),
             ("builtin.local_enhancement:menu_toggle_lock", 30.0, toggle_lock_action_factory),
+            ("builtin.local_enhancement:menu_copy_color_band", 40.0, copy_color_band_action_factory),
+            ("builtin.local_enhancement:menu_paste_color_band", 50.0, paste_color_band_action_factory),
         ):
             ctx.contribute(
                 EXT_UI_SLOTS,
@@ -197,6 +201,7 @@ class LocalEnhancementPlugin(BandScopePlugin):
                     slot_id="canvas.context_menu",
                     anchor=AnchorSpec(relative_to="anchor:ctx.enhancement", position="after"),
                     order=order,
+                    when=VisibilityPredicate(view_kinds=("2d", "3d")),
                     action_factory=factory,
                 ),
             )
@@ -211,6 +216,13 @@ class LocalEnhancementPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, runtime._on_workspace_page_deleted)
         ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, runtime._on_workspace_view_closed)
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, runtime._on_theme_changed)
+        # 契约外插件间事件协作（主题常量见 bandscope/builtin/canvas/service.py）。
+        ctx.subscribe("builtin.canvas.context_menu_requested", runtime._on_context_menu_requested)
+        ctx.subscribe("builtin.canvas.context_menu_closed", runtime._on_context_menu_closed)
+        ctx.subscribe(
+            "builtin.display_controls.style_changed",
+            runtime._on_display_controls_style_changed,
+        )
 
     def deactivate(self) -> None:
         runtime = self._runtime

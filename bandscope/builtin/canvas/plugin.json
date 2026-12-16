@@ -28,12 +28,18 @@
     }
   ],
   "contributes": {
-    "ui_slots": [],
+    "ui_slots": [
+      "anchor:ctx.axis_title",
+      "builtin.canvas:menu_axis_title",
+      "builtin.canvas:menu_axes_visibility"
+    ],
     "page_types": [],
     "canvas_tools": [],
     "exporters": [],
     "agent_tools": [],
-    "settings_pages": [],
+    "settings_pages": [
+      "builtin.canvas.render_quality"
+    ],
     "volume_display_hooks": [],
     "shell_regions": [],
     "canvas_test_surfaces": [

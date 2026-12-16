@@ -175,6 +175,8 @@ class EdcPreparedSource:
     #: 来源的坐标来源／单位元数据；随结果页冻结，离线后仍用同一诚实轴标签。
     coord_sources: Mapping[str, str] = field(default_factory=dict)
     coord_units: Mapping[str, Any] = field(default_factory=dict)
+    #: 调用方／页型提供者声明该来源允许作为选区 EDC 输入；None 按结构校验。
+    edc_source_allowed: Optional[bool] = None
 
 
 def full_shape_from_coords(coords) -> tuple[int, int, int]:
@@ -449,11 +451,12 @@ def replay_axis_source_crops(
     if valid_mask is not None and replayed.get("spatial_valid_mask") is None:
         replayed["spatial_valid_mask"] = valid_mask
     regions = list(params.get("crop_regions") or ())
+    # 基础裁剪矩形由页面参数声明（crop_base_rect / 旧版 crop_* 字段），不再按页型分支。
+    declared_rect = params.get("crop_base_rect")
+    legacy_rect = legacy_crop_rectangle(params)
     base_rect = None
-    if page_kind == "axis_integral_crop":
-        base_rect = (
-            params.get("crop_base_rect") if regions else legacy_crop_rectangle(params)
-        )
+    if declared_rect is not None or legacy_rect is not None:
+        base_rect = declared_rect if regions else legacy_rect
     selections = []
     if base_rect is not None:
         selections.extend(
@@ -612,14 +615,17 @@ def freeze_edc_source(
 ) -> dict:
     """结果页里冻结的来源快照：来源页类型、参数、数据域与创建角度。"""
     source_params = copy.deepcopy(params or {})
-    if page_kind == "home":
+    # 轴积分来源由 resolved_axis_params / axis_index 参数声明；其余按主页来源冻结。
+    axis_like = resolved_axis_params is not None or "axis_index" in (params or {})
+    if axis_like:
+        if resolved_axis_params is not None:
+            source_params.update(copy.deepcopy(resolved_axis_params))
+    else:
         source_params["home_slice_info"] = copy.deepcopy(
             (params or {}).get("home_slice_info")
         )
         if "clip_ranges" not in source_params:
             source_params["clip_ranges"] = copy.deepcopy(clip_ranges)
-    elif page_kind in AXIS_PAGE_KINDS and resolved_axis_params is not None:
-        source_params.update(copy.deepcopy(resolved_axis_params))
     return {
         "page_kind": str(page_kind),
         "params": source_params,
@@ -774,21 +780,17 @@ def selection_title(index, metadata, *, include_energy, format_number=None) -> s
 
 
 def _validate_selections_for_source(source, inputs) -> None:
+    if source.edc_source_allowed is False:
+        raise EdcOperationError(
+            UNSUPPORTED_PAGE_KIND, "该来源页型不支持选区 EDC。"
+        )
     if source.view == "3d":
-        if source.source_page_kind != "home":
-            raise EdcOperationError(
-                UNSUPPORTED_PAGE_KIND, "三维 EDC 来源只接受主页。"
-            )
         mismatched = any(item.selection.view != "3d" for item in inputs)
         if mismatched:
             raise EdcOperationError(
                 INVALID_SELECTION, "三维 EDC 来源只接受三维选区。"
             )
         return
-    if source.source_page_kind not in AXIS_PAGE_KINDS:
-        raise EdcOperationError(
-            UNSUPPORTED_PAGE_KIND, "二维 EDC 来源只接受轴积分页。"
-        )
     if source.axis_index not in (0, 1, 2):
         raise EdcOperationError(
             UNSUPPORTED_PAGE_KIND, "EDC 需要 X、Y 或 E 轴积分页。"

@@ -850,8 +850,11 @@ class ShellService:
                 pass
             self._window = None
             self._window_facade = None
+        from bandscope.builtin.shell.feedback_style import apply_app_feedback_style
         from bandscope.builtin.shell.window import ShellWindow
 
+        # 1.x 由 startup 在建窗前套用应用级反馈样式；2.0 由外壳承担。
+        apply_app_feedback_style()
         window = ShellWindow(self)
         self._window = window
         self._window_facade = None

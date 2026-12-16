@@ -455,9 +455,16 @@ class PluginManagerPageTests(_AppMixin, unittest.TestCase):
         self.assertIn("demo.bsplugin", page.message_label.text())
 
         # 制作工程：目录 / 导入 / 列表
-        receipt = page._open_projects_directory()
+        from unittest import mock
+
+        with mock.patch(
+            "bandscope.builtin.shell.plugin_manager.QDesktopServices.openUrl",
+            return_value=True,
+        ) as open_url:
+            receipt = page._open_projects_directory()
         self.assertTrue(receipt.ok)
         self.assertIn(("open_projects_directory",), self.backend.calls)
+        self.assertEqual(open_url.call_count, 1)
         page._import_folder(str(Path(self.tmp.name) / "imported"))
         self.assertIn(
             ("import_project_folder", str(Path(self.tmp.name) / "imported")),

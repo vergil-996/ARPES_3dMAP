@@ -20,9 +20,9 @@ from PyQt5.QtWidgets import (
 )
 
 import bandscope.ui.theme as theme
-from bandscope.ui.page_tree import PageTreePanel
-from bandscope.ui.source_switcher import SourceSwitcherBar
-from bandscope.ui.view_grid import PAGE_MIME, ViewGrid
+from .page_tree import PageTreePanel
+from .source_switcher import SourceSwitcherBar
+from .view_grid import PAGE_MIME, ViewGrid
 
 #: 空视图槽的默认标题（显示在视图标题条上）。
 EMPTY_VIEW_TITLE = "空白视图"

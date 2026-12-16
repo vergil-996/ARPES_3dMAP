@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
-from PyQt5.QtCore import QCoreApplication, QEvent
+from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtWidgets import QApplication
 
 from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
@@ -25,6 +25,7 @@ from bandscope.contracts.persistence import ExportPayload, ExportReceipt
 from bandscope.contracts.plugin import BandScopePlugin, PluginOrigin
 from bandscope.contracts.services import (
     CORE_EXPORT,
+    CORE_PERSISTENCE,
     CORE_SHELL,
     CORE_WORKSPACE,
     EXT_EXPORTERS,
@@ -38,7 +39,7 @@ from bandscope.builtin.export.direct import (
     export_map_result,
 )
 from bandscope.builtin.export.exporters import PublicationExporter, TabularExporter, snapshot_to_export_dict
-from bandscope.exporting.blender_export import BlenderExportJob
+from bandscope.builtin.export.blender_export import BlenderExportJob
 from bandscope.exporting.blender_project import load_blender_project
 from bandscope.kernel.lifecycle import KernelRuntime
 from tests.builtin.test_persistence_support import prepare_runtime_data_root
@@ -58,6 +59,42 @@ def process_events(app: QApplication, rounds: int = 3) -> None:
         app.processEvents()
 
 
+def _legacy_view_recipe(source_id: str, sha: str, *, params=None, page_kind: str = "home",
+                        page_id: str = "home", title: str = "原始视图",
+                        shape=(4, 3, 5, 4)):
+    from bandscope.core.view_recipe import FORMAT, digest, plain, state_digest
+
+    page_params = copy.deepcopy(params or {
+        "control_state": {"image": {"slider_time": {"value": 0}}},
+    })
+    node = plain({
+        "operation": page_kind, "operation_version": 1, "source_id": source_id,
+        "inputs": [], "params": page_params,
+    })
+    key = digest(node)
+    legacy = plain({
+        "format": FORMAT, "schema_version": 1, "app_version": "1.0.0",
+        "primary_source_id": source_id,
+        "sources": {source_id: {
+            "source_id": source_id, "sha256": sha, "size": 128, "layout": {},
+        }},
+        "recipes": {key: node},
+        "pages": [{
+            "page_id": page_id, "title": title, "page_kind": page_kind,
+            "source_page_id": None, "params": copy.deepcopy(page_params), "recipe_id": key,
+        }],
+        "home_page_id": page_id, "target_page_id": page_id,
+        "scopes": {"full": {
+            "scope_id": "full", "is_full": True,
+            "full_shape": list(shape), "ranges": None, "generation": 0,
+        }},
+        "environment": {"denoise_methods": [], "denoise_controls": {}},
+        "view_state": {}, "publication": {}, "results": {},
+    })
+    legacy["state_digest"] = state_digest(legacy)
+    return legacy
+
+
 def _axis(role: str, label: str, unit: str, values) -> AxisSpec:
     arr = np.asarray(values, dtype=np.float64)
     diffs = np.diff(arr) if arr.size >= 2 else np.asarray([], dtype=np.float64)
@@ -72,12 +109,14 @@ def _axis(role: str, label: str, unit: str, values) -> AxisSpec:
 
 
 class ProbeExportProvider:
-    def __init__(self, page_kind: str, *, kind: str = "2d", formats=None, payload_factory=None):
+    def __init__(self, page_kind: str, *, kind: str = "2d", formats=None, payload_factory=None,
+                 flipped: bool = False):
         self.page_kind = page_kind
         self.display_name = "探针导出页"
         self.requires_source = False
         self.can_duplicate = True
         self.surface_kind = "3d" if kind == "3d" else "custom_widget"
+        self.flipped = bool(flipped)
         if formats is None:
             formats = (
                 "csv", "txt", "mat", "npz", "png", "pdf", "svg",
@@ -111,6 +150,8 @@ class ProbeExportProvider:
                 axes=(x_axis, y_axis),
                 data_generation=1,
                 page_id=str(getattr(page, "page_id", "") or ""),
+                e_flipped=self.flipped,
+                metadata={"title": "探针页", "xlabel": "E (eV)", "ylabel": "Intensity (a.u.)", "x_axis_key": "E"},
             )
         elif self.kind == "3d":
             x_axis = _axis("X", "kx", "Å⁻¹", np.linspace(-1.0, 1.0, 3))
@@ -136,6 +177,8 @@ class ProbeExportProvider:
                 axes=(x_axis, y_axis),
                 data_generation=1,
                 page_id=str(getattr(page, "page_id", "") or ""),
+                e_flipped=self.flipped,
+                metadata={"xlabel": "kx (Å⁻¹)", "ylabel": "ky (Å⁻¹)", "value_label": "探针强度"},
             )
         self.last_snapshot = snapshot
         return snapshot
@@ -185,11 +228,13 @@ class ProbeExportProvider:
 
 
 class ProbeExportPlugin(BandScopePlugin):
-    def __init__(self, page_kind: str, *, kind: str = "2d", formats=None, payload_factory=None):
+    def __init__(self, page_kind: str, *, kind: str = "2d", formats=None, payload_factory=None,
+                 flipped: bool = False):
         self.page_kind = page_kind
         self.kind = kind
         self.formats = formats
         self.payload_factory = payload_factory
+        self.flipped = bool(flipped)
         self.provider = None
 
     def activate(self, ctx):
@@ -198,6 +243,7 @@ class ProbeExportPlugin(BandScopePlugin):
             kind=self.kind,
             formats=self.formats,
             payload_factory=self.payload_factory,
+            flipped=self.flipped,
         )
         ctx.contribute(EXT_PAGE_TYPES, self.provider)
 
@@ -235,10 +281,11 @@ class ExportPluginRuntimeTests(unittest.TestCase):
 
     def _activate_probe(
         self, runtime, page_kind: str, *, kind: str = "2d", formats=None,
-        payload_factory=None, plugin_id: str = "probe.export_owner",
+        payload_factory=None, plugin_id: str = "probe.export_owner", flipped: bool = False,
     ):
         plugin = ProbeExportPlugin(
             page_kind, kind=kind, formats=formats, payload_factory=payload_factory,
+            flipped=flipped,
         )
         instance = runtime.activate_plugin_object(
             plugin,
@@ -591,7 +638,7 @@ class ExportPluginRuntimeTests(unittest.TestCase):
         single_target = self.tmp_root / "single.blend"
         multipage_target = self.tmp_root / "multi.blend"
         batch_dir = self.tmp_root / "batch"
-        with patch("bandscope.exporting.blender_export.probe_blender", return_value={}), \
+        with patch("bandscope.builtin.export.blender_export.probe_blender", return_value={}), \
                 patch.object(BlenderExportJob, "_run_process", autospec=True,
                              side_effect=self._fake_blender_process):
             single = export.export_page(page_a, "blender_project", str(single_target))
@@ -641,7 +688,7 @@ class ExportPluginRuntimeTests(unittest.TestCase):
         original_blend = blend_path.read_bytes()
         original_scene = (project_dir / "合成工程.assets" / "scene.json").read_bytes()
 
-        with patch("bandscope.exporting.blender_export.probe_blender", return_value={}), \
+        with patch("bandscope.builtin.export.blender_export.probe_blender", return_value={}), \
                 patch.object(BlenderExportJob, "_run_process", autospec=True,
                              side_effect=self._fake_blender_process):
             result = blender_support.update_blender_project(
@@ -660,9 +707,11 @@ class ExportPluginRuntimeTests(unittest.TestCase):
         from tests.support.blender import make_blender_snapshot
         from tests.builtin.test_persistence_support import write_synthetic_4d
 
+        from bandscope.core.view_recipe import file_digest
+
         runtime = self._boot()
         fixture = write_synthetic_4d(self.tmp_root / "blender-recipe.npz")
-        sha = "a" * 64
+        sha = file_digest(str(fixture["path"]))
         source_id = "blender-legacy-source"
         params = {"control_state": {"image": {"slider_time": {"value": 0}}}}
         from bandscope.core.view_recipe import FORMAT, digest, plain, state_digest
@@ -715,44 +764,378 @@ class ExportPluginRuntimeTests(unittest.TestCase):
         self.assertEqual(len(committed["receipts"]), 1)
         self.assertTrue(committed["receipts"][0].ok, committed["receipts"][0].message)
         self.assertEqual(len(workspace.list_pages()), before + 1)
+        self.assertIn("presets", committed["export_settings"])
+        self.assertEqual(len(committed["selections"]), 1)
+        restored_source_id, restored_page_id = committed["selections"][0]
+        restored = workspace.get_page(restored_page_id)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.source_id, restored_source_id)
 
     def test_blender_toolbar_opens_dialog_and_can_start_export(self):
         runtime = self._boot()
         plugin, page_id = self._activate_probe(
             runtime, "probe:blender_toolbar_3d", kind="3d", plugin_id="probe.blender_toolbar",
         )
+        workspace = runtime.services.lookup(CORE_WORKSPACE)
+        self.assertTrue(workspace.activate_page(page_id).ok)
         ctx = runtime.active_instance("builtin.export").context
-        from bandscope.builtin.export.ui import blender_toolbar_widget
-        button = blender_toolbar_widget(None, ctx)
-        capabilities = {
-            "available": False, "executable": "", "script": "",
-            "supported_schemas": [7, 13], "version": "", "error": "",
-        }
-        with patch.object(blender_support, "blender_capabilities", return_value=capabilities):
-            button.click()
+        from bandscope.builtin.export import blender_panel, blender_project_dialog, ui
+        self.assertIs(ui.BlenderExportPanel, blender_panel.BlenderExportPanel)
+        self.assertIs(ui.BlenderProjectDialog, blender_project_dialog.BlenderProjectDialog)
+        button = ui.blender_toolbar_widget(None, ctx)
+        button.click()
         dialog = getattr(button, "_blender_dialog", None)
         self.assertIsNotNone(dialog)
-        self.assertEqual(dialog._dialog.objectName(), "blender_project_dialog")
-        self.assertEqual(dialog.panel.page_list.count(), 1)
-        self.assertEqual(dialog.panel.selected_page_ids(), [page_id])
+        self.assertIsInstance(dialog, blender_project_dialog.BlenderProjectDialog)
+        self.assertEqual(dialog.objectName(), "blender_project_dialog")
+        panel = dialog.export_panel
+        self.assertIsInstance(panel, blender_panel.BlenderExportPanel)
+        self.assertEqual(panel.page_tree.topLevelItemCount(), 1)
+        source_item = panel.page_tree.topLevelItem(0)
+        self.assertEqual(source_item.childCount(), 1)
+        self.assertEqual(source_item.child(0).data(0, Qt.UserRole), ("", page_id))
+        self.assertEqual(panel.selected_keys(), [("", page_id)])
         target = self.tmp_root / "panel-export.blend"
-        dialog.panel.path_edit.setText(str(target))
+        panel.path_edit.setText(str(target))
+        panel.save_recipe_check.setChecked(False)
+        executable = self.tmp_root / "blender.exe"
+        executable.write_bytes(b"placeholder")
+        from tests.support.blender import make_blender_snapshot
+        snapshot = make_blender_snapshot()
         called = {}
 
-        def fake_export(ctx_arg, *, target_path, page_ids=None, **kwargs):
-            called["target_path"] = target_path
-            called["page_ids"] = list(page_ids or ())
-            called["kwargs"] = dict(kwargs)
-            return type("BlenderResult", (), {"blend_path": target_path})()
+        class FakeJob:
+            def __init__(self, request, blender_path, output_path, **kwargs):
+                called["request"] = request
+                called["blender_path"] = blender_path
+                called["output_path"] = output_path
+                called["kwargs"] = dict(kwargs)
 
-        with patch.object(blender_support, "export_blender_project", side_effect=fake_export):
-            self.assertTrue(dialog.panel.start_export())
-        self.assertEqual(called["target_path"], str(target))
-        self.assertEqual(called["page_ids"], [page_id])
+            def run(self):
+                return None
+
+        class FakePool:
+            def start(self, task):
+                called["task"] = task
+
+        with patch.object(blender_panel, "detect_blender", return_value=str(executable)), \
+                patch.object(blender_panel, "blender_version", return_value="4.2.0"), \
+                patch.object(panel, "_freeze_selected", return_value=[snapshot]), \
+                patch.object(panel, "_update_reference"), \
+                patch.object(blender_panel, "BlenderProjectExportJob", FakeJob), \
+                patch.object(blender_panel.QThreadPool, "globalInstance", return_value=FakePool()):
+            self.assertTrue(panel.start_export(output_path=str(target), overwrite=True))
+        self.assertEqual(called["output_path"], target)
+        self.assertEqual(called["blender_path"], str(executable))
+        self.assertEqual(len(called["request"].entries), 1)
+        self.assertEqual(called["request"].entries[0].snapshot.source_page_id, "page-3d")
         self.assertFalse(called["kwargs"]["save_recipe"])
-        self.assertIsNotNone(dialog.panel.last_result)
-        dialog._dialog.close()
+        self.assertIsNotNone(panel._task)
+        self.assertIn("task", called)
+        panel._on_failed("cancelled", True)
+        panel._task = None
+        dialog.reject()
+        dialog.deleteLater()
         button.deleteLater()
+
+    def test_direct_export_error_constants_summary_and_snapshot_helpers(self):
+        from bandscope.builtin.export import direct as direct_support
+        from tests.builtin.test_persistence_support import write_synthetic_4d
+
+        self.assertEqual(direct_support.SOURCE_NOT_FOUND, "source_not_found")
+        self.assertEqual(direct_support.SOURCE_CLOSING, "source_closing")
+        self.assertEqual(direct_support.PAGE_NOT_FOUND, "page_not_found")
+        self.assertEqual(direct_support.SOURCE_PAGE_MISMATCH, "source_page_mismatch")
+        self.assertEqual(direct_support.UNSUPPORTED_PAGE_KIND, "unsupported_page_kind")
+        self.assertEqual(direct_support.UNSUPPORTED_FORMAT, "unsupported_format")
+        self.assertEqual(direct_support.EMPTY_RESULT, "empty_result")
+        self.assertEqual(direct_support.EXPORT_NOT_ALLOWED, "export_not_allowed")
+        self.assertEqual(direct_support.SOURCE_UNAVAILABLE, "source_unavailable")
+        self.assertEqual(direct_support.RENDER_FAILED, "render_failed")
+        self.assertEqual(direct_support.IO_ERROR, "io_error")
+        self.assertIn("ai", direct_support.FIGURE_FORMATS)
+
+        runtime = self._boot()
+        plugin, page_id = self._activate_probe(runtime, "probe:direct_1d", kind="1d")
+        ctx = runtime.active_instance("builtin.export").context
+        csv_path = self.tmp_root / "direct-1d.csv"
+        outcome = export_1d_result(ctx, Result1DExportRequest(
+            page_id=page_id, output_path=str(csv_path), kind="data", fmt="csv",
+        ))
+        self.assertTrue(outcome.ok, outcome.error_message)
+        self.assertIsInstance(outcome.model_summary, dict)
+        json.dumps(outcome.to_dict())
+        self.assertEqual(outcome.model_summary["xlabel"], "E (eV)")
+        self.assertEqual(outcome.model_summary["shape"], [4])
+        self.assertFalse(outcome.model_summary["e_flipped"])
+        self.assertEqual(outcome.model_summary["page_kind"], "probe:direct_1d")
+        self.assertEqual(outcome.model_summary["export_layout"], "single")
+        self.assertTrue(outcome.model_summary["allow_tabular"])
+        self.assertEqual(outcome.model_summary["curve_count"], 1)
+        self.assertEqual(len(outcome.model_summary["curves"]), 1)
+        self.assertEqual(len(outcome.model_summary["axes"]), 2)
+
+        plugin2, page2 = self._activate_probe(
+            runtime, "probe:direct_2d", kind="2d", plugin_id="probe.direct2",
+        )
+        map_path = self.tmp_root / "direct-2d.csv"
+        map_outcome = export_map_result(ctx, MapExportRequest(
+            page_id=page2, output_path=str(map_path), kind="data", fmt="csv",
+        ))
+        self.assertTrue(map_outcome.ok, map_outcome.error_message)
+        self.assertEqual(map_outcome.value_label, "探针强度")
+        self.assertEqual(map_outcome.shape, (4, 3))
+        json.dumps(map_outcome.to_dict())
+
+        table_path = self.tmp_root / "exact-map.csv"
+        direct_support.write_snapshot_table(ctx, page2, str(table_path))
+        lines = table_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "kx / ky,-2.0,0.0,2.0")
+        self.assertEqual(lines[1], "-1.5,1.0,3.0,5.0")
+
+        plugin3, page3 = self._activate_probe(
+            runtime, "probe:direct_flip", kind="1d", plugin_id="probe.direct3", flipped=True,
+        )
+        self.assertTrue(direct_support.display_flip_for_target(ctx, page3))
+        self.assertFalse(direct_support.display_flip_for_target(ctx, page_id))
+
+        fixture = write_synthetic_4d(self.tmp_root / "direct-source.npz")
+        shell = runtime.services.lookup(CORE_SHELL)
+        loaded = shell.execute_command(
+            "builtin.data.load_source", path=str(fixture["path"]), display_name="定向源",
+        )
+        self.assertTrue(loaded.ok, loaded)
+        source_id = loaded.result.source_id
+        mismatch = export_map_result(ctx, MapExportRequest(
+            page_id=page2, source_id=source_id,
+            output_path=str(self.tmp_root / "mismatch.csv"), kind="data", fmt="csv",
+        ))
+        self.assertFalse(mismatch.ok)
+        self.assertEqual(mismatch.error_code, direct_support.SOURCE_PAGE_MISMATCH)
+        missing_source = export_map_result(ctx, MapExportRequest(
+            page_id=page2, source_id="no-such-source",
+            output_path=str(self.tmp_root / "missing.csv"), kind="data", fmt="csv",
+        ))
+        self.assertEqual(missing_source.error_code, direct_support.SOURCE_NOT_FOUND)
+        missing_page = export_map_result(ctx, MapExportRequest(
+            page_id="no-such-page",
+            output_path=str(self.tmp_root / "missing-page.csv"), kind="data", fmt="csv",
+        ))
+        self.assertEqual(missing_page.error_code, direct_support.PAGE_NOT_FOUND)
+
+    def test_direct_export_styled_publication_and_extended_options(self):
+        from bandscope.builtin.export import direct as direct_support
+        from bandscope.exporting.publication_models import DEFAULT_STYLE_ID, OutputOptions
+
+        runtime = self._boot()
+        plugin, page_id = self._activate_probe(runtime, "probe:styled_1d", kind="1d")
+        ctx = runtime.active_instance("builtin.export").context
+        pdf_path = self.tmp_root / "styled.pdf"
+        outcome = export_1d_result(ctx, Result1DExportRequest(
+            page_id=page_id, output_path=str(pdf_path), kind="figure", fmt="pdf",
+            style_id=DEFAULT_STYLE_ID["1d"], overrides={"title_text": "样式覆盖"},
+            output_options=OutputOptions(width_mm=80.0, height_mm=60.0, dpi=120, fmt="pdf"),
+        ))
+        self.assertTrue(outcome.ok, outcome.error_message)
+        self.assertTrue(pdf_path.read_bytes().startswith(b"%PDF"))
+        self.assertNotIn("pdf", plugin.provider.payload_calls)
+
+        plugin2, page2 = self._activate_probe(
+            runtime, "probe:styled_2d", kind="2d", plugin_id="probe.styled2",
+        )
+        png_path = self.tmp_root / "styled.png"
+        map_outcome = export_map_result(ctx, MapExportRequest(
+            page_id=page2, output_path=str(png_path), kind="figure", fmt="png",
+            output_options=OutputOptions(width_mm=50.0, height_mm=40.0, dpi=100, fmt="png"),
+        ))
+        self.assertTrue(map_outcome.ok, map_outcome.error_message)
+        self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG"))
+        self.assertNotIn("png", plugin2.provider.payload_calls)
+
+        ai_path = self.tmp_root / "styled.ai"
+        with patch.object(
+            direct_support, "_render_styled_publication",
+            return_value=(True, None, "导出完成。"),
+        ) as styled:
+            ai_outcome = export_1d_result(ctx, Result1DExportRequest(
+                page_id=page_id, output_path=str(ai_path), kind="figure", fmt="ai",
+            ))
+        self.assertTrue(ai_outcome.ok, ai_outcome.error_message)
+        self.assertEqual(ai_outcome.fmt, "ai")
+        self.assertEqual(styled.call_count, 1)
+        self.assertNotIn("ai", plugin.provider.payload_calls)
+
+        shared_path = self.tmp_root / "shared.csv"
+        shared = export_1d_result(ctx, Result1DExportRequest(
+            page_id=page_id, output_path=str(shared_path), kind="data", fmt="csv",
+            shared_energy_csv=True,
+        ))
+        self.assertFalse(shared.ok)
+        self.assertEqual(shared.error_code, direct_support.UNSUPPORTED_FORMAT)
+        self.assertIn("shared_energy_csv", shared.error_message)
+        self.assertFalse(shared_path.exists())
+
+        bad_flip = export_1d_result(ctx, Result1DExportRequest(
+            page_id=page_id, output_path=str(self.tmp_root / "flip.csv"), kind="data",
+            fmt="csv", display_e_flip=True,
+        ))
+        self.assertFalse(bad_flip.ok)
+        self.assertEqual(bad_flip.error_code, ErrorCode.INVALID_PARAMS.value)
+        ok_flip = export_1d_result(ctx, Result1DExportRequest(
+            page_id=page_id, output_path=str(self.tmp_root / "flip-ok.csv"), kind="data",
+            fmt="csv", display_e_flip=False,
+        ))
+        self.assertTrue(ok_flip.ok, ok_flip.error_message)
+
+    def test_blender_recipe_sha_mismatch_and_format_dispatch(self):
+        from bandscope.core.blender_recipe import BlenderRecipeDocument, build_blender_recipe
+        from bandscope.core.view_recipe import file_digest
+        from bandscope.exporting.blender_project import BlenderProjectRequest
+        from tests.support.blender import make_blender_snapshot
+        from tests.builtin.test_persistence_support import write_synthetic_4d
+
+        runtime = self._boot()
+        ctx = runtime.active_instance("builtin.export").context
+        workspace = runtime.services.lookup(CORE_WORKSPACE)
+        fixture = write_synthetic_4d(self.tmp_root / "dispatch-recipe.npz")
+        sha = file_digest(str(fixture["path"]))
+        source_id = "dispatch-source"
+        legacy = _legacy_view_recipe(source_id, sha)
+        snapshot = make_blender_snapshot()
+        snapshot.view_recipe = legacy
+        recipe_doc = build_blender_recipe(BlenderProjectRequest([snapshot]))
+        good = self.tmp_root / "good.blend.bsview.json"
+        good.write_text(BlenderRecipeDocument(recipe_doc).dumps(), encoding="utf-8")
+        bad_snapshot = make_blender_snapshot()
+        bad_snapshot.view_recipe = _legacy_view_recipe(source_id, "0" * 64)
+        bad_doc = build_blender_recipe(BlenderProjectRequest([bad_snapshot]))
+        bad = self.tmp_root / "bad.blend.bsview.json"
+        bad.write_text(BlenderRecipeDocument(bad_doc).dumps(), encoding="utf-8")
+        before_pages = len(workspace.list_pages())
+        before_sources = len(workspace.list_sources())
+        failed = blender_support.load_recipe_by_format(
+            ctx, str(bad), source_paths={source_id: str(fixture["path"])},
+        )
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["code"], "recipe_invalid")
+        self.assertIn("SHA-256", failed["message"])
+        self.assertEqual(len(workspace.list_pages()), before_pages)
+        self.assertEqual(len(workspace.list_sources()), before_sources)
+        loaded = blender_support.load_recipe_by_format(
+            ctx, str(good), source_paths={source_id: str(fixture["path"])},
+        )
+        self.assertTrue(loaded["ok"], loaded)
+        self.assertEqual(loaded["format"], "bandscope.blender-recipe")
+        self.assertEqual(len(workspace.list_pages()), before_pages + 1)
+
+        persistence = runtime.services.lookup(CORE_PERSISTENCE)
+        view_path = self.tmp_root / "view.bsview.json"
+        saved = persistence.save_recipe(str(view_path))
+        self.assertTrue(saved.ok, saved.message)
+        before_view = len(workspace.list_pages())
+        view_loaded = blender_support.load_recipe_by_format(ctx, str(view_path))
+        self.assertTrue(view_loaded["ok"], view_loaded)
+        self.assertEqual(view_loaded["format"], "bandscope.view")
+        self.assertEqual(len(workspace.list_pages()), before_view + 1)
+
+        unknown = self.tmp_root / "unknown.json"
+        unknown.write_text(json.dumps({"format": "bandscope.unknown"}), encoding="utf-8")
+        rejected = blender_support.load_recipe_by_format(ctx, str(unknown))
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["code"], "recipe_invalid")
+
+    def test_blender_recipe_display_override_and_export_settings_backfill(self):
+        from bandscope.core.blender_recipe import BlenderRecipeDocument, build_blender_recipe
+        from bandscope.core.display_style import (
+            create_display_state, new_display_style,
+        )
+        from bandscope.core.view_recipe import file_digest
+        from bandscope.exporting.blender_project import BlenderProjectRequest
+        from bandscope.builtin.export.blender_project_dialog import BlenderProjectDialog
+        from tests.support.blender import make_blender_snapshot
+        from tests.builtin.test_persistence_support import write_synthetic_4d
+
+        runtime = self._boot()
+        fixture = write_synthetic_4d(self.tmp_root / "override-recipe.npz")
+        sha = file_digest(str(fixture["path"]))
+        source_id = "override-source"
+        state = create_display_state(new_display_style(levels=(0.0, 50.0, 100.0)))
+        state["regions"] = [{
+            "region_id": "removed-region", "enabled": True,
+            "view": "3d", "axes": ["X", "Y", "E"],
+            "bounds": [0, 1, 0, 1, 0, 1],
+            "volume_bounds": [0, 1, 0, 1, 0, 1],
+            "projection_visible": True,
+        }]
+        params = {
+            "control_state": {
+                "image": {"slider_time": {"value": 0}},
+                "render": {
+                    "s_low": {"value": 0.0}, "s_gamma": {"value": 50.0}, "s_up": {"value": 100.0},
+                },
+            },
+            "local_enhancement": state,
+            "opacity_multiplier": [1.0, 1.0],
+            "_restored_effect": True,
+        }
+        legacy = _legacy_view_recipe(source_id, sha, params=params)
+        snapshot = make_blender_snapshot(levels=(5.0, 60.0, 90.0), cmap_name="viridis")
+        snapshot.levels_params = (5.0, 60.0, 90.0)
+        snapshot.payload["display"] = {
+            "background_style": new_display_style(levels=(5.0, 60.0, 90.0)),
+            "resolved_range": None,
+            "state": None,
+            "resolved": False,
+        }
+        snapshot.payload["enhancement"] = None
+        snapshot.payload["opacity_multiplier"] = None
+        snapshot.view_recipe = legacy
+        presets = {
+            "coordinates": True, "guide_frame": False, "orientation": True,
+            "thin_boxes": False, "text_presets": True,
+        }
+        recipe_doc = build_blender_recipe(
+            BlenderProjectRequest([snapshot], presets, volume_mode="hybrid_lit"),
+            display_overrides={"entry-001": None},
+        )
+        recipe_path = self.tmp_root / "override.blend.bsview.json"
+        recipe_path.write_text(BlenderRecipeDocument(recipe_doc).dumps(), encoding="utf-8")
+        ctx = runtime.active_instance("builtin.export").context
+        workspace = runtime.services.lookup(CORE_WORKSPACE)
+        committed = blender_support.commit_blender_recipe(
+            ctx, str(recipe_path), source_paths={source_id: str(fixture["path"])},
+        )
+        self.assertTrue(committed["ok"], committed)
+        self.assertEqual(len(committed["selections"]), 1)
+        _source_id, page_id = committed["selections"][0]
+        page = workspace.get_page(page_id)
+        self.assertIsNotNone(page)
+        restored = dict((page.provenance or {}).get("params") or {})
+        self.assertFalse(restored.get("_restored_effect", False))
+        state = dict(restored.get("local_enhancement") or {})
+        self.assertEqual(state.get("regions"), [])
+        levels = tuple(float(value) for value in (state.get("background") or {}).get("levels", ()))
+        self.assertEqual(levels, (5.0, 60.0, 90.0))
+        self.assertEqual(restored.get("colormap"), "viridis")
+        self.assertIsNone(restored.get("opacity_multiplier"))
+        render = (restored.get("control_state") or {}).get("render") or {}
+        self.assertEqual(render["s_low"]["value"], 5.0)
+        self.assertEqual(render["s_gamma"]["value"], 60.0)
+        self.assertEqual(render["s_up"]["value"], 90.0)
+        display_style = dict(restored.get("display_style") or {})
+        self.assertEqual(
+            tuple(float(value) for value in display_style.get("levels", ())),
+            (5.0, 60.0, 90.0),
+        )
+
+        dialog = BlenderProjectDialog(ctx, None)
+        self.assertTrue(dialog.apply_recipe_result(committed))
+        panel = dialog.export_panel
+        self.assertEqual(panel.selected_volume_mode(), "hybrid_lit")
+        self.assertFalse(panel.selected_presets()["guide_frame"])
+        self.assertIn(tuple(committed["selections"][0]), panel.selected_keys())
+        dialog.reject()
+        dialog.deleteLater()
 
     def test_exporter_registry_contributions(self):
         runtime = self._boot()

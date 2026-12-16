@@ -11,6 +11,8 @@ import numpy as np
 
 from bandscope.contracts.persistence import ExportPayload
 from bandscope.core.axis_interval import AxisInterval, nearest_index
+from bandscope.core.interval_binding import INTERVAL_KIND_AXIS, INTERVAL_KIND_TIME, IntervalBinding
+from bandscope.core.slice_locator_scene import SliceLocatorScene
 
 from .common import (
     AXIS_KEYS,
@@ -19,13 +21,18 @@ from .common import (
     PAGE_KIND_AXIS_INTEGRAL,
     PAGE_KIND_AXIS_INTEGRAL_CROP,
     PLANE_AXIS_INDEX,
+    apply_axis_domain,
     axis_interval_params,
+    axis_space_from_spec,
     build_map_snapshot,
     capture_source_volume,
     crop_bounds_from_settings,
+    find_axis_spec,
+    locator_display,
     make_axis_spec,
     page_params,
     source_settings,
+    time_interval_binding,
 )
 from .render_support import (
     integrate_metadata,
@@ -109,6 +116,242 @@ def _resolve_axis_range(params: Mapping[str, Any], coords, axis_key: str):
         bool(derived["locked"]),
         dict(derived["axis_interval"]),
         {"minimum": float(derived["minimum"]), "maximum": float(derived["maximum"])},
+    )
+
+
+def _axis_interval_from_params(params: Mapping[str, Any], space, axis_key: str) -> Optional[AxisInterval]:
+    coords = np.asarray(getattr(space, "coords", ()), dtype=np.float64).reshape(-1)
+    if coords.size == 0:
+        return None
+    try:
+        _low, _up, _mid, _locked, interval_dict, _domain = _resolve_axis_range(
+            params, coords, axis_key
+        )
+    except Exception:
+        return None
+    interval = AxisInterval.from_dict(dict(interval_dict), default_axis_key=axis_key)
+    if interval is None:
+        return None
+    if str(interval.axis_key or axis_key) != axis_key:
+        interval = AxisInterval(
+            float(interval.minimum),
+            float(interval.maximum),
+            low=float(interval.low),
+            up=float(interval.up),
+            locked=bool(interval.locked),
+            axis_key=axis_key,
+        )
+    interval.set_bounds(space.minimum, space.maximum)
+    if interval.length == 0.0:
+        interval.set_locked(True)
+    return interval
+
+
+def _axis_binding_write_params(space, axis_key: str, interval: AxisInterval) -> Dict[str, Any]:
+    updates: Dict[str, Any] = {
+        "axis_interval": interval.as_dict(),
+        "axis_key": str(axis_key),
+    }
+    coords = np.asarray(getattr(space, "coords", ()), dtype=np.float64).reshape(-1)
+    if coords.size:
+        low_idx, up_idx = interval.to_indices(coords)
+        low_idx = max(0, min(int(coords.size) - 1, int(low_idx)))
+        up_idx = max(0, min(int(coords.size) - 1, int(up_idx)))
+        if low_idx > up_idx:
+            low_idx, up_idx = up_idx, low_idx
+        mid = int(np.clip(nearest_index(coords, interval.center), low_idx, up_idx))
+        updates.update({
+            "low": int(low_idx),
+            "up": int(up_idx),
+            "mid": int(mid),
+            "locked": bool(interval.locked),
+        })
+    return updates
+
+
+def _axis_interval_binding(params: Mapping[str, Any], axes, axis_index: int) -> Optional[IntervalBinding]:
+    axis_key = AXIS_KEYS[int(axis_index)]
+    spec = find_axis_spec(axes, axis_key)
+    if spec is None:
+        return None
+    space = axis_space_from_spec(spec, key=axis_key)
+    apply_axis_domain(space, params)
+    if space.coords.size == 0:
+        return None
+    interval = _axis_interval_from_params(params, space, axis_key)
+    if interval is None:
+        return None
+
+    def write(new_interval: AxisInterval, _space=space, _key=axis_key) -> Dict[str, Any]:
+        return _axis_binding_write_params(_space, _key, new_interval)
+
+    return IntervalBinding(
+        kind=INTERVAL_KIND_AXIS,
+        space=space,
+        interval=interval,
+        editable=True,
+        write=write,
+    )
+
+
+def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any]):
+    """按轴积分计算同一口径抽取来源三维体与有效坐标（旋转 / 裁剪重放之后）。"""
+
+    settings = source_settings(params)
+    frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
+    source_page_id = params.get("source_page_id") or frozen.get("source_page_id")
+    info = capture_source_volume(data, page, settings, source_page_id=source_page_id)
+    volume = np.asarray(info["volume"])
+    coords = {
+        role: np.array(info["coords"][role], dtype=np.float64, copy=True)
+        for role in ("X", "Y", "E")
+    }
+    rotation_raw = params.get("rotation_deg")
+    if rotation_raw is None:
+        rotation_raw = frozen.get("rotation_deg", 0.0)
+    try:
+        rotation = float(rotation_raw or 0.0)
+    except (TypeError, ValueError):
+        rotation = 0.0
+    if abs(rotation) >= 1e-6 and volume.ndim == 3:
+        volume = np.ascontiguousarray(rotate_volume_xy(volume, rotation))
+    else:
+        rotation = 0.0
+
+    def _view_of(region: Any) -> str:
+        if isinstance(region, Mapping):
+            return str(region.get("view") or "")
+        return str(getattr(region, "view", "") or "")
+
+    frozen_regions = list(frozen.get("crop_regions") or [])
+    page_regions = list(params.get("crop_regions") or [])
+    regions_3d = [r for r in frozen_regions if _view_of(r) == "3d"] + [
+        r for r in page_regions if _view_of(r) == "3d"
+    ]
+    source_bounds = (
+        0, int(volume.shape[0]) - 1,
+        0, int(volume.shape[1]) - 1,
+        0, int(volume.shape[2]) - 1,
+    ) if volume.ndim == 3 else (0, 0, 0, 0, 0, 0)
+    effective_coords = {role: coords[role].copy() for role in ("X", "Y", "E")}
+    if regions_3d and volume.ndim == 3:
+        ctx_3d = {
+            "view": "3d",
+            "data": volume,
+            "coords": {role: coords[role].copy() for role in ("X", "Y", "E")},
+            "full_shape": tuple(int(size) for size in volume.shape[:3]),
+            "data_bounds": tuple(int(value) for value in source_bounds),
+            "rotation_angle": rotation,
+            "crop_empty": not bool(np.any(np.isfinite(volume))) if volume.size else True,
+        }
+        if abs(rotation) >= 1e-6:
+            ctx_3d["spatial_valid_mask"] = np.broadcast_to(
+                rotation_valid_mask(volume.shape, rotation), volume.shape
+            ).copy()
+            ctx_3d["crop_empty"] = not bool(
+                np.any(np.isfinite(volume) & ctx_3d["spatial_valid_mask"])
+            ) if volume.size else True
+        replayed = replay_crop_regions(ctx_3d, regions_3d, rotation_angle=rotation)
+        if replayed.get("crop_empty"):
+            return None, None
+        if str(replayed.get("view")) == "3d":
+            volume = np.asarray(replayed["data"])
+            bounds = replayed.get("data_bounds") or source_bounds
+            source_bounds = tuple(int(v) for v in bounds)
+        else:
+            info2d = dict(replayed.get("slice_info") or {})
+            collapsed_axis = int(info2d.get("axis", 2))
+            data2d = np.asarray(replayed["data"])
+            volume = np.expand_dims(data2d, axis=collapsed_axis)
+            plot_axes = dict(replayed.get("plot_axes") or {})
+            rect = dict(replayed.get("plot_logical_bounds") or {})
+            bounds_list = []
+            for role_index, role in enumerate(("X", "Y", "E")):
+                if role_index == collapsed_axis:
+                    index = int(info2d.get("index", 0))
+                    bounds_list.extend((index, index))
+                else:
+                    prefix = "x" if role == plot_axes.get("x_key") else "y"
+                    bounds_list.extend(
+                        (int(rect.get(prefix + "_low", 0)), int(rect.get(prefix + "_up", 0)))
+                    )
+            source_bounds = tuple(int(v) for v in bounds_list)
+        for i, role in enumerate(("X", "Y", "E")):
+            low = max(0, min(int(coords[role].size) - 1, source_bounds[2 * i]))
+            high = max(0, min(int(coords[role].size) - 1, source_bounds[2 * i + 1]))
+            if low > high:
+                low, high = high, low
+            effective_coords[role] = np.array(
+                coords[role][low: high + 1], dtype=np.float64, copy=True
+            )
+    else:
+        crop = crop_bounds_from_settings(settings, volume.shape)
+        if crop is not None and volume.ndim == 3:
+            (x0, x1), (y0, y1), (e0, e1) = crop
+            volume = volume[x0:x1 + 1, y0:y1 + 1, e0:e1 + 1]
+            effective_coords["X"] = np.array(coords["X"][x0:x1 + 1], dtype=np.float64, copy=True)
+            effective_coords["Y"] = np.array(coords["Y"][y0:y1 + 1], dtype=np.float64, copy=True)
+            effective_coords["E"] = np.array(coords["E"][e0:e1 + 1], dtype=np.float64, copy=True)
+    if volume.ndim != 3 or volume.size == 0:
+        return None, None
+    return volume, effective_coords
+
+
+def _axis_locator_scene(page, data, params: Mapping[str, Any], data_axes) -> Optional[SliceLocatorScene]:
+    axis_index = _resolve_axis_index(params)
+    volume, effective_coords = _axis_locator_volume_and_coords(page, data, params)
+    if volume is None or effective_coords is None:
+        return None
+    axis_key = AXIS_KEYS[axis_index]
+    axis_coords = np.asarray(effective_coords[axis_key], dtype=np.float64).reshape(-1)
+    if axis_coords.size == 0:
+        return None
+    base_spec = find_axis_spec(data_axes, axis_key)
+    if base_spec is not None:
+        spec = make_axis_spec(
+            axis_key,
+            axis_coords,
+            label=getattr(base_spec, "label", None) or DEFAULT_LABELS.get(axis_key, axis_key),
+            unit=getattr(base_spec, "unit", "") or "",
+        )
+        space = axis_space_from_spec(spec, key=axis_key)
+    else:
+        space = axis_space_from_spec(
+            make_axis_spec(axis_key, axis_coords), key=axis_key
+        )
+    apply_axis_domain(space, params)
+    interval = _axis_interval_from_params(params, space, axis_key)
+    if interval is None:
+        return None
+    frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
+    settings = source_settings(params)
+    source_page_id = params.get("source_page_id") or frozen.get("source_page_id")
+    data_key = (
+        str(getattr(page, "page_id", "") or ""),
+        str(source_page_id or ""),
+        tuple(int(size) for size in np.asarray(volume).shape),
+        str(getattr(page, "source_id", "") or ""),
+        repr(settings.get("crop_bounds")),
+        repr(settings.get("clip_ranges")),
+        repr(params.get("crop_regions") or ()),
+        repr(frozen.get("crop_regions") or ()),
+        repr(settings.get("time_range")),
+        repr(settings.get("time_interval")),
+        settings.get("frame_index"),
+        round(float(params.get("rotation_deg", frozen.get("rotation_deg", 0.0)) or 0.0), 6),
+    )
+    display = locator_display(params)
+    return SliceLocatorScene(
+        page_id=str(getattr(page, "page_id", "") or ""),
+        axis=int(axis_index),
+        space=space,
+        interval=interval,
+        volume=volume,
+        display=display,
+        include_zero=False,
+        flip_desired=bool(params.get("e_flipped", False)),
+        exact=True,
+        data_key=data_key,
     )
 
 
@@ -541,6 +784,39 @@ class _AxisIntegralBase:
 
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return copy.deepcopy(dict(payload or {}))
+
+    def interval_binding(self, page: Any, axes: Any, *, kind: str):
+        """可选协议：轴积分页的轴积分区间与来源时间轴区间绑定。"""
+
+        params = page_params(page)
+        axes = tuple(axes or ())
+        if kind == INTERVAL_KIND_AXIS:
+            try:
+                axis_index = _resolve_axis_index(params)
+            except Exception:
+                return None
+            return _axis_interval_binding(params, axes, axis_index)
+        if kind == INTERVAL_KIND_TIME:
+            return time_interval_binding(params, axes)
+        return None
+
+    def slice_locator_scene(self, page: Any, data: Any) -> Optional[SliceLocatorScene]:
+        """可选协议：与 2D 轴积分结果同源的三维体定位器场景。"""
+
+        if data is None:
+            return None
+        params = page_params(page)
+        data_axes = None
+        source_id = getattr(page, "source_id", None)
+        if source_id:
+            try:
+                data_axes = data.list_axes(str(source_id))
+            except Exception:
+                data_axes = None
+        try:
+            return _axis_locator_scene(page, data, params, data_axes)
+        except Exception:
+            return None
 
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         if str(format_id) != "npz":

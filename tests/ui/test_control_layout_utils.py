@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from bandscope.ui.control_layout_utils import align_scroll_content, combo_index_for_text, sync_slider_visual
-from bandscope.app.qt_bootstrap import configure_qt_high_dpi
+from bandscope.kernel.bootstrap import configure_qt_high_dpi
 
 
 class _Animation:

@@ -173,11 +173,16 @@ def _custom_axis_titles(window, page_id: str, view: str, context) -> Dict[str, s
 
 def capture_snapshot(window) -> PublicationSnapshot:
     """冻结当前页的完整科学显示状态。必须在 GUI 线程调用。"""
-    spec = window.left_workspace.current_spec() or window.left_workspace.home_spec()
+    workspace = getattr(window, "left_workspace", None)
+    spec = None
+    current_getter = getattr(workspace, "current_spec", None)
+    home_getter = getattr(workspace, "home_spec", None)
+    if callable(current_getter):
+        spec = current_getter()
+    if spec is None and callable(home_getter):
+        spec = home_getter()
     if spec is None or window.core.raw_data is None:
         raise ExportError("尚未加载数据，无法导出图片。")
-    if spec.page_kind == "control_panel":
-        raise ExportError("配置页不是科学结果，不支持图片导出。")
 
     prepare_recipe = getattr(window, "_prepare_recipe_capture", None)
     if prepare_recipe is not None:
@@ -235,7 +240,11 @@ def capture_snapshot(window) -> PublicationSnapshot:
             if window.__dict__.get("source_manager") is not None else None
         ),
     )
-    if spec.page_kind == "home" and window.core.has_time_axis:
+    try:
+        home_spec = home_getter() if callable(home_getter) else None
+    except Exception:
+        home_spec = None
+    if home_spec is spec and bool(getattr(getattr(window, "core", None), "has_time_axis", False)):
         try:
             snapshot.home_frame_index = int(window.timeline_bar.slider_time.value())
         except Exception:
@@ -435,7 +444,9 @@ def _freeze_3d(window, snapshot: PublicationSnapshot, render_context) -> None:
         "show_axes": bool(window.timeline_bar.switch_axes.isChecked()),
         "viewport_aspect": float(viewport_aspect),
         "level_info": level_info,
-        "intensity_label": intensity_label_for(snapshot.page_kind),
+        "intensity_label": intensity_label_for(
+            derivative=render_context.get("derivative_axis") is not None
+        ),
         "axis_titles": [
             custom_3d.get(key, snapshot.axis_label(key)) for key in ("X", "Y", "E")
         ],
@@ -539,7 +550,9 @@ def _freeze_2d(window, snapshot: PublicationSnapshot, render_context) -> None:
             ),
         ),
         "level_info": level_info,
-        "intensity_label": intensity_label_for(snapshot.page_kind),
+        "intensity_label": intensity_label_for(
+            derivative=render_context.get("derivative_axis") is not None
+        ),
     })
 
 
@@ -590,7 +603,7 @@ def _freeze_path_slice(window, snapshot: PublicationSnapshot, render_context) ->
         "level_info": colorbar_payload["level_info"] if colorbar_payload else first_info,
         "intensity_label": (
             f"Intensity · {model.segment_name(model.selected[0])}"
-            if len(model.selected) == 1 else intensity_label_for(snapshot.page_kind)
+            if len(model.selected) == 1 else intensity_label_for()
         ),
     })
 

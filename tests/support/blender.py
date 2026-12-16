@@ -196,7 +196,7 @@ def write_fake_blender_project(root, snapshots=None, *, presets=None, name="ÂêàÊ
     import json
     from pathlib import Path
 
-    from bandscope.exporting.blender_jobs import project_usage_text
+    from bandscope.builtin.export.blender_jobs import project_usage_text
     from bandscope.exporting.blender_project import BlenderProjectRequest, make_project_metadata
     from bandscope.exporting.blender_scene import prepare_blender_scene
 

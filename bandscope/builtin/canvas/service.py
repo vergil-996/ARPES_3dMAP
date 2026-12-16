@@ -21,7 +21,19 @@ from PyQt5.QtWidgets import QWidget
 
 from bandscope.kernel.caller import current_caller_plugin_id
 
+from bandscope.builtin.canvas.axis_title_controller import (
+    RESTORE_DEFAULT_TEXT,
+    AxisTitleState,
+    ThreeAxisTitlesDialog,
+    axis_title_key,
+)
+from bandscope.builtin.canvas.context_menu import ordered_menu_contributions
 from bandscope.builtin.canvas.overlays import OverlayEngine
+from bandscope.builtin.canvas.quality_settings import (
+    SHOW_3D_AXES_SETTING_KEY,
+    initial_quality_from_store,
+    initial_show_axes_from_store,
+)
 from bandscope.builtin.canvas.router import InputRouter
 from bandscope.builtin.canvas.surfaces import (
     BuiltinSurface2D,
@@ -47,12 +59,22 @@ from bandscope.contracts.services import (
     CORE_SHELL,
     EXT_CANVAS_TOOLS,
     EXT_PAGE_TYPES,
+    EXT_UI_SLOTS,
     EXT_VOLUME_DISPLAY_HOOKS,
 )
 from bandscope.contracts.services import EVENT_SHELL_THEME_CHANGED  # noqa: F401
-from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
+from bandscope.core.display_style import resolved_render_quality
+from bandscope.core.slice_locator_scene import SliceLocatorScene
+from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
 _LOGGER = logging.getLogger("bandscope.canvas.service")
+
+#: 画布右键菜单请求 / 关闭事件主题（契约外插件间事件协作，非冻结契约事件）。
+CANVAS_CONTEXT_MENU_TOPIC = "builtin.canvas.context_menu_requested"
+CANVAS_CONTEXT_MENU_CLOSED_TOPIC = "builtin.canvas.context_menu_closed"
+
+THREE_D_AXIS_KEYS = ("X", "Y", "E")
+_DEFAULT_THREE_D_AXIS_TITLES = ("Kx", "Ky", "E (eV)")
 
 _OWNER_CONTEXT: ContextVar[Optional[str]] = ContextVar("bandscope_canvas_owner", default=None)
 
@@ -117,8 +139,13 @@ class CanvasService:
         self._overlays = OverlayEngine(on_changed=self._on_overlays_changed)
         self._closed = False
         self._volume_events = VolumeEventPublisher(self)
+        self._axis_title_state = AxisTitleState()
         self._theme_name = "light"
         self._suppressed_hooks: list = []
+        self._quality_config: Any = initial_quality_from_store(self._read_settings_store())
+        self._show_3d_axes: bool = initial_show_axes_from_store(self._read_settings_store())
+        self._context_menu_view_id: Optional[str] = None
+        self._context_menu_payload: Optional[Dict[str, Any]] = None
         try:
             shell = ctx.get_service(CORE_SHELL, required=False)
             if shell is not None:
@@ -139,6 +166,591 @@ class CanvasService:
 
     def current_theme(self) -> str:
         return self._theme_name
+
+    @property
+    def axis_title_state(self) -> AxisTitleState:
+        """会话内所有视图共享的轴标题覆盖状态（按 page_id / 视图 / 轴组合隔离）。"""
+        return self._axis_title_state
+
+    def forget_axis_titles(self, page_id: str) -> None:
+        """关页时丢掉该页的轴标题设置。"""
+        self._axis_title_state.forget_page(page_id)
+
+    # ---- 3D 渲染质量 ---------------------------------------------------
+    def _read_settings_store(self) -> Any:
+        ctx = getattr(self, "_ctx", None)
+        if ctx is None:
+            return None
+        try:
+            return ctx.settings_store()
+        except Exception:
+            return None
+
+    def render_quality_config(self) -> Optional[Dict[str, Any]]:
+        """当前 3D 渲染质量配置；None 表示缺省（沿用缺省旧版行为）。"""
+        config = self._quality_config
+        return dict(config) if isinstance(config, Mapping) else None
+
+    def _write_setting(self, key: str, value: Any) -> None:
+        store = self._read_settings_store()
+        if store is None:
+            return
+        setter = getattr(store, "set", None)
+        if not callable(setter):
+            return
+        try:
+            setter(str(key), value)
+        except Exception:
+            self._logger.debug("写入画布设置 %s 失败", key, exc_info=True)
+
+    def show_3d_axes(self) -> bool:
+        """3D 坐标轴显示开关（默认开启）。"""
+        return bool(self._show_3d_axes)
+
+    def set_show_3d_axes(self, show: Any) -> bool:
+        """更新 3D 坐标轴开关、持久化到设置存储并同步所有现有 3D 视图。"""
+        value = bool(show)
+        self._show_3d_axes = value
+        self._write_setting(SHOW_3D_AXES_SETTING_KEY, value)
+        for attached in list(self._views.values()):
+            surface = attached.surface
+            setter = getattr(surface, "set_show_axes", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(value)
+            except Exception:
+                self._logger.exception(
+                    "3D 坐标轴开关应用失败（view_id=%s）", attached.view_id
+                )
+        return value
+
+    def set_render_quality_config(self, quality_config: Any) -> Optional[Dict[str, Any]]:
+        """更新 3D 渲染质量并让现有 3D 视图 / 定位器按新配置重绘。"""
+        normalized = (
+            None
+            if quality_config is None
+            else dict(resolved_render_quality(dict(quality_config)))
+            if isinstance(quality_config, Mapping)
+            else None
+        )
+        self._quality_config = normalized
+        for attached in list(self._views.values()):
+            surface = attached.surface
+            if surface is None:
+                continue
+            setter = getattr(surface, "set_quality_config", None)
+            if callable(setter):
+                try:
+                    setter(None if normalized is None else dict(normalized))
+                except Exception:
+                    self._logger.exception(
+                        "3D 渲染质量应用失败（view_id=%s）", attached.view_id
+                    )
+            if hasattr(surface, "ensure_slice_locator_host"):
+                self._sync_slice_locator(attached)
+        return self.render_quality_config()
+
+    # ---- 轴标题（2D 控制器 + 3D 会话状态） ------------------------------
+    @staticmethod
+    def _three_d_axis_defaults() -> Dict[str, str]:
+        try:
+            from bandscope.rendering.render_core import VisualEngine
+
+            titles = tuple(str(value) for value in VisualEngine.DEFAULT_3D_AXIS_TITLES)
+            if len(titles) == len(THREE_D_AXIS_KEYS):
+                return dict(zip(THREE_D_AXIS_KEYS, titles))
+        except Exception:
+            pass
+        return dict(zip(THREE_D_AXIS_KEYS, _DEFAULT_THREE_D_AXIS_TITLES))
+
+    def _data_service(self) -> Any:
+        try:
+            return self._ctx.get_service(CORE_DATA, required=False)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _axes_role_coords(axes: Sequence[Any]) -> Dict[str, np.ndarray]:
+        coords: Dict[str, np.ndarray] = {}
+        for axis in axes or ():
+            role = str(getattr(axis, "role", "") or "").strip().upper()
+            if role not in THREE_D_AXIS_KEYS:
+                continue
+            try:
+                values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+            except (TypeError, ValueError):
+                continue
+            if values.size:
+                coords[role] = values
+        if all(role in coords for role in THREE_D_AXIS_KEYS):
+            return coords
+        return {}
+
+    def _three_d_spacing(
+        self, data_service: Any, source_id: str, full_shape: Any
+    ) -> Optional[Tuple[float, float, float]]:
+        if data_service is None or not source_id or not full_shape:
+            return None
+        try:
+            from bandscope.core.drawing_ratio import world_lengths, world_spacing
+
+            default_getter = getattr(data_service, "default_drawing_ratio", None)
+            ratio_getter = getattr(data_service, "drawing_ratio", None)
+            if not callable(default_getter) or not callable(ratio_getter):
+                return None
+            default_ratio = default_getter(source_id)
+            lengths = getattr(default_ratio, "lengths", None)
+            if lengths is None:
+                return None
+            ratio = ratio_getter(source_id)
+            spacing = world_spacing(
+                tuple(int(size) for size in full_shape),
+                world_lengths(ratio, lengths),
+            )
+            values = tuple(float(value) for value in spacing)
+            if len(values) == 3 and all(np.isfinite(value) and value > 0.0 for value in values):
+                return values
+        except Exception:
+            return None
+        return None
+
+    def _three_d_render_context_for(self, view_id: Any, snapshot: Any) -> Dict[str, Any]:
+        """为 3D 渲染面提供 1.x 口径的完整坐标 / 域边界 / 绘制间距。"""
+        if snapshot is None:
+            return {}
+        attached = self._attached(view_id)
+        page = None if attached is None else attached.page
+        source_id = str(
+            getattr(page, "source_id", None)
+            or getattr(snapshot, "source_id", "")
+            or ""
+        )
+        metadata = getattr(snapshot, "metadata", None)
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        data_service = self._data_service()
+        result: Dict[str, Any] = {}
+
+        coords: Dict[str, np.ndarray] = {}
+        listed_full_shape: Optional[Tuple[int, int, int]] = None
+        if data_service is not None and source_id:
+            try:
+                listed = tuple(data_service.list_axes(source_id) or ())
+            except Exception:
+                listed = ()
+            coords = self._axes_role_coords(listed)
+            if coords:
+                listed_full_shape = tuple(
+                    int(coords[role].size) for role in THREE_D_AXIS_KEYS
+                )
+        if not coords:
+            coords = self._axes_role_coords(tuple(getattr(snapshot, "axes", ()) or ()))
+        if coords:
+            result["core_coords"] = {role: coords[role] for role in THREE_D_AXIS_KEYS}
+
+        full_shape: Optional[Tuple[int, int, int]] = None
+        raw_source_shape = metadata.get("source_shape")
+        if isinstance(raw_source_shape, (list, tuple, np.ndarray)) and len(raw_source_shape) >= 3:
+            try:
+                candidate = tuple(int(value) for value in raw_source_shape[:3])
+                if len(candidate) == 3 and all(size > 0 for size in candidate):
+                    full_shape = candidate
+            except (TypeError, ValueError):
+                full_shape = None
+        if full_shape is None:
+            full_shape = listed_full_shape
+        if full_shape is not None:
+            result["full_shape"] = full_shape
+            raw_bounds = metadata.get("crop_bounds")
+            if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) == 6:
+                try:
+                    result["data_bounds"] = tuple(int(value) for value in raw_bounds)
+                except (TypeError, ValueError):
+                    pass
+            spacing = self._three_d_spacing(data_service, source_id, full_shape)
+            if spacing is not None:
+                result["spacing"] = spacing
+        return result
+
+    def _page_for_view(self, view_id: Any = None) -> Any:
+        target = str(view_id or self._context_menu_view_id or "")
+        attached = self._attached(target) if target else None
+        return None if attached is None else attached.page
+
+    def _three_d_axis_key(self, view_id: Any = None, page_id: Any = None):
+        if page_id is None:
+            page = self._page_for_view(view_id)
+            page_id = getattr(page, "page_id", None) if page is not None else None
+        if page_id is None:
+            return None
+        return axis_title_key(str(page_id), "3d", THREE_D_AXIS_KEYS)
+
+    def three_d_axis_titles(self, view_id: Any = None, page_id: Any = None) -> Dict[str, str]:
+        defaults = self._three_d_axis_defaults()
+        key = self._three_d_axis_key(view_id, page_id)
+        if key is None:
+            return defaults
+        return self._axis_title_state.resolve(key, defaults)
+
+    def three_d_axis_title_overrides(self, view_id: Any = None, page_id: Any = None) -> Dict[str, str]:
+        key = self._three_d_axis_key(view_id, page_id)
+        return {} if key is None else self._axis_title_state.texts(key)
+
+    def apply_three_d_axis_title_texts(
+        self, titles: Mapping[str, Any], *, view_id: Any = None, page_id: Any = None
+    ) -> bool:
+        key = self._three_d_axis_key(view_id, page_id)
+        if key is None or not isinstance(titles, Mapping):
+            return False
+        changed = False
+        for axis in THREE_D_AXIS_KEYS:
+            if axis in titles:
+                changed = bool(
+                    self._axis_title_state.set_text(key, axis, titles.get(axis, ""))
+                ) or changed
+        if changed:
+            self._refresh_three_d_axis_titles(page_id=page_id, view_id=view_id)
+        return changed
+
+    def reset_three_d_axis_title_texts(
+        self, *, view_id: Any = None, page_id: Any = None
+    ) -> bool:
+        key = self._three_d_axis_key(view_id, page_id)
+        if key is None:
+            return False
+        changed = bool(self._axis_title_state.reset_texts(key))
+        if changed:
+            self._refresh_three_d_axis_titles(page_id=page_id, view_id=view_id)
+        return changed
+
+    def _refresh_three_d_axis_titles(
+        self, *, page_id: Any = None, view_id: Any = None
+    ) -> None:
+        target_page = None
+        if page_id is not None:
+            target_page = str(page_id)
+        elif view_id is not None:
+            page = self._page_for_view(view_id)
+            if page is not None:
+                target_page = str(getattr(page, "page_id", "") or "") or None
+        for attached in list(self._views.values()):
+            surface = attached.surface
+            if not isinstance(surface, BuiltinSurface3D):
+                continue
+            if target_page is not None:
+                attached_page_id = str(getattr(attached.page, "page_id", "") or "")
+                if attached_page_id != target_page:
+                    continue
+            refresher = getattr(surface, "refresh_axis_titles", None)
+            if not callable(refresher):
+                continue
+            try:
+                refresher()
+            except Exception:
+                self._logger.exception(
+                    "3D 轴标题刷新失败（view_id=%s）", attached.view_id
+                )
+
+    def edit_three_d_axis_titles(
+        self, *, view_id: Any = None, dialog_cls: Any = None
+    ) -> bool:
+        """3D 主画布右键入口：一次编辑 X / Y / E 三条轴名。"""
+        page = self._page_for_view(view_id)
+        page_id = getattr(page, "page_id", None) if page is not None else None
+        key = self._three_d_axis_key(page_id=page_id)
+        if key is None:
+            return False
+        defaults = self._three_d_axis_defaults()
+        current = self._axis_title_state.resolve(key, defaults)
+        attached = self._attached(str(view_id or self._context_menu_view_id or ""))
+        parent = None
+        if attached is not None and attached.surface is not None:
+            getter = getattr(attached.surface, "widget", None)
+            parent = getter() if callable(getter) else None
+        factory = dialog_cls if dialog_cls is not None else ThreeAxisTitlesDialog
+        dialog = factory(
+            parent,
+            axis_names=THREE_D_AXIS_KEYS,
+            texts=current,
+            defaults=tuple(defaults[axis] for axis in THREE_D_AXIS_KEYS),
+        )
+        try:
+            if dialog.exec_() != factory.Accepted:
+                return False
+            if dialog.restored_default():
+                return self.reset_three_d_axis_title_texts(page_id=page_id)
+            return self.apply_three_d_axis_title_texts(
+                dialog.title_texts(), page_id=page_id
+            )
+        finally:
+            dialog.deleteLater()
+
+    def _surface_for_view(self, view_id: Any = None) -> Any:
+        target = str(view_id or self._context_menu_view_id or "")
+        attached = self._attached(target) if target else None
+        return None if attached is None else attached.surface
+
+    def edit_2d_axis_title(self, axis: str, view_id: Any = None) -> bool:
+        surface = self._surface_for_view(view_id)
+        controller = getattr(surface, "axis_title_controller", None)
+        if controller is None:
+            return False
+        return bool(controller.edit(str(axis)))
+
+    def reset_2d_axis_title_texts(self, view_id: Any = None) -> bool:
+        surface = self._surface_for_view(view_id)
+        controller = getattr(surface, "axis_title_controller", None)
+        if controller is None:
+            return False
+        controller.reset_texts()
+        return True
+
+    def reset_2d_axis_title_positions(self, view_id: Any = None) -> bool:
+        surface = self._surface_for_view(view_id)
+        controller = getattr(surface, "axis_title_controller", None)
+        if controller is None:
+            return False
+        controller.reset_positions()
+        return True
+
+    def axis_title_menu_state(self, view_id: Any = None) -> Dict[str, Any]:
+        target = str(view_id or self._context_menu_view_id or "")
+        attached = self._attached(target) if target else None
+        state = {
+            "view_kind": "",
+            "page_id": "",
+            "can_edit": False,
+            "has_text_overrides": False,
+            "has_position_overrides": False,
+        }
+        if attached is None:
+            return state
+        page_id = str(getattr(attached.page, "page_id", "") or "")
+        view_kind = self._context_view_kind(attached)
+        state["view_kind"] = view_kind
+        state["page_id"] = page_id
+        if view_kind == "3d":
+            key = self._three_d_axis_key(page_id=page_id)
+            state["can_edit"] = key is not None
+            state["has_text_overrides"] = bool(
+                key is not None and self._axis_title_state.texts(key)
+            )
+            return state
+        if view_kind == "2d":
+            surface = attached.surface
+            context_getter = getattr(surface, "_axis_title_context", None)
+            context = None
+            if callable(context_getter):
+                try:
+                    context = context_getter()
+                except Exception:
+                    context = None
+            if isinstance(context, dict) and context.get("key"):
+                key = context["key"]
+                state["can_edit"] = True
+                state["has_text_overrides"] = bool(self._axis_title_state.texts(key))
+                state["has_position_overrides"] = any(
+                    self._axis_title_state.position(key, axis) is not None
+                    for axis in ("x", "y")
+                )
+        return state
+
+    # ---- 右键菜单 ------------------------------------------------------
+    @property
+    def context_menu_view_id(self) -> Optional[str]:
+        return self._context_menu_view_id
+
+    def context_menu_context(self) -> Dict[str, Any]:
+        payload = self._context_menu_payload
+        return dict(payload) if isinstance(payload, Mapping) else {}
+
+    @staticmethod
+    def _context_view_kind(attached: _AttachedView) -> str:
+        provider = getattr(attached, "provider", None)
+        kind = str(getattr(provider, "surface_kind", "") or "")
+        if kind in ("1d", "2d", "3d"):
+            return kind
+        if isinstance(attached.surface, BuiltinSurface3D):
+            return "3d"
+        if attached.surface is not None:
+            return "2d"
+        return ""
+
+    def _publish_topic(self, topic: str, payload: Mapping[str, Any]) -> None:
+        ctx = self._ctx
+        if ctx is None:
+            return
+        try:
+            ctx.publish(topic, dict(payload))
+        except Exception:
+            pass
+
+    def _context_payload(
+        self, attached: _AttachedView, viewport_xy: Any = None
+    ) -> Dict[str, Any]:
+        view_kind = self._context_view_kind(attached)
+        xy = None
+        if viewport_xy is not None:
+            try:
+                xy = (float(viewport_xy[0]), float(viewport_xy[1]))
+            except Exception:
+                xy = None
+        data_xy = None
+        if xy is not None and view_kind in ("1d", "2d") and attached.surface is not None:
+            mapper = getattr(attached.surface, "map_viewport_to_data", None)
+            if callable(mapper):
+                try:
+                    data_xy = mapper(xy[0], xy[1])
+                except Exception:
+                    data_xy = None
+        return {
+            "view_id": attached.view_id,
+            "view_kind": view_kind,
+            "page_id": str(getattr(attached.page, "page_id", "") or ""),
+            "viewport_xy": xy,
+            "data_xy": data_xy,
+        }
+
+    def _workspace_context_for(self, attached: _AttachedView) -> Any:
+        from bandscope.contracts.ui import WorkspaceContext
+
+        page = attached.page
+        return WorkspaceContext(
+            view_kind=self._context_view_kind(attached),
+            page_kind=str(getattr(page, "page_kind", "") or ""),
+            has_source=bool(getattr(page, "source_id", None)),
+            source_id=getattr(page, "source_id", None),
+            page_id=getattr(page, "page_id", None),
+            view_id=attached.view_id,
+        )
+
+    def build_canvas_context_menu(self, attached: _AttachedView) -> Any:
+        """按 ``ext.ui.slots`` 贡献项构建 ``canvas.context_menu`` 菜单。"""
+        from PyQt5.QtWidgets import QAction, QMenu, QWidgetAction
+        from bandscope.contracts.ui import ANCHOR_IDS
+        from bandscope.kernel.caller import caller_scope
+
+        parent = attached.host if isinstance(attached.host, QWidget) else None
+        menu = QMenu(parent) if parent is not None else QMenu()
+        menu.setObjectName("contextMenu::canvas.context_menu")
+        menu.setProperty("bandscopeSlotId", "canvas.context_menu")
+        try:
+            import bandscope.ui.theme as theme
+
+            menu.setStyleSheet(theme.context_menu_qss())
+        except Exception:
+            pass
+        if self._ctx is None:
+            return menu
+        try:
+            all_contributions = tuple(self._ctx.contributions(EXT_UI_SLOTS))
+        except Exception:
+            self._logger.exception("读取 ui.slot 贡献失败，画布右键菜单为空")
+            return menu
+        ordered = ordered_menu_contributions(
+            all_contributions,
+            "canvas.context_menu",
+            ANCHOR_IDS.get("canvas.context_menu", ()),
+        )
+        if not ordered:
+            return menu
+        context = self._workspace_context_for(attached)
+        for contribution in ordered:
+            predicate = getattr(contribution, "when", None)
+            if predicate is not None:
+                try:
+                    if not predicate.matches(context):
+                        continue
+                except Exception:
+                    continue
+            factory = getattr(contribution, "action_factory", None)
+            widget_factory = getattr(contribution, "widget_factory", None)
+            if not callable(factory) and not callable(widget_factory):
+                continue
+            contribution_ctx = self._contribution_context(contribution, EXT_UI_SLOTS)
+            if contribution_ctx is None:
+                continue
+            try:
+                with caller_scope(getattr(contribution_ctx, "plugin_id", None), context=contribution_ctx):
+                    if callable(factory):
+                        result = factory(contribution_ctx)
+                    else:
+                        result = widget_factory(menu, contribution_ctx)
+            except Exception:
+                self._logger.exception(
+                    "画布右键菜单贡献 %s 创建失败",
+                    getattr(contribution, "item_id", "?"),
+                )
+                continue
+            if result is None:
+                continue
+            try:
+                if isinstance(result, QMenu):
+                    if result.parentWidget() is None:
+                        result.setParent(menu)
+                    menu.addMenu(result)
+                elif isinstance(result, QAction):
+                    if result.parent() is None:
+                        result.setParent(menu)
+                    menu.addAction(result)
+                elif isinstance(result, QWidget):
+                    wrapper = QWidgetAction(menu)
+                    wrapper.setDefaultWidget(result)
+                    menu.addAction(wrapper)
+                elif callable(result):
+                    label = str(getattr(contribution, "item_id", "action")).rsplit(":", 1)[-1]
+                    action = QAction(label, menu)
+                    action.triggered.connect(lambda _checked=False, fn=result: fn())
+                    menu.addAction(action)
+            except Exception:
+                self._logger.exception(
+                    "画布右键菜单贡献 %s 装配失败",
+                    getattr(contribution, "item_id", "?"),
+                )
+        return menu
+
+    def open_context_menu(
+        self,
+        view_id: str,
+        global_pos: Any = None,
+        viewport_xy: Any = None,
+        *,
+        execute: bool = True,
+    ) -> Any:
+        """在指定视图上打开 ``canvas.context_menu`` 槽位菜单。"""
+        attached = self._attached(view_id)
+        if attached is None or self._closed:
+            return None
+        payload = self._context_payload(attached, viewport_xy)
+        self._context_menu_view_id = attached.view_id
+        self._context_menu_payload = payload
+        self._publish_topic(CANVAS_CONTEXT_MENU_TOPIC, payload)
+        menu = None
+        try:
+            menu = self.build_canvas_context_menu(attached)
+            if menu is None:
+                return None
+            if execute and menu.actions():
+                try:
+                    menu.exec_(global_pos)
+                except Exception:
+                    self._logger.exception("画布右键菜单执行失败（view_id=%s）", attached.view_id)
+            return menu
+        finally:
+            if execute:
+                self.close_context_menu()
+                if menu is not None:
+                    try:
+                        menu.deleteLater()
+                    except Exception:
+                        pass
+
+    def close_context_menu(self) -> None:
+        view_id = self._context_menu_view_id or ""
+        self._context_menu_view_id = None
+        self._context_menu_payload = None
+        if view_id:
+            self._publish_topic(CANVAS_CONTEXT_MENU_CLOSED_TOPIC, {"view_id": view_id})
 
     def set_theme(self, theme_name: str) -> None:
         self._theme_name = str(theme_name or "light")
@@ -194,8 +806,115 @@ class CanvasService:
                 return provider
         return None
 
-    def _contribution_context(self, provider: Any) -> Any:
-        """返回页型贡献方自己的 PluginContext；不可用时失败关闭（返回 None）。"""
+    # ---- 切片定位器场景（可选协议） -----------------------------------
+    def _slice_locator_host(self, attached: _AttachedView) -> Any:
+        surface = attached.surface
+        if surface is None:
+            return None
+        ensure = getattr(surface, "ensure_slice_locator_host", None)
+        if not callable(ensure):
+            return None
+        try:
+            host = ensure(quality_config=self._quality_config)
+        except Exception:
+            self._logger.debug(
+                "切片定位器宿主获取失败（view_id=%s）", attached.view_id, exc_info=True
+            )
+            return None
+        if host is None:
+            return None
+        try:
+            host.set_resync_callback(
+                lambda vid=attached.view_id: self._resync_slice_locator(vid)
+            )
+        except Exception:
+            pass
+        return host
+
+    def _slice_locator_scene(self, attached: _AttachedView) -> Any:
+        page = attached.page
+        provider = self._resolve_page_provider(getattr(page, "page_kind", None))
+        if provider is None:
+            provider = attached.provider
+        getter = getattr(provider, "slice_locator_scene", None)
+        if not callable(getter):
+            return None
+        data_service = None
+        try:
+            data_service = self._ctx.get_service(CORE_DATA, required=False)
+        except Exception:
+            data_service = None
+        try:
+            scene = getter(page, data_service)
+        except Exception:
+            self._logger.exception(
+                "页型提供者 slice_locator_scene 失败（view_id=%s, page_kind=%s）",
+                attached.view_id,
+                getattr(page, "page_kind", ""),
+            )
+            return None
+        if scene is None:
+            return None
+        if not isinstance(scene, SliceLocatorScene):
+            self._logger.warning(
+                "页型提供者 slice_locator_scene 返回了非 SliceLocatorScene 对象（view_id=%s）",
+                attached.view_id,
+            )
+            return None
+        return scene
+
+    def _sync_slice_locator(self, attached: _AttachedView) -> bool:
+        surface = attached.surface
+        if surface is None or not hasattr(surface, "ensure_slice_locator_host"):
+            return False
+        host = self._slice_locator_host(attached)
+        if host is None:
+            return False
+        page_id = str(getattr(attached.page, "page_id", "") or "")
+        try:
+            host.bind_page(page_id)
+        except Exception:
+            pass
+        scene = self._slice_locator_scene(attached)
+        if scene is None:
+            try:
+                host.clear()
+            except Exception:
+                pass
+            return False
+        try:
+            ok = bool(
+                host.sync_scene(
+                    page_id=str(scene.page_id or page_id),
+                    axis=int(scene.axis),
+                    space=scene.space,
+                    interval=scene.interval,
+                    volume=scene.volume,
+                    display=scene.display,
+                    include_zero=bool(scene.include_zero),
+                    flip_desired=bool(scene.flip_desired),
+                    exact=bool(scene.exact),
+                    data_key=scene.data_key,
+                )
+            )
+        except Exception:
+            self._logger.exception(
+                "切片定位器场景同步失败（view_id=%s）", attached.view_id
+            )
+            try:
+                host.clear()
+            except Exception:
+                pass
+            return False
+        return ok
+
+    def _resync_slice_locator(self, view_id: str) -> None:
+        attached = self._attached(view_id)
+        if attached is not None:
+            self._sync_slice_locator(attached)
+
+    def _contribution_context(self, provider: Any, extension_point: str = EXT_PAGE_TYPES) -> Any:
+        """返回贡献方自己的 PluginContext；不可用时失败关闭（返回 None）。"""
         if self._closed:
             return None
         service = None
@@ -206,14 +925,14 @@ class CanvasService:
             service = None
         if service is None:
             self._logger.warning(
-                "kernel.extension_owners 不可用，无法解析页型贡献方上下文，已跳过页型工厂调用。"
+                "kernel.extension_owners 不可用，无法解析贡献方上下文，已跳过工厂调用。"
             )
             return None
         candidate = None
         try:
-            candidate = service.contribution_context(EXT_PAGE_TYPES, provider)
+            candidate = service.contribution_context(extension_point, provider)
         except Exception:
-            self._logger.exception("解析页型贡献方上下文失败")
+            self._logger.exception("解析贡献方上下文失败")
             candidate = None
         if candidate is not None:
             try:
@@ -223,7 +942,7 @@ class CanvasService:
                     return candidate
             except Exception:
                 pass
-        self._logger.warning("未找到页型贡献方上下文，已跳过页型工厂调用。")
+        self._logger.warning("未找到贡献方上下文，已跳过工厂调用。")
         return None
 
     def _create_companion_controller(
@@ -309,9 +1028,30 @@ class CanvasService:
         elif surface_kind in ("1d", "2d", "3d"):
             host = ViewFrameHost(parent, radius=SURFACE_CORNER_RADIUS)
             if surface_kind == "3d":
-                surface = BuiltinSurface3D(view_id=view_id, parent=host)
+                surface = BuiltinSurface3D(
+                    view_id=view_id,
+                    parent=host,
+                    axis_title_state=self._axis_title_state,
+                    show_axes=self._show_3d_axes,
+                )
+                try:
+                    surface.set_render_context_provider(
+                        lambda snapshot, vid=view_id: self._three_d_render_context_for(vid, snapshot)
+                    )
+                except Exception:
+                    self._logger.debug(
+                        "3D 渲染上下文提供方安装失败（view_id=%s）", view_id, exc_info=True
+                    )
             else:
-                surface = BuiltinSurface2D(view_id=view_id, parent=host)
+                surface = BuiltinSurface2D(
+                    view_id=view_id,
+                    parent=host,
+                    axis_title_state=self._axis_title_state,
+                )
+                try:
+                    surface.ensure_slice_locator_host(quality_config=self._quality_config)
+                except Exception:
+                    self._logger.debug("切片定位器宿主创建失败（view_id=%s）", view_id, exc_info=True)
             host.set_content(
                 surface.widget(),
                 native=bool(getattr(surface, "native_backend", False)),
@@ -387,6 +1127,22 @@ class CanvasService:
                     )
                 except Exception:
                     self._logger.exception("渲染面输入桥接安装失败（view_id=%s）", view_id)
+            set_context_sink = getattr(surface, "set_context_menu_sink", None)
+            if callable(set_context_sink):
+                try:
+                    set_context_sink(
+                        lambda vid, global_pos, viewport_xy: self.open_context_menu(
+                            vid, global_pos, viewport_xy
+                        )
+                    )
+                except Exception:
+                    self._logger.exception("渲染面右键菜单桥接安装失败（view_id=%s）", view_id)
+            set_quality = getattr(surface, "set_quality_config", None)
+            if callable(set_quality):
+                try:
+                    set_quality(None if self._quality_config is None else dict(self._quality_config))
+                except Exception:
+                    self._logger.debug("渲染面应用 3D 渲染质量失败（view_id=%s）", view_id, exc_info=True)
         controller.on_theme_changed(self._theme_name)
         if surface is not None:
             try:
@@ -394,6 +1150,7 @@ class CanvasService:
             except CoreServiceFatalError:
                 self.detach_view(view_id, reason="render_failed")
                 raise
+            self._sync_slice_locator(attached)
         self._on_overlays_changed(view_id)
         return _PageViewControllerProjection(controller)
 
@@ -405,6 +1162,12 @@ class CanvasService:
         surface = attached.surface
         if surface is None:
             return
+        page_context = getattr(surface, "set_page_context", None)
+        if callable(page_context):
+            try:
+                page_context(getattr(attached.page, "page_id", ""))
+            except Exception:
+                self._logger.debug("渲染面页面上下文更新失败（view_id=%s）", attached.view_id, exc_info=True)
         provider = attached.provider
         compute = getattr(provider, "compute_render_model", None)
         if not callable(compute):
@@ -816,6 +1579,8 @@ class CanvasService:
             attached.controller.on_view_focus_changed(focused)
         except Exception:
             self._logger.exception("视图聚焦转发失败（view_id=%s）", attached.view_id)
+        if focused and attached.surface is not None:
+            self._sync_slice_locator(attached)
 
     def attached_views(self) -> Sequence[str]:
         return tuple(self._views.keys())
@@ -836,6 +1601,7 @@ class CanvasService:
         except CoreServiceFatalError:
             self.detach_view(attached.view_id, reason="render_failed")
             raise
+        self._sync_slice_locator(attached)
         self._on_overlays_changed(attached.view_id)
 
     def capture_view_snapshot(self, view_id: str) -> Optional[DataSnapshot]:
@@ -876,6 +1642,8 @@ class CanvasService:
             if attached.surface is not None and recompute:
                 self._render_builtin_model(attached)
                 self._on_overlays_changed(attached.view_id)
+            if attached.surface is not None:
+                self._sync_slice_locator(attached)
             count += 1
         return count
 

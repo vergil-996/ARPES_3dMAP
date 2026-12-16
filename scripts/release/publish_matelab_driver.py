@@ -30,7 +30,7 @@ STATE = ROOT / "release" / f".matelab-publish-{VERSION}.json"
 def _credentials():
     from PyQt5.QtCore import QSettings
 
-    from bandscope.updates.matelab_source import MatelabCredentials
+    from bandscope.builtin.updates.matelab_source import MatelabCredentials
 
     settings = QSettings("ARPES", "ARPES_3dMAP")
     username = str(settings.value("updates/matelab_username", "") or "")
@@ -42,7 +42,7 @@ def _credentials():
 
 
 def _session():
-    from bandscope.updates.matelab_source import MATELAB_API_BASE, MATELAB_RELEASE_NOTEBOOK, MatelabSession
+    from bandscope.builtin.updates.matelab_source import MATELAB_API_BASE, MATELAB_RELEASE_NOTEBOOK, MatelabSession
 
     session = MatelabSession(_credentials(), MATELAB_API_BASE, timeout=60, opener=None)
     session.login()
@@ -61,8 +61,8 @@ def _resume_upload(session, notebook, state, *, budget_seconds):
     import urllib.request
 
     from bandscope.app_metadata import APP_NAME, APP_VERSION
-    from bandscope.updates.matelab_source import UPLOAD_CHUNK_SIZE, _multipart_body
-    from bandscope.updates.update_service import ReleaseFormatError, UpdateError
+    from bandscope.builtin.updates.matelab_source import UPLOAD_CHUNK_SIZE, _multipart_body
+    from bandscope.builtin.updates.update_service import ReleaseFormatError, UpdateError
 
     path = INSTALLERS["NVIDIA"]
     total = path.stat().st_size
@@ -137,7 +137,7 @@ def _resume_upload(session, notebook, state, *, budget_seconds):
 
 def main(step):
     from scripts.release.publish_matelab import _create_release_record, _find_notebook
-    from bandscope.updates.matelab_source import upload_file
+    from bandscope.builtin.updates.matelab_source import upload_file
 
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {"uploaded": []}
     session, notebook = _session()

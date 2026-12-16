@@ -8,7 +8,7 @@ from PyQt5.QtGui import QColor, QImage, QPainterPath
 from PyQt5.QtTest import QTest, QSignalSpy
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.app.qt_bootstrap import configure_qt_plugin_path
+from bandscope.kernel.bootstrap import configure_qt_plugin_path
 from bandscope.ui.day_night_switch import DayNightSwitch
 
 

@@ -84,6 +84,7 @@ class EdcOperationTestCase(unittest.TestCase):
         descriptor=None,
         page_kind="home",
         time_metadata=None,
+        edc_source_allowed=None,
     ):
         data = self.source if data is None else data
         if descriptor is not None:
@@ -113,6 +114,7 @@ class EdcOperationTestCase(unittest.TestCase):
             ),
             source_scope_metadata={"data_scope_id": np.asarray(["full"])},
             time_metadata=self.time_metadata if time_metadata is None else time_metadata,
+            edc_source_allowed=edc_source_allowed,
         )
 
     def _axis_source(
@@ -575,7 +577,7 @@ class FailureTests(EdcOperationTestCase):
         )
 
     def test_unsupported_source_page_kind(self):
-        source = self._home_source(page_kind="second_derivative")
+        source = self._home_source(page_kind="second_derivative", edc_source_allowed=False)
         volume = CropSelection(
             "3d", ("X", "Y", "E"), (-1.0, -0.5, 0.0, 1.0, 0.0, 2.0)
         )

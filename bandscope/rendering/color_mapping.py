@@ -109,3 +109,17 @@ class LeveledColormap(Colormap):
         result._rgba_under = tuple(self.get_over())
         result._rgba_over = tuple(self.get_under())
         return result
+
+
+#: 新视图与缺少色带值的旧状态使用的默认色带。
+DEFAULT_COLORMAP = "magma"
+
+#: 主界面菜单与 Blender 导出窗口共用的色带顺序：magma、coolwarm 置顶，
+#: 其余保持原有相对顺序（coolwarm 仅出现一次）。
+COLORMAP_OPTIONS = [
+    "magma", "coolwarm", "inferno", "plasma", "viridis", "cividis", "turbo",
+    "afmhot", "hot", "gist_heat", "RdBu_r", "seismic", "Spectral", "jet",
+    "rainbow", "nipy_spectral", "cubehelix", "twilight", "twilight_shifted",
+    "Greys", "gray", "bone", "pink", "spring", "summer", "autumn", "winter",
+    "cool", "hsv", "terrain", "ocean", "gnuplot", "gnuplot2",
+]

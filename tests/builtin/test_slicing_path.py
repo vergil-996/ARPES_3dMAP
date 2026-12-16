@@ -2,6 +2,7 @@
 """builtin.slicing 路径切片、选点工具、底条与旋转共存的 2.0 架构覆盖。"""
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -36,6 +37,7 @@ from bandscope.core.path_slice import (
     PathNode,
     PathSegmentStyle,
     PathSliceModel,
+    common_segment_values,
     draft_nodes,
     write_draft,
 )
@@ -433,11 +435,72 @@ class SlicingPathTests(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(array[:, 1])), array)
         self.assertTrue(np.all(np.isnan(array[:, 2:])), array)
 
+    def test_export_payload_uses_full_energy_range_and_path_metadata(self):
+        workspace, data, _canvas, _shell = self.boot(window=False)
+        fixture, _source_id, source = self._fixture_and_source(name="path_export.npz")
+        page, _view_id = self._make_xy_source_page(source)
+        params = workspace.get_page(page.page_id).provenance["params"]
+        write_draft(params, [PathNode(0, 1, "Γ"), PathNode(3, 1, "K")])
+        receipt = self.plugin.runtime.generate_path_slice()
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.ok, receipt.message)
+        path_page = workspace.get_page(receipt.page_id)
+        provider = self.plugin.path_provider
+        snapshot = provider.compute_render_model(path_page, data, _CancelToken())
+        payload = provider.export_payload(path_page, "npz", data)
+        self.assertEqual(payload.format_id, "npz")
+        self.assertTrue(payload.suggested_filename.endswith(".npz"))
+        with np.load(io.BytesIO(payload.data)) as archive:
+            np.testing.assert_allclose(archive["E"], fixture["E"], atol=1e-6)
+            self.assertEqual(archive["E"].shape, fixture["E"].shape)
+            np.testing.assert_array_equal(archive["path_node_names"], ["Γ", "K"])
+            self.assertEqual(archive["intensity"].shape, snapshot.array.T.shape)
+            np.testing.assert_allclose(archive["intensity"], snapshot.array.T, atol=1e-6)
+            np.testing.assert_allclose(archive["k"], snapshot.axes[0].values, atol=1e-6)
+
+    def test_time_range_change_reuses_path_nodes_and_switches_source_frame(self):
+        workspace, data, _canvas, _shell = self.boot(window=False)
+        fixture, _source_id, source = self._fixture_and_source(name="path_time.npz")
+        page, _view_id = self._make_xy_source_page(source)
+        params = workspace.get_page(page.page_id).provenance["params"]
+        write_draft(params, [PathNode(0, 1, "Γ"), PathNode(3, 1, "K")])
+        receipt = self.plugin.runtime.generate_path_slice()
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.ok, receipt.message)
+        path_page = workspace.get_page(receipt.page_id)
+        provider = self.plugin.path_provider
+        initial = provider.compute_render_model(path_page, data, _CancelToken())
+        initial_volume = fixture["data"][..., 0]
+        frame_one_volume = fixture["data"][..., 1]
+        expected_initial = _manual_segment_samples(
+            fixture, initial_volume, (0, 1), (3, 1), thickness=0.0
+        )
+        np.testing.assert_allclose(initial.array.T, expected_initial, atol=1e-5)
+        updated = workspace.update_page_params(path_page.page_id, {"time_range": [1, 1]})
+        self.assertTrue(updated.ok, updated.message)
+        latest = workspace.get_page(path_page.page_id)
+        changed = provider.compute_render_model(latest, data, _CancelToken())
+        expected_frame_one = _manual_segment_samples(
+            fixture, frame_one_volume, (0, 1), (3, 1), thickness=0.0
+        )
+        np.testing.assert_allclose(changed.array.T, expected_frame_one, atol=1e-5)
+        self.assertFalse(np.allclose(changed.array.T, expected_initial, atol=1e-4))
+        self.assertEqual(changed.metadata["aggregation"], "time_interval_sum")
+        self.assertEqual(changed.metadata["time_range"], [1, 1])
+        self.assertEqual(
+            [node["label"] for node in latest.provenance["params"]["path_nodes"]],
+            ["Γ", "K"],
+        )
+        self.assertEqual(
+            [node["label"] for node in latest.provenance["params"]["path_nodes"]],
+            [node["label"] for node in path_page.provenance["params"]["path_nodes"]],
+        )
+
     # ------------------------------------------------------------------ 底条 / 旋转落点
     def test_bottom_strip_state_signals_and_visibility(self):
         workspace, data, _canvas, _shell = self.boot(window=True)
         fixture, _sid, source = self._fixture_and_source(name="path_strip.npz")
-        from bandscope.ui.path_slice_controls import PathSegmentBar
+        from bandscope.builtin.slicing.path_slice_controls import PathSegmentBar
         slot_host = self.window.slot_host("canvas.bottom_bar")
         self.assertIsNotNone(slot_host)
         bars = list(self.window.findChildren(PathSegmentBar))
@@ -583,6 +646,434 @@ class SlicingPathTests(unittest.TestCase):
         self.assertTrue(fields["active"])
         self.assertEqual(tuple(fields["color"].shape), tuple(snapshot.array.shape))
         self.assertEqual(tuple(fields["alpha"].shape), tuple(snapshot.array.shape))
+
+    # ------------------------------------------------------------------ 右键菜单 / 撤销清除 / 改名接线
+    def test_context_menu_contributions_undo_clear_and_path_annotations(self):
+        from PyQt5.QtWidgets import QAction
+
+        from bandscope.builtin.slicing.common import (
+            SLOT_CTX_CLEAR_PATH,
+            SLOT_CTX_EXIT_PATH_SELECTION,
+            SLOT_CTX_GENERATE_PATH,
+            SLOT_CTX_PATH_SHOW_GUIDES,
+            SLOT_CTX_PATH_SHOW_LABELS,
+            SLOT_CTX_UNDO_PATH,
+        )
+        from bandscope.contracts.services import EXT_UI_SLOTS
+
+        workspace, _data, _canvas, _shell = self.boot(window=False)
+        _fixture, _source_id, source = self._fixture_and_source(name="path_menu.npz")
+        page, view_id = self._make_xy_source_page(source)
+        self.assertIsNotNone(view_id)
+        items = {
+            item.item_id: item
+            for item in self.slice_ctx.contributions(EXT_UI_SLOTS)
+            if getattr(item, "slot_id", "") == "canvas.context_menu"
+            and str(getattr(item, "item_id", "")).startswith("builtin.slicing:")
+        }
+        self.assertEqual(
+            set(items),
+            {
+                SLOT_CTX_GENERATE_PATH,
+                SLOT_CTX_UNDO_PATH,
+                SLOT_CTX_CLEAR_PATH,
+                SLOT_CTX_EXIT_PATH_SELECTION,
+                SLOT_CTX_PATH_SHOW_GUIDES,
+                SLOT_CTX_PATH_SHOW_LABELS,
+            },
+        )
+        for item in items.values():
+            self.assertEqual(item.slot_id, "canvas.context_menu")
+            self.assertIsNotNone(item.anchor)
+            self.assertEqual(item.anchor.relative_to, "anchor:ctx.selection")
+            self.assertIsNotNone(item.action_factory)
+            self.assertIsNone(getattr(item.action_factory, "__self__", None))
+            self.assertIsNone(getattr(item.action_factory, "__closure__", None))
+        factories = {
+            item_id: item.action_factory for item_id, item in items.items()
+        }
+
+        def make_action(item_id):
+            return factories[item_id](self.slice_ctx)
+
+        # 未开启路径选点工具时，草稿菜单动作工厂不产出菜单项。
+        self.assertIsNone(make_action(SLOT_CTX_UNDO_PATH))
+        self.assertIsNone(make_action(SLOT_CTX_GENERATE_PATH))
+        proxy_canvas = self.slice_ctx.get_service(CORE_CANVAS)
+        self.assertTrue(proxy_canvas.activate_tool(view_id, "builtin.slicing:path_slice_tool"))
+        self.assertTrue(self.plugin.runtime.path_tool_active())
+        undo = make_action(SLOT_CTX_UNDO_PATH)
+        clear = make_action(SLOT_CTX_CLEAR_PATH)
+        generate = make_action(SLOT_CTX_GENERATE_PATH)
+        exit_action = make_action(SLOT_CTX_EXIT_PATH_SELECTION)
+        self.assertIsInstance(undo, QAction)
+        self.assertEqual(undo.text(), "撤销上一点")
+        self.assertFalse(undo.isEnabled())
+        self.assertEqual(clear.text(), "清除所有选点")
+        self.assertFalse(clear.isEnabled())
+        self.assertEqual(generate.text(), "生成路径切片")
+        self.assertFalse(generate.isEnabled())
+        self.assertEqual(exit_action.text(), "退出选点")
+        self.assertIsNone(make_action(SLOT_CTX_PATH_SHOW_GUIDES))
+        # 写回三点草稿：生成可用、撤销弹出末点。
+        workspace.update_page_params(
+            page.page_id,
+            {
+                "_path_draft": [
+                    PathNode(0, 1, "P1").to_mapping(),
+                    PathNode(2, 1, "P2").to_mapping(),
+                    PathNode(2, 2, "P3").to_mapping(),
+                ]
+            },
+            recompute=False,
+        )
+        self.assertTrue(make_action(SLOT_CTX_GENERATE_PATH).isEnabled())
+        menu = self.shell.build_context_menu("canvas.context_menu")
+        try:
+            texts = {action.text() for action in menu.actions() if action.text()}
+            self.assertTrue(
+                {"生成路径切片", "撤销上一点", "清除所有选点", "退出选点"}.issubset(texts),
+                texts,
+            )
+        finally:
+            menu.deleteLater()
+        undo = make_action(SLOT_CTX_UNDO_PATH)
+        self.assertTrue(undo.isEnabled())
+        undo.trigger()
+        nodes = draft_nodes(workspace.get_page(page.page_id).provenance["params"])
+        self.assertEqual([node.label for node in nodes], ["P1", "P2"])
+        self.assertTrue(make_action(SLOT_CTX_UNDO_PATH).isEnabled())
+        clear = make_action(SLOT_CTX_CLEAR_PATH)
+        self.assertTrue(clear.isEnabled())
+        clear.trigger()
+        self.assertEqual(
+            draft_nodes(workspace.get_page(page.page_id).provenance["params"]), []
+        )
+        self.assertEqual(self.plugin.runtime.undo_last(page), False)
+        # 有效草稿经右键动作生成路径页并激活；路径页提供标注开关。
+        workspace.update_page_params(
+            page.page_id,
+            {
+                "_path_draft": [
+                    PathNode(0, 1, "P1").to_mapping(),
+                    PathNode(2, 1, "P2").to_mapping(),
+                ]
+            },
+            recompute=False,
+        )
+        generate_action = make_action(SLOT_CTX_GENERATE_PATH)
+        self.assertIsNotNone(generate_action)
+        generate_action.trigger()
+        process_events(self.app, rounds=2)
+        active = workspace.active_page()
+        self.assertIsNotNone(active)
+        self.assertEqual(active.page_kind, "builtin:path_slice")
+        self.assertIsNone(make_action(SLOT_CTX_UNDO_PATH))
+        menu = self.shell.build_context_menu("canvas.context_menu")
+        try:
+            texts = {action.text() for action in menu.actions() if action.text()}
+            self.assertIn("显示竖虚线", texts)
+            self.assertIn("显示点名", texts)
+        finally:
+            menu.deleteLater()
+        guides = make_action(SLOT_CTX_PATH_SHOW_GUIDES)
+        labels = make_action(SLOT_CTX_PATH_SHOW_LABELS)
+        self.assertIsInstance(guides, QAction)
+        self.assertTrue(guides.isCheckable())
+        self.assertTrue(guides.isChecked())
+        self.assertIsInstance(labels, QAction)
+        self.assertTrue(labels.isChecked())
+        guides.trigger()
+        params = workspace.get_page(active.page_id).provenance["params"]
+        self.assertFalse(params["path_show_guides"])
+        self.assertTrue(params["path_show_labels"])
+        labels.trigger()
+        params = workspace.get_page(active.page_id).provenance["params"]
+        self.assertFalse(params["path_show_labels"])
+
+    def test_rename_dialog_is_wired_to_draft_nodes(self):
+        workspace, _data, _canvas, _shell = self.boot(window=False)
+        _fixture, _source_id, source = self._fixture_and_source(name="path_rename.npz")
+        page, _view_id = self._make_xy_source_page(source)
+        workspace.update_page_params(
+            page.page_id,
+            {
+                "_path_draft": [
+                    PathNode(0, 1, "P1").to_mapping(),
+                    PathNode(2, 1, "P2").to_mapping(),
+                ]
+            },
+            recompute=False,
+        )
+        latest = workspace.get_page(page.page_id)
+        dialog = self.plugin.runtime.request_node_rename(latest, 0, "P1")
+        self.assertIsNotNone(dialog)
+        self.assertTrue(callable(getattr(dialog, "node_name", None)))
+        self.assertTrue(hasattr(dialog, "edit"))
+        self.assertTrue(self.plugin.runtime.rename_requests)
+        self.assertEqual(self.plugin.runtime.rename_requests[-1]["index"], 0)
+        self.assertEqual(self.plugin.runtime.rename_requests[-1]["label"], "P1")
+        dialog.edit.setText("起点")
+        dialog._accept_name()
+        process_events(self.app, rounds=2)
+        nodes = draft_nodes(workspace.get_page(page.page_id).provenance["params"])
+        self.assertEqual([node.label for node in nodes], ["起点", "P2"])
+        self.assertIsNone(self.plugin.runtime._rename_dialog)
+        # 空名称在对话框层被拒绝，不改写草稿；取消同样不落地。
+        dialog2 = self.plugin.runtime.open_rename_dialog(latest, 1, "P2")
+        self.assertIsNotNone(dialog2)
+        dialog2.edit.setText("   ")
+        dialog2._accept_name()
+        self.assertEqual(
+            [node.label for node in draft_nodes(workspace.get_page(page.page_id).provenance["params"])],
+            ["起点", "P2"],
+        )
+        dialog2.edit.setText("终点")
+        dialog2.reject()
+        process_events(self.app, rounds=2)
+        self.assertEqual(
+            [node.label for node in draft_nodes(workspace.get_page(page.page_id).provenance["params"])],
+            ["起点", "P2"],
+        )
+        self.assertIsNone(self.plugin.runtime._rename_dialog)
+
+    # ------------------------------------------------------------------ 分段显示目标与显示控件路由
+    def test_path_display_target_routes_segments_and_render_model_applies_them(self):
+        from bandscope.builtin.display_controls.entry import STATE_SERVICE_ID
+        from bandscope.core.display_target import DisplayTarget
+
+        workspace, data, _canvas, _shell = self.boot(window=False)
+        _fixture, _source_id, source = self._fixture_and_source(name="path_target.npz")
+        page_xy, _view_id = self._make_xy_source_page(source)
+        workspace.update_page_params(
+            page_xy.page_id,
+            {
+                "_path_draft": [
+                    PathNode(0, 1, "P1").to_mapping(),
+                    PathNode(2, 1, "P2").to_mapping(),
+                    PathNode(2, 2, "P3").to_mapping(),
+                ]
+            },
+            recompute=False,
+        )
+        receipt = self.plugin.runtime.generate_path_slice()
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.ok, receipt.message)
+        path_page = workspace.get_page(receipt.page_id)
+        provider = self.plugin.path_provider
+        target = provider.display_target(path_page)
+        self.assertIsInstance(target, DisplayTarget)
+        self.assertTrue(target.editable)
+        self.assertEqual(set(target.writable), {"levels", "colormap_range", "intensity_map"})
+        self.assertNotIn("colormap", target.writable)
+        self.assertEqual(target.style["levels"], (0.0, 50.0, 100.0))
+        self.assertEqual(target.style["colormap_range"], (0.0, 1.0))
+        self.assertEqual(target.style["intensity_map"], "线性")
+        self.assertEqual(target.mixed, ())
+        before = provider.compute_render_model(path_page, data, _CancelToken())
+        self.assertEqual(
+            tuple(before.metadata["enhancement"]["color"].shape), tuple(before.array.shape)
+        )
+        self.assertEqual(
+            tuple(before.metadata["enhancement"]["alpha"].shape), tuple(before.array.shape)
+        )
+        sample_before, _model_before = provider.latest(path_page.page_id)
+        seg0 = sample_before.segments[0].column_slice
+        seg1 = sample_before.segments[1].column_slice
+        state = self.runtime.services.lookup(STATE_SERVICE_ID)
+        self.assertIsNotNone(state)
+        state.set_active(receipt.view_id, path_page.page_id)
+        service_target = state.display_target(path_page.page_id)
+        self.assertIsNotNone(service_target)
+        self.assertEqual(service_target.target_id, target.target_id)
+        style = state.set_levels(path_page.page_id, 35.0, 55.0, 85.0)
+        self.assertEqual(style["levels"], (35.0, 55.0, 85.0))
+        params = workspace.get_page(path_page.page_id).provenance["params"]
+        self.assertEqual(params["path_segments"][0]["black"], 35.0)
+        self.assertEqual(params["path_segments"][0]["gray"], 55.0)
+        self.assertEqual(params["path_segments"][0]["white"], 85.0)
+        self.assertEqual(params["path_segments"][1]["black"], 0.0)
+        self.assertEqual(params["path_segments"][1]["white"], 100.0)
+        self.assertNotIn("display_style", params)
+        style = state.set_colormap_range(path_page.page_id, 0.1, 0.7)
+        self.assertEqual(style["colormap_range"], (0.1, 0.7))
+        params = workspace.get_page(path_page.page_id).provenance["params"]
+        self.assertEqual(params["path_segments"][0]["colormap_start"], 0.1)
+        self.assertEqual(params["path_segments"][0]["colormap_end"], 0.7)
+        self.assertEqual(params["path_segments"][1]["colormap_start"], 0.0)
+        self.assertEqual(state.set_colormap(path_page.page_id, "viridis"), "viridis")
+        params = workspace.get_page(path_page.page_id).provenance["params"]
+        self.assertEqual(params["colormap"], "viridis")
+        self.assertNotIn("display_style", params)
+        latest = workspace.get_page(path_page.page_id)
+        after = provider.compute_render_model(latest, data, _CancelToken())
+        self.assertEqual(after.metadata["colormap"], "viridis")
+        color_before = np.asarray(before.metadata["enhancement"]["color"], dtype=np.float64)
+        color_after = np.asarray(after.metadata["enhancement"]["color"], dtype=np.float64)
+        self.assertEqual(color_before.shape, color_after.shape)
+        seg0_columns = np.arange(seg0.start, seg0.stop)
+        self.assertTrue(
+            bool(np.any(np.abs(color_after[:, seg0_columns] - color_before[:, seg0_columns]) > 1e-9))
+        )
+        seg1_inner = np.arange(seg1.start + 1, seg1.stop) if seg1.start + 1 < seg1.stop else np.array([], dtype=int)
+        if seg1_inner.size:
+            np.testing.assert_allclose(
+                color_after[:, seg1_inner], color_before[:, seg1_inner], atol=1e-12
+            )
+        alpha_after = np.asarray(after.metadata["enhancement"]["alpha"], dtype=np.float64)
+        self.assertTrue(bool(np.all(np.isin(alpha_after, [0.0, 1.0]))))
+        # 多选分段：差异字段列为多值；编辑写入全部选中段但不抹平未编辑字段。
+        workspace.update_page_params(
+            path_page.page_id, {"path_selected_segments": [0, 1]}, recompute=False
+        )
+        latest2 = workspace.get_page(path_page.page_id)
+        target2 = provider.display_target(latest2)
+        self.assertTrue(target2.editable)
+        self.assertIn("black", target2.mixed)
+        state.set_levels(latest2.page_id, 10.0, 60.0, 90.0)
+        segments = workspace.get_page(path_page.page_id).provenance["params"]["path_segments"]
+        self.assertEqual([segment["black"] for segment in segments], [10.0, 10.0])
+        self.assertEqual([segment["gray"] for segment in segments], [60.0, 60.0])
+        self.assertEqual([segment["white"] for segment in segments], [90.0, 90.0])
+        # 无选中分段：目标不可编辑，卡片写入不落地。
+        workspace.update_page_params(
+            path_page.page_id, {"path_selected_segments": []}, recompute=False
+        )
+        latest3 = workspace.get_page(path_page.page_id)
+        target3 = provider.display_target(latest3)
+        self.assertFalse(target3.editable)
+        before_segments = list(latest3.provenance["params"]["path_segments"])
+        state.set_levels(path_page.page_id, 1.0, 2.0, 3.0)
+        self.assertEqual(
+            workspace.get_page(path_page.page_id).provenance["params"]["path_segments"],
+            before_segments,
+        )
+
+    # ------------------------------------------------------------------ 路径页时间绑定与定位器场景
+    def test_path_provider_binds_time_and_exposes_slice_locator_scene(self):
+        from bandscope.builtin.slicing.common import capture_source_volume, source_settings
+        from bandscope.core.interval_binding import INTERVAL_KIND_TIME
+        from bandscope.core.slice_locator_scene import SliceLocatorScene
+
+        workspace, data, _canvas, _shell = self.boot(window=False)
+        fixture, _source_id, source = self._fixture_and_source(
+            name="path_time_locator.npz", frame_index=1
+        )
+        page, _view_id = self._make_xy_source_page(source)
+        workspace.update_page_params(
+            page.page_id,
+            {
+                "_path_draft": [
+                    PathNode(0, 1, "P1").to_mapping(),
+                    PathNode(3, 1, "P2").to_mapping(),
+                ]
+            },
+            recompute=False,
+        )
+        receipt = self.plugin.runtime.generate_path_slice()
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.ok, receipt.message)
+        path_page = workspace.get_page(receipt.page_id)
+        axes = data.list_axes(path_page.source_id)
+        binding = self.plugin.path_provider.interval_binding(path_page, axes, kind=INTERVAL_KIND_TIME)
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding.kind, INTERVAL_KIND_TIME)
+        self.assertEqual(binding.space.key, "delay")
+        np.testing.assert_allclose(binding.space.coords, fixture["scan"])
+        self.assertAlmostEqual(binding.interval.low, float(fixture["scan"][1]))
+        self.assertTrue(binding.interval.locked)
+        new_interval = binding.space.as_interval(
+            low=float(fixture["scan"][0]), up=float(fixture["scan"][3]), locked=False
+        )
+        updates = binding.write(new_interval)
+        self.assertEqual(updates["time_range"], [0, 3])
+        self.assertIsNone(updates["frame_index"])
+        written = workspace.update_page_params(path_page.page_id, updates, recompute=False)
+        self.assertTrue(written.ok, written.message)
+        latest = workspace.get_page(path_page.page_id)
+        path_source = latest.provenance["params"]["path_source"]
+        info = capture_source_volume(
+            data,
+            latest,
+            source_settings(latest.provenance["params"]),
+            source_page_id=path_source.get("source_page_id"),
+        )
+        expected = np.sum(fixture["data"], axis=3, dtype=np.float32)
+        np.testing.assert_allclose(np.asarray(info["volume"]), expected, atol=1e-5)
+        self.assertEqual(info["aggregation"], "time_interval_sum")
+        self.assertIsNone(
+            self.plugin.path_provider.interval_binding(latest, axes, kind="axis")
+        )
+        scene = self.plugin.path_provider.slice_locator_scene(latest, data)
+        self.assertIsInstance(scene, SliceLocatorScene)
+        self.assertEqual(scene.page_id, path_page.page_id)
+        self.assertEqual(scene.axis, 2)
+        self.assertEqual(scene.space.key, "E")
+        self.assertEqual(
+            tuple(np.asarray(scene.volume).shape),
+            (int(fixture["kx"].size), int(fixture["ky"].size), int(fixture["E"].size)),
+        )
+        self.assertEqual(len(scene.display), 3)
+        self.assertEqual(scene.display[1], "magma")
+        self.assertFalse(scene.include_zero)
+        self.assertTrue(scene.exact)
+        np.testing.assert_allclose(scene.volume, expected, atol=1e-5)
+        self.assertAlmostEqual(scene.interval.low, float(np.min(fixture["E"])))
+        self.assertAlmostEqual(scene.interval.up, float(np.max(fixture["E"])))
+        hash(scene.data_key)
+        self.assertIsNone(self.plugin.path_provider.slice_locator_scene(latest, None))
+
+
+class PathSegmentFieldPolicyTests(unittest.TestCase):
+    """分段多值字段：只改被编辑字段，不抹平其他分段的独立显示参数。"""
+
+    def make_model(self):
+        return PathSliceModel(
+            nodes=[PathNode(0, 1, "A"), PathNode(2, 1, "B"), PathNode(2, 3, "C")],
+            segments=[
+                PathSegmentStyle(gray=40, white=80, colormap_end=0.3),
+                PathSegmentStyle(
+                    gray=70, white=95, colormap_end=0.9, intensity_map="对数"
+                ),
+            ],
+            selected=[0, 1],
+        )
+
+    def test_common_values_mark_differing_fields_as_multi_value(self):
+        model = self.make_model()
+        common = common_segment_values(model.segments, [0, 1])
+        self.assertIsNone(common["gray"])
+        self.assertIsNone(common["white"])
+        self.assertIsNone(common["colormap_end"])
+        self.assertIsNone(common["intensity_map"])
+        self.assertEqual(common["colormap_start"], 0.0)
+        self.assertEqual(common["thickness"], 0.0)
+
+    def test_updating_levels_does_not_flatten_other_segment_fields(self):
+        model = self.make_model()
+        model.update_selected(gray=45)
+        self.assertEqual([s.gray for s in model.segments], [45, 45])
+        self.assertEqual([s.white for s in model.segments], [80, 95])
+        self.assertEqual([s.colormap_end for s in model.segments], [0.3, 0.9])
+        self.assertEqual(
+            [s.intensity_map for s in model.segments], ["线性", "对数"]
+        )
+        model.update_selected(colormap_start=0.2)
+        self.assertEqual([s.colormap_start for s in model.segments], [0.2, 0.2])
+        self.assertEqual([s.colormap_end for s in model.segments], [0.3, 0.9])
+        self.assertEqual([s.gray for s in model.segments], [45, 45])
+
+    def test_round_trip_preserves_independent_segment_fields(self):
+        model = self.make_model()
+        params = {}
+        model.write_params(params)
+        restored = PathSliceModel.from_params(params)
+        self.assertEqual([s.gray for s in restored.segments], [40, 70])
+        self.assertEqual([s.white for s in restored.segments], [80, 95])
+        self.assertEqual([s.colormap_end for s in restored.segments], [0.3, 0.9])
+        self.assertEqual(
+            [s.intensity_map for s in restored.segments], ["线性", "对数"]
+        )
 
 
 if __name__ == "__main__":

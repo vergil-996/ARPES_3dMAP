@@ -37,7 +37,9 @@
       "builtin.slicing:slice_xz",
       "builtin.slicing:slice_yz",
       "builtin.slicing:path_slice",
-      "builtin.slicing:path_strip"
+      "builtin.slicing:path_strip",
+      "canvas.context_menu",
+      "anchor:ctx.selection"
     ],
     "page_types": [
       "builtin:axis_integral",

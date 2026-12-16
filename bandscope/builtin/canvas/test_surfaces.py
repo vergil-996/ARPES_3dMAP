@@ -57,7 +57,7 @@ class OffscreenCanvas2DTestSurface:
         from matplotlib.figure import Figure
 
         from bandscope.ui.mpl_canvas import BandScopeFigureCanvas
-        from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
+        from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
         self.view_id = str(view_id or "selftest-view")
         self._closed = False

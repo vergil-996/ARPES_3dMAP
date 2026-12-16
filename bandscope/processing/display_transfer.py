@@ -18,14 +18,19 @@ OPACITY_POINT_TOLERANCE = 1.0 / 255.0 / 2.0
 OPACITY_POINT_MAX_DEPTH = 14
 
 
+# 映射曲线与中文别名共用同一列表对象；模块级字面量，无导入期循环。
+_OPACITY_MAP_LINEAR = [0., .1, .2, .3, .4, .5, .6, .7, .8, .9, 1.]
+_OPACITY_MAP_LOG = [0., .157, .249, .320, .383, .441, .494, .544, .591, .636, 1.]
+_OPACITY_MAP_POWER = [0., .188, .266, .327, .378, .424, .467, .507, .545, .583, 1.]
 OPACITY_MAPS = {
-    "linear": [0., .1, .2, .3, .4, .5, .6, .7, .8, .9, 1.],
-    "log": [0., .157, .249, .320, .383, .441, .494, .544, .591, .636, 1.],
-    "power": [0., .188, .266, .327, .378, .424, .467, .507, .545, .583, 1.],
+    "linear": _OPACITY_MAP_LINEAR,
+    "log": _OPACITY_MAP_LOG,
+    "power": _OPACITY_MAP_POWER,
     "sigmoid": [.006, .018, .049, .118, .268, .500, .732, .882, .951, .982, .994],
+    "线性": _OPACITY_MAP_LINEAR,
+    "对数": _OPACITY_MAP_LOG,
+    "幂函数": _OPACITY_MAP_POWER,
 }
-for _name, _key in (("线性", "linear"), ("对数", "log"), ("幂函数", "power")):
-    OPACITY_MAPS[_name] = OPACITY_MAPS[_key]
 
 
 def level_info(data_range, levels, *, include_zero=False, colormap_range=DEFAULT_COLORMAP_RANGE):

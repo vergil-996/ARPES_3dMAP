@@ -18,13 +18,21 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from scipy.ndimage import rotate as _ndimage_rotate
 
-from bandscope.core.crop_model import CropSelection
+from bandscope.core.crop_model import (
+    CropSelection,
+    apply_crop_regions,
+    index_interval,
+    selection_grid_mask,
+)
+from bandscope.core.rotation_geometry import xy_canvas_mask
 
 from .plot import (
     Panel,
@@ -189,6 +197,11 @@ def _axis_label(axis: Any, role: str) -> str:
 # --------------------------------------------------------------------------- 快照规范化与选取
 
 
+def _axis_role(axis: Any, fallback: str) -> str:
+    role = str(getattr(axis, "role", "") or "").strip().upper()
+    return role if role in SPATIAL_KEYS else fallback
+
+
 def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]], Dict[str, Any]]:
     """Return (data canonical, ordered (role, values) by array dim, axis metadata)."""
     arr = np.asarray(getattr(snapshot, "array", np.asarray([])), dtype=np.float64)
@@ -196,26 +209,47 @@ def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]],
     axes = list(getattr(snapshot, "axes", ()) or ())
     meta: Dict[str, Any] = {}
     if kind == "1d":
-        values = np.asarray(getattr(axes[0], "values", np.arange(arr.size)), dtype=np.float64).reshape(-1) if axes else np.arange(arr.size, dtype=np.float64)
-        if axes:
-            meta["E"] = {"label": _axis_label(axes[0], "E"), "unit": str(getattr(axes[0], "unit", "") or "")}
-        return arr.reshape(-1), [("E", values)], meta
+        if arr.ndim != 1:
+            arr = arr.reshape(-1)
+        axis = axes[0] if axes else None
+        role = _axis_role(axis, "E")
+        values = (np.asarray(getattr(axis, "values", np.arange(arr.size)), dtype=np.float64).reshape(-1)
+                  if axis is not None else np.arange(arr.size, dtype=np.float64))
+        if values.size != arr.size:
+            values = np.arange(arr.size, dtype=np.float64)
+        meta[role] = {"label": _axis_label(axis, role) if axis is not None else role,
+                      "unit": str(getattr(axis, "unit", "") or "") if axis is not None else ""}
+        if role != "E":
+            meta.setdefault("E", {"label": "E", "unit": ""})
+        return arr, [(role, values)], meta
     if kind == "2d":
-        x_axis = axes[0] if len(axes) > 0 else None
-        y_axis = axes[1] if len(axes) > 1 else None
-        x_values = np.asarray(getattr(x_axis, "values", np.arange(arr.shape[1])), dtype=np.float64).reshape(-1)
-        y_values = np.asarray(getattr(y_axis, "values", np.arange(arr.shape[0])), dtype=np.float64).reshape(-1)
         if arr.ndim != 2:
             raise Rejected("input_unavailable", reason="rank_mismatch")
+        x_axis = axes[0] if len(axes) > 0 else None
+        y_axis = axes[1] if len(axes) > 1 else None
+        x_roles = _axis_role(x_axis, "X")
+        y_roles = _axis_role(y_axis, "Y")
+        if x_roles == y_roles:
+            x_roles, y_roles = "X", "Y"
+        roles = [x_roles, y_roles]
+        x_values = np.asarray(getattr(x_axis, "values", np.arange(arr.shape[1])), dtype=np.float64).reshape(-1)
+        y_values = np.asarray(getattr(y_axis, "values", np.arange(arr.shape[0])), dtype=np.float64).reshape(-1)
         data = np.ascontiguousarray(arr.T, dtype=np.float64)
         if data.shape != (x_values.size, y_values.size):
             x_values = np.arange(data.shape[0], dtype=np.float64)
             y_values = np.arange(data.shape[1], dtype=np.float64)
-        meta["X"] = {"label": _axis_label(x_axis, "X") if x_axis else "X",
-                     "unit": str(getattr(x_axis, "unit", "") or "") if x_axis else ""}
-        meta["Y"] = {"label": _axis_label(y_axis, "Y") if y_axis else "Y",
-                     "unit": str(getattr(y_axis, "unit", "") or "") if y_axis else ""}
-        return data, [("X", x_values), ("Y", y_values)], meta
+        ordered: List[Tuple[str, np.ndarray]] = [(roles[0], x_values), (roles[1], y_values)]
+        order = sorted(range(2), key=lambda index: SPATIAL_KEYS.index(ordered[index][0]))
+        if order != [0, 1]:
+            data = np.ascontiguousarray(np.transpose(data, order), dtype=np.float64)
+            ordered = [ordered[index] for index in order]
+        for role, _values in ordered:
+            axis = x_axis if role == roles[0] else y_axis
+            meta[role] = {
+                "label": _axis_label(axis, role) if axis is not None else role,
+                "unit": str(getattr(axis, "unit", "") or "") if axis is not None else "",
+            }
+        return data, ordered, meta
     if arr.ndim == 4:
         frame_index = getattr(snapshot, "frame_index", None)
         index = int(frame_index) if isinstance(frame_index, int) and 0 <= frame_index < arr.shape[3] else 0
@@ -244,6 +278,210 @@ def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]],
         meta[role] = {"label": _axis_label(axis, role) if axis is not None else role,
                       "unit": str(getattr(axis, "unit", "") or "") if axis is not None else ""}
     return arr, ordered, meta
+
+
+def _page_params_of(page: Any) -> Dict[str, Any]:
+    return _page_params(page)
+
+
+def _authoritative_rotation(snapshot: Any, params: Mapping[str, Any]) -> float:
+    metadata = getattr(snapshot, "metadata", None)
+    candidates = [
+        params.get("rotation_deg") if isinstance(params, Mapping) else None,
+        getattr(snapshot, "rotation_deg", None),
+        metadata.get("rotation_deg") if isinstance(metadata, Mapping) else None,
+    ]
+    for raw in candidates:
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            angle = float(raw or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(angle):
+            return angle
+    return 0.0
+
+
+def _parse_crop_regions(params: Mapping[str, Any]) -> List[CropSelection]:
+    raw = params.get("crop_regions") if isinstance(params, Mapping) else None
+    if not isinstance(raw, (list, tuple)):
+        return []
+    boxes: List[CropSelection] = []
+    for item in raw:
+        try:
+            box = item if isinstance(item, CropSelection) else CropSelection.from_dict(item)
+        except Exception:
+            continue
+        if isinstance(box, CropSelection):
+            boxes.append(box)
+    return boxes
+
+
+def _replay_page_view(snapshot: Any, page: Any) -> Tuple[Any, List[Tuple[str, np.ndarray]], Dict[str, Any], float]:
+    """Replay page crop_regions and rotation_deg on the captured snapshot.
+
+    Returns (effective snapshot for plot/measure, ordered axis values, axis metadata,
+    applied rotation). When the page has neither crop regions nor a nonzero rotation,
+    the original snapshot is returned untouched so existing behaviour is unchanged.
+    """
+    data, ordered, meta = _canonical(snapshot)
+    params = dict(page) if isinstance(page, Mapping) else _page_params(page)
+    rotation = _authoritative_rotation(snapshot, params)
+    roles = [role for role, _values in ordered]
+    changed = False
+    metadata = getattr(snapshot, "metadata", None)
+    rotation_applied = bool(isinstance(metadata, Mapping) and metadata.get("rotation_applied"))
+
+    if (abs(rotation) >= 1e-6 and "X" in roles and "Y" in roles and data.ndim >= 2
+            and not rotation_applied):
+        try:
+            x_index, y_index = roles.index("X"), roles.index("Y")
+            if (x_index, y_index) == (0, 1):
+                source = np.asarray(data, dtype=np.float32)
+                filled = np.where(np.isfinite(source), source, 0.0).astype(np.float32)
+                rotated = _ndimage_rotate(filled, rotation, axes=(0, 1), reshape=False,
+                                          order=1, mode="constant", cval=0.0).astype(np.float64)
+                border = np.asarray(xy_canvas_mask((source.shape[0], source.shape[1]), rotation), dtype=bool)
+                if source.ndim > 2:
+                    border = np.broadcast_to(border[..., None], source.shape).copy()
+                finite = np.isfinite(source)
+                if not bool(finite.all()):
+                    rotated_finite = _ndimage_rotate(finite.astype(np.float32), rotation, axes=(0, 1),
+                                                     reshape=False, order=0, mode="constant", cval=0.0)
+                    border &= rotated_finite > 0.5
+                data = np.where(border, rotated, np.nan)
+                changed = True
+        except Exception:
+            data = np.asarray(data, dtype=np.float64)
+            changed = False
+
+    boxes = _parse_crop_regions(params)
+    if boxes:
+        values = {role: vals for role, vals in ordered}
+        try:
+            if data.ndim == 3 and roles == list(SPATIAL_KEYS):
+                context: Dict[str, Any] = {
+                    "view": "3d",
+                    "data": data,
+                    "coords": {role: np.asarray(values[role], dtype=np.float64) for role in SPATIAL_KEYS},
+                    "full_shape": tuple(int(size) for size in data.shape),
+                    "rotation_angle": rotation,
+                }
+                result = apply_crop_regions(context, boxes, rotation_angle=rotation)
+                if result.get("crop_empty") or result.get("view") != "3d":
+                    raise Rejected("empty_source", message="页面裁剪后没有可测量的三维数据。")
+                data = np.asarray(result.get("data"), dtype=np.float64)
+                bounds = result.get("data_bounds")
+                if not isinstance(bounds, (list, tuple)) or len(bounds) != 6:
+                    bounds = tuple(v for size in data.shape for v in (0, size - 1))
+                fresh: List[Tuple[str, np.ndarray]] = []
+                original = {role: vals for role, vals in ordered}
+                for index, role in enumerate(roles):
+                    low, high = int(bounds[2 * index]), int(bounds[2 * index + 1])
+                    fresh.append((role, np.asarray(original[role][low:high + 1], dtype=np.float64)))
+                ordered = fresh
+                changed = True
+            elif data.ndim == 2 and len(roles) == 2:
+                missing = next((role for role in SPATIAL_KEYS if role not in roles), "E")
+                full_shape = tuple(int(data.shape[roles.index(role)]) if role in roles else 1
+                                   for role in SPATIAL_KEYS)
+                coords_full = {
+                    role: (np.asarray(values[role], dtype=np.float64) if role in roles
+                           else np.asarray([0.0], dtype=np.float64))
+                    for role in SPATIAL_KEYS
+                }
+                context = {
+                    "view": "2d",
+                    "data": data,
+                    "coords": coords_full,
+                    "full_shape": full_shape,
+                    "rotation_angle": rotation,
+                    "plot_axes": {
+                        "x_key": roles[0], "y_key": roles[1],
+                        "x_label": SPATIAL_KEYS[SPATIAL_KEYS.index(roles[0])],
+                        "y_label": SPATIAL_KEYS[SPATIAL_KEYS.index(roles[1])],
+                    },
+                    "plot_logical_bounds": {
+                        "x_low": 0, "x_up": int(data.shape[0] - 1),
+                        "y_low": 0, "y_up": int(data.shape[1] - 1),
+                    },
+                    "slice_info": {"axis": SPATIAL_KEYS.index(missing), "index": 0},
+                }
+                result = apply_crop_regions(context, boxes, rotation_angle=rotation)
+                if result.get("crop_empty") or result.get("view") != "2d":
+                    raise Rejected("empty_source", message="页面裁剪后没有可测量的二维数据。")
+                rect = result.get("plot_logical_bounds") or context["plot_logical_bounds"]
+                keys = result.get("plot_axes") or context["plot_axes"]
+                data = np.asarray(result.get("data"), dtype=np.float64)
+                bounds_by_key = {
+                    keys.get("x_key"): (int(rect.get("x_low", 0)), int(rect.get("x_up", data.shape[0] - 1))),
+                    keys.get("y_key"): (int(rect.get("y_low", 0)), int(rect.get("y_up", data.shape[1] - 1))),
+                }
+                fresh = []
+                for role in roles:
+                    low, high = bounds_by_key.get(role, (0, values[role].size - 1))
+                    high = max(low, high)
+                    fresh.append((role, np.asarray(values[role][low:high + 1], dtype=np.float64)))
+                if fresh[0][1].size != data.shape[0] or fresh[1][1].size != data.shape[1]:
+                    fresh = [
+                        (roles[0], np.arange(data.shape[0], dtype=np.float64)),
+                        (roles[1], np.arange(data.shape[1], dtype=np.float64)),
+                    ]
+                ordered = fresh
+                changed = True
+        except Rejected:
+            raise
+        except Exception as exc:
+            raise Rejected("input_unavailable", reason="crop_replay_failed",
+                           message="页面选区裁剪无法重放：" + str(exc)[:160])
+
+    if not changed:
+        return snapshot, ordered, meta, rotation
+
+    role_axes = []
+    for role, vals in ordered:
+        info = meta.get(role, {})
+        role_axes.append(SimpleNamespace(
+            role=role,
+            label=info.get("label", role),
+            unit=info.get("unit", ""),
+            values=np.asarray(vals, dtype=np.float64),
+        ))
+    if data.ndim == 2:
+        synthetic_axes = tuple(role_axes[:2])
+        synthetic_array = np.ascontiguousarray(np.asarray(data, dtype=np.float64).T)
+        kind = "2d"
+    elif data.ndim == 3:
+        synthetic_axes = tuple(role_axes[:3])
+        synthetic_array = np.ascontiguousarray(np.asarray(data, dtype=np.float64))
+        kind = "3d"
+    else:
+        synthetic_axes = tuple(role_axes[:1])
+        synthetic_array = np.ascontiguousarray(np.asarray(data, dtype=np.float64))
+        kind = "1d"
+    original_metadata = getattr(snapshot, "metadata", None)
+    synthetic = SimpleNamespace(
+        scope=getattr(snapshot, "scope", None),
+        kind=kind,
+        source_id=getattr(snapshot, "source_id", ""),
+        array=synthetic_array,
+        axes=synthetic_axes,
+        data_generation=getattr(snapshot, "data_generation", 0),
+        page_id=getattr(snapshot, "page_id", None),
+        view_id=getattr(snapshot, "view_id", None),
+        scan=getattr(snapshot, "scan", None),
+        frame_index=getattr(snapshot, "frame_index", None),
+        time_interval=getattr(snapshot, "time_interval", None),
+        rotation_deg=float(rotation),
+        e_flipped=bool(getattr(snapshot, "e_flipped", False)),
+        z_rotated=bool(getattr(snapshot, "z_rotated", False)),
+        mask=None,
+        metadata=dict(original_metadata) if isinstance(original_metadata, Mapping) else {},
+        block_source=getattr(snapshot, "block_source", None),
+    )
+    return synthetic, ordered, meta, rotation
+
 
 
 def _range_keep(values: np.ndarray, bounds: Sequence[float], units: str) -> np.ndarray:
@@ -335,6 +573,7 @@ def observe_plot(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[st
     page, source_id, page_id, revision = _target(runtime, session, args)
     _check_revision(args.get("revision"), revision)
     snapshot = _snapshot(runtime, page_id)
+    snapshot, _ordered, _meta, _rotation = _replay_page_view(snapshot, page)
     if args.get("flip") is None:
         flip = bool(getattr(snapshot, "e_flipped", False))
     else:
@@ -401,6 +640,7 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
         if len(args.get("region") or ()) not in (2, 4):
             raise invalid("region", "[u,v] 或 [左,上,右,下]")
         snapshot = _snapshot(runtime, page_id)
+        snapshot, _ordered, _meta, _rotation = _replay_page_view(snapshot, page)
         coords = snapshot_coords(snapshot)
         selected = panel.locate(coords, args["region"])
         # 图上定位以面板两轴索引范围为准，限制在当前面板窗口内。
@@ -454,6 +694,60 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
             vals[role] = values
         if sorted(dims) == [0, 1, 2] and dims != [0, 1, 2]:
             raw_array = np.transpose(raw_array, dims + [3])
+        scan_params = _page_params(page)
+        scan_rotation = _authoritative_rotation(snapshot, scan_params)
+        scan_boxes = _parse_crop_regions(scan_params)
+        if (abs(scan_rotation) >= 1e-6 or scan_boxes) and raw_array.ndim == 4:
+            raw_array = np.asarray(raw_array, dtype=np.float64)
+            spatial_shape = tuple(int(size) for size in raw_array.shape[:3])
+            if abs(scan_rotation) >= 1e-6 and roles[:2] == ["X", "Y"]:
+                border = np.asarray(xy_canvas_mask(spatial_shape[:2], scan_rotation), dtype=bool)
+                frames = []
+                for frame_index in range(raw_array.shape[3]):
+                    frame = raw_array[..., frame_index]
+                    finite = np.isfinite(frame)
+                    filled = np.where(finite, frame, 0.0).astype(np.float32)
+                    rotated = _ndimage_rotate(filled, scan_rotation, axes=(0, 1), reshape=False,
+                                              order=1, mode="constant", cval=0.0).astype(np.float64)
+                    mask = np.broadcast_to(border[..., None], frame.shape).copy()
+                    if not bool(finite.all()):
+                        rotated_finite = _ndimage_rotate(
+                            finite.astype(np.float32), scan_rotation, axes=(0, 1),
+                            reshape=False, order=0, mode="constant", cval=0.0,
+                        )
+                        mask &= rotated_finite > 0.5
+                    frames.append(np.where(mask, rotated, np.nan))
+                raw_array = np.stack(frames, axis=3)
+            if scan_boxes:
+                coords3 = {}
+                for role in roles:
+                    values = np.asarray(vals[role], dtype=np.float64)
+                    if values.size != spatial_shape[len(coords3)]:
+                        values = np.arange(spatial_shape[len(coords3)], dtype=np.float64)
+                    coords3[role] = values
+                context = {
+                    "view": "3d", "data": raw_array[..., 0], "coords": coords3,
+                    "full_shape": spatial_shape, "rotation_angle": scan_rotation,
+                }
+                try:
+                    result_ctx = apply_crop_regions(context, scan_boxes, rotation_angle=scan_rotation)
+                    if result_ctx.get("crop_empty") or result_ctx.get("view") != "3d":
+                        raise Rejected("empty_source", message="页面裁剪后没有可做逐帧积分的三维数据。")
+                    bounds = result_ctx.get("data_bounds")
+                    if isinstance(bounds, (list, tuple)) and len(bounds) == 6:
+                        slices = tuple(slice(int(bounds[2 * i]), int(bounds[2 * i + 1]) + 1)
+                                       for i in range(3)) + (slice(None),)
+                        raw_array = np.ascontiguousarray(raw_array[slices])
+                        vals = {
+                            role: np.asarray(coords3[role][bounds[2 * i]:bounds[2 * i + 1] + 1],
+                                             dtype=np.float64)
+                            for i, role in enumerate(roles)
+                        }
+                except Rejected:
+                    raise
+                except Exception as exc:
+                    raise Rejected("input_unavailable", reason="crop_replay_failed",
+                                   message="页面选区裁剪无法重放：" + str(exc)[:160])
         # 构造仅空间的三维选取掩膜（不依赖数据值）。
         dummy = np.zeros(tuple(int(vals[role].size) for role in roles), dtype=np.float64)
         spatial_mask = _selection_mask(dummy, roles, vals, args)
@@ -496,6 +790,7 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
                 "frame_count": int(scan_values.size)}
 
     snapshot = _snapshot(runtime, page_id)
+    snapshot, _ordered, _meta, _rotation = _replay_page_view(snapshot, page)
     data, ordered, meta = _canonical(snapshot)
     roles = [role for role, _values in ordered]
     values = {role: vals for role, vals in ordered}
@@ -961,6 +1256,22 @@ def _control_type(value: Any) -> str:
     return "json"
 
 
+def _is_placeholder_page(runtime: Any, page: Any) -> bool:
+    page_kind_value = str(getattr(page, "page_kind", "") or "")
+    if not page_kind_value or runtime.ctx is None:
+        return False
+    try:
+        from bandscope.contracts.services import EXT_PAGE_TYPES
+
+        providers = list(runtime.ctx.contributions(EXT_PAGE_TYPES) or ())
+    except Exception:
+        return False
+    for provider in providers:
+        if str(getattr(provider, "page_kind", "") or "") == page_kind_value:
+            return bool(getattr(provider, "is_missing_plugin_placeholder", False))
+    return False
+
+
 def _map_ui_control(key: str, value: Any, section: str = "main") -> Dict[str, Any]:
     serialized = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
     return {
@@ -988,12 +1299,17 @@ def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dic
         raise invalid("section", "main / widgets / canvas / denoise")
     search = str(args.get("search") or "").strip().lower()
     params = _page_params(page)
+    placeholder = _is_placeholder_page(runtime, page)
     controls: List[Dict[str, Any]] = []
     if section in ("main", "denoise"):
         for key in sorted(params):
             if section == "denoise" and "denoise" not in str(key).lower():
                 continue
-            controls.append(_map_ui_control(str(key), params[key], section=section))
+            control = _map_ui_control(str(key), params[key], section=section)
+            if placeholder:
+                control["editable"] = False
+                control["description"] = "缺失插件占位页只读参数，不能修改。"
+            controls.append(control)
         if section == "main":
             for action_id, label in (
                 ("action:refresh", "刷新当前视图"),
@@ -1059,6 +1375,7 @@ def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dic
         "revision": revision,
         "view_id": view_id,
         "section": section,
+        "readonly_placeholder": placeholder,
         "controls": controls,
         "count": len(controls),
     }
@@ -1088,6 +1405,9 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
     def _run() -> Dict[str, Any]:
         workspace = runtime.workspace
         params = _page_params(page)
+        if control_id.startswith("param:") and _is_placeholder_page(runtime, page):
+            raise Rejected("not_authorized", field="control_id",
+                           message="缺失插件占位页为只读占位，不能修改页面参数。")
         if control_id.startswith("param:"):
             key = control_id[len("param:"):]
             if key not in params:
@@ -1207,12 +1527,67 @@ def _box_mask(box: CropSelection, roles: List[str], values: Dict[str, np.ndarray
         low, high = sorted((float(box.bounds[index * 2]), float(box.bounds[index * 2 + 1])))
         if role not in roles:
             continue
-        dim = roles.index(role)
-        keep = (values[role] >= low) & (values[role] <= high)
+        if box.logical_bounds is not None and len(box.logical_bounds) == len(box.axes) * 2:
+            start, stop = sorted((int(box.logical_bounds[index * 2]), int(box.logical_bounds[index * 2 + 1])))
+            dim = roles.index(role)
+            keep = np.zeros(values[role].size, dtype=bool)
+            keep[max(0, start):min(values[role].size, stop + 1)] = True
+        else:
+            dim = roles.index(role)
+            keep = (values[role] >= low) & (values[role] <= high)
         reshape = [1] * len(shape)
         reshape[dim] = keep.size
         mask &= keep.reshape(reshape)
     return mask
+
+
+def _selection_mask_for_box(box: CropSelection, ordered: List[Tuple[str, np.ndarray]],
+                            shape: Tuple[int, ...], rotation: float,
+                            normal_index_bounds: Optional[Tuple[int, int]] = None) -> np.ndarray:
+    """按选区自身视图构建数据网格上的掩膜（支持 3D 与 2D 选区、逻辑边界与旋转几何）。"""
+    roles = [role for role, _values in ordered]
+    values = {role: vals for role, vals in ordered}
+    if box.view == "3d":
+        if len(roles) != 3 or set(roles) != set(SPATIAL_KEYS):
+            raise Rejected("invalid_selection", message="三维 EDC 选区需要完整的 X/Y/E 三维来源。")
+        coords = {role: np.asarray(values[role], dtype=np.float64) for role in SPATIAL_KEYS}
+        spatial_shape = tuple(int(coords[role].size) for role in SPATIAL_KEYS)
+        full = selection_grid_mask(box, coords, spatial_shape, rotation_angle=rotation)
+        if roles != list(SPATIAL_KEYS):
+            order = [SPATIAL_KEYS.index(role) for role in roles]
+            full = np.transpose(full, order)
+        return np.asarray(full, dtype=bool)
+    if box.view == "2d":
+        if len(roles) == 2:
+            if len(set(box.axes)) != 2 or set(box.axes) != set(roles):
+                raise Rejected("invalid_selection", message="二维 EDC 选区必须与该页双轴匹配。")
+            missing = next(role for role in SPATIAL_KEYS if role not in roles)
+            full_shape = tuple(int(values[role].size) if role in roles else 1 for role in SPATIAL_KEYS)
+            coords = {
+                role: (np.asarray(values[role], dtype=np.float64) if role in roles
+                       else np.asarray([0.0], dtype=np.float64))
+                for role in SPATIAL_KEYS
+            }
+            full = selection_grid_mask(box, coords, full_shape, rotation_angle=rotation,
+                                       normal_index_bounds=(0, 0))
+            axis = SPATIAL_KEYS.index(missing)
+            mask = np.take(np.asarray(full, dtype=bool), 0, axis=axis)
+            remaining = [role for role in SPATIAL_KEYS if role != missing]
+            if remaining != roles:
+                mask = np.transpose(mask, [remaining.index(role) for role in roles])
+            return np.asarray(mask, dtype=bool)
+        if len(roles) == 3 and normal_index_bounds is not None:
+            coords = {role: np.asarray(values[role], dtype=np.float64) for role in SPATIAL_KEYS}
+            spatial_shape = tuple(int(coords[role].size) for role in SPATIAL_KEYS)
+            full = selection_grid_mask(box, coords, spatial_shape, rotation_angle=rotation,
+                                       normal_index_bounds=normal_index_bounds)
+            if roles != list(SPATIAL_KEYS):
+                order = [SPATIAL_KEYS.index(role) for role in roles]
+                full = np.transpose(full, order)
+            return np.asarray(full, dtype=bool)
+        if len(roles) == 3:
+            raise Rejected("invalid_selection", message="三维 EDC 来源只接受三维选区。")
+    raise Rejected("invalid_selection", message="选区视图与当前页面不匹配。")
 
 
 def _edc_curve_for_box(data: np.ndarray, ordered: List[Tuple[str, np.ndarray]],
@@ -1261,13 +1636,120 @@ def run_selection_edc(runtime: Any, session: Any, args: Mapping[str, Any]) -> Di
         ids = [entry["selection_id"] for entry in entries]
     if not ids:
         raise Rejected("no_selections", message="当前页面没有可用的选区框。")
-    snapshot = _snapshot(runtime, page_id)
-    data, ordered, meta = _canonical(snapshot)
+    params = _page_params(page)
+    source_frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else None
+    axis_page = False
+    axis_index: Optional[int] = None
+    normal_bounds: Optional[Tuple[int, int]] = None
+    if source_frozen is not None and params.get("axis_index") is not None:
+        try:
+            candidate = int(params.get("axis_index"))
+        except (TypeError, ValueError):
+            candidate = -1
+        if candidate in (0, 1, 2):
+            axis_page = True
+            axis_index = candidate
+    data: np.ndarray
+    ordered: List[Tuple[str, np.ndarray]]
+    meta: Dict[str, Any]
+    page_rotation = 0.0
+    if axis_page:
+        source_page_id = str(source_frozen.get("source_page_id") or params.get("source_page_id") or "")
+        source_snapshot = None
+        source_view_id = None
+        if getattr(runtime, "data", None) is not None and source_page_id:
+            try:
+                source_snapshot = runtime.data.capture_view_data(
+                    page_id=source_page_id, scope="displayed_current"
+                )
+            except Exception:
+                source_snapshot = None
+        if source_snapshot is None and source_page_id:
+            try:
+                source_snapshot, source_view_id = runtime._snapshot_for_page(source_page_id)
+            except Exception:
+                source_snapshot = None
+        if source_snapshot is None:
+            raise Rejected("source_unavailable", message="轴积分页的三维来源数据不可用。")
+        source_params = {key: source_frozen[key]
+                         for key in ("crop_regions", "rotation_deg") if key in source_frozen}
+        source_snapshot, _ordered_src, _meta_src, source_rotation = _replay_page_view(
+            source_snapshot, source_params
+        )
+        data, ordered, meta = _canonical(source_snapshot)
+        page_rotation = float(source_rotation or 0.0)
+        roles = [role for role, _ in ordered]
+        values = {role: vals for role, vals in ordered}
+        if roles != list(SPATIAL_KEYS):
+            raise Rejected("input_unavailable", reason="axis_mismatch",
+                           message="轴积分 EDC 来源缺少完整三维轴。")
+        if axis_index == 2:
+            normal_bounds = (0, int(values["E"].size - 1))
+        else:
+            try:
+                low = int(params.get("low", 0))
+                up = int(params.get("up", values[SPATIAL_KEYS[axis_index]].size - 1))
+            except (TypeError, ValueError):
+                low, up = 0, int(values[SPATIAL_KEYS[axis_index]].size - 1)
+            low = max(0, min(int(values[SPATIAL_KEYS[axis_index]].size) - 1, low))
+            up = max(0, min(int(values[SPATIAL_KEYS[axis_index]].size) - 1, up))
+            normal_bounds = tuple(sorted((low, up)))
+        axis_regions = _parse_crop_regions(params)
+        if axis_regions:
+            context = {
+                "view": "3d", "data": data,
+                "coords": {role: np.asarray(values[role], dtype=np.float64) for role in SPATIAL_KEYS},
+                "full_shape": tuple(int(size) for size in data.shape),
+                "rotation_angle": page_rotation,
+            }
+            converted: List[CropSelection] = []
+            normal_role = SPATIAL_KEYS[axis_index]
+            for box in axis_regions:
+                if box.view != "2d":
+                    continue
+                bounds: List[float] = []
+                axis_coords = {role: np.asarray(values[role], dtype=np.float64) for role in SPATIAL_KEYS}
+                for role in SPATIAL_KEYS:
+                    if role in box.axes:
+                        index = box.axes.index(role)
+                        bounds.extend([float(box.bounds[2 * index]), float(box.bounds[2 * index + 1])])
+                    else:
+                        low_i, high_i = normal_bounds or (0, axis_coords[role].size - 1)
+                        bounds.extend([float(axis_coords[role][low_i]), float(axis_coords[role][high_i])])
+                try:
+                    converted.append(CropSelection("3d", tuple(SPATIAL_KEYS), tuple(bounds),
+                                                   box.e_flip, box.operation,
+                                                   box.rotation_angle, None))
+                except Exception:
+                    continue
+            if converted:
+                try:
+                    result_ctx = apply_crop_regions(context, converted, rotation_angle=page_rotation)
+                    if result_ctx.get("crop_empty"):
+                        raise Rejected("empty_source", message="轴积分页裁剪后没有可用的三维来源数据。")
+                    if result_ctx.get("view") == "3d":
+                        data = np.asarray(result_ctx.get("data"), dtype=np.float64)
+                        bounds_flat = result_ctx.get("data_bounds")
+                        if isinstance(bounds_flat, (list, tuple)) and len(bounds_flat) == 6:
+                            fresh = []
+                            for idx, role in enumerate(SPATIAL_KEYS):
+                                lo_i, hi_i = int(bounds_flat[2 * idx]), int(bounds_flat[2 * idx + 1])
+                                fresh.append((role, np.asarray(values[role][lo_i:hi_i + 1], dtype=np.float64)))
+                            ordered = fresh
+                            values = {role: vals for role, vals in ordered}
+                except Rejected:
+                    raise
+                except Exception:
+                    pass
+    else:
+        snapshot = _snapshot(runtime, page_id)
+        snapshot, _ordered_raw, _meta_raw, page_rotation = _replay_page_view(snapshot, page)
+        data, ordered, meta = _canonical(snapshot)
     roles = [role for role, _ in ordered]
     values = {role: vals for role, vals in ordered}
-    if data.ndim != 3 or "E" not in roles:
-        raise Rejected("unsupported_page_kind", message="选区 EDC 需要包含能量轴的三维页面快照。")
-    if roles != list(SPATIAL_KEYS):
+    if data.ndim not in (2, 3) or "E" not in roles:
+        raise Rejected("unsupported_page_kind", message="选区 EDC 需要包含能量轴的二维或三维页面快照。")
+    if data.ndim == 3 and roles != list(SPATIAL_KEYS):
         raise Rejected("input_unavailable", reason="axis_mismatch", message="三维数据轴不完整。")
 
     def _compute() -> Dict[str, Any]:
@@ -1279,7 +1761,23 @@ def run_selection_edc(runtime: Any, session: Any, args: Mapping[str, Any]) -> Di
                 box = CropSelection.from_dict(entry["selection"])
             except Exception:
                 raise Rejected("invalid_selection", message="选区几何无法解析。")
-            mask = _box_mask(box, roles, values, tuple(data.shape))
+            if data.ndim == 3:
+                if axis_page and axis_index is not None:
+                    expected = set(SPATIAL_KEYS) - {SPATIAL_KEYS[axis_index]}
+                    if box.view != "2d" or set(box.axes) != expected:
+                        raise Rejected("invalid_selection",
+                                       message="二维 EDC 来源只接受与其积分面双轴匹配的选区。")
+                elif box.view != "3d":
+                    raise Rejected("invalid_selection", message="三维 EDC 来源只接受三维选区。")
+            if data.ndim == 2 and box.view != "2d":
+                raise Rejected("invalid_selection", message="二维 EDC 来源只接受二维选区。")
+            try:
+                mask = _selection_mask_for_box(box, ordered, tuple(data.shape), page_rotation,
+                                               normal_index_bounds=normal_bounds if axis_page else None)
+            except Rejected:
+                raise
+            except Exception as exc:
+                raise Rejected("invalid_selection", message="选区几何无法应用到当前页面：" + str(exc)[:120])
             curve = _edc_curve_for_box(
                 data, ordered, mask, page_title=str(getattr(page, "title", "") or ""),
                 label=entry.get("label") or f"Z{selection_id}",
@@ -1325,6 +1823,7 @@ def run_selection_edc(runtime: Any, session: Any, args: Mapping[str, Any]) -> Di
                 "base_curve": base,
                 "overlay_curves": overlay,
                 "source_page_id": page_id,
+                "source_page_kind": (str(getattr(page, "page_kind", "") or "").split(":", 1)[-1]),
                 "source_title": first["source_title"],
                 "curve_metadata": [
                     {"selection_id": entry["selection_id"], "label": entry.get("label") or ""}

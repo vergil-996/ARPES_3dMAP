@@ -136,6 +136,8 @@ class SynthPageTypeProvider:
         export_formats: Sequence[str] = (),
         owner_plugin_id: str = "test.pages",
         is_protected: Any = False,
+        icon_name: str = "",
+        renameable: bool = True,
     ) -> None:
         self.page_kind = page_kind
         self.display_name = display_name
@@ -145,6 +147,8 @@ class SynthPageTypeProvider:
         self.export_formats = tuple(export_formats)
         self.owner_plugin_id = owner_plugin_id
         self.is_protected = is_protected
+        self.icon_name = str(icon_name or "")
+        self.renameable = bool(renameable)
         self.init_args: Dict[str, Dict[str, Any]] = {}
         self.serialize_calls: List[str] = []
         self.deserialize_calls: List[Tuple[Dict[str, Any], int]] = []

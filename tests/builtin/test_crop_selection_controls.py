@@ -14,7 +14,7 @@ import numpy as np
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QDialog, QPushButton, QWidget
 
 from bandscope.core.crop_model import CropSelection
 from bandscope.core.page_selections import PageSelections
@@ -250,6 +250,21 @@ class CropControlTests(unittest.TestCase):
         popup.show_near(None, view_key="v2")
         self.assertNotEqual(popup.pos(), start + delta)
 
+    def test_popup_yields_to_a_host_owned_dialog_and_comes_back(self):
+        popup = self.controller.popup
+        popup.show_at(QPoint(10, 10))
+        self.assertTrue(popup.isVisible())
+        dialog = QDialog(self.parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        for _ in range(3):
+            QApplication.processEvents()
+        self.assertFalse(popup.isVisible())
+        dialog.close()
+        for _ in range(3):
+            QApplication.processEvents()
+        self.assertTrue(popup.isVisible())
+
     def test_dispose_safe_and_removes_app_filter(self):
         controller = CropController(self.parent)
         controller.activate("a", line_context())
@@ -473,6 +488,192 @@ class SelectionBoxControlTests(unittest.TestCase):
         self.assertEqual(entries[-1], True)
         self.assertTrue(self.controller.remove_selection(second))
         self.assertEqual((len(selections), len(entries)), (5, 4))
+
+    def test_labels_default_to_number_placeholder_and_clearing_name(self):
+        selection_id = self.controller.add_selection()
+        self.assertEqual(self.controller.selection_name(selection_id), "")
+        self.assertEqual(self.controller.selection_label(selection_id), "Z1")
+        self.assertEqual(self.controller.entry(selection_id).label, "Z1")
+        self.assertEqual(self.controller.popup.name_edit.text(), "")
+        self.assertEqual(self.controller.popup.name_edit.placeholderText(), "Z1")
+        self.assertTrue(self.controller.set_name(selection_id, "区域A"))
+        self.assertEqual(self.controller.selection_name(selection_id), "区域A")
+        self.assertEqual(self.controller.selection_label(selection_id), "区域A")
+        self.assertEqual(self.controller.entry(selection_id).label, "区域A")
+        self.assertEqual(self.controller.popup.title_label.text(), "框选范围 区域A")
+        self.assertEqual(self.controller.popup.name_edit.text(), "区域A")
+        self.assertTrue(self.controller.set_name(selection_id, ""))
+        self.assertEqual(self.controller.selection_name(selection_id), "")
+        self.assertEqual(self.controller.selection_label(selection_id), "Z1")
+        self.assertEqual(self.controller.popup.title_label.text(), "框选范围 Z1")
+        self.assertEqual(self.controller.popup.name_edit.text(), "")
+        self.assertEqual(self.controller.popup.name_edit.placeholderText(), "Z1")
+
+    def test_popup_fields_labels_and_disabled_defaults_match_legacy_contract(self):
+        self.controller.activate("line", line_context())
+        popup = self.controller.popup
+        self.assertEqual(popup.objectName(), "selection_box_popup")
+        self.assertFalse(popup.remove_button.isEnabled())
+        self.assertFalse(popup.name_edit.isEnabled())
+        self.assertEqual(popup.title_label.text(), "框选范围")
+        self.assertFalse(any(edit.isEnabled() for edit in popup.edits))
+        self.controller.add_selection()
+        self.assertEqual(popup.title_label.text(), "框选范围 Z1")
+        self.assertEqual(len(popup.edits), 6)
+        self.assertEqual(len(popup.labels), 6)
+        self.assertEqual(
+            [label.text() for label in popup.labels[:4]],
+            [
+                "Delay (ps) 下限",
+                "Delay (ps) 上限",
+                "Intensity (a.u.) 下限",
+                "Intensity (a.u.) 上限",
+            ],
+        )
+        self.assertTrue(all(edit.isEnabled() for edit in popup.edits[:4]))
+        self.assertFalse(any(edit.isEnabled() for edit in popup.edits[4:]))
+        self.assertTrue(all(edit.text() == "—" for edit in popup.edits[4:]))
+        self.assertTrue(
+            all("无对应维度" in label.text() for label in popup.labels[4:])
+        )
+        self.assertEqual(popup.edits[0].text(), "0")
+        self.assertEqual(popup.edits[1].text(), "4")
+        self.assertTrue(popup.name_edit.isEnabled())
+        self.assertEqual(
+            [button.text() for button in popup.findChildren(QPushButton)],
+            ["移除选区"],
+        )
+        self.assertEqual(popup.actions_layout.count(), 1)
+        for legacy in ("crop_button", "erase_button", "apply_button"):
+            self.assertFalse(hasattr(popup, legacy))
+
+    def test_invalid_edits_reject_all_error_cases_and_clear_error_after_commit(self):
+        selection_id = self.controller.add_selection()
+        original = self.controller.entry(selection_id).selection
+        changes, entries = [], []
+        self.controller.selection_changed.connect(lambda: changes.append(True))
+        self.controller.entries_changed.connect(lambda: entries.append(True))
+        for text in ("abc", "nan"):
+            self.controller.popup.edits[0].setText(text)
+            self.assertFalse(self.controller.commit_edits())
+            self.assertTrue(self.controller.popup.error_label.text())
+            self.assertEqual(self.controller.entry(selection_id).selection, original)
+            self.assertEqual(changes, [])
+            self.assertEqual(entries, [])
+        self.controller.popup.edits[0].setText("3")
+        self.controller.popup.edits[1].setText("1")
+        self.assertFalse(self.controller.commit_edits())
+        self.assertTrue(self.controller.popup.error_label.text())
+        self.assertEqual(self.controller.entry(selection_id).selection, original)
+        self.controller.popup.edits[0].setText("1")
+        self.controller.popup.edits[1].setText("2")
+        self.assertTrue(self.controller.commit_edits())
+        self.assertEqual(self.controller.popup.error_label.text(), "")
+        self.assertEqual(self.controller.selection.bounds[:2], (1.0, 2.0))
+
+    def test_update_selection_respects_active_box_notify_and_missing_ids(self):
+        first = self.controller.add_selection()
+        second = self.controller.add_selection()
+        self.assertTrue(self.controller.activate_selection(first, notify=False))
+        changes, entries = [], []
+        self.controller.selection_changed.connect(lambda: changes.append(True))
+        self.controller.entries_changed.connect(lambda: entries.append(True))
+        updated = replace(self.controller.selection, bounds=(1.0, 2.0, 1.0, 2.0))
+        self.assertTrue(self.controller.update_selection(first, updated))
+        self.assertEqual(changes, [True])
+        self.assertEqual(entries, [])
+        self.assertEqual(self.controller.entry(first).selection, updated)
+        self.assertEqual(self.controller.selection, updated)
+        self.assertEqual(self.controller.popup.edits[0].text(), "1")
+        changes.clear()
+        newer = replace(updated, bounds=(0.0, 3.0, 0.0, 3.0))
+        self.assertTrue(self.controller.update_selection(first, newer, notify=False))
+        self.assertEqual(changes, [])
+        self.assertEqual(self.controller.selection, newer)
+        self.assertEqual(self.controller.popup.edits[1].text(), "3")
+        active = self.controller.selection
+        other = replace(self.controller.entry(second).selection, bounds=(2.0, 3.5, 2.0, 3.5))
+        self.assertTrue(self.controller.update_selection(second, other, notify=False))
+        self.assertEqual(changes, [])
+        self.assertEqual(self.controller.selection, active)
+        self.assertEqual(self.controller.entry(second).selection, other)
+        self.assertFalse(self.controller.update_selection(99, other))
+        self.assertFalse(self.controller.activate_selection(99))
+        self.assertFalse(self.controller.activate_selection(99, notify=False))
+        self.assertEqual(changes, [])
+        self.assertTrue(self.controller.activate_selection(second))
+        self.assertEqual(changes, [True])
+        self.assertEqual(entries, [])
+        self.assertEqual(self.controller.active_selection_id, second)
+
+    def test_activate_clears_page_when_axes_change_and_keeps_other_pages(self):
+        self.controller.add_selection()
+        self.controller.add_selection()
+        self.controller.activate("p", map_context())
+        self.assertEqual(self.controller.add_selection(), 1)
+        self.assertEqual(self.controller.selection.axes, ("X", "Y"))
+        self.controller.activate("p", map_context(normal_axis="Y"))
+        self.assertEqual(self.controller.entries_for_page("p"), ())
+        self.assertIsNone(self.controller.active_selection_id)
+        self.assertIsNone(self.controller.selection)
+        self.assertEqual(self.controller.popup.title_label.text(), "框选范围")
+        self.assertEqual(
+            [entry.selection_id for entry in self.controller.entries_for_page("a")],
+            [1, 2],
+        )
+        self.assertEqual(self.controller.add_selection(), 1)
+        self.controller.activate("p", line_context())
+        self.assertEqual(self.controller.entries_for_page("p"), ())
+        self.assertIsNone(self.controller.active_selection_id)
+        self.assertEqual(self.controller.add_selection(), 1)
+
+    def test_remove_button_cycles_active_box_and_deactivate_hides_popup(self):
+        first = self.controller.add_selection()
+        second = self.controller.add_selection()
+        popup = self.controller.popup
+        popup.show_at(QPoint(10, 10))
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(popup.remove_button.text(), "移除选区")
+        popup.remove_button.click()
+        self.assertFalse(popup.isVisible())
+        self.assertEqual(
+            [entry.selection_id for entry in self.controller.entries_for_page("a")],
+            [first],
+        )
+        self.assertEqual(self.controller.active_selection_id, first)
+        self.assertEqual(popup.title_label.text(), "框选范围 Z1")
+        popup.remove_button.click()
+        self.assertFalse(popup.isVisible())
+        self.assertEqual(self.controller.entries_for_page("a"), ())
+        self.assertIsNone(self.controller.active_selection_id)
+        self.assertFalse(popup.remove_button.isEnabled())
+        # 重新建两个框后停用：弹窗隐藏但每页条目保留。
+        self.controller.add_selection()
+        self.controller.activate("b", self.context)
+        self.controller.add_selection()
+        popup.show_at(QPoint(10, 10))
+        self.controller.deactivate()
+        self.assertFalse(popup.isVisible())
+        self.assertFalse(self.controller.enabled)
+        self.assertIsNone(self.controller.page_id)
+        self.assertIsNone(self.controller.selection)
+        self.assertEqual(len(self.controller.entries_for_page("a")), 1)
+        self.assertEqual(len(self.controller.entries_for_page("b")), 1)
+        self.assertEqual(popup.title_label.text(), "框选范围")
+        self.assertFalse(popup.remove_button.isEnabled())
+
+    def test_selection_entry_signal_counts_for_add_rename_remove(self):
+        changes, entries = [], []
+        self.controller.selection_changed.connect(lambda: changes.append(True))
+        self.controller.entries_changed.connect(lambda: entries.append(True))
+        selection_id = self.controller.add_selection()
+        self.assertEqual((len(changes), len(entries)), (1, 1))
+        self.assertTrue(self.controller.set_name(selection_id, "区域A"))
+        self.assertEqual((len(changes), len(entries)), (1, 2))
+        self.assertTrue(self.controller.remove_selection(selection_id))
+        self.assertEqual((len(changes), len(entries)), (2, 3))
+        self.assertFalse(self.controller.remove_selection(selection_id))
+        self.assertEqual((len(changes), len(entries)), (2, 3))
 
     def test_copy_page_preserves_ids_gaps_and_active_id(self):
         store = PageSelections()

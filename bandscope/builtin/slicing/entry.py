@@ -2,6 +2,7 @@
 """builtin.slicing 插件入口：页型、路径工具、工具条动作、底条与命令。"""
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Mapping, Optional
 
 from PyQt5.QtWidgets import QAction
@@ -26,11 +27,21 @@ from bandscope.contracts.services import (
     EXT_UI_SLOTS,
 )
 from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
+from bandscope.core.path_slice import PathSliceModel, draft_nodes
 
 from .common import (
     COMMAND_GENERATE_PATH,
     COMMAND_SLICE_THREE,
     COMMAND_TOGGLE_PATH,
+    MAX_PATH_NODES,
+    MIN_PATH_NODES,
+    PAGE_KIND_PATH_SLICE,
+    SLOT_CTX_CLEAR_PATH,
+    SLOT_CTX_EXIT_PATH_SELECTION,
+    SLOT_CTX_GENERATE_PATH,
+    SLOT_CTX_PATH_SHOW_GUIDES,
+    SLOT_CTX_PATH_SHOW_LABELS,
+    SLOT_CTX_UNDO_PATH,
     SLOT_PATH_SLICE,
     SLOT_PATH_STRIP,
     SLOT_SLICE_XY,
@@ -92,6 +103,196 @@ def create_path_slice_action(ctx):
     action.triggered.connect(lambda _checked=False, rt=runtime: rt.toggle_path_tool())
     runtime.register_action(action)
     return action
+
+
+# --------------------------------------------------------------------------- 画布右键菜单（canvas.context_menu）
+
+def _valid_path_draft(nodes) -> bool:
+    if len(nodes) < MIN_PATH_NODES or len(nodes) > MAX_PATH_NODES:
+        return False
+    return all(
+        math.hypot(end.x - start.x, end.y - start.y) > 1e-12
+        for start, end in zip(nodes, nodes[1:])
+    )
+
+
+def _draft_menu_state(ctx):
+    runtime = runtime_for_context(ctx)
+    if runtime is None or not runtime.path_tool_active():
+        return None
+    view = runtime.active_view()
+    view_id = str(getattr(view, "view_id", "") or "") if view is not None else ""
+    page = runtime.page_for_reference(view_id=view_id) if view_id else runtime.active_page()
+    if page is None:
+        return None
+    if str(getattr(page, "page_kind", "") or "") == PAGE_KIND_PATH_SLICE:
+        return None
+    return runtime, page, list(draft_nodes(runtime.params_for(page)))
+
+
+def _path_page_menu_state(ctx):
+    runtime = runtime_for_context(ctx)
+    if runtime is None:
+        return None
+    page = runtime.active_page()
+    if page is None or str(getattr(page, "page_kind", "") or "") != PAGE_KIND_PATH_SLICE:
+        return None
+    return runtime, page, PathSliceModel.from_params(runtime.params_for(page))
+
+
+def create_ctx_generate_path_action(ctx):
+    """canvas.context_menu · anchor:ctx.selection 的「生成路径切片」动作。"""
+
+    state = _draft_menu_state(ctx)
+    if state is None:
+        return None
+    runtime, _page, nodes = state
+    action = QAction("生成路径切片")
+    action.setObjectName(SLOT_CTX_GENERATE_PATH)
+    action.setProperty("slicing_role", "ctx_generate_path")
+    action.setEnabled(bool(_valid_path_draft(nodes)))
+    action.triggered.connect(lambda _checked=False, rt=runtime: rt.generate_path_slice())
+    return action
+
+
+def create_ctx_undo_path_action(ctx):
+    """canvas.context_menu · anchor:ctx.selection 的「撤销上一点」动作。"""
+
+    state = _draft_menu_state(ctx)
+    if state is None:
+        return None
+    runtime, _page, nodes = state
+    action = QAction("撤销上一点")
+    action.setObjectName(SLOT_CTX_UNDO_PATH)
+    action.setProperty("slicing_role", "ctx_undo_path")
+    action.setEnabled(bool(nodes))
+    action.triggered.connect(lambda _checked=False, rt=runtime: rt.undo_last())
+    return action
+
+
+def create_ctx_clear_path_action(ctx):
+    """canvas.context_menu · anchor:ctx.selection 的「清除所有选点」动作。"""
+
+    state = _draft_menu_state(ctx)
+    if state is None:
+        return None
+    runtime, _page, nodes = state
+    action = QAction("清除所有选点")
+    action.setObjectName(SLOT_CTX_CLEAR_PATH)
+    action.setProperty("slicing_role", "ctx_clear_path")
+    action.setEnabled(bool(nodes))
+    action.triggered.connect(lambda _checked=False, rt=runtime: rt.clear_all())
+    return action
+
+
+def create_ctx_exit_path_selection_action(ctx):
+    """canvas.context_menu · anchor:ctx.selection 的「退出选点」动作。"""
+
+    state = _draft_menu_state(ctx)
+    if state is None:
+        return None
+    runtime, _page, _nodes = state
+    action = QAction("退出选点")
+    action.setObjectName(SLOT_CTX_EXIT_PATH_SELECTION)
+    action.setProperty("slicing_role", "ctx_exit_path_selection")
+    action.triggered.connect(lambda _checked=False, rt=runtime: rt.toggle_path_tool())
+    return action
+
+
+def create_ctx_path_show_guides_action(ctx):
+    """canvas.context_menu · anchor:ctx.selection 的「显示竖虚线」开关。"""
+
+    state = _path_page_menu_state(ctx)
+    if state is None:
+        return None
+    runtime, page, model = state
+    action = QAction("显示竖虚线")
+    action.setObjectName(SLOT_CTX_PATH_SHOW_GUIDES)
+    action.setProperty("slicing_role", "ctx_path_show_guides")
+    action.setCheckable(True)
+    action.setChecked(bool(model.show_guides))
+    action.triggered.connect(
+        lambda checked=False, rt=runtime, pg=page: rt.set_path_annotations(
+            show_guides=bool(checked), page=pg
+        )
+    )
+    return action
+
+
+def create_ctx_path_show_labels_action(ctx):
+    """canvas.context_menu · anchor:ctx.selection 的「显示点名」开关。"""
+
+    state = _path_page_menu_state(ctx)
+    if state is None:
+        return None
+    runtime, page, model = state
+    action = QAction("显示点名")
+    action.setObjectName(SLOT_CTX_PATH_SHOW_LABELS)
+    action.setProperty("slicing_role", "ctx_path_show_labels")
+    action.setCheckable(True)
+    action.setChecked(bool(model.show_labels))
+    action.triggered.connect(
+        lambda checked=False, rt=runtime, pg=page: rt.set_path_annotations(
+            show_labels=bool(checked), page=pg
+        )
+    )
+    return action
+
+
+def build_path_context_menu_contributions():
+    """路径选点草稿与路径页标注的右键菜单贡献（挂 anchor:ctx.selection）。"""
+
+    anchor = AnchorSpec(relative_to="anchor:ctx.selection", position="after")
+    return (
+        SlotContribution(
+            item_id=SLOT_CTX_GENERATE_PATH,
+            slot_id="canvas.context_menu",
+            anchor=anchor,
+            order=10.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_ctx_generate_path_action,
+        ),
+        SlotContribution(
+            item_id=SLOT_CTX_UNDO_PATH,
+            slot_id="canvas.context_menu",
+            anchor=anchor,
+            order=20.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_ctx_undo_path_action,
+        ),
+        SlotContribution(
+            item_id=SLOT_CTX_CLEAR_PATH,
+            slot_id="canvas.context_menu",
+            anchor=anchor,
+            order=30.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_ctx_clear_path_action,
+        ),
+        SlotContribution(
+            item_id=SLOT_CTX_EXIT_PATH_SELECTION,
+            slot_id="canvas.context_menu",
+            anchor=anchor,
+            order=40.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_ctx_exit_path_selection_action,
+        ),
+        SlotContribution(
+            item_id=SLOT_CTX_PATH_SHOW_GUIDES,
+            slot_id="canvas.context_menu",
+            anchor=anchor,
+            order=50.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_ctx_path_show_guides_action,
+        ),
+        SlotContribution(
+            item_id=SLOT_CTX_PATH_SHOW_LABELS,
+            slot_id="canvas.context_menu",
+            anchor=anchor,
+            order=60.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_ctx_path_show_labels_action,
+        ),
+    )
 
 
 class SlicingPlugin(BandScopePlugin):
@@ -192,6 +393,8 @@ class SlicingPlugin(BandScopePlugin):
                 widget_factory=create_path_strip,
             ),
         )
+        for contribution in build_path_context_menu_contributions():
+            ctx.contribute(EXT_UI_SLOTS, contribution)
         if shell is not None:
             def _slice_three(**kwargs):
                 page = None

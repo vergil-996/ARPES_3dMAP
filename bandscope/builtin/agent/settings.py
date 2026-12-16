@@ -13,16 +13,32 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from PyQt5 import QtCore, QtWidgets
 
 from .config import AgentConfig, MAX_SESSION_TOKENS, MAX_STEPS
 from .credentials import Provider, ProviderStore, default_name
-from .deepseek import DEFAULT_CONTEXT, ENDPOINT, MAX_CONTEXT, MIN_CONTEXT, MODEL
+from .deepseek import DEFAULT_CONTEXT, ENDPOINT, MAX_CONTEXT, MIN_CONTEXT, MODEL, list_models
 from .registry import runtime_for_context
 from .skills import SkillStore
+from .widgets import WheelLockedComboBox, WheelLockedSpinBox
+
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+_MODEL_HINTS = {
+    "missing_key": "请先填写密钥或保存配置，再读取模型列表。",
+    "invalid_service": "接口地址无效。",
+}
+
+
+def urlparse_hostname(endpoint: Any) -> str:
+    try:
+        return str(urlsplit(str(endpoint or "")).hostname or "")
+    except Exception:
+        return ""
 
 AGENT_SETTINGS_OBJECT = "bandscope_agent_settings_page"
 AGENT_LEVEL_COMBO_OBJECT = "bandscope_agent_authorization_level"
@@ -37,10 +53,17 @@ _LEVEL_LABELS = (
 
 
 class AgentSettingsPage(QtWidgets.QWidget):
+    models_ready = QtCore.pyqtSignal(str, list)
+    models_failed = QtCore.pyqtSignal(str, str)
+
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None, runtime: Any = None) -> None:
         super().__init__(parent)
         self.setObjectName(AGENT_SETTINGS_OBJECT)
         self.runtime = runtime
+        self.fetcher = list_models
+        self._fetching: set = set()
+        self.models_ready.connect(self._apply_models)
+        self.models_failed.connect(self._models_failed)
         self.config = runtime.config if runtime is not None else AgentConfig()
         self.skill_store: Optional[SkillStore] = getattr(runtime, "skill_store", None) if runtime is not None else None
         self._loaded_once = False
@@ -61,6 +84,7 @@ class AgentSettingsPage(QtWidgets.QWidget):
         self.tabs.addTab(self._build_skills_tab(), "Skill")
         self.tabs.addTab(self._build_mcp_tab(), "MCP")
         layout.addWidget(self.tabs, 1)
+        self.fetch_models_button = self.findChild(QtWidgets.QPushButton, "bandscope_agent_provider_fetch_models")
 
     # ------------------------------------------------------------------ 模型服务
     def _build_providers_tab(self) -> QtWidgets.QWidget:
@@ -84,7 +108,7 @@ class AgentSettingsPage(QtWidgets.QWidget):
         self.endpoint_edit.setPlaceholderText(ENDPOINT)
         self.model_edit = QtWidgets.QLineEdit(page)
         self.model_edit.setObjectName("bandscope_agent_provider_model")
-        self.model_edit.setPlaceholderText(MODEL)
+        self.model_edit.setPlaceholderText(MODEL + "（可从服务读取，或手动输入模型名）")
         self.key_edit = QtWidgets.QLineEdit(page)
         self.key_edit.setObjectName("bandscope_agent_provider_key")
         self.key_edit.setEchoMode(QtWidgets.QLineEdit.Password)
@@ -105,6 +129,7 @@ class AgentSettingsPage(QtWidgets.QWidget):
             ("设为当前", "bandscope_agent_provider_use", self.use_provider),
             ("删除", "bandscope_agent_provider_delete", self.delete_provider),
             ("读取本机凭据", "bandscope_agent_provider_refresh", self.refresh_providers),
+            ("获取模型列表", "bandscope_agent_provider_fetch_models", self._load_models),
         ):
             button = QtWidgets.QPushButton(text, page)
             button.setObjectName(name)
@@ -139,6 +164,73 @@ class AgentSettingsPage(QtWidgets.QWidget):
                 + (getattr(self.config.active(), 'name', '') or "未选择")
             )
         self._loaded_once = True
+
+    def _resolve_fetch_target(self):
+        endpoint = self.endpoint_edit.text().strip() or ENDPOINT
+        provider = self._selected_provider()
+        key = self.key_edit.text().strip()
+        if not key and provider is not None:
+            try:
+                fresh = self.config.store.get(provider.id)
+            except Exception:
+                fresh = None
+            if fresh is not None and getattr(fresh, "endpoint", "") == endpoint:
+                key = getattr(fresh, "key", "") or ""
+        return (provider.id if provider is not None else ""), key, endpoint
+
+    def _load_models(self) -> None:
+        target, key, endpoint = self._resolve_fetch_target()
+        if not key and urlparse_hostname(endpoint) not in _LOCAL_HOSTS:
+            self.provider_status.setText(_MODEL_HINTS.get("missing_key", "请先填写密钥。"))
+            return
+        marker = target or ("draft:" + endpoint)
+        if marker in self._fetching:
+            return
+        self._fetching.add(marker)
+        self.provider_status.setText("正在读取模型列表…")
+        thread = threading.Thread(target=self._fetch_models, args=(target, key, endpoint), daemon=True)
+        thread.start()
+
+    def _fetch_models(self, target: str, key: str, endpoint: str) -> None:
+        try:
+            fetcher = self.fetcher if callable(self.fetcher) else list_models
+            ids = list(fetcher(key, endpoint))
+        except Exception as exc:  # noqa: BLE001
+            message = _MODEL_HINTS.get(str(getattr(exc, "code", "")), "读取失败，可手动输入模型名。")
+            try:
+                self.models_failed.emit(str(target or ""), message)
+            except Exception:
+                pass
+        else:
+            clean = [item for item in ids if isinstance(item, str) and item.strip()]
+            try:
+                self.models_ready.emit(str(target or ""), clean)
+            except Exception:
+                pass
+
+    def _apply_models(self, target: str, ids: list) -> None:
+        self._fetching.discard(str(target or ""))
+        marker = "draft:" + (self.endpoint_edit.text().strip() or ENDPOINT)
+        self._fetching.discard(marker)
+        if target:
+            self.config.set_models(target, list(ids))
+        else:
+            self._fetched_models = list(ids)
+        if ids:
+            completer = QtWidgets.QCompleter([str(item) for item in ids], self)
+            completer.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
+            self.model_edit.setCompleter(completer)
+            if not self.model_edit.text().strip():
+                self.model_edit.setText(str(ids[0]))
+            self.provider_status.setText(f"已读取 {len(ids)} 个模型。")
+        else:
+            self.provider_status.setText("服务未返回模型，可手动输入模型名。")
+
+    def _models_failed(self, target: str, text: str) -> None:
+        self._fetching.discard(str(target or ""))
+        marker = "draft:" + (self.endpoint_edit.text().strip() or ENDPOINT)
+        self._fetching.discard(marker)
+        self.provider_status.setText(str(text or "读取失败，可手动输入模型名。"))
 
     def _selected_provider(self) -> Optional[Any]:
         row = self.provider_list.currentRow()
@@ -221,17 +313,17 @@ class AgentSettingsPage(QtWidgets.QWidget):
     def _build_limits_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self)
         layout = QtWidgets.QFormLayout(page)
-        self.context_spin = QtWidgets.QSpinBox(page)
+        self.context_spin = WheelLockedSpinBox(page)
         self.context_spin.setObjectName("bandscope_agent_context_tokens")
         self.context_spin.setRange(MIN_CONTEXT, MAX_CONTEXT)
         self.context_spin.setSingleStep(1000)
         self.context_spin.setValue(int(self.config.context_tokens))
-        self.steps_spin = QtWidgets.QSpinBox(page)
+        self.steps_spin = WheelLockedSpinBox(page)
         self.steps_spin.setObjectName("bandscope_agent_steps")
         self.steps_spin.setRange(0, MAX_STEPS)
         self.steps_spin.setSpecialValueText("不限制")
         self.steps_spin.setValue(int(self.config.steps))
-        self.session_tokens_spin = QtWidgets.QSpinBox(page)
+        self.session_tokens_spin = WheelLockedSpinBox(page)
         self.session_tokens_spin.setObjectName("bandscope_agent_session_tokens")
         self.session_tokens_spin.setRange(0, MAX_SESSION_TOKENS)
         self.session_tokens_spin.setSingleStep(100000)
@@ -278,7 +370,7 @@ class AgentSettingsPage(QtWidgets.QWidget):
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        combo = QtWidgets.QComboBox(page)
+        combo = WheelLockedComboBox(page)
         combo.setObjectName(AGENT_LEVEL_COMBO_OBJECT)
         for value, text in _LEVEL_LABELS:
             combo.addItem(text, value)

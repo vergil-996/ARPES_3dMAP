@@ -23,7 +23,7 @@ from typing import Dict, Mapping, Optional
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from bandscope.extensions.trust import TRUSTED_PLUGIN_KEYS, encode_public_key
+from bandscope.kernel.trust import TRUSTED_PLUGIN_KEYS, encode_public_key
 
 #: 私钥环境变量（发布 Secret）。
 KEY_ENV = "BANDSCOPE_PLUGIN_SIGNING_KEY"

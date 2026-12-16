@@ -8,7 +8,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 import bandscope.ui.theme as theme
-from bandscope.ui.denoise_pipeline import DenoisePipelineWidget
+from bandscope.builtin.denoise.pipeline_widget import DenoisePipelineWidget
 
 
 class _PipelineBridge(QObject):

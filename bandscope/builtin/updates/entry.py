@@ -29,15 +29,24 @@ class UpdatesPlugin(BandScopePlugin):
 
     def __init__(self) -> None:
         self._service: Optional[Any] = None
+        self._controller: Optional[Any] = None
 
     @property
     def service(self) -> Any:
         return self._service
 
+    @property
+    def controller(self) -> Any:
+        return self._controller
+
     def activate(self, ctx: PluginContext) -> None:
+        from bandscope.builtin.updates.inventory import discover_installed_plugin_views
         from bandscope.builtin.updates.service import UpdateService
 
-        service = UpdateService(ctx)
+        service = UpdateService(
+            ctx,
+            installed_plugins_provider=lambda: discover_installed_plugin_views(ctx),
+        )
         ctx.register_service(CORE_UPDATES, service, version=SERVICE_CONTRACT_VERSION)
         ctx.contribute(
             EXT_SETTINGS_PAGES,
@@ -50,10 +59,48 @@ class UpdatesPlugin(BandScopePlugin):
             ),
         )
         self._service = service
+        try:
+            self._controller = self._start_controller(service)
+        except Exception:  # noqa: BLE001 - 更新控制器故障不得阻断首启
+            logger = getattr(ctx, "logger", None)
+            if logger is not None:
+                try:
+                    logger.warning("启动更新自动检查控制器失败。", exc_info=True)
+                except Exception:
+                    pass
+            self._controller = None
+
+    @staticmethod
+    def _start_controller(service: Any) -> Optional[Any]:
+        """仅在存在 QCoreApplication 且非 --smoke 冒烟启动时创建并调度。"""
+        try:
+            from PyQt5.QtCore import QCoreApplication
+        except Exception:  # noqa: BLE001 - 无 Qt 环境不启动自动检查
+            return None
+        if QCoreApplication.instance() is None:
+            return None
+        from bandscope.builtin.updates.controller import UpdateController, is_smoke_invocation
+
+        if is_smoke_invocation():
+            return None
+        controller = UpdateController(service)
+        service.attach_controller(controller)
+        if not controller.start():
+            service.detach_controller(controller)
+            controller.shutdown()
+            return None
+        return controller
 
     def deactivate(self) -> None:
+        controller = self._controller
         service = self._service
+        self._controller = None
         self._service = None
+        if controller is not None:
+            try:
+                controller.shutdown()
+            except Exception:
+                pass
         if service is not None:
             try:
                 service.shutdown()

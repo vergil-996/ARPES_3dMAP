@@ -19,7 +19,7 @@ from bandscope.builtin.workspace.widgets import (
 from bandscope.contracts.errors import StalePluginInstanceError
 from bandscope.contracts.services import CORE_WORKSPACE, EVENT_SHELL_THEME_CHANGED, EXT_SHELL_REGIONS
 from bandscope.ui import theme
-from bandscope.ui.view_grid import PAGE_MIME, VIEW_MIME
+from bandscope.builtin.workspace.view_grid import PAGE_MIME, VIEW_MIME
 from tests.builtin.test_workspace_support import (
     FakeCanvasService,
     SynthPageTypeProvider,

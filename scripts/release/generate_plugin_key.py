@@ -29,7 +29,7 @@ if str(REPO_ROOT) not in sys.path:
 from cryptography.hazmat.primitives import serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
-from bandscope.extensions.trust import encode_public_key  # noqa: E402
+from bandscope.kernel.trust import encode_public_key  # noqa: E402
 
 
 def main(argv=None) -> int:

@@ -15,7 +15,7 @@ from PyQt5.QtCore import QPoint, QRect
 from PyQt5.QtGui import QColor, QImage, QPainter, QPalette, QRegion
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.app.qt_bootstrap import configure_qt_plugin_path
+from bandscope.kernel.bootstrap import configure_qt_plugin_path
 
 configure_qt_plugin_path()
 

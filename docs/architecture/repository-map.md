@@ -1,72 +1,150 @@
 # 目录与模块地图
 
-Agent 化的当前目标与阶段分工见 [BandScope Agent 总体实施计划](../plans/agent-dual-mode.md)；早期目标架构见 [Agent 设计](agent-integration.md)与[分阶段实施计划](../plans/agent-roadmap.md)。
+当前架构目标见 [BandScope 2.0 全面插件化总计划](../plans/full-pluginization.md) 与 [插件协议与核心服务契约规范](../plans/full-pluginization-contracts.md)。主程序已在 Wave 5 收口为「微内核 + 冻结契约 + 15 个随附插件 + 共享纯库」，旧单体与 1.x 业务实现已删除。
 
-## Agent 与外部工具
-
-- `bandscope/agent/` 的 `tools` 声明工具及参数约束（含版本、交互标记、操作类别与所需授权）并通过唯一入口 `toolset` 按工作模式、内置 Skill、一次性计算与已加载插件动作生成工具清单，`policy` 判定三档确认策略（每次询问／自动授权／始终允许）、操作类别与强制确认，`task_state` 定义十态任务状态、任务记录、验收条件与进展判定，`prompts` 按共同规则、工作模式、内置 Skill、普通 Skill、任务摘要和工具清单组装提示词，`skills` 解析、校验并原子保存用户 Skill（`SKILL.md`），`deepseek` 处理流式模型请求、模型列表、工具循环和上下文压缩，`credentials` 通过 Windows 凭据管理器读写多个提供商配置，`sessions` 负责会话模型、落盘、可重放历史与旧会话兼容，`export` 把单个会话脱敏、截断后组装成可发送的压缩包（纯标准库，不读凭据与设置），`mcp` 处理 MCP 协议，`grants` 定义五类相互独立的授权（编辑草稿、合成测试、真实运行、对外发送、写入目录）及其检查，`runs` 记录一次运行的步骤编号、参数摘要、产物与失败原因，`tasks` 登记可查询、可停止、可超时回收的长任务，`worker_output` 是受限进程结果文件进入宿主的唯一检查口，`sandbox` 把解释器与数值依赖复制到一次性目录，只授予临时 AppContainer 对副本的读取和执行权限，并在 Job Object（内存、进程数、期限）里启动一个受限进程。十五者不导入 Qt。
-- `bandscope/app/agent_operations.py` 按窗口和授权范围解析来源、逐项检查授权与确认策略、校验版本、去重、调用分析与导出服务，并为每一步写入执行记录；`set_policy` 只切确认档位，`set_context`／`set_handlers` 按工作模式与用户选择更新工具清单和执行入口，`lock_to_analysis` 把配对 MCP 限定为处理分析与已加载插件动作。`bandscope/app/agent_task_controller.py`（不导入 Qt）是窗口级任务控制器：每窗口一次调度一个前台任务，管理模型请求与工具执行、分段接续、目标验收、计划版本、澄清与路径选择卡、Skill 预览、暂停／停止／重启恢复、制作与一次性计算入口。`bandscope/app/agent_projects.py` 是制作工具与插件卡片的宿主门面，绑定工程与内容摘要，负责静态检查、受限进程合成自测、窗口内试用、安装／导出／查看源码等用户操作和已加载插件动作门面；`agent_oneshot.py` 在经验证的受限进程里执行一次性数值计算，读取授权曲线、页面或限定范围体数据并校验输出，隔离不可用时如实返回不可用且不降级，不创建插件工程或 Skill。`bandscope/app/plugin_results.py` 把校验过的算法输出登记成对应种类的结果页；`plugin_result_pages.py`（零 Qt）校验曲线组与二维快照并给出上下文与导出载荷；`agent_volume.py` 按声明的轴分块执行体积算法、估算资源、装配并选择扫描帧与参考帧；`volume_source.py` 按数据源自己的轴角色给出授权体积；`volume_results.py` 把体积结果另存为新 NPZ（临时文件、读回核对、不覆盖提交）并打开成独立数据源。`bandscope/exporting/plugin_result_figures.py` 画曲线组与二维结果的出版图和预览图。
-
-- `bandscope/app/agent_session_host.py` 是窗口级调度器：为每个会话分配独立的任务控制器，持有共享的模型配置、工程宿主、MCP 桥、配对表、后台作业调度器与冲突协调器，按会话关闭或统一关闭。`agent_jobs.py`（不导入 Qt）提供后台作业的提交、取消、超时、重作业并发与内存估算排队，结果只经界面线程取回。`agent_conflicts.py`（不导入 Qt）在两个会话同时操作时判定放行、分叉独立页面、暂停并询问、改名、询问或另存草稿。`agent_target.py` 定义会话处理对象与任务依据（来源、页面、选区、帧、时间范围与状态摘要）及其失效处理。`agent_analysis.py` 把只读测量拆成界面线程取数、后台计算与界面线程登记三段。`bandscope/agent/intent.py`（不导入 Qt）判定用户输入是叫停、暂停、只取消一步、引文、反问、澄清还是普通文本，并提供空白视图请求、同意与否定答复判定。`bandscope/app/axis_slice_operations.py` 冻结来源并按轴生成切片规格，供内置切片与插件接口 7 的三向切片共用。
-`bandscope/app/agent_worker.py` 是宿主一侧：按页面声明读取二维输入、核对绑定轴的参数单位、写入工作目录、启动受限进程、用 `worker_output` 校验结果并读回曲线；`isolation_passed()` 只认与当前环境完全相同的 verdict。`bandscope/app/mcp_bridge.py` 通过本地 IPC 连接窗口与 stdio 子进程，`start.py --agent-mcp` 在加载 GUI 前分流。
-- `bandscope/rendering/agent_plot.py` 从页面数据生成无窗口内容的图片，处理分层、指点、叠框、局部放大与坐标回映。`AgentSession` 按工具授权级别管理图片发送，维护图像引用并限制每张图只发送一次。两种传输只在发出时组装图片块。识图实测入口为 `scripts/validation/verify_agent_vision.py` 和 `scripts/validation/verify_agent_mcp_vision.py`。
-- `bandscope/app/agent_workspace.py` 对接页面、视图和结果创建，`agent_controls.py` 处理科学参数和物理坐标，`agent_widgets.py` 枚举当前窗口允许操作的 Qt 控件、插件分析入口与画布手势。相关测试见 `tests/integration/test_agent_controls.py`。
-- `bandscope/agent/recovery.py` 校验整批调用编号，按调用返回纠错信息并限制重试。`bandscope/app/agent_memory.py` 只在同一对话的内存中保存有限的几何描述、版本依据和已写入结果标识。
-- `bandscope/app/agent_analysis.py` 绑定来源、管理临时结果及确认提交，`bandscope/processing/scientific_analysis.py` 在工作线程按实际范围试算。页面登记复用 `analysis_operations.register_analysis_page`。测试样例在 `tests/support/agent_science.py`，本地验收与可选模型对照见[开发与测试](../development/testing.md#agent-与-mcp)。
-- `bandscope/ui/agent_dialog.py` 是绑定 `TaskController` 的三栏对话窗口（左侧会话历史、中间对话与输入、右侧可折叠的工具调用历史），输入区包含工作模式与数据源气泡、Skill 气泡与斜杠候选、模型／思考强度／授权等级下拉、暂停与发送／停止按钮、上下文占用环，并只渲染控制器事件和卡片，不保存业务状态；`agent_cards.py` 渲染需求卡、计划卡、目标进度卡、插件卡、Skill 预览卡、选择卡与权限确认卡；`agent_config.py` 是窗口级配置（提供商、限制、导出目录、会话与 Skill 存储）；`agent_settings.py` 是并入总设置窗口的 Agent 设置页（模型与授权、外部 MCP、Skill 页）；`agent_common.py` 是共用的小控件与提示文案；`agent_export_dialog.py` 是导出单个会话前的预览与确认；`agent_pet.py` 是窗口收起后的悬浮灯珠（最小化折叠、球心状态灯、倾斜的上下文环、悬停上浮与按下下沉、拖动与右键隐藏）和顶部栏上的同款状态标记。主窗口提供入口、窗口级配置和关闭清理。操作说明见[助手与 MCP](../development/agent.md)。
-
-## 主程序
-
-| 位置 | 职责与现有模块 |
-|---|---|
-| `bandscope/app/` | `startup` 启动；`refactored_app` 主窗口与总协调；`source_workspace` 多数据源会话的换入换出、新增 / 切换 / 关闭、源级轴重设事务及 Kx/Ky 与能量定标后的同源 core 替换和页面几何映射；`time_interval_integration` 逐页物理扫描区间、双端控件绑定与当前视图扫描求和；`view_recipe_integration` 复现文件预检与恢复；`blender_recipe_integration` Blender 多来源配方合并与整体恢复；`crop_integration` 多选区裁剪接入；`edc_integration` 选区 EDC 的桌面薄适配层与结果页时间区间重算（计算与登记分别在 `processing/edc_operation` 与 `app/analysis_operations`）；`analysis_operations` 面向程序调用、桌面入口与 MCP 适配器的统一分析入口（首期选区 EDC：目标解析、按源只读来源快照、按归属登记结果页）；`result_export_operations` 无弹窗定向 1D 导出入口（复用同一套目标寻址与只读来源视图，按 `source_id`/`page_id` 导出数据文件与出版图，稳定错误码与 JSON 摘要）；`path_slice_integration` 折线路径选点、建页与来源冻结；`qt_bootstrap` Qt 配置 |
-| `bandscope/core/` | `analyzer_core` 数据加载；`source_session` 数据源会话与页面归属；`axis_assignment` 源级原始维度、坐标候选与扫描类型分配；`axis_mapping` 坐标映射；`axis_units` 坐标单位约定与诚实轴标签（时间轴缺省 fs）；`result_1d` 零 Qt 的 1D 曲线结果规范模型（曲线值对象、唯一标签／升序／翻转判据、数据与出版载荷组装）；`data_trans` 格式转换；`data_scope` 数据域；`crop_model` 裁剪模型；`page_selections` 按页保存的框选条目与活动编号（纯数据，不依赖 Qt）；`path_slice` 路径节点、分段参数与选择状态；`display_style` 独立／兼容显示样式、完整强度范围、可编辑不透明度点列与页面质量契约；`opacity_curve` 有序点列、PCHIP／直线曲段系数、垂直阶跃与精确拆分；`view_recipe` schema 6 复现文件与旧版迁移；`blender_recipe` Blender 配套配置、来源分组与显示覆写契约 |
-| `bandscope/processing/` | `compute_backends` 计算后端；`denoise_config` 参数；`denoise_engines` 去噪算法；`display_transfer`／`gpu_display` CPU 参考与 CUDA 颜色／透明度映射；`local_enhancement` 后台统计缓存与区域通道；`edc` 选区物理坐标到绝对 X／Y／E 索引的换算、ROI 交集与逐选区 XY 强度积分；`edc_operation` 零 Qt 的选区 EDC 操作：来源掩膜、轴裁剪重放、逐框积分、结果与稳定错误码契约、JSON 摘要；`momentum_calibration` 基于零基逻辑两点的 Kx/Ky 统一距离定标、可选 K0 同步归零及 `set_momentum_zero` 仅平移当前轴；`energy_calibration` 以 E1–E2 为目标间距、可选 E0 同步归零（未选时沿用 E1）及 `set_energy_zero` 仅平移当前非均匀或均匀能量轴，结果只读；`path_slice` 动量标定、双线性取样、增厚平均与分段原始强度缓存 |
-| `bandscope/rendering/` | `render_core` 显示及体渲染；`refresh_pipeline` 刷新、任务和缓存失效协调；`path_slice` 分段 E–k 绘制、标注、色条与 k 视口；`volume_intro` 入场叠加层（立方体／点精灵、与体渲染同色带） |
-| `bandscope/ui/` | 控制页面、`settings_dialog` 分级应用设置（含 Agent 页）、`axis_assignment_dialog` 原始维度、扫描类型、扫描滑块与 Kx/Ky、能量两点定标入口、`momentum_calibration_dialog` XY 切片两点选择、图上 K0 零点选点、距离校验及定标／仅零点应用／保存信号、`energy_calibration_dialog` 默认 XZ／可切 YZ、垂直翻转、E1/E2 水平虚线与图外拖动手柄、图上 E0 零点选线、目标能量间距定标／仅零点应用／保存信号；两种定标窗口的切片均通过 `CalibrationSliceSlider` 复用 `DualRangeSlider` 的黑白双端、整体拖动与合拢锁徽章，不显示长度输入框，figure 只含一个 axes 且不添加 colorbar；`levels_controls` 累计直方图与输入／输出色阶控件、`colormap_selector` 输出色带标题行与带渐变色样的可滚动菜单、`opacity_controls` 可编辑不透明度控制点曲线、底轨加点与插值开关兼容接入、`opacity_interpolation_switch` 扭曲三角函数曲线／三段折线图标、纵深导槽与切换动画、相机与裁剪控件、画布工具条与 `rotation_dial` 旋转旋钮、`floating_layer` 画布浮窗让位规则、数值滚轮、扫描区间、路径选段底条、数据源切换器、结果工作区、`day_night_switch` 昼夜动画开关、深浅主题、弹层与提示 |
-| `bandscope/exporting/` | `publication_models` 数据契约（`axis_label` 由 `core.axis_units` 重导出）；`publication_export` 快照；`tabular_export` 零 Qt 的 `.mat`/`.npz`/`.csv`/`.txt` 原子写出与显式主坐标键；`publication_renderers` 出图；`publication_dialog` 图片导出交互；`calibrated_source` 定标后完整数据体、坐标与扫描元数据的 NPZ／MAT 导出；`blender_scene` 纯数据转换；`blender_materials` 八种薄板材质注册表与参数校验；`blender_volume` 两种数据体外观、体积系数与参数契约；`blender_texts` 十种文本样式、字体资源与统一字高契约；`blender_project` schema 13 工程契约与回读（兼容 schema 7–12）；`blender_batch` 跨源精确冻结；`blender_export`／`blender_jobs` 外部进程及导出／更新事务；`blender_script` Blender 独立场景、八材质节点、十种文本、数据体混合材质、三组灯光与检查；`blender_panel`／`blender_project_dialog` 独立导出与编辑界面 |
-| `bandscope/extensions/` | `api` 插件协议与 API 1/2/3/5/6（`PluginHostV6` 动作声明、数值任务、块读取、输出校验）；`ui` 公共界面组件；`compat` 统一版本与能力兼容判定；`plugin_manager` 安装加载与实例交接；`sandbox` 核对可信源码修订（只读检查与快照，不导入插件）；`plugin_host` 宿主接入（跨版本宿主桥接、动作分派、数值任务、块读取与同一 ID 实例替换）；`analysis_host` 分析任务协调；`derived_host` 派生结果协调；`volume_intro` 入场目标体素抽样与场景坐标换算；`projects` 插件工程存储（可编辑源码、修订快照、基线冲突与外部文件夹导入，不导入 Python）；`packaging` 共享打包／导出／安装服务（白名单、固定条目时间、重开验包、补丁版本提升）；`trial` 当前窗口内的插件试用及已安装实例临时替换与恢复；`api_reference` 随应用分发的离线插件 API 参考；`trust` 签名与来源验证；`plugin_dialog` 两页插件管理界面（已安装、官方插件，含打开制作目录／从文件夹导入与源码／存放位置关联）；`plugin_settings_dialog` 单个插件的设置对话框 |
-| `bandscope/updates/` | `update_service` 网络及安装包校验；`update_controller` 更新交互；`update_settings_dialog` 更新源与账号设置草稿；`sources` 更新源抽象；`matelab_source` MatElab 更新源 |
-| `bandscope/app_metadata.py` | 应用名称、版本、构建类型与更新元信息 |
-
-本轮保留原有实现和主要模块名。导出对话框与插件管理面板跟随各自功能模块；其余通用控件放 `ui`。主窗口仍负责跨模块集成，进一步拆分另开任务。
+## 启动与分层
 
 ```mermaid
 flowchart LR
-  Entry[start.py] --> App[app：启动与协调]
-  App --> Core[core / processing]
-  App --> UI[ui / rendering]
-  App --> Export[exporting]
-  App --> Updates[updates]
-  App --> Host[extensions：管理与宿主适配]
-  Host --> API[extensions.api / extensions.ui]
-  Plugin[plugins/插件名] --> API
+  Entry[start.py] --> Kernel[kernel：微内核与生命周期]
+  Entry -->|--agent-mcp| Bridge[builtin.agent.mcp_bridge]
+  Kernel --> Contracts[contracts：公共契约 2.0-rc1]
+  Kernel --> Builtin[builtin：15 个随附插件]
+  Kernel --> Store[(data_root/plugins)]
+  Builtin --> Contracts
+  External[plugins/<id>：外部插件] --> Contracts
+  Builtin --> Shared[core / processing / rendering / ui / exporting 共享纯库]
+  Builtin --> UI[contracts.ui：唯一允许 Qt 的契约]
 ```
 
-这是职责图，现有实现仍存在渲染引用主题、计算后端引用刷新类型等跨目录依赖。迁移不强行改变这些关系。
+- `start.py`：唯一源码启动入口。无参数转发 `bandscope.kernel.bootstrap.main`；`--agent-mcp <目标>` 在创建 QApplication 前直接转发 `bandscope.builtin.agent.mcp_bridge.main`。冻结版 `BandScope.exe` 使用同一 `start.py`。
+- `bandscope/app/startup.py`：旧启动入口的薄转发（`main` → `bandscope.kernel.bootstrap.main`，`resource_path` → `bandscope.core.resources.resource_path`），导入期不配置 Qt、不创建窗口。
+- 依赖方向：`bandscope/contracts/` 定义服务、扩展点、数据结构与错误码；`bandscope/kernel/` 不导入 `bandscope.builtin.*` 或 `plugins.*`；`core`、`processing`、`rendering`、`ui`、`exporting` 为共享纯库，不导入 `builtin/*` 或 `plugins/*` 且导入无副作用；插件之间不互相私导，插件不导入主窗口或宿主内部实现。
+
+## 公共契约 `bandscope/contracts/`
+
+`CONTRACTS_VERSION = "2.0-rc1"`；除 `ui.py` 外全部不导入 Qt / VTK，导入无副作用。
+
+| 模块 | 内容 |
+|---|---|
+| `plugin.py` | `BandScopePlugin`、`PluginContext`、`Disposable`、`PluginManifestV2`、`PluginContributions`、`SelfTestDeclaration`、`ServiceDeclaration`、`PluginOrigin`、`ServiceRole`、`StateSnapshot`、`PluginSettingsStore`、`validate_plugin_id`；常量 `MANIFEST_VERSION=2`、`API_VERSION="2.0"`、`REQUIRES_APP=">=2.0.0,<3.0.0"`、`RESERVED_ID_PREFIX="builtin."`、`PLUGIN_ID_PATTERN`。 |
+| `services.py` | 9 个核心服务 ID（`core.shell/workspace/data/compute/canvas/persistence/export/updates/agent`）、10 个扩展点 ID、事件主题、`MAX_VIEWS=6`、`SourceRecord`/`PageRecord`/`ViewRecord`/`WorkspaceReceipt` 及 `IWorkspaceService`、`IDataService`、`IComputeService`、`ICanvasService`、`IPersistenceService`、`IExportService`、`IAgentService`、`IUpdateService` Protocol。 |
+| `data.py` | 只读数据快照 `DataSnapshot`、`AxisSpec`、`ScanAxisSpec`、`DataScope`、`DataKind`、`Curve`、`Map2D`、`Volume3D`、`Volume4D`、`NumericVolumeResult`、`SourceReceipt`、`SourceTransformProvider`、`BlockSource`。 |
+| `compute.py` | `TaskState`、`TaskHandle`、`CancelToken`、`ProgressCallback`、`ResourceBudget`、`NumericBlock` 与资源上限常量。 |
+| `canvas.py` | `PointerEvent2D/3D`、`RaySegment3D`、`RayProfile3D`、`EventAction`、`OverlaySpec` 各族原语、`OverlayLayerHandle`、`CanvasTool`、`CanvasToolProvider`、`PageTypeProvider`、`PageViewController`、`VolumeDisplayHook`、`OffscreenCanvas2DTestSurface` / `OffscreenCanvas3DTestSurface` 与 `CanvasTestSurfaceProvider`。 |
+| `persistence.py` | 配方 Schema 8（`RECIPE_SCHEMA_VERSION=8`，保留 1–7 迁移链）、`PageStateEnvelope`、`RecipeSchema8`、`MissingPluginPlaceholder`、`PersistenceReceipt`、`ExporterProvider`、`ExportPayload`、`ExportReceipt`。 |
+| `agent.py` | `AuthorizationClass`、`AuthorizationLevel`、`AuthorizationDecision`、`AUTHORIZATION_MATRIX`、`authorization_decision`、`AgentToolContribution`、`SelfTestReport`、`TestHarnessDriver`。 |
+| `ui.py` | 唯一允许导入 PyQt5 的契约：`SLOT_IDS`、`ANCHOR_IDS`、`ANCHOR_POSITIONS`、`REGION_IDS`、`AnchorSpec`、`WorkspaceContext`、`VisibilityPredicate`、`SlotContribution`、`SettingsPageSpec`、`RegionContribution`、`CommandReceipt`、`IShellService`。 |
+| `errors.py` | `ErrorCode` 稳定错误码枚举、`BandScopeError`、`ContractError`、`LegacyPluginRejected`、`StalePluginInstanceError` 等异常类型。 |
+
+## 微内核 `bandscope/kernel/`
+
+零业务逻辑，只依赖标准库、`bandscope.contracts` 与内核模块；不导入 `builtin/*` 或 `plugins/*`。
+
+| 模块 | 职责 |
+|---|---|
+| `bootstrap.py` | Qt 高 DPI 与插件路径配置、`KernelRuntime.boot()` 引导、`--smoke` 摘要、安全恢复窗口、`register_agent_mcp_handler` 与 `--agent-mcp` 分流、外壳主窗口展示。 |
+| `lifecycle.py` | `KernelRuntime`、`PluginInstance`、插件状态机、DAG 激活与逆序卸载、原子激活回滚、封口上下文与服务代理、热重载状态迁移、插件设置存储（`data_root/settings/<id>.json`）、插件数据目录（`data_root/plugin-data/<id>/`）、核心提供者健康回退。 |
+| `registry.py` | `ServiceRegistry`、`ExtensionPointRegistry`、`EventBus`、`ServiceProxy`（`instance_token` 校验与过期拒绝）、`make_disposable`。 |
+| `discovery.py` | 读取 `builtin/product_manifest.json`（`load_product_manifest`）并发现随附插件与外部插件目录（`discover_bundled`、`discover_external_root`、`discover_all`），只做静态清单扫描。 |
+| `manifest.py` | `PluginManifestV2` 读取与静态校验（`validate_manifest_payload`、`load_manifest_file`、`load_manifest_dir`、`require_manifest_payload`、`split_entry_point`），不导入插件源码。 |
+| `compat.py` | 版本与兼容判定（`check_legacy`、`evaluate_compatibility`、`parse_requires_app`、`is_supported_api_version`）；`KERNEL_APP_VERSION="2.0.0"`、`SUPPORTED_API_VERSIONS=("2.0",)`；旧 API 1–7 与 `requires_app` 不满足 2.0.0 统一返回 `legacy_api_unsupported`。 |
+| `packaging.py` | 2.0 确定性 `.bsplugin` 打包（`build_package`）、重开验包（`verify_archive`、`inspect_package`）、安全读取/解压（`read_archive_files`、`extract_archive`）、白名单与禁止依赖校验。 |
+| `trust.py` | Ed25519 签名与来源分级：`TRUSTED_PLUGIN_KEYS`、`signature_payload`、`verify_signature`、`verify_file`、`build_signature`、`write_signature_sidecar`、`inspect_package_source`、`describe_source`。 |
+| `plugin_store.py` | 安装根 `data_root/plugins` 的唯一读写入口：`PluginStore`、`registry.json`（schema `version: 1`，根锁 `lock` + 原子替换）、不可变内容目录 `installed/<id>/<version>/<digest>/`、`staging/`、内容摘要计算、损坏登记表保留诊断。 |
+| `plugin_manager.py` | `PluginManager` 安装事务（验签 → 重开验包 → 依赖检查 → 原子解包 → 登记与激活）、升级与回滚、`set_enabled`、`uninstall`、工程导入、安装位置；`KernelPluginAdminService`（`kernel.plugin_admin` 服务，默认只允许 `builtin.shell` 调用）。 |
+| `projects.py` | 可编辑插件工程 `ProjectStore`、`check_project_directory` 静态检查、修订快照 `.revisions`（最多 50 份）、`.index.json`、基线摘要与文件夹导入、目录上限 512 文件 / 64 MiB；`default_project_root()` 读取 `BANDSCOPE_PROJECT_ROOT` 或返回 `%LOCALAPPDATA%\BandScope\plugin-projects`。 |
+| `trial.py` | `TrialManager` 窗口内试用：隔离工作副本（`data_root/trials`）、同 ID 实例替换、上一份成功副本回滚；不写正式登记表。 |
+| `selftest_runner.py` + `_selftest_child.py` | 插件工程静态检查 + 数值自测 + 离屏 GUI/交互自测统一调度：临时工程副本、`QT_QPA_PLATFORM=offscreen`、Windows Job Object 限额、结构化 `SelfTestReport` 与内容摘要绑定（`content_bound_passed`）。 |
+| `policy.py` | `AuthorizationPolicy`：唯一三档授权裁决实现，查 `AUTHORIZATION_MATRIX` 并叠加强制 UI 确认、强制用户选择与离屏自测证据要求。 |
+| `provider_policy.py` | `CoreProviderPolicy`、`ProviderConfigStore`（`data_root/kernel/config.json`）：核心服务默认提供者、显式切换校验、隔离联动与回退。 |
+| `recovery.py` | `RecoveryManager`：启动哨兵 `boot_sentinel.json`、隔离表 `quarantine.json`、异常摘要与恢复通知，防止故障提供者造成二次启动死循环。 |
+| `caller.py` | `caller_scope` / `current_caller_plugin_id`：服务代理与授权判定使用的调用方身份上下文。 |
+
+## 随附插件 `bandscope/builtin/`
+
+清单 `product_manifest.json`（`manifest_version: 2`、`contracts_version: "2.0-rc1"`、`target_app_version: "2.0.0"`、`core_services` 默认提供者与 15 个 `bundled_plugins`）声明下列插件；每个插件目录含 `plugin.json`、`entry.py` 与实现模块：
+
+| 插件 ID | 目录 | 职责 |
+|---|---|---|
+| `builtin.shell` | `shell/` | 主窗口外壳、槽位宿主、设置窗口（`settings_dialog`）、插件管理页（`plugin_manager`）、恢复提示条、Toast 与主题。 |
+| `builtin.workspace` | `workspace/` | 多数据源工作区、两级空白视图、页面树、视图网格、数据源切换与 `core.workspace` 服务。 |
+| `builtin.data` | `data/` | 数据源加载、轴分配、体数据模型与 `core.data` / `core.compute` 服务及后台计算调度。 |
+| `builtin.canvas` | `canvas/` | 2D/3D 渲染面、原图交互路由、叠加层引擎、体数据事件（`volume_events`）、切片定位与 `core.canvas` 服务、离屏测试面（`test_surfaces`）。 |
+| `builtin.updates` | `updates/` | `core.updates` 服务、更新源（GitHub / MatElab）、官方插件目录（`catalog`）、更新侧验签（`trust`）与更新设置页。 |
+| `builtin.display_controls` | `display_controls/` | 外观控制卡片：相机、显示对象、色阶、不透明度曲线、色带、区间条、时间条与旋转旋钮。 |
+| `builtin.denoise` | `denoise/` | 去噪配置/管线与控件、源级共享变换。 |
+| `builtin.crop_selection` | `crop_selection/` | 裁剪与框选工具、选区模型/几何与控件。 |
+| `builtin.local_enhancement` | `local_enhancement/` | 局部增强状态、控制器与控件。 |
+| `builtin.slicing` | `slicing/` | 轴切片、路径切片页面/工具/控件与渲染支持。 |
+| `builtin.spectral_analysis` | `spectral_analysis/` | 能谱分析页型、提供者、上下文与导出。 |
+| `builtin.calibration` | `calibration/` | 动量与能量定标对话框、快照、运行时与注册表。 |
+| `builtin.persistence` | `persistence/` | `core.persistence` 服务、Schema 8 配方读写与缺失插件占位页型。 |
+| `builtin.export` | `export/` | `core.export` 服务与导出器（表格、出版图、定标数据体、Blender 工程）、导出界面。 |
+| `builtin.agent` | `agent/` | Agent 2.0：`core.agent` 服务、对话窗口（`dialog`）、控制器、工具目录（`tools`）、授权（`auth`）、会话（`sessions`）、Skill（`skills`）、制作工程（`projects`）、自测、一次性计算隔离（`sandbox` / `one_shot`）、本地 MCP（`mcp` / `mcp_bridge`）、灯珠与导出。 |
+
+## 外部插件 `plugins/`
+
+4 个官方外部插件，均使用 `manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.0.0,<3.0.0"`，可单独打包 `.bsplugin`：
+
+- `flat_band_opacity/`：显示用能量轴不透明度倍率与右侧卡片。
+- `integral_demo/`：二维快照后台积分并登记一维曲线结果页。
+- `edc_waterfall/`：上下文菜单动作、自定义派生页型 `edc_waterfall:waterfall`、设置页与导出。
+- `voxel_swarm_intro/`：订阅体数据事件并在画布叠加层播放粒子入场/过渡/迁移。
+
+## 共享纯库
+
+| 位置 | 职责与主要模块 |
+|---|---|
+| `bandscope/core/` | 数据模型与纯计算：`analyzer_core`、`source_session`、`axis_assignment`、`axis_mapping`、`axis_units`、`axis_interval`、`interval_binding`、`result_1d`、`data_trans`、`data_scope`、`crop_model`、`page_selections`、`path_slice`、`rotation_geometry`、`display_style`、`display_target`、`opacity_curve`、`local_enhancement`、`drawing_ratio`、`camera_pose`、`view_recipe`、`blender_recipe`、`slice_locator_scene`、`resources`（`resource_path`）。 |
+| `bandscope/processing/` | 数值处理：`compute_backends`、`denoise_config`、`denoise_engines`、`display_transfer`、`gpu_display`、`local_enhancement`、`edc`、`edc_operation`、`momentum_calibration`、`energy_calibration`、`path_slice`、`scientific_analysis`、`volume_intro`。 |
+| `bandscope/rendering/` | 渲染与刷新：`render_core`、`refresh_pipeline`、`path_slice`、`volume_intro`、`slice_locator`、`local_enhancement`、`color_mapping`。 |
+| `bandscope/ui/` | 共享控件与纯库：`theme`、`numeric_wheel`、`dual_range_slider`、`opacity_curve_editor`、`frame_overlay`、`surface_style`、`control_layout_utils`、`control_page_base`、`mpl_canvas`、`floating_layer`、`file_dialogs`、`fluent_icon`、`relief_painting`、`groove_painting`、`day_night_switch`、`toast`。 |
+| `bandscope/exporting/` | 导出纯库：`publication_models`、`publication_renderers`、`publication_export`、`tabular_export`、`recipe_export`、`calibrated_source`、`curve_renderer`、`curve_presentation`、`orientation_preview`、`illustrator_export`、`plugin_result_figures`、`blender_scene`、`blender_materials`、`blender_volume`、`blender_texts`、`blender_project`、`blender_script`。 |
+| `bandscope/app/` | 仅 `__init__.py` 与薄转发 `startup.py`。 |
+| `bandscope/app_metadata.py` | 应用名称、版本（`APP_VERSION="2.0.0"`）、发布仓库、MatElab 元信息、构建类型与安装包命名。 |
+
+## 工具、测试、打包与文档目录
+
+| 位置 | 职责 |
+|---|---|
+| `scripts/release/` | 2.0 发布与插件工具链：`build_plugin.py`、`build_plugin_catalog.py`、`sign_plugin.py`、`generate_plugin_key.py`、`plugin_signing.py`、`publish_matelab.py`、`publish_matelab_driver.py`、`check_release_version.py`、`sign_windows.ps1`。 |
+| `scripts/validation/` | 验证脚本目录。当前 2.0 仍在使用的入口是 `v2_numeric_baseline.py`（科学分析合成数值基线）与 `verify_matelab_release.py`（MatElab 发布只读核对）；其余多数脚本依赖已删除的 1.x 模块，属于 1.x 历史遗留、已失效，去留待维护者确认，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)。 |
+| `scripts/diagnostics/` | 排查工具目录；`agent_session_report.py` 等不依赖已删除模块的工具保留，其余 1.x 遗留脚本同上（未删除、已失效）。 |
+| `tests/` | 自动化测试统一放此处并按目录分段：`architecture/`（架构不变量守护）、`kernel/`、`builtin/`、`core/`、`processing/`、`rendering/`、`exporting/`、`ui/`、`integration/`、`plugins/`、`release/`、`support/`（合成数据与隔离辅助）。 |
+| `packaging/` | `pyinstaller/ARPES_3dMAP.spec`、`ARPES_3dMAP_gpu.spec`（收集 `bandscope.builtin` / `bandscope.contracts` / `bandscope.kernel` 子模块与随附插件数据，排除外部 `plugins/` 源码）；`windows/BandScope.iss`（默认版本 2.0.0）。 |
+| `assets/` | 应用静态资源（图标、界面图片等）。 |
+| `docs/` | `architecture/` 架构与地图、`development/` 开发/测试/发布/插件/Agent 说明、`plans/` 当前计划、`handoffs/` 未完成交接、`archive/` 历史归档。 |
+
+## 本机数据目录（默认 `%LOCALAPPDATA%\BandScope`）
+
+- `kernel/`：`boot_sentinel.json`、`quarantine.json`、核心提供者覆盖 `config.json`。
+- `plugins/`：安装根；`registry.json`、`installed/<plugin_id>/<version>/<digest>/`、`staging/`、`lock`，以及官方目录缓存 `plugins-index.json`、`.sig`、`.meta`（`catalog_cache_dir()`）。
+- `settings/<plugin_id>.json`：插件设置；`plugin-data/<plugin_id>/`：插件 `data_dir`（`builtin.agent` 的会话在其中的 `sessions/` 下）。
+- `trials/`：窗口内试用副本；`projects/`：内核插件管理的制作工程根（`PluginStore` 的默认工程根由 `default_project_root()` 给出，可用 `BANDSCOPE_PROJECT_ROOT` 覆盖）。
+- `updates/`：更新安装包缓存（`bandscope.builtin.updates.update_service.update_cache_dir`）。
+- Agent 用户 Skill 在 `%LOCALAPPDATA%\BandScope\agent\skills\<id>\SKILL.md`（`BANDSCOPE_AGENT_HOME` 可覆盖隔离）。
+- 实验数据、输出与日志放工作区 `.local/data/`、`.local/outputs/`、`.local/logs/`，不提交。
 
 ## 新内容放置规则
 
 | 内容 | 放置位置 |
 |---|---|
-| 可选功能插件 | `plugins/<id>/`，保持一个插件一个目录 |
-| 模块自动化测试 | `tests/<对应模块>/` |
-| 主窗口及跨模块测试 | `tests/integration/` |
-| 插件业务测试 | `tests/plugins/<id>/` |
-| 测试数据构造器、替身 | `tests/support/` |
+| 随附功能插件 | `bandscope/builtin/<id>/`，并在 `bandscope/builtin/product_manifest.json` 登记 |
+| 独立外部插件 | `plugins/<id>/`，保持一个插件一个目录 |
+| 公共契约变更 | `bandscope/contracts/`（需经集成任务冻结发版） |
+| 共享纯库 | `bandscope/{core,processing,rendering,ui,exporting}/`（不导入 `builtin/*` 或 `plugins/*`） |
+| 模块自动化测试 | `tests/<对应目录>/`；插件业务测试 `tests/plugins/<id>/` |
+| 合成数据构造器与隔离辅助 | `tests/support/` |
 | 发版、签名、插件构建脚本 | `scripts/release/` |
-| 真实窗口与视觉验收脚本 | `scripts/validation/`；Kx/Ky 与能量定标分别使用 `verify_momentum_calibration.py`、`verify_energy_calibration.py` |
-| 临时问题的可复用诊断工具 | `scripts/diagnostics/` |
+| 发布核对与数值基线脚本 | `scripts/validation/`（新增脚本须使用 2.0 模块） |
+| 临时问题诊断工具 | `scripts/diagnostics/` |
 | PyInstaller / Windows 安装器 | `packaging/pyinstaller/` / `packaging/windows/` |
 | 应用静态资源 | `assets/` |
-| 正在实施的设计 | `docs/plans/` |
-| 未完成工作的交接 | `docs/handoffs/` |
-| 已结束的设计与历史记录 | `docs/archive/<主题>/`，附件一起归档 |
-| 本机实验数据、输出、日志 | `.local/data/`、`.local/outputs/`、`.local/logs/` |
-| 本机维护说明 | `.local/maintainer/`，不提交 |
+| 正在实施的设计、交接与归档 | `docs/plans/`、`docs/handoffs/`、`docs/archive/<主题>/` |
 
-根目录 `plugin_api.py`、`theme.py`、`ui_controls.py` 是兼容导入，和新路径指向同一个模块对象，不保留第二份实现。新代码不再使用这些旧路径。
+根目录只保留启动入口 `start.py`；旧根目录兼容导入模块已删除，新代码与文档一律使用 `bandscope.*` 路径。
 
 ## 并行工作的接入边界
 
-功能任务可以独立修改其业务模块、测试和说明；主窗口、公开插件 API、依赖、打包配置与 CI 属于共享文件，由集成任务统筹。插件无需通过修改主窗口来注册具体业务功能；已有 API 不足时，先约定宿主能力，再分头实现。
+功能任务可以独立修改所属插件、模块、测试和说明；`bandscope/contracts/`、`bandscope/kernel/`、主窗口外壳、依赖、打包配置与 CI 属于共享接入点，由集成任务统筹。插件通过 `PluginContext` 获取服务与贡献扩展点，不通过修改主窗口注册业务功能；现有契约不足时先约定宿主能力与契约变更，再分头实现。

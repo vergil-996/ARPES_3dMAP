@@ -30,15 +30,17 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bandscope.app_metadata import APP_VERSION, GITHUB_REPOSITORY_SLUG  # noqa: E402
-from bandscope.extensions.catalog import (  # noqa: E402
+from bandscope.builtin.updates.catalog import (  # noqa: E402
     CATALOG_SCHEMA,
     MAX_PLUGIN_PACKAGE_BYTES,
     CatalogError,
+    normalize_api_version,
     parse_catalog,
 )
-from bandscope.extensions.compat import SUPPORTED_API_VERSIONS  # noqa: E402
-from bandscope.extensions.plugin_manager import inspect_archive  # noqa: E402
-from bandscope.extensions.trust import (  # noqa: E402
+from bandscope.kernel import compat as kernel_compat  # noqa: E402
+from bandscope.kernel.compat import SUPPORTED_API_VERSIONS  # noqa: E402
+from bandscope.kernel.packaging import inspect_package  # noqa: E402
+from bandscope.kernel.trust import (  # noqa: E402
     PURPOSE_CATALOG,
     PURPOSE_PLUGIN,
     TRUSTED_PLUGIN_KEYS,
@@ -81,7 +83,7 @@ def entry_from_package(package: Path, tag: str, *, require_signature: bool) -> d
         raise CatalogBuildError(f"{package.name} 没有签名文件，无法作为官方包发布。")
 
     try:
-        manifest, _prefix = inspect_archive(package)
+        manifest = inspect_package(package, app_version=kernel_compat.KERNEL_APP_VERSION)
     except Exception as exc:  # 清单/包结构问题统一转成构建错误
         raise CatalogBuildError(f"{package.name} 无法解析：{exc}") from exc
     if manifest.plugin_id not in package.name:
@@ -90,12 +92,11 @@ def entry_from_package(package: Path, tag: str, *, require_signature: bool) -> d
         )
 
     return {
-        "id": manifest.plugin_id,
+        "id": manifest.id,
         "name": manifest.name,
         "version": manifest.version,
         "requires_app": manifest.requires_app,
-        "api_version": int(manifest.api_version),
-        "capabilities": list(manifest.capabilities),
+        "api_version": normalize_api_version(manifest.api_version),
         "notes": manifest.description,
         "package": {
             "name": package.name,
@@ -179,7 +180,7 @@ def build(
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "host": {
             "app_version": str(host_version),
-            "api_versions": sorted(int(item) for item in SUPPORTED_API_VERSIONS),
+            "api_versions": [normalize_api_version(item) for item in SUPPORTED_API_VERSIONS],
         },
         "plugins": entries,
     }

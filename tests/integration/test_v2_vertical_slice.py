@@ -343,7 +343,10 @@ class Wave1VerticalSliceTests(_SliceCase):
         with self.as_shell(runtime):
             install_receipt = shell.plugin_admin().install_package(str(self.tmp_root / "x.bsplugin"))
         self.assertFalse(install_receipt.ok)
-        self.assertEqual(install_receipt.code, "plugin_not_loaded")
+        # R16 起内核插件管理接口已真实提供：外壳不再回落到「接口未提供」的占位后端，
+        # 请求交给内核后先校验插件包路径，因此不存在的包返回 input_unavailable
+        # （占位后端的 plugin_not_loaded 仍由 tests/builtin/test_shell_settings.py 固定）。
+        self.assertEqual(install_receipt.code, "input_unavailable")
 
         provider_page = shell.create_provider_settings_page()
         try:

@@ -20,7 +20,9 @@
   ``create_view_controller`` / ``serialize_page`` 中通过 ``page.provenance["params"]`` 读取；
 - 删除保护依次检查：``PageRecord.provenance["root_page"] is True``（每个数据源首个无父页的
   需要数据源页面自动成为根页，复制页不继承该标记）、数据源根页登记表，以及提供者可选的
-  ``is_protected`` 属性（布尔值或 ``callable(page) -> bool``）。
+  ``is_protected`` 属性（布尔值或 ``callable(page) -> bool``）；
+- 页面图标由提供者可选的 ``icon_name`` 属性（SiUI 图标名）声明，经页面树与视图网格条目传递，
+  未声明时由控件退回默认页面图标。
 
 除冻结协议外，随附实现额外提供 ``register_source`` / ``rename_source`` / ``reorder_page``，
 供数据加载、界面拖拽排序与测试使用；这些方法同样返回 ``WorkspaceReceipt``，不修改协议签名。
@@ -110,6 +112,15 @@ class _DetachedView:
     state: Any = None
 
 
+@dataclass(frozen=True)
+class PageGroup:
+    """页面分组（应用级）：分组内是带独立 ``page_id`` 的页面副本，不进入来源树。"""
+
+    group_id: str
+    title: str
+    parent_group_id: Optional[str] = None
+
+
 class WorkspaceService:
     """``IWorkspaceService`` 的随附实现（由 ``builtin.workspace`` 注册为 ``core.workspace``）。"""
 
@@ -121,6 +132,10 @@ class WorkspaceService:
         self._active_source_id: Optional[str] = None
         self._pages: Dict[str, PageRecord] = {}
         self._page_order: List[str] = []
+        self._groups: List[PageGroup] = []
+        self._page_group: Dict[str, str] = {}
+        self._auto_titles: Dict[str, str] = {}
+        self._title_overridden: set = set()
         self._views: Dict[str, _ViewState] = {}
         self._view_order: List[str] = []
         self._active_view_id: Optional[str] = None
@@ -424,6 +439,38 @@ class WorkspaceService:
                 return item
         return None
 
+    def _page_icon_name(self, page: PageRecord) -> str:
+        """页型提供者可选 ``icon_name`` 属性声明的页面图标名；未声明返回空串。"""
+        provider = self._provider_for(page.page_kind)
+        if provider is None:
+            return ""
+        return str(getattr(provider, "icon_name", "") or "").strip()
+
+    def _page_renameable(self, page: PageRecord) -> bool:
+        """页型提供者可选 ``renameable`` 属性声明页面能否在树内改名；默认允许。"""
+        provider = self._provider_for(page.page_kind)
+        if provider is None:
+            return True
+        return bool(getattr(provider, "renameable", True))
+
+    def page_auto_title(self, page_id: str) -> Optional[str]:
+        """该页登记的自动名（底层默认名）；来源不明的页面返回 None（回退当前标题）。"""
+        return self._auto_titles.get(str(page_id))
+
+    def page_title_overridden(self, page_id: str) -> bool:
+        """服务侧记录的“用户是否改过名”。"""
+        return str(page_id) in self._title_overridden
+
+    def _register_auto_title(self, page_id: str, auto_title: str) -> None:
+        pid = str(page_id)
+        self._auto_titles[pid] = str(auto_title)
+        self._title_overridden.discard(pid)
+
+    def _forget_page_title_state(self, page_id: str) -> None:
+        pid = str(page_id)
+        self._auto_titles.pop(pid, None)
+        self._title_overridden.discard(pid)
+
     def _contribution_owner(self, provider: Any) -> str:
         service = None
         try:
@@ -657,6 +704,8 @@ class WorkspaceService:
                 view.is_zoomed = False
         for page_id in page_ids:
             removed = self._pages.pop(page_id, None)
+            self._page_group.pop(page_id, None)
+            self._forget_page_title_state(page_id)
             if page_id in self._page_order:
                 self._page_order.remove(page_id)
             if removed is None:
@@ -973,6 +1022,7 @@ class WorkspaceService:
         )
         self._pages[new_page_id] = page
         self._page_order.append(new_page_id)
+        self._register_auto_title(new_page_id, final_title)
         if is_root and source_state is not None:
             source_state.root_page_id = new_page_id
         self._publish(
@@ -1162,6 +1212,7 @@ class WorkspaceService:
         )
         self._pages[new_page_id] = page
         self._page_order.append(new_page_id)
+        self._register_auto_title(new_page_id, final_title)
         self._publish(
             EVENT_WORKSPACE_PAGE_CREATED,
             {
@@ -1256,6 +1307,7 @@ class WorkspaceService:
             created_at=page.created_at,
         )
         self._pages[pid] = updated
+        self._title_overridden.add(pid)
         self._publish(
             EVENT_WORKSPACE_PAGE_UPDATED,
             {
@@ -1268,6 +1320,49 @@ class WorkspaceService:
         )
         self._sync_widgets()
         return self._ok("页面已重命名。", source_id=updated.source_id, page_id=pid)
+
+    def restore_page_auto_title(self, page_id: str) -> WorkspaceReceipt:
+        """恢复自动名称：用该页自动名重新去重后写回，并清掉改名牌。
+
+        来源不明（无自动名记录、如旧配方载入）的页面回退为当前标题，
+        与 1.x ``auto_title is None`` 的回退一致；未改名页重复恢复保持幂等。
+        """
+        if self._disposed:
+            return self._stale()
+        pid = str(page_id)
+        page = self._pages.get(pid)
+        if page is None:
+            return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
+        base = self._auto_titles.get(pid)
+        if base is None:
+            base = page.title
+        final_title = self._unique_title(base, exclude_page_id=pid)
+        updated = PageRecord(
+            page_id=page.page_id,
+            source_id=page.source_id,
+            parent_page_id=page.parent_page_id,
+            page_kind=page.page_kind,
+            owner_plugin_id=page.owner_plugin_id,
+            title=final_title,
+            is_custom_title=False,
+            state_version=page.state_version,
+            provenance=page.provenance,
+            created_at=page.created_at,
+        )
+        self._pages[pid] = updated
+        self._title_overridden.discard(pid)
+        self._publish(
+            EVENT_WORKSPACE_PAGE_UPDATED,
+            {
+                "page_id": pid,
+                "source_id": updated.source_id,
+                "title": updated.title,
+                "reason": "restore_auto_title",
+                "page": updated,
+            },
+        )
+        self._sync_widgets()
+        return self._ok("页面名称已恢复为自动名称。", source_id=updated.source_id, page_id=pid)
 
     def update_page_params(
         self,
@@ -1376,6 +1471,134 @@ class WorkspaceService:
         self._sync_widgets()
         return self._ok("页面排序已更新。", page_id=dragged_id, source_id=dragged.source_id)
 
+    # ================================================================== 页面分组（随附实现扩展）
+    def groups(self) -> Tuple[PageGroup, ...]:
+        return tuple(self._groups)
+
+    def group_by_id(self, group_id: Any) -> Optional[PageGroup]:
+        gid = str(group_id)
+        for group in self._groups:
+            if group.group_id == gid:
+                return group
+        return None
+
+    def create_group(self, title: str = "新建分组", parent_group_id: Optional[str] = None) -> PageGroup:
+        if parent_group_id is not None and self.group_by_id(parent_group_id) is None:
+            raise ValueError("父分组不存在")
+        name = _unique_among([group.title for group in self._groups], str(title or "").strip() or "新建分组", "新建分组")
+        group = PageGroup(
+            uuid.uuid4().hex,
+            name,
+            str(parent_group_id) if parent_group_id is not None else None,
+        )
+        self._groups.append(group)
+        self._sync_widgets()
+        return group
+
+    def rename_group(self, group_id: Any, title: str) -> Optional[str]:
+        group = self.group_by_id(group_id)
+        if group is None:
+            return None
+        name = str(title or "").strip()
+        if not name:
+            return group.title
+        name = _unique_among(
+            [item.title for item in self._groups if item.group_id != group.group_id],
+            name,
+            "新建分组",
+        )
+        index = self._groups.index(group)
+        self._groups[index] = PageGroup(group.group_id, name, group.parent_group_id)
+        self._sync_widgets()
+        return name
+
+    def delete_group(self, group_id: Any) -> bool:
+        group = self.group_by_id(group_id)
+        if group is None:
+            return False
+        branch = set()
+        pending = [group.group_id]
+        while pending:
+            current = pending.pop()
+            if current in branch:
+                continue
+            branch.add(current)
+            pending.extend(item.group_id for item in self._groups if item.parent_group_id == current)
+        page_ids = [pid for pid, gid in self._page_group.items() if gid in branch]
+        for page_id in list(page_ids):
+            self.delete_page(page_id)
+        self._groups = [item for item in self._groups if item.group_id not in branch]
+        self._sync_widgets()
+        return True
+
+    def copy_page_to_group(self, page_id: str, group_id: str) -> Optional[PageRecord]:
+        source = self._pages.get(str(page_id))
+        target = self.group_by_id(group_id)
+        if source is None or target is None:
+            return None
+        provider = self._provider_for(source.page_kind)
+        if provider is None:
+            return None
+        original_params = source.provenance.get("params")
+        if not isinstance(original_params, Mapping):
+            original_params = {}
+        try:
+            serialize = getattr(provider, "serialize_page", None)
+            deserialize = getattr(provider, "deserialize_page", None)
+            if callable(serialize):
+                payload = serialize(source)
+                if payload is None:
+                    payload = {}
+            else:
+                payload = copy.deepcopy(dict(original_params))
+            if callable(deserialize):
+                cloned = deserialize(payload, int(source.state_version or 1))
+            else:
+                cloned = copy.deepcopy(dict(original_params))
+            if not isinstance(cloned, Mapping):
+                cloned = copy.deepcopy(dict(original_params))
+            cloned_params = copy.deepcopy(dict(cloned))
+        except Exception as exc:
+            self._log_warning(f"复制页面状态到分组失败：{exc}")
+            return None
+        new_page_id = self._new_id(self._pages)
+        title = self._unique_title(f"{source.title} 副本")
+        provenance: Dict[str, Any] = copy.deepcopy(dict(source.provenance))
+        provenance.pop("root_page", None)
+        provenance["params"] = cloned_params
+        provenance["duplicated_from"] = source.page_id
+        page = PageRecord(
+            page_id=new_page_id,
+            source_id=source.source_id,
+            parent_page_id=source.parent_page_id,
+            page_kind=source.page_kind,
+            owner_plugin_id=source.owner_plugin_id,
+            title=title,
+            is_custom_title=False,
+            state_version=1,
+            provenance=provenance,
+            created_at=time.time(),
+        )
+        self._pages[new_page_id] = page
+        self._page_order.append(new_page_id)
+        self._page_group[new_page_id] = target.group_id
+        self._register_auto_title(new_page_id, title)
+        self._publish(
+            EVENT_WORKSPACE_PAGE_CREATED,
+            {
+                "page_id": new_page_id,
+                "source_id": page.source_id,
+                "page_kind": page.page_kind,
+                "parent_page_id": page.parent_page_id,
+                "owner_plugin_id": page.owner_plugin_id,
+                "title": page.title,
+                "duplicated_from": source.page_id,
+                "group_id": target.group_id,
+            },
+        )
+        self.activate_page(new_page_id)
+        return page
+
     def delete_page(self, page_id: str) -> WorkspaceReceipt:
         if self._disposed:
             return self._stale()
@@ -1453,6 +1676,8 @@ class WorkspaceService:
         # 摘除页面记录与顺序
         for target_id in removal_order:
             removed = self._pages.pop(target_id, None)
+            self._page_group.pop(target_id, None)
+            self._forget_page_title_state(target_id)
             if target_id in self._page_order:
                 self._page_order.remove(target_id)
             if removed is None:
@@ -2041,6 +2266,12 @@ class WorkspaceService:
         panel.page_tree.delete_requested.connect(self._on_ui_delete_requested)
         panel.page_tree.pages_delete_requested.connect(self._on_ui_pages_delete_requested)
         panel.page_tree.reorder_requested.connect(self._on_ui_reorder_requested)
+        panel.page_tree.restore_name_requested.connect(self._on_ui_restore_name_requested)
+        panel.page_tree.group_create_requested.connect(self._on_ui_group_create_requested)
+        panel.page_tree.subgroup_create_requested.connect(self._on_ui_subgroup_create_requested)
+        panel.page_tree.group_rename_requested.connect(self._on_ui_group_rename_requested)
+        panel.page_tree.group_delete_requested.connect(self._on_ui_group_delete_requested)
+        panel.page_tree.group_copy_page_requested.connect(self._on_ui_group_copy_page_requested)
         if old is not None and old is not panel:
             self._dispose_widget(old)
         self._sync_widgets()
@@ -2112,6 +2343,14 @@ class WorkspaceService:
             self._show_toast("warning", receipt.message)
         self._sync_widgets()
 
+    def _on_ui_restore_name_requested(self, page_id: str) -> None:
+        if self._disposed:
+            return
+        receipt = self.restore_page_auto_title(str(page_id))
+        if not receipt.ok:
+            self._show_toast("warning", receipt.message)
+        self._sync_widgets()
+
     def _on_ui_delete_requested(self, page_id: str) -> None:
         if self._disposed:
             return
@@ -2135,6 +2374,62 @@ class WorkspaceService:
         receipt = self.reorder_page(str(dragged), str(reference), before=bool(before))
         if not receipt.ok:
             self._show_toast("warning", receipt.message)
+        self._sync_widgets()
+
+    def _prompt_group_title(self, caption: str, default: str) -> Optional[str]:
+        try:
+            from PyQt5.QtWidgets import QInputDialog
+
+            text, accepted = QInputDialog.getText(self._left_panel, caption, "分组名称：", text=default)
+        except Exception as exc:
+            self._log_warning(f"打开分组命名对话框失败：{exc}")
+            return None
+        return str(text) if accepted else None
+
+    def _on_ui_group_create_requested(self) -> None:
+        if self._disposed:
+            return
+        title = self._prompt_group_title("新建分组", "新建分组")
+        if title is not None:
+            try:
+                self.create_group(title)
+            except Exception as exc:
+                self._show_toast("warning", str(exc))
+        self._sync_widgets()
+
+    def _on_ui_subgroup_create_requested(self, group_id: str) -> None:
+        if self._disposed:
+            return
+        title = self._prompt_group_title("新建子分组", "新建分组")
+        if title is not None:
+            try:
+                self.create_group(title, str(group_id))
+            except Exception as exc:
+                self._show_toast("warning", str(exc))
+        self._sync_widgets()
+
+    def _on_ui_group_rename_requested(self, group_id: str) -> None:
+        if self._disposed:
+            return
+        group = self.group_by_id(group_id)
+        if group is None:
+            return
+        title = self._prompt_group_title("重命名分组", group.title)
+        if title is not None:
+            self.rename_group(group_id, title)
+        self._sync_widgets()
+
+    def _on_ui_group_delete_requested(self, group_id: str) -> None:
+        if self._disposed:
+            return
+        self.delete_group(group_id)
+        self._sync_widgets()
+
+    def _on_ui_group_copy_page_requested(self, page_id: str, group_id: str) -> None:
+        if self._disposed:
+            return
+        if self.copy_page_to_group(str(page_id), str(group_id)) is None:
+            self._show_toast("warning", "复制页面到分组失败。")
         self._sync_widgets()
 
     def _on_ui_page_drop(self, page_id: str, target_view_id: str) -> None:
@@ -2226,7 +2521,7 @@ class WorkspaceService:
         if panel is None:
             return
         try:
-            from bandscope.ui.page_tree import PageTreeEntry
+            from .page_tree import PageTreeEntry
 
             sources = [
                 (sid, state.display_name)
@@ -2235,21 +2530,44 @@ class WorkspaceService:
                 if state is not None
             ]
             panel.source_bar.apply_sources(sources, self._active_source_id)
+            from .page_tree import PageGroupEntry
+
             visible = self._visible_pages()
+            tree_pages = [page for page in visible if page.page_id not in self._page_group]
             entries: Dict[str, Any] = {}
-            for page in visible:
+            for page in tree_pages:
                 entries[page.page_id] = PageTreeEntry(
                     page_id=page.page_id,
                     title=page.title,
                     page_kind=page.page_kind,
                     scope_label=self._scope_label(page),
-                    renameable=True,
+                    renameable=self._page_renameable(page),
                     deletable=not self._is_protected_page(page),
                     group_id=None,
+                    icon_name=self._page_icon_name(page),
                 )
-            children = self._children_map(visible)
+            for page_id in self._page_order:
+                page = self._pages.get(page_id)
+                group_id = self._page_group.get(page_id)
+                if page is None or group_id is None:
+                    continue
+                entries[page_id] = PageTreeEntry(
+                    page_id=page_id,
+                    title=page.title,
+                    page_kind=page.page_kind,
+                    scope_label=self._scope_label(page),
+                    renameable=self._page_renameable(page),
+                    deletable=not self._is_protected_page(page),
+                    group_id=group_id,
+                    icon_name=self._page_icon_name(page),
+                )
+            children = self._children_map(tree_pages)
+            groups = [
+                PageGroupEntry(group.group_id, group.title, group.parent_group_id)
+                for group in self._groups
+            ]
             active_page_id = self._active_page_id()
-            panel.page_tree.set_pages(entries, children, active_page_id, ())
+            panel.page_tree.set_pages(entries, children, active_page_id, groups)
             panel.page_tree.set_current_page(active_page_id)
         except RuntimeError:
             self._left_panel = None
@@ -2261,7 +2579,7 @@ class WorkspaceService:
         if grid is None:
             return
         try:
-            from bandscope.ui.view_grid import ViewGridEntry
+            from .view_grid import ViewGridEntry
 
             entries = []
             for view_id in self._view_order:
@@ -2277,6 +2595,7 @@ class WorkspaceService:
                                 title=page.title,
                                 page_kind=page.page_kind,
                                 scope_label=self._scope_label(page),
+                                icon_name=self._page_icon_name(page),
                             )
                         )
                         continue
@@ -2444,3 +2763,5 @@ class WorkspaceService:
         self._active_source_id = None
         self._last_canvas = None
         self._pending_views.clear()
+        self._auto_titles.clear()
+        self._title_overridden.clear()

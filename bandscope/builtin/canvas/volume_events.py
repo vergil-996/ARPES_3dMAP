@@ -34,7 +34,7 @@ from bandscope.contracts.services import (
     EVENT_CANVAS_VOLUME_TRANSITION,
 )
 from bandscope.core.crop_model import diff_samples_masks, retained_samples_mask
-from bandscope.extensions.volume_intro import (
+from bandscope.processing.volume_intro import (
     display_positions,
     intro_world_positions,
     sample_intro_targets,

@@ -5,11 +5,14 @@ from __future__ import annotations
 from typing import Any, Dict, Mapping, Optional
 
 from bandscope.builtin.display_controls.home_page import HomePageProvider
+from bandscope.builtin.display_controls.interval_binder import IntervalBinder
 from bandscope.builtin.display_controls.state import DisplayControlsService
 from bandscope.contracts.plugin import BandScopePlugin, PluginContext
 from bandscope.contracts.services import (
     CORE_WORKSPACE,
     EVENT_WORKSPACE_FOCUS_CHANGED,
+    EVENT_WORKSPACE_PAGE_DELETED,
+    EVENT_WORKSPACE_PAGE_UPDATED,
     EXT_PAGE_TYPES,
     EXT_UI_SLOTS,
 )
@@ -47,16 +50,42 @@ def create_opacity_card(parent, ctx):
     return OpacityCard(parent, service=_resolve_state(ctx))
 
 
+def _unregister_bar_safely(state, kind, widget):
+    try:
+        state.unregister_bar(kind, widget)
+    except Exception:
+        pass
+
+
+def _register_bar(state, kind, widget):
+    if state is None:
+        return widget
+    try:
+        state.register_bar(kind, widget)
+        widget.destroyed.connect(
+            lambda *_args, _state=state, _kind=kind, _widget=widget: _unregister_bar_safely(
+                _state, _kind, _widget
+            )
+        )
+    except Exception:
+        pass
+    return widget
+
+
 def create_axis_interval_bar(parent, ctx):
     from bandscope.builtin.display_controls.widgets import AxisIntervalBarWidget
 
-    return AxisIntervalBarWidget(parent, service=_resolve_state(ctx))
+    state = _resolve_state(ctx)
+    widget = AxisIntervalBarWidget(parent, service=state)
+    return _register_bar(state, "axis", widget)
 
 
 def create_timeline_bar(parent, ctx):
     from bandscope.builtin.display_controls.widgets import TimelineBarWidget
 
-    return TimelineBarWidget(parent, service=_resolve_state(ctx))
+    state = _resolve_state(ctx)
+    widget = TimelineBarWidget(parent, service=state)
+    return _register_bar(state, "time", widget)
 
 
 def create_rotation_dial(parent, ctx):
@@ -127,6 +156,7 @@ class DisplayControlsPlugin(BandScopePlugin):
     def __init__(self) -> None:
         self._ctx: Optional[PluginContext] = None
         self._state: Optional[DisplayControlsService] = None
+        self._binder: Optional[IntervalBinder] = None
 
     @property
     def state(self) -> Optional[DisplayControlsService]:
@@ -141,7 +171,14 @@ class DisplayControlsPlugin(BandScopePlugin):
         for contribution in build_slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
         ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, self._on_focus_changed)
+        ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, self._on_page_updated)
+        binder = IntervalBinder(ctx, state)
+        self._binder = binder
+        ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, binder._on_focus_changed)
+        ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, binder._on_page_updated)
+        ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, binder._on_page_deleted)
         self._seed_focus(ctx, state)
+        state.attach_interval_binder(binder)
 
     def _seed_focus(self, ctx: PluginContext, state: DisplayControlsService) -> None:
         workspace = None
@@ -195,10 +232,50 @@ class DisplayControlsPlugin(BandScopePlugin):
             except Exception:
                 pass
 
+    def _on_page_updated(self, payload: Optional[Mapping[str, Any]] = None) -> None:
+        state = self._state
+        if state is None:
+            return
+        try:
+            if state.in_param_write:
+                return
+        except Exception:
+            return
+        body = payload if isinstance(payload, Mapping) else {}
+        page_id = body.get("page_id")
+        if not page_id:
+            return
+        params = body.get("params")
+        if not isinstance(params, Mapping):
+            try:
+                workspace = (
+                    self._ctx.get_service(CORE_WORKSPACE, required=False)
+                    if self._ctx is not None
+                    else None
+                )
+                page = workspace.get_page(str(page_id)) if workspace is not None else None
+                provenance = getattr(page, "provenance", None)
+                params = provenance.get("params") if isinstance(provenance, Mapping) else None
+            except Exception:
+                params = None
+        if not isinstance(params, Mapping):
+            return
+        try:
+            state.refresh_page_state(str(page_id), params)
+        except Exception:
+            pass
+
     def deactivate(self) -> None:
         state = self._state
+        binder = self._binder
         self._state = None
         self._ctx = None
+        self._binder = None
+        if binder is not None:
+            try:
+                binder.dispose()
+            except Exception:
+                pass
         if state is not None:
             try:
                 state.close()

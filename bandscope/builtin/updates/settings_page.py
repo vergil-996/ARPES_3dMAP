@@ -92,6 +92,10 @@ class MatelabLoginDialog(QDialog):
             return None
         return MatelabCredentials(username=username, password=password)
 
+    def credentials(self) -> Optional[MatelabCredentials]:
+        """公开读取当前输入（用户名去空格；为空时返回 None）。"""
+        return self._current_credentials()
+
     def accept(self) -> None:
         if self._current_credentials() is None:
             self.error_label.show()
@@ -164,6 +168,7 @@ class UpdatesSettingsPage(QWidget):
         self._busy = False
         self._check_thread: Optional[_UpdateCheckThread] = None
         self.last_check_result: Optional[dict] = None
+        self._controller = getattr(service, "controller", None)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
@@ -251,6 +256,13 @@ class UpdatesSettingsPage(QWidget):
         self.source_combo.currentIndexChanged.connect(self._refresh_source)
         self._refresh_source()
         self._refresh_account()
+        controller = self._controller
+        if controller is not None:
+            controller.busy_changed.connect(self._on_controller_busy_changed)
+            controller.status_changed.connect(self._on_controller_status)
+            controller.check_completed.connect(self._on_check_completed)
+            controller.credentials_changed.connect(self._on_controller_credentials_changed)
+            controller.attach_page(self)
 
     # -- 查询 -------------------------------------------------------------
 
@@ -304,6 +316,24 @@ class UpdatesSettingsPage(QWidget):
             self._set_status(str(getattr(receipt, "message", "") or "保存更新设置失败。"))
             return
         self._mark_saved()
+        controller = self._controller
+        if controller is not None:
+            self._set_status("正在检查更新……")
+            started = bool(controller.check_for_updates(manual=True))
+            if not started and self.status_label.text() == "正在检查更新……":
+                self._set_status("已取消或暂不能检查更新。")
+            return
+        if (
+            self._service.current_source() == SOURCE_MATELAB
+            and self._service.stored_matelab_credentials() is None
+        ):
+            credentials = self._prompt_for_matelab_login()
+            if credentials is None:
+                self._set_status("未设置 MatElab 账号，已取消检查更新。")
+                self._notify("warning", self.status_label.text())
+                return
+            self._service.store_matelab_credentials(credentials)
+            self._set_saved_credentials(credentials)
         thread = _UpdateCheckThread(self._service, self)
         thread.completed.connect(self._on_check_completed)
         thread.finished.connect(self._on_check_thread_finished)
@@ -311,6 +341,15 @@ class UpdatesSettingsPage(QWidget):
         self._set_busy(True)
         self._set_status("正在检查更新……")
         thread.start()
+
+    def _prompt_for_matelab_login(self) -> Optional[MatelabCredentials]:
+        dialog = MatelabLoginDialog(self, username=self._username)
+        try:
+            if dialog.exec_() != QDialog.Accepted:
+                return None
+            return dialog.credentials()
+        finally:
+            dialog.deleteLater()
 
     def _cancel(self) -> None:
         self._restore_saved()
@@ -400,6 +439,25 @@ class UpdatesSettingsPage(QWidget):
         self._credentials = None
         self._username = ""
         self._refresh_account()
+
+    def _on_controller_busy_changed(self, busy: bool) -> None:
+        self._set_busy(bool(busy))
+
+    def _on_controller_status(self, level: str, text: str) -> None:
+        message = str(text or "")
+        changed = self.status_label.text() != message
+        self._set_status(message)
+        if level and changed:
+            self._notify(str(level), message)
+
+    def _on_controller_credentials_changed(self) -> None:
+        credentials = self._service.stored_matelab_credentials()
+        self._set_saved_credentials(credentials)
+        if credentials is None:
+            username = self._service.stored_matelab_username()
+            self._username = username
+            self._saved_username = username
+            self._refresh_account()
 
     def _on_check_completed(self, payload: Any) -> None:
         data = dict(payload or {})

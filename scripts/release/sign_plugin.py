@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from bandscope.extensions.trust import (  # noqa: E402
+from bandscope.kernel.trust import (  # noqa: E402
     PURPOSE_CATALOG,
     PURPOSE_PLUGIN,
     build_signature,

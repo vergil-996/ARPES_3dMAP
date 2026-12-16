@@ -40,7 +40,14 @@ def create_agent_pet_widget(parent, ctx):
 
     runtime = runtime_for_context(ctx)
     parent_widget = parent if isinstance(parent, QtWidgets.QWidget) else None
-    pet = AgentPet(parent_widget, open_callback=(lambda rt=runtime: rt.open_panel()) if runtime is not None else None)
+    pet = AgentPet(
+        parent_widget,
+        open_callback=(lambda rt=runtime: rt.open_panel()) if runtime is not None else None,
+        settings=getattr(runtime, "settings", None) if runtime is not None else None,
+        hide_callback=(lambda: setattr(runtime, "_pet_hidden", True)) if runtime is not None else None,
+        collapse_callback=(lambda rt=runtime: rt.collapse_panel()) if runtime is not None else None,
+        waiting_callback=(lambda rt=runtime: rt.waiting_session_count()) if runtime is not None else None,
+    )
     pet.setObjectName(AGENT_PET_OBJECT)
     if runtime is not None:
         runtime.attach_pet_label(pet)

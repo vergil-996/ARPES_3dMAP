@@ -17,9 +17,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
-from PyQt5.QtWidgets import QApplication, QDialog, QPushButton
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication, QDialog, QDialogButtonBox, QPushButton
 
 from bandscope.builtin.data import ui_bridge
+from bandscope.builtin.data.settings_page import (
+    GPU_UNAVAILABLE_TEXT,
+    UI_PAGE_OBJECT_NAME as SETTINGS_PAGE_OBJECT_NAME,
+)
 from bandscope.builtin.data.widgets import (
     AxisAssignmentButton,
     DrawingRatioButton,
@@ -28,6 +33,12 @@ from bandscope.builtin.data.widgets import (
 )
 from bandscope.contracts.services import CORE_DATA, CORE_SHELL, CORE_WORKSPACE
 from bandscope.core import drawing_ratio as ratio_model
+from bandscope.core.axis_interval import (
+    AUTO_DOCKING,
+    CONTINUOUS_DOCKING,
+    PAN_FRAMES,
+    PAN_PHYSICAL,
+)
 from bandscope.core.drawing_ratio import DrawingRatio
 from tests.builtin.test_display_controls_support import (
     boot_wave2_runtime,
@@ -134,6 +145,9 @@ class DataUiFixture(unittest.TestCase):
                 "builtin.data:axis_assignment",
                 "builtin.data:drawing_ratio",
             },
+        )
+        self.assertEqual(
+            payload["contributes"]["settings_pages"], ["builtin.data:settings"]
         )
         declared_services = {
             item["service_id"] for item in payload["provides_services"]
@@ -554,6 +568,182 @@ class DataUiFixture(unittest.TestCase):
             dialog.deleteLater()
             process_events(self.app)
 
+
+    # ------------------------------------------------------------------ 迁自 1.x：轴分配对话框断言
+    def test_axis_assignment_dialog_fields_custom_scan_and_static_toggle(self):
+        self.boot()
+        self.open_fixture_via_button()
+        controller = self.open_button()._controller
+        source_id = str(self.workspace.active_source_id())
+        dialog = controller.build_axis_dialog(source_id)
+        self.assertIsNotNone(dialog)
+        try:
+            # 原始维度、坐标候选与预览可见
+            self.assertIn("4 × 3 × 5 × 4", dialog.shape_label.text())
+            coordinates = dialog._rows["T"]["coordinate"]
+            items = [coordinates.itemText(index) for index in range(coordinates.count())]
+            self.assertIn("time", items)
+            self.assertIn("索引", items)
+            self.assertEqual(dialog._rows["T"]["preview"].text(), "0 … 60")
+            # 停靠设置只在对话框内，不标记轴分配脏，但记录变更
+            self.assertFalse(dialog.assignment_changed())
+            self.assertFalse(dialog.fourth_axis_drag_changed())
+            self.assertEqual(dialog.docking_combo.currentData(), AUTO_DOCKING)
+            self.assertEqual(dialog.pan_combo.currentData(), PAN_PHYSICAL)
+            dialog.pan_combo.setCurrentIndex(dialog.pan_combo.findData(PAN_FRAMES))
+            dialog.docking_combo.setCurrentIndex(
+                dialog.docking_combo.findData(CONTINUOUS_DOCKING)
+            )
+            self.assertTrue(dialog.fourth_axis_drag_changed())
+            self.assertFalse(dialog.assignment_changed())
+            self.assertEqual(dialog.fourth_axis_drag().continuous_pan, PAN_FRAMES)
+            self.assertEqual(dialog.fourth_axis_drag().docking, CONTINUOUS_DOCKING)
+            # 恢复自动分配保留滑块停靠设置，并标记恢复原始坐标请求
+            dialog.restore_automatic()
+            self.assertTrue(dialog.restore_original_requested())
+            self.assertEqual(dialog.pan_combo.currentData(), PAN_FRAMES)
+            self.assertEqual(dialog.docking_combo.currentData(), CONTINUOUS_DOCKING)
+            self.assertEqual(
+                dialog.assignment().axis_roles, self.data.auto_assignment(source_id).axis_roles
+            )
+            # 自定义扫描类型保留可编辑名称/单位与帧顺序
+            dialog.scan_kind.setCurrentIndex(dialog.scan_kind.findData("custom"))
+            dialog.scan_name.setText("磁场")
+            dialog.scan_unit.setText("mT")
+            updated = dialog.assignment()
+            self.assertEqual(updated.scan_kind, "custom")
+            self.assertEqual(updated.scan_name, "磁场")
+            self.assertEqual(updated.scan_unit, "mT")
+            self.assertEqual(updated.coord_keys["T"], "time")
+            # 静态数据（无扫描维度）禁用扫描轴类型与滑块停靠设置
+            scan_dimension = dialog._rows["T"]["dimension"]
+            static_index = scan_dimension.findData(-1)
+            self.assertGreaterEqual(static_index, 0)
+            scan_dimension.setCurrentIndex(static_index)
+            self.assertFalse(dialog.docking_combo.isEnabled())
+            self.assertFalse(dialog.pan_combo.isEnabled())
+            self.assertFalse(dialog.scan_kind.isEnabled())
+        finally:
+            dialog.deleteLater()
+            process_events(self.app)
+
+    def test_axis_assignment_dialog_slider_only_keeps_apply_button_text(self):
+        self.boot()
+        self.open_fixture_via_button()
+        controller = self.open_button()._controller
+        source_id = str(self.workspace.active_source_id())
+        root = self.workspace.create_page("builtin:home", source_id=source_id, title="主页")
+        self.assertTrue(root.ok, root.message)
+        child = self.workspace.create_page(
+            "builtin:home",
+            source_id=source_id,
+            parent_page_id=root.page_id,
+            title="派生分析",
+        )
+        self.assertTrue(child.ok, child.message)
+        dialog = controller.build_axis_dialog(source_id)
+        self.assertIsNotNone(dialog)
+        try:
+            self.assertTrue(dialog.is_new_source_target())
+            ok = dialog.button_box.button(QDialogButtonBox.Ok)
+            self.assertEqual(ok.text(), "作为新数据源打开")
+            dialog.pan_combo.setCurrentIndex(dialog.pan_combo.findData(PAN_FRAMES))
+            self.assertEqual(ok.text(), "应用")
+            dialog.scan_kind.setCurrentIndex(dialog.scan_kind.findData("temperature"))
+            self.assertEqual(ok.text(), "作为新数据源打开")
+        finally:
+            dialog.deleteLater()
+            process_events(self.app)
+
+    # ------------------------------------------------------------------ 迁自 1.x：绘制比例对话框断言
+    def test_drawing_ratio_dialog_snap_stretch_and_all_axes(self):
+        self.boot()
+        self.open_fixture_via_button()
+        controller = self.open_button()._controller
+        source_id = str(self.workspace.active_source_id())
+        dialog = controller.build_drawing_ratio_dialog(source_id)
+        self.assertIsNotNone(dialog)
+        dialog.show()
+        try:
+            # 接近默认值的输入吸附回默认
+            dialog.ratio_spins["X"].setValue(1.005)
+            self.app.processEvents()
+            self.assertTrue(dialog.ratio().is_default())
+            # 拖拽拉伸请求只缩放被拖拽轴
+            dialog._on_stretch("X", 2.0)
+            self.assertAlmostEqual(dialog.ratio().x, 2.0)
+            self.assertAlmostEqual(dialog.ratio().y, 1.0)
+            self.assertAlmostEqual(dialog.ratio().e, 1.0)
+            # 任意轴改动都同步到四视图
+            for axis in ratio_model.AXES:
+                with self.subTest(axis=axis):
+                    dialog.ratio_spins[axis].setValue(1.5)
+                    self.app.processEvents()
+                    expected = ratio_model.world_lengths(
+                        dialog.ratio(), dialog._default.lengths
+                    )
+                    self.assertEqual(dialog.preview._lengths, expected)
+                    self.assertAlmostEqual(
+                        float(dialog.slice_views["XY"].ax.get_aspect()),
+                        ratio_model.slice_aspect(2, dialog.core.coords, expected),
+                        places=9,
+                    )
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            process_events(self.app)
+
+    # ------------------------------------------------------------------ 迁自 1.x：设置窗口计算后端页
+    def test_compute_backend_settings_page_contribution_and_switch(self):
+        self.boot()
+        specs = {
+            spec.page_id: spec for spec in self.shell.settings_page_specs()
+        }
+        spec = specs.get("builtin.data:settings")
+        self.assertIsNotNone(spec, sorted(specs))
+        self.assertEqual(spec.title, "数据与计算")
+        self.assertEqual(spec.category, "anchor:settings.general")
+        self.assertIsNone(getattr(spec.factory, "__self__", None))
+        self.assertIsNone(getattr(spec.factory, "__closure__", None))
+        dialog = self.shell._open_settings_dialog("builtin.data:settings")
+        self.app.processEvents()
+        try:
+            self.assertEqual(dialog.current_page_id, "builtin.data:settings")
+            page = dialog.page_widget("builtin.data:settings")
+            self.assertEqual(page.objectName(), SETTINGS_PAGE_OBJECT_NAME)
+            modes = [page.backend.itemText(index) for index in range(page.backend.count())]
+            self.assertEqual(modes, ["Auto", "CPU", "NVIDIA GPU"])
+            plugin = self.runtime.active_instance("builtin.data").plugin
+            compute = plugin.compute_service
+            store = self.runtime.active_instance("builtin.data").context.settings_store()
+            gpu_index = page.backend.findText("NVIDIA GPU")
+            if not compute.is_cuda_available():
+                self.assertFalse(page.backend.model().item(gpu_index).isEnabled())
+                self.assertEqual(
+                    page.backend.itemData(gpu_index, Qt.ToolTipRole),
+                    GPU_UNAVAILABLE_TEXT,
+                )
+                self.assertIsNotNone(page.gpu_label)
+                self.assertEqual(page.gpu_label.text(), GPU_UNAVAILABLE_TEXT)
+            # 切换后端直接作用于 core.compute 并持久化到插件设置
+            page.backend.setCurrentText("CPU")
+            self.app.processEvents()
+            self.assertEqual(page.backend_mode(), "CPU")
+            self.assertEqual(compute.backend_mode(), "CPU")
+            self.assertEqual(store.get("backend_mode"), "CPU")
+            if not compute.is_cuda_available():
+                # 无 CUDA 时强制选择 NVIDIA GPU 回落到实际可用模式
+                page._on_backend_changed("NVIDIA GPU")
+                self.assertIn(page.backend_mode(), ("Auto", "CPU"))
+                self.assertIn(store.get("backend_mode"), ("Auto", "CPU"))
+            page.backend.setCurrentText("Auto")
+            self.app.processEvents()
+            self.assertEqual(compute.backend_mode(), "Auto")
+            self.assertEqual(store.get("backend_mode"), "Auto")
+        finally:
+            dialog.close()
+            self.app.processEvents()
+
     # ------------------------------------------------------------------ 资源释放
     def test_deactivate_data_plugin_releases_ui_controller(self):
         self.boot()
@@ -564,6 +754,10 @@ class DataUiFixture(unittest.TestCase):
         token = instance.instance_token
         self.assertIs(ui_bridge.controller_for(instance.context), controller)
         self.assertFalse(controller.closed)
+        self.assertIn(
+            "builtin.data:settings",
+            {spec.page_id for spec in self.shell.settings_page_specs()},
+        )
         self.assertTrue(self.runtime.deactivate_plugin("builtin.data"))
         process_events(self.app, rounds=5)
         self.assertTrue(controller.closed)
@@ -573,6 +767,10 @@ class DataUiFixture(unittest.TestCase):
         # 该插件对顶栏的贡献已由外壳刷新移除
         host = self.host()
         self.assertEqual(host.widgets_for_item("anchor:tb.open_data"), [])
+        self.assertNotIn(
+            "builtin.data:settings",
+            {spec.page_id for spec in self.shell.settings_page_specs()},
+        )
         self.assertFalse(self.data.health_check())
 
 

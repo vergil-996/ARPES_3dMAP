@@ -10,17 +10,23 @@ import numpy as np
 
 from bandscope.core.crop_model import apply_crop_regions
 from bandscope.core.result_1d import (
+    LAYOUT_CURVES,
     LAYOUT_INDEXED,
     LAYOUT_SINGLE,
     LAYOUT_UNSUPPORTED,
+    Result1DPageDeclaration,
     ascending_xy,
     build_1d_data_export_payload,
     build_1d_publication_payload,
     build_result_1d_model,
+    curves_export_layout,
     resolve_1d_axis_key,
     resolve_1d_xlabel,
     should_flip_1d_x,
 )
+
+#: 旧版共享表的等价声明（页型提供者 / 调用方声明在 2.0 侧提供）。
+LEGACY_AXIS_KEYS = {"edc_curve": "E", "energy_dos": "E", "slice_dos": "delay"}
 
 
 def _spec(page_kind, params=None, page_id="page", title="Page"):
@@ -81,19 +87,32 @@ class AxisKeyTests(unittest.TestCase):
         )
 
     def test_page_kinds_map_to_their_axis(self):
-        self.assertEqual(resolve_1d_axis_key({}, spec=_spec("edc_curve")), "E")
-        self.assertEqual(resolve_1d_axis_key({}, spec=_spec("energy_dos")), "E")
-        self.assertEqual(resolve_1d_axis_key({}, spec=_spec("slice_dos")), "delay")
+        declaration = Result1DPageDeclaration(source_axis_keys=LEGACY_AXIS_KEYS)
+        for kind, expected in (("edc_curve", "E"), ("energy_dos", "E"), ("slice_dos", "delay")):
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    resolve_1d_axis_key(
+                        {"source_curve_kind": kind},
+                        spec=_spec(kind),
+                        declaration=declaration,
+                    ),
+                    expected,
+                )
 
     def test_log_and_comparison_keep_source_kind(self):
+        declaration = Result1DPageDeclaration(source_axis_keys=LEGACY_AXIS_KEYS)
         log_spec = _spec("log_curve", {"comparison_kind": "edc_curve"})
         self.assertEqual(
-            resolve_1d_axis_key({"comparison_kind": "log_curve"}, spec=log_spec), "E"
+            resolve_1d_axis_key(
+                {"comparison_kind": "log_curve"}, spec=log_spec, declaration=declaration
+            ),
+            "E",
         )
         self.assertEqual(
             resolve_1d_axis_key(
                 {"comparison_kind": "slice_dos"},
                 spec=_spec("curve_comparison_1d", {"comparison_kind": "slice_dos"}),
+                declaration=declaration,
             ),
             "delay",
         )
@@ -378,7 +397,10 @@ class ModelTests(unittest.TestCase):
                 _curve("b", [10.0, 20.0, 30.0], [4.0, 5.0, 6.0]),
             ]
         )
-        model = build_result_1d_model(spec, context)
+        declaration = Result1DPageDeclaration(
+            source_axis_keys=LEGACY_AXIS_KEYS, layout_role="edc_comparison"
+        )
+        model = build_result_1d_model(spec, context, declaration=declaration)
         self.assertEqual(model.export_layout, LAYOUT_INDEXED)
         self.assertFalse(model.allow_tabular)
 
@@ -394,6 +416,76 @@ class ModelTests(unittest.TestCase):
         np.testing.assert_allclose(export_data["source_rotation_angle"], [-8.5])
         self.assertEqual(str(export_data["data_scope_id"].reshape(-1)[0]), "roi:frozen")
 
+    def test_curve_comparison_shared_edc_uses_curves_layout(self):
+        curves = [
+            _curve("a", [0.0, -1.0, -2.0], [1.0, 2.0, 3.0], is_base=True),
+            _curve("b", [0.0, -1.0, -2.0], [3.0, 4.0, 5.0]),
+        ]
+        spec = _spec(
+            "curve_comparison_1d",
+            {"comparison_kind": "edc_curve", "x_match_policy": "shared"},
+        )
+        context = _comparison_context(curves, x_match_policy="shared")
+        declaration = Result1DPageDeclaration(
+            source_axis_keys=LEGACY_AXIS_KEYS, layout_role="edc_comparison"
+        )
+        model = build_result_1d_model(spec, context, declaration=declaration)
+        self.assertEqual(model.source_curve_kind, "edc_curve")
+        self.assertEqual(model.export_layout, LAYOUT_CURVES)
+        self.assertTrue(model.exportable_data)
+        self.assertTrue(model.allow_tabular)
+        export_data, primary = build_1d_data_export_payload(model)
+        self.assertEqual(primary, "E")
+        np.testing.assert_array_equal(export_data["E"], [0.0, -1.0, -2.0])
+        np.testing.assert_array_equal(export_data["curves"], [[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]])
+        # 上下文声明与模型布局同口径（通用导出器据此判断页面模型布局）。
+        self.assertEqual(curves_export_layout(context), LAYOUT_CURVES)
+        self.assertEqual(
+            curves_export_layout(_comparison_context(curves, x_match_policy="per_curve")),
+            LAYOUT_INDEXED,
+        )
+
+    def test_curve_comparison_shared_requires_identical_x(self):
+        curves = [
+            _curve("a", [0.0, -1.0], [1.0, 2.0], is_base=True),
+            _curve("b", [0.0, 1.0], [3.0, 4.0]),
+        ]
+        spec = _spec(
+            "curve_comparison_1d",
+            {"comparison_kind": "edc_curve", "x_match_policy": "shared"},
+        )
+        context = _comparison_context(curves, x_match_policy="shared")
+        declaration = Result1DPageDeclaration(
+            source_axis_keys=LEGACY_AXIS_KEYS, layout_role="edc_comparison"
+        )
+        model = build_result_1d_model(spec, context, declaration=declaration)
+        self.assertEqual(model.export_layout, LAYOUT_UNSUPPORTED)
+        self.assertFalse(model.exportable_data)
+        self.assertEqual(curves_export_layout(context), LAYOUT_UNSUPPORTED)
+
+    def test_curves_export_layout_matches_declared_page_roles(self):
+        log_context = {
+            "view": "1d_comparison",
+            "comparison_kind": "builtin:edc_curve",
+            "source_curve_kind": "builtin:edc_curve",
+            "x_match_policy": "shared",
+            "curves": [
+                {"x_data": [0.0, 1.0], "y_data": [0.0, 0.3], "curve_kind": "builtin:log_curve"},
+                {"x_data": [0.0, 1.0], "y_data": [0.5, 0.6], "curve_kind": "builtin:log_curve"},
+            ],
+        }
+        self.assertEqual(curves_export_layout(log_context), LAYOUT_INDEXED)
+        group_context = {
+            "view": "1d_comparison",
+            "curve_group": True,
+            "curves": [
+                {"x_data": [0.0, 1.0], "y_data": [1.0, 2.0], "label": "a"},
+                {"x_data": [0.0, 1.0], "y_data": [3.0, 4.0], "label": "b"},
+            ],
+        }
+        self.assertEqual(curves_export_layout(group_context), LAYOUT_CURVES)
+        self.assertEqual(curves_export_layout({"view": "1d"}), LAYOUT_SINGLE)
+        self.assertEqual(curves_export_layout({"view": "2d"}), LAYOUT_UNSUPPORTED)
     def test_coordinates_are_float64_and_index_metadata_stays_int32(self):
         spec = _spec("edc_curve", {"curve_metadata": [{"curve_id": "main"}]})
         context = _single_context(index_bounds=(1, 2, 3, 4, 5, 6))

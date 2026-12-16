@@ -587,6 +587,18 @@ def _replay_1d_context(context: Dict[str, Any], params: Mapping[str, Any]) -> Di
 
 def build_edc_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    if data is not None:
+        from .intervals import time_override_interval
+
+        if time_override_interval(params) is not None:
+            from . import recompute
+
+            try:
+                recomputed = recompute.recompute_edc_context(page, params, data, cancel)
+            except Exception:
+                recomputed = None
+            if recomputed is not None:
+                return recomputed
     saved = normalize_curve_snapshot(params.get("base_curve"))
     if saved is not None:
         context = _curve_context_base(
@@ -648,6 +660,18 @@ def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[st
 
 def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    if data is not None:
+        from .intervals import time_override_interval
+
+        if time_override_interval(params) is not None:
+            from . import recompute
+
+            try:
+                recomputed = recompute.recompute_energy_dos_context(page, params, data, cancel)
+            except Exception:
+                recomputed = None
+            if recomputed is not None:
+                return recomputed
     saved = normalize_curve_snapshot(params.get("base_curve"))
     if saved is not None:
         context = _curve_context_base(
@@ -682,8 +706,20 @@ def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[s
     raise ValueError("Energy-DOS 页面缺少冻结曲线与来源页信息。")
 
 
-def build_generic_curve_context(page: Any) -> Dict[str, Any]:
+def build_generic_curve_context(page: Any, data: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    if data is not None:
+        from .intervals import edc_recomputable, time_override_interval
+
+        if time_override_interval(params) is not None and edc_recomputable(params):
+            from . import recompute
+
+            try:
+                recomputed = recompute.recompute_generic_curve_context(page, params, data, None)
+            except Exception:
+                recomputed = None
+            if recomputed is not None:
+                return recomputed
     snapshot = normalize_curve_snapshot(params.get("base_curve"))
     if snapshot is None:
         raise ValueError("通用曲线结果页缺少有效的曲线快照。")
@@ -739,8 +775,24 @@ def _comparison_kind_for_page(page: Any, params: Mapping[str, Any]) -> str:
     return kind
 
 
-def build_curve_comparison_context(page: Any, cancel: Any = None) -> Dict[str, Any]:
+def build_curve_comparison_context(page: Any, cancel: Any = None, *, data: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    if data is not None:
+        from .intervals import edc_recomputable, time_override_interval
+
+        if time_override_interval(params) is not None and edc_recomputable(params, require_edc_kind=True):
+            from . import recompute
+
+            try:
+                recomputed = recompute.recompute_edc_curves(page, params, data, log=False, cancel=cancel)
+            except Exception:
+                recomputed = None
+            if recomputed is not None and recomputed["curves"]:
+                updated_params = dict(params)
+                updated_params["base_curve"] = recomputed["curves"][0]
+                updated_params["overlay_curves"] = list(recomputed["curves"][1:])
+                updated_params["curve_metadata"] = recomputed["curve_metadata"]
+                params = updated_params
     comparison_kind = canonical_kind(params.get("comparison_kind"))
     if comparison_kind not in common.COMPARABLE_PAGE_KINDS:
         raise ValueError("比较页缺少可比较的源曲线类型。")
@@ -793,8 +845,24 @@ def build_curve_comparison_context(page: Any, cancel: Any = None) -> Dict[str, A
     return context
 
 
-def build_log_curve_context(page: Any, cancel: Any = None) -> Dict[str, Any]:
+def build_log_curve_context(page: Any, cancel: Any = None, *, data: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    if data is not None:
+        from .intervals import edc_recomputable, time_override_interval
+
+        if time_override_interval(params) is not None and edc_recomputable(params, require_edc_kind=True, require_log10=True):
+            from . import recompute
+
+            try:
+                recomputed = recompute.recompute_edc_curves(page, params, data, log=True, cancel=cancel)
+            except Exception:
+                recomputed = None
+            if recomputed is not None and recomputed["curves"]:
+                updated_params = dict(params)
+                updated_params["base_curve"] = recomputed["curves"][0]
+                updated_params["overlay_curves"] = list(recomputed["curves"][1:])
+                updated_params["curve_metadata"] = recomputed["curve_metadata"]
+                params = updated_params
     saved_curves = [params.get("base_curve"), *(params.get("overlay_curves") or ())]
     base_curve = normalize_curve_snapshot(saved_curves[0] if saved_curves else None)
     if base_curve is None:

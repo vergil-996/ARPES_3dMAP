@@ -17,18 +17,23 @@ from __future__ import annotations
 
 import base64
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from bandscope.app_metadata import APP_NAME, APP_VERSION, current_build_flavor
+from bandscope.builtin.updates import net
 from bandscope.builtin.updates.catalog import (
+    MAX_PLUGIN_PACKAGE_BYTES,
+    NET_SIGNATURE_LIMIT,
     STATUS_INCOMPATIBLE,
     STATUS_INSTALLABLE,
     STATUS_NOT_IN_CATALOG,
     STATUS_UPDATE_AVAILABLE,
     STATUS_UP_TO_DATE,
     Catalog,
+    CatalogAsset,
     CatalogClient,
     CatalogMatch,
     catalog_cache_dir,
@@ -36,6 +41,12 @@ from bandscope.builtin.updates.catalog import (
     match_catalog_entry,
     read_cached_catalog,
     store_cached_catalog,
+)
+from bandscope.builtin.updates.trust import (
+    PURPOSE_PLUGIN,
+    TrustError,
+    sidecar_path,
+    verify_file,
 )
 from bandscope.builtin.updates.matelab_source import MatelabCredentials, MatelabReleaseClient
 from bandscope.builtin.updates.sources import (
@@ -47,11 +58,18 @@ from bandscope.builtin.updates.sources import (
 )
 from bandscope.builtin.updates.update_service import (
     GitHubReleaseClient,
+    ReleaseAsset,
     ReleaseInfo,
     UpdateCheckResult,
     UpdateError,
 )
+from bandscope.builtin.updates.upgrade import (
+    PluginImpactReport,
+    evaluate_upgrade,
+    format_impact,
+)
 from bandscope.contracts.errors import ErrorCode
+from bandscope.kernel.caller import current_caller_plugin_id
 from bandscope.contracts.services import CORE_UPDATES, SERVICE_CONTRACT_VERSION
 from bandscope.contracts.ui import CommandReceipt
 
@@ -66,6 +84,102 @@ NEW_VERSION_SNOOZE_SETTING = "updates/new_version_snooze_until_utc"
 MATELAB_USERNAME_SETTING = "updates/matelab_username"
 #: 密码仅做 base64 混淆存储（界面会明确告知）；token 不落盘。
 MATELAB_PASSWORD_SETTING = "updates/matelab_password_b64"
+
+#: 官方目录包下载失败时的稳定错误码（与内核安装回执可区分）。
+CODE_UNTRUSTED_URL = "untrusted_download_url"
+CODE_DOWNLOAD_FAILED = "download_failed"
+CODE_INTEGRITY_FAILED = "download_integrity_failed"
+CODE_ENTRY_NOT_FOUND = "catalog_entry_not_found"
+#: 应用安装包下载/校验/启动失败时的稳定错误码。
+CODE_INSTALLER_MISSING = "installer_missing"
+CODE_INSTALLER_DOWNLOAD_FAILED = "installer_download_failed"
+CODE_INSTALLER_INTEGRITY_FAILED = "installer_integrity_failed"
+CODE_INSTALLER_VERIFICATION_FAILED = "installer_verification_failed"
+CODE_INSTALLER_LAUNCH_FAILED = "installer_launch_failed"
+
+
+class _OfficialPackageError(Exception):
+    """下载/校验流程里的可预期失败，带稳定 code。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = str(code)
+        self.message = str(message)
+
+
+def _official_failure(code: str, message: str) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "code": str(code),
+        "message": str(message),
+        "path": "",
+        "signature_path": "",
+    }
+
+
+def _catalog_asset_mapping(asset: Any) -> Optional[Dict[str, Any]]:
+    if asset is None:
+        return None
+    return {
+        "name": str(getattr(asset, "name", "") or ""),
+        "url": str(getattr(asset, "url", "") or ""),
+        "size": int(getattr(asset, "size", 0) or 0),
+        "sha256": str(getattr(asset, "sha256", "") or ""),
+    }
+
+
+def _parse_official_asset(value: Any, what: str, *, limit: int) -> CatalogAsset:
+    """把条目里的包/签名资源映射校验成 CatalogAsset；只接受可信 HTTPS 地址。"""
+    if not isinstance(value, Mapping):
+        raise _OfficialPackageError(ErrorCode.INVALID_PARAMS.value, f"{what}缺少下载信息。")
+    name = str(value.get("name") or "").strip()
+    url = str(value.get("url") or "").strip()
+    if not name or Path(name).name != name:
+        raise _OfficialPackageError(
+            ErrorCode.INVALID_PARAMS.value, f"{what}的文件名无效：{name!r}"
+        )
+    if not url:
+        raise _OfficialPackageError(ErrorCode.INVALID_PARAMS.value, f"{what}缺少下载地址。")
+    try:
+        net.ensure_https_download_url(url)
+    except net.UntrustedHostError as exc:
+        raise _OfficialPackageError(CODE_UNTRUSTED_URL, f"{what}的下载地址不可信：{exc}") from exc
+    try:
+        size = int(value.get("size") or 0)
+    except (TypeError, ValueError) as exc:
+        raise _OfficialPackageError(
+            ErrorCode.INVALID_PARAMS.value, f"{what}的大小无效。"
+        ) from exc
+    if size < 0 or size > limit:
+        raise _OfficialPackageError(
+            ErrorCode.INVALID_PARAMS.value,
+            f"{what}的大小超出允许范围：{size} 字节。",
+        )
+    sha256 = net.normalize_sha256(value.get("sha256"))
+    if not sha256:
+        raise _OfficialPackageError(
+            ErrorCode.INVALID_PARAMS.value, f"{what}缺少有效的 SHA-256。"
+        )
+    return CatalogAsset(name=name, url=url, size=size, sha256=sha256)
+
+
+def _remove_downloaded_files(
+    written: Sequence[Path],
+    targets: Sequence[Path],
+    created_dir: Optional[Path],
+) -> None:
+    """失败时清理本次落盘文件、.part 残片与本次创建的临时目录。"""
+    for path in list(written) + [Path(str(item) + ".part") for item in targets]:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    if created_dir is not None:
+        try:
+            created_dir.rmdir()
+        except OSError:
+            pass
+
 
 
 class _MutableDictStore:
@@ -126,6 +240,11 @@ class UpdateService:
         client_factory: Optional[Callable[[str], Any]] = None,
         opener: Optional[Callable[..., object]] = None,
         trusted_keys: Optional[Mapping[str, str]] = None,
+        installed_plugins_provider: Optional[Callable[[], Any]] = None,
+        installer_dir: Optional[Path] = None,
+        signer_sha256: Optional[str] = None,
+        installer_verifier: Optional[Callable[..., Any]] = None,
+        installer_launcher: Optional[Callable[..., Any]] = None,
     ) -> None:
         self._ctx = ctx
         self.logger = getattr(ctx, "logger", None) if ctx is not None else None
@@ -146,8 +265,15 @@ class UpdateService:
         self._catalog_client_factory = catalog_client_factory
         self._client_factory = client_factory
         self._opener = opener
+        self._installed_plugins_provider = installed_plugins_provider
+        self._installer_dir = Path(installer_dir) if installer_dir else None
+        self._signer_sha256 = signer_sha256
+        self._installer_verifier = installer_verifier
+        self._installer_launcher = installer_launcher
         self._healthy = True
         self._last_catalog: Optional[Catalog] = None
+        self._last_check_result: Optional[UpdateCheckResult] = None
+        self._controller: Any = None
 
     # -- 基本属性 ---------------------------------------------------------
 
@@ -310,6 +436,43 @@ class UpdateService:
         deadline = self._timestamp(key)
         return deadline is not None and (now or datetime.now(timezone.utc)) < deadline
 
+    def skipped_version(self) -> str:
+        return str(self._settings.value(SKIPPED_VERSION_SETTING, "") or "")
+
+    def skip_version(self, version: str) -> None:
+        self._settings.setValue(SKIPPED_VERSION_SETTING, str(version or ""))
+
+    def clear_skipped_version(self) -> None:
+        self._settings.remove(SKIPPED_VERSION_SETTING)
+
+    def new_version_snoozed(self, now: Optional[datetime] = None) -> bool:
+        return self._snooze_active(NEW_VERSION_SNOOZE_SETTING, now=now)
+
+    def snooze_new_version(self, now: Optional[datetime] = None) -> None:
+        self.snooze_for(NEW_VERSION_SNOOZE_SETTING, NEW_VERSION_SNOOZE_INTERVAL, now=now)
+
+    def failure_snoozed(self, now: Optional[datetime] = None) -> bool:
+        return self._snooze_active(FAILURE_SNOOZE_SETTING, now=now)
+
+    def snooze_failure(self, now: Optional[datetime] = None) -> None:
+        self.snooze_for(FAILURE_SNOOZE_SETTING, FAILURE_SNOOZE_INTERVAL, now=now)
+
+    def should_prompt_for_version(
+        self,
+        version: str,
+        *,
+        manual: bool,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """后台检查受“跳过此版本 / 一周内不再提示”约束；手动检查始终提示。"""
+        if manual:
+            return True
+        if self.skipped_version() == str(version or ""):
+            return False
+        if self.new_version_snoozed(now=now):
+            return False
+        return True
+
     def check_for_update(self) -> Mapping[str, Any]:
         """同步查询当前源的最新正式版并返回结构化映射；任何失败都以 `ok=False` 返回。"""
         source = self.current_source()
@@ -319,6 +482,7 @@ class UpdateService:
             result = client.check_for_update(self._app_version, self._flavor)
         except Exception as exc:  # noqa: BLE001 - 网络/登录/格式错误都转成可展示回执
             self._record_check_time()
+            self._last_check_result = None
             return {
                 "ok": False,
                 "code": "update_check_failed",
@@ -333,6 +497,7 @@ class UpdateService:
                 "installer": None,
             }
         self._record_check_time()
+        self._last_check_result = result
         release = getattr(result, "release", None)
         installer = getattr(result, "installer", None)
         release_mapping: Dict[str, Any] = {}
@@ -366,6 +531,296 @@ class UpdateService:
             "release": release_mapping,
             "installer": installer_mapping,
         }
+
+    # -- 升级影响评估 -----------------------------------------------------
+
+    def installed_plugins(self) -> Tuple[Any, ...]:
+        """返回已安装插件视图序列（由插件激活时注入的只读发现器提供）。"""
+        provider = self._installed_plugins_provider
+        if provider is None:
+            return ()
+        try:
+            return tuple(provider() or ())
+        except Exception as exc:  # noqa: BLE001 - 发现失败降级为无插件信息
+            self._log_warning("读取已安装插件清单失败：%s", exc)
+            return ()
+
+    def _log_warning(self, message: str, *args: Any) -> None:
+        logger = self.logger
+        if logger is None:
+            return
+        try:
+            logger.warning(message, *args)
+        except Exception:
+            pass
+
+    def _catalog_for_upgrade(self, *, refresh: bool = True) -> Tuple[Optional[Catalog], str]:
+        """取用于升级评估的目录对象；失败回退上次验证通过的缓存并返回失败原因。"""
+        if not refresh:
+            if self._last_catalog is not None:
+                return self._last_catalog, ""
+            cached = read_cached_catalog(self._cache_directory(), trusted_keys=self._trusted_keys)
+            if cached is not None:
+                self._last_catalog = cached
+                return cached, ""
+            return None, "尚未获取官方插件目录。"
+        error = ""
+        try:
+            client = self.create_catalog_client()
+            fetched = client.fetch_catalog(destination_dir=None)
+            self._last_catalog = fetched.catalog
+            try:
+                store_cached_catalog(
+                    fetched.catalog,
+                    fetched.payload,
+                    fetched.signature,
+                    directory=self._cache_directory(),
+                    verified_at=fetched.verified_at,
+                    trusted_keys=self._trusted_keys,
+                )
+            except Exception as exc:  # noqa: BLE001 - 缓存写失败不影响本次评估
+                self._log_warning("写入官方目录缓存失败：%s", exc)
+            return fetched.catalog, ""
+        except Exception as exc:  # noqa: BLE001 - 网络/验签失败回退缓存
+            error = str(exc)
+        cached = read_cached_catalog(self._cache_directory(), trusted_keys=self._trusted_keys)
+        if cached is not None:
+            self._last_catalog = cached
+            return cached, error
+        return None, error or "尚未获取官方插件目录。"
+
+    def evaluate_plugin_impact(
+        self,
+        target_version: str,
+        *,
+        installed: Any = None,
+        catalog: Optional[Catalog] = None,
+        refresh_catalog: bool = True,
+    ) -> Dict[str, Any]:
+        """评估已安装插件在目标宿主版本上的影响（只读清单，不导入插件代码）。
+
+        返回映射供更新提示直接展示：`ok` / `report` / `text` /
+        `catalog_available` / `catalog_error` / `has_blocking`。
+        """
+        catalog_error = ""
+        if catalog is None:
+            try:
+                catalog, catalog_error = self._catalog_for_upgrade(refresh=refresh_catalog)
+            except Exception as exc:  # noqa: BLE001
+                catalog = None
+                catalog_error = str(exc)
+        if installed is None:
+            installed = self.installed_plugins()
+        try:
+            report: PluginImpactReport = evaluate_upgrade(
+                installed,
+                catalog,
+                target_version=str(target_version or self._app_version),
+            )
+        except Exception as exc:  # noqa: BLE001 - 评估失败不阻断更新提示
+            return {
+                "ok": False,
+                "code": "upgrade_impact_failed",
+                "message": str(exc),
+                "report": None,
+                "text": "",
+                "catalog_available": catalog is not None,
+                "catalog_error": catalog_error or str(exc),
+                "has_blocking": False,
+            }
+        text = format_impact(report)
+        if catalog_error:
+            text = f"{text}\n（插件目录获取失败：{catalog_error}）"
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "message": "",
+            "report": report,
+            "text": text,
+            "catalog_available": bool(report.catalog_available),
+            "catalog_error": catalog_error,
+            "has_blocking": bool(report.has_blocking),
+        }
+
+    # -- 应用安装包下载 / 校验 / 启动 --------------------------------------
+
+    @staticmethod
+    def _coerce_release_asset(installer: Any) -> Optional[ReleaseAsset]:
+        if installer is None:
+            return None
+        if isinstance(installer, ReleaseAsset):
+            return installer
+        if isinstance(installer, Mapping):
+            name = str(installer.get("name") or "").strip()
+            url = str(installer.get("download_url") or "").strip()
+            if not name and not url:
+                return None
+            try:
+                size = int(installer.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            return ReleaseAsset(
+                name=name,
+                download_url=url,
+                size=max(0, size),
+                sha256=str(installer.get("sha256") or ""),
+            )
+        name = str(getattr(installer, "name", "") or "")
+        url = str(getattr(installer, "download_url", "") or "")
+        if not name and not url:
+            return None
+        try:
+            size = int(getattr(installer, "size", 0) or 0)
+        except (TypeError, ValueError):
+            size = 0
+        return ReleaseAsset(
+            name=name,
+            download_url=url,
+            size=max(0, size),
+            sha256=str(getattr(installer, "sha256", "") or ""),
+        )
+
+    def download_installer(
+        self,
+        installer: Any,
+        *,
+        destination_dir: Optional[Path] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> Dict[str, Any]:
+        """后台下载新版安装包（带进度回调）；失败以 `ok=False` 回执返回。"""
+        asset = self._coerce_release_asset(installer)
+        if asset is None:
+            return {
+                "ok": False,
+                "code": CODE_INSTALLER_MISSING,
+                "message": f"Release 中没有适用于 {self._flavor} 的安装包。",
+                "path": "",
+                "sha256": "",
+                "name": "",
+            }
+        from bandscope.builtin.updates import update_service as update_service_module
+
+        if destination_dir is not None:
+            directory = Path(destination_dir)
+        elif self._installer_dir is not None:
+            directory = self._installer_dir
+        else:
+            directory = update_service_module.update_cache_dir()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "code": CODE_INSTALLER_DOWNLOAD_FAILED,
+                "message": f"无法创建更新下载目录：{exc}",
+                "path": "",
+                "sha256": "",
+                "name": asset.name,
+            }
+        try:
+            update_service_module.cleanup_update_cache(
+                current_version=self._app_version, cache_dir=directory
+            )
+        except Exception:  # noqa: BLE001 - 清理旧缓存失败不影响下载
+            pass
+        try:
+            client = self._active_client()
+            path, digest = client.download_installer(
+                asset,
+                destination_dir=directory,
+                progress=progress,
+            )
+        except Exception as exc:  # noqa: BLE001 - 网络/摘要/格式错误都转成回执
+            if isinstance(exc, net.UntrustedHostError):
+                code = CODE_UNTRUSTED_URL
+            elif isinstance(exc, (net.DownloadIntegrityError,)):
+                code = CODE_INSTALLER_INTEGRITY_FAILED
+            else:
+                code = CODE_INSTALLER_DOWNLOAD_FAILED
+            return {
+                "ok": False,
+                "code": code,
+                "message": str(exc),
+                "path": "",
+                "sha256": "",
+                "name": asset.name,
+            }
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "message": "",
+            "path": str(path),
+            "sha256": str(digest or ""),
+            "name": asset.name,
+        }
+
+    def verify_installer(self, path: Any, expected_sha256: str) -> Dict[str, Any]:
+        """启动安装前的 SHA-256 二次校验与 Windows 数字签名核对。"""
+        from bandscope.builtin.updates import update_service as update_service_module
+
+        try:
+            verifier = self._installer_verifier
+            if verifier is not None:
+                verification = verifier(Path(path), str(expected_sha256))
+            else:
+                trusted = (
+                    self._signer_sha256
+                    if self._signer_sha256 is not None
+                    else update_service_module.TRUSTED_SIGNER_CERT_SHA256
+                )
+                verification = update_service_module.verify_installer(
+                    Path(path),
+                    str(expected_sha256),
+                    trusted_signer_sha256=trusted,
+                )
+        except Exception as exc:  # noqa: BLE001 - 校验失败转成明确回执
+            return {
+                "ok": False,
+                "code": CODE_INSTALLER_VERIFICATION_FAILED,
+                "message": str(exc),
+                "sha256": "",
+                "signature_status": "",
+                "signature_valid": False,
+            }
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "message": "",
+            "sha256": str(getattr(verification, "sha256", "") or ""),
+            "signature_status": str(getattr(verification, "signature_status", "") or ""),
+            "signature_valid": bool(getattr(verification, "signature_valid", False)),
+        }
+
+    def launch_installer(self, path: Any) -> Dict[str, Any]:
+        """启动已校验的安装程序；失败返回明确回执。"""
+        from bandscope.builtin.updates import update_service as update_service_module
+
+        try:
+            launcher = self._installer_launcher
+            if launcher is not None:
+                launcher(Path(path))
+            else:
+                update_service_module.launch_installer(Path(path))
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "code": CODE_INSTALLER_LAUNCH_FAILED,
+                "message": str(exc),
+            }
+        return {"ok": True, "code": ErrorCode.OK.value, "message": ""}
+
+    # -- 控制器绑定 -------------------------------------------------------
+
+    @property
+    def controller(self) -> Any:
+        return self._controller
+
+    def attach_controller(self, controller: Any) -> None:
+        self._controller = controller
+
+    def detach_controller(self, controller: Any) -> None:
+        if self._controller is controller:
+            self._controller = None
 
     # -- 官方插件目录 -----------------------------------------------------
 
@@ -403,6 +858,8 @@ class UpdateService:
                 "api_version": entry.api_version if entry is not None else "",
                 "notes": entry.notes if entry is not None else "",
                 "signed": bool(entry.signed) if entry is not None else False,
+                "package": _catalog_asset_mapping(entry.package) if entry is not None else None,
+                "signature": _catalog_asset_mapping(entry.signature) if entry is not None else None,
                 "installed_version": installed_version,
                 "status": match.status,
                 "can_install": bool(match.can_install),
@@ -515,6 +972,202 @@ class UpdateService:
             "entries": [],
         }
 
+    # -- 官方插件包下载（CCR-3） -------------------------------------------
+
+    def _package_download_root(self) -> Path:
+        data_dir = None
+        if self._ctx is not None:
+            try:
+                data_dir = getattr(self._ctx, "data_dir", None)
+            except Exception:  # noqa: BLE001
+                data_dir = None
+        base = Path(data_dir) if data_dir else self._cache_directory()
+        return base / "downloads"
+
+    def _prepare_download_dir(self, target_dir: str) -> Tuple[Path, Optional[Path]]:
+        text = str(target_dir or "").strip()
+        if text:
+            folder = Path(text)
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder, None
+        root = self._package_download_root()
+        root.mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix="official-", dir=str(root)))
+        return folder, folder
+
+    def _catalog_entry_from_verified_catalog(self, plugin_id: str, version: str) -> Any:
+        """条目只带 id/version 时，从已验证目录（内存或缓存）补全包资源。"""
+        if not plugin_id:
+            raise _OfficialPackageError(ErrorCode.INVALID_PARAMS.value, "官方目录条目缺少插件 ID。")
+        catalogs: List[Catalog] = []
+        if self._last_catalog is not None:
+            catalogs.append(self._last_catalog)
+        cached = read_cached_catalog(self._cache_directory(), trusted_keys=self._trusted_keys)
+        if cached is not None:
+            catalogs.append(cached)
+        for catalog_obj in catalogs:
+            candidates = list(catalog_obj.for_plugin(plugin_id))
+            if version:
+                candidates = [item for item in candidates if str(item.version) == version]
+            if not candidates:
+                continue
+            if not version:
+                stable = catalog_obj.stable_versions(plugin_id)
+                if stable:
+                    return stable[-1]
+            return candidates[-1]
+        wanted = f"{plugin_id} {version}".strip()
+        raise _OfficialPackageError(
+            CODE_ENTRY_NOT_FOUND,
+            f"已验证的官方目录缓存里没有找到 {wanted} 的插件包资源，请刷新目录后重试。",
+        )
+
+    def _resolve_official_entry(self, entry: Any) -> Tuple[CatalogAsset, Optional[CatalogAsset]]:
+        if not isinstance(entry, Mapping):
+            raise _OfficialPackageError(ErrorCode.INVALID_PARAMS.value, "官方目录条目必须是映射。")
+        plugin_id = str(entry.get("plugin_id") or entry.get("id") or "").strip()
+        version = str(entry.get("version") or "").strip()
+        raw_package = entry.get("package")
+        if isinstance(raw_package, Mapping):
+            package = _parse_official_asset(
+                raw_package, f"{plugin_id or '插件'} 的插件包", limit=MAX_PLUGIN_PACKAGE_BYTES
+            )
+            raw_signature = entry.get("signature")
+            signature: Optional[CatalogAsset] = None
+            if raw_signature:
+                signature = _parse_official_asset(
+                    raw_signature, f"{plugin_id or '插件'} 的签名", limit=NET_SIGNATURE_LIMIT
+                )
+            elif bool(entry.get("signed")):
+                raise _OfficialPackageError(
+                    ErrorCode.INVALID_PARAMS.value,
+                    f"{plugin_id or '插件'} 标记为已签名，但条目缺少签名资源。",
+                )
+            return package, signature
+        selected = self._catalog_entry_from_verified_catalog(plugin_id, version)
+        return selected.package, selected.signature
+
+    def _download_verified_asset(self, asset: CatalogAsset, target: Path, *, max_bytes: int) -> None:
+        stream = net.open_stream(
+            asset.url,
+            opener=self._opener,
+            timeout=net.DEFAULT_TIMEOUT_SECONDS,
+            accept="application/octet-stream",
+            user_agent=f"{APP_NAME}/{APP_VERSION}",
+        )
+        with stream as response:
+            geturl = getattr(response, "geturl", None)
+            final_url = str(geturl() or "") if callable(geturl) else ""
+            if final_url:
+                try:
+                    net.ensure_https_download_url(final_url)
+                except net.UntrustedHostError as exc:
+                    raise _OfficialPackageError(
+                        CODE_UNTRUSTED_URL, f"下载重定向到了不受信任的地址：{exc}"
+                    ) from exc
+            net.save_stream(
+                response,
+                target,
+                max_bytes=max_bytes,
+                expected_size=asset.size,
+                expected_sha256=asset.sha256,
+            )
+
+    def download_official_package(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        target_dir: str = "",
+    ) -> Mapping[str, Any]:
+        """下载官方目录条目引用的插件包与签名 sidecar，并核对摘要与签名。
+
+        CCR-3（Wave 5）：外壳「从官方目录安装」先经本方法把包落到本地并验证，
+        再把路径交给 `kernel.plugin_admin.install_package`。只接受 `net.py`
+        主机白名单内的 HTTPS 地址；任何失败都会清理半成品并返回 `ok=False`。
+
+        调用方限制（R0 收紧 CCR-3 的信任面）：只有外壳插件管理页、内核内部路径与本插件
+        可以调用；其余插件即使经服务代理拿到本方法也会被拒绝，避免任意插件借宿主把
+        自己指定的资源写进任意目录。
+        """
+        caller = current_caller_plugin_id()
+        if caller not in (None, "kernel", "builtin.shell", "builtin.updates"):
+            return {
+                "ok": False,
+                "code": "not_authorized",
+                "message": "只有外壳插件管理页可以下载官方目录插件包。",
+                "path": "",
+                "signature_path": "",
+            }
+        try:
+            package, signature = self._resolve_official_entry(entry)
+        except _OfficialPackageError as exc:
+            return _official_failure(exc.code, exc.message)
+        try:
+            folder, created_dir = self._prepare_download_dir(target_dir)
+        except OSError as exc:
+            return _official_failure(CODE_DOWNLOAD_FAILED, f"无法创建插件包下载目录：{exc}")
+        package_path = folder / package.name
+        signature_path = sidecar_path(package_path)
+        targets = [package_path, signature_path]
+        written: List[Path] = []
+        try:
+            try:
+                self._download_verified_asset(
+                    package, package_path, max_bytes=MAX_PLUGIN_PACKAGE_BYTES
+                )
+                written.append(package_path)
+            except _OfficialPackageError:
+                raise
+            except net.DownloadIntegrityError as exc:
+                raise _OfficialPackageError(CODE_INTEGRITY_FAILED, str(exc)) from exc
+            except net.UntrustedHostError as exc:
+                raise _OfficialPackageError(CODE_UNTRUSTED_URL, str(exc)) from exc
+            except net.NetworkError as exc:
+                raise _OfficialPackageError(CODE_DOWNLOAD_FAILED, str(exc)) from exc
+            except OSError as exc:
+                raise _OfficialPackageError(CODE_DOWNLOAD_FAILED, f"写入插件包失败：{exc}") from exc
+            signature_result = ""
+            if signature is not None:
+                try:
+                    self._download_verified_asset(
+                        signature, signature_path, max_bytes=NET_SIGNATURE_LIMIT
+                    )
+                    written.append(signature_path)
+                except _OfficialPackageError:
+                    raise
+                except net.DownloadIntegrityError as exc:
+                    raise _OfficialPackageError(CODE_INTEGRITY_FAILED, str(exc)) from exc
+                except net.UntrustedHostError as exc:
+                    raise _OfficialPackageError(CODE_UNTRUSTED_URL, str(exc)) from exc
+                except net.NetworkError as exc:
+                    raise _OfficialPackageError(CODE_DOWNLOAD_FAILED, str(exc)) from exc
+                except OSError as exc:
+                    raise _OfficialPackageError(
+                        CODE_DOWNLOAD_FAILED, f"写入插件包签名失败：{exc}"
+                    ) from exc
+                try:
+                    # 与内核 trust.py 同口径：内置公钥、用途前缀 plugin、协议版本 1。
+                    verify_file(
+                        package_path,
+                        purpose=PURPOSE_PLUGIN,
+                        trusted_keys=self._trusted_keys,
+                    )
+                except TrustError as exc:
+                    raise _OfficialPackageError(
+                        ErrorCode.SIGNATURE_INVALID.value, f"插件包验签失败：{exc}"
+                    ) from exc
+                signature_result = str(signature_path)
+        except _OfficialPackageError as exc:
+            _remove_downloaded_files(written, targets, created_dir)
+            return _official_failure(exc.code, exc.message)
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "message": "",
+            "path": str(package_path),
+            "signature_path": signature_result,
+        }
+
     # -- 健康与关闭 -------------------------------------------------------
 
     def create_settings_page(self, parent: Any = None, _ctx: Any = None) -> Any:
@@ -532,6 +1185,13 @@ class UpdateService:
 
     def shutdown(self) -> None:
         self._healthy = False
+        controller = self._controller
+        self._controller = None
+        if controller is not None:
+            try:
+                controller.shutdown()
+            except Exception:
+                pass
 
 
 def _status_text(match: CatalogMatch, installed_version: str) -> str:

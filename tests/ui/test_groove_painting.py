@@ -7,7 +7,7 @@ from PyQt5.QtCore import QRect, QRectF, Qt
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.app.qt_bootstrap import configure_qt_plugin_path
+from bandscope.kernel.bootstrap import configure_qt_plugin_path
 from bandscope.ui import theme
 from bandscope.ui.groove_painting import paint_groove
 

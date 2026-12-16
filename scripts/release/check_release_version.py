@@ -12,7 +12,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from bandscope.app_metadata import APP_VERSION
-from bandscope.updates.update_service import SemanticVersion
+from bandscope.builtin.updates.update_service import SemanticVersion
 
 
 def main(tag_name: str) -> int:

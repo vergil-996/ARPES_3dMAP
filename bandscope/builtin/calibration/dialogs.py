@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 from bandscope.core.axis_interval import AxisSpace, nearest_index
 from bandscope.rendering.path_slice import axis_edges
 from bandscope.ui import theme
-from bandscope.ui.axis_interval_bar import DualRangeSlider
+from bandscope.ui.dual_range_slider import DualRangeSlider
 
 from .snapshot import SnapshotCalibrationData
 

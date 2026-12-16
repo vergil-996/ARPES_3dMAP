@@ -27,7 +27,7 @@ def isolate_runtime():
     os.environ["BANDSCOPE_ISOLATION_VERDICT"] = str(Path(_sandbox.name) / "isolation-verdict.json")
     os.environ["BANDSCOPE_AGENT_CREDENTIAL_PREFIX"] = "BandScopeTests/" + Path(_sandbox.name).name + "/ModelAPI"
 
-    from bandscope.app.qt_bootstrap import configure_qt_high_dpi, configure_qt_plugin_path
+    from bandscope.kernel.bootstrap import configure_qt_high_dpi, configure_qt_plugin_path
     configure_qt_high_dpi()
     configure_qt_plugin_path()
     from PyQt5.QtCore import QSettings

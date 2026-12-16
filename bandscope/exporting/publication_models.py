@@ -373,15 +373,21 @@ _OVERRIDE_SCHEMA = {
     "xlabel_text": ("text", 40),
     "ylabel_text": ("text", 40),
     "zlabel_text": ("text", 40),   # 仅 3D 族
+    # 可拖拽文字的注记中心（画布百分比）
+    "title_cx": ("float", (0.0, 100.0)),
+    "title_cy": ("float", (0.0, 100.0)),
+    "xlabel_cx": ("float", (0.0, 100.0)),
+    "xlabel_cy": ("float", (0.0, 100.0)),
+    "ylabel_cx": ("float", (0.0, 100.0)),
+    "ylabel_cy": ("float", (0.0, 100.0)),
+    "zlabel_cx": ("float", (0.0, 100.0)),
+    "zlabel_cy": ("float", (0.0, 100.0)),
 }
 
 # 标题与相邻内容之间的默认距离（毫米）；与 _OVERRIDE_SCHEMA 的缺省语义一致
 TITLE_GAP_DEFAULT_MM = 1.5
 
 DRAGGABLE_TEXT_IDS = ("title", "xlabel", "ylabel", "zlabel")
-for _name in DRAGGABLE_TEXT_IDS:
-    _OVERRIDE_SCHEMA[f"{_name}_cx"] = ("float", (0.0, 100.0))
-    _OVERRIDE_SCHEMA[f"{_name}_cy"] = ("float", (0.0, 100.0))
 
 # 色条相关微调只对有色条的视图族有意义
 _COLORBAR_OVERRIDE_KEYS = {
@@ -459,11 +465,15 @@ def overrides_signature(overrides: Mapping[str, Any]) -> Tuple:
 # exporting）；这里只做同名重导出，旧的导入路径与行为保持不变。
 
 
-def intensity_label_for(page_kind: str, normalized: bool = False) -> str:
-    """色条/纵轴的强度标签：区分真实归一化、导数与未标定强度。"""
+def intensity_label_for(normalized: bool = False, *, derivative: bool = False) -> str:
+    """色条/纵轴的强度标签：区分真实归一化、导数与未标定强度。
+
+    页型差异由调用方/页型提供者以 ``derivative`` 声明，共享纯库不再按业务页型
+    字面量分派。
+    """
     if normalized:
         return "Normalized intensity"
-    if page_kind == "second_derivative":
+    if derivative:
         return "-d²I/dE² (a.u.)"
     return "Intensity (a.u.)"
 

@@ -75,7 +75,7 @@ class PathSliceTool:
         if phase == "double_click":
             if hit is None:
                 return EventAction.PASS_THROUGH
-            self._runtime.record_rename_request(page, hit, nodes[hit].label)
+            self._runtime.request_node_rename(page, hit, nodes[hit].label)
             return EventAction.CONSUME
         # press
         if hit is not None:

@@ -33,6 +33,9 @@
       "anchor:tb.source_switcher",
       "builtin.data:axis_assignment",
       "builtin.data:drawing_ratio"
+    ],
+    "settings_pages": [
+      "builtin.data:settings"
     ]
   },
   "permissions": [

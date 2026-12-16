@@ -35,7 +35,7 @@ PREVIOUS_VERSION = os.environ.get("BANDSCOPE_PREVIOUS_VERSION", "").strip() or "
     [_parts[0], _parts[1], str(int(_parts[2]) - 1)]
 )
 
-#: 记录里官方插件目录的文件名（与 bandscope.extensions.catalog.CATALOG_FILENAME 一致）。
+#: 记录里官方插件目录的文件名（与 bandscope.builtin.updates.catalog.CATALOG_FILENAME 一致）。
 CATALOG_FILENAME = "plugins-index.json"
 
 
@@ -85,7 +85,7 @@ def _parse_args(argv):
 def credentials():
     from PyQt5.QtCore import QSettings
 
-    from bandscope.updates.matelab_source import MatelabCredentials
+    from bandscope.builtin.updates.matelab_source import MatelabCredentials
 
     settings = QSettings("ARPES", "ARPES_3dMAP")
     username = str(settings.value("updates/matelab_username", "") or "")
@@ -95,7 +95,7 @@ def credentials():
 
 
 def client(notebook=MATELAB_RELEASE_NOTEBOOK):
-    from bandscope.updates.matelab_source import MATELAB_API_BASE, MatelabReleaseClient
+    from bandscope.builtin.updates.matelab_source import MATELAB_API_BASE, MatelabReleaseClient
 
     return MatelabReleaseClient(credentials, notebook, MATELAB_API_BASE, timeout=60, opener=None)
 
@@ -201,7 +201,7 @@ def step_plugins(notebook=MATELAB_RELEASE_NOTEBOOK, artifacts=CI_DIR, expect=Non
 
 def step_download_plugin(plugin_id, notebook=MATELAB_RELEASE_NOTEBOOK):
     """经 CatalogClient 完整下载一个插件包并验签；不写目录缓存。"""
-    from bandscope.extensions.catalog import CatalogClient
+    from bandscope.builtin.updates.catalog import CatalogClient
 
     if not plugin_id:
         raise SystemExit("download-plugin 需要 --plugin-id。")

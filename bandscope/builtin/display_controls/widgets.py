@@ -12,14 +12,16 @@ from bandscope.builtin.display_controls.state import (
     DisplayControlsService,
     RotationController,
 )
-from bandscope.ui.axis_interval_bar import AxisIntervalControl
-from bandscope.ui.axis_interval_controller import AxisIntervalController, IntervalEditMode
-from bandscope.ui.camera_view_controls import CameraPose, CameraViewPanel
-from bandscope.ui.colormap_selector import DEFAULT_COLORMAP, OutputColormapSelector
-from bandscope.ui.levels_controls import ColormapRangeEditor, LevelsEditor
-from bandscope.ui.opacity_controls import OpacityCurveEditor
-from bandscope.ui.rotation_dial import RotationDial
-from bandscope.ui.timeline_bar import TimelineBar
+from bandscope.builtin.display_controls.axis_interval_bar import AxisIntervalControl
+from bandscope.builtin.display_controls.axis_interval_controller import AxisIntervalController, IntervalEditMode
+from bandscope.builtin.display_controls.camera_view_controls import CameraViewPanel
+from bandscope.builtin.display_controls.colormap_selector import OutputColormapSelector
+from bandscope.builtin.display_controls.levels_controls import ColormapRangeEditor, LevelsEditor
+from bandscope.builtin.display_controls.rotation_dial import RotationDial
+from bandscope.builtin.display_controls.timeline_bar import TimelineBar
+from bandscope.core.camera_pose import CameraPose
+from bandscope.rendering.color_mapping import DEFAULT_COLORMAP
+from bandscope.ui.opacity_curve_editor import OpacityCurveEditor
 from bandscope.ui.ui_controls import ActionButton, RotationSpinBox
 
 
@@ -174,6 +176,8 @@ class LevelsCard(QFrame):
         layout.addWidget(self.colormap_selector)
         self.colormap_range_editor = ColormapRangeEditor(self.get_selected_cmap(), self)
         layout.addWidget(self.colormap_range_editor)
+        self._levels_tooltip = self.levels_editor.toolTip()
+        self._range_tooltip = self.colormap_range_editor.toolTip()
         for slider in (
             self.levels_editor.black,
             self.levels_editor.gray,
@@ -211,9 +215,36 @@ class LevelsCard(QFrame):
             colormap = self._service.colormap(self._page_id)
         except Exception:
             return
-        self._apply_style(style, colormap)
+        target = None
+        try:
+            target = self._service.display_target(self._page_id)
+        except Exception:
+            target = None
+        self._apply_style(style, colormap, target)
 
-    def _apply_style(self, style: Mapping[str, Any], colormap: str) -> None:
+    def _apply_target_state(self, target: Any) -> None:
+        if target is None:
+            self.levels_editor.setEnabled(True)
+            self.colormap_range_editor.setEnabled(True)
+            self.levels_editor.setToolTip(self._levels_tooltip)
+            self.colormap_range_editor.setToolTip(self._range_tooltip)
+            return
+        editable = bool(getattr(target, "editable", True))
+        self.levels_editor.setEnabled(editable)
+        self.colormap_range_editor.setEnabled(editable)
+        mixed = set(getattr(target, "mixed", ()) or ())
+        self.levels_editor.setToolTip(
+            "多值：调整后写入全部选中段"
+            if mixed & {"black", "gray", "white"}
+            else "当前选中段的共同值"
+        )
+        self.colormap_range_editor.setToolTip(
+            "多值：调整后写入全部选中段"
+            if mixed & {"colormap_start", "colormap_end"}
+            else "当前选中段的共同值"
+        )
+
+    def _apply_style(self, style: Mapping[str, Any], colormap: str, target: Any = None) -> None:
         self._syncing = True
         widgets = (
             self.levels_editor.black,
@@ -244,6 +275,7 @@ class LevelsCard(QFrame):
             self.colormap_range_editor.set_colormap(self.colormap_selector.current_colormap())
             self.levels_editor.sync_from_proxies()
             self.colormap_range_editor.sync_from_proxies()
+            self._apply_target_state(target)
         finally:
             del blockers
             self._syncing = False

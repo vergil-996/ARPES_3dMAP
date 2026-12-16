@@ -577,5 +577,21 @@ class IUpdateService(Protocol):
     def fetch_official_catalog(self) -> Mapping[str, Any]:
         ...
 
+    def download_official_package(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        target_dir: str = "",
+    ) -> Mapping[str, Any]:
+        """下载官方目录条目引用的插件包与签名 sidecar 到本地目录，并核对 SHA-256 与签名。
+
+        CCR-3（Wave 5）：2.0 的「从官方目录安装」需要先把包落盘再交给内核插件管理服务；
+        下载与校验归 ``core.updates``，安装归 ``kernel.plugin_admin``。
+
+        返回 ``{"ok": bool, "code": str, "message": str, "path": str, "signature_path": str}``；
+        下载失败、摘要不符或验签失败时 ``ok=False``，且不留下可安装的半成品。
+        """
+        ...
+
     def health_check(self) -> bool:
         """启动健康自检。"""

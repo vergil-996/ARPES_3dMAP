@@ -466,6 +466,182 @@ class SlicingAxisTests(unittest.TestCase):
         self.assertEqual(tuple(fields["color"].shape), tuple(snapshot.array.shape))
         self.assertEqual(tuple(fields["alpha"].shape), tuple(snapshot.array.shape))
 
+    # ------------------------------------------------------------------ 底栏区间绑定（axis / time）
+    def test_axis_and_crop_providers_bind_axis_interval_and_write_params(self):
+        from bandscope.core.interval_binding import INTERVAL_KIND_AXIS, IntervalBinding
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data, name="axis_binding.npz")
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 0})
+        receipt = self.plugin.runtime.create_axis_slice((2,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        crop_receipt = workspace.create_page(
+            "builtin:axis_integral_crop",
+            source_id=source_id,
+            parent_page_id=source.page_id,
+            params=dict(page.provenance["params"]),
+            title="裁剪轴积分",
+        )
+        self.assertTrue(crop_receipt.ok, crop_receipt.message)
+        crop_page = workspace.get_page(crop_receipt.page_id)
+        axes = data.list_axes(source_id)
+        expected_low = float(page.provenance["params"]["axis_interval"]["low"])
+        expected_up = float(page.provenance["params"]["axis_interval"]["up"])
+        expected_pages = (
+            (self.plugin.axis_provider, page),
+            (self.plugin.axis_crop_provider, crop_page),
+        )
+        for provider, target_page in expected_pages:
+            binding = provider.interval_binding(target_page, axes, kind=INTERVAL_KIND_AXIS)
+            self.assertIsInstance(binding, IntervalBinding)
+            self.assertEqual(binding.kind, INTERVAL_KIND_AXIS)
+            self.assertTrue(binding.editable)
+            self.assertEqual(binding.space.key, "E")
+            np.testing.assert_allclose(binding.space.coords, fixture["E"])
+            self.assertAlmostEqual(binding.interval.low, expected_low)
+            self.assertAlmostEqual(binding.interval.up, expected_up)
+            new_interval = binding.space.as_interval(
+                low=float(fixture["E"][0]), up=float(fixture["E"][2]), locked=False
+            )
+            updates = binding.write(new_interval)
+            self.assertEqual(updates["low"], 0)
+            self.assertEqual(updates["up"], 2)
+            self.assertEqual(updates["mid"], 1)
+            self.assertFalse(updates["locked"])
+            self.assertEqual(updates["axis_key"], "E")
+            self.assertEqual(updates["axis_interval"]["low"], float(fixture["E"][2]))
+            self.assertEqual(updates["axis_interval"]["up"], float(fixture["E"][0]))
+            written = workspace.update_page_params(
+                target_page.page_id, updates, recompute=False
+            )
+            self.assertTrue(written.ok, written.message)
+            latest = workspace.get_page(target_page.page_id)
+            self.assertEqual(latest.provenance["params"]["low"], 0)
+            self.assertEqual(latest.provenance["params"]["up"], 2)
+            snapshot = provider.compute_render_model(latest, data, _CancelToken())
+            expected = np.sum(
+                fixture["data"][:, :, 0:3, 0], axis=2, dtype=np.float32
+            ).T
+            np.testing.assert_allclose(snapshot.array, expected, atol=1e-5)
+            self.assertIsNone(provider.interval_binding(target_page, axes, kind="other"))
+            missing_e = tuple(
+                axis for axis in axes if str(getattr(axis, "role", "")).upper() != "E"
+            )
+            self.assertIsNone(
+                provider.interval_binding(target_page, missing_e, kind=INTERVAL_KIND_AXIS)
+            )
+
+    def test_axis_providers_bind_time_interval_from_source_settings(self):
+        from bandscope.builtin.slicing.common import capture_source_volume, source_settings
+        from bandscope.core.interval_binding import INTERVAL_KIND_TIME, IntervalBinding
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data, name="axis_time_binding.npz")
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 1})
+        receipt = self.plugin.runtime.create_axis_slice((2,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        axes = data.list_axes(source_id)
+        self.assertIn("T", {str(getattr(axis, "role", "")).upper() for axis in axes})
+        binding = self.plugin.axis_provider.interval_binding(page, axes, kind=INTERVAL_KIND_TIME)
+        self.assertIsInstance(binding, IntervalBinding)
+        self.assertEqual(binding.kind, INTERVAL_KIND_TIME)
+        self.assertEqual(binding.space.key, "delay")
+        np.testing.assert_allclose(binding.space.coords, fixture["scan"])
+        self.assertAlmostEqual(binding.interval.low, float(fixture["scan"][1]))
+        self.assertAlmostEqual(binding.interval.up, float(fixture["scan"][1]))
+        self.assertTrue(binding.interval.locked)
+        new_interval = binding.space.as_interval(
+            low=float(fixture["scan"][1]), up=float(fixture["scan"][2]), locked=False
+        )
+        updates = binding.write(new_interval)
+        self.assertIsNone(updates["frame_index"])
+        self.assertEqual(updates["time_range"], [1, 2])
+        self.assertEqual(updates["time_interval"]["low"], float(fixture["scan"][1]))
+        written = workspace.update_page_params(page.page_id, updates, recompute=False)
+        self.assertTrue(written.ok, written.message)
+        latest = workspace.get_page(page.page_id)
+        info = capture_source_volume(
+            data,
+            latest,
+            source_settings(latest.provenance["params"]),
+            source_page_id=latest.provenance["params"].get("source_page_id"),
+        )
+        expected = np.sum(fixture["data"][..., 1:3], axis=3, dtype=np.float32)
+        np.testing.assert_allclose(np.asarray(info["volume"]), expected, atol=1e-5)
+        self.assertEqual(info["aggregation"], "time_interval_sum")
+        self.assertEqual(tuple(info["time_range"]), (1, 2))
+        single = binding.space.as_interval(
+            low=float(fixture["scan"][2]), up=float(fixture["scan"][2]), locked=True
+        )
+        single_updates = binding.write(single)
+        self.assertEqual(single_updates["frame_index"], 2)
+        self.assertIsNone(single_updates["time_range"])
+        no_t = tuple(
+            axis for axis in axes if str(getattr(axis, "role", "")).upper() != "T"
+        )
+        self.assertIsNone(
+            self.plugin.axis_provider.interval_binding(latest, no_t, kind=INTERVAL_KIND_TIME)
+        )
+        crop_receipt = workspace.create_page(
+            "builtin:axis_integral_crop",
+            source_id=source_id,
+            parent_page_id=source.page_id,
+            params=dict(latest.provenance["params"]),
+            title="裁剪时间绑定",
+        )
+        self.assertTrue(crop_receipt.ok, crop_receipt.message)
+        crop_binding = self.plugin.axis_crop_provider.interval_binding(
+            workspace.get_page(crop_receipt.page_id), axes, kind=INTERVAL_KIND_TIME
+        )
+        self.assertIsNotNone(crop_binding)
+        self.assertEqual(crop_binding.kind, INTERVAL_KIND_TIME)
+
+    # ------------------------------------------------------------------ 切片定位器场景协议
+    def test_axis_and_crop_providers_expose_slice_locator_scene(self):
+        from bandscope.core.slice_locator_scene import SliceLocatorScene
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data, name="axis_locator.npz")
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 0})
+        receipt = self.plugin.runtime.create_axis_slice((1,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        crop_receipt = workspace.create_page(
+            "builtin:axis_integral_crop",
+            source_id=source_id,
+            parent_page_id=source.page_id,
+            params=dict(page.provenance["params"]),
+            title="裁剪定位器",
+        )
+        self.assertTrue(crop_receipt.ok, crop_receipt.message)
+        crop_page = workspace.get_page(crop_receipt.page_id)
+        axes = data.list_axes(source_id)
+        expected_shape = (int(fixture["kx"].size), int(fixture["ky"].size), int(fixture["E"].size))
+        for provider, target_page in (
+            (self.plugin.axis_provider, page),
+            (self.plugin.axis_crop_provider, crop_page),
+        ):
+            scene = provider.slice_locator_scene(target_page, data)
+            self.assertIsInstance(scene, SliceLocatorScene)
+            self.assertEqual(scene.page_id, target_page.page_id)
+            self.assertEqual(scene.axis, 1)
+            self.assertEqual(scene.space.key, "Y")
+            self.assertEqual(tuple(np.asarray(scene.volume).shape), expected_shape)
+            np.testing.assert_allclose(scene.volume, fixture["data"][..., 0], atol=1e-5)
+            self.assertEqual(len(scene.display), 3)
+            self.assertEqual(len(scene.display[0]), 3)
+            self.assertEqual(scene.display[1], "magma")
+            self.assertFalse(scene.include_zero)
+            self.assertFalse(scene.flip_desired)
+            self.assertTrue(scene.exact)
+            hash(scene.data_key)
+            binding = provider.interval_binding(target_page, axes, kind="axis")
+            self.assertAlmostEqual(scene.interval.low, binding.interval.low)
+            self.assertAlmostEqual(scene.interval.up, binding.interval.up)
+        self.assertIsNone(self.plugin.axis_provider.slice_locator_scene(page, None))
+
 
 if __name__ == "__main__":
     unittest.main()

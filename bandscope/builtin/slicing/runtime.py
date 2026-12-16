@@ -46,6 +46,18 @@ from .path_tool import PathSliceTool
 
 _LOGGER = logging.getLogger("bandscope.slicing")
 
+#: 懒加载的路径节点改名对话框类（首次打开时才导入 Qt 控件；测试可替换）。
+PathNodeRenameDialog = None
+
+
+def _rename_dialog_class():
+    global PathNodeRenameDialog
+    if PathNodeRenameDialog is None:
+        from .path_slice_controls import PathNodeRenameDialog as dialog_cls
+
+        PathNodeRenameDialog = dialog_cls
+    return PathNodeRenameDialog
+
 
 class SlicingRuntime:
     """单个 builtin.slicing 插件实例持有的运行时状态。"""
@@ -67,6 +79,7 @@ class SlicingRuntime:
         self._strip = None
         self._actions: List[Any] = []
         self._rename_requests: List[Dict[str, Any]] = []
+        self._rename_dialog: Any = None
         self._published: List[tuple] = []
         self._context_cache: Dict[str, tuple] = {}
         self._closed = False
@@ -419,6 +432,200 @@ class SlicingRuntime:
         }
         self._rename_requests.append(request)
         self._publish("builtin.slicing.path_node_rename_requested", dict(request))
+
+    # ------------------------------------------------------------------ 草稿编辑（撤销 / 清除 / 改名）
+    def _draft_target_page(self, page=None, view_id: Optional[str] = None):
+        target = page
+        if target is None and view_id:
+            target = self.page_for_reference(view_id=str(view_id))
+        if target is None:
+            target = self.active_page()
+        if target is None:
+            return None
+        if str(getattr(target, "page_kind", "") or "") == PAGE_KIND_PATH_SLICE:
+            return None
+        return target
+
+    def _draft_views(self, page) -> List[str]:
+        page_id = str(getattr(page, "page_id", "") or "")
+        if not page_id:
+            return []
+        views = list(self.view_ids_for_page(page_id))
+        active = self.active_view()
+        if active is not None and str(getattr(active, "page_id", "") or "") == page_id:
+            view_id = str(getattr(active, "view_id", "") or "")
+            if view_id and view_id not in views:
+                views.append(view_id)
+        return views
+
+    def _refresh_draft_views(self, page) -> None:
+        views = self._draft_views(page)
+        if not views:
+            self.after_draft_changed(page, "")
+            return
+        for view_id in views:
+            try:
+                self.after_draft_changed(page, view_id)
+            except Exception:
+                self._logger.debug("路径草稿刷新失败（view_id=%s）", view_id, exc_info=True)
+
+    def undo_last(self, page=None, view_id: Optional[str] = None) -> bool:
+        """撤销上一点：弹出当前页面草稿的最后一个节点并经工作区写回。"""
+
+        target = self._draft_target_page(page, view_id)
+        if target is None:
+            return False
+        params = self.params_for(target)
+        nodes = list(draft_nodes(params))
+        if not nodes:
+            return False
+        nodes.pop()
+        latest = self.write_path_draft(target, nodes) or target
+        self._refresh_draft_views(latest)
+        return True
+
+    def clear_all(self, page=None, view_id: Optional[str] = None) -> bool:
+        """清除所有选点：把草稿写为空列表并刷新预览。"""
+
+        target = self._draft_target_page(page, view_id)
+        if target is None:
+            return False
+        latest = self.write_path_draft(target, []) or target
+        self._refresh_draft_views(latest)
+        return True
+
+    def request_node_rename(self, page, index: int, label: str):
+        """双击节点：记录改名请求并打开 ``PathNodeRenameDialog``（非阻塞）。"""
+
+        self.record_rename_request(page, index, label)
+        return self.open_rename_dialog(page, index, label)
+
+    def open_rename_dialog(self, page, index: int, label: str):
+        dialog_cls = _rename_dialog_class()
+        if dialog_cls is None:
+            return None
+        parent = None
+        try:
+            from PyQt5.QtWidgets import QApplication
+
+            parent = QApplication.activeWindow()
+        except Exception:
+            parent = None
+        previous = self._rename_dialog
+        self._rename_dialog = None
+        if previous is not None:
+            try:
+                previous.close()
+                previous.deleteLater()
+            except Exception:
+                pass
+        try:
+            dialog = dialog_cls(parent, str(label or ""))
+        except Exception:
+            return None
+        page_id = str(getattr(page, "page_id", "") or "")
+        target_index = int(index)
+        accepted_signal = getattr(dialog, "accepted", None)
+        finished_signal = getattr(dialog, "finished", None)
+        has_signals = accepted_signal is not None and finished_signal is not None
+        if has_signals:
+            try:
+                accepted_signal.connect(
+                    lambda _dialog=dialog, _page_id=page_id, _index=target_index: self._on_rename_accepted(
+                        _dialog, _page_id, _index
+                    )
+                )
+                finished_signal.connect(
+                    lambda _result=0, _dialog=dialog: self._discard_rename_dialog(_dialog)
+                )
+            except Exception:
+                has_signals = False
+        self._rename_dialog = dialog
+        if not has_signals:
+            # 非 Qt 信号替身（测试替身）走同步 exec_ 回退；真实对话框使用非阻塞 open()。
+            exec_ = getattr(dialog, "exec_", None)
+            try:
+                if callable(exec_):
+                    result = exec_()
+                    accepted_value = getattr(dialog, "Accepted", 1)
+                    if result == accepted_value or result is True:
+                        self._on_rename_accepted(dialog, page_id, target_index)
+                else:
+                    show = getattr(dialog, "show", None)
+                    if callable(show):
+                        show()
+            except Exception:
+                pass
+            self._rename_dialog = None
+            try:
+                dialog.deleteLater()
+            except Exception:
+                pass
+            return dialog
+        try:
+            opener = getattr(dialog, "open", None)
+            if callable(opener):
+                opener()
+            else:
+                show = getattr(dialog, "show", None)
+                if callable(show):
+                    show()
+        except Exception:
+            self._rename_dialog = None
+            try:
+                dialog.deleteLater()
+            except Exception:
+                pass
+            return None
+        return dialog
+
+    def _on_rename_accepted(self, dialog, page_id: str, index: int) -> None:
+        try:
+            name = dialog.node_name()
+        except Exception:
+            return
+        self.apply_node_rename(page_id, index, name)
+
+    def _discard_rename_dialog(self, dialog) -> None:
+        if self._rename_dialog is dialog:
+            self._rename_dialog = None
+        try:
+            dialog.deleteLater()
+        except Exception:
+            pass
+
+    def apply_node_rename(self, page_or_id, index: int, label: str):
+        """把节点新名称写入路径草稿并经工作区契约刷新预览。"""
+
+        if isinstance(page_or_id, str):
+            if self._workspace is None:
+                return None
+            try:
+                page = self._workspace.get_page(str(page_or_id))
+            except Exception:
+                page = None
+        else:
+            page = page_or_id
+        if page is None:
+            return None
+        if str(getattr(page, "page_kind", "") or "") == PAGE_KIND_PATH_SLICE:
+            return None
+        name = str(label or "").strip()
+        if not name:
+            return None
+        params = self.params_for(page)
+        nodes = list(draft_nodes(params))
+        try:
+            target_index = int(index)
+        except (TypeError, ValueError):
+            return None
+        if not 0 <= target_index < len(nodes):
+            return None
+        node = nodes[target_index]
+        nodes[target_index] = PathNode(node.x, node.y, name)
+        latest = self.write_path_draft(page, nodes) or page
+        self._refresh_draft_views(latest)
+        return latest
 
     def publish_draft_limit(self, page) -> None:
         self._publish(
@@ -968,6 +1175,14 @@ class SlicingRuntime:
         for provider in self.providers:
             try:
                 provider.clear()
+            except Exception:
+                pass
+        dialog = self._rename_dialog
+        self._rename_dialog = None
+        if dialog is not None:
+            try:
+                dialog.close()
+                dialog.deleteLater()
             except Exception:
                 pass
         self._strip = None

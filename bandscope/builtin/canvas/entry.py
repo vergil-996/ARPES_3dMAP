@@ -13,6 +13,22 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_PAGE_UPDATED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EXT_CANVAS_TEST_SURFACES,
+    EXT_SETTINGS_PAGES,
+    EXT_UI_SLOTS,
+)
+from bandscope.contracts.ui import (
+    AnchorSpec,
+    SettingsPageSpec,
+    SlotContribution,
+    VisibilityPredicate,
+)
+from bandscope.builtin.canvas.context_menu import (
+    create_axes_visibility_action,
+    create_axis_title_menu,
+)
+from bandscope.builtin.canvas.quality_settings import (
+    SETTINGS_PAGE_ID as RENDER_QUALITY_PAGE_ID,
+    create_render_quality_settings_page,
 )
 from bandscope.builtin.canvas.service import CanvasService
 from bandscope.builtin.canvas.test_surfaces import (
@@ -37,6 +53,38 @@ class CanvasPlugin(BandScopePlugin):
         ctx.register_service(CORE_CANVAS, service, version="2.0")
         ctx.contribute(EXT_CANVAS_TEST_SURFACES, Offscreen2DTestSurfaceProvider())
         ctx.contribute(EXT_CANVAS_TEST_SURFACES, Offscreen3DTestSurfaceProvider())
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id="builtin.canvas:menu_axis_title",
+                slot_id="canvas.context_menu",
+                anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
+                order=10.0,
+                when=VisibilityPredicate(view_kinds=("2d", "3d")),
+                action_factory=create_axis_title_menu,
+            ),
+        )
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id="builtin.canvas:menu_axes_visibility",
+                slot_id="canvas.context_menu",
+                anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
+                order=20.0,
+                when=VisibilityPredicate(view_kinds=("3d",)),
+                action_factory=create_axes_visibility_action,
+            ),
+        )
+        ctx.contribute(
+            EXT_SETTINGS_PAGES,
+            SettingsPageSpec(
+                page_id=RENDER_QUALITY_PAGE_ID,
+                title="3D 渲染质量",
+                category="anchor:settings.general",
+                factory=create_render_quality_settings_page,
+                order=20.0,
+            ),
+        )
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, self._on_theme_changed)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_DEACTIVATED, self._on_plugin_deactivated)
         ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, self._on_page_updated)

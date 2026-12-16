@@ -9,9 +9,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bandscope.extensions import trust as trust_module
-from bandscope.extensions.catalog import CATALOG_FILENAME
-from bandscope.extensions.trust import (
+from bandscope.kernel import trust as trust_module
+from bandscope.builtin.updates.catalog import CATALOG_FILENAME
+from bandscope.kernel.trust import (
     PURPOSE_CATALOG,
     PURPOSE_PLUGIN,
     build_signature,

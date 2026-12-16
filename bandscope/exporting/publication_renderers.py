@@ -1968,9 +1968,6 @@ def _fit_layout_3d(fig, ax_img, cbar_ax, width_mm, height_mm, margins_mm, cbar_l
 # 分发与保存
 # ---------------------------------------------------------------------------
 
-_FAMILY_RENDERERS = {}
-
-
 def register_renderer(family):
     def decorator(fn):
         _FAMILY_RENDERERS[family] = fn
@@ -1979,7 +1976,8 @@ def register_renderer(family):
     return decorator
 
 
-_FAMILY_RENDERERS.update({"2d": render_2d, "1d": render_1d, "3d": render_3d})
+#: 渲染族分派表：模块级字面量，导入期不执行更新调用。
+_FAMILY_RENDERERS = {"2d": render_2d, "1d": render_1d, "3d": render_3d}
 
 
 def render_snapshot(snapshot, style, overrides, options, dpi: Optional[int] = None, *, presentation=None) -> Figure:

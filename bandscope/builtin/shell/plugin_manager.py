@@ -12,12 +12,14 @@
 """
 from __future__ import annotations
 
+import inspect
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QUrl
+from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -94,6 +96,8 @@ class CatalogEntryView:
     api_version: str = ""
     notes: str = ""
     reason: str = ""
+    package: Optional[Mapping[str, Any]] = None
+    signature: Optional[Mapping[str, Any]] = None
 
     def resolved_status(self) -> str:
         if self.status_text:
@@ -148,6 +152,8 @@ def catalog_snapshot_from_mapping(
                 status_text = "官方目录中没有此插件"
             else:
                 status_text = status or "无法确认"
+        raw_package = raw.get("package")
+        raw_signature = raw.get("signature")
         entries.append(
             CatalogEntryView(
                 plugin_id=plugin_id,
@@ -161,6 +167,8 @@ def catalog_snapshot_from_mapping(
                 api_version=str(raw.get("api_version") or ""),
                 notes=str(raw.get("notes") or ""),
                 reason=str(raw.get("reason") or ""),
+                package=dict(raw_package) if isinstance(raw_package, Mapping) else None,
+                signature=dict(raw_signature) if isinstance(raw_signature, Mapping) else None,
             )
         )
     return CatalogSnapshot(
@@ -255,6 +263,47 @@ def _coerce_receipt(result: Any, *, fallback_code: str = "") -> CommandReceipt:
 
 #: 后端到外壳上下文操作的弱引用映射（后端对象不持有可直接取回的外壳服务/上下文）。
 _BACKEND_OPS: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+
+
+def catalog_entry_mapping(entry: Any) -> Dict[str, Any]:
+    """把界面上的目录条目转成 `core.updates.download_official_package` 的条目映射。"""
+
+    def field(name: str, default: Any = "") -> Any:
+        if isinstance(entry, Mapping):
+            return entry.get(name, default)
+        return getattr(entry, name, default)
+
+    plugin_id = str(field("plugin_id") or field("id") or "").strip()
+    mapping: Dict[str, Any] = {
+        "plugin_id": plugin_id,
+        "id": plugin_id,
+        "name": str(field("name") or plugin_id),
+        "version": str(field("version") or "").strip(),
+        "requires_app": str(field("requires_app") or ""),
+        "api_version": str(field("api_version") or ""),
+        "signed": bool(field("signed", False)),
+    }
+    package = field("package", None)
+    if isinstance(package, Mapping):
+        mapping["package"] = dict(package)
+    signature = field("signature", None)
+    if isinstance(signature, Mapping):
+        mapping["signature"] = dict(signature)
+    return mapping
+
+
+def _receipt_path(result: Any) -> str:
+    """从回执 result 里取出可打开的本地目录路径。"""
+    if isinstance(result, Mapping):
+        value = result.get("path") or result.get("location") or result.get("directory") or ""
+        return str(value or "").strip()
+    if result is None:
+        return ""
+    if isinstance(result, Path):
+        return str(result)
+    if isinstance(result, str):
+        return result.strip()
+    return str(result).strip()
 
 
 class DefaultPluginAdminBackend(PluginAdminBackend):
@@ -487,10 +536,97 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
             return _coerce_receipt(result)
         return super().open_projects_directory()
 
+    @staticmethod
+    def _install_package_via(admin: Any, path: str, *, replace: bool) -> Tuple[bool, Any]:
+        """调用内核 `install_package`；已安装同 ID 时在对方支持的情况下传 replace=True。"""
+        method = getattr(admin, "install_package", None) or getattr(admin, "install", None)
+        if not callable(method):
+            return False, None
+        accepts_replace: Optional[bool] = None
+        try:
+            signature = inspect.signature(method)
+        except (TypeError, ValueError):
+            signature = None
+        if signature is not None:
+            accepts_replace = "replace" in signature.parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in signature.parameters.values()
+            )
+        if replace and accepts_replace is not False:
+            try:
+                return True, method(path, replace=True)
+            except TypeError as exc:
+                if "replace" not in str(exc):
+                    return True, CommandReceipt(False, "plugin_admin_failed", str(exc))
+                # 内核插件管理服务尚未提供 replace 参数：按现有方法名委托。
+        try:
+            return True, method(path)
+        except Exception as exc:  # noqa: BLE001
+            return True, CommandReceipt(False, "plugin_admin_failed", str(exc))
+
     def install_catalog_entry(self, entry: CatalogEntryView) -> CommandReceipt:
-        result = self._delegate(("install_catalog_entry",), entry)
-        if result is None:
+        """官方目录安装：先经 core.updates 下载并验签，成功后再交给内核安装。"""
+        entry_map = catalog_entry_mapping(entry)
+        plugin_id = entry_map["plugin_id"]
+        updates = self._service(CORE_UPDATES)
+        if updates is None:
+            return CommandReceipt(
+                False,
+                ErrorCode.PLUGIN_NOT_LOADED.value,
+                "从官方目录安装插件需要 core.updates 服务下载并校验插件包（当前运行环境未提供）。",
+            )
+        download = getattr(updates, "download_official_package", None)
+        if not callable(download):
+            return CommandReceipt(
+                False,
+                ErrorCode.PLUGIN_NOT_LOADED.value,
+                "更新服务未实现官方插件包下载接口（download_official_package）。",
+            )
+        try:
+            try:
+                download_result = download(entry_map, target_dir="")
+            except TypeError:
+                download_result = download(entry_map)
+        except Exception as exc:  # noqa: BLE001
+            return CommandReceipt(False, "download_failed", str(exc))
+        download_receipt = _coerce_receipt(download_result, fallback_code="download_failed")
+        if not download_receipt.ok:
+            return CommandReceipt(
+                False,
+                download_receipt.code or "download_failed",
+                download_receipt.message or "官方插件包下载或校验失败。",
+            )
+        package_path = ""
+        if isinstance(download_result, Mapping):
+            package_path = str(download_result.get("path") or "").strip()
+        elif isinstance(download_receipt.result, Mapping):
+            package_path = str(download_receipt.result.get("path") or "").strip()
+        if not package_path:
+            return CommandReceipt(
+                False,
+                ErrorCode.INPUT_UNAVAILABLE.value,
+                "官方插件包下载回执缺少插件包路径，未执行安装。",
+            )
+        admin = self._kernel_admin()
+        if admin is None:
             return self._unsupported("从官方目录安装插件")
+        installed = False
+        if plugin_id:
+            try:
+                installed = any(
+                    info.plugin_id == plugin_id for info in self.list_installed()
+                )
+            except Exception:  # noqa: BLE001
+                installed = False
+        handled, result = self._install_package_via(admin, package_path, replace=installed)
+        if not handled:
+            return self._unsupported("从官方目录安装插件")
+        if isinstance(result, CommandReceipt):
+            return result
+        if result is None:
+            return CommandReceipt(
+                False, "plugin_admin_failed", "内核插件管理接口未返回安装结果。"
+            )
         return _coerce_receipt(result)
 
     def open_install_location(self, plugin_id: str) -> CommandReceipt:
@@ -816,6 +952,16 @@ class PluginManagerPage(QWidget):
             actions_layout = QHBoxLayout(actions)
             actions_layout.setContentsMargins(4, 2, 4, 2)
             actions_layout.setSpacing(6)
+            location = QPushButton("位置", actions)
+            location.setObjectName(f"pluginLocationButton::{info.plugin_id}")
+            location.setCursor(Qt.PointingHandCursor)
+            location.setAutoDefault(False)
+            location.setToolTip("在文件管理器中打开该插件的安装位置。")
+            theme.style_push_button(location, "secondary")
+            location.clicked.connect(
+                lambda _checked=False, pid=info.plugin_id: self._open_install_location(pid)
+            )
+            actions_layout.addWidget(location)
             toggle = QPushButton("停用" if info.enabled else "启用", actions)
             toggle.setObjectName(f"pluginToggleButton::{info.plugin_id}")
             toggle.setCursor(Qt.PointingHandCursor)
@@ -1002,12 +1148,50 @@ class PluginManagerPage(QWidget):
             except Exception:
                 pass
 
+    def _open_in_file_manager(self, path: Any, *, title: str) -> bool:
+        """用系统文件管理器打开本地目录；路径不存在或打开失败时给出提示。"""
+        target = _receipt_path(path)
+        if not target:
+            self._report(title, "没有可打开的目录路径。", warning=True)
+            return False
+        if not Path(target).exists():
+            self._report(title, f"路径不存在：{target}", warning=True)
+            return False
+        try:
+            opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(target)))
+        except Exception as exc:  # noqa: BLE001
+            self._report(title, f"无法打开文件管理器：{exc}", warning=True)
+            return False
+        if not opened:
+            self._report(title, f"无法打开文件管理器：{target}", warning=True)
+        return opened
+
     def _open_projects_directory(self) -> CommandReceipt:
         try:
             receipt = self._backend.open_projects_directory()
         except Exception as exc:  # noqa: BLE001
             receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
         self._report_receipt("打开制作目录", receipt)
+        if getattr(receipt, "ok", False):
+            target = _receipt_path(getattr(receipt, "result", None))
+            if not target:
+                try:
+                    target = str(self._backend.projects_directory() or "")
+                except Exception:  # noqa: BLE001
+                    target = ""
+            self._open_in_file_manager(target, title="打开制作目录")
+        return receipt
+
+    def _open_install_location(self, plugin_id: str) -> CommandReceipt:
+        try:
+            receipt = self._backend.open_install_location(str(plugin_id))
+        except Exception as exc:  # noqa: BLE001
+            receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
+        self._report_receipt("打开安装位置", receipt)
+        if getattr(receipt, "ok", False):
+            self._open_in_file_manager(
+                getattr(receipt, "result", None), title="打开安装位置"
+            )
         return receipt
 
     def _on_import_folder_clicked(self) -> None:

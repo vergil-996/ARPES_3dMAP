@@ -10,14 +10,24 @@ from __future__ import annotations
 import copy
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
 from bandscope.contracts.errors import StalePluginInstanceError
-from bandscope.contracts.services import CORE_CANVAS, CORE_WORKSPACE
+from bandscope.contracts.services import CORE_CANVAS, CORE_WORKSPACE, EXT_PAGE_TYPES
 from bandscope.core.axis_interval import AxisInterval, AxisSpace, nearest_index
+from bandscope.core.display_target import DisplayTarget
+from bandscope.core.camera_pose import (
+    DEFAULT_AZIMUTH,
+    DEFAULT_ELEVATION,
+    DEFAULT_ROLL,
+    MAX_DISTANCE,
+    MIN_DISTANCE,
+    clamp_elevation,
+    wrap_signed_degrees,
+)
 from bandscope.core.display_style import (
     INDEPENDENT_MODE,
     new_display_style,
@@ -31,17 +41,27 @@ from bandscope.core.opacity_curve import (
 )
 from bandscope.processing.local_enhancement import cumulative_histogram
 
-#: 默认输出色带名称（与 ``bandscope.ui.colormap_selector`` 保持一致）。
+#: 默认输出色带名称（与 ``bandscope.rendering.color_mapping`` 保持一致）。
 DEFAULT_COLORMAP = "magma"
 
-#: 默认等轴 3D 视角常量（与 ``bandscope.ui.camera_view_controls`` 一致）。
-DEFAULT_CAMERA_AZIMUTH = 45.0
-DEFAULT_CAMERA_ELEVATION = math.degrees(math.asin(1.0 / math.sqrt(3.0)))
-DEFAULT_CAMERA_ROLL = 0.0
+#: 局部增强选区变化时广播当前调整对象的显示样式（契约外插件间事件协作）。
+EXTERNAL_STYLE_SYNC_TOPIC = "builtin.local_enhancement.display_style_sync"
+
+#: 外部显示目标接受写入的样式键（色带名仍走页面级 colormap 参数）。
+EXTERNAL_TARGET_WRITABLE: Tuple[str, ...] = (
+    "levels",
+    "colormap_range",
+    "intensity_map",
+)
+
+#: 默认等轴 3D 视角常量（来自 ``bandscope.core.camera_pose``）。
+DEFAULT_CAMERA_AZIMUTH = DEFAULT_AZIMUTH
+DEFAULT_CAMERA_ELEVATION = DEFAULT_ELEVATION
+DEFAULT_CAMERA_ROLL = DEFAULT_ROLL
 DEFAULT_CAMERA_DISTANCE = 300.0
 
-MIN_CAMERA_DISTANCE = 0.01
-MAX_CAMERA_DISTANCE = 1.0e6
+MIN_CAMERA_DISTANCE = MIN_DISTANCE
+MAX_CAMERA_DISTANCE = MAX_DISTANCE
 
 _CAMERA_FIELDS: Tuple[str, ...] = ("azimuth", "elevation", "roll", "distance")
 
@@ -59,17 +79,11 @@ def _finite(value: Any, default: float) -> float:
 
 
 def _wrap_signed_degrees(value: Any) -> float:
-    wrapped = math.fmod(_finite(value, 0.0), 360.0)
-    if wrapped <= -180.0:
-        wrapped += 360.0
-    elif wrapped > 180.0:
-        wrapped -= 360.0
-    return 0.0 if wrapped == 0.0 else wrapped
+    return wrap_signed_degrees(_finite(value, 0.0))
 
 
 def _clamp_elevation(value: Any) -> float:
-    clamped = max(-90.0, min(90.0, _finite(value, 0.0)))
-    return 0.0 if clamped == 0.0 else clamped
+    return clamp_elevation(_finite(value, 0.0))
 
 
 def _clamp_distance(value: Any) -> float:
@@ -84,6 +98,26 @@ def _normalize_angle(value: Any) -> float:
     if not math.isfinite(number):
         raise ValueError("旋转角度必须是有限数值。")
     return max(-360.0, min(360.0, round(number, 2)))
+
+
+@dataclass(frozen=True)
+class ExternalDisplayTarget:
+    """非页型目标（局部增强的区域 / 共同样式 / 全部显示）的显示样式快照。
+
+    - ``kind``：``region`` / ``common`` / ``show_all``；
+    - ``target_id``：区域 id（``show_all`` 为空）；
+    - ``style`` / ``colormap``：卡片回显样式；
+    - ``editable``：当前是否允许编辑。
+    """
+
+    kind: str
+    target_id: Optional[str] = None
+    style: Mapping[str, Any] = field(default_factory=dict)
+    colormap: str = DEFAULT_COLORMAP
+    editable: bool = True
+
+    def descriptor(self) -> Tuple[str, Optional[str]]:
+        return (self.kind, self.target_id)
 
 
 @dataclass(frozen=True)
@@ -237,14 +271,29 @@ class DisplayControlsService:
         self._camera_poses: Dict[str, Dict[str, float]] = {}
         self._rotations: Dict[str, RotationController] = {}
         self._intervals: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._bars: Dict[str, List[Any]] = {}
+        self._interval_binder: Any = None
+        self._param_write_depth = 0
         self._active_view_id: Optional[str] = None
         self._active_page_id: Optional[str] = None
+        self._external_targets: Dict[str, ExternalDisplayTarget] = {}
+        self._external_subscription: Any = None
+        if ctx is not None:
+            subscribe = getattr(ctx, "subscribe", None)
+            if callable(subscribe):
+                try:
+                    self._external_subscription = subscribe(
+                        EXTERNAL_STYLE_SYNC_TOPIC, self.handle_display_style_sync
+                    )
+                except Exception:
+                    self._external_subscription = None
 
     # ------------------------------------------------------------------ 生命周期
     def health_check(self) -> bool:
         return not self._closed
 
     def close(self) -> None:
+        subscription = None
         with self._lock:
             if self._closed:
                 return
@@ -255,8 +304,20 @@ class DisplayControlsService:
             self._camera_poses.clear()
             self._rotations.clear()
             self._intervals.clear()
+            self._bars.clear()
+            self._external_targets.clear()
+            self._interval_binder = None
+            self._param_write_depth = 0
             self._active_view_id = None
             self._active_page_id = None
+            subscription = self._external_subscription
+            self._external_subscription = None
+        disposer = getattr(subscription, "dispose", None)
+        if callable(disposer):
+            try:
+                disposer()
+            except Exception:
+                pass
 
     def _guard(self) -> None:
         if self._closed:
@@ -293,6 +354,66 @@ class DisplayControlsService:
                 publisher(f"{self._plugin_id}.{event}", dict(body))
             except Exception:  # noqa: BLE001 - Harness/已封口上下文不允许时忽略广播
                 pass
+
+    # ------------------------------------------------------------------ 底栏登记与重入保护
+    def attach_interval_binder(self, binder: Any) -> None:
+        self._guard()
+        self._interval_binder = binder
+        if binder is not None and callable(getattr(binder, "refresh", None)):
+            try:
+                binder.refresh()
+            except Exception:  # noqa: BLE001 - 绑定失败不得打断插件激活
+                pass
+
+    def register_bar(self, kind: str, widget: Any) -> None:
+        key = str(kind or "")
+        if not key or widget is None:
+            return
+        with self._lock:
+            items = self._bars.setdefault(key, [])
+            if widget not in items:
+                items.append(widget)
+        binder = self._interval_binder
+        if binder is not None and callable(getattr(binder, "bar_registered", None)):
+            try:
+                binder.bar_registered(key, widget)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def unregister_bar(self, kind: str, widget: Any) -> None:
+        key = str(kind or "")
+        with self._lock:
+            items = self._bars.get(key)
+            if items is not None:
+                try:
+                    items.remove(widget)
+                except ValueError:
+                    pass
+                if not items:
+                    self._bars.pop(key, None)
+        binder = self._interval_binder
+        if binder is not None and callable(getattr(binder, "bar_unregistered", None)):
+            try:
+                binder.bar_unregistered(key, widget)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def registered_bars(self, kind: str) -> Tuple[Any, ...]:
+        with self._lock:
+            return tuple(self._bars.get(str(kind or ""), ()))
+
+    def begin_param_write(self) -> None:
+        with self._lock:
+            self._param_write_depth += 1
+
+    def end_param_write(self) -> None:
+        with self._lock:
+            self._param_write_depth = max(0, self._param_write_depth - 1)
+
+    @property
+    def in_param_write(self) -> bool:
+        with self._lock:
+            return self._param_write_depth > 0
 
     # ------------------------------------------------------------------ 页面参数写回
     def _service(self, service_id: str) -> Any:
@@ -353,27 +474,31 @@ class DisplayControlsService:
         resolved_page = str(page_id) if page_id else self._page_id_for_view(view_id)
         if workspace is None or not resolved_page:
             return None
+        self.begin_param_write()
         try:
-            receipt = workspace.update_page_params(
-                resolved_page, dict(params), recompute=False
-            )
-        except Exception:
-            receipt = None
-        views = []
-        if view_id:
-            views.append(str(view_id))
-        for vid in self._view_ids_for_page(resolved_page):
-            if vid not in views:
-                views.append(vid)
-        canvas = self._service(CORE_CANVAS)
-        refresher = getattr(canvas, "refresh_view", None) if canvas is not None else None
-        if callable(refresher):
-            for vid in views:
-                try:
-                    refresher(vid)
-                except Exception:
-                    pass
-        return receipt
+            try:
+                receipt = workspace.update_page_params(
+                    resolved_page, dict(params), recompute=False
+                )
+            except Exception:
+                receipt = None
+            views = []
+            if view_id:
+                views.append(str(view_id))
+            for vid in self._view_ids_for_page(resolved_page):
+                if vid not in views:
+                    views.append(vid)
+            canvas = self._service(CORE_CANVAS)
+            refresher = getattr(canvas, "refresh_view", None) if canvas is not None else None
+            if callable(refresher):
+                for vid in views:
+                    try:
+                        refresher(vid)
+                    except Exception:
+                        pass
+            return receipt
+        finally:
+            self.end_param_write()
 
     def load_page_state(
         self,
@@ -450,11 +575,276 @@ class DisplayControlsService:
         if changed:
             self._notify("active_changed", {"view_id": new_view, "page_id": new_page})
 
-    # ------------------------------------------------------------------ 显示样式
+    # ------------------------------------------------------------------ 显示目标（可选协议）
     @staticmethod
     def _page_key(page_id: Optional[str]) -> str:
         return str(page_id) if page_id else ""
 
+    def _workspace_page(self, page_id: str) -> Any:
+        workspace = self._service(CORE_WORKSPACE)
+        if workspace is None:
+            return None
+        getter = getattr(workspace, "get_page", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(str(page_id))
+        except Exception:
+            return None
+
+    def _display_target(self, page_id: str) -> Optional[DisplayTarget]:
+        key = self._page_key(page_id)
+        if not key:
+            return None
+        page = self._workspace_page(key)
+        if page is None:
+            return None
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        page_kind = str(getattr(page, "page_kind", "") or "")
+        if not page_kind:
+            return None
+        try:
+            contributions = ctx.contributions(EXT_PAGE_TYPES) or ()
+        except Exception:
+            return None
+        for item in contributions:
+            if str(getattr(item, "page_kind", "") or "") != page_kind:
+                continue
+            resolver = getattr(item, "display_target", None)
+            if not callable(resolver):
+                return None
+            try:
+                target = resolver(page)
+            except Exception:
+                return None
+            if isinstance(target, DisplayTarget):
+                return target
+            return None
+        return None
+
+    def display_target(self, page_id: Optional[str] = None) -> Optional[DisplayTarget]:
+        """返回页面当前显示目标（可选协议）；没有目标返回 None。"""
+
+        self._guard()
+        key = self._page_key(page_id if page_id is not None else self._active_page_id)
+        if not key:
+            return None
+        external = self._external_target_for_key(key)
+        if external is not None:
+            return DisplayTarget(
+                style=copy.deepcopy(dict(external.style)),
+                write=lambda _updates: {},
+                editable=bool(external.editable),
+                writable=EXTERNAL_TARGET_WRITABLE,
+                mixed=(),
+                target_id=f"{external.kind}:{external.target_id or ''}",
+            )
+        return self._display_target(key)
+
+    # ------------------------------------------------------------------ 外部显示目标（事件同步）
+    @staticmethod
+    def _parse_external_target(raw: Any) -> Tuple[str, Optional[str]]:
+        kind = ""
+        target_id: Optional[str] = None
+        if isinstance(raw, Mapping):
+            kind = str(raw.get("kind") or raw.get("type") or "")
+            target_id = raw.get("id", raw.get("target_id"))
+        elif isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            kind = str(raw[0] or "")
+            target_id = raw[1]
+        kind = kind.strip().lower()
+        if target_id is not None:
+            target_id = str(target_id)
+            if not target_id:
+                target_id = None
+        return kind, target_id
+
+    def _external_target_for_key(self, key: str) -> Optional[ExternalDisplayTarget]:
+        with self._lock:
+            return self._external_targets.get(key)
+
+    def external_display_target(
+        self, page_id: Optional[str] = None
+    ) -> Optional[ExternalDisplayTarget]:
+        """返回页面当前的外部显示目标（局部增强选中的区域 / 共同样式 / 全部显示）。"""
+
+        self._guard()
+        key = self._page_key(page_id if page_id is not None else self._active_page_id)
+        if not key:
+            return None
+        return self._external_target_for_key(key)
+
+    def _notify_external_echo(self, key: str) -> None:
+        """把外部目标样式回显给卡片（只更新内存态与监听器，不写页面参数）。"""
+        try:
+            style = self.display_style(key)
+            colormap = self.colormap(key)
+        except Exception:
+            return
+        self._notify(
+            "style_changed",
+            {
+                "page_id": key,
+                "style": copy.deepcopy(style),
+                "colormap": colormap,
+                "echo": True,
+            },
+        )
+
+    def handle_display_style_sync(self, payload: Any = None) -> bool:
+        """消费 ``builtin.local_enhancement.display_style_sync`` 事件。
+
+        目标切换回背景时清除外部目标（恢复页面级写入）；其他目标只更新内存
+        目标与卡片回显，不触碰页面参数。返回事件是否被处理。
+        """
+        if self._closed or not isinstance(payload, Mapping):
+            return False
+        key = self._page_key(payload.get("page_id"))
+        if not key:
+            return False
+        kind, target_id = self._parse_external_target(payload.get("target"))
+        if kind in ("", "background"):
+            with self._lock:
+                self._external_targets.pop(key, None)
+            self._notify_external_echo(key)
+            return True
+        raw_style = payload.get("style")
+        if not isinstance(raw_style, Mapping):
+            return False
+        with self._lock:
+            previous = self._external_targets.get(key)
+            fallback_colormap = str(self._colormaps.get(key, DEFAULT_COLORMAP) or DEFAULT_COLORMAP)
+        colormap = str(payload.get("colormap") or "").strip()
+        if not colormap:
+            colormap = (
+                str(previous.colormap or "").strip()
+                if previous is not None
+                else ""
+            ) or fallback_colormap
+        editable_raw = payload.get("editable", True)
+        editable = bool(editable_raw)
+        target = ExternalDisplayTarget(
+            kind=kind,
+            target_id=target_id,
+            style=copy.deepcopy(dict(raw_style)),
+            colormap=colormap,
+            editable=editable,
+        )
+        with self._lock:
+            self._external_targets[key] = target
+        self._notify_external_echo(key)
+        return True
+
+    def _external_write(
+        self,
+        key: str,
+        target: ExternalDisplayTarget,
+        style: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        if not target.editable:
+            return self.display_style(key)
+        updated = copy.deepcopy(dict(style))
+        with self._lock:
+            current = self._external_targets.get(key)
+            if current is None:
+                return self.display_style(key)
+            updated_target = ExternalDisplayTarget(
+                kind=current.kind,
+                target_id=current.target_id,
+                style=copy.deepcopy(updated),
+                colormap=current.colormap,
+                editable=current.editable,
+            )
+            self._external_targets[key] = updated_target
+        self._notify(
+            "style_changed",
+            {
+                "page_id": key,
+                "style": copy.deepcopy(updated),
+                "target": True,
+                "external_target": [
+                    updated_target.kind,
+                    updated_target.target_id,
+                ],
+            },
+        )
+        return self.display_style(key)
+
+    @staticmethod
+    def _merge_target_style(base: Dict[str, Any], target: DisplayTarget) -> None:
+        style = target.style if isinstance(target.style, Mapping) else {}
+        for key, value in style.items():
+            try:
+                if key == "levels":
+                    if isinstance(value, (list, tuple)) and len(value) == 3:
+                        current = tuple(base.get("levels", (0.0, 50.0, 100.0)))
+                        if len(current) != 3:
+                            current = (0.0, 50.0, 100.0)
+                        base["levels"] = tuple(
+                            float(current[index]) if item is None else float(item)
+                            for index, item in enumerate(value)
+                        )
+                elif key == "colormap_range":
+                    if isinstance(value, (list, tuple)) and len(value) == 2:
+                        current = tuple(base.get("colormap_range", (0.0, 1.0)))
+                        if len(current) != 2:
+                            current = (0.0, 1.0)
+                        base["colormap_range"] = tuple(
+                            float(current[index]) if item is None else float(item)
+                            for index, item in enumerate(value)
+                        )
+                elif value is not None:
+                    base[str(key)] = copy.deepcopy(value)
+            except (TypeError, ValueError):
+                continue
+
+    def _target_write(
+        self,
+        page_id: str,
+        target: DisplayTarget,
+        updates: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        key = self._page_key(page_id)
+        if not target.editable:
+            return self.display_style(key)
+        filtered = {
+            str(name): copy.deepcopy(value)
+            for name, value in updates.items()
+            if value is not None and target.supports(str(name))
+        }
+        if not filtered:
+            return self.display_style(key)
+        try:
+            params = target.write(dict(filtered))
+        except Exception:
+            params = None
+        if isinstance(params, Mapping) and params:
+            self._write_page_params(key, dict(params))
+        style = self.display_style(key)
+        self._notify("style_changed", {"page_id": key, "style": copy.deepcopy(style), "target": True})
+        return style
+
+    def refresh_page_state(self, page_id: Optional[str], params: Mapping[str, Any]) -> None:
+        """外部页面参数更新后回读状态，并在当前聚焦页触发控件同步。"""
+
+        self._guard()
+        key = self._page_key(page_id)
+        if not key:
+            return
+        self.load_page_state(key, params if isinstance(params, Mapping) else {})
+        if key == self._page_key(self._active_page_id):
+            payload: Dict[str, Any] = {
+                "page_id": key,
+                "style": self.display_style(key),
+            }
+            if self._external_target_for_key(key) is not None:
+                # 外部目标激活时广播的是目标样式（卡片回显），不得让局部增强当成编辑提交。
+                payload["echo"] = True
+            self._notify("style_changed", payload)
+
+    # ------------------------------------------------------------------ 显示样式
     def display_style(self, page_id: Optional[str] = None) -> Dict[str, Any]:
         self._guard()
         key = self._page_key(page_id)
@@ -462,13 +852,43 @@ class DisplayControlsService:
             style = self._styles.get(key)
             if style is None:
                 style = new_display_style()
-            return copy.deepcopy(style)
+            result = copy.deepcopy(style)
+        external = self._external_target_for_key(key)
+        if external is not None:
+            self._merge_target_style(result, DisplayTarget(style=external.style))
+            return result
+        target = self._display_target(key)
+        if target is not None:
+            self._merge_target_style(result, target)
+        return result
 
     def set_display_style(self, page_id: Optional[str], style: Any) -> Dict[str, Any]:
         self._guard()
         key = self._page_key(page_id)
         if not isinstance(style, Mapping):
             style = new_display_style()
+        external = self._external_target_for_key(key)
+        if external is not None:
+            if not style.get("display_mode") == INDEPENDENT_MODE:
+                canonical = with_display_mode(dict(style), INDEPENDENT_MODE)
+            else:
+                canonical = dict(style)
+            canonical = resolved_display_style(canonical)
+            return self._external_write(key, external, canonical)
+        target = self._display_target(key)
+        if target is not None:
+            updates: Dict[str, Any] = {}
+            if style.get("levels") is not None:
+                updates["levels"] = style.get("levels")
+            if style.get("colormap_range") is not None:
+                updates["colormap_range"] = style.get("colormap_range")
+            if style.get("intensity_map") is not None:
+                updates["intensity_map"] = style.get("intensity_map")
+            if style.get("colormap") is not None:
+                updates["colormap"] = style.get("colormap")
+            if updates:
+                return self._target_write(key, target, updates)
+            return self.display_style(key)
         if not style.get("display_mode") == INDEPENDENT_MODE:
             canonical = with_display_mode(dict(style), INDEPENDENT_MODE)
         else:
@@ -492,6 +912,58 @@ class DisplayControlsService:
         opacity_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         self._guard()
+        key = self._page_key(page_id)
+        external = self._external_target_for_key(key)
+        if external is not None:
+            current = self.display_style(key)
+            points_changed = opacity_points is not None
+            interpolation_changed = opacity_interpolation is not None
+            opacity_section = (
+                current.get("opacity")
+                if isinstance(current.get("opacity"), Mapping)
+                else {}
+            )
+            points = normalize_opacity_points(
+                opacity_points
+                if points_changed
+                else opacity_section.get("points")
+            )
+            if interpolation_changed:
+                interpolation = normalize_opacity_interpolation(
+                    opacity_interpolation, OPACITY_LINEAR
+                )
+            else:
+                interpolation = normalize_opacity_interpolation(
+                    opacity_section.get("interpolation"), OPACITY_LINEAR
+                )
+            segments = opacity_segments
+            if segments is None and not points_changed and not interpolation_changed:
+                segments = opacity_section.get("segments")
+            style = new_display_style(
+                levels if levels is not None else current.get("levels"),
+                opacity_mode
+                if opacity_mode is not None
+                else current.get("opacity_mode"),
+                colormap_range
+                if colormap_range is not None
+                else current.get("colormap_range"),
+                points,
+                opacity_interpolation=interpolation,
+                opacity_segments=segments,
+            )
+            return self._external_write(key, external, resolved_display_style(style))
+        target = self._display_target(key)
+        if target is not None:
+            updates: Dict[str, Any] = {}
+            if levels is not None:
+                updates["levels"] = tuple(levels)
+            if colormap_range is not None:
+                updates["colormap_range"] = tuple(colormap_range)
+            if opacity_mode is not None:
+                updates["intensity_map"] = str(opacity_mode)
+            if updates:
+                return self._target_write(key, target, updates)
+            return self.display_style(key)
         current = self.display_style(page_id)
         points_changed = opacity_points is not None
         interpolation_changed = opacity_interpolation is not None
@@ -555,6 +1027,14 @@ class DisplayControlsService:
     def colormap(self, page_id: Optional[str] = None) -> str:
         self._guard()
         key = self._page_key(page_id)
+        external = self._external_target_for_key(key)
+        if external is not None and str(external.colormap or "").strip():
+            return str(external.colormap).strip()
+        target = self._display_target(key)
+        if target is not None and isinstance(target.style, Mapping):
+            raw = target.style.get("colormap")
+            if raw is not None and str(raw).strip():
+                return str(raw).strip()
         with self._lock:
             return str(self._colormaps.get(key, DEFAULT_COLORMAP) or DEFAULT_COLORMAP)
 
@@ -562,6 +1042,31 @@ class DisplayControlsService:
         self._guard()
         key = self._page_key(page_id)
         value = str(name or "").strip() or DEFAULT_COLORMAP
+        external = self._external_target_for_key(key)
+        if external is not None:
+            with self._lock:
+                self._colormaps[key] = value
+                current = self._external_targets.get(key)
+                if current is not None:
+                    self._external_targets[key] = ExternalDisplayTarget(
+                        kind=current.kind,
+                        target_id=current.target_id,
+                        style=current.style,
+                        colormap=value,
+                        editable=current.editable,
+                    )
+            self._write_page_params(key, {"colormap": value})
+            self._notify(
+                "style_changed",
+                {"page_id": key, "colormap": value, "echo": True},
+            )
+            return value
+        target = self._display_target(key)
+        if target is not None and target.editable and target.supports("colormap"):
+            with self._lock:
+                self._colormaps[key] = value
+            self._target_write(key, target, {"colormap": value})
+            return value
         with self._lock:
             self._colormaps[key] = value
         self._write_page_params(key, {"colormap": value})
@@ -759,6 +1264,9 @@ __all__ = [
     "DEFAULT_CAMERA_ELEVATION",
     "DEFAULT_CAMERA_ROLL",
     "DEFAULT_CAMERA_DISTANCE",
+    "EXTERNAL_STYLE_SYNC_TOPIC",
+    "EXTERNAL_TARGET_WRITABLE",
+    "ExternalDisplayTarget",
     "RotationRequest",
     "RotationController",
     "default_camera_pose",

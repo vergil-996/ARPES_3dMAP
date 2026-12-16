@@ -17,6 +17,15 @@ from bandscope.builtin.display_controls.render_support import (
 from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload
+from bandscope.core.axis_interval import AxisInterval, AxisSpace, nearest_index
+from bandscope.core.axis_units import resolve_axis_unit
+from bandscope.core.display_style import new_display_style, resolved_display_style
+from bandscope.core.interval_binding import (
+    INTERVAL_KIND_AXIS,
+    INTERVAL_KIND_TIME,
+    IntervalBinding,
+)
+from bandscope.core.slice_locator_scene import SliceLocatorScene
 
 #: 数据服务从页面 params 读取的显示状态键（与 ``builtin.data`` 的 _KNOWN_DISPLAY_KEYS 对齐）。
 _DISPLAY_KEYS = (
@@ -112,6 +121,283 @@ def _normalize_home_params(raw: Any) -> Dict[str, Any]:
             raise ValueError("rotation_deg 必须是有限数值。")
         params["rotation_deg"] = number
     return params
+
+#: 空间轴下标 → 角色名（与数据服务 / 切片参数口径一致）。
+_SPATIAL_ROLES = ("X", "Y", "E")
+
+
+def _looks_like_index_coords(values: Any) -> bool:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        return True
+    forward = np.arange(arr.size, dtype=np.float64)
+    backward = forward[::-1]
+    return bool(np.allclose(arr, forward) or np.allclose(arr, backward))
+
+
+def _axis_space_from_spec(axis: Any, *, key: str) -> AxisSpace:
+    values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+    label = str(getattr(axis, "label", "") or "").strip()
+    unit = str(getattr(axis, "unit", "") or "").strip()
+    if key == "delay":
+        label = label or "时间"
+        unit = resolve_axis_unit("delay", unit)
+    source = "index" if _looks_like_index_coords(values) else "file"
+    return AxisSpace(key, values, label=label or None, unit=unit, source=source)
+
+
+def _apply_axis_domain(space: AxisSpace, params: Mapping[str, Any]) -> None:
+    domain = params.get("axis_domain")
+    if not isinstance(domain, Mapping):
+        return
+    minimum = domain.get("minimum")
+    maximum = domain.get("maximum")
+    if minimum is None or maximum is None:
+        return
+    try:
+        low = max(float(space.minimum), float(minimum))
+        high = min(float(space.maximum), float(maximum))
+    except (TypeError, ValueError):
+        return
+    if high < low:
+        low = high = float(minimum)
+    space.minimum = low
+    space.maximum = high
+
+
+def _parse_slice_axis(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, np.integer)):
+        index = int(value)
+        return index if 0 <= index <= 2 else None
+    if isinstance(value, str):
+        name = value.strip().upper()
+        if name in _SPATIAL_ROLES:
+            return _SPATIAL_ROLES.index(name)
+    return None
+
+
+def _coerce_crop_bounds(raw: Any) -> Optional[list]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or len(raw) != 6:
+        return None
+    result = []
+    for item in raw:
+        if isinstance(item, bool):
+            return None
+        try:
+            result.append(int(item))
+        except (TypeError, ValueError):
+            return None
+    return result
+
+
+def _home_slice_axis(params: Mapping[str, Any]) -> Optional[int]:
+    """主页呈现单层切片时返回被塌缩的空间轴下标，否则返回 None。"""
+    info = params.get("slice_info")
+    if isinstance(info, Mapping) and info.get("axis") is not None:
+        axis = _parse_slice_axis(info.get("axis"))
+        if axis is not None:
+            return axis
+    if params.get("slice_axis") is not None:
+        axis = _parse_slice_axis(params.get("slice_axis"))
+        if axis is not None:
+            return axis
+    crop = _coerce_crop_bounds(params.get("crop_bounds"))
+    if crop is not None:
+        collapsed = []
+        for index in range(3):
+            low, high = crop[2 * index], crop[2 * index + 1]
+            low, high = min(low, high), max(low, high)
+            if low == high:
+                collapsed.append(index)
+        return collapsed[0] if len(collapsed) == 1 else None
+    regions = params.get("crop_regions")
+    if isinstance(regions, (list, tuple)) and regions:
+        first = regions[0]
+        if isinstance(first, Mapping) and str(first.get("view") or "") == "3d":
+            axes = list(first.get("axes") or [])
+            bounds = list(first.get("bounds") or [])
+            if len(axes) == 3 and len(bounds) == 6:
+                flat = [index for index in range(3) if bounds[2 * index] == bounds[2 * index + 1]]
+                return flat[0] if len(flat) == 1 else None
+    return None
+
+
+def _home_slice_index(params: Mapping[str, Any], axis_index: int, space: AxisSpace) -> Optional[int]:
+    info = params.get("slice_info")
+    if isinstance(info, Mapping) and _parse_slice_axis(info.get("axis")) == axis_index:
+        if info.get("index") is not None:
+            try:
+                return int(info.get("index"))
+            except (TypeError, ValueError):
+                pass
+    if params.get("slice_axis") is not None and _parse_slice_axis(params.get("slice_axis")) == axis_index:
+        if params.get("slice_index") is not None:
+            try:
+                return int(params.get("slice_index"))
+            except (TypeError, ValueError):
+                pass
+    crop = _coerce_crop_bounds(params.get("crop_bounds"))
+    if crop is not None:
+        low, high = crop[2 * axis_index], crop[2 * axis_index + 1]
+        low, high = min(low, high), max(low, high)
+        if low == high:
+            return int(low)
+    regions = params.get("crop_regions")
+    if isinstance(regions, (list, tuple)) and regions:
+        first = regions[0]
+        if isinstance(first, Mapping) and str(first.get("view") or "") == "3d":
+            bounds = list(first.get("bounds") or [])
+            if len(bounds) == 6 and bounds[2 * axis_index] == bounds[2 * axis_index + 1]:
+                if space.coords.size:
+                    return int(nearest_index(space.coords, float(bounds[2 * axis_index])))
+    return None
+
+
+def _home_time_interval(params: Mapping[str, Any], space: AxisSpace) -> Optional[AxisInterval]:
+    coords = space.coords
+    if coords.size == 0:
+        return None
+    interval = None
+    frame_raw = params.get("frame_index")
+    range_raw = params.get("time_range")
+    if frame_raw is not None:
+        try:
+            index = int(frame_raw)
+        except (TypeError, ValueError):
+            index = 0
+        interval = AxisInterval.from_indices(coords, index, index, locked=True, axis_key="delay")
+    elif range_raw is not None:
+        if not isinstance(range_raw, (str, bytes)) and isinstance(range_raw, (list, tuple)) and len(range_raw) == 2:
+            try:
+                low, high = int(range_raw[0]), int(range_raw[1])
+            except (TypeError, ValueError):
+                low, high = 0, 0
+            interval = AxisInterval.from_indices(coords, low, high, axis_key="delay")
+            if interval is not None and interval.length == 0.0:
+                interval.set_locked(True)
+    else:
+        state = params.get("time_interval")
+        if isinstance(state, Mapping):
+            candidate = AxisInterval.from_dict(copy.deepcopy(dict(state)), default_axis_key="delay")
+            if candidate is not None and str(candidate.axis_key or "delay") == "delay":
+                interval = candidate
+        if interval is None:
+            interval = AxisInterval.from_indices(coords, 0, 0, locked=True, axis_key="delay")
+    if interval is not None:
+        interval.set_bounds(space.minimum, space.maximum)
+        if interval.length == 0.0:
+            interval.set_locked(True)
+    return interval
+
+
+def _home_locator_display(params: Mapping[str, Any]):
+    raw = params.get("display_style") if isinstance(params, Mapping) else None
+    try:
+        style = resolved_display_style(dict(raw)) if isinstance(raw, Mapping) else new_display_style()
+    except Exception:
+        style = new_display_style()
+    try:
+        levels = tuple(float(value) for value in style.get("levels", (0.0, 50.0, 100.0)))[:3]
+    except (TypeError, ValueError):
+        levels = (0.0, 50.0, 100.0)
+    if len(levels) != 3:
+        levels = (0.0, 50.0, 100.0)
+    cmap = str(params.get("colormap") or "magma") if isinstance(params, Mapping) else "magma"
+    opacity_mode = str(style.get("opacity_mode") or "linear")
+    return (levels, cmap, opacity_mode)
+
+
+def _home_axis_interval(params: Mapping[str, Any], space: AxisSpace, axis_index: int) -> Optional[AxisInterval]:
+    interval = None
+    state = params.get("axis_interval")
+    if isinstance(state, Mapping):
+        candidate = AxisInterval.from_dict(copy.deepcopy(dict(state)), default_axis_key=space.key)
+        if candidate is not None and str(candidate.axis_key or space.key) == space.key:
+            interval = candidate
+    if interval is None:
+        index = _home_slice_index(params, axis_index, space)
+        if index is not None and space.coords.size:
+            index = max(0, min(int(space.coords.size) - 1, int(index)))
+            position = float(space.coords[index])
+            position = min(max(position, space.minimum), space.maximum)
+            interval = AxisInterval(
+                space.minimum, space.maximum, low=position, up=position,
+                locked=True, axis_key=space.key,
+            )
+    if interval is None and params.get("low") is not None:
+        try:
+            low = int(params.get("low"))
+            up = int(params.get("up", low))
+        except (TypeError, ValueError):
+            low = up = 0
+        interval = AxisInterval.from_indices(space.coords, low, up, axis_key=space.key)
+    if interval is None:
+        interval = space.as_interval()
+    else:
+        interval.set_bounds(space.minimum, space.maximum)
+    return interval
+
+
+def _home_time_write_params(space: AxisSpace, interval: AxisInterval) -> Dict[str, Any]:
+    low_idx, up_idx = interval.to_indices(space.coords)
+    low_idx, up_idx = int(low_idx), int(up_idx)
+    if low_idx == up_idx:
+        return {
+            "frame_index": low_idx,
+            "time_range": None,
+            "time_interval": interval.as_dict(),
+        }
+    return {
+        "frame_index": None,
+        "time_range": [low_idx, up_idx],
+        "time_interval": interval.as_dict(),
+    }
+
+
+def _home_axis_write_params(
+    params: Mapping[str, Any],
+    space: AxisSpace,
+    axis_index: int,
+    interval: AxisInterval,
+) -> Dict[str, Any]:
+    updates: Dict[str, Any] = {
+        "axis_interval": interval.as_dict(),
+        "axis_key": space.key,
+    }
+    low_idx = up_idx = mid = 0
+    if space.coords.size:
+        low_idx, up_idx = interval.to_indices(space.coords)
+        low_idx, up_idx = int(low_idx), int(up_idx)
+        mid = int(np.clip(nearest_index(space.coords, interval.center), low_idx, up_idx))
+        updates.update({"low": low_idx, "up": up_idx, "mid": mid})
+    info = params.get("slice_info")
+    if isinstance(info, Mapping):
+        new_info = copy.deepcopy(dict(info))
+        new_info["axis"] = int(axis_index)
+        new_info["index"] = int(mid)
+        if low_idx != up_idx:
+            new_info["range"] = [int(low_idx), int(up_idx)]
+            new_info["mode"] = "integral"
+        elif "range" in new_info:
+            new_info["range"] = [int(low_idx), int(up_idx)]
+            if str(new_info.get("mode") or "") == "integral":
+                new_info["mode"] = "slice"
+        updates["slice_info"] = new_info
+    if params.get("slice_axis") is not None:
+        updates["slice_axis"] = params.get("slice_axis")
+        updates["slice_index"] = int(mid)
+    elif params.get("slice_index") is not None:
+        updates["slice_index"] = int(mid)
+    crop = _coerce_crop_bounds(params.get("crop_bounds"))
+    if crop is not None:
+        low, high = crop[2 * axis_index], crop[2 * axis_index + 1]
+        if min(low, high) == max(low, high):
+            crop[2 * axis_index] = int(mid)
+            crop[2 * axis_index + 1] = int(mid)
+        updates["crop_bounds"] = crop
+    return updates
 
 
 class HomeViewController:
@@ -308,6 +594,142 @@ class HomePageProvider:
 
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return _normalize_home_params(payload if isinstance(payload, Mapping) else {})
+
+    def interval_binding(self, page: Any, axes: Any, *, kind: str) -> Optional[IntervalBinding]:
+        """可选协议：主页的时间轴 / 单层切片轴区间绑定。"""
+        params = _page_params(page)
+        axes = tuple(axes or ())
+        if kind == INTERVAL_KIND_TIME:
+            spec = next(
+                (axis for axis in axes if str(getattr(axis, "role", "") or "").strip().upper() == "T"),
+                None,
+            )
+            if spec is None:
+                return None
+            space = _axis_space_from_spec(spec, key="delay")
+            interval = _home_time_interval(params, space)
+            if interval is None:
+                return None
+
+            def write_time(new_interval: AxisInterval, _space: AxisSpace = space) -> Dict[str, Any]:
+                return _home_time_write_params(_space, new_interval)
+
+            return IntervalBinding(
+                kind=INTERVAL_KIND_TIME,
+                space=space,
+                interval=interval,
+                editable=True,
+                write=write_time,
+            )
+        if kind == INTERVAL_KIND_AXIS:
+            axis_index = _home_slice_axis(params)
+            if axis_index is None:
+                return None
+            role = _SPATIAL_ROLES[axis_index]
+            spec = next(
+                (
+                    axis
+                    for axis in axes
+                    if str(getattr(axis, "role", "") or "").strip().upper() == role
+                ),
+                None,
+            )
+            if spec is None:
+                return None
+            space = _axis_space_from_spec(spec, key=role)
+            _apply_axis_domain(space, params)
+            interval = _home_axis_interval(params, space, axis_index)
+            if interval is None:
+                return None
+
+            def write_axis(
+                new_interval: AxisInterval,
+                _params: Mapping[str, Any] = params,
+                _space: AxisSpace = space,
+                _axis_index: int = axis_index,
+            ) -> Dict[str, Any]:
+                return _home_axis_write_params(_params, _space, _axis_index, new_interval)
+
+            return IntervalBinding(
+                kind=INTERVAL_KIND_AXIS,
+                space=space,
+                interval=interval,
+                editable=True,
+                write=write_axis,
+            )
+        return None
+
+    def slice_locator_scene(self, page: Any, data: Any) -> Optional[SliceLocatorScene]:
+        """可选协议：主页单层切片（3D 裁剪/切片参数塌缩一根轴）的定位器场景。"""
+
+        if data is None:
+            return None
+        params = _page_params(page)
+        axis_index = _home_slice_axis(params)
+        if axis_index is None:
+            return None
+        page_id = str(getattr(page, "page_id", "") or "")
+        try:
+            snapshot = data.capture_view_data(page_id=page_id, scope="displayed_current")
+        except Exception:
+            return None
+        if not isinstance(snapshot, DataSnapshot) or snapshot.kind is not DataKind.VOLUME_3D:
+            return None
+        array = np.asarray(snapshot.array)
+        if array.ndim != 3 or array.size == 0:
+            return None
+        axes = tuple(getattr(snapshot, "axes", ()) or ())
+        if len(axes) < 3:
+            return None
+        role = _SPATIAL_ROLES[axis_index]
+        spec = None
+        for index, axis in enumerate(axes[:3]):
+            if _axis_role(axis, index) == role:
+                spec = axis
+                break
+        if spec is None:
+            return None
+        space = _axis_space_from_spec(spec, key=role)
+        _apply_axis_domain(space, params)
+        if space.coords.size == 0:
+            return None
+        interval = _home_axis_interval(params, space, axis_index)
+        if interval is None:
+            return None
+        rotation_value = params.get(
+            "rotation_deg", getattr(snapshot, "rotation_deg", 0.0)
+        )
+        try:
+            rotation_angle = float(rotation_value or 0.0)
+        except (TypeError, ValueError):
+            rotation_angle = 0.0
+        volume = np.array(array, dtype=np.float32, copy=True)
+        if abs(rotation_angle) >= 1e-6:
+            volume = rotate_volume_xy(volume, rotation_angle)
+        data_key = (
+            page_id,
+            str(getattr(page, "source_id", "") or ""),
+            int(getattr(snapshot, "data_generation", 0) or 0),
+            tuple(int(size) for size in volume.shape),
+            int(axis_index),
+            repr(params.get("crop_regions") or ()),
+            repr(params.get("crop_bounds")),
+            round(float(rotation_angle), 6),
+        )
+        return SliceLocatorScene(
+            page_id=page_id,
+            axis=int(axis_index),
+            space=space,
+            interval=interval,
+            volume=volume,
+            display=_home_locator_display(params),
+            include_zero=False,
+            flip_desired=bool(
+                params.get("e_flipped", False) or getattr(snapshot, "e_flipped", False)
+            ),
+            exact=True,
+            data_key=data_key,
+        )
 
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         raise ContractError(

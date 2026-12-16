@@ -15,6 +15,12 @@ PAGE_KIND_AXIS_INTEGRAL = "builtin:axis_integral"
 PAGE_KIND_AXIS_INTEGRAL_CROP = "builtin:axis_integral_crop"
 PAGE_KIND_PATH_SLICE = "builtin:path_slice"
 TOOL_PATH_SLICE = "builtin.slicing:path_slice_tool"
+SLOT_CTX_GENERATE_PATH = "builtin.slicing:ctx_generate_path"
+SLOT_CTX_UNDO_PATH = "builtin.slicing:ctx_undo_path"
+SLOT_CTX_CLEAR_PATH = "builtin.slicing:ctx_clear_path"
+SLOT_CTX_EXIT_PATH_SELECTION = "builtin.slicing:ctx_exit_path_selection"
+SLOT_CTX_PATH_SHOW_GUIDES = "builtin.slicing:ctx_path_show_guides"
+SLOT_CTX_PATH_SHOW_LABELS = "builtin.slicing:ctx_path_show_labels"
 LAYER_DRAFT = "builtin.slicing:draft"
 LAYER_PATH_GUIDES = "builtin.slicing:path_guides"
 SLOT_SLICE_XY = "builtin.slicing:slice_xy"
@@ -279,4 +285,179 @@ def index_to_physical(values, index: float) -> float:
     if arr.size == 1:
         return float(arr[0])
     return float(np.interp(float(index), np.arange(arr.size, dtype=np.float64), arr))
+
+
+# --------------------------------------------------------------------------- 底栏区间绑定与定位器辅助
+
+def find_axis_spec(axes, role: str):
+    """在 ``axes`` 里按 role（X/Y/E/T）查找轴规格；缺失返回 None。"""
+
+    wanted = str(role or "").strip().upper()
+    if not wanted:
+        return None
+    for axis in tuple(axes or ()):
+        if str(getattr(axis, "role", "") or "").strip().upper() == wanted:
+            return axis
+    return None
+
+
+def looks_like_index_coords(values) -> bool:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        return True
+    forward = np.arange(arr.size, dtype=np.float64)
+    backward = forward[::-1]
+    return bool(np.allclose(arr, forward) or np.allclose(arr, backward))
+
+
+def axis_space_from_spec(axis, *, key: str):
+    """由轴规格构造 AxisSpace；时间轴按 delay 口径补默认标签与单位。"""
+
+    from bandscope.core.axis_interval import AxisSpace
+    from bandscope.core.axis_units import resolve_axis_unit
+
+    values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+    label = str(getattr(axis, "label", "") or "").strip()
+    unit = str(getattr(axis, "unit", "") or "").strip()
+    if key == "delay":
+        label = label or "时间"
+        unit = resolve_axis_unit("delay", unit)
+    source = "index" if looks_like_index_coords(values) else "file"
+    return AxisSpace(key, values, label=label or None, unit=unit, source=source)
+
+
+def apply_axis_domain(space, params: Mapping[str, Any]) -> None:
+    """把页面 axis_domain 夹到轴空间范围上（与主页底栏绑定同一口径）。"""
+
+    domain = params.get("axis_domain") if isinstance(params, Mapping) else None
+    if not isinstance(domain, Mapping):
+        return
+    minimum = domain.get("minimum")
+    maximum = domain.get("maximum")
+    if minimum is None or maximum is None:
+        return
+    try:
+        low = max(float(space.minimum), float(minimum))
+        high = min(float(space.maximum), float(maximum))
+    except (TypeError, ValueError):
+        return
+    if high < low:
+        low = high = float(minimum)
+    space.minimum = low
+    space.maximum = high
+
+
+def time_interval_from_settings(settings: Mapping[str, Any], space) -> Optional[AxisInterval]:
+    """按来源时间聚合优先级（time_range > time_interval > frame_index）还原区间。"""
+
+    coords = np.asarray(getattr(space, "coords", ()), dtype=np.float64).reshape(-1)
+    if coords.size == 0:
+        return None
+    settings = settings if isinstance(settings, Mapping) else {}
+    interval = None
+    raw_range = settings.get("time_range")
+    raw_interval = settings.get("time_interval")
+    raw_frame = settings.get("frame_index")
+    if raw_range is not None:
+        if not isinstance(raw_range, (str, bytes)) and len(tuple(raw_range)) == 2:
+            try:
+                low, high = int(raw_range[0]), int(raw_range[1])
+            except (TypeError, ValueError):
+                low, high = 0, 0
+            interval = AxisInterval.from_indices(coords, low, high, axis_key="delay")
+            if interval is not None and interval.length == 0.0:
+                interval.set_locked(True)
+    elif isinstance(raw_interval, Mapping):
+        try:
+            candidate = AxisInterval.from_dict(
+                copy.deepcopy(dict(raw_interval)), default_axis_key="delay"
+            )
+        except Exception:
+            candidate = None
+        if candidate is not None and str(candidate.axis_key or "delay") == "delay":
+            interval = candidate
+    if interval is None and raw_frame is not None:
+        try:
+            index = int(raw_frame)
+        except (TypeError, ValueError):
+            index = 0
+        interval = AxisInterval.from_indices(
+            coords, index, index, locked=True, axis_key="delay"
+        )
+    if interval is None:
+        interval = AxisInterval.from_indices(
+            coords, 0, 0, locked=True, axis_key="delay"
+        )
+    if interval is not None:
+        interval.set_bounds(space.minimum, space.maximum)
+        if interval.length == 0.0:
+            interval.set_locked(True)
+    return interval
+
+
+def time_write_params(space, interval: AxisInterval) -> Dict[str, Any]:
+    """时间区间 -> 页面参数（time_range/frame_index 互斥，与来源聚合口径一致）。"""
+
+    coords = np.asarray(getattr(space, "coords", ()), dtype=np.float64).reshape(-1)
+    if coords.size:
+        low_idx, up_idx = interval.to_indices(coords)
+        low_idx = max(0, min(int(coords.size) - 1, int(low_idx)))
+        up_idx = max(0, min(int(coords.size) - 1, int(up_idx)))
+    else:
+        low_idx = up_idx = 0
+    if low_idx == up_idx:
+        return {
+            "frame_index": int(low_idx),
+            "time_range": None,
+            "time_interval": interval.as_dict(),
+        }
+    return {
+        "frame_index": None,
+        "time_range": [int(low_idx), int(up_idx)],
+        "time_interval": interval.as_dict(),
+    }
+
+
+def time_interval_binding(params: Mapping[str, Any], axes):
+    """构造 kind="time" 的 IntervalBinding；来源没有时间轴时返回 None。"""
+
+    from bandscope.core.interval_binding import INTERVAL_KIND_TIME, IntervalBinding
+
+    spec = find_axis_spec(axes, "T")
+    if spec is None:
+        return None
+    space = axis_space_from_spec(spec, key="delay")
+    settings = source_settings(params)
+    interval = time_interval_from_settings(settings, space)
+    if interval is None:
+        return None
+
+    def write_time(new_interval: AxisInterval, _space=space) -> Dict[str, Any]:
+        return time_write_params(_space, new_interval)
+
+    return IntervalBinding(
+        kind=INTERVAL_KIND_TIME,
+        space=space,
+        interval=interval,
+        editable=True,
+        write=write_time,
+    )
+
+
+def locator_display(params: Mapping[str, Any]):
+    """定位器体渲染显示参数三元组：(levels, cmap, opacity_mode)。"""
+
+    from .render_support import resolved_style
+
+    style = resolved_style(params)
+    raw_levels = style.get("levels", (0.0, 50.0, 100.0))
+    try:
+        levels = tuple(float(value) for value in raw_levels)[:3]
+    except (TypeError, ValueError):
+        levels = (0.0, 50.0, 100.0)
+    if len(levels) != 3:
+        levels = (0.0, 50.0, 100.0)
+    cmap = str(params.get("colormap") or "magma") if isinstance(params, Mapping) else "magma"
+    opacity_mode = str(style.get("opacity_mode") or "linear")
+    return (levels, cmap, opacity_mode)
 

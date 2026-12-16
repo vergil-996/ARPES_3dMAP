@@ -201,7 +201,7 @@ class CustomWidgetViewTests(unittest.TestCase):
         return provider, plugin
 
     def test_mount_custom_page_with_rounded_host_and_focus_outline(self):
-        from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
+        from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
         provider, plugin = self.activate_pages(controller_factory=self.make_controller_factory())
         parent = QWidget()
@@ -411,7 +411,7 @@ class BuiltinSurfaceAttachmentTests(unittest.TestCase):
 
     def test_builtin_1d_2d_3d_surfaces_companion_and_isolation(self):
         from bandscope.builtin.canvas.surfaces import BuiltinSurface2D, BuiltinSurface3D
-        from bandscope.ui.view_grid import SURFACE_CORNER_RADIUS
+        from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
         companions = []
 
@@ -458,6 +458,8 @@ class BuiltinSurfaceAttachmentTests(unittest.TestCase):
         self.assertTrue(s1.ax.lines)
         self.assertTrue(s2.ax.images)
         self.assertEqual(s2.canvas.corner_radius, SURFACE_CORNER_RADIUS)
+        self.assertIs(s2.axis_title_state, self.canvas.axis_title_state)
+        self.assertIsNotNone(s2.slice_locator)
         self.assertEqual(v2.host.layout().count(), 2)
         self.assertIs(companions[1].widget().parentWidget(), v2.host)
         # 2D 服务映射与页面渲染模型调用。

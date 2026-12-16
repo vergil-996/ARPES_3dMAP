@@ -49,20 +49,20 @@ from bandscope.app_metadata import (
     MATELAB_RELEASE_NOTEBOOK,
     installer_asset_name,
 )
-from bandscope.extensions.catalog import CATALOG_FILENAME, CatalogError, parse_catalog
-from bandscope.extensions.trust import (
+from bandscope.builtin.updates.catalog import CATALOG_FILENAME, CatalogError, parse_catalog
+from bandscope.kernel.trust import (
     PURPOSE_CATALOG,
     PURPOSE_PLUGIN,
     TrustError,
     sidecar_path,
     verify_file,
 )
-from bandscope.updates.matelab_source import (
+from bandscope.builtin.updates.matelab_source import (
     MatelabCredentials,
     MatelabSession,
     upload_file,
 )
-from bandscope.updates.update_service import SemanticVersion
+from bandscope.builtin.updates.update_service import SemanticVersion
 
 #: 记录里官方插件目录与插件包所在的文件模块名。
 PLUGIN_MODULE = "插件"

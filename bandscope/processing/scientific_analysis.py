@@ -6,11 +6,31 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.ndimage import maximum_filter, rotate
 
-from bandscope.agent.tools import Rejected, invalid
 from bandscope.core.crop_model import SPATIAL_KEYS, apply_crop_regions, index_interval
 from bandscope.core.data_scope import ScopedDataVolume
 from bandscope.core.rotation_geometry import xy_canvas_mask
 from bandscope.processing.edc_operation import replay_axis_source_crops, spatial_source_from_context
+
+
+class Rejected(Exception):
+    """测量被拒绝：稳定错误码加可读细节（回执形状与 Agent 工具回执一致）。
+
+    共享纯库不得依赖 `builtin.agent`，因此这里自带一份最小实现；纯库的测量入口
+    只负责抛出，调用方按 `code` / `details` 决定如何呈现。
+    """
+
+    def __init__(self, code, **details):
+        self.code = code
+        self.details = details
+        super().__init__(code)
+
+    def receipt(self):
+        return {"ok": False, "error_code": self.code, **self.details}
+
+
+def invalid(field, expected, reason="invalid_value", action="按字段约束修正后只重试该步。"):
+    return Rejected("invalid_arguments", field=field, expected=expected, reason=reason,
+                    next_action=action, executed=False)
 
 
 @dataclass(frozen=True)
@@ -24,6 +44,16 @@ class Snapshot:
     kind: str = "home"
     slice_params: dict = field(default_factory=dict)
     sources: dict = field(default_factory=dict)
+    #: 调用方／页型提供者声明该快照是否为轴积分切片来源；None 时按 slice_params 推断。
+    axis_slice: bool | None = None
+
+
+def _is_axis_slice(source) -> bool:
+    """调用方声明的页型差异：轴积分来源才走切片法向窗口与裁剪重放。"""
+    declared = getattr(source, "axis_slice", None)
+    if declared is not None:
+        return bool(declared)
+    return bool(source.slice_params)
 
 
 @dataclass(frozen=True)
@@ -59,7 +89,7 @@ def _frame(source, low, high):
         context = apply_crop_regions(context, source.crops, rotation_angle=source.angle)
     if context.get("crop_empty") or context.get("view") != "3d":
         raise Rejected("empty_source")
-    if source.kind == "home":
+    if not _is_axis_slice(source):
         return spatial_source_from_context(context, source.coords, raw)
     params = source.slice_params
     keys = [key for i, key in enumerate(SPATIAL_KEYS) if i != params["axis_index"]]
@@ -88,7 +118,7 @@ def _interval(source, key, limits, units):
 def _windows(source, args, bounds, roi_axes):
     units = args.get("units", "index")
     domain = {key: tuple(map(int, bounds[i*2:i*2+2])) for i, key in enumerate(SPATIAL_KEYS)}
-    if source.kind != "home":
+    if _is_axis_slice(source):
         params = source.slice_params
         key = SPATIAL_KEYS[params["axis_index"]]
         a, b = domain[key]
@@ -98,7 +128,7 @@ def _windows(source, args, bounds, roi_axes):
         raise invalid("boxes", "框选的两个轴不能再用 ranges 指定")
     if args["operation"] == "scan":
         supplied = set(ranges)
-        if source.kind != "home":
+        if _is_axis_slice(source):
             supplied.add(SPATIAL_KEYS[source.slice_params["axis_index"]])
         if "boxes" in args:
             supplied.update(roi_axes)
@@ -307,7 +337,7 @@ def measure(source: Snapshot, args, check=lambda: None) -> Measurement:
     summary.update(axis=axis, axes=keys)
     if op == "map":
         values, counts = _sum(data, valid, normal)
-        summary["whole_plane"] = (source.kind == "home" and axis in args.get("ranges", {})
+        summary["whole_plane"] = (not _is_axis_slice(source) and axis in args.get("ranges", {})
                                   and len(boxes) == 1 and all(windows[k] == domain[k] for k in keys))
         summary["whole_xy"] = axis == "E" and summary["whole_plane"]
         return Measurement(summary, values, counts)

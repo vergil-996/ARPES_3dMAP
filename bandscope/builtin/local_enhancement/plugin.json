@@ -40,7 +40,9 @@
     "ui_slots": [
       "anchor:card.display_target",
       "canvas.context_menu",
-      "anchor:ctx.enhancement"
+      "anchor:ctx.enhancement",
+      "builtin.local_enhancement:menu_copy_color_band",
+      "builtin.local_enhancement:menu_paste_color_band"
     ],
     "page_types": [],
     "canvas_tools": [

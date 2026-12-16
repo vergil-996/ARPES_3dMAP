@@ -12,6 +12,8 @@ import numpy as np
 from bandscope.contracts.canvas import Line2D, OverlayStyle, Text2D
 from bandscope.contracts.persistence import ExportPayload
 from bandscope.contracts.services import CORE_CANVAS
+from bandscope.core.display_target import DisplayTarget
+from bandscope.core.interval_binding import INTERVAL_KIND_TIME
 from bandscope.core.path_slice import (
     PATH_DRAFT_KEY,
     PATH_NODES_KEY,
@@ -26,16 +28,22 @@ from bandscope.core.path_slice import (
     PathSliceModel,
     common_segment_values,
 )
+from bandscope.core.slice_locator_scene import SliceLocatorScene
+from bandscope.processing import display_transfer
 from bandscope.processing.path_slice import MomentumCalibration, PathSliceSampler
 
 from .common import (
     LAYER_PATH_GUIDES,
     PAGE_KIND_PATH_SLICE,
+    axis_space_from_spec,
     capture_source_volume,
     crop_bounds_from_settings,
+    find_axis_spec,
+    locator_display,
     make_axis_spec,
     page_params,
     source_settings,
+    time_interval_binding,
 )
 from .axis_pages import _SurfaceCompanionController, _safe_filename
 from .render_support import (
@@ -44,6 +52,274 @@ from .render_support import (
     rotate_volume_xy,
     rotation_valid_mask,
 )
+
+
+_PATH_TARGET_WRITABLE = ("levels", "colormap_range", "intensity_map")
+
+
+def _path_display_target(page: Any, params: Mapping[str, Any]) -> DisplayTarget:
+    """路径切片页的显示目标：当前选中分段的显示样式。"""
+
+    model = PathSliceModel.from_params(params)
+    page_id = str(getattr(page, "page_id", "") or "")
+    target_id = f"{page_id}:segments"
+    selected = list(model.selected)
+    if not selected or model.segment_count <= 0:
+        return DisplayTarget(
+            style={},
+            write=lambda _updates: {},
+            editable=False,
+            writable=_PATH_TARGET_WRITABLE,
+            mixed=(),
+            target_id=target_id,
+        )
+    common = common_segment_values(model.segments, selected)
+    mixed = []
+    levels = tuple(common.get(key) for key in ("black", "gray", "white"))
+    if any(value is None for value in levels):
+        mixed.extend(key for key in ("black", "gray", "white") if common.get(key) is None)
+    colormap_range = (common.get("colormap_start"), common.get("colormap_end"))
+    if any(value is None for value in colormap_range):
+        mixed.extend(
+            key for key in ("colormap_start", "colormap_end") if common.get(key) is None
+        )
+    intensity_map = common.get("intensity_map")
+    if intensity_map is None:
+        mixed.append("intensity_map")
+    style: Dict[str, Any] = {
+        "levels": levels,
+        "colormap_range": colormap_range,
+    }
+    if intensity_map is not None:
+        style["intensity_map"] = str(intensity_map)
+
+    def write(updates: Mapping[str, Any], _model: PathSliceModel = model) -> Dict[str, Any]:
+        if not isinstance(updates, Mapping) or not _model.selected:
+            return {}
+        for key, value in updates.items():
+            if key == "levels":
+                if isinstance(value, (list, tuple)) and len(value) == 3:
+                    _model.update_selected(levels=tuple(float(item) for item in value))
+            elif key == "colormap_range":
+                if isinstance(value, (list, tuple)) and len(value) == 2:
+                    _model.update_selected(
+                        colormap_start=float(value[0]),
+                        colormap_end=float(value[1]),
+                    )
+            elif key == "intensity_map":
+                _model.update_selected(intensity_map=str(value))
+        return {PATH_SEGMENTS_KEY: [segment.to_mapping() for segment in _model.segments]}
+
+    return DisplayTarget(
+        style=style,
+        write=write,
+        editable=True,
+        writable=_PATH_TARGET_WRITABLE,
+        mixed=tuple(mixed),
+        target_id=target_id,
+    )
+
+
+def _segment_color_fields(model: PathSliceModel, sample: Any):
+    """按分段样式生成 2D 画布 RGBA 协议所需的颜色坐标与不透明度通道。
+
+    返回 ``(color, alpha)``，形状为采样方向的 ``(k, E)``；无法覆盖时返回 None。
+    """
+
+    intensity = np.asarray(getattr(sample, "intensity", ()), dtype=np.float64)
+    if intensity.ndim != 2 or intensity.size == 0:
+        return None
+    color = np.zeros(intensity.shape, dtype=np.float64)
+    alpha = np.zeros(intensity.shape, dtype=np.float64)
+    covered = np.zeros(intensity.shape[0], dtype=bool)
+    for item in getattr(sample, "segments", ()) or ():
+        index = int(getattr(item, "index", -1))
+        if not 0 <= index < len(model.segments):
+            continue
+        values = np.asarray(getattr(item, "intensity", ()), dtype=np.float64)
+        if values.ndim != 2 or values.size == 0:
+            continue
+        style = model.segments[index]
+        data_range = display_transfer.finite_minmax(values) or (0.0, 1.0)
+        info = display_transfer.level_info(
+            data_range,
+            style.levels,
+            colormap_range=(style.colormap_start, style.colormap_end),
+        )
+        normalized = display_transfer.normalized_color_samples(values, info)
+        positions = display_transfer.mapped_positions(info, normalized)
+        ramp = display_transfer.OPACITY_MAPS.get(
+            str(style.intensity_map), display_transfer.OPACITY_MAPS["linear"]
+        )
+        mapped = np.interp(positions, np.linspace(0.0, 1.0, len(ramp)), ramp)
+        mapped = display_transfer.colormap_positions(info, mapped)
+        skip = 0 if index == 0 else 1
+        mapped_use = mapped[skip:]
+        finite_use = np.isfinite(values[skip:])
+        column_slice = getattr(item, "column_slice", None)
+        start_column = int(getattr(column_slice, "start", 0)) + skip
+        stop_column = int(getattr(column_slice, "stop", 0))
+        count = int(mapped_use.shape[0])
+        if stop_column - start_column != count or stop_column > intensity.shape[0]:
+            continue
+        if stop_column <= start_column:
+            continue
+        color[start_column:stop_column, :] = np.where(finite_use, mapped_use, 0.0)
+        alpha[start_column:stop_column, :] = finite_use.astype(np.float64)
+        covered[start_column:stop_column] = True
+    if not bool(covered.any()):
+        return None
+    return color, alpha
+
+
+def _apply_segment_display_fields(
+    metadata: Dict[str, Any],
+    model: PathSliceModel,
+    sample: Any,
+    array_shape: Tuple[int, ...],
+    k_trim: Tuple[int, int],
+    e_trim: Tuple[int, int],
+) -> None:
+    """把分段样式映射写入元数据增强通道，供通用 2D 画布按 RGBA 绘制。"""
+
+    fields = _segment_color_fields(model, sample)
+    if fields is None:
+        return
+    color_full, alpha_full = fields
+    k_rows, e_cols = color_full.shape
+    k_lo = max(0, min(k_rows - 1, int(k_trim[0])))
+    k_hi = max(0, min(k_rows - 1, int(k_trim[1])))
+    e_lo = max(0, min(e_cols - 1, int(e_trim[0])))
+    e_hi = max(0, min(e_cols - 1, int(e_trim[1])))
+    if k_lo > k_hi:
+        k_lo, k_hi = k_hi, k_lo
+    if e_lo > e_hi:
+        e_lo, e_hi = e_hi, e_lo
+    color_img = np.ascontiguousarray(color_full[k_lo:k_hi + 1, e_lo:e_hi + 1].T)
+    alpha_img = np.ascontiguousarray(alpha_full[k_lo:k_hi + 1, e_lo:e_hi + 1].T)
+    if tuple(color_img.shape) != tuple(array_shape):
+        return
+    existing = metadata.get("enhancement")
+    owners = None
+    if isinstance(existing, Mapping) and existing.get("color") is not None and existing.get("alpha") is not None:
+        if existing.get("regions"):
+            merged_color = np.array(existing.get("color"), dtype=np.float64, copy=True)
+            merged_alpha = np.array(existing.get("alpha"), dtype=np.float64, copy=True)
+            if merged_color.shape != color_img.shape or merged_alpha.shape != alpha_img.shape:
+                return
+            owners = existing.get("owners")
+            if owners is not None and tuple(np.shape(owners)) == color_img.shape:
+                mask = np.asarray(owners) == 0
+                merged_color[mask] = color_img[mask]
+                merged_alpha[mask] = alpha_img[mask]
+            updated = dict(existing)
+            updated["color"] = merged_color
+            updated["alpha"] = merged_alpha
+            metadata["enhancement"] = updated
+            metadata["local_enhancement"] = updated
+            return
+    result = {
+        "color": color_img,
+        "alpha": alpha_img,
+        "owners": np.zeros(color_img.shape, dtype=np.int32),
+        "regions": [],
+        "active": False,
+        "include_zero": False,
+    }
+    metadata["enhancement"] = result
+    metadata["local_enhancement"] = result
+
+
+def _path_locator_volume(page: Any, data: Any, params: Mapping[str, Any]):
+    """路径页来源三维体（与采样同源的聚合 / 旋转 / 裁剪口径）。"""
+
+    source = params.get(PATH_SOURCE_KEY)
+    source_map = source if isinstance(source, Mapping) else {}
+    frozen_3d = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
+    source_page_id = source_map.get("source_page_id") or params.get("source_page_id")
+    settings = source_settings(params)
+    info = capture_source_volume(data, page, settings, source_page_id=source_page_id)
+    volume = np.asarray(info["volume"], dtype=np.float64)
+    coords = {
+        role: np.array(info["coords"][role], dtype=np.float64, copy=True)
+        for role in ("X", "Y", "E")
+    }
+    angle_raw = source_map.get("rotation_deg", source_map.get("rotation_angle"))
+    if angle_raw is None:
+        angle_raw = frozen_3d.get("rotation_deg", frozen_3d.get("rotation_angle", 0.0))
+    try:
+        source_rotation = float(angle_raw or 0.0)
+    except (TypeError, ValueError):
+        source_rotation = 0.0
+    if abs(source_rotation) >= 1e-6 and volume.ndim == 3:
+        volume = np.ascontiguousarray(rotate_volume_xy(volume, source_rotation), dtype=np.float64)
+    else:
+        source_rotation = 0.0
+    valid = np.isfinite(volume)
+    if abs(source_rotation) >= 1e-6 and volume.ndim == 3:
+        valid &= np.broadcast_to(
+            rotation_valid_mask(volume.shape, source_rotation), volume.shape
+        )
+    crop = crop_bounds_from_settings(settings, volume.shape)
+    if crop is not None and volume.ndim == 3:
+        (x0, x1), (y0, y1), (e0, e1) = crop
+        mask = np.zeros(volume.shape, dtype=bool)
+        mask[x0:x1 + 1, y0:y1 + 1, e0:e1 + 1] = True
+        valid &= mask
+
+    def _view_of(region: Any) -> str:
+        if isinstance(region, Mapping):
+            return str(region.get("view") or "")
+        return str(getattr(region, "view", "") or "")
+
+    source_regions = list(source_map.get("crop_regions") or []) + list(
+        frozen_3d.get("crop_regions") or []
+    )
+    page_regions = list(params.get("crop_regions") or [])
+    regions_3d = [r for r in source_regions if _view_of(r) == "3d"] + [
+        r for r in page_regions if _view_of(r) == "3d"
+    ]
+    if regions_3d and volume.ndim == 3:
+        source_shape = tuple(int(size) for size in volume.shape)
+        ctx_3d = {
+            "view": "3d",
+            "data": volume,
+            "coords": {role: coords[role].copy() for role in ("X", "Y", "E")},
+            "full_shape": source_shape,
+            "data_bounds": (
+                0, source_shape[0] - 1, 0, source_shape[1] - 1, 0, source_shape[2] - 1
+            ),
+            "rotation_angle": source_rotation,
+            "crop_empty": not bool(np.any(valid)) if volume.size else True,
+        }
+        if abs(source_rotation) >= 1e-6:
+            ctx_3d["spatial_valid_mask"] = np.broadcast_to(
+                rotation_valid_mask(volume.shape, source_rotation), volume.shape
+            ).copy()
+        replayed = replay_crop_regions(ctx_3d, regions_3d, rotation_angle=source_rotation)
+        if replayed.get("crop_empty"):
+            return None
+        if str(replayed.get("view")) == "3d":
+            bounds = replayed.get("data_bounds") or ctx_3d["data_bounds"]
+            data_compact = np.asarray(replayed["data"], dtype=np.float64)
+            embedded = np.full(source_shape, np.nan, dtype=np.float64)
+            slices = tuple(
+                slice(int(bounds[2 * axis]), int(bounds[2 * axis + 1]) + 1)
+                for axis in range(3)
+            )
+            try:
+                embedded[slices] = data_compact
+            except ValueError:
+                embedded = np.full(source_shape, np.nan, dtype=np.float64)
+            volume = embedded
+            valid = np.isfinite(volume)
+            if crop is not None:
+                valid &= mask
+    if volume.ndim != 3 or volume.size == 0:
+        return None
+    if abs(source_rotation) >= 1e-6 or crop is not None or regions_3d:
+        volume = np.where(valid, volume, np.nan).astype(np.float64, copy=False)
+    return volume, coords, info, settings, source_rotation
 
 
 def _calibration_from_info(coords, axis_specs) -> MomentumCalibration:
@@ -232,6 +508,8 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
         "e_flip": e_flipped,
         "crop_empty": not bool(np.any(np.isfinite(data_xy))) if data_xy.size else True,
     }
+    k_trim = (0, max(int(np.asarray(sample.intensity).shape[0]) - 1, 0))
+    e_trim = (0, max(int(np.asarray(sample.intensity).shape[1]) - 1, 0))
     if regions_2d:
         x_key_orig = str(context_2d["plot_axes"]["x_key"])
         y_key_orig = str(context_2d["plot_axes"]["y_key"])
@@ -300,6 +578,8 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
         x_hi = int(bounds.get("x_up", k_values.size - 1))
         y_lo = int(bounds.get("y_low", 0))
         y_hi = int(bounds.get("y_up", e_values.size - 1))
+        k_trim = (int(x_lo), int(x_hi))
+        e_trim = (int(y_lo), int(y_hi))
         k_values = np.array(k_values[x_lo: x_hi + 1], dtype=np.float64, copy=True)
         e_values = np.array(e_values[y_lo: y_hi + 1], dtype=np.float64, copy=True)
         context_2d = dict(
@@ -342,6 +622,7 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
         "crop_regions_applied": len(regions_3d) + len(regions_2d),
     }
     metadata = integrate_metadata(params, array.shape, context=context_2d, base=base_metadata)
+    _apply_segment_display_fields(metadata, model, sample, tuple(array.shape), k_trim, e_trim)
     metadata.setdefault("rotation_deg", float(rotation_deg))
     snapshot = DataSnapshot(
         scope=DataScope.DISPLAYED_CURRENT,
@@ -532,6 +813,82 @@ class PathSliceProvider:
         self.sampler.clear()
         self._samples.clear()
         self._controllers.clear()
+
+    def display_target(self, page: Any) -> Optional[DisplayTarget]:
+        """可选协议：路径页当前选中分段的显示样式读写目标。"""
+
+        return _path_display_target(page, page_params(page))
+
+    def interval_binding(self, page: Any, axes: Any, *, kind: str):
+        """可选协议：路径页只绑定来源时间轴（无轴积分区间）。"""
+
+        if kind == INTERVAL_KIND_TIME:
+            return time_interval_binding(page_params(page), tuple(axes or ()))
+        return None
+
+    def slice_locator_scene(self, page: Any, data: Any) -> Optional[SliceLocatorScene]:
+        """可选协议：路径页来源三维体的定位器场景（切片面沿完整 E 轴展开）。"""
+
+        if data is None:
+            return None
+        params = page_params(page)
+        try:
+            prepared = _path_locator_volume(page, data, params)
+        except Exception:
+            prepared = None
+        if prepared is None:
+            return None
+        volume, coords, info, settings, source_rotation = prepared
+        data_axes = None
+        source_id = getattr(page, "source_id", None)
+        if source_id:
+            try:
+                data_axes = data.list_axes(str(source_id))
+            except Exception:
+                data_axes = None
+        base_spec = find_axis_spec(data_axes, "E") if data_axes else None
+        e_values = np.asarray(coords.get("E", ()), dtype=np.float64).reshape(-1)
+        if e_values.size == 0:
+            return None
+        source = params.get(PATH_SOURCE_KEY)
+        source_map = source if isinstance(source, Mapping) else {}
+        flip_desired = bool(params.get("e_flipped", False) or source_map.get("display_e_flip", False))
+        spec = make_axis_spec(
+            "E",
+            e_values,
+            label=getattr(base_spec, "label", None) or "E",
+            unit=getattr(base_spec, "unit", "") or "",
+            flipped=flip_desired,
+        )
+        space = axis_space_from_spec(spec, key="E")
+        interval = space.as_interval()
+        frozen_3d = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
+        data_key = (
+            str(getattr(page, "page_id", "") or ""),
+            str(getattr(page, "source_id", "") or ""),
+            int(info.get("data_generation", 0) or 0),
+            str(info.get("aggregation") or ""),
+            info.get("frame_index"),
+            tuple(info["time_range"]) if info.get("time_range") is not None else None,
+            repr(settings.get("crop_bounds")),
+            repr(settings.get("clip_ranges")),
+            repr(params.get("crop_regions") or ()),
+            repr(frozen_3d.get("crop_regions") or ()),
+            tuple(int(size) for size in np.asarray(volume).shape),
+            round(float(source_rotation), 6),
+        )
+        return SliceLocatorScene(
+            page_id=str(getattr(page, "page_id", "") or ""),
+            axis=2,
+            space=space,
+            interval=interval,
+            volume=volume,
+            display=locator_display(params),
+            include_zero=False,
+            flip_desired=flip_desired,
+            exact=True,
+            data_key=data_key,
+        )
 
     def serialize_page(self, page: Any) -> Dict[str, Any]:
         return copy.deepcopy(page_params(page))

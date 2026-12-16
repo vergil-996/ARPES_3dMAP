@@ -5,9 +5,8 @@ from itertools import permutations
 import numpy as np
 from scipy.ndimage import rotate
 
-from bandscope.agent.tools import Rejected
 from bandscope.core.crop_model import CropSelection
-from bandscope.processing.scientific_analysis import Snapshot, measure
+from bandscope.processing.scientific_analysis import Rejected, Snapshot, measure
 from tests.support.agent_science import DEVELOPMENT, HOLDOUT, pair
 
 
@@ -149,3 +148,21 @@ class ScientificAnalysis(unittest.TestCase):
             result = measure(snapshot(item), dict(operation="peaks", layers=[1, 4, 7])).summary
             self.assertEqual(len(result["candidates"]), 3)
             self.assertNotIn("label", str(result))
+
+    def test_axis_slice_declaration_drives_measure_while_default_home_matches_baseline(self):
+        item = pair(3)[0]
+        source = snapshot(item)
+        # 默认 kind="home"（slice_params 为空）：主页语义，不裁剪切片法向范围。
+        baseline = measure(source, dict(operation="map", axis="E", ranges={"E": [1, 1]}))
+        self.assertTrue(baseline.summary["whole_plane"])
+        self.assertTrue(baseline.summary["whole_xy"])
+        # 页型提供者以 axis_slice 声明轴积分来源；kind 字符串本身不再参与分派。
+        axis_source = replace(
+            source,
+            kind="second_derivative",
+            slice_params=dict(axis_index=2, low=1, up=1),
+            axis_slice=True,
+        )
+        sliced = measure(axis_source, dict(operation="map", axis="E", ranges={"E": [1, 1]}))
+        self.assertFalse(sliced.summary["whole_plane"])
+        self.assertFalse(sliced.summary["whole_xy"])

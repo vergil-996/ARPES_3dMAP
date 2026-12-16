@@ -21,12 +21,34 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_SOURCE_CHANGED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EVENT_WORKSPACE_VIEW_OPENED,
+    EXT_SETTINGS_PAGES,
     EXT_SOURCE_TRANSFORMS,
     SERVICE_CONTRACT_VERSION,
 )
+from bandscope.contracts.ui import SettingsPageSpec
 
 PLUGIN_ID = "builtin.data"
 PLUGIN_VERSION = "2.0.0"
+
+#: 通用设置页（计算后端）：page_id 与 builtin/data/plugin.json 声明一致。
+SETTINGS_PAGE_ID = "builtin.data:settings"
+
+
+def create_data_settings_page(parent, ctx):
+    """设置页工厂：只经贡献方 ctx 取核心计算服务与插件设置存储。"""
+    from .settings_page import DataSettingsPage
+
+    compute = None
+    try:
+        compute = ctx.get_service(CORE_COMPUTE, required=False)
+    except Exception:
+        compute = None
+    settings_store = None
+    try:
+        settings_store = ctx.settings_store()
+    except Exception:
+        settings_store = None
+    return DataSettingsPage(parent, compute=compute, settings_store=settings_store)
 
 #: 经外壳命令表暴露的「加载数据源」命令（§8 第 36 条）：
 #: ``load_source`` 不是冻结契约方法，插件与 Agent 只能经契约方法 ``shell.execute_command`` 调用。
@@ -106,6 +128,16 @@ class DataComputePlugin(BandScopePlugin):
             ctx.subscribe(EVENT_WORKSPACE_PAGE_CREATED, data._on_workspace_page_created)
             ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, data._on_workspace_page_deleted)
             ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, data._on_workspace_source_changed)
+            ctx.contribute(
+                EXT_SETTINGS_PAGES,
+                SettingsPageSpec(
+                    page_id=SETTINGS_PAGE_ID,
+                    title="数据与计算",
+                    category="anchor:settings.general",
+                    factory=create_data_settings_page,
+                    order=10.0,
+                ),
+            )
         except Exception:
             compute.close()
             data.close()

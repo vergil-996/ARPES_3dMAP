@@ -13,7 +13,7 @@ from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from matplotlib import colormaps
 
-from bandscope.extensions.volume_intro import glide_factor, reveal_factor, smoothstep01
+from bandscope.processing.volume_intro import glide_factor, reveal_factor, smoothstep01
 from bandscope.processing import display_transfer
 from bandscope.rendering.render_core import (
     VolumeAlphaChannel,

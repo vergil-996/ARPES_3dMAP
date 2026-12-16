@@ -13,6 +13,7 @@ from pathlib import Path
 
 from PyQt5.QtWidgets import QApplication, QDialogButtonBox, QLabel
 
+from bandscope.app_metadata import APP_VERSION
 from bandscope.builtin.updates import catalog, trust
 from bandscope.builtin.updates.catalog import (
     FetchedCatalog,
@@ -730,7 +731,7 @@ class UpdatesSettingsPageTests(_AppMixin, unittest.TestCase):
         self.assertTrue(page.last_check_result["ok"])
         self.assertFalse(page.last_check_result["update_available"])
         self.assertIn("已经是最新版本", page.status_label.text())
-        self.assertEqual(github.calls, [("1.28.0", "CPU")])
+        self.assertEqual(github.calls, [(APP_VERSION, "CPU")])
         # 等待线程收尾并恢复忙碌态
         deadline = time.time() + 5.0
         while page.is_busy() and time.time() < deadline:

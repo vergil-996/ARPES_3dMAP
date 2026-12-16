@@ -5,19 +5,23 @@
 ## 发布前检查
 
 ```powershell
-python scripts/release/check_release_version.py v1.28.0
-python -m compileall -q bandscope plugins scripts tests start.py plugin_api.py theme.py ui_controls.py
-python scripts/validation/verify_plugin_release_flow.py
+python scripts/release/check_release_version.py v2.0.0
+python -m compileall -q bandscope plugins scripts tests start.py
+python -m unittest tests.kernel.test_packaging_trust tests.kernel.test_plugin_manager tests.kernel.test_plugin_store tests.kernel.test_projects_trial tests.kernel.test_selftest_runner -v
+python -m unittest tests.builtin.test_updates_catalog tests.builtin.test_updates_official_download tests.builtin.test_updates_service tests.release.test_publish_matelab -v
+python scripts/release/sign_plugin.py --check-only
 python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 ```
 
-签名密钥核对见下文「插件签名密钥」第 4 步。版本号示例应与 `bandscope/app_metadata.py` 一致。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
+签名密钥核对见下文「插件签名密钥」第 4 步。`scripts/validation/verify_plugin_release_flow.py` 依赖已删除的 1.x 扩展模块，属于 1.x 历史遗留、已失效（未删除，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)），不再作为发布前检查。
+
+版本引用点（改版本号时逐一核对）：`bandscope/app_metadata.py` 的 `APP_VERSION` 是主版本号，标签校验与构建脚本都以它为准；`bandscope/kernel/compat.py` 的 `KERNEL_APP_VERSION` 是插件清单与打包默认核对的主程序版本；`bandscope/builtin/product_manifest.json` 的 `target_app_version` 与 `contracts_version` 声明 2.0 目标版本与契约版本；`packaging/windows/BandScope.iss` 的默认 `AppVersion` 同步到当前版本；`README.md` 顶部“当前源码版本”与更新段落同步更新。`bandscope/contracts/__init__.py` 的 `CONTRACTS_VERSION`（当前 `2.0-rc1`）只在契约发版时变更。`.github/workflows/release.yml` 动态读取 `APP_VERSION` 校验标签并传给安装器，不写死版本。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
 
 **发布准备阶段不在本机跑全量回归，完整回归由 CI 在标签上执行**（2026-12-14 约定）。发布准备只改版本号、README、发布说明与安装器脚本默认值，与标签提交几乎相同；本机依赖比 CI 旧，“本机全绿”证明力弱；历史上卡住发布的失败（v1.22.2 插件目录内容冲突、v1.23.0 依赖版本断言、v1.24.0 像素容差、v1.27.0 首次标签的 `test_stdio`）都是 CI 才发现的。开发完成后的全量回归仍然要跑，见[测试指南](testing.md)；测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
 
 插件目录的内容冲突（同一 id/version 换了内容）只能在 CI 发现：本机重打包的摘要与线上目录不同（见下文「本机与线上的摘要口径」），在本机做 `--merge` 试聚合会把未改动的插件误判成内容被替换。插件源码改了就提升插件版本。
 
-开发阶段的本机全量回归不能替代 CI：本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（见 `tests/ui/test_momentum_calibration_dialog.py` 的 `click_tolerance`），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
+开发阶段的本机全量回归不能替代 CI：本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（现行对话框交互测试见 `tests/builtin/test_calibration_plugin.py`，旧 `tests/ui/test_momentum_calibration_dialog.py` 已随 Wave 5 删除，不再作为入口），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
 
 ## 插件签名密钥
 
@@ -30,11 +34,11 @@ python scripts/release/build_plugin.py flat_band_opacity --output-dir release
        --output .local/maintainer/plugin-signing-key.pem
    ```
 
-2. 把脚本打印的公钥条目填进 `bandscope/extensions/trust.py` 的 `TRUSTED_PLUGIN_KEYS`，随宿主一起发布。
-3. 在仓库 Secrets 里配置 `PLUGIN_SIGNING_KEY`（Base64 的 32 字节私钥种子，或 PKCS#8 PEM）与 `PLUGIN_SIGNING_KEY_ID`。
+2. 把脚本打印的公钥条目填进 `bandscope/kernel/trust.py` 的 `TRUSTED_PLUGIN_KEYS`，随宿主一起发布；同时保持 `bandscope/builtin/updates/trust.py` 中同名内置公钥一致（更新侧验签使用该副本）。
+3. 在仓库 Secrets 里配置 `PLUGIN_SIGNING_KEY`（Base64 的 32 字节私钥种子，或 PKCS#8 PEM）与 `PLUGIN_SIGNING_KEY_ID`；发布脚本从环境变量 `BANDSCOPE_PLUGIN_SIGNING_KEY` / `BANDSCOPE_PLUGIN_SIGNING_KEY_ID` 读取（工作流已做映射）。
 4. 验证：`python scripts/release/sign_plugin.py --check-only`。这一步会同时确认“用来签名的私钥”与“仓库内置的公钥”是同一对；对不上就失败，不会先发一个客户端必然拒收的包。
 
-**当前状态**：内置公钥 `bandscope-official-2026` 已随 v1.12.2 发布，仓库 Secrets（`PLUGIN_SIGNING_KEY`、`PLUGIN_SIGNING_KEY_ID`）已配置，私钥的受控副本在 `.local/maintainer/plugin-signing-key.pem`（不提交）。发布工作流仍会在「Check the plugin signing key」一步核对私钥与内置公钥是同一对，对不上就失败——这是刻意的门禁（正式发布必须签名），不是可以跳过的检查。
+**当前状态**：内置公钥 `bandscope-official-2026` 内置在 `bandscope/kernel/trust.py` 与 `bandscope/builtin/updates/trust.py`，仓库 Secrets（`PLUGIN_SIGNING_KEY`、`PLUGIN_SIGNING_KEY_ID`）已配置，私钥的受控副本在 `.local/maintainer/plugin-signing-key.pem`（不提交）。发布工作流仍会在「Check the plugin signing key」一步核对私钥与内置公钥是同一对，对不上就失败——这是刻意的门禁（正式发布必须签名），不是可以跳过的检查。
 
 密钥轮换：新公钥要随宿主更新部署后才能签新包；旧公钥按明确的支持期保留在 `TRUSTED_PLUGIN_KEYS` 里，目录不能自行添加可信公钥。私钥丢失后无法再签出客户端认可的包，只能换新密钥并等宿主更新到位。
 
@@ -43,7 +47,7 @@ python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 ```powershell
 python -m pip install pyinstaller
 python -m PyInstaller --noconfirm packaging/pyinstaller/ARPES_3dMAP.spec
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.28.0 /DBuildFlavor=CPU packaging\windows\BandScope.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=2.0.0 /DBuildFlavor=CPU packaging\windows\BandScope.iss
 ```
 
 NVIDIA 环境安装 `requirements-gpu-cu13.txt`，使用 `packaging/pyinstaller/ARPES_3dMAP_gpu.spec` 和 `/DBuildFlavor=NVIDIA`。CPU 与 NVIDIA 依赖建议使用独立虚拟环境。
@@ -90,17 +94,20 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 
 - 普通提交和 PR 运行共享测试工作流；版本标签 `vX.Y.Z` 触发发布工作流。
 - 测试任务失败时不会创建 Release，可以修正后把标签改指新提交再推：`git tag -f vX.Y.Z <commit>` 加 `git push --force origin vX.Y.Z`。一旦 Release 已经创建就不要再移动标签，改发补丁版本（v1.22.2 的插件目录冲突、v1.23.0 的依赖版本断言都是先在 tag 上失败，再移动标签重跑）。
+- 普通提交与 PR 的测试工作流先编译（`compileall -q bandscope plugins scripts tests start.py`），再以 `BANDSCOPE_INVARIANTS_STRICT=1` 运行架构不变量守护 `tests.architecture.test_pluginization_invariants`，最后按 `tests/` 子目录逐个 `python -m unittest discover -s "tests/$d" -t .` 分段回归（跳过 `support` 与 `__pycache__`）。单进程连续跑大量 Qt/VTK 测试可能被原生崩溃静默打断，分段多进程是刻意安排。
 - 发布先检查标签与源码版本一致，再运行完整测试，构建 CPU / NVIDIA 安装包和独立插件包。
-- 插件任务按顺序执行：打包 → 校验签名密钥与内置公钥匹配 → 签名插件包 → 聚合上一版目录并生成 `plugins-index.json` → 签名目录。任一环节失败都不发布。构建脚本会打印本次针对的宿主版本与支持接口集合，兼容声明只覆盖真正验证过的组合；只改声明上限不算验证过。
+- 插件任务按顺序执行：用 `scripts/release/build_plugin.py`（→ `bandscope.kernel.packaging`）打包 4 个官方插件（`flat_band_opacity`、`edc_waterfall`、`integral_demo`、`voxel_swarm_intro`）→ 校验签名密钥与内置公钥匹配（`scripts/release/sign_plugin.py --check-only`，使用 `bandscope.kernel.trust`）→ 签名插件包 → 用 `scripts/release/build_plugin_catalog.py` 聚合上一版目录并生成 `plugins-index.json`（→ `bandscope.builtin.updates.catalog`、`bandscope.kernel.packaging.inspect_package`、`bandscope.kernel.trust`）→ 签名目录。任一环节失败都不发布。构建脚本会打印本次针对的宿主版本与支持接口集合（`SUPPORTED_API_VERSIONS=("2.0",)`）；旧 1.x 包不再构建、不再进入目录。
 - 打包**必须可复现**：`.bsplugin` 的 zip 条目使用固定时间戳，摘要只由文件内容决定。历史版本沿用源文件 mtime，CI 的 checkout 又把它设成运行时刻，同一份源码每次发布会得到不同摘要，聚合上一版目录时会被「同 id/version 内容必须一致」判成内容被替换而失败——发生在标签推上去之后，只能再发一个补丁版本。插件源码没变时不要顺手改包内文件的编码或行尾，行尾差异同样会改变摘要。
 - **本机与线上的摘要口径**（v1.13.0 实测）：`.bsplugin` 的压缩字节取决于打包环境的 zlib/Python 版本。同一份源码，CI（Python 3.12，CRLF checkout）与本机（Python 3.14）打出的包**逐条目内容一致**（CRC、解压尺寸、行尾、条目顺序相同），但压缩后字节不同，sha256 因此不同。跨版本聚合依赖的是 CI 每次重建摘要稳定（例如 `flat_band_opacity 1.2.2` 在 v1.12.5 与 v1.13.0 两次 CI 打包中摘要相同，聚合通过）；本机重建的摘要**不能**与线上目录逐字比对，只能用来核对内容（条目 CRC/大小）与本地回归。
+- Windows 构建由 `packaging/pyinstaller/ARPES_3dMAP.spec`（CPU）与 `packaging/pyinstaller/ARPES_3dMAP_gpu.spec`（NVIDIA）收集 `bandscope.builtin` / `bandscope.contracts` / `bandscope.kernel` 子模块与随附插件数据文件，并验证基础包不含外部 `plugins/` 源码；`packaging/windows/BandScope.iss` 默认 `AppVersion` 为 2.0.0。
 - Windows 安装器签名脚本位于 `scripts/release/sign_windows.ps1`；所需 Secrets 沿用 `WINDOWS_SIGNING_PFX_BASE64`、`WINDOWS_SIGNING_PFX_PASSWORD`，时间戳变量为 `WINDOWS_TIMESTAMP_URL`。
-- GitHub Release 包含两个安装器、插件包及对应 `.sha256`、`.bsplugin.sig`，以及目录 `plugins-index.json` 与 `.sig`。发布动作仍由维护者推送标签触发，本次整理不创建或推送标签。
+- GitHub Release 包含两个安装器、4 个官方插件包及对应 `.sha256`、`.bsplugin.sig`，以及目录 `plugins-index.json` 与 `.sig`。发布动作仍由维护者推送标签触发，文档整理不创建或推送标签。
 - 历史目录用 `--merge` 带进来：同一 id/version 一旦发布就不能换成不同内容，脚本会直接拒绝；有签名 sidecar 的上一版目录会先验签再聚合。
+- **Wave 5 收口未执行项**：NVIDIA 构建、冻结包与断网首启、真实 `deepseek-flash` 模型联调、真实 Blender `.blend` 导出回读、真实 Illustrator `.ai` 转换由 R0 在 Merge Gate 5 验收，本文档不记为已通过。
 
 ## MatElab 更新源发布
 
-除 GitHub 外，正式版还可发布到 MatElab（物质科学电子实验室）更新源，供所内用户在软件内切换使用。发布约定与客户端解析逻辑见 `bandscope/updates/matelab_source.py` 顶部 docstring。
+除 GitHub 外，正式版还可发布到 MatElab（物质科学电子实验室）更新源，供所内用户在软件内切换使用。发布约定与客户端解析逻辑见 `bandscope/builtin/updates/matelab_source.py` 顶部 docstring；发布脚本 `publish_matelab.py` / `publish_matelab_driver.py` 已改用 `bandscope.builtin.updates.{catalog,trust,update_service,matelab_source}` 与 `bandscope.kernel.trust`。
 
 **发布前确认系统代理已关闭**（见「发布环境与代理切换」）；代理开启时该地址不可达，脚本会在登录或上传阶段失败。
 
@@ -111,9 +118,9 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 发布命令：
 
 ```powershell
-python scripts/release/publish_matelab.py --version 1.28.0 `
-    --installer CPU=release/BandScope-1.28.0-Windows-x64-CPU-Setup.exe `
-    --installer NVIDIA=release/BandScope-1.28.0-Windows-x64-NVIDIA-Setup.exe `
+python scripts/release/publish_matelab.py --version 2.0.0 `
+    --installer CPU=release/BandScope-2.0.0-Windows-x64-CPU-Setup.exe `
+    --installer NVIDIA=release/BandScope-2.0.0-Windows-x64-NVIDIA-Setup.exe `
     --notes release-notes.txt `
     --catalog release/plugins-index.json
 ```
@@ -128,4 +135,6 @@ python scripts/release/publish_matelab.py --version 1.28.0 `
 - `delModule` 命令的 `name` 是字符串（官方文档误写为数组）。
 - 客户端按记录标题或关键词识别发布记录，标题固定为 `BandScope vX.Y.Z`。
 
-用户侧：从右上角齿轮进入「设置 → 应用管理 → 更新设置」，选中左侧二级页即显示内嵌面板，不再打开独立更新窗口；在同一页选择 MatElab，并可设置、更换或清除本机账号。「保存」生效后留在当前页，「取消」恢复已保存值；「检查更新」先保存当前设置再启动手动检查，主设置窗口保持打开。未设置账号时，首次手动检查更新仍会弹出 MatElab 登录等必要对话框；切换到 GitHub 会保留已保存的 MatElab 账号。凭证仅存本机（密码基本混淆），token 不落盘；检查或下载更新期间禁止编辑更新源和账号。更新源同时决定官方插件目录的来源：源为 MatElab 时，目录与插件包都从 MatElab 记录的「插件」模块按文件名取；取不到（未登录、记录里没有插件模块、网络失败）时插件页显示原因并指向更新设置，不回退 GitHub，本机缓存目录仍可浏览。
+用户侧：从右上角齿轮进入「设置 → 应用管理 → 更新设置」，选中左侧二级页即显示内嵌面板，不再打开独立更新窗口；在同一页选择 MatElab，并可设置、更换或清除本机账号。「保存」生效后留在当前页，「取消」恢复已保存值；「检查更新」先保存当前设置再启动手动检查，主设置窗口保持打开。未设置 MatElab 账号时，手动检查会先弹出 MatElab 登录对话框；取消登录会在页内状态行与非模态提示给出明确回执（不会静默启动检查），自动检查在未配置账号时静默跳过；切换到 GitHub 会保留已保存的 MatElab 账号（除非主动清除并保存）。凭证仅存本机（密码基本混淆），token 不落盘；检查或下载更新期间禁止编辑更新源和账号，页面重新打开时也会保持禁用直到任务结束。更新源同时决定官方插件目录的来源：源为 MatElab 时，目录与插件包都从 MatElab 记录的「插件」模块按文件名取；取不到（未登录、记录里没有插件模块、网络失败）时插件页显示原因并指向更新设置，不回退 GitHub，本机缓存目录仍可浏览。
+
+应用更新流程：正常应用启动（存在 Qt 应用且非 `--smoke` 冒烟启动）时，更新插件在启动 5 秒后按到期判定触发自动检查（检查间隔 12 小时；冒烟/离屏冒烟不调度、不弹窗、不阻塞）；设置页正在检查/下载或已有检查、下载、更新提示进行中时不会重复触发。自动检查断网或失败静默记录（不弹窗、不阻塞首启，仍记录检查时间），手动检查失败在状态行与对话框中给出明确原因。发现新版本时提示框包含 Release 更新说明与插件升级影响（读取已安装插件清单：内置清单 + 可定位的外部插件登记，有已验证官方目录时按目标宿主版本评估；存在会被暂停加载或兼容性无法确认的插件时默认选中「稍后」），提供「稍后 / 跳过此版本 / 一周内不再提示」，冻结安装版主按钮为「下载并安装」，源码版为「打开 Release 页面」。「跳过此版本」与「一周内不再提示（7 天）」持久化在更新设置里，仅抑制自动提示，手动检查始终提示。冻结版下载在后台线程进行，进度对话框显示已下载/总大小并可取消；下载完成后先做 SHA-256 二次校验与 Windows 数字签名核对，再弹出安装确认框，确认后启动安装程序并退出 BandScope；下载、校验或启动失败都有明确错误提示（用户主动取消下载只显示已取消状态，不报错误框）。

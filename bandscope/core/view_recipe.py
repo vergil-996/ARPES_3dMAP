@@ -26,11 +26,16 @@ from bandscope.core.display_style import (
     with_display_mode,
 )
 from bandscope.core.local_enhancement import (
-    DISPLAY_PAGE_KINDS,
     RENDER_QUALITY_KEY,
     STATE_KEY,
     create_display_state,
 )
+
+#: 旧配方里承载局部增强显示态的页型（历史 Schema 迁移专用声明）。
+LEGACY_DISPLAY_PAGE_KINDS = frozenset({
+    "home", "axis_integral", "axis_integral_crop",
+    "second_derivative", "plugin_derived",
+})
 
 FORMAT = "bandscope.view"
 SCHEMA_VERSION = 7
@@ -87,7 +92,7 @@ def state_digest(document):
 
 def _legacy_page_params(params, page_kind):
     result = copy.deepcopy(params)
-    if page_kind not in DISPLAY_PAGE_KINDS:
+    if page_kind not in LEGACY_DISPLAY_PAGE_KINDS:
         return result
     state = result.get(STATE_KEY)
     if state is None:

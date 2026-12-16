@@ -334,6 +334,13 @@ def render_snapshot_plot(
     figure = Figure(figsize=(6.4, 5.6) if count == 1 else (4.2 * columns, 3.9 * rows),
                     layout="constrained")
     metadata: Dict[str, Any] = {"panels": [panel.describe() for panel in panels]}
+    if kind == "2d" and frames:
+        frame_shape = [int(size) for size in np.asarray(frames[0][0]).shape]
+        source_meta = getattr(snapshot, "metadata", None)
+        source_meta = dict(source_meta) if isinstance(source_meta, Mapping) else {}
+        metadata["shape"] = frame_shape
+        metadata["value_label"] = str(source_meta.get("value_label") or source_meta.get("ylabel") or "Intensity")
+        metadata["value_unit"] = str(source_meta.get("value_unit") or source_meta.get("y_unit") or "")
     mesh = None
     for number, (panel, image) in enumerate(zip(panels, values_per_panel), 1):
         ax = figure.add_subplot(rows, columns, number)

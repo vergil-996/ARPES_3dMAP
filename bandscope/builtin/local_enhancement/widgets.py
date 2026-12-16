@@ -5,7 +5,7 @@ from __future__ import annotations
 from PyQt5.QtCore import QSignalBlocker, Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from bandscope.ui.enhancement_controls import RegionComboBox, SHOW_ALL_REGIONS_ID
+from bandscope.builtin.local_enhancement.enhancement_controls import RegionComboBox, SHOW_ALL_REGIONS_ID
 
 from .registry import runtime_for_context
 from .state import DISPLAY_TARGET_ITEM_ID
@@ -160,16 +160,87 @@ def add_region_action_factory(ctx):
 
 
 def delete_region_action_factory(ctx):
-    """模块级工厂：右键增强菜单「删除选中区域」。"""
+    """模块级工厂：右键增强菜单「删除右键命中的区域 / 当前选中区域」。"""
     from PyQt5.QtWidgets import QAction
 
-    action = QAction("删除增强区域")
+    runtime = runtime_for_context(ctx)
+    target = None
+    if runtime is not None:
+        try:
+            target = runtime.context_menu_target()
+        except Exception:
+            target = None
+    hit_region = bool(target and target.get("region_id"))
+    label = str(target.get("label") or "") if hit_region else ""
+    action = QAction(f"删除增强区域「{label}」" if label else "删除增强区域")
     action.setObjectName("enhancement_menu_delete_region")
-    action.triggered.connect(
-        lambda _checked=False, _ctx=ctx: (
-            _delete_selected(_ctx)
-        )
+    has_context = bool(
+        runtime is not None and getattr(runtime, "has_context_menu_context", lambda: False)()
     )
+    if runtime is not None and hit_region:
+        action.triggered.connect(
+            lambda _checked=False, rt=runtime: rt.delete_context_region()
+        )
+    elif has_context:
+        # 右键点空白处：1.x 不提供删除入口；禁用动作而不是误删当前选中区域。
+        action.setEnabled(False)
+    else:
+        action.triggered.connect(
+            lambda _checked=False, _ctx=ctx: (
+                _delete_selected(_ctx)
+            )
+        )
+    return action
+
+
+def _menu_band_target(runtime):
+    if runtime is None:
+        return None
+    try:
+        target = runtime.context_menu_target()
+    except Exception:
+        target = None
+    value = target.get("band_target") if isinstance(target, dict) else None
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return (str(value[0]), value[1])
+    return None
+
+
+def copy_color_band_action_factory(ctx):
+    """模块级工厂：右键增强菜单「复制色带」。"""
+    from PyQt5.QtWidgets import QAction
+
+    runtime = runtime_for_context(ctx)
+    action = QAction("复制色带")
+    action.setObjectName("enhancement_menu_copy_color_band")
+    target = _menu_band_target(runtime)
+    if runtime is not None and target is not None:
+        action.triggered.connect(
+            lambda _checked=False, rt=runtime, band_target=target: rt.copy_color_band(band_target)
+        )
+    else:
+        action.setEnabled(False)
+    return action
+
+
+def paste_color_band_action_factory(ctx):
+    """模块级工厂：右键增强菜单「粘贴色带」。"""
+    from PyQt5.QtWidgets import QAction
+
+    runtime = runtime_for_context(ctx)
+    action = QAction("粘贴色带")
+    action.setObjectName("enhancement_menu_paste_color_band")
+    target = _menu_band_target(runtime)
+    can_paste = bool(
+        runtime is not None
+        and target is not None
+        and getattr(runtime, "color_band_clipboard", None)
+    )
+    action.setEnabled(can_paste)
+    if can_paste:
+        action.triggered.connect(
+            lambda _checked=False, rt=runtime, band_target=target: rt.paste_color_band(band_target)
+        )
     return action
 
 
@@ -204,6 +275,8 @@ __all__ = [
     "DisplayTargetCard",
     "create_display_target_card",
     "add_region_action_factory",
+    "copy_color_band_action_factory",
     "delete_region_action_factory",
+    "paste_color_band_action_factory",
     "toggle_lock_action_factory",
 ]

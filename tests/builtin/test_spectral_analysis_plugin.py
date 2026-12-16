@@ -20,6 +20,13 @@ from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication
 
+from bandscope.builtin.spectral_analysis.common import (
+    curves_context,
+    map_context,
+    normalize_curves,
+    normalize_map,
+    value_label_text,
+)
 from bandscope.contracts.data import DataKind
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.services import (
@@ -470,6 +477,90 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
         png = provider.export_payload(page, "png", data)
         self.assertEqual(decode_png_rgba(png.data).shape[2], 4)
 
+    def test_curve_comparison_shared_energy_csv_layout_and_direct_export(self):
+        from bandscope.builtin.export import direct as direct_support
+        from bandscope.builtin.spectral_analysis.exporting import build_1d_model
+        from bandscope.core.result_1d import LAYOUT_CURVES, LAYOUT_INDEXED, curves_export_layout
+
+        workspace, data, _canvas, shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        home, view_id = self.open_home(workspace, source_id)
+        selection = box3d_from_indices(fixture, (0, 3), (0, 2), (0, 4))
+        self.set_selections(self.runtime, shell, view_id, [selection])
+        edc_receipt = self.plugin.runtime.create_edc(
+            home.page_id, open_view=False, activate=False
+        )
+        self.assertTrue(edc_receipt.ok, edc_receipt.message)
+        edc_page = workspace.get_page(edc_receipt.page_id)
+        self.plugin.runtime.copy_curve(edc_page.page_id)
+        paste_receipt = self.plugin.runtime.paste_curve(
+            edc_page.page_id, open_view=False, activate=False
+        )
+        self.assertTrue(paste_receipt.ok, paste_receipt.message)
+        comp_page = workspace.get_page(paste_receipt.page_id)
+        self.assertEqual(comp_page.page_kind, "builtin:curve_comparison_1d")
+        # 单选区 EDC 粘贴默认 per_curve；显式切换为共享横轴策略（各曲线能量轴相同）。
+        shared_update = workspace.update_page_params(
+            comp_page.page_id, {"x_match_policy": "shared"}
+        )
+        self.assertTrue(shared_update.ok, shared_update.message)
+        comp_page = workspace.get_page(comp_page.page_id)
+        self.assertEqual(comp_page.provenance["params"].get("x_match_policy"), "shared")
+        provider = self.plugin.provider("builtin:curve_comparison_1d")
+        context = provider.compute_context(comp_page, data, _Cancel())
+        self.assertEqual(len(context["curves"]), 2)
+        np.testing.assert_array_equal(
+            context["curves"][0]["x_data"], context["curves"][1]["x_data"]
+        )
+        model = build_1d_model(comp_page, context)
+        self.assertEqual(model.export_layout, LAYOUT_CURVES)
+        self.assertEqual(curves_export_layout(context), LAYOUT_CURVES)
+
+        ctx = self.runtime.active_instance("builtin.export").context
+        path = self.tmp_root / "shared-energy.csv"
+        outcome = direct_support.export_1d_result(
+            ctx,
+            direct_support.Result1DExportRequest(
+                page_id=comp_page.page_id, output_path=str(path),
+                kind="data", fmt="csv", shared_energy_csv=True,
+            ),
+        )
+        self.assertTrue(outcome.ok, outcome.error_message)
+        payload = provider.export_payload(comp_page, "csv", data)
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text, payload.text)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("E,"), lines[0])
+        self.assertEqual(len(lines), 1 + len(context["curves"][0]["x_data"]))
+        for row in lines[1:]:
+            self.assertEqual(len(row.split(",")), 3)
+        # 首列能量，其余每条曲线一列（与共享能量列形态一致）。
+        first = [float(value) for value in lines[1].split(",")]
+        np.testing.assert_allclose(first[0], context["curves"][0]["x_data"][0], rtol=1e-9)
+        np.testing.assert_allclose(first[1], context["curves"][0]["y_data"][0], rtol=1e-9)
+        np.testing.assert_allclose(first[2], context["curves"][1]["y_data"][0], rtol=1e-9)
+
+        # per_curve 布局为 LAYOUT_INDEXED：shared_energy_csv 必须显式拒绝，不静默降级。
+        updated = workspace.update_page_params(
+            comp_page.page_id, {"x_match_policy": "per_curve"}
+        )
+        self.assertTrue(updated.ok, updated.message)
+        per_page = workspace.get_page(comp_page.page_id)
+        per_context = provider.compute_context(per_page, data, _Cancel())
+        self.assertEqual(build_1d_model(per_page, per_context).export_layout, LAYOUT_INDEXED)
+        self.assertEqual(curves_export_layout(per_context), LAYOUT_INDEXED)
+        rejected_path = self.tmp_root / "shared-energy-indexed.csv"
+        rejected = direct_support.export_1d_result(
+            ctx,
+            direct_support.Result1DExportRequest(
+                page_id=per_page.page_id, output_path=str(rejected_path),
+                kind="data", fmt="csv", shared_energy_csv=True,
+            ),
+        )
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.error_code, direct_support.UNSUPPORTED_FORMAT)
+        self.assertIn("shared_energy_csv", rejected.error_message)
+        self.assertFalse(rejected_path.exists())
     def test_edc_from_axis_integral_page_uses_2d_selection(self):
         workspace, data, _canvas, shell = self.boot()
         fixture, source_id = self.load_source(data)
@@ -1256,6 +1347,137 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
         )
         self.assertFalse(gone.ok)
         self.assertEqual(gone.code, "unknown_command")
+
+    # ------------------------------------------------------------------ 迁自 1.x：通用结果快照校验（纯函数）
+    def test_generic_result_normalizers_and_contexts_match_legacy_contract(self):
+        x_values = np.linspace(-1.0, 1.0, 7)
+        original = np.cos(2.0 * x_values)
+        fit = 0.8 * original + 0.1
+        residual = original - fit
+        residual[3] = np.nan
+        curves_params = {
+            "curves": {
+                "xlabel": "Energy (eV)",
+                "ylabel": "强度（counts）",
+                "series": [
+                    {"label": "原曲线", "x_data": x_values.tolist(), "y_data": original.tolist()},
+                    {"label": "拟合曲线", "x_data": x_values.tolist(), "y_data": fit.tolist()},
+                    {"label": "残差", "x_data": x_values.tolist(), "y_data": residual.tolist()},
+                ],
+            }
+        }
+        curves = normalize_curves(curves_params)
+        self.assertIsNotNone(curves)
+        self.assertEqual(curves["curve_count"], 3)
+        self.assertEqual(curves["point_count"], x_values.size)
+        context = curves_context("曲线组", curves)
+        self.assertEqual(context["view"], "1d_comparison")
+        self.assertEqual(context["xlabel"], "Energy (eV)")
+        self.assertEqual(context["ylabel"], "强度（counts）")
+        self.assertEqual([item["label"] for item in context["curves"]], ["原曲线", "拟合曲线", "残差"])
+        for item, expected in zip(context["curves"], (original, fit, residual)):
+            np.testing.assert_array_equal(item["x_data"], x_values)
+            np.testing.assert_allclose(item["y_data"], expected, equal_nan=True)
+        # 降序坐标合法
+        descending = normalize_curves(
+            {
+                "curves": {
+                    "xlabel": "E (eV)",
+                    "ylabel": "I",
+                    "series": [
+                        {
+                            "label": "原曲线",
+                            "x_data": x_values[::-1].tolist(),
+                            "y_data": original[::-1].tolist(),
+                        }
+                    ],
+                }
+            }
+        )
+        self.assertIsNotNone(descending)
+
+        def curves_with(**overrides):
+            params = {
+                "curves": {
+                    "xlabel": "Energy (eV)",
+                    "ylabel": "强度（counts）",
+                    "series": [dict(item) for item in curves_params["curves"]["series"]],
+                }
+            }
+            params["curves"].update(overrides)
+            return params
+
+        bad_series = curves_with()
+        bad_series["curves"]["series"][1]["y_data"] = bad_series["curves"]["series"][1]["y_data"][:-1]
+        other_axis = curves_with()
+        other_axis["curves"]["series"][2]["x_data"] = (x_values + 0.5).tolist()
+        non_monotonic = curves_with(
+            series=[{"label": "乱序", "x_data": [0.0, 1.0, 1.0, 2.0], "y_data": [1.0, 2.0, 3.0, 4.0]}]
+        )
+        non_finite = curves_with(
+            series=[{"label": "非有限", "x_data": [0.0, float("inf"), 2.0], "y_data": [1.0, 2.0, 3.0]}]
+        )
+        wrong_type = {"curves": "not-a-mapping"}
+        empty = curves_with(series=[])
+        for params in (bad_series, other_axis, non_monotonic, non_finite, wrong_type, empty):
+            self.assertIsNone(normalize_curves(params))
+
+        map_x = np.array([-0.6, -0.1, 0.4])
+        map_y = np.array([2.0, 1.0, 0.0, -1.0])
+        map_data = np.array(
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, np.nan, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            ]
+        )
+
+        def map_params():
+            return {
+                "map": {
+                    "x": map_x.tolist(),
+                    "y": map_y.tolist(),
+                    "data": map_data.tolist(),
+                    "xlabel": "动量 k (1/Å)",
+                    "ylabel": "能量 E (eV)",
+                    "value_label": "扣背景强度",
+                    "value_unit": "counts",
+                    "x_unit": "1/Å",
+                    "y_unit": "eV",
+                }
+            }
+
+        mapped = normalize_map(map_params())
+        self.assertIsNotNone(mapped)
+        self.assertEqual(mapped["point_count"], [len(map_x), len(map_y)])
+        self.assertEqual(mapped["value_label"], "扣背景强度")
+        self.assertEqual(value_label_text(mapped), "扣背景强度（counts）")
+        map_ctx = map_context("二维图", mapped)
+        self.assertEqual(map_ctx["view"], "2d")
+        np.testing.assert_array_equal(map_ctx["x"], map_x)
+        np.testing.assert_array_equal(map_ctx["y"], map_y)
+        np.testing.assert_allclose(map_ctx["data"], map_data, equal_nan=True)
+        self.assertEqual(map_ctx["value_label"], "扣背景强度")
+        self.assertEqual(map_ctx["value_unit"], "counts")
+        self.assertEqual(map_ctx["x_unit"], "1/Å")
+        self.assertEqual(map_ctx["y_unit"], "eV")
+        # NaN 是声明过的缺失点，不是零
+        self.assertTrue(np.isnan(map_ctx["data"][1, 1]))
+        self.assertTrue(np.isnan(context["curves"][2]["y_data"][3]))
+
+        bad_shape = map_params()
+        bad_shape["map"]["data"] = bad_shape["map"]["data"][:-1]
+        bad_length = map_params()
+        bad_length["map"]["y"] = bad_length["map"]["y"][:-1]
+        bad_units = map_params()
+        bad_units["map"]["x_unit"] = 3.0
+        missing_value = map_params()
+        missing_value["map"]["value_label"] = ""
+        bad_points = map_params()
+        bad_points["map"]["x"] = [0.0, 1.0, float("nan")]
+        for params in (bad_shape, bad_length, bad_units, missing_value, bad_points):
+            self.assertIsNone(normalize_map(params))
+
 
 
 

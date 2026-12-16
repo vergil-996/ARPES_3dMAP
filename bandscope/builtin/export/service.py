@@ -162,6 +162,25 @@ class ExportService:
         assert page is not None and provider is not None
         return self._snapshot_for_page(page, provider, self._get_service(CORE_DATA))
 
+    def capture_publication_snapshot(self, page_id: str) -> Any:
+        """抓取指定页面的 PublicationSnapshot（供出版图样式面板预览与导出）。"""
+        if self._disposed:
+            raise BandScopeError(ErrorCode.STALE_INSTANCE, "导出服务已停用（stale_instance）。")
+        page, provider, failure = self._page_and_provider(page_id)
+        if failure is not None:
+            try:
+                code = ErrorCode(failure.code)
+            except ValueError:
+                code = ErrorCode.INPUT_UNAVAILABLE
+            raise BandScopeError(code, failure.message)
+        assert page is not None and provider is not None
+        data = self._snapshot_for_page(page, provider, self._get_service(CORE_DATA))
+        return publication_snapshot_from_data(
+            page,
+            data,
+            source_session_id=str(getattr(page, "source_id", "") or "") or None,
+        )
+
     def _snapshot_for_page(self, page: Any, provider: Any, data_service: Any) -> DataSnapshot:
         compute = getattr(provider, "compute_render_model", None)
         model = None
@@ -421,4 +440,134 @@ def _snapshot_kind_for_array(array: Any) -> DataKind:
     return DataKind.VOLUME_4D
 
 
-__all__ = ["ExportService"]
+def _default_publication_camera() -> Dict[str, Any]:
+    return {
+        "position": (-260.0, -350.0, 280.0),
+        "focal_point": (100.0, 100.0, 100.0),
+        "view_up": (0.0, 0.0, -1.0),
+        "parallel_projection": False,
+        "parallel_scale": 120.0,
+        "view_angle": 35.0,
+        "clipping_range": (1.0, 2000.0),
+    }
+
+
+def publication_snapshot_from_data(
+    page: Any,
+    data: Any,
+    *,
+    source_session_id: Optional[str] = None,
+) -> Any:
+    """把只读 DataSnapshot 适配为出版图 PublicationSnapshot（1D/2D/3D）。"""
+    import datetime
+    import uuid
+
+    from bandscope.core.display_style import legacy_render_quality
+    from bandscope.contracts.data import DataKind
+    from bandscope.contracts.errors import ContractError
+    from bandscope.exporting.publication_models import PublicationSnapshot
+
+    if not isinstance(data, DataSnapshot):
+        raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "出版图快照需要只读 DataSnapshot。")
+    kind = getattr(data, "kind", None)
+    if kind is DataKind.CURVE_1D or kind is DataKind.MAP_2D:
+        from .exporters import PublicationExporter
+
+        exporter = PublicationExporter()
+        if kind is DataKind.CURVE_1D:
+            snapshot = exporter._snapshot_1d(page, data)
+        else:
+            snapshot = exporter._snapshot_2d(page, data)
+        if source_session_id is not None:
+            snapshot.source_session_id = source_session_id
+        return snapshot
+    if kind is not DataKind.VOLUME_3D:
+        raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "出版图快照只支持 1D / 2D / 3D 页面数据。")
+
+    from bandscope.core.drawing_ratio import legacy_full_spacing
+    from bandscope.exporting.publication_renderers import compute_level_info
+
+    volume = np.asarray(data.array, dtype=np.float32)
+    if volume.ndim != 3 or volume.size == 0:
+        raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "3D 出版图快照需要非空三维体数据。")
+    axes = tuple(getattr(data, "axes", ()) or ())
+    full_shape = tuple(int(value) for value in volume.shape)
+    coords: Dict[str, np.ndarray] = {}
+    coord_sources: Dict[str, str] = {}
+    coord_units: Dict[str, Optional[str]] = {}
+    axis_titles = []
+    for index, key in enumerate(("X", "Y", "E")):
+        axis = axes[index] if len(axes) > index else None
+        values = getattr(axis, "values", None)
+        if values is None:
+            values_array = np.arange(full_shape[index], dtype=np.float64)
+            source = "index"
+        else:
+            values_array = np.asarray(values, dtype=np.float64).reshape(-1)
+            if values_array.size != full_shape[index]:
+                values_array = np.arange(full_shape[index], dtype=np.float64)
+                source = "index"
+            else:
+                source = "file"
+        coords[key] = values_array
+        coord_sources[key] = source
+        unit = getattr(axis, "unit", None)
+        coord_units[key] = str(unit) if isinstance(unit, str) and unit else None
+        label = str(getattr(axis, "label", "") or key)
+        axis_titles.append(f"{label} ({unit})" if coord_units[key] else label)
+    coords["delay"] = np.asarray([], dtype=np.float64)
+    data_bounds = (0, full_shape[0] - 1, 0, full_shape[1] - 1, 0, full_shape[2] - 1)
+    spacing = tuple(float(value) for value in legacy_full_spacing(full_shape))
+    levels = (10.0, 50.0, 90.0)
+    level_info = compute_level_info(volume, levels, include_zero=False)
+    page_id = str(getattr(page, "page_id", "") or "") or str(getattr(data, "page_id", "") or "")
+    title = str(getattr(page, "title", "") or "")
+    payload = {
+        "volume": volume,
+        "data_bounds": data_bounds,
+        "full_shape": full_shape,
+        "spacing": spacing,
+        "clip_render_bounds": None,
+        "include_zero": False,
+        "opacity_mode": "linear",
+        "opacity_multiplier": None,
+        "show_axes": True,
+        "viewport_aspect": 1.0,
+        "level_info": level_info,
+        "intensity_label": "Intensity (a.u.)",
+        "axis_titles": axis_titles or ["X", "Y", "E"],
+        "enhancement": None,
+        "display": {
+            "background_style": None,
+            "resolved_range": None,
+            "state": None,
+            "resolved": False,
+        },
+        "render_quality": legacy_render_quality(),
+    }
+    return PublicationSnapshot(
+        snapshot_id=uuid.uuid4().hex,
+        source_page_id=page_id,
+        source_page_title=title,
+        page_kind=str(getattr(page, "page_kind", "") or ""),
+        view="3d",
+        view_family="3d",
+        captured_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        cmap_name="magma",
+        levels_params=levels,
+        locked_range=None,
+        coords=coords,
+        coord_sources=coord_sources,
+        coord_units=coord_units,
+        camera=_default_publication_camera(),
+        payload=payload,
+        source_desc=title,
+        home_frame_index=None,
+        source_revision=(page_id, str(getattr(data, "data_generation", 0) or 0)),
+        source_session_id=source_session_id or str(getattr(data, "source_id", "") or "") or None,
+        view_recipe=None,
+        recipe_error="missing scientific state",
+    )
+
+
+__all__ = ["ExportService", "publication_snapshot_from_data"]

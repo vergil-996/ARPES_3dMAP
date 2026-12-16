@@ -147,6 +147,14 @@ def build_1d_model(page: Any, context: Mapping[str, Any]) -> Result1DModel:
     elif kind == PAGE_KIND_CURVE_COMPARISON:
         if source_kind == PAGE_KIND_EDC and policy == "per_curve":
             layout = LAYOUT_INDEXED
+        elif source_kind == PAGE_KIND_EDC and policy == "shared":
+            first_x = curves[0].x_raw
+            shared = all(
+                curve.x_raw.size == first_x.size
+                and bool(np.array_equal(curve.x_raw, first_x))
+                for curve in curves
+            )
+            layout = LAYOUT_CURVES if shared else LAYOUT_UNSUPPORTED
         elif view == "1d":
             layout = LAYOUT_SINGLE
         else:

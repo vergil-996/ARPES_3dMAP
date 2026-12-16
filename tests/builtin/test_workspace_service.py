@@ -821,5 +821,81 @@ class WorkspaceViewTests(WorkspaceFixture):
         self.assertIn(EVENT_WORKSPACE_PAGE_DELETED, topics)
 
 
+class WorkspaceAutoTitleTests(WorkspaceFixture):
+    def test_create_duplicate_and_group_copy_register_auto_titles(self):
+        self.add_source("A")
+        root = self.make_page("test:source", title="根")
+        self.assertEqual(self.ws.page_auto_title(root.page_id), "根")
+        self.assertFalse(self.ws.page_title_overridden(root.page_id))
+
+        duplicated = self.ws.duplicate_page(root.page_id, open_view=False, activate=False)
+        self.assertTrue(duplicated.ok, duplicated.message)
+        self.assertEqual(self.ws.page_auto_title(duplicated.page_id), "根 副本")
+        self.assertFalse(self.ws.page_title_overridden(duplicated.page_id))
+
+        group = self.service.create_group("收藏")
+        copied = self.service.copy_page_to_group(root.page_id, group.group_id)
+        self.assertIsNotNone(copied)
+        self.assertEqual(self.ws.page_auto_title(copied.page_id), "根 副本_2")
+        self.assertFalse(self.ws.page_title_overridden(copied.page_id))
+
+    def test_restore_auto_title_dedupes_and_sets_record_and_event(self):
+        self.add_source("A")
+        root = self.make_page("test:source", title="根")
+        child = self.make_page("test:child", parent_page_id=root.page_id, title="子")
+        self.assertTrue(self.ws.rename_page(child.page_id, "临时").ok)
+        self.assertTrue(self.ws.page_title_overridden(child.page_id))
+        self.assertTrue(self.ws.rename_page(root.page_id, "子").ok)
+        self.assertEqual(self.ws.get_page(root.page_id).title, "子")
+
+        restored = self.ws.restore_page_auto_title(child.page_id)
+
+        self.assertTrue(restored.ok, restored.message)
+        page = self.ws.get_page(child.page_id)
+        self.assertEqual(page.title, "子_2")
+        self.assertFalse(page.is_custom_title)
+        self.assertFalse(self.ws.page_title_overridden(child.page_id))
+        self.assertEqual(self.ws.page_auto_title(child.page_id), "子")
+        self.assertEqual(self.kernel.events(EVENT_WORKSPACE_PAGE_UPDATED)[-1][1]["reason"], "restore_auto_title")
+
+        again = self.ws.restore_page_auto_title(child.page_id)
+        self.assertTrue(again.ok)
+        self.assertEqual(self.ws.get_page(child.page_id).title, "子_2")
+        self.assertEqual(self.ws.page_auto_title(child.page_id), "子")
+
+    def test_restore_auto_title_unknown_page_falls_back_to_current_title(self):
+        self.add_source("A")
+        page = self.make_page("test:source", title="原页")
+        self.assertTrue(self.ws.rename_page(page.page_id, "改名页").ok)
+        self.service._auto_titles.pop(page.page_id, None)
+
+        restored = self.ws.restore_page_auto_title(page.page_id)
+
+        self.assertTrue(restored.ok, restored.message)
+        self.assertEqual(self.ws.get_page(page.page_id).title, "改名页")
+        self.assertFalse(self.ws.page_title_overridden(page.page_id))
+        missing = self.ws.restore_page_auto_title("nope")
+        self.assertFalse(missing.ok)
+        self.assertEqual(missing.code, ErrorCode.PAGE_NOT_FOUND.value)
+
+    def test_delete_and_unregister_source_clear_title_records(self):
+        self.add_source("A")
+        root = self.make_page("test:source", title="A根")
+        child = self.make_page("test:child", parent_page_id=root.page_id, title="B子")
+        self.assertTrue(self.ws.rename_page(child.page_id, "B改").ok)
+        self.assertTrue(self.ws.page_title_overridden(child.page_id))
+
+        self.assertTrue(self.ws.delete_page(child.page_id).ok)
+        self.assertIsNone(self.ws.page_auto_title(child.page_id))
+        self.assertFalse(self.ws.page_title_overridden(child.page_id))
+        self.assertEqual(self.ws.page_auto_title(root.page_id), "A根")
+
+        self.assertTrue(self.ws.rename_page(root.page_id, "A改").ok)
+        self.assertTrue(self.ws.page_title_overridden(root.page_id))
+        self.assertTrue(self.ws.unregister_source("A").ok)
+        self.assertIsNone(self.ws.page_auto_title(root.page_id))
+        self.assertFalse(self.ws.page_title_overridden(root.page_id))
+
+
 if __name__ == "__main__":
     unittest.main()

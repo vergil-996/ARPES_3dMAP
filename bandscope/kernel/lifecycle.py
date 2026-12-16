@@ -63,6 +63,8 @@ from bandscope.contracts.services import (
 from bandscope.kernel import compat as compat_module
 from bandscope.kernel import discovery as discovery_module
 from bandscope.kernel import manifest as manifest_module
+from bandscope.kernel import plugin_manager as plugin_manager_module
+from bandscope.kernel import plugin_store as plugin_store_module
 from bandscope.kernel import policy as policy_module
 from bandscope.kernel import provider_policy as provider_policy_module
 from bandscope.kernel import recovery as recovery_module
@@ -1155,6 +1157,7 @@ class KernelRuntime:
         external_plugin_roots: Sequence[str | Path] = (),
         policy_level: str = "ask",
         provider_admin_allowed_plugins: Sequence[str] = ("builtin.shell",),
+        plugin_admin_allowed_plugins: Sequence[str] = ("builtin.shell",),
     ) -> None:
         if data_root is not None:
             self.data_root = Path(data_root)
@@ -1172,6 +1175,12 @@ class KernelRuntime:
             str(item).strip() for item in provider_admin_allowed_plugins if str(item).strip()
         )
         self.provider_admin_allowed_plugins = allowed_admins or ("builtin.shell",)
+        allowed_plugin_admins = tuple(
+            str(item).strip() for item in plugin_admin_allowed_plugins if str(item).strip()
+        )
+        self.plugin_admin_allowed_plugins = allowed_plugin_admins or ("builtin.shell",)
+        self.plugin_store = plugin_store_module.PluginStore(Path(self.data_root) / "plugins")
+        self._plugin_manager_instance: Optional[plugin_manager_module.PluginManager] = None
 
         self.services = registry_module.ServiceRegistry()
         self.extensions = registry_module.ExtensionPointRegistry()
@@ -1214,6 +1223,13 @@ class KernelRuntime:
         assert self._policy is not None
         return self._policy
 
+    def plugin_manager(self) -> plugin_manager_module.PluginManager:
+        """按需创建内核插件管理器（与 plugin_store 共用 data_root/plugins）。"""
+        with self._lock:
+            if self._plugin_manager_instance is None:
+                self._plugin_manager_instance = plugin_manager_module.PluginManager(self)
+            return self._plugin_manager_instance
+
     def _extension_owner_reader_plugins(self) -> Tuple[str, ...]:
         """当前可查询贡献方上下文的宿主插件：按注册表当前提供者动态判定。"""
         readers: List[str] = []
@@ -1244,6 +1260,18 @@ class KernelRuntime:
             )
             self.services.set_call_authorizer(
                 KERNEL_PROVIDER_ADMIN_SERVICE, self._authorize_provider_admin
+            )
+        if not self.services.has(plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE):
+            self.services.register(
+                plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE,
+                plugin_manager_module.KernelPluginAdminService(self),
+                version="2.0",
+                owner_plugin_id="kernel",
+                owner_token="",
+                role="extension",
+            )
+            self.services.set_call_authorizer(
+                plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE, self._authorize_plugin_admin
             )
         if not self.services.has(KERNEL_EXTENSION_OWNERS_SERVICE):
             self.services.register(
@@ -1332,6 +1360,22 @@ class KernelRuntime:
             target_plugin,
         )
         return False, receipt
+
+    def _authorize_plugin_admin(
+        self, caller: Any, name: str, args: Tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> Tuple[bool, Any]:
+        plugin_id = str(getattr(caller, "plugin_id", "") or "")
+        if plugin_id in self.plugin_admin_allowed_plugins:
+            return True, None
+        return False, plugin_manager_module.failure_receipt(
+            ErrorCode.NOT_AUTHORIZED,
+            f"插件 {plugin_id or '未知插件'} 无权调用插件管理服务（{plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE}）；"
+            "仅外壳设置页与内核内部路径可执行插件管理操作。",
+            details={
+                "service_id": plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE,
+                "method": str(name),
+            },
+        )
 
     def _authorize_extension_owners(
         self, caller: Any, name: str, args: Tuple[Any, ...], kwargs: Mapping[str, Any]
@@ -1422,6 +1466,25 @@ class KernelRuntime:
     def register_catalog_entry(self, discovered: discovery_module.DiscoveredPlugin) -> None:
         """登记一个静态已发现的插件（供测试/试用注入，不导入源码）。"""
         self._catalog[discovered.plugin_id] = discovered
+
+    def unregister_catalog_entry(self, plugin_id: str) -> None:
+        """移除已停用/卸载插件的静态目录项与来源引用。"""
+        pid = str(plugin_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            self._catalog.pop(pid, None)
+            self._sources.pop(pid, None)
+
+    def forget_plugin_remnants(self, plugin_id: str) -> None:
+        """卸载后清理内核缓存的设置存储、来源引用与目录项。"""
+        pid = str(plugin_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            self._settings.pop(pid, None)
+            self._sources.pop(pid, None)
+            self._catalog.pop(pid, None)
 
     def _catalog_manifests(self) -> Dict[str, PluginManifestV2]:
         return {plugin_id: item.manifest for plugin_id, item in self._catalog.items()}
@@ -1631,12 +1694,14 @@ class KernelRuntime:
             self._active_by_id.clear()
         self.recovery.clear_boot_sentinel()
         self.services.set_call_authorizer(KERNEL_PROVIDER_ADMIN_SERVICE, None)
+        self.services.set_call_authorizer(plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE, None)
         for service_id in CORE_SERVICE_PROTECTED:
             self.services.set_call_authorizer(service_id, None)
         for service_id in (
             KERNEL_PROVIDER_STATUS_SERVICE,
             KERNEL_PROVIDER_ADMIN_SERVICE,
             KERNEL_EXTENSION_OWNERS_SERVICE,
+            plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE,
         ):
             self.services.unregister(service_id, force=True)
 
@@ -2191,6 +2256,44 @@ class KernelRuntime:
                 external_roots=self.external_plugin_roots,
                 app_version=self.app_version,
             )
+        try:
+            store_plugins, store_issues = self.plugin_manager().discover_installed(enabled_only=True)
+        except Exception as exc:  # noqa: BLE001 - 存储异常不阻塞随附插件启动
+            store_plugins = ()
+            store_issues = (
+                discovery_module.DiscoveryIssue(
+                    source="store",
+                    plugin_id="",
+                    code=ErrorCode.INVALID_PARAMS.value,
+                    message=f"读取插件存储失败：{exc}",
+                    directory=str(self.plugin_store.root),
+                ),
+            )
+        if store_plugins or store_issues:
+            existing_ids = {item.plugin_id for item in discovered.plugins}
+            merged_plugins = list(discovered.plugins)
+            merged_issues = list(discovered.issues)
+            merged_issues.extend(store_issues)
+            for item in store_plugins:
+                if item.plugin_id in existing_ids:
+                    merged_issues.append(
+                        discovery_module.DiscoveryIssue(
+                            source="store",
+                            plugin_id=item.plugin_id,
+                            code=ErrorCode.FILE_EXISTS.value,
+                            message=f"插件 {item.plugin_id} 与随附或其他外部插件重复，已跳过存储根版本。",
+                            directory=str(item.directory),
+                        )
+                    )
+                    continue
+                existing_ids.add(item.plugin_id)
+                merged_plugins.append(item)
+            discovered = discovery_module.DiscoveryResult(
+                plugins=tuple(merged_plugins),
+                issues=tuple(merged_issues),
+                skipped=discovered.skipped,
+                product_manifest=discovered.product_manifest,
+            )
         self._discovered = discovered
         issues = list(discovered.issues)
         product = discovered.product_manifest
@@ -2372,6 +2475,10 @@ class KernelRuntime:
                         excluded_ids.add(pid)
                         message = f"插件 {pid} 激活失败：{exc}"
                         errors.append(message)
+                        try:
+                            self.plugin_manager().note_error(pid, str(exc))
+                        except Exception:  # noqa: BLE001 - 错误摘要记录不得影响启动流程
+                            _LOGGER.exception("记录插件 %s 启动错误失败", pid)
                         is_default_core = any(
                             decl.role is ServiceRole.CORE_PROVIDER
                             and decl.service_id in defaults
@@ -2391,6 +2498,10 @@ class KernelRuntime:
                         break
                     else:
                         activated_ids.append(pid)
+                        try:
+                            self.plugin_manager().clear_error(pid)
+                        except Exception:  # noqa: BLE001
+                            pass
 
                 if retry_loop:
                     continue

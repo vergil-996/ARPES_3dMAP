@@ -40,7 +40,7 @@ jobs:
 
       - name: Compile application sources
         shell: pwsh
-        run: python -m compileall -q bandscope plugins scripts tests start.py plugin_api.py theme.py ui_controls.py
+        run: python -m compileall -q bandscope plugins scripts tests start.py
 
       - name: Install test dependencies
         shell: pwsh
@@ -83,12 +83,17 @@ jobs:
         shell: pwsh
         run: python scripts/release/build_plugin.py flat_band_opacity --output-dir release
 
-      # EDC 瀑布图（API 3）与宿主同版发布：下拉动作、默认值都由这个包提供。
+      # EDC 瀑布图与宿主同版发布：下拉动作、默认值都由这个包提供。
       - name: Build EDC waterfall extension
         shell: pwsh
         run: python scripts/release/build_plugin.py edc_waterfall --output-dir release
 
-      # 体素蜂群入场（API 5）：清单声明 requires_app >=1.26.0，只有本版宿主包含迁移能力。
+      # 二维积分演示插件：2.0 官方插件目录的第四个包。
+      - name: Build integral demo extension
+        shell: pwsh
+        run: python scripts/release/build_plugin.py integral_demo --output-dir release
+
+      # 体素蜂群入场：清单声明 requires_app >=2.0.0,<3.0.0，宿主用画布体渲染事件驱动。
       - name: Build voxel swarm intro extension
         shell: pwsh
         run: python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release

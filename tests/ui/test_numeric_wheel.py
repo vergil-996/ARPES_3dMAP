@@ -5,9 +5,9 @@ from PyQt5.QtGui import QDoubleValidator, QWheelEvent
 from PyQt5.QtWidgets import QApplication, QDoubleSpinBox, QHBoxLayout, QLineEdit, QSpinBox, QWidget
 from siui.components.editbox import SiDoubleSpinBox, SiSpinBox
 
-from bandscope.app.qt_bootstrap import configure_qt_plugin_path
+from bandscope.kernel.bootstrap import configure_qt_plugin_path
 from bandscope.ui import theme
-from bandscope.ui.crop_controls import CropPopup
+from bandscope.builtin.crop_selection.crop_controls import CropPopup
 from bandscope.ui.numeric_wheel import install_numeric_wheel_filter
 
 

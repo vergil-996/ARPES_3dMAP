@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Blender 导出编排承接：探测、单页/多页/批量工程任务、更新与复现配置回读。
 
-本模块把旧的 ``bandscope.exporting.blender_export`` / ``blender_jobs`` /
-``blender_project`` / ``core.blender_recipe`` 编排接进 builtin.export；
+本模块把插件内的 ``blender_export`` / ``blender_jobs`` 编排与共享纯库
+``blender_project`` / ``core.blender_recipe`` 接进 builtin.export；
 不复制渲染算法，只做契约适配与事务入口。
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ import json
 import os
 import tempfile
 import uuid
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -25,27 +25,27 @@ SUPPORTED_PROJECT_SCHEMAS = (7, 8, 9, 10, 11, 12, 13)
 # ---------------------------------------------------------------------------
 
 def blender_script_path() -> Any:
-    from bandscope.exporting.blender_export import blender_script_path as _script_path
+    from bandscope.builtin.export.blender_export import blender_script_path as _script_path
     return _script_path()
 
 
 def detect_blender(settings: Any = None, preferred_path: Optional[str] = None) -> Optional[Any]:
-    from bandscope.exporting.blender_export import detect_blender as _detect
+    from bandscope.builtin.export.blender_export import detect_blender as _detect
     return _detect(settings=settings, preferred_path=preferred_path)
 
 
 def remember_blender_path(settings: Any, path: Any) -> None:
-    from bandscope.exporting.blender_export import remember_blender_path as _remember
+    from bandscope.builtin.export.blender_export import remember_blender_path as _remember
     _remember(settings, path)
 
 
 def blender_version(path: Any, timeout: int = 20) -> str:
-    from bandscope.exporting.blender_export import blender_version as _version
+    from bandscope.builtin.export.blender_export import blender_version as _version
     return _version(path, timeout=timeout)
 
 
 def probe_blender(path: Any, timeout: int = 60) -> Dict[str, Any]:
-    from bandscope.exporting.blender_export import probe_blender as _probe
+    from bandscope.builtin.export.blender_export import probe_blender as _probe
     return _probe(path, timeout=timeout)
 
 
@@ -77,7 +77,7 @@ def blender_capabilities(settings: Any = None, preferred_path: Optional[str] = N
 
 
 def usage_text(metadata: Any, assets_dir_name: str) -> str:
-    from bandscope.exporting.blender_export import usage_text as _usage
+    from bandscope.builtin.export.blender_export import usage_text as _usage
     return _usage(metadata, assets_dir_name)
 
 
@@ -312,7 +312,7 @@ def remember_blender_executable(ctx: Any, path: Any) -> None:
 def _error_code_for(exc: BaseException) -> Any:
     from bandscope.contracts.errors import BandScopeError, ErrorCode
     from bandscope.core.view_recipe import RecipeError
-    from bandscope.exporting.blender_export import (
+    from bandscope.builtin.export.blender_export import (
         BlenderCapabilityError,
         BlenderExportCancelled,
         BlenderExportError,
@@ -377,7 +377,7 @@ def export_blender_project_from_snapshots(
 ) -> Any:
     """用已冻结的 PublicationSnapshot 列表启动真实 ``BlenderProjectExportJob``。"""
     from bandscope.contracts.errors import ContractError, ErrorCode
-    from bandscope.exporting.blender_jobs import BlenderProjectExportJob
+    from bandscope.builtin.export.blender_jobs import BlenderProjectExportJob
     from bandscope.exporting.blender_project import BlenderProjectRequest
 
     snapshot_list = list(snapshots or ())
@@ -576,7 +576,7 @@ def update_blender_project(
 ) -> Any:
     """读取 Schema 7–13 工程并经由 ``BlenderProjectUpdateJob`` 原位更新资产。"""
     from bandscope.contracts.errors import ContractError, ErrorCode
-    from bandscope.exporting.blender_jobs import BlenderProjectUpdateJob
+    from bandscope.builtin.export.blender_jobs import BlenderProjectUpdateJob
 
     project = load_blender_project(str(blend_path))
     schema = int(getattr(project, "schema_version", 0) or 0)
@@ -778,23 +778,183 @@ def merge_blender_recipe_document(document: Mapping[str, Any]) -> List[Dict[str,
     return groups
 
 
+def _recipe_failure(code: Any, message: str) -> Dict[str, Any]:
+    from bandscope.contracts.errors import ErrorCode
+    text = code.value if isinstance(code, ErrorCode) else str(code)
+    return {"ok": False, "code": text, "message": str(message), "receipts": []}
+
+
+def _resolve_blender_source_path(merged: Mapping[str, Any], group_index: int,
+                                 source_paths: Any) -> Tuple[Optional[str], str]:
+    primary = str(merged.get("primary_source_id") or "")
+    source = (merged.get("sources") or {}).get(primary)
+    if not isinstance(source, Mapping):
+        return None, primary
+    candidate = None
+    if callable(source_paths):
+        try:
+            candidate = source_paths(copy.deepcopy(dict(source)))
+        except Exception:
+            candidate = None
+    elif isinstance(source_paths, Mapping):
+        source_id = str(source.get("source_id") or primary)
+        candidate = (
+            source_paths.get(source_id)
+            or source_paths.get(str(group_index))
+            or source_paths.get(group_index)
+            or source_paths.get(primary)
+        )
+    if not candidate:
+        candidate = source.get("path")
+    text = str(candidate).strip() if candidate is not None else ""
+    return (text or None), primary
+
+
+def _ordered_legacy_page_ids(merged: Mapping[str, Any]) -> List[str]:
+    from bandscope.core.view_recipe import migrate_document_to_schema8
+    document = migrate_document_to_schema8(copy.deepcopy(dict(merged)))
+    pages = list(document.get("pages") or ())
+    by_id = {str(page["page_id"]): page for page in pages}
+    order_input = [str(page["page_id"]) for page in pages]
+    ordered: List[str] = []
+    visiting: set = set()
+    visited: set = set()
+
+    def visit(page_id: str) -> None:
+        if page_id in visited or page_id in visiting:
+            return
+        visiting.add(page_id)
+        page = by_id.get(page_id) or {}
+        parent = page.get("parent_page_id")
+        if isinstance(parent, str) and parent in by_id and parent != page_id:
+            visit(parent)
+        visiting.remove(page_id)
+        visited.add(page_id)
+        ordered.append(page_id)
+
+    for page_id in order_input:
+        visit(page_id)
+    return ordered
+
+
+def apply_blender_display_override(
+    params: Mapping[str, Any],
+    override: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """把 Blender 条目显示覆写写入 2.0 页面参数（纯函数，不触碰活动窗口）。"""
+    from bandscope.core.display_style import create_display_state
+    from bandscope.core.local_enhancement import STATE_KEY
+
+    result = copy.deepcopy(dict(params or {}))
+    if not override:
+        return result
+    display = copy.deepcopy(dict(override.get("display") or {}))
+    style = display.get("background_style")
+    controls = result.get("control_state")
+    if not isinstance(controls, dict):
+        controls = {}
+        result["control_state"] = controls
+    render = controls.get("render")
+    if not isinstance(render, dict):
+        render = {}
+        controls["render"] = render
+    levels = override.get("levels", (0.0, 50.0, 100.0))
+    for key, value in zip(("s_low", "s_gamma", "s_up"), levels):
+        existing = render.get(key)
+        entry = dict(existing) if isinstance(existing, Mapping) else {}
+        entry["value"] = value
+        render[key] = entry
+    if style is not None:
+        render["display_style"] = copy.deepcopy(style)
+        result["display_style"] = copy.deepcopy(style)
+    render["display_range"] = display.get("resolved_range")
+    if override.get("cmap") is not None:
+        result["colormap"] = str(override.get("cmap"))
+    removed = set(override.get("removed_effects") or ())
+    if "local_enhancement" in removed:
+        result[STATE_KEY] = create_display_state(style)
+    elif style is not None:
+        state = result.get(STATE_KEY)
+        if isinstance(state, dict):
+            updated_state = copy.deepcopy(state)
+            updated_state["background"] = copy.deepcopy(style)
+            result[STATE_KEY] = updated_state
+    if "opacity_multiplier" in removed:
+        result["_restored_effect"] = False
+        result["opacity_multiplier"] = None
+    elif "opacity_multiplier" in override:
+        result["opacity_multiplier"] = copy.deepcopy(override.get("opacity_multiplier"))
+    for key in ("render_quality", "include_zero", "opacity_mode"):
+        if key in override:
+            result[key] = copy.deepcopy(override.get(key))
+    if override.get("relock_full_range"):
+        result["relock_full_range"] = True
+    return result
+
+
+def _apply_workspace_display_override(workspace: Any, page_id: str,
+                                      override: Optional[Mapping[str, Any]]) -> bool:
+    if not override:
+        return False
+    try:
+        page = workspace.get_page(str(page_id))
+    except Exception:
+        page = None
+    if page is None:
+        return False
+    provenance = getattr(page, "provenance", None)
+    params = provenance.get("params") if isinstance(provenance, Mapping) else {}
+    params = params if isinstance(params, Mapping) else {}
+    updated = apply_blender_display_override(params, override)
+    changes = {
+        key: value for key, value in updated.items()
+        if not str(key).startswith("__bandscope_") and params.get(key) != value
+    }
+    if not changes:
+        return False
+    try:
+        receipt = workspace.update_page_params(str(page_id), changes, recompute=False)
+    except Exception:
+        return False
+    return bool(getattr(receipt, "ok", False))
+
+
+def _rollback_blender_commit(workspace: Any, created_pages: Sequence[str],
+                             before_active: Optional[str]) -> None:
+    for page_id in reversed(list(created_pages)):
+        try:
+            workspace.delete_page(str(page_id))
+        except Exception:
+            pass
+    if before_active:
+        try:
+            if str(workspace.active_source_id() or "") != str(before_active):
+                workspace.switch_source(str(before_active))
+        except Exception:
+            pass
+
+
 def commit_blender_recipe(
     ctx: Any,
     path: str,
     *,
     source_paths: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """加载 Blender 复现配置、合并每组配方并经 core.persistence 提交到工作区。
+    """加载 Blender 复现配置、预检来源 SHA-256 与导出设置，再经 core.persistence 提交。
 
     ``source_paths`` 可为 {source_id: path}、{组序号: path} 映射或可调用对象；
-    未给出时使用合并配方内保留的来源路径。旧版重写页面显示覆写的对话框级细节
-    仍由 UI 层负责，本入口保证来源、页面、视图与焦点经契约服务恢复。
+    未给出时使用合并配方内保留的来源路径。所有来源在首次提交前一起完成
+    SHA-256 与结构预检；逐组页面经公开持久化契约恢复，失败时回滚已建页面。
     """
     from bandscope.contracts.errors import ErrorCode
-    from bandscope.contracts.services import CORE_PERSISTENCE
+    from bandscope.contracts.services import CORE_PERSISTENCE, CORE_WORKSPACE
+    from bandscope.core.view_recipe import RecipeError, file_digest
+    from bandscope.exporting.blender_project import request_from_recipe_settings
+
     document = load_blender_recipe_document(str(path))
     groups = merge_blender_recipe_document(document)
     persistence = _services(ctx, CORE_PERSISTENCE)
+    workspace = _services(ctx, CORE_WORKSPACE)
     if persistence is None:
         return {
             "ok": False,
@@ -802,42 +962,74 @@ def commit_blender_recipe(
             "message": "持久化服务不可用，无法提交 Blender 复现配置。",
             "receipts": [],
         }
-    receipts: List[Any] = []
+    if workspace is None:
+        return {
+            "ok": False,
+            "code": ErrorCode.INPUT_UNAVAILABLE.value,
+            "message": "工作区服务不可用，无法提交 Blender 复现配置。",
+            "receipts": [],
+        }
+    try:
+        request_from_recipe_settings(document.get("export_settings") or {}, [object()])
+    except Exception as exc:
+        return _recipe_failure(ErrorCode.RECIPE_INVALID, f"Blender 导出设置无效：{exc}")
+    prepared: List[Dict[str, Any]] = []
     for index, group in enumerate(groups, 1):
         merged = copy.deepcopy(group["document"])
-        primary = merged["primary_source_id"]
-        source = merged["sources"].get(primary)
+        candidate, primary = _resolve_blender_source_path(merged, index, source_paths)
+        source = (merged.get("sources") or {}).get(primary)
         if not isinstance(source, Mapping):
-            return {
-                "ok": False,
-                "code": ErrorCode.RECIPE_INVALID.value,
-                "message": f"来源分组 {group['group_id']} 缺少主数据源描述。",
-                "receipts": receipts,
-            }
-        candidate = None
-        if callable(source_paths):
-            try:
-                candidate = source_paths(copy.deepcopy(dict(source)))
-            except Exception:
-                candidate = None
-        elif isinstance(source_paths, Mapping):
-            source_id = str(source.get("source_id") or primary)
-            candidate = (
-                source_paths.get(source_id)
-                or source_paths.get(str(index))
-                or source_paths.get(index)
+            return _recipe_failure(
+                ErrorCode.RECIPE_INVALID, f"来源分组 {group['group_id']} 缺少主数据源描述。"
             )
         if not candidate:
-            candidate = source.get("path")
-        if not candidate or not str(candidate).strip():
-            return {
-                "ok": False,
-                "code": ErrorCode.INVALID_PARAMS.value,
-                "message": f"来源分组 {group['group_id']} 缺少原始 NPZ 路径；请提供 source_paths 重定位。",
-                "receipts": receipts,
-            }
-        source_dict = dict(source)
-        source_dict["path"] = str(candidate)
+            return _recipe_failure(
+                ErrorCode.INVALID_PARAMS,
+                f"来源分组 {group['group_id']} 缺少原始 NPZ 路径；请提供 source_paths 重定位。",
+            )
+        try:
+            actual_sha = file_digest(candidate)
+        except Exception as exc:
+            return _recipe_failure(
+                ErrorCode.RECIPE_INVALID, f"来源 {index} 的原始数据无法读取：{exc}"
+            )
+        expected_sha = str(source.get("sha256") or "")
+        if expected_sha and actual_sha != expected_sha:
+            return _recipe_failure(
+                ErrorCode.RECIPE_INVALID,
+                f"来源 {index} 所选 NPZ 的 SHA-256 与原始数据不一致，未新增任何数据源。",
+            )
+        try:
+            ordered_ids = _ordered_legacy_page_ids(merged)
+        except RecipeError as exc:
+            return _recipe_failure(ErrorCode.RECIPE_INVALID, str(exc))
+        except Exception as exc:
+            return _recipe_failure(
+                ErrorCode.RECIPE_INVALID, f"来源分组 {group['group_id']} 的复现配置无效：{exc}"
+            )
+        prepared.append({
+            "group": group,
+            "merged": merged,
+            "primary": primary,
+            "source_path": candidate,
+            "ordered_ids": ordered_ids,
+        })
+    known_pages: set = set()
+    before_active = None
+    try:
+        known_pages = {str(page.page_id) for page in (workspace.list_pages() or ())}
+        before_active = workspace.active_source_id()
+    except Exception:
+        pass
+    receipts: List[Any] = []
+    created_pages: List[str] = []
+    selections: List[Any] = []
+    for item in prepared:
+        group = item["group"]
+        merged = item["merged"]
+        primary = item["primary"]
+        source_dict = dict(merged["sources"][primary])
+        source_dict["path"] = item["source_path"]
         merged["sources"][primary] = source_dict
         fd, temporary = tempfile.mkstemp(prefix=".bandscope-blender-recipe-", suffix=".bsview.json")
         try:
@@ -853,17 +1045,93 @@ def commit_blender_recipe(
                 pass
         receipts.append(receipt)
         if not bool(getattr(receipt, "ok", False)):
-            return {
-                "ok": False,
-                "code": str(getattr(receipt, "code", "") or ErrorCode.RECIPE_INVALID.value),
-                "message": str(getattr(receipt, "message", "") or "提交 Blender 复现配置失败。"),
-                "receipts": receipts,
-            }
+            message = str(getattr(receipt, "message", "") or "提交 Blender 复现配置失败。")
+            code = str(getattr(receipt, "code", "") or ErrorCode.RECIPE_INVALID.value)
+            _rollback_blender_commit(workspace, created_pages, before_active)
+            return {"ok": False, "code": code, "message": message, "receipts": receipts}
+        try:
+            new_pages = [
+                page for page in (workspace.list_pages() or ())
+                if str(page.page_id) not in known_pages
+            ]
+        except Exception:
+            new_pages = []
+        id_map = {}
+        for doc_id, page in zip(item["ordered_ids"], new_pages):
+            id_map[str(doc_id)] = page
+        known_pages.update(str(page.page_id) for page in new_pages)
+        created_pages.extend(str(page.page_id) for page in new_pages)
+        for state in group["states"]:
+            target = id_map.get(str(state["target_page_id"]))
+            if target is None:
+                continue
+            page_id = str(target.page_id)
+            if state.get("display_override"):
+                _apply_workspace_display_override(workspace, page_id, state["display_override"])
+            source_id = getattr(target, "source_id", None)
+            if source_id is not None:
+                selections.append((str(source_id), page_id))
     return {
         "ok": True,
         "code": ErrorCode.OK.value,
         "message": f"Blender 复现配置已提交（{len(groups)} 个来源分组）。",
         "receipts": receipts,
+        "export_settings": copy.deepcopy(document.get("export_settings") or {}),
+        "selections": selections,
+    }
+
+
+def load_recipe_by_format(
+    ctx: Any,
+    path: str,
+    *,
+    source_paths: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """按复现文件顶层 format 分发：view 配方走持久化服务，Blender 配方走 export 提交。"""
+    from bandscope.contracts.errors import ErrorCode
+    from bandscope.contracts.services import CORE_PERSISTENCE
+    from bandscope.core.blender_recipe import BLENDER_RECIPE_FORMAT
+    from bandscope.core.view_recipe import FORMAT as VIEW_RECIPE_FORMAT
+
+    try:
+        with open(str(path), encoding="utf-8-sig") as stream:
+            document = json.load(stream)
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            "ok": False,
+            "code": ErrorCode.RECIPE_INVALID.value,
+            "message": f"无法读取复现文件：{exc}",
+            "receipts": [],
+        }
+    fmt = str(document.get("format") or "") if isinstance(document, Mapping) else ""
+    if fmt == BLENDER_RECIPE_FORMAT:
+        result = commit_blender_recipe(ctx, str(path), source_paths=source_paths)
+        result["format"] = BLENDER_RECIPE_FORMAT
+        return result
+    if fmt == VIEW_RECIPE_FORMAT:
+        persistence = _services(ctx, CORE_PERSISTENCE)
+        if persistence is None:
+            return {
+                "ok": False,
+                "code": ErrorCode.INPUT_UNAVAILABLE.value,
+                "message": "持久化服务不可用，无法载入视图配方。",
+                "format": VIEW_RECIPE_FORMAT,
+                "receipts": [],
+            }
+        receipt = persistence.load_recipe(str(path))
+        return {
+            "ok": bool(getattr(receipt, "ok", False)),
+            "code": str(getattr(receipt, "code", "") or ""),
+            "message": str(getattr(receipt, "message", "") or ""),
+            "receipt": receipt,
+            "receipts": [receipt],
+            "format": VIEW_RECIPE_FORMAT,
+        }
+    return {
+        "ok": False,
+        "code": ErrorCode.RECIPE_INVALID.value,
+        "message": "不是受支持的 BandScope 复现文件格式。",
+        "receipts": [],
     }
 
 
@@ -948,6 +1216,7 @@ def list_blender_candidate_pages(ctx: Any) -> List[Dict[str, Any]]:
 
 __all__ = [
     "SUPPORTED_PROJECT_SCHEMAS",
+    "apply_blender_display_override",
     "blender_capabilities",
     "blender_script_path",
     "blender_version",
@@ -963,6 +1232,7 @@ __all__ = [
     "list_blender_exportable_pages",
     "load_blender_project",
     "load_blender_recipe_document",
+    "load_recipe_by_format",
     "merge_blender_recipe_document",
     "merge_blender_recipe_entries",
     "probe_blender",

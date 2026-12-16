@@ -47,6 +47,7 @@ from .conflicts import (
     ConflictCoordinator,
     Decision,
     EFFECT_CREATE,
+    EFFECT_DATA,
     EFFECT_DISPLAY,
     EFFECT_EXPORT,
     EFFECT_PLUGIN_PROJECT,
@@ -142,6 +143,16 @@ def _snapshot_brief(snapshot: Any) -> Dict[str, Any]:
     return info
 
 
+class _PassiveCancel:
+    cancelled = False
+
+    def raise_if_cancelled(self) -> None:
+        return None
+
+    def is_set(self) -> bool:
+        return False
+
+
 class AgentRuntime:
     """One plugin instance worth of agent state: sessions, tools, auth, projects."""
 
@@ -198,6 +209,12 @@ class AgentRuntime:
         self.active_session_id: str = ""
         self.conflicts = ConflictCoordinator()
         self.jobs = JobRunner()
+        self._drafts: Dict[str, str] = {}
+        self._session_summaries: Dict[str, Dict[str, Any]] = {}
+        self._session_sources: Dict[str, set] = {}
+        self.viewed_session_id: Optional[str] = None
+        self._mcp_pairs: Dict[str, List[Any]] = {}
+        self._conflict_fork_notices: List[Dict[str, Any]] = []
         self._provider_store = provider_store
         self._config: Optional[AgentConfig] = None
         self.skill_store: Any = None
@@ -215,6 +232,7 @@ class AgentRuntime:
         self.oneshot_runner_factory = oneshot_runner_factory
         self.oneshot_timeout = 30.0
         self.mcp_bridge: Any = None
+        self.mcp_target: str = ""
         self.mcp_handler_unregister: Optional[Any] = None
         self._pet_labels: List[Any] = []
         self._panel: Any = None
@@ -298,6 +316,11 @@ class AgentRuntime:
                 self.conflicts.release_session(session.id)
             except Exception:
                 pass
+        self._drafts.clear()
+        self._session_summaries.clear()
+        self._mcp_pairs.clear()
+        self._conflict_fork_notices.clear()
+        self.viewed_session_id = None
 
     def _ensure_default_session(self) -> Session:
         if not self._sessions:
@@ -351,6 +374,15 @@ class AgentRuntime:
                 job.cancel()
             except Exception:
                 pass
+        self._drafts.pop(str(session_id or ""), None)
+        self._session_summaries.pop(str(session_id or ""), None)
+        self._session_sources.pop(str(session_id or ""), None)
+        for grant in self._mcp_pairs.pop(str(session_id or ""), []) or ():
+            try:
+                if getattr(grant, "active", True) and hasattr(grant, "revoke"):
+                    grant.revoke()
+            except Exception:
+                pass
         if self.active_session_id == session_id:
             self.active_session_id = ""
             self._ensure_default_session()
@@ -372,9 +404,212 @@ class AgentRuntime:
                 "active": item.id == self.active_session_id,
                 "target": item.target,
                 "updated": item.updated,
+                "unread": bool(self._summary(item.id).get("unread")),
+                "state": self._summary(item.id).get("state"),
+                "has_task": bool(isinstance(item.task, Mapping) and item.task.get("state") not in ("done", "stopped", None)),
             }
             for item in sessions[:64]
         ]
+
+    # ------------------------------------------------------------------ 会话宿主状态
+    def _summary(self, session_id: str) -> Dict[str, Any]:
+        key = str(session_id or "")
+        summary = self._session_summaries.get(key)
+        if summary is None:
+            summary = {
+                "session_id": key, "unread": False, "state": None,
+                "running": False, "pending_cards": [], "title": "",
+                "updated": 0.0, "last_type": "",
+            }
+            self._session_summaries[key] = summary
+        return summary
+
+    def _record_summary_event(self, topic: str, payload: Mapping[str, Any]) -> None:
+        if not isinstance(payload, Mapping):
+            return
+        session_id = str(payload.get("session_id") or "")
+        if not session_id:
+            return
+        summary = self._summary(session_id)
+        event_type = str(topic or "").rsplit(".", 1)[-1]
+        summary["updated"] = time.time()
+        summary["last_type"] = event_type
+        meaningful = False
+        if event_type == "state":
+            state = payload.get("state")
+            previous = summary.get("state")
+            summary["state"] = state
+            summary["running"] = state not in ("idle", "error", None)
+            meaningful = state != previous
+            session = self._sessions.get(session_id)
+            controller = self._controllers.get(session_id)
+            if controller is not None:
+                pending = [
+                    card_id for card_id, card in (getattr(controller, "cards", {}) or {}).items()
+                    if isinstance(card, Mapping) and card.get("status") == "open"
+                    and card.get("kind") in ("question", "plan", "permission", "choice", "skill")
+                ]
+                summary["pending_cards"] = pending
+            if session is not None and session.title:
+                summary["title"] = session.title
+        elif event_type in ("entry", "card", "card_updated", "notice", "approval"):
+            meaningful = True
+            if event_type in ("card", "card_updated"):
+                card = payload.get("card") if isinstance(payload.get("card"), Mapping) else {}
+                card_id = str(card.get("card_id") or "")
+                pending = list(summary.get("pending_cards") or [])
+                waiting_kind = card.get("kind") in ("question", "plan", "permission", "choice", "skill")
+                if card_id and waiting_kind and card.get("status") == "open":
+                    if card_id not in pending:
+                        pending.append(card_id)
+                elif card_id:
+                    pending = [item for item in pending if item != card_id]
+                summary["pending_cards"] = pending
+            entry = payload.get("entry") if isinstance(payload.get("entry"), Mapping) else {}
+            if event_type == "entry" and entry.get("kind") == "assistant":
+                summary["last_type"] = "assistant"
+        if meaningful and session_id != str(self.viewed_session_id or ""):
+            if not summary.get("unread"):
+                summary["unread"] = True
+                self._publish("builtin.agent.unread", {"session_id": session_id, "unread": True})
+
+    def set_viewed_session(self, session_id: Optional[str]) -> Optional[str]:
+        self.viewed_session_id = str(session_id) if session_id else None
+        if self.viewed_session_id:
+            summary = self._summary(self.viewed_session_id)
+            summary["unread"] = False
+        for sid, controller in list(self._controllers.items()):
+            if controller is None:
+                continue
+            try:
+                controller.viewed = self.viewed_session_id is None or str(sid) == self.viewed_session_id
+            except Exception:
+                pass
+        return self.viewed_session_id
+
+    def mark_unread(self, session_id: Optional[str]) -> None:
+        if session_id:
+            self._summary(str(session_id))["unread"] = True
+
+    def clear_unread(self, session_id: Optional[str]) -> None:
+        if session_id:
+            self._summary(str(session_id))["unread"] = False
+
+    def session_summary(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        key = str(session_id or "")
+        if not key:
+            return None
+        summary = self._summary(key)
+        copy = dict(summary)
+        pending = list(summary.get("pending_cards") or [])
+        controller = self._controllers.get(key)
+        if controller is not None:
+            cards = getattr(controller, "cards", {}) or {}
+            for card_id, card in cards.items():
+                if not isinstance(card, Mapping):
+                    continue
+                if card.get("status") == "open" and card.get("kind") in (
+                        "question", "plan", "permission", "choice", "skill"):
+                    if card_id not in pending:
+                        pending.append(card_id)
+                else:
+                    pending = [item for item in pending if item != card_id]
+            if getattr(controller, "state", None):
+                copy["state"] = controller.state
+        copy["pending_cards"] = pending
+        session = self._sessions.get(key)
+        if session is not None:
+            copy["title"] = session.title
+        return copy
+
+    def unread_sessions(self) -> List[str]:
+        return [sid for sid, summary in self._session_summaries.items() if summary.get("unread")]
+
+    def available_source_ids(self) -> List[str]:
+        if self.workspace is None:
+            return []
+        try:
+            return [str(getattr(item, "source_id", "") or "") for item in (self.workspace.list_sources() or ())
+                    if getattr(item, "source_id", None)]
+        except Exception:
+            return []
+
+    def selected_sources(self, session_id: Optional[str] = None) -> List[str]:
+        key = str(session_id or self.active_session_id or "")
+        available = self.available_source_ids()
+        selected = self._session_sources.get(key)
+        if selected is None:
+            selected = set(available)
+            self._session_sources[key] = selected
+        return sorted(item for item in selected if not available or item in available or item in selected)
+
+    def toggle_source(self, session_id: Optional[str], source_id: str, on: bool) -> List[str]:
+        key = str(session_id or self.active_session_id or "")
+        source_id = str(source_id or "")
+        if not key or not source_id:
+            return self.selected_sources(key)
+        selected = set(self._session_sources.get(key) or set())
+        if on:
+            selected.add(source_id)
+        else:
+            selected.discard(source_id)
+        self._session_sources[key] = selected
+        return sorted(selected)
+
+    def set_export_directory(self, path: Any) -> Dict[str, Any]:
+        if path in (None, ""):
+            self.export_dir = None
+            try:
+                self.config.set_directory(None)
+            except Exception:
+                pass
+            return {"ok": True, "directory": None}
+        try:
+            resolved = Path(str(path)).resolve(strict=True)
+        except OSError:
+            return failure("invalid_directory", message="导出目录不存在或无法访问。")
+        if not resolved.is_dir():
+            return failure("invalid_directory", message="请选择一个存在的导出目录。")
+        self.export_dir = resolved
+        try:
+            self.config.set_directory(str(resolved))
+        except Exception:
+            pass
+        return {"ok": True, "directory": str(resolved)}
+
+    def add_listener(self, callback: Any) -> None:
+        listeners = getattr(self, "_runtime_listeners", None)
+        if listeners is None:
+            listeners = []
+            self._runtime_listeners = listeners
+        if callable(callback) and callback not in listeners:
+            listeners.append(callback)
+
+    def remove_listener(self, callback: Any) -> None:
+        listeners = getattr(self, "_runtime_listeners", None)
+        if isinstance(listeners, list) and callback in listeners:
+            try:
+                listeners.remove(callback)
+            except ValueError:
+                pass
+
+    def draft_for(self, session_id: Optional[str]) -> str:
+        return self._drafts.get(str(session_id or ""), "")
+
+    def set_draft(self, session_id: Optional[str], text: Any) -> None:
+        if not session_id:
+            return
+        self._drafts[str(session_id)] = "" if text is None else str(text)
+
+    def pair_mcp_session(self, client: str) -> Any:
+        from .mcp import McpSession
+        return McpSession(self, client)
+
+    def mcp_pairs_for(self, session_id: Optional[str]) -> List[Any]:
+        return list(self._mcp_pairs.get(str(session_id or ""), ()))
+
+    def _register_mcp_pair(self, session_id: str, grant: Any) -> None:
+        self._mcp_pairs.setdefault(str(session_id or ""), []).append(grant)
 
     def append_session_entry(self, session: Session, entry: Mapping[str, Any]) -> None:
         session.entries.append(dict(entry))
@@ -452,6 +687,37 @@ class AgentRuntime:
         result.sort(key=lambda item: 0 if getattr(item, "is_focused", False) else 1)
         return result
 
+    def _provider_snapshot(self, page_id: str) -> Any:
+        if self.workspace is None or self.ctx is None:
+            return None
+        try:
+            page = self.workspace.get_page(page_id)
+        except Exception:
+            return None
+        if page is None:
+            return None
+        page_kind_value = str(getattr(page, "page_kind", "") or "")
+        if not page_kind_value:
+            return None
+        try:
+            providers = list(self.ctx.contributions(EXT_PAGE_TYPES) or ())
+        except Exception:
+            return None
+        cancel = _PassiveCancel()
+        for provider in providers:
+            if str(getattr(provider, "page_kind", "") or "") != page_kind_value:
+                continue
+            compute = getattr(provider, "compute_render_model", None)
+            if not callable(compute):
+                continue
+            try:
+                snapshot = compute(page, self.data, cancel)
+            except Exception:
+                return None
+            if snapshot is not None:
+                return snapshot
+        return None
+
     def _snapshot_for_page(self, page_id: str) -> Tuple[Any, Optional[str]]:
         for view in self._page_views(page_id):
             view_id = str(getattr(view, "view_id", "") or "")
@@ -464,6 +730,9 @@ class AgentRuntime:
                     snapshot = None
                 if snapshot is not None:
                     return snapshot, view_id
+            provider_snapshot = self._provider_snapshot(page_id)
+            if provider_snapshot is not None:
+                return provider_snapshot, view_id
             if self.data is not None:
                 try:
                     snapshot = self.data.capture_view_data(view_id=view_id, scope="displayed_current")
@@ -471,6 +740,9 @@ class AgentRuntime:
                     snapshot = None
                 if snapshot is not None:
                     return snapshot, view_id
+        provider_snapshot = self._provider_snapshot(page_id)
+        if provider_snapshot is not None:
+            return provider_snapshot, None
         if self.data is not None:
             try:
                 snapshot = self.data.capture_view_data(page_id=page_id, scope="displayed_current")
@@ -570,6 +842,16 @@ class AgentRuntime:
         return self.auth.risk_banner(project_id)
 
     def _publish(self, topic: str, payload: Mapping[str, Any]) -> None:
+        if isinstance(payload, Mapping):
+            try:
+                self._record_summary_event(topic, payload)
+            except Exception:
+                pass
+        for callback in list(getattr(self, "_runtime_listeners", []) or []):
+            try:
+                callback(topic, dict(payload) if isinstance(payload, Mapping) else payload)
+            except Exception:
+                pass
         if self.ctx is None:
             return
         try:
@@ -598,7 +880,8 @@ class AgentRuntime:
         return [dict(item) for item in self._pending_confirmations]
 
     # ------------------------------------------------------------------ 工具执行
-    def execute_tool(self, name: str, args: Optional[Mapping[str, Any]] = None, *, session_id: Optional[str] = None) -> Dict[str, Any]:
+    def execute_tool(self, name: str, args: Optional[Mapping[str, Any]] = None, *,
+                     session_id: Optional[str] = None, conflict_override: bool = False) -> Dict[str, Any]:
         if self._closed:
             return {"ok": False, "error_code": "stale_instance", "message": "Agent 插件实例已停用。"}
         args = dict(args) if isinstance(args, Mapping) else {}
@@ -688,7 +971,7 @@ class AgentRuntime:
                     self._record_tool_call(session, name, args, result)
                     return result
 
-        conflict = self._conflict_gate(session, name, args)
+        conflict = self._conflict_gate(session, name, args, force=bool(conflict_override))
         if conflict is not None:
             self._record_tool_call(session, name, args, conflict)
             self._refresh_pet("idle")
@@ -786,8 +1069,9 @@ class AgentRuntime:
         return {"ok": False, "error_code": "input_unavailable", "message": "该工具没有可执行的 handler 或外壳命令。"}
 
     # ------------------------------------------------------------------ 冲突协调
-    def _conflict_gate(self, session: Optional[Session], name: str, args: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-        if session is None:
+    def _conflict_gate(self, session: Optional[Session], name: str, args: Mapping[str, Any],
+                       *, force: bool = False) -> Optional[Dict[str, Any]]:
+        if session is None or force:
             return None
         effect = ""
         shared_key = ""
@@ -796,6 +1080,24 @@ class AgentRuntime:
         if name == "manage_view":
             action = str(args.get("action") or "")
             effect = EFFECT_VIEW if action not in ("rename", "delete_page") else EFFECT_DISPLAY
+        elif name == "operate_control":
+            control_id = str(args.get("control_id") or "")
+            key = control_id[len("param:"):] if control_id.startswith("param:") else control_id
+            lowered = key.lower()
+            if any(token in lowered for token in ("denoise", "去噪", "background", "enhance")):
+                effect = EFFECT_DATA
+                binding = self.session_binding(session) or current_display(self.workspace)
+                source_id = str(args.get("source_id") or getattr(binding, "source_id", "") or "")
+                page_id = str(args.get("page_id") or getattr(binding, "page_id", "") or "")
+                shared_key = source_id + "|" + page_id
+                payload = {"control_id": control_id, "value": args.get("value")}
+            elif (lowered in ("rotation_deg", "e_flipped", "z_rotated")
+                  or lowered.startswith(("colormap", "display", "camera", "color", "levels"))):
+                binding = self.session_binding(session) or current_display(self.workspace)
+                page_id = str(args.get("page_id") or getattr(binding, "page_id", "") or "")
+                if page_id:
+                    effect = EFFECT_DISPLAY
+                    payload = {"control_id": control_id, "value": args.get("value")}
         elif name == "create_result":
             effect = EFFECT_CREATE
         elif name in ("write_project_file", "delete_project_file"):
@@ -838,15 +1140,76 @@ class AgentRuntime:
                 pass
             return None
         if decision.action in (ACTION_PAUSE_ASK, ACTION_ASK, ACTION_FORK_DRAFT):
+            if decision.action == ACTION_ASK and decision.reason in ("task_stopped", "session_closed"):
+                code = "task_stopped" if decision.reason == "task_stopped" else "session_closed"
+                return {
+                    "ok": False,
+                    "error_code": code,
+                    "executed": False,
+                    "reason": decision.reason,
+                    "action": decision.action,
+                    "conflict_action": decision.action,
+                    "conflict_reason": decision.reason,
+                    "message": decision.message or "这一步不会执行。",
+                    "next_action": decision.next_action or "停止这次操作，不要改动任何内容。",
+                }
             return {
                 "ok": False,
-                "error_code": "conflict",
+                "error_code": "conflict_hold",
                 "action": decision.action,
+                "conflict_action": decision.action,
+                "conflict_reason": decision.reason,
                 "reason": decision.reason,
-                "message": decision.message,
-                "next_action": decision.next_action,
+                "executed": False,
+                "requires_user": True,
+                "message": decision.message or "这一步与其他会话有冲突，需要你确认。",
+                "hint": decision.message or "",
+                "next_action": decision.next_action or "",
+            }
+        if str(decision.action) == "fork" and name in ("manage_view", "operate_control"):
+            page_id_value = str(args.get("page_id") or getattr(binding, "page_id", "") or "")
+            workspace = self.workspace
+            if page_id_value and workspace is not None:
+                try:
+                    receipt = workspace.duplicate_page(page_id_value, open_view=False, activate=False,
+                                                       title=None)
+                    payload = _receipt_dict(receipt)
+                    if payload.get("ok") and payload.get("page_id"):
+                        args["page_id"] = str(payload.get("page_id"))
+                        self._conflict_fork_notices.append({
+                            "session_id": session.id,
+                            "from_page_id": page_id_value,
+                            "to_page_id": str(payload.get("page_id")),
+                            "message": decision.message,
+                        })
+                        return None
+                except Exception:
+                    pass
+            return {
+                "ok": False,
+                "error_code": "conflict_hold",
+                "action": ACTION_PAUSE_ASK,
+                "conflict_action": ACTION_PAUSE_ASK,
+                "conflict_reason": decision.reason,
+                "reason": decision.reason,
+                "executed": False,
+                "requires_user": True,
+                "message": decision.message or "这次显示调整需要先生成独立页面。",
+                "next_action": decision.next_action or "",
             }
         return None
+
+    def conflict_block(self, session_id: Optional[str], name: str, args: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """Re-evaluate a waiting conflict call without executing it."""
+        session = self._session_or_active(session_id)
+        if session is None:
+            return None
+        return self._conflict_gate(session, name, dict(args or {}))
+
+    def conflict_fork_notices(self) -> List[Dict[str, Any]]:
+        notices = list(self._conflict_fork_notices)
+        self._conflict_fork_notices = []
+        return notices
 
     def note_display_state(self, page_id: str, payload: Any = None, *, session_id: str = "") -> None:
         try:
@@ -920,19 +1283,59 @@ class AgentRuntime:
         page = self.workspace.get_page(page_id)
         if page is None:
             return failure("page_not_found", message=f"找不到页面 {page_id}。")
-        views = [_record(view) for view in self._page_views(page_id)]
+        page_views = self._page_views(page_id)
+        views = [_record(view) for view in page_views]
         snapshot, view_id = self._snapshot_for_page(page_id)
+        if not view_id and page_views:
+            view_id = str(getattr(page_views[0], "view_id", "") or "")
         info = _snapshot_brief(snapshot)
         if view_id and not info.get("available"):
             info["view_id"] = view_id
-        return {
+        selection_ids: List[str] = []
+        if view_id and self.shell is not None:
+            try:
+                receipt = self.shell.execute_command("builtin.crop_selection:list_selections", view_id=view_id)
+                inner = getattr(receipt, "result", None)
+                body = _receipt_dict(inner) if inner is not None else _receipt_dict(receipt)
+                entries = body.get("entries") if isinstance(body, Mapping) else None
+                if isinstance(entries, list):
+                    for item in entries:
+                        if isinstance(item, Mapping) and item.get("selection_id") is not None:
+                            selection_ids.append(str(item.get("selection_id")))
+            except Exception:
+                selection_ids = []
+        frame_indices: List[int] = []
+        if snapshot is not None:
+            metadata = getattr(snapshot, "metadata", None)
+            if isinstance(metadata, Mapping):
+                time_range = metadata.get("time_range")
+                if isinstance(time_range, (list, tuple)) and len(time_range) == 2:
+                    try:
+                        frame_indices = [int(time_range[0]), int(time_range[1])]
+                    except (TypeError, ValueError):
+                        frame_indices = []
+                frame_index = metadata.get("frame_index")
+                if not frame_indices and isinstance(frame_index, int) and not isinstance(frame_index, bool):
+                    frame_indices = [int(frame_index), int(frame_index)]
+            if not frame_indices:
+                direct = getattr(snapshot, "frame_index", None)
+                if isinstance(direct, int) and not isinstance(direct, bool):
+                    frame_indices = [int(direct), int(direct)]
+        result = {
             "ok": True,
             "page": _record(page),
+            "page_id": page_id,
+            "source_id": str(getattr(page, "source_id", "") or ""),
+            "kind": str(getattr(page, "page_kind", "") or ""),
             "views": views,
             "snapshot": info,
+            "selection_ids": selection_ids,
             "revision": revision_of(self.workspace, page_id),
             "bound_target": session.target if session is not None else None,
         }
+        if frame_indices:
+            result["frame_indices"] = frame_indices
+        return result
 
     def _tool_manage_view(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         workspace = self.workspace
@@ -1087,6 +1490,7 @@ class AgentRuntime:
                         "requires_source": bool(getattr(provider, "requires_source", True)),
                         "surface_kind": str(getattr(provider, "surface_kind", "") or ""),
                         "export_formats": list(getattr(provider, "export_formats", ()) or ()),
+                        "is_missing_plugin_placeholder": bool(getattr(provider, "is_missing_plugin_placeholder", False)),
                     })
             except Exception:
                 providers = []
@@ -1380,6 +1784,50 @@ class AgentRuntime:
         return {"ok": True, "task_id": job.id, "stopped": bool(stopped), "state": job.state}
 
     # ------------------------------------------------------------------ 界面/状态
+    def waiting_sessions(self) -> List[Dict[str, Any]]:
+        items = []
+        for summary in self._session_summaries.values():
+            if summary.get("state") in (
+                    "waiting_permission", "waiting_question", "waiting_plan"):
+                items.append(dict(summary))
+        return items
+
+    def waiting_session_count(self) -> int:
+        return len(self.waiting_sessions())
+
+    def collapse_panel(self) -> None:
+        panel = self._panel
+        if panel is not None and hasattr(panel, "collapse"):
+            try:
+                panel.collapse()
+            except Exception:
+                pass
+
+    def mcp_status(self) -> Dict[str, Any]:
+        bridge = self.mcp_bridge
+        target = str(getattr(bridge, "name", "") or "") if bridge is not None else ""
+        clients = []
+        for session_id, grants in self._mcp_pairs.items():
+            for grant in grants or ():
+                try:
+                    name = str(getattr(grant, "client", "") or getattr(grant, "client_name", "") or "")
+                except Exception:
+                    name = ""
+                if name:
+                    clients.append({"session_id": session_id, "client": name})
+        config = ""
+        if target:
+            config = json.dumps(
+                {"mcpServers": {"bandscope": {"command": "python", "args": ["start.py", "--agent-mcp", target]}}},
+                ensure_ascii=False, indent=2,
+            )
+        return {
+            "enabled": bridge is not None,
+            "target": target,
+            "clients": clients,
+            "config": config,
+        }
+
     def open_panel(self) -> Any:
         try:
             from .ui import create_agent_panel
@@ -1387,15 +1835,21 @@ class AgentRuntime:
             return None
         if self._panel is not None:
             try:
-                self._panel.show()
-                self._panel.raise_()
-                self._panel.activateWindow()
+                if hasattr(self._panel, "expand"):
+                    self._panel.expand()
+                else:
+                    self._panel.show()
+                    self._panel.raise_()
+                    self._panel.activateWindow()
                 return self._panel
             except Exception:
                 self._panel = None
         self._panel = create_agent_panel(self)
         try:
-            self._panel.show()
+            if hasattr(self._panel, "expand"):
+                self._panel.expand()
+            else:
+                self._panel.show()
         except Exception:
             pass
         return self._panel
@@ -1497,11 +1951,17 @@ class AgentRuntime:
             name = bridge.open()
         except Exception as exc:  # noqa: BLE001
             return failure("surface_unavailable", message=str(exc)[:200])
+        try:
+            bridge.name = name
+        except Exception:
+            pass
+        self.mcp_target = name
         self.mcp_bridge = bridge
         return {"ok": True, "target": name}
 
     def stop_mcp(self) -> None:
         bridge, self.mcp_bridge = self.mcp_bridge, None
+        self.mcp_target = ""
         if bridge is not None:
             try:
                 bridge.stop()
@@ -1514,7 +1974,12 @@ class AgentRuntime:
 
     def pair_mcp_session(self, client: str) -> Any:
         from .mcp import McpSession
-        return McpSession(self, client)
+        grant = McpSession(self, client)
+        try:
+            self._register_mcp_pair(self.active_session_id, grant)
+        except Exception:
+            pass
+        return grant
 
     def _report_mcp_tool(self, name: str, args: Mapping[str, Any], data: Mapping[str, Any]) -> None:
         session = self.active_session()

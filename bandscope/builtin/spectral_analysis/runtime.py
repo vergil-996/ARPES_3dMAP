@@ -28,6 +28,7 @@ from bandscope.processing.edc_operation import (
 )
 
 from . import contexts
+from .intervals import EDC_SOURCE_PASSTHROUGH_KEYS
 from .common import (
     AXIS_INDEX_BY_KEY,
     COMPARABLE_PAGE_KINDS,
@@ -765,8 +766,12 @@ class SpectralRuntime:
             return _fail(ErrorCode.PAGE_NOT_FOUND, "找不到可生成 Energy-DOS 的当前页面。")
         source_id = str(getattr(source, "source_id", "") or "") or None
         resolved_id = str(getattr(source, "page_id", "") or "")
+        source_params = copy.deepcopy(page_params(source))
         try:
             context = self._display_context(source)
+            source_rotation = float(
+                context.get("rotation_angle", source_params.get("rotation_deg", 0.0)) or 0.0
+            )
             energy, intensity, xlabel = contexts.compute_energy_dos_curve(context)
         except Exception as exc:
             self._toast("warning", f"无法生成 Energy-DOS：{exc}")
@@ -788,6 +793,8 @@ class SpectralRuntime:
             "source_page_id": resolved_id,
             "source_page_kind": str(getattr(source, "page_kind", "") or ""),
             "source_title": source_title,
+            "source_params": source_params,
+            "source_rotation_angle": source_rotation,
             "base_curve": base_curve,
             "curve_metadata": [{"curve_id": "main"}],
             "x_axis_key": "E",
@@ -880,6 +887,9 @@ class SpectralRuntime:
         params = page_params(source)
         try:
             context = self._display_context(source)
+            source_rotation = float(
+                context.get("rotation_angle", params.get("rotation_deg", 0.0)) or 0.0
+            )
             if context.get("view") != "2d":
                 raise ValueError("二阶导结果页当前仅支持二维（动量-能量）图来源。")
             info = contexts.compute_second_derivative_map(
@@ -909,6 +919,7 @@ class SpectralRuntime:
             "source_page_kind": str(getattr(source, "page_kind", "") or ""),
             "source_title": source_title,
             "source_params": copy.deepcopy(params),
+            "source_rotation_angle": source_rotation,
             "derivative_axis": "E",
             "second_derivative_params": {"threshold": float(threshold)},
             "threshold": float(threshold),
@@ -1037,7 +1048,7 @@ class SpectralRuntime:
             comparison_kind = canonical_kind(params.get("comparison_kind"))
             if comparison_kind not in COMPARABLE_PAGE_KINDS:
                 raise ValueError("当前比较页缺少可比较的源曲线类型。")
-            context = contexts.build_curve_comparison_context(page)
+            context = contexts.build_curve_comparison_context(page, data=self._data)
             curves = list(context.get("curves") or ())
             base_curve = normalize_curve_snapshot(curves[0] if curves else None)
             if base_curve is None:
@@ -1123,6 +1134,9 @@ class SpectralRuntime:
         }
         if isinstance(params.get("curve_metadata"), list):
             new_params["curve_metadata"] = copy.deepcopy(params["curve_metadata"])
+        for key in EDC_SOURCE_PASSTHROUGH_KEYS:
+            if key in params:
+                new_params[key] = copy.deepcopy(params[key])
         receipt = self._create_page(
             PAGE_KIND_CURVE_COMPARISON,
             source_id=str(getattr(page, "source_id", "") or "") or None,
@@ -1153,7 +1167,7 @@ class SpectralRuntime:
                 source_kind = kind
                 curves_raw = [context]
             elif kind == PAGE_KIND_CURVE_COMPARISON:
-                context = contexts.build_curve_comparison_context(page)
+                context = contexts.build_curve_comparison_context(page, data=self._data)
                 source_kind = canonical_kind(
                     context.get("comparison_kind") or params.get("comparison_kind")
                 )
@@ -1199,7 +1213,12 @@ class SpectralRuntime:
                 "base_curve": copy.deepcopy(base_curve),
                 "overlay_curves": [copy.deepcopy(curve) for curve in log_curves[1:]],
             }
-            for key in ("curve_metadata", "source_scope_metadata", "source_rotation_angle"):
+            context_metadata = context.get("curve_metadata")
+            if context_metadata is not None:
+                new_params["curve_metadata"] = copy.deepcopy(context_metadata)
+            elif "curve_metadata" in params:
+                new_params["curve_metadata"] = copy.deepcopy(params["curve_metadata"])
+            for key in EDC_SOURCE_PASSTHROUGH_KEYS:
                 if key in params:
                     new_params[key] = copy.deepcopy(params[key])
             receipt = self._create_page(

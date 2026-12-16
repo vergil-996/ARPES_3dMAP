@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PyQt5.QtWidgets import QWidget
 
-from bandscope.ui.path_slice_controls import PathSegmentBar
+from bandscope.builtin.slicing.path_slice_controls import PathSegmentBar
 
 from .registry import runtime_for_context
 

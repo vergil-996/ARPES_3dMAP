@@ -31,11 +31,13 @@ from .service import ExportService
 from .ui import (
     SLOT_BLENDER_TOOLBAR,
     SLOT_EXPORT_TOOLBAR,
+    SLOT_LOAD_BLENDER_RECIPE,
     SLOT_MENU_EXPORT,
     SLOT_TOOL_EXPORT,
     blender_toolbar_widget,
     export_menu_action_factory,
     export_toolbar_widget,
+    load_blender_recipe_menu_action,
     tool_export_widget,
 )
 
@@ -109,6 +111,16 @@ class ExportPlugin(BandScopePlugin):
                 anchor=AnchorSpec(relative_to="anchor:ctx.recipe", position="after"),
                 order=30.0,
                 action_factory=export_menu_action_factory,
+            ),
+        )
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id=SLOT_LOAD_BLENDER_RECIPE,
+                slot_id="canvas.context_menu",
+                anchor=AnchorSpec(relative_to="anchor:ctx.recipe", position="after"),
+                order=40.0,
+                action_factory=load_blender_recipe_menu_action,
             ),
         )
         ctx.contribute(

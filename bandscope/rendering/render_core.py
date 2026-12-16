@@ -10,7 +10,7 @@ from vtkmodules.util.numpy_support import numpy_to_vtk
 
 import bandscope.ui.theme as theme
 from bandscope.core.display_style import resolved_render_quality
-from bandscope.extensions.volume_intro import RevealCursor, glide_factor, reveal_factor
+from bandscope.processing.volume_intro import RevealCursor, glide_factor, reveal_factor
 from bandscope.processing import display_transfer
 from bandscope.rendering.color_mapping import LeveledColormap
 

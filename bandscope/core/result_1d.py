@@ -19,7 +19,7 @@ import numpy as np
 
 from bandscope.core.axis_units import axis_label
 
-#: 首期覆盖的 1D 曲线结果页型。
+#: 首期覆盖的 1D 曲线结果页型（保留给 1.x 调用方导入；共享纯库内部不再用它分派）。
 CURVE_1D_PAGE_KINDS = frozenset(
     {
         "edc_curve",
@@ -32,7 +32,7 @@ CURVE_1D_PAGE_KINDS = frozenset(
     }
 )
 
-#: 源曲线语义 → 横轴键（log_curve 与比较页经变换后仍保留源语义）。
+#: 源曲线语义 → 横轴键的兼容表（1.x 调用方导入用；2.0 由页型提供者声明）。
 SOURCE_KIND_AXIS_KEYS = {
     "edc_curve": "E",
     "energy_dos": "E",
@@ -67,17 +67,25 @@ LAYOUT_INDEXED = "indexed"
 LAYOUT_CURVES = "curves"
 LAYOUT_UNSUPPORTED = "unsupported"
 
-_DEFAULT_EXPORT_TITLES = {
-    "edc_curve": ("Save EDC curve result", "edc_curve.mat"),
-    "curve_comparison_1d": ("Save EDC comparison result", "curve_comparison_1d.mat"),
-    "log_curve": ("Save EDC log curve result", "log_curve.mat"),
-    "energy_dos": ("Save Energy-DOS result", "energy_dos.mat"),
-    "slice_dos": ("Save slice-integrated intensity", "slice_dos.mat"),
-    "plugin_curve": ("导出分析结果", "plugin_curve.mat"),
-    "plugin_curves": ("导出曲线组结果", "plugin_curves.mat"),
-}
-
 _ENERGY_LABEL_RE = re.compile(r"^e(\s*\(.*\))?$")
+
+
+@dataclass(frozen=True)
+class Result1DPageDeclaration:
+    """页型提供者／调用方声明的 1D 结果页差异（替代共享纯库里的页型字面量分派）。
+
+    - ``source_axis_keys``：源曲线语义 → 横轴键；
+    - ``layout_role``：页型声明的导出布局角色——``"curves"``（共享横轴曲线组，
+      横坐标不完全一致时不支持导出）、``"edc_log"``（EDC 冻结对数曲线页）、
+      ``"edc_comparison"``（EDC 曲线比较页，per_curve 索引布局／shared 在横坐标
+      完全一致时按曲线列布局）；空串表示普通单曲线；
+    - ``export_dialog_title`` / ``default_export_name``：导出对话框标题与默认文件名。
+    """
+
+    source_axis_keys: Mapping[str, str] = field(default_factory=dict)
+    layout_role: str = ""
+    export_dialog_title: str = ""
+    default_export_name: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -191,16 +199,18 @@ def ascending_xy(x, y) -> Tuple[np.ndarray, np.ndarray]:
     return x_values, y_values
 
 
-def resolve_1d_axis_key(context, *, spec=None) -> Optional[str]:
-    """解析横轴键：显式标记 → 已知页型／源类型 → 横轴标签语义。"""
+def resolve_1d_axis_key(context, *, spec=None, declaration=None) -> Optional[str]:
+    """解析横轴键：显式标记 → 调用方声明的源曲线语义 → 横轴标签语义。"""
     if not isinstance(context, Mapping):
         return None
     explicit = context.get("x_axis_key")
     if explicit:
         return str(explicit)
-    kind = _source_curve_kind(context, spec)
-    if kind in SOURCE_KIND_AXIS_KEYS:
-        return SOURCE_KIND_AXIS_KEYS[kind]
+    declaration = declaration or Result1DPageDeclaration()
+    curve_kind = _source_curve_kind(context, spec, declaration=declaration)
+    source_axis_keys = dict(declaration.source_axis_keys or {})
+    if curve_kind and curve_kind in source_axis_keys:
+        return str(source_axis_keys[curve_kind])
     return _axis_key_from_label(context.get("xlabel"))
 
 
@@ -236,10 +246,10 @@ def resolve_1d_xlabel(
     return axis_label(key, source, unit)
 
 
-def resolve_1d_export_key(context, *, axis_assignment=None) -> str:
+def resolve_1d_export_key(context, *, axis_assignment=None, declaration=None) -> str:
     """按上下文解析数值导出的主坐标键（"E" / "time" / "scan_coordinates" / 插件轴首词）。"""
     return _export_key(
-        resolve_1d_axis_key(context),
+        resolve_1d_axis_key(context, declaration=declaration),
         context.get("xlabel") if isinstance(context, Mapping) else "",
         axis_assignment,
     )
@@ -268,6 +278,7 @@ def build_result_1d_model(
     export_extras=None,
     default_export_name=None,
     export_dialog_title=None,
+    declaration=None,
 ) -> Result1DModel:
     """把宿主上下文收敛成唯一的 Result1DModel。"""
     if not isinstance(context, Mapping) or context.get("view") not in {
@@ -278,11 +289,12 @@ def build_result_1d_model(
 
     view = str(context["view"])
     params = dict(getattr(spec, "params", None) or {})
+    declaration = declaration or Result1DPageDeclaration()
     page_kind = _page_kind(spec, context)
     page_id = str(getattr(spec, "page_id", "") or context.get("page_id") or "")
     title = str(context.get("title") or getattr(spec, "title", "") or "")
-    source_kind = _source_curve_kind(context, spec)
-    x_axis_key = resolve_1d_axis_key(context, spec=spec)
+    source_kind = _source_curve_kind(context, spec, declaration=declaration)
+    x_axis_key = resolve_1d_axis_key(context, spec=spec, declaration=declaration)
     if context.get("declared_axis_labels"):
         # 冻结快照页自己声明轴名：不按当前数据源的坐标元数据改写。
         xlabel = str(context.get("xlabel") or "")
@@ -310,11 +322,12 @@ def build_result_1d_model(
         for index, curve in enumerate(_context_curves(context))
     )
 
-    layout = _export_layout(page_kind, source_kind, params, context, curves)
+    layout = _export_layout(declaration, source_kind, params, context, curves)
     exportable = layout != LAYOUT_UNSUPPORTED
     tabular = layout in {LAYOUT_SINGLE, LAYOUT_CURVES}
-    dialog_title, default_name = _DEFAULT_EXPORT_TITLES.get(
-        page_kind, ("导出 1D 曲线结果", f"{page_kind or 'result_1d'}.mat")
+    dialog_title, default_name = (
+        declaration.export_dialog_title or "导出 1D 曲线结果",
+        declaration.default_export_name or f"{page_kind or 'result_1d'}.mat",
     )
 
     extra: Dict[str, Any] = {}
@@ -473,13 +486,14 @@ def _finite_range(values):
 
 
 def _page_kind(spec, context) -> str:
-    kind = getattr(spec, "page_kind", None)
-    if kind:
-        return str(kind)
+    value = getattr(spec, "page_kind", None)
+    if value:
+        return str(value)
     return str(context.get("page_kind") or "")
 
 
-def _source_curve_kind(context, spec=None) -> Optional[str]:
+def _source_curve_kind(context, spec=None, *, declaration=None) -> Optional[str]:
+    """源曲线语义由调用方声明；显式 ``source_curve_kind`` 优先，其余按声明键过滤。"""
     params = getattr(spec, "params", None) or {}
     for candidate in (
         context.get("source_curve_kind"),
@@ -487,17 +501,15 @@ def _source_curve_kind(context, spec=None) -> Optional[str]:
     ):
         if candidate:
             return str(candidate)
-    page_kind = _page_kind(spec, context)
-    if page_kind in SOURCE_KIND_AXIS_KEYS:
-        return page_kind
+    known = dict(getattr(declaration, "source_axis_keys", None) or {})
     for candidate in (
         context.get("comparison_kind"),
         params.get("comparison_kind"),
     ):
-        if candidate in SOURCE_KIND_AXIS_KEYS:
+        if candidate in known:
             return str(candidate)
     for curve in _context_curves(context):
-        if isinstance(curve, Mapping) and curve.get("curve_kind") in SOURCE_KIND_AXIS_KEYS:
+        if isinstance(curve, Mapping) and curve.get("curve_kind") in known:
             return str(curve["curve_kind"])
     return None
 
@@ -590,10 +602,78 @@ def _curve_series(curve, index, *, metadata_by_id, title, single) -> CurveSeries
     )
 
 
-def _export_layout(page_kind, source_kind, params, context, curves) -> str:
+_EDC_SOURCE_KINDS = frozenset({"edc_curve"})
+
+
+def _normalized_source_kind(value) -> str:
+    text = str(value or "").strip()
+    if text.startswith("builtin:"):
+        text = text.split(":", 1)[1]
+    return text
+
+
+def curves_export_layout(context) -> str:
+    """按页面上下文声明的曲线语义给出曲线组导出布局（与页型提供者模型同口径）。
+
+    供通用导出器（如 ``builtin.export``）在调用页型提供者前判断页面模型布局；
+    判定只使用上下文里的曲线语义声明（``comparison_kind`` / ``curve_kind`` /
+    ``curve_group`` / ``x_match_policy``），不按业务页型字面量分派：
+
+    - ``view == "1d"``：单曲线 ``LAYOUT_SINGLE``；
+    - ``curve_group``：通用曲线组，各曲线横坐标一致时 ``LAYOUT_CURVES``；
+    - 比较页（曲线 ``curve_kind`` 与来源语义一致）：EDC 来源 ``per_curve`` 走
+      ``LAYOUT_INDEXED``，``shared`` 且各曲线横坐标完全一致时 ``LAYOUT_CURVES``；
+    - 其余多曲线（如对数页）：EDC 来源走 ``LAYOUT_INDEXED``，否则不支持。
+    """
+    if not isinstance(context, Mapping):
+        return LAYOUT_UNSUPPORTED
+    view = str(context.get("view") or "")
+    if view == "1d":
+        return LAYOUT_SINGLE
+    if view != "1d_comparison":
+        return LAYOUT_UNSUPPORTED
+    curves = [curve for curve in (context.get("curves") or ()) if isinstance(curve, Mapping)]
     if not curves:
         return LAYOUT_UNSUPPORTED
-    if page_kind == "plugin_curves" or source_kind == "plugin_curves":
+    xs = [np.asarray(curve.get("x_data"), dtype=np.float64).ravel() for curve in curves]
+    policy = str(context.get("x_match_policy") or "shared")
+    source_kind = _normalized_source_kind(
+        context.get("source_curve_kind") or context.get("comparison_kind")
+    )
+    if context.get("curve_group"):
+        first = xs[0]
+        shared = all(
+            x.size == first.size and bool(np.allclose(x, first, rtol=1e-9, atol=1e-12))
+            for x in xs
+        )
+        return LAYOUT_CURVES if shared else LAYOUT_UNSUPPORTED
+    curve_kinds = {
+        _normalized_source_kind(curve.get("curve_kind"))
+        for curve in curves
+        if curve.get("curve_kind")
+    }
+    if source_kind and curve_kinds == {source_kind}:
+        if source_kind in _EDC_SOURCE_KINDS:
+            if policy == "per_curve":
+                return LAYOUT_INDEXED
+            if policy == "shared":
+                first = xs[0]
+                shared = all(
+                    x.size == first.size and bool(np.array_equal(x, first))
+                    for x in xs
+                )
+                return LAYOUT_CURVES if shared else LAYOUT_UNSUPPORTED
+        return LAYOUT_UNSUPPORTED
+    if source_kind in _EDC_SOURCE_KINDS:
+        return LAYOUT_INDEXED
+    return LAYOUT_UNSUPPORTED
+
+
+def _export_layout(declaration, source_kind, params, context, curves) -> str:
+    if not curves:
+        return LAYOUT_UNSUPPORTED
+    role = str(getattr(declaration, "layout_role", "") or "")
+    if role == "curves" or source_kind == "plugin_curves":
         # 通用曲线组走自己的布局：共用一条横坐标，每条曲线一列。
         # 多选区 EDC 的索引布局（E_i / intensity_i）不适用于这里。
         return LAYOUT_CURVES if _shared_x(curves) else LAYOUT_UNSUPPORTED
@@ -601,14 +681,18 @@ def _export_layout(page_kind, source_kind, params, context, curves) -> str:
         context.get("x_match_policy") or params.get("x_match_policy") or "shared"
     )
     # EDC 冻结曲线族保持既有 E_i / intensity_i 索引布局（单条 EDC 取对数后也是）。
-    if source_kind == "edc_curve" and (
-        page_kind == "log_curve"
-        or (page_kind == "curve_comparison_1d" and policy == "per_curve")
-    ):
+    if source_kind == "edc_curve" and role == "edc_log":
         return LAYOUT_INDEXED
+    if source_kind == "edc_curve" and role == "edc_comparison":
+        if policy == "per_curve":
+            return LAYOUT_INDEXED
+        if policy == "shared":
+            # 来源为 EDC 且各曲线横坐标完全一致：共享能量列布局（首列 E，其余每条曲线一列）。
+            return LAYOUT_CURVES if _shared_x(curves) else LAYOUT_UNSUPPORTED
+        return LAYOUT_UNSUPPORTED
     if str(context.get("view")) == "1d":
         return LAYOUT_SINGLE
-    if page_kind == "log_curve" and len(curves) == 1:
+    if role == "edc_log" and len(curves) == 1:
         return LAYOUT_SINGLE
     return LAYOUT_UNSUPPORTED
 

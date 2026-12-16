@@ -11,8 +11,14 @@ from bandscope.contracts.data import DataSnapshot
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload
 from bandscope.contracts.services import CORE_DATA
+from bandscope.core.axis_interval import AxisInterval, nearest_index
+from bandscope.core.interval_binding import (
+    INTERVAL_KIND_AXIS,
+    INTERVAL_KIND_TIME,
+    IntervalBinding,
+)
 
-from . import common, contexts, exporting
+from . import common, contexts, exporting, intervals
 from .common import (
     PAGE_KIND_CURVE_COMPARISON,
     PAGE_KIND_EDC,
@@ -28,6 +34,7 @@ from .common import (
     axis_label_text,
     canonical_kind,
     normalize_curve_snapshot,
+    SPATIAL_KEYS,
     normalize_curves,
     normalize_map,
     page_params,
@@ -66,7 +73,44 @@ class _CompanionController:
         self.page = None
 
 
-class _OneDimensionalPageProvider:
+class _TimeIntervalBindableMixin:
+    """可选 interval_binding 协议：子类声明是否支持时间区间绑定与可重算判定。"""
+
+    supports_time_binding = False
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        return False
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return None
+
+    def interval_binding(self, page: Any, axes: Any, *, kind: str) -> Optional[IntervalBinding]:
+        if kind != INTERVAL_KIND_TIME or not self.supports_time_binding:
+            return None
+        space = intervals.time_space_from_axes(axes)
+        if space is None:
+            return None
+        params = page_params(page)
+        interval = intervals.read_time_interval(
+            params,
+            space,
+            fallback_params=self._time_binding_fallback_params(page, params),
+        )
+        editable = bool(self._time_binding_editable(page, params))
+        return intervals.make_time_binding(kind, space, interval, editable=editable)
+
+
+def _edc_fallback_params(page: Any, params: Mapping[str, Any]) -> Any:
+    source = params.get("edc_source")
+    return source.get("params") if isinstance(source, Mapping) else None
+
+
+def _source_fallback_params(page: Any, params: Mapping[str, Any]) -> Any:
+    source = params.get("source_params")
+    return source if isinstance(source, Mapping) else None
+
+
+class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
     """1D 曲线结果页公共实现。"""
 
     page_kind = ""
@@ -152,6 +196,13 @@ class _OneDimensionalPageProvider:
 class EdcCurveProvider(_OneDimensionalPageProvider):
     page_kind = PAGE_KIND_EDC
     display_name = "EDC 曲线"
+    supports_time_binding = True
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        return intervals.edc_recomputable(params)
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return _edc_fallback_params(page, params)
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
         return contexts.build_edc_context(page, data, cancel)
@@ -168,6 +219,17 @@ class SliceDosProvider(_OneDimensionalPageProvider):
 class EnergyDosProvider(_OneDimensionalPageProvider):
     page_kind = PAGE_KIND_ENERGY_DOS
     display_name = "能级态密度"
+    supports_time_binding = True
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        source_params = params.get("source_params")
+        return bool(
+            isinstance(source_params, Mapping)
+            and intervals.canonical_source_kind(params.get("source_page_kind")) is not None
+        )
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return _source_fallback_params(page, params)
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
         return contexts.build_energy_dos_context(page, data, cancel)
@@ -177,13 +239,20 @@ class GenericCurveProvider(_OneDimensionalPageProvider):
     page_kind = PAGE_KIND_GENERIC_CURVE
     display_name = "通用曲线结果"
     requires_source = False
+    supports_time_binding = True
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        return intervals.edc_recomputable(params)
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return _edc_fallback_params(page, params)
 
     def _validate_params(self, params: Mapping[str, Any]) -> None:
         if normalize_curve_snapshot(params.get("base_curve")) is None:
             raise ValueError("通用曲线结果页缺少有效的曲线快照（base_curve）。")
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
-        return contexts.build_generic_curve_context(page)
+        return contexts.build_generic_curve_context(page, data)
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +404,7 @@ class CurvesViewController:
         self._ctx = None
 
 
-class _CurveCollectionProviderBase:
+class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
     """多曲线 / 比较 / 对数页型的公共自定义控件提供者。"""
 
     page_kind = ""
@@ -393,23 +462,47 @@ class _CurveCollectionProviderBase:
 class CurveComparisonProvider(_CurveCollectionProviderBase):
     page_kind = PAGE_KIND_CURVE_COMPARISON
     display_name = "曲线比较"
+    supports_time_binding = True
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        return intervals.edc_recomputable(params, require_edc_kind=True)
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return _edc_fallback_params(page, params)
 
     def compute_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
-        return contexts.build_curve_comparison_context(page, cancel)
+        return contexts.build_curve_comparison_context(page, cancel, data=data)
 
 
 class LogCurveProvider(_CurveCollectionProviderBase):
     page_kind = PAGE_KIND_LOG_CURVE
     display_name = "对数曲线"
+    supports_time_binding = True
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        return intervals.edc_recomputable(
+            params, require_edc_kind=True, require_log10=True
+        )
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return _edc_fallback_params(page, params)
 
     def compute_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
-        return contexts.build_log_curve_context(page, cancel)
+        return contexts.build_log_curve_context(page, cancel, data=data)
 
 
 class GenericCurvesProvider(_CurveCollectionProviderBase):
     page_kind = PAGE_KIND_GENERIC_CURVES
     display_name = "通用曲线组结果"
     requires_source = False
+    supports_time_binding = True
+
+    def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
+        # 通用曲线组快照没有逐曲线选区元数据，来源不可重算。
+        return False
+
+    def _time_binding_fallback_params(self, page: Any, params: Mapping[str, Any]) -> Any:
+        return _edc_fallback_params(page, params)
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = super().create_initial_params(init_args, ctx)
@@ -459,6 +552,17 @@ class SecondDerivativeProvider:
 
     def derivative_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
         params = page_params(page)
+        if data is not None:
+            from . import recompute
+
+            try:
+                recomputed = recompute.recompute_second_derivative_context(
+                    page, params, data, cancel
+                )
+            except Exception:
+                recomputed = None
+            if recomputed is not None:
+                return recomputed
         threshold = self._threshold(params)
         frozen = params.get("derivative_snapshot")
         if isinstance(frozen, Mapping) and frozen.get("data") is not None:
@@ -514,6 +618,172 @@ class SecondDerivativeProvider:
             "y_unit": y_unit,
             "threshold": threshold,
         }
+
+
+    @staticmethod
+    def _axis_binding_source(params: Mapping[str, Any]):
+        source_params = params.get("source_params")
+        if not isinstance(source_params, Mapping):
+            return None
+        source_kind = intervals.canonical_source_kind(params.get("source_page_kind"))
+        if source_kind in ("axis_integral", "axis_integral_crop"):
+            try:
+                axis_index = int(source_params.get("axis_index"))
+            except (TypeError, ValueError):
+                return None
+            if axis_index not in (0, 1):
+                return None
+            return source_kind, axis_index, SPATIAL_KEYS[axis_index]
+        if source_kind == "home":
+            slice_axis = source_params.get("slice_axis")
+            info = source_params.get("slice_info")
+            if slice_axis is None and isinstance(info, Mapping):
+                slice_axis = info.get("axis")
+            if slice_axis is None:
+                interval_state = source_params.get("axis_interval")
+                if isinstance(interval_state, Mapping):
+                    key = str(interval_state.get("axis_key") or "").strip().upper()
+                    if key in ("X", "Y"):
+                        return source_kind, SPATIAL_KEYS.index(key), key
+                return None
+            try:
+                if isinstance(slice_axis, str):
+                    axis_index = SPATIAL_KEYS.index(slice_axis.strip().upper())
+                else:
+                    axis_index = int(slice_axis)
+            except (TypeError, ValueError):
+                return None
+            if axis_index not in (0, 1):
+                return None
+            return source_kind, axis_index, SPATIAL_KEYS[axis_index]
+        return None
+
+    @staticmethod
+    def _read_axis_interval(params, source_params, space, role):
+        def from_mapping(raw):
+            if not isinstance(raw, Mapping):
+                return None
+            try:
+                candidate = AxisInterval.from_dict(copy.deepcopy(dict(raw)), default_axis_key=role)
+            except Exception:
+                return None
+            if candidate is None or str(candidate.axis_key or role) != role:
+                return None
+            candidate.set_bounds(space.minimum, space.maximum)
+            if candidate.length == 0.0:
+                candidate.set_locked(True)
+            return candidate
+
+        def from_indices(params_map):
+            coords = np.asarray(space.coords, dtype=np.float64).reshape(-1)
+            if not coords.size:
+                return None
+            raw = None
+            for key in ("integral_low", "slice_index", "low"):
+                if params_map.get(key) is not None and not isinstance(params_map.get(key), bool):
+                    raw = params_map.get(key)
+                    break
+            if raw is None:
+                info = params_map.get("slice_info")
+                if isinstance(info, Mapping) and info.get("index") is not None:
+                    raw = info.get("index")
+            if raw is None:
+                return None
+            try:
+                low = int(raw)
+                up_raw = params_map.get("integral_up", params_map.get("up", params_map.get("slice_index", raw)))
+                up = int(up_raw)
+            except (TypeError, ValueError):
+                return None
+            low, up = sorted((low, up))
+            candidate = AxisInterval.from_indices(
+                coords, low, up, locked=(low == up), axis_key=role
+            )
+            if candidate is not None:
+                candidate.set_bounds(space.minimum, space.maximum)
+            return candidate
+
+        for params_map in (params, source_params):
+            interval = from_mapping(params_map.get("axis_interval"))
+            if interval is not None:
+                return interval
+            interval = from_indices(params_map)
+            if interval is not None:
+                return interval
+        return space.as_interval()
+
+    def _axis_interval_binding(self, page: Any, axes: Any, params: Mapping[str, Any]):
+        resolved = self._axis_binding_source(params)
+        if resolved is None:
+            return None
+        source_kind, axis_index, role = resolved
+        space = intervals.spatial_space_from_axes(axes, role)
+        if space is None:
+            return None
+        source_params = params.get("source_params")
+        source_params = source_params if isinstance(source_params, Mapping) else {}
+        interval = self._read_axis_interval(params, source_params, space, role)
+
+        def write(new_interval, _space=space, _role=role, _source_kind=source_kind):
+            coords = np.asarray(_space.coords, dtype=np.float64).reshape(-1)
+            if coords.size:
+                low, up = new_interval.to_indices(coords)
+                low, up = sorted((int(low), int(up)))
+                low = max(0, min(int(coords.size) - 1, low))
+                up = max(0, min(int(coords.size) - 1, up))
+                mid = int(np.clip(nearest_index(coords, new_interval.center), low, up))
+            else:
+                low = up = mid = 0
+            state = copy.deepcopy(new_interval.as_dict())
+            state["axis_key"] = _role
+            state["minimum"] = float(_space.minimum)
+            state["maximum"] = float(_space.maximum)
+            updates = {"axis_interval": state}
+            if _source_kind in ("axis_integral", "axis_integral_crop"):
+                updates.update(
+                    {
+                        "integral_low": int(low),
+                        "integral_up": int(up),
+                        "integral_mid": int(mid),
+                    }
+                )
+            else:
+                updates.update(
+                    {
+                        "slice_index": int(mid),
+                        "integral_low": int(low),
+                        "integral_up": int(up),
+                    }
+                )
+            return updates
+
+        return IntervalBinding(
+            kind=INTERVAL_KIND_AXIS,
+            space=space,
+            interval=interval,
+            editable=True,
+            write=write,
+        )
+
+    def interval_binding(self, page: Any, axes: Any, *, kind: str) -> Optional[IntervalBinding]:
+        params = page_params(page)
+        if kind == INTERVAL_KIND_TIME:
+            space = intervals.time_space_from_axes(axes)
+            if space is None:
+                return None
+            source_params = params.get("source_params")
+            source_params = source_params if isinstance(source_params, Mapping) else None
+            editable = bool(
+                source_params is not None
+                and intervals.canonical_source_kind(params.get("source_page_kind")) is not None
+            )
+            interval = intervals.read_time_interval(
+                params, space, fallback_params=source_params
+            )
+            return intervals.make_time_binding(kind, space, interval, editable=editable)
+        if kind == INTERVAL_KIND_AXIS:
+            return self._axis_interval_binding(page, axes, params)
+        return None
 
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         if cancel is not None:
@@ -626,6 +896,19 @@ class GenericMap2DProvider:
         if normalize_map(params) is None:
             raise ValueError("通用二维结果页缺少有效的二维快照（map）。")
         return params
+
+    def interval_binding(self, page: Any, axes: Any, *, kind: str) -> Optional[IntervalBinding]:
+        if kind != INTERVAL_KIND_TIME:
+            return None
+        space = intervals.time_space_from_axes(axes)
+        if space is None:
+            return None
+        params = page_params(page)
+        fallback = params.get("source_params")
+        fallback = fallback if isinstance(fallback, Mapping) else None
+        interval = intervals.read_time_interval(params, space, fallback_params=fallback)
+        # 通用二维结果页没有逐点选区/算法冻结来源，时间轴只读展示。
+        return intervals.make_time_binding(kind, space, interval, editable=False)
 
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         if cancel is not None:

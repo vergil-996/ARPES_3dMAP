@@ -52,7 +52,7 @@ from bandscope.core.crop_model import CropSelection
 from bandscope.core.path_slice import PathNode, write_draft
 from bandscope.kernel.lifecycle import KernelRuntime
 from bandscope.processing.denoise_engines import DenoiseEngines
-from bandscope.ui.camera_view_controls import vectors_from_pose
+from bandscope.core.camera_pose import vectors_from_pose
 from tests.integration._v2_slice_support import write_synthetic_4d
 
 BOUNDS_3D = (-1.6, 0.4, -2.0, 0.0, 0.0, 1.6)

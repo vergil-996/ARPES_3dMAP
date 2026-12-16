@@ -238,9 +238,10 @@ class LabelHonestyTests(unittest.TestCase):
         self.assertEqual(axis_label("delay", "index"), "Delay (index)")
 
     def test_intensity_label_distinguishes_computed_quantity(self):
-        self.assertEqual(intensity_label_for("home"), "Intensity (a.u.)")
-        self.assertEqual(intensity_label_for("axis_integral", normalized=True), "Normalized intensity")
-        self.assertIn("d²I", intensity_label_for("second_derivative"))
+        # 页型差异由调用方/页型提供者以 derivative / normalized 显式声明。
+        self.assertEqual(intensity_label_for(), "Intensity (a.u.)")
+        self.assertEqual(intensity_label_for(normalized=True), "Normalized intensity")
+        self.assertIn("d²I", intensity_label_for(derivative=True))
 
     def test_snapshot_axis_label_uses_provenance(self):
         snap = _make_2d_snapshot()
