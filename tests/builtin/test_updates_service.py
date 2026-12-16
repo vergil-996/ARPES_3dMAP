@@ -341,6 +341,58 @@ class UpdateCatalogServiceTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_stale_generation_cache_is_ignored_for_upgrade_impact(self):
+        legacy_payload = make_catalog_payload(
+            [make_entry("demo.plugin", "1.1.0", name="演示插件")],
+            revision=1,
+            host_version="1.27.0",
+            host_apis=("1", "2", "3", "5"),
+        )
+        legacy = FetchedCatalog(
+            catalog=parse_catalog(legacy_payload),
+            payload=legacy_payload,
+            signature=signed_catalog_bytes(self.key, legacy_payload),
+            verified_at="2026-12-16T10:00:00+00:00",
+        )
+        service = self._service(factory=lambda *_args: FakeCatalogClient(legacy))
+        service.fetch_official_catalog(installed_versions={})
+        service._catalog_client_factory = lambda *_args: FakeCatalogClient(error=RuntimeError("断网"))
+        result = service.evaluate_plugin_impact(
+            "2.0.0",
+            installed=(
+                InstalledPluginView(
+                    plugin_id="demo.plugin",
+                    name="演示插件",
+                    version="1.0.0",
+                    requires_app=">=2.0.0,<3.0.0",
+                    api_version="2.0",
+                ),
+            ),
+        )
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["catalog_available"])
+        self.assertIn("不是同一大版本", result["catalog_error"])
+        self.assertEqual(result["report"].items[0].category, IMPACT_UNKNOWN)
+
+    def test_same_generation_cache_is_still_used_for_upgrade_impact(self):
+        service = self._service()
+        service.fetch_official_catalog(installed_versions={})
+        service._catalog_client_factory = lambda *_args: FakeCatalogClient(error=RuntimeError("断网"))
+        result = service.evaluate_plugin_impact(
+            "2.0.0",
+            installed=(
+                InstalledPluginView(
+                    plugin_id="demo.plugin",
+                    name="演示插件",
+                    version="1.0.0",
+                    requires_app=">=2.0.0,<3.0.0",
+                    api_version="2.0",
+                ),
+            ),
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["catalog_available"])
+
     def test_fetch_catalog_caches_and_computes_matches(self):
         service = self._service()
         result = service.fetch_official_catalog(

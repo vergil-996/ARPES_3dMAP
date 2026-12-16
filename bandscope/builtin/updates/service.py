@@ -107,6 +107,15 @@ class _OfficialPackageError(Exception):
         self.message = str(message)
 
 
+def _major_version(value: Any) -> str:
+    """版本号的主版本段（只取数字），用于判断目录是否面向同一代宿主。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    head = text.lstrip("vV").split(".", 1)[0]
+    return "".join(ch for ch in head if ch.isdigit())
+
+
 def _official_failure(code: str, message: str) -> Dict[str, Any]:
     return {
         "ok": False,
@@ -554,13 +563,36 @@ class UpdateService:
         except Exception:
             pass
 
-    def _catalog_for_upgrade(self, *, refresh: bool = True) -> Tuple[Optional[Catalog], str]:
+    def _foreign_catalog_reason(self, catalog: Optional[Catalog], target_version: str) -> str:
+        """缓存目录若面向其他宿主大版本，不能用来评估本次升级影响。
+
+        1.x 时期留在本机的目录缓存（host.app_version 为 1.x）会把全部插件误判为
+        「升级后暂停加载」；此时按「目录不可用」处理，让影响评估如实标注兼容性无法确认。
+        """
+        if catalog is None or not target_version:
+            return ""
+        host_major = _major_version(getattr(catalog, "host_version", ""))
+        target_major = _major_version(target_version)
+        if host_major and target_major and host_major != target_major:
+            return (
+                f"本地缓存的官方插件目录面向宿主 {getattr(catalog, 'host_version', '')}，"
+                f"与目标版本 {target_version} 不是同一大版本，已忽略。"
+            )
+        return ""
+
+    def _catalog_for_upgrade(
+        self, *, refresh: bool = True, target_version: str = ""
+    ) -> Tuple[Optional[Catalog], str]:
         """取用于升级评估的目录对象；失败回退上次验证通过的缓存并返回失败原因。"""
         if not refresh:
             if self._last_catalog is not None:
                 return self._last_catalog, ""
             cached = read_cached_catalog(self._cache_directory(), trusted_keys=self._trusted_keys)
             if cached is not None:
+                reason = self._foreign_catalog_reason(cached, target_version)
+                if reason:
+                    self._log_warning("%s", reason)
+                    return None, reason
                 self._last_catalog = cached
                 return cached, ""
             return None, "尚未获取官方插件目录。"
@@ -585,6 +617,10 @@ class UpdateService:
             error = str(exc)
         cached = read_cached_catalog(self._cache_directory(), trusted_keys=self._trusted_keys)
         if cached is not None:
+            reason = self._foreign_catalog_reason(cached, target_version)
+            if reason:
+                self._log_warning("%s", reason)
+                return None, reason
             self._last_catalog = cached
             return cached, error
         return None, error or "尚未获取官方插件目录。"
@@ -605,7 +641,10 @@ class UpdateService:
         catalog_error = ""
         if catalog is None:
             try:
-                catalog, catalog_error = self._catalog_for_upgrade(refresh=refresh_catalog)
+                catalog, catalog_error = self._catalog_for_upgrade(
+                    refresh=refresh_catalog,
+                    target_version=str(target_version or self._app_version),
+                )
             except Exception as exc:  # noqa: BLE001
                 catalog = None
                 catalog_error = str(exc)
