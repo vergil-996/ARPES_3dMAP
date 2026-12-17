@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""R11D：真实模型产出的两个外部插件的 QA-2 探针验收（基于可观察效果，不依赖插件自埋回执）。"""
+"""R11D：真实模型产出的两个外部插件的 QA-2 探针验收（基于可观察效果，不依赖插件自埋回执）。
+
+按钮按「槽位贡献项 + 需求规定的按钮文案」定位，不依赖模型自选的 objectName
+（同一提示词的不同次产出 objectName 各不相同，按钮文案则由需求规定）。
+"""
 from __future__ import annotations
 
 import json
@@ -18,9 +22,12 @@ if str(REPO_ROOT) not in sys.path:
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "validation" / "qa_wave6" / "qa23"))
 
 import numpy as np  # noqa: E402
-from PyQt5.QtWidgets import QPushButton  # noqa: E402
+from PyQt5.QtCore import QMimeData, QPoint, Qt  # noqa: E402
+from PyQt5.QtGui import QDropEvent  # noqa: E402
+from PyQt5.QtWidgets import QPushButton, QWidget  # noqa: E402
 
 import run_qa2_external as probe  # noqa: E402
+from bandscope.builtin.workspace.view_grid import PAGE_MIME  # noqa: E402
 from bandscope.contracts.services import (  # noqa: E402
     CORE_DATA,
     CORE_SHELL,
@@ -33,12 +40,12 @@ from bandscope.kernel.lifecycle import KernelRuntime  # noqa: E402
 CASES = {
     "empty": {
         "plugin_id": "qa23.model_empty_view",
-        "button_name": "qa23_model_empty_view_add_button",
+        "button_label": "新增空白视图",
         "project": REPO_ROOT / ".local/outputs/wave6-b/live/qa2-empty/data/plugin-data/builtin.agent/projects/qa23.model_empty_view",
     },
     "duplicate": {
         "plugin_id": "qa23.model_duplicate_view",
-        "button_name": "qa23_model_duplicate_view_button",
+        "button_label": "复制当前视图",
         "project": REPO_ROOT / ".local/outputs/wave6-b/live/qa2-duplicate/data/plugin-data/builtin.agent/projects/qa23.model_duplicate_view",
     },
 }
@@ -57,6 +64,23 @@ class Checks:
         failed = [item for item in self.items if not item["passed"]]
         return {"case": self.name, "total": len(self.items), "failed": len(failed),
                 "failures": failed, "checks": self.items}
+
+
+def find_item_buttons(host, item_id, label):
+    """定位插件在槽位里贡献的按钮：按贡献项 + 需求规定的文案，不看 objectName。"""
+    found = []
+    seen = set()
+    for widget in host.widgets_for_item(item_id):
+        for candidate in [widget] + list(widget.findChildren(QPushButton)):
+            if not isinstance(candidate, QPushButton):
+                continue
+            if candidate.text().strip() != label:
+                continue
+            if id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            found.append(candidate)
+    return found
 
 
 def run_case(app, key):
@@ -117,21 +141,43 @@ def run_case(app, key):
         and ordered.index("anchor:card.denoise") < ordered.index(item_id),
         ordered,
     )
-    button = window.findChild(QPushButton, info["button_name"])
-    checks.check("button_found", button is not None)
+    buttons = find_item_buttons(host, item_id, info["button_label"])
+    checks.check(
+        "button_found",
+        len(buttons) == 1,
+        {
+            "item_id": item_id,
+            "label": info["button_label"],
+            "count": len(buttons),
+            "object_names": [item.objectName() for item in buttons],
+        },
+    )
+    button = buttons[0] if buttons else None
     if button is None:
         runtime.shutdown()
         return checks.summary()
+    grid = window.findChild(QWidget, "view_grid")
+    left_panel = window.findChild(QWidget, "workspace_left_panel")
+    drag_page = None
+    if key == "empty":
+        checks.check("view_grid_found", grid is not None and all(
+            hasattr(grid, attr) for attr in ("view_ids", "body_rect", "view_at", "dropEvent")))
+        checks.check("left_panel_found", left_panel is not None and hasattr(left_panel, "page_tree"))
+        drag_page = workspace.create_page("builtin:home", source_id=loaded.source_id, title="拖入绑定目标页",
+                                          params={"frame_index": 2}, open_view=False, activate=False)
+        checks.check("binding_target_page_created", bool(drag_page.ok) and bool(drag_page.page_registered),
+                     drag_page.to_dict())
+        probe.pump(app, 3)
     views_before = [view.view_id for view in workspace.list_views()]
     pages_before = [page.page_id for page in workspace.list_pages()]
     button.click()
     probe.pump(app, 4)
     views_after = list(workspace.list_views())
     pages_after = list(workspace.list_pages())
+    new_view = next((view for view in views_after if view.view_id not in views_before), None)
     if key == "empty":
         checks.check("view_added", len(views_after) == len(views_before) + 1,
                      [view.view_id for view in views_after])
-        new_view = next((view for view in views_after if view.view_id not in views_before), None)
         checks.check(
             "new_view_is_empty_slot",
             new_view is not None and new_view.view_state == ViewState.EMPTY and new_view.page_id is None,
@@ -141,16 +187,52 @@ def run_case(app, key):
             },
         )
         checks.check("pages_unchanged", [page.page_id for page in pages_after] == pages_before)
+        if new_view is not None and grid is not None and drag_page is not None:
+            new_view_id = new_view.view_id
+            checks.check("grid_contains_new_empty_view", str(new_view_id) in [str(v) for v in grid.view_ids()])
+            rect = grid.body_rect(new_view_id)
+            checks.check("empty_view_body_rect_nonempty", not rect.isEmpty(),
+                         [rect.x(), rect.y(), rect.width(), rect.height()])
+            pos = rect.center()
+            target = grid.view_at(pos)
+            checks.check("drop_target_resolves_to_empty_view", str(target) == str(new_view_id),
+                         {"target": str(target), "expected": str(new_view_id)})
+            mime = QMimeData()
+            mime.setData(PAGE_MIME, str(drag_page.page_id).encode("utf-8"))
+            drop_event = QDropEvent(QPoint(pos), Qt.CopyAction | Qt.MoveAction, mime,
+                                    Qt.LeftButton, Qt.NoModifier)
+            grid.dropEvent(drop_event)
+            probe.pump(app, 5)
+            checks.check("drop_event_accepted", drop_event.isAccepted(),
+                         {"accepted": drop_event.isAccepted(), "drop_action": int(drop_event.dropAction())})
+            bound = next((view for view in workspace.list_views() if str(view.view_id) == str(new_view_id)), None)
+            checks.check(
+                "drag_binds_page_to_empty_view",
+                bound is not None and str(bound.page_id) == str(drag_page.page_id),
+                None if bound is None else {"page_id": str(bound.page_id), "expected": str(drag_page.page_id)},
+            )
+            checks.check(
+                "bound_view_state_updated",
+                bound is not None and str(getattr(bound.view_state, "value", bound.view_state)) == "bound",
+                None if bound is None else str(getattr(bound.view_state, "value", bound.view_state)),
+            )
+            checks.check("binding_does_not_add_view", len(workspace.list_views()) == len(views_after))
+            guides = [
+                guide for guide in grid.findChildren(QWidget)
+                if guide.objectName() == "workspace_empty_view_slot"
+                and str(getattr(guide, "view_id", "")) == str(new_view_id)
+            ]
+            checks.check("guide_removed_after_bind", guides == [], len(guides))
     else:
         checks.check("page_added", len(pages_after) == len(pages_before) + 1)
         checks.check("view_added", len(views_after) == len(views_before) + 1)
         new_page = next((page for page in pages_after if page.page_id not in pages_before), None)
-        new_view = next((view for view in views_after if view.view_id not in views_before), None)
         checks.check(
             "new_view_bound_to_new_page",
             new_view is not None and new_page is not None
             and str(new_view.page_id) == str(new_page.page_id),
-            None if new_view is None else {"view_page": new_view.page_id, "new_page": getattr(new_page, "page_id", None)},
+            None if new_view is None else {"view_page": str(new_view.page_id),
+                                          "new_page": str(getattr(new_page, "page_id", ""))},
         )
         if new_page is not None:
             try:
@@ -188,7 +270,12 @@ def run_case(app, key):
     shell.refresh_slots()
     probe.pump(app, 4)
     checks.check("deactivate_ok", bool(deactivated))
-    checks.check("button_gone", window.findChildren(QPushButton, info["button_name"]) == [])
+    remaining_buttons = [
+        item for item in window.findChildren(QPushButton)
+        if item.text().strip() == info["button_label"]
+    ]
+    checks.check("button_gone", remaining_buttons == [],
+                 [item.objectName() for item in remaining_buttons])
     host_after = window.slot_host("sidebar.right.cards")
     checks.check("slot_item_gone", item_id not in [entry[0] for entry in host_after.ordered_items()])
     checks.check("instance_gone", runtime.active_instance(plugin_id) is None)
