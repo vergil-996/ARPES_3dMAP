@@ -74,6 +74,12 @@ _DEFERRED_TOOLS = frozenset({
     "measure", "export_1d", "export_map", "test_project", "test_plugin_interaction",
     "run_plugin_action", "run_oneshot_code",
 })
+_PROJECT_TOOLS = frozenset({
+    "read_project_file", "write_project_file", "delete_project_file", "diff_project",
+    "check_project", "test_project", "test_plugin_interaction", "load_project",
+    "reload_project", "rollback_project",
+})
+_PROJECT_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
 _DEFERRED_TIMEOUTS = {
     "measure": 180.0,
     "export_1d": 60.0,
@@ -448,6 +454,33 @@ class ChatController:
             chat_only=bool(getattr(self.config, "chat_only", False)),
             extra_tools=extra,
         )
+
+    def _active_project_id(self, session: Session) -> str:
+        """Current authoring project from this session only (bound card or tool history)."""
+        def valid(value: Any) -> str:
+            text = value.strip() if isinstance(value, str) else ""
+            return text if _PROJECT_ID.fullmatch(text) else ""
+
+        bound = valid(getattr(session, "project_id", ""))
+        if bound:
+            return bound
+        for card_id in reversed(self._card_order):
+            card = self.cards.get(card_id)
+            if isinstance(card, Mapping) and card.get("kind") == "plugin":
+                found = valid(card.get("project_id"))
+                if found:
+                    return found
+        for entry in reversed(list(getattr(session, "entries", None) or ())):
+            if not isinstance(entry, Mapping) or entry.get("kind") != "tool":
+                continue
+            if str(entry.get("name") or "") not in _PROJECT_TOOLS:
+                continue
+            for source in (entry.get("args"), entry.get("result")):
+                if isinstance(source, Mapping):
+                    found = valid(source.get("project_id"))
+                    if found:
+                        return found
+        return ""
 
     def _project_summary(self, session: Session) -> Optional[Dict[str, Any]]:
         project_id = str(session.project_id or "").strip()
@@ -1162,7 +1195,7 @@ class ChatController:
             focus={
                 "session_id": session.id,
                 "work_mode": session.work_mode,
-                "project_id": session.project_id,
+                "project_id": self._active_project_id(session),
                 "target": session.target,
             },
             history=history,

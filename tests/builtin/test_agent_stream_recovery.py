@@ -18,6 +18,7 @@ from bandscope.builtin.agent.credentials import Provider
 from bandscope.builtin.agent.deepseek import (
     CONTINUATION_PROMPT,
     MAX_CONTINUATIONS,
+    MAX_TURN_CONTINUATIONS,
     MAX_VALIDATION_FAILURES,
     MIN_CONTEXT,
     OUTPUT_TOKENS,
@@ -230,6 +231,7 @@ class TurnRecoveryTests(unittest.TestCase):
             self.exchange(turn, transport)
         self.assertEqual(caught.exception.code, "incomplete_response")
         self.assertEqual(turn.continuations, 0)
+        self.assertEqual(turn.turn_continuations, 0)
         self.assertEqual(len(seen), 1)
         self.assertFalse(any(m.get("content") == CONTINUATION_PROMPT for m in turn.messages))
 
@@ -274,6 +276,198 @@ class TurnRecoveryTests(unittest.TestCase):
         self.assertTrue(any(m.get("content") == CONTINUATION_PROMPT for m in bodies[1]["messages"]))
         self.assertLessEqual(bodies[1]["max_tokens"], OUTPUT_TOKENS)
         self.assertLess(estimate_tokens(bodies[1]["messages"]), MIN_CONTEXT)
+
+
+    def test_continuation_recovers_within_raised_single_chain_limit(self):
+        turn = Turn(self.settings, {}, "go")
+        responses = [reply(f"片段{index}", finish="length") for index in range(MAX_CONTINUATIONS)]
+        responses.append(reply("后半段"))
+        transport, seen = self.script(responses)
+        for index in range(MAX_CONTINUATIONS):
+            self.assertIsNone(self.exchange(turn, transport))
+            self.assertEqual(turn.continuations, index + 1)
+            self.assertEqual(turn.turn_continuations, index + 1)
+        self.assertEqual(self.exchange(turn, transport), "后半段")
+        self.assertEqual(turn.continuations, 0)
+        self.assertEqual(turn.turn_continuations, MAX_CONTINUATIONS)
+        self.assertEqual(len(seen), MAX_CONTINUATIONS + 1)
+        self.assertEqual(turn.requests[-1]["finish_reason"], "stop")
+
+    def test_turn_total_continuation_limit_raises_explicit_error(self):
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, name, args):
+                self.calls.append((name, dict(args)))
+                return {"ok": True}
+
+        turn = Turn(self.settings, {"echo": self.tool()}, "go")
+        responses, plan = [], []
+        left, chain = MAX_TURN_CONTINUATIONS, 0
+        while left > 0:
+            count = min(MAX_CONTINUATIONS, left)
+            plan.append(count)
+            responses.extend(reply("片段", finish="length") for _ in range(count))
+            responses.append(reply("", calls=[call(f"ok{chain}", "echo", {"text": "ok"})],
+                                   finish="tool_calls"))
+            left -= count
+            chain += 1
+        responses.append(reply("又一次截断", finish="length"))
+        transport, seen = self.script(responses)
+        session = Session()
+        for count in plan:
+            for _ in range(count):
+                self.assertIsNone(self.exchange(turn, transport))
+            self.assertIsNone(self.exchange(turn, transport))
+            turn.execute_next(session)
+            self.assertEqual(turn.continuations, 0)
+        self.assertEqual(turn.turn_continuations, MAX_TURN_CONTINUATIONS)
+        with self.assertRaises(Rejected) as caught:
+            self.exchange(turn, transport)
+        self.assertEqual(caught.exception.code, "incomplete_response")
+        self.assertEqual(caught.exception.details.get("reason"), "turn_continuation_limit")
+        self.assertEqual(caught.exception.details.get("continuations"), MAX_TURN_CONTINUATIONS)
+        self.assertEqual(caught.exception.details.get("limit"), MAX_TURN_CONTINUATIONS)
+        message = str(caught.exception.details.get("message", ""))
+        self.assertIn(str(MAX_TURN_CONTINUATIONS), message)
+        self.assertIn("总次数", message)
+        self.assertEqual(turn.turn_continuations, MAX_TURN_CONTINUATIONS)
+        self.assertEqual(session.calls, [("echo", {"text": "ok"})] * len(plan))
+        self.assertEqual(len(seen), sum(plan) + len(plan) + 1)
+
+    def test_validation_failures_recover_within_raised_limit(self):
+        turn = Turn(self.settings, {"echo": self.tool()}, "go")
+        responses = [reply("", calls=[call(f"bad{index}", "echo", {})], finish="tool_calls")
+                     for index in range(MAX_VALIDATION_FAILURES)]
+        responses.append(reply("", calls=[call("ok", "echo", {"text": "ok"})], finish="tool_calls"))
+        responses.append(reply("", calls=[call("bad-after", "echo", {})], finish="tool_calls"))
+        responses.append(reply("恢复"))
+        transport, seen = self.script(responses)
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, name, args):
+                self.calls.append((name, dict(args)))
+                return {"ok": True, "text": args.get("text")}
+
+        session = Session()
+        for _ in range(MAX_VALIDATION_FAILURES):
+            self.assertIsNone(self.exchange(turn, transport))
+            result = turn.execute_next(session)
+            self.assertEqual(result[2]["error_code"], "invalid_arguments")
+            self.assertEqual(result[2].get("executed"), False)
+        self.assertIsNone(self.exchange(turn, transport))
+        result = turn.execute_next(session)
+        self.assertTrue(result[2]["ok"])
+        self.assertIsNone(self.exchange(turn, transport))
+        result = turn.execute_next(session)
+        self.assertEqual(result[2]["error_code"], "invalid_arguments")
+        self.assertEqual(self.exchange(turn, transport), "恢复")
+        self.assertEqual(session.calls, [("echo", {"text": "ok"})])
+        self.assertEqual(len(seen), MAX_VALIDATION_FAILURES + 3)
+
+    def test_validation_failures_stop_after_raised_limit_with_count(self):
+        turn = Turn(self.settings, {"echo": self.tool()}, "go")
+        responses = [reply("", calls=[call(f"bad{index}", "echo", {})], finish="tool_calls")
+                     for index in range(MAX_VALIDATION_FAILURES + 1)]
+        transport, seen = self.script(responses)
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, name, args):
+                self.calls.append((name, dict(args)))
+                return {"ok": True}
+
+        session = Session()
+        for _ in range(MAX_VALIDATION_FAILURES):
+            self.assertIsNone(self.exchange(turn, transport))
+            result = turn.execute_next(session)
+            self.assertEqual(result[2]["error_code"], "invalid_arguments")
+        with self.assertRaises(Rejected) as caught:
+            self.exchange(turn, transport)
+        self.assertEqual(caught.exception.code, "invalid_arguments")
+        self.assertEqual(caught.exception.details.get("reason"), "retry_limit")
+        self.assertEqual(caught.exception.details.get("attempts"), MAX_VALIDATION_FAILURES)
+        message = str(caught.exception.details.get("message", ""))
+        self.assertIn(str(MAX_VALIDATION_FAILURES), message)
+        self.assertIn("超过", message)
+        self.assertEqual(session.calls, [])
+        self.assertEqual(len(seen), MAX_VALIDATION_FAILURES + 1)
+
+    def test_invalid_arguments_receipt_includes_schema_and_authoring_project(self):
+        tool = Tool(
+            "test_plugin_interaction",
+            {
+                "project_id": {"type": "string", "minLength": 1, "maxLength": 64,
+                               "pattern": "[a-z][a-z0-9_.-]{1,63}"},
+                "timeout": {"type": "number", "minimum": 1, "maximum": 300},
+            },
+            ("project_id",),
+        )
+        turn = Turn(self.settings, {"test_plugin_interaction": tool}, "go",
+                    focus={"work_mode": "authoring", "project_id": "qa23.demo_view"})
+        transport, seen = self.script([
+            reply("", calls=[call("c1", "test_plugin_interaction", {"timeout": 15})], finish="tool_calls"),
+            reply("已修正"),
+        ])
+        self.assertIsNone(self.exchange(turn, transport))
+        admission = turn.admission_result("c1")
+        self.assertEqual(admission["error_code"], "invalid_arguments")
+        self.assertEqual(admission["tool"], "test_plugin_interaction")
+        self.assertEqual(admission["required_fields"], ["project_id"])
+        self.assertIn("project_id", admission["field_types"])
+        self.assertIn("string", admission["field_types"]["project_id"])
+        self.assertIn("pattern", admission["field_types"]["project_id"])
+        self.assertIn("timeout", admission["field_types"])
+        self.assertIn("number", admission["field_types"]["timeout"])
+        self.assertEqual(admission["current_project_id"], "qa23.demo_view")
+        self.assertIn("把 project_id 设为该值", admission["next_action"])
+        self.assertEqual(admission.get("executed"), False)
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, name, args):
+                self.calls.append((name, dict(args)))
+                return {"ok": True}
+
+        session = Session()
+        result = turn.execute_next(session)
+        self.assertEqual(session.calls, [])
+        self.assertFalse(result[2]["ok"])
+        self.assertEqual(result[2]["error_code"], "invalid_arguments")
+        self.assertEqual(self.exchange(turn, transport), "已修正")
+        tool_messages = [message for message in seen[1]["messages"] if message.get("role") == "tool"]
+        self.assertTrue(tool_messages)
+        fed_back = json.loads(tool_messages[-1]["content"])
+        self.assertEqual(fed_back["required_fields"], ["project_id"])
+        self.assertEqual(fed_back["current_project_id"], "qa23.demo_view")
+        self.assertIn("把 project_id 设为该值", fed_back["next_action"])
+
+    def test_invalid_arguments_receipt_hides_project_outside_authoring_mode(self):
+        tool = Tool(
+            "test_plugin_interaction",
+            {"project_id": {"type": "string", "minLength": 1, "maxLength": 64},
+             "timeout": {"type": "number", "minimum": 1, "maximum": 300}},
+            ("project_id",),
+        )
+        turn = Turn(self.settings, {"test_plugin_interaction": tool}, "go",
+                    focus={"work_mode": "analysis", "project_id": "qa23.demo_view"})
+        transport, seen = self.script([
+            reply("", calls=[call("c1", "test_plugin_interaction", {})], finish="tool_calls"),
+        ])
+        self.assertIsNone(self.exchange(turn, transport))
+        admission = turn.admission_result("c1")
+        self.assertEqual(admission["required_fields"], ["project_id"])
+        self.assertNotIn("current_project_id", admission)
+        self.assertNotIn("把 project_id 设为该值", admission["next_action"])
+        self.assertEqual(len(seen), 1)
 
 
 class FakeProviderStore:
@@ -346,7 +540,7 @@ class ControllerRecoveryTests(unittest.TestCase):
             self.app.processEvents()
         self._tmp.cleanup()
 
-    def run_controller(self, responses, timeout=10.0):
+    def run_controller(self, responses, timeout=10.0, *, session=None):
         requests = []
 
         def transport(settings, body, timeout_s, on_delta=None):
@@ -355,8 +549,9 @@ class ControllerRecoveryTests(unittest.TestCase):
             item = responses[index]
             return item(settings, body) if callable(item) else item
 
-        controller = self.ar.controller()
-        controller.session.work_mode = "authoring"
+        controller = self.ar.controller(session.id if session is not None else None)
+        if session is None:
+            controller.session.work_mode = "authoring"
         controller.transport = transport
         result = controller.send("hi", wait=False)
         self.assertTrue(result.get("ok"), result)
@@ -439,6 +634,65 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertTrue(notices)
         self.assertIn(str(MAX_VALIDATION_FAILURES), notices[-1].get("text", ""))
         self.assertFalse(self.ar.projects.project_dir(project_id).exists())
+
+    def test_invalid_receipt_gets_project_tracked_in_same_turn(self):
+        project_id = "qa23.tracked_probe"
+        manifest = probe_manifest(project_id)
+        write = call("c1", "write_project_file", {
+            "project_id": project_id,
+            "path": "plugin.json",
+            "content": json.dumps(manifest, ensure_ascii=False),
+            "baseline": "",
+            "request_id": "req-track-1",
+        })
+        bad = call("c2", "test_plugin_interaction", {})
+        controller, requests = self.run_controller([
+            reply("", calls=[write], finish="tool_calls"),
+            reply("", calls=[bad], finish="tool_calls"),
+            reply("已完成。"),
+        ])
+        self.assertEqual(str(controller.state), "idle")
+        self.assertEqual(controller.last_error, "")
+        self.assertEqual(len(requests), 3)
+        tool_messages = [message for message in requests[2]["messages"]
+                         if message.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 2)
+        receipt = json.loads(tool_messages[1]["content"])
+        self.assertEqual(receipt["error_code"], "invalid_arguments")
+        self.assertEqual(receipt["required_fields"], ["project_id"])
+        self.assertIn("project_id", receipt["field_types"])
+        self.assertIn("string", receipt["field_types"]["project_id"])
+        self.assertIn("timeout", receipt["field_types"])
+        self.assertEqual(receipt["current_project_id"], project_id)
+        self.assertIn("把 project_id 设为该值", receipt["next_action"])
+        self.assertEqual(receipt.get("executed"), False)
+        tools = [entry for entry in controller.session.entries if entry.get("kind") == "tool"]
+        self.assertEqual([entry["name"] for entry in tools],
+                         ["write_project_file", "test_plugin_interaction"])
+        self.assertTrue(tools[0]["result"]["ok"])
+        self.assertFalse(tools[1]["result"]["ok"])
+        self.assertEqual(tools[1]["result"]["error_code"], "invalid_arguments")
+
+    def test_invalid_receipt_does_not_leak_other_session_project(self):
+        other = self.ar.create_session("Other", work_mode="authoring", activate=True, persist=False)
+        other.project_id = "qa23.other_session_project"
+        current = self.ar.create_session("Current", work_mode="authoring", activate=True, persist=False)
+        bad = call("c1", "test_plugin_interaction", {})
+        controller, requests = self.run_controller(
+            [reply("", calls=[bad], finish="tool_calls"), reply("未执行。")],
+            session=current,
+        )
+        self.assertEqual(str(controller.state), "idle")
+        self.assertEqual(len(requests), 2)
+        tool_messages = [message for message in requests[1]["messages"]
+                         if message.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        receipt = json.loads(tool_messages[0]["content"])
+        self.assertEqual(receipt["error_code"], "invalid_arguments")
+        self.assertEqual(receipt["required_fields"], ["project_id"])
+        self.assertNotIn("current_project_id", receipt)
+        self.assertNotIn("把 project_id 设为该值", receipt["next_action"])
+        self.assertNotIn("qa23.other_session_project", json.dumps(receipt, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -23,10 +23,12 @@ MAX_CONTEXT = 10_000_000
 OUTPUT_TOKENS = 8192
 SUMMARY_TOKENS = 4096
 COMPACT_RATIO = 0.8
-#: Truncated replies may be continued this many times within one turn.
-MAX_CONTINUATIONS = 3
+#: Truncated replies may be continued this many times within one truncated chain.
+MAX_CONTINUATIONS = 8
+#: Total continuations allowed in one turn across chains, bounding cost.
+MAX_TURN_CONTINUATIONS = 24
 #: Consecutive schema-validation failures fed back before the turn stops.
-MAX_VALIDATION_FAILURES = 3
+MAX_VALIDATION_FAILURES = 6
 CONTINUATION_PROMPT = (
     "上一条回复因达到单次输出上限被截断。请直接从中断处继续输出剩余内容，不要重复已经完成的部分。"
     "若上一条包含未写完的工具调用，它已被丢弃，请重新发出完整调用。"
@@ -187,6 +189,17 @@ def _finish_reason(response):
         return ""
 
 
+_PROJECT_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
+
+
+def _project_id(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if _PROJECT_ID.fullmatch(value):
+            return value
+    return ""
+
+
 def _units(messages):
     """Group messages so that a tool call never leaves its results behind."""
     units, index = [], 0
@@ -258,6 +271,14 @@ class Turn:
         self.seen = {}
         self.recovery = Recovery()
         self.continuations = 0
+        self.turn_continuations = 0
+        self._work_mode = ""
+        self._active_project_id = ""
+        if isinstance(focus, dict):
+            mode = focus.get("work_mode")
+            if isinstance(mode, str):
+                self._work_mode = mode
+            self._active_project_id = _project_id(focus.get("project_id"))
         self._validation_failures = 0
         self._continuation_pending = False
         self._calls = {}
@@ -354,6 +375,10 @@ class Turn:
         receipt = self.recovery.errors.get(call_id)
         return dict(receipt) if isinstance(receipt, dict) else None
 
+    def _admission_context(self):
+        """Session-scoped context for repair hints; never reads other sessions."""
+        return {"work_mode": self._work_mode, "project_id": self._active_project_id}
+
     def _complete_calls(self, calls):
         """Keep only whole, parseable tool calls from a truncated reply."""
         kept, seen = [], set()
@@ -394,6 +419,12 @@ class Turn:
         self._calls = {call["id"]: call["function"] for call in clean}
         self._outstanding = {call["id"]: call["function"]["name"] for call in clean}
         self.recovery.begin(errors)
+        for call_id, _name, call_args in pending:
+            if call_id in errors or not isinstance(call_args, dict):
+                continue
+            project_id = _project_id(call_args.get("project_id"))
+            if project_id:
+                self._active_project_id = project_id
         # Only the in-flight request replays provider-required reasoning fields.
         reply = dict(role="assistant", content=message.get("content") or "", tool_calls=clean)
         if "reasoning_content" in message:
@@ -408,13 +439,22 @@ class Turn:
                 continuations=self.continuations,
                 message=f"模型输出被截断，已续写 {self.continuations} 次仍不完整。",
             )
+        if self.turn_continuations >= MAX_TURN_CONTINUATIONS:
+            raise Rejected(
+                "incomplete_response",
+                reason="turn_continuation_limit",
+                continuations=self.turn_continuations,
+                limit=MAX_TURN_CONTINUATIONS,
+                message=f"模型输出被截断，本回合续写总次数已达上限 {MAX_TURN_CONTINUATIONS} 次，仍不完整。",
+            )
         self.continuations += 1
+        self.turn_continuations += 1
         message = choice["message"]
         raw_calls = message.get("tool_calls") or []
         kept = self._complete_calls(raw_calls) if raw_calls else []
         text = message.get("content")
         if kept:
-            clean, pending, errors = admit(kept, self.tools)
+            clean, pending, errors = admit(kept, self.tools, context=self._admission_context())
             self._accept_calls(clean, pending, errors, message, prompt_tokens, completion_tokens)
             self._continuation_pending = True
             return None
@@ -530,7 +570,7 @@ class Turn:
             return text
         if not self.tools:
             raise Rejected("unexpected_tools")
-        clean, pending, errors = admit(calls, self.tools)
+        clean, pending, errors = admit(calls, self.tools, context=self._admission_context())
         self._accept_calls(clean, pending, errors, message, prompt_tokens, completion_tokens)
         return None
 

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from typing import Mapping
 
 from .tools import Rejected, failure, invalid, is_write
 
@@ -62,7 +63,69 @@ def _arguments(raw):
     raise invalid("arguments", "完整 JSON 对象，键名不能重复", "invalid_json")
 
 
-def admit(calls, tools):
+_PROJECT_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
+
+
+def _type_summary(rule):
+    """One short declared-type hint for a schema property."""
+    if not isinstance(rule, Mapping):
+        return "JSON"
+    kind = str(rule.get("type") or "JSON")
+    if "enum" in rule:
+        values = [str(item)[:32] for item in rule["enum"][:12]]
+        return f"{kind} 枚举[" + "/".join(values) + "]"
+    if kind == "array":
+        items = rule.get("items")
+        base = "array<" + (_type_summary(items) if isinstance(items, Mapping) else "JSON") + ">"
+        low, high = rule.get("minItems"), rule.get("maxItems")
+        if low is not None or high is not None:
+            return f"{base}[{low if low is not None else 0},{high if high is not None else '∞'}]"
+        return base
+    if kind == "string":
+        if "pattern" in rule:
+            return "string(pattern " + str(rule["pattern"])[:80] + ")"
+        return "string"
+    if kind in ("integer", "number"):
+        low, high = rule.get("minimum"), rule.get("maximum")
+        if low is not None and high is not None:
+            return f"{kind}[{low},{high}]"
+        if low is not None:
+            return f"{kind}>={low}"
+        if high is not None:
+            return f"{kind}<={high}"
+        return kind
+    return kind
+
+
+def _admit_receipt(exc, name, tool, context):
+    """Schema and project hints for a schema-validation failure receipt."""
+    receipt = exc.receipt()
+    if receipt.get("error_code") != "invalid_arguments":
+        return receipt
+    receipt["tool"] = name
+    schema = tool.schema() if hasattr(tool, "schema") else {}
+    schema = schema if isinstance(schema, Mapping) else {}
+    receipt["required_fields"] = [str(field) for field in (schema.get("required") or ())
+                                  if isinstance(field, str)]
+    properties = schema.get("properties")
+    if isinstance(properties, Mapping):
+        receipt["field_types"] = {str(field): _type_summary(rule)
+                                  for field, rule in list(properties.items())[:32]
+                                  if isinstance(field, str)}
+    else:
+        receipt["field_types"] = {}
+    if isinstance(context, Mapping) and context.get("work_mode") == "authoring":
+        project_id = context.get("project_id")
+        project_id = project_id.strip() if isinstance(project_id, str) else ""
+        if _PROJECT_ID.fullmatch(project_id):
+            receipt["current_project_id"] = project_id
+            hint = f"当前工程 id 为 {project_id}，需要 project_id 时请把 project_id 设为该值。"
+            existing = str(receipt.get("next_action") or "").strip()
+            receipt["next_action"] = (existing + " " + hint).strip() if existing else hint
+    return receipt
+
+
+def admit(calls, tools, *, context=None):
     """Validate IDs atomically. Bad arguments get a paired, recoverable receipt."""
     if not isinstance(calls, list) or len(calls) > 64:
         raise Rejected("unexpected_tools")
@@ -83,7 +146,7 @@ def admit(calls, tools):
             args = _arguments(fn.get("arguments"))
             tools[name].validate(args)
         except Rejected as exc:
-            errors[call_id] = exc.receipt()
+            errors[call_id] = _admit_receipt(exc, name, tools[name], context)
             if not isinstance(args, dict):
                 args = {}
         clean.append(dict(id=call_id, type="function", function=dict(
