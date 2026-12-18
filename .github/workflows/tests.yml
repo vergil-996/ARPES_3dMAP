@@ -48,14 +48,20 @@ jobs:
           $failed = @()
           $lines = @('| 目录 | 退出码 |', '| --- | --- |')
           foreach ($d in $dirs) {
-            python -m unittest discover -s "tests/$d" -t .
+            # faulthandler + -v：原生崩溃（访问违例）时把 Python 栈与最后开始的用例写进日志。
+            $log = Join-Path $env:RUNNER_TEMP "regression-$d.log"
+            python -X faulthandler -m unittest discover -s "tests/$d" -t . -v *> $log
             $code = $LASTEXITCODE
+            Get-Content $log | Write-Output
             $lines += "| tests/$d | $code |"
             if ($code -ne 0) {
               $failed += $d
-              # 逐目录注解：失败目录名直接出现在运行页面的 Annotations 里，
-              # 不必登录下载日志才能定位。
-              "::error title=Regression failed::tests/$d exited with code $code"
+              # 逐目录注解：失败目录、最后开始的用例与日志尾部直接出现在运行页面的
+              # Annotations 里，不必登录下载日志才能定位（原生崩溃时摘要打不出来）。
+              $last = (Select-String -Path $log -Pattern '\.\.\.' | Select-Object -Last 1).Line
+              $tail = ((Get-Content $log -Tail 12) -join ' / ')
+              if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
+              "::error title=Regression failed in tests/$d::exit=$code; last started: $last || tail: $tail"
             }
           }
           if ($env:GITHUB_STEP_SUMMARY) { $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }

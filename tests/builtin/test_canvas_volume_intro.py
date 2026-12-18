@@ -16,6 +16,7 @@ from bandscope.rendering.volume_intro import (
     particle_cloud_positions,
     particle_cloud_rgba,
 )
+from tests.support.environment import requires_opengl
 
 CUBE_VERTICES = 8
 
@@ -119,6 +120,7 @@ class ParticleCloudHelperTests(unittest.TestCase):
         # 非法尺寸在 show_particle_cloud 入口拒绝（见叠加层用例）。
 
 
+@requires_opengl
 class VolumeIntroParticleCloudTests(unittest.TestCase):
     def setUp(self):
         self.plotter = pv.Plotter(off_screen=True, window_size=(32, 32))
