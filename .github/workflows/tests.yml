@@ -46,8 +46,17 @@ jobs:
         run: |
           $dirs = Get-ChildItem tests -Directory | Where-Object { $_.Name -ne '__pycache__' -and $_.Name -ne 'support' } | Select-Object -ExpandProperty Name
           $failed = @()
+          $lines = @('| 目录 | 退出码 |', '| --- | --- |')
           foreach ($d in $dirs) {
             python -m unittest discover -s "tests/$d" -t .
-            if ($LASTEXITCODE -ne 0) { $failed += $d }
+            $code = $LASTEXITCODE
+            $lines += "| tests/$d | $code |"
+            if ($code -ne 0) {
+              $failed += $d
+              # 逐目录注解：失败目录名直接出现在运行页面的 Annotations 里，
+              # 不必登录下载日志才能定位。
+              "::error title=Regression failed::tests/$d exited with code $code"
+            }
           }
+          if ($env:GITHUB_STEP_SUMMARY) { $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
           if ($failed.Count -gt 0) { throw "Regression failed in: $($failed -join ', ')" }
