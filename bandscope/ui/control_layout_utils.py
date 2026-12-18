@@ -1,7 +1,31 @@
 from PyQt5 import sip
-from PyQt5.QtCore import QEasingCurve, QParallelAnimationGroup, QPropertyAnimation
+from PyQt5.QtCore import QEasingCurve, QObject, QParallelAnimationGroup, QPropertyAnimation
 from PyQt5.QtGui import QResizeEvent
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QWIDGETSIZE_MAX
+
+
+class _AnimationCallbackBridge(QObject):
+    """动画回调的 QObject 接收者。
+
+    信号连到裸 Python 函数时，Qt 不会在相关对象销毁后自动断开连接：迟到的回调会在
+    已释放的对象上执行，以访问违例带走整个进程（分段回归偶发崩溃，栈顶停在回调
+    函数本身、第一条语句之前）。把回调挂到控件的子对象上，控件销毁时 Qt 自动断开
+    连接，回调不会再被投递。
+    """
+
+    def __init__(self, parent, callback):
+        super().__init__(parent)
+        self._callback = callback
+
+    def invoke(self, *args):
+        callback = self._callback
+        if callback is None:
+            return
+        try:
+            callback(*args)
+        except Exception:
+            # 槽里抛出的异常会被 PyQt5 转成 qFatal 中止整个进程。
+            pass
 
 
 def bounded_width(width, minimum, maximum):
@@ -153,7 +177,7 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
                 on_update()
             except Exception:
                 pass
-        height_anims[0].valueChanged.connect(_update)
+        height_anims[0].valueChanged.connect(_AnimationCallbackBridge(widget, _update).invoke)
 
     fade = QPropertyAnimation(effect, b"opacity", group)
     fade.setDuration(duration)
@@ -185,20 +209,8 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
             # 槽里抛出的异常会被 PyQt5 转成 qFatal 中止整个进程；迟到的回调只做清理。
             pass
 
-    def _on_widget_destroyed(*_args):
-        # 控件销毁时立刻断开迟到的 finished，避免回调再去访问已释放的对象。
-        try:
-            group.finished.disconnect(_finish)
-        except (TypeError, RuntimeError):
-            pass
-        try:
-            if not sip.isdeleted(group):
-                group.stop()
-        except RuntimeError:
-            pass
-
-    widget.destroyed.connect(_on_widget_destroyed)
-    group.finished.connect(_finish)
+    # 回调挂在控件的子对象上：控件销毁时 Qt 自动断开连接，不会再投递迟到的 finished。
+    group.finished.connect(_AnimationCallbackBridge(widget, _finish).invoke)
     widget._visibility_animation = group
     group.start()
 
@@ -258,7 +270,7 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
                 on_update()
             except Exception:
                 pass
-        width_anims[0].valueChanged.connect(_update_width)
+        width_anims[0].valueChanged.connect(_AnimationCallbackBridge(widget, _update_width).invoke)
 
     fade = QPropertyAnimation(effect, b"opacity", group)
     fade.setDuration(duration)
@@ -288,19 +300,7 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
             # 槽里抛出的异常会被 PyQt5 转成 qFatal 中止整个进程。
             pass
 
-    def _on_widget_destroyed_width(*_args):
-        try:
-            group.finished.disconnect(_finish)
-        except (TypeError, RuntimeError):
-            pass
-        try:
-            if not sip.isdeleted(group):
-                group.stop()
-        except RuntimeError:
-            pass
-
-    widget.destroyed.connect(_on_widget_destroyed_width)
-    group.finished.connect(_finish)
+    group.finished.connect(_AnimationCallbackBridge(widget, _finish).invoke)
     widget._visibility_animation = group
     group.start()
 
