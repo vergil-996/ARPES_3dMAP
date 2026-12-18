@@ -13,11 +13,27 @@ python scripts/release/sign_plugin.py --check-only
 python scripts/validation/verify_v2_plugin_release.py
 ```
 
+发布前还必须在本机跑完一遍全量回归（严格架构守护 + 按目录分段），全部目录退出码为 0 才能提交并推送标签：
+
+```powershell
+$env:QT_QPA_PLATFORM = 'offscreen'
+$env:BANDSCOPE_INVARIANTS_STRICT = '1'
+python -m unittest tests.architecture.test_pluginization_invariants
+Get-ChildItem tests -Directory | Where-Object { $_.Name -ne '__pycache__' -and $_.Name -ne 'support' } | ForEach-Object {
+  python -m unittest discover -s "tests/$($_.Name)" -t .
+  if ($LASTEXITCODE -ne 0) { throw "regression failed in tests/$($_.Name)" }
+}
+```
+
+Windows 上用 `.\.venv\Scripts\python.exe`；完整日志写入 `.local/logs/`。任一目录失败先修复再发，不要靠推标签让 CI 去发现。
+
 新版预检在临时目录用测试密钥打包并验签全部四个官方插件，检查跨版本目录、MatElab 文件集、客户端模拟下载、插件双自测、生命周期与核心服务回退。预检不联网，不写正式产物。正式签名密钥核对见下文「插件签名密钥」第 4 步。`scripts/validation/verify_plugin_release_flow.py` 依赖已删除的 1.x 扩展模块，属于 1.x 历史遗留、已失效（未删除，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)），不再作为发布前检查。
 
 版本引用点（改版本号时逐一核对）：`bandscope/app_metadata.py` 的 `APP_VERSION` 是主版本号，标签校验与构建脚本都以它为准；`bandscope/kernel/compat.py` 的 `KERNEL_APP_VERSION` 是插件清单与打包默认核对的主程序版本；`bandscope/builtin/product_manifest.json` 的 `target_app_version` 与 `contracts_version` 声明 2.0 目标版本与契约版本；`packaging/windows/BandScope.iss` 的默认 `AppVersion` 同步到当前版本；`README.md` 顶部“当前源码版本”与更新段落同步更新。`bandscope/contracts/__init__.py` 的 `CONTRACTS_VERSION`（当前 `2.0-rc1`）只在契约发版时变更。`.github/workflows/release.yml` 动态读取 `APP_VERSION` 校验标签并传给安装器，不写死版本。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
 
-**发布准备阶段不在本机跑全量回归，完整回归由 CI 在标签上执行**（2026-12-14 约定）。发布准备只改版本号、README、发布说明与安装器脚本默认值，与标签提交几乎相同；本机依赖比 CI 旧，“本机全绿”证明力弱；历史上卡住发布的失败（v1.22.2 插件目录内容冲突、v1.23.0 依赖版本断言、v1.24.0 像素容差、v1.27.0 首次标签的 `test_stdio`）都是 CI 才发现的。开发完成后的全量回归仍然要跑，见[测试指南](testing.md)；测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
+**发布前必须在本机跑完一遍全量回归**（2026-12-18 约定，取代 2026-12-14「发布准备阶段不在本机跑全量回归」）。按上文命令以严格模式跑架构不变量守护，再按 `tests/` 子目录逐个 `python -m unittest discover -s "tests/$d" -t .`（跳过 `support` 与 `__pycache__`），全部目录退出码为 0 才能提交并推送标签；任一目录失败先修复再发。
+
+**本机全绿不能替代 CI，标签 CI 仍会再跑一遍完整回归**：CI 按 `requirements.txt` 解析最新版依赖，本机可能落后（历史上 v1.23.0 的依赖版本断言、v1.24.0 的像素容差、v1.27.0 首次标签的 `test_stdio` 都是本机全绿而在标签上失败）；CI runner 没有可用 OpenGL，真实 VTK 渲染与迟到的 Qt 回调会以访问违例带走整个测试进程（v2.0.0 首发即如此，只能靠 `requires_opengl` 守卫与 `sip.isdeleted` 守卫）；本机高 DPI 也会让按屏幕像素取样的断言与 CI 的 100% 结果不同。本机全量回归的作用是把本机就能发现的问题挡在推标签之前，避免「推标签 → CI 失败 → 移标签重跑」的往返。测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
 
 插件目录的内容冲突（同一 id/version 换了内容）只能在 CI 发现：本机重打包的摘要与线上目录不同（见下文「本机与线上的摘要口径」），在本机做 `--merge` 比对会把未改动的插件误判成内容被替换。插件源码改了就提升插件版本。
 
