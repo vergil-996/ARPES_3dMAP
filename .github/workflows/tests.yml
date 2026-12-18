@@ -44,6 +44,24 @@ jobs:
       - name: Run regression tests by directory
         shell: pwsh
         run: |
+          function Get-LastTest([string]$logPath) {
+            return (Select-String -Path $logPath -Pattern '^test_\S.*\.\.\.' | Select-Object -Last 1).Line
+          }
+          function Get-CrashHead([string]$logPath) {
+            $all = Get-Content $logPath
+            $hit = $all | Select-String -Pattern 'Windows fatal exception|Fatal Python error|fatal error' | Select-Object -First 1
+            if ($hit) {
+              $start = $hit.LineNumber - 1
+              $end = [Math]::Min($start + 28, $all.Count - 1)
+              return (($all[$start..$end]) -join ' / ')
+            }
+            return (($all | Select-Object -Last 10) -join ' / ')
+          }
+          function Format-Head([string]$text) {
+            if ($text.Length -gt 900) { return $text.Substring(0, 900) }
+            return $text
+          }
+
           $dirs = Get-ChildItem tests -Directory | Where-Object { $_.Name -ne '__pycache__' -and $_.Name -ne 'support' } | Select-Object -ExpandProperty Name
           $failed = @()
           $lines = @('| 目录 | 退出码 |', '| --- | --- |')
@@ -56,12 +74,22 @@ jobs:
             $lines += "| tests/$d | $code |"
             if ($code -ne 0) {
               $failed += $d
-              # 逐目录注解：失败目录、最后开始的用例与日志尾部直接出现在运行页面的
+              # 逐目录注解：失败目录、最后开始的用例与崩溃栈顶直接出现在运行页面的
               # Annotations 里，不必登录下载日志才能定位（原生崩溃时摘要打不出来）。
-              $last = (Select-String -Path $log -Pattern '\.\.\.' | Select-Object -Last 1).Line
-              $tail = ((Get-Content $log -Tail 12) -join ' / ')
-              if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
-              "::error title=Regression failed in tests/$d::exit=$code; last started: $last || tail: $tail"
+              $last = Get-LastTest $log
+              $head = Format-Head (Get-CrashHead $log)
+              "::error title=Regression failed in tests/$d::exit=$code; last started: $last || crash head: $head"
+              # 仅在目录失败时逐模块复跑，把崩溃定位到具体模块与崩溃帧。
+              foreach ($f in Get-ChildItem "tests/$d" -Recurse -Filter 'test_*.py') {
+                $mlog = Join-Path $env:RUNNER_TEMP ("module-" + $f.BaseName + ".log")
+                python -X faulthandler -m unittest discover -s $f.DirectoryName -p $f.Name -t . -v *> $mlog
+                $mcode = $LASTEXITCODE
+                if ($mcode -ne 0) {
+                  $mlast = Get-LastTest $mlog
+                  $mhead = Format-Head (Get-CrashHead $mlog)
+                  "::error title=Module failed in tests/$d::$($f.Name) exit=$mcode; last started: $mlast || crash head: $mhead"
+                }
+              }
             }
           }
           if ($env:GITHUB_STEP_SUMMARY) { $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
