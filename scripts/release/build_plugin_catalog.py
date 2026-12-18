@@ -205,10 +205,18 @@ def main(argv=None) -> int:
     except (CatalogError, CatalogBuildError, OSError, ValueError) as exc:
         print(f"目录生成失败：{exc}", file=sys.stderr)
         return 1
-    print(f"已生成 {output}（修订号 {revision}，共 {_entry_count(output)} 条记录）")
+    print(f"已生成 {output}（修订号 {_revision_of(output)}，共 {_entry_count(output)} 条记录）")
     print("下一步：python scripts/release/sign_plugin.py "
           f"{output} --purpose catalog")
     return 0
+
+
+def _revision_of(path: Path) -> int:
+    """已写出目录的生效修订号（缺省或解析失败时按 0 报告）。"""
+    try:
+        return int(json.loads(Path(path).read_text(encoding="utf-8")).get("revision", 0))
+    except (OSError, ValueError, TypeError):
+        return 0
 
 
 def _entry_count(path: Path) -> int:

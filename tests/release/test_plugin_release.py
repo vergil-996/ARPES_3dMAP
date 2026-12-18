@@ -68,6 +68,30 @@ class PluginReleaseTests(unittest.TestCase):
                                       *(trust.sidecar_path(p) for p in [self.output, *self.packages])])
         self.assertEqual(self.build(merge=self.previous()).revision, 43)
 
+    def test_cli_main_generates_catalog_and_reports_effective_revision(self):
+        # 发布工作流走的是 main()（命令行），不是 build()；成功提示里的修订号必须取自
+        # 已写出的目录，不能引用未定义的名字（曾导致 CI「Build the extension catalog」
+        # 在目录已正确写出后仍以 NameError 退出 1）。
+        for plugin_id in PLUGIN_IDS:
+            self.package(plugin_id)
+        packages = [str(path) for path in self.packages]
+        self.assertEqual(
+            builder.main(["--tag", f"v{APP_VERSION}", "--output", str(self.output), *packages]),
+            0,
+        )
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(json.loads(self.output.read_text(encoding="utf-8"))["revision"], 1)
+
+        previous = self.previous()
+        self.assertEqual(
+            builder.main([
+                "--tag", f"v{APP_VERSION}", "--output", str(self.output),
+                "--merge", str(previous), *packages,
+            ]),
+            0,
+        )
+        self.assertEqual(json.loads(self.output.read_text(encoding="utf-8"))["revision"], 43)
+
     def test_metadata_rejects_kernel_version_drift(self):
         tag = f"v{APP_VERSION}"
         self.assertEqual(check_release_version.main(tag), 0)
