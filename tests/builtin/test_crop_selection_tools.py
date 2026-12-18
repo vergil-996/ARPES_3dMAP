@@ -532,6 +532,21 @@ class Pointer3DToolTests(unittest.TestCase):
         self.assertIsNotNone(display)
         return (float(display[0]), float(display[1]))
 
+    def test_face_click_does_not_snap_to_ray_entry(self):
+        from dataclasses import replace
+
+        self.fx.activate_tool("v3d", CROP_TOOL_ID)
+        before = self.fx.manager.crop_controller.selection.bounds
+        position = self._viewport_for((-2.0, 1.5, 1.0))
+        for phase in ("press", "release"):
+            event = self.fx.pointer_3d(
+                "v3d", "p3d", phase, data_xyz=(0.5, 0.0, 1.0), viewport_xy=position,
+                hit_handle_id="crop_selection:crop:handle:x0",
+            )
+            ray = replace(event.ray, exit_data=(-2.0, 1.5, 1.0))
+            self.assertIs(self.fx.dispatch("v3d", replace(event, ray=ray)), EventAction.CONSUME)
+        self.assertEqual(self.fx.manager.crop_controller.selection.bounds, before)
+
     def test_crop_tool_3d_box_and_handles_and_pointer_resize_move(self):
         self.fx.activate_tool("v3d", CROP_TOOL_ID)
         draft = self.fx.manager.crop_controller.selection_for_page("p3d")
@@ -602,29 +617,27 @@ class Pointer3DToolTests(unittest.TestCase):
         box = self.fx.overlay_by_id("v3d", "crop_selection:crop:box")
         np.testing.assert_allclose(box.bounds_data[0], (-1.5, 1.5), atol=1e-9)
 
-    def test_3d_right_click_passes_through_and_selection_labels(self):
+    def test_3d_right_click_passes_through_and_no_selection_labels(self):
         self.fx.activate_tool("v3d", SELECTION_TOOL_ID)
         controller = self.fx.manager.selection_controller
         self.assertEqual(controller.active_selection_id, 1)
         self.assertEqual(controller.entries_for_page("p3d")[0].selection.bounds[:2], (-2.0, 2.0))
         types = self.fx.overlay_types("v3d")
         self.assertEqual(types.count("Box3D"), 1)
-        self.assertEqual(types.count("Label3D"), 1)
+        # 3D 视图不绘制区域标记：盒框只有线框与手柄。
+        self.assertEqual(types.count("Label3D"), 0)
         self.assertEqual(types.count("Handle3D"), 7)
-        label = self.fx.overlay_by_id("v3d", "crop_selection:selection:1:label")
-        self.assertIsInstance(label, Label3D)
-        self.assertEqual(label.text, "Z1")
+        self.assertIsNone(self.fx.overlay_by_id("v3d", "crop_selection:selection:1:label"))
         second = self.fx.manager.menu_add_selection()
         self.assertEqual(second, 2)
         self.assertEqual(self.fx.overlay_types("v3d").count("Box3D"), 2)
-        self.assertEqual(self.fx.overlay_types("v3d").count("Label3D"), 2)
+        self.assertEqual(self.fx.overlay_types("v3d").count("Label3D"), 0)
         # 只有活动框带手柄。
         self.assertEqual(self.fx.overlay_types("v3d").count("Handle3D"), 7)
+        # 改名仍写进条目（浮窗标题与 2D 标号用），只是 3D 视图不画。
         controller.set_name(2, "体积区")
-        labels = {
-            item.id: item.text for item in self.fx.layers("v3d") if isinstance(item, Label3D)
-        }
-        self.assertEqual(labels["crop_selection:selection:2:label"], "体积区")
+        self.assertEqual(controller.selection_label(2), "体积区")
+        self.assertFalse(any(isinstance(item, Label3D) for item in self.fx.layers("v3d")))
 
         right = self.fx.pointer_3d(
             "v3d", "p3d", "press", data_xyz=(0.0, 1.5, 1.0),

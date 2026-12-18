@@ -422,16 +422,36 @@ class IntervalBinder:
             elif recompute:
                 self._last_preview.pop(key, None)
             if refresh:
-                self._refresh_views(page_id, str(record.get("view_id") or ""))
+                self._refresh_views(
+                    page_id,
+                    str(record.get("view_id") or ""),
+                    kind=kind,
+                    quality="preview",
+                )
+            elif recompute:
+                # 提交写回 recompute=True 后画布已按最终参数出一次精确帧；
+                # 再显式发一次 exact 请求（画布按事件令牌去重，不重复渲染）。
+                self._refresh_views(
+                    page_id,
+                    str(record.get("view_id") or ""),
+                    kind=kind,
+                    quality="exact",
+                )
         finally:
             if callable(end):
                 end()
             self._writing -= 1
 
-    def _refresh_views(self, page_id: str, preferred_view_id: str = "") -> None:
+    def _refresh_views(
+        self,
+        page_id: str,
+        preferred_view_id: str = "",
+        *,
+        kind: str = "",
+        quality: str = "preview",
+    ) -> None:
         canvas = self._canvas()
-        refresher = getattr(canvas, "refresh_view", None) if canvas is not None else None
-        if not callable(refresher):
+        if canvas is None:
             return
         view_ids = []
         if preferred_view_id:
@@ -446,6 +466,44 @@ class IntervalBinder:
                             view_ids.append(vid)
             except Exception:
                 pass
+        source_id = None
+        if workspace is not None:
+            try:
+                page = workspace.get_page(str(page_id))
+                raw_source = getattr(page, "source_id", None) if page is not None else None
+                source_id = str(raw_source) if raw_source else None
+            except Exception:
+                source_id = None
+        requester = getattr(canvas, "request_refresh", None)
+        if callable(requester) and view_ids:
+            if quality == "exact":
+                cause = "timeline_commit" if kind == "time" else "axis_interval"
+            else:
+                cause = "timeline_drag" if kind == "time" else "axis_interval"
+            dispatched = True
+            for index, vid in enumerate(view_ids):
+                try:
+                    result = requester(
+                        str(vid),
+                        cause=cause,
+                        quality="preview" if quality != "exact" else "exact",
+                        page_id=str(page_id),
+                        source_id=source_id,
+                        display_only=False,
+                    )
+                except Exception:
+                    result = None
+                if index == 0 and isinstance(result, Mapping) and result.get("ok") is False:
+                    dispatched = False
+                    break
+            if dispatched:
+                return
+        if quality == "exact":
+            # 旧画布/未授权：提交的页面更新事件（recompute=True）负责刷新。
+            return
+        refresher = getattr(canvas, "refresh_view", None)
+        if not callable(refresher):
+            return
         for vid in view_ids:
             try:
                 refresher(vid)

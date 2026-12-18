@@ -38,6 +38,7 @@ COMMAND_OPEN_PANEL = "builtin.agent:open_panel"
 SLOT_AGENT_BUTTON = "anchor:tb.agent"
 SLOT_AGENT_PET = "anchor:status.agent_pet"
 SETTINGS_PAGE_ID = "builtin.agent:settings"
+EVENT_SHELL_WINDOW_CLOSING = "shell.window_closing"
 
 
 def _make_contribution(
@@ -285,6 +286,7 @@ class AgentPlugin(BandScopePlugin):
         try:
             ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
             ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
+            ctx.subscribe(EVENT_SHELL_WINDOW_CLOSING, self._on_shell_window_closing)
         except Exception:
             pass
         try:
@@ -301,6 +303,11 @@ class AgentPlugin(BandScopePlugin):
 
     def _on_kernel_event(self, _payload: Any = None) -> None:
         self._ensure_commands()
+
+    def _on_shell_window_closing(self, _payload: Any = None) -> None:
+        runtime = self._runtime
+        if runtime is not None:
+            runtime.close_panel()
 
     def _ensure_commands(self) -> None:
         ctx, runtime = self._ctx, self._runtime

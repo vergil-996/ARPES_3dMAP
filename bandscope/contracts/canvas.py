@@ -143,6 +143,9 @@ class OverlayStyle:
     z_order: int = 50
     visible: bool = True
     label: str = ""
+    outline_color: str = ""
+    square_handle: bool = False
+    dim_volume: bool = False
 
 
 # --------------------------------------------------------------------------- 2D 原语
@@ -415,6 +418,17 @@ class PageTypeProvider(Protocol):
     can_duplicate: bool
     #: 取值 ``"1d"``、``"2d"``、``"3d"``、``"custom_widget"``。
     surface_kind: Literal["1d", "2d", "3d", "custom_widget"]
+
+    def surface_kind_for(
+        self, page: "PageRecord"
+    ) -> Optional[Literal["1d", "2d", "3d", "custom_widget"]]:
+        """可选：按页面解析渲染面类型。
+
+        同一页型在不同参数下可能需要不同渲染面（例如由 3D 来源创建的二阶导页是 3D 面）。
+        宿主在存在该方法时优先采用其返回值；未实现或返回 ``None`` 时回退到静态
+        ``surface_kind``。
+        """
+        ...
     #: 该页型显式声明支持的导出格式 ID；不支持时导出必须返回 ``unsupported_format``。
     export_formats: Sequence[str]
 
@@ -453,6 +467,23 @@ class VolumeDisplayHook(Protocol):
     def energy_opacity_multiplier(
         self, energy_values: np.ndarray, display_range: Tuple[float, float]
     ) -> np.ndarray:
+        ...
+
+    def energy_opacity_multiplier_for(
+        self,
+        energy_values: np.ndarray,
+        display_range: Tuple[float, float],
+        *,
+        page_id: str = "",
+        view_id: str = "",
+        axis: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[np.ndarray]:
+        """可选：带页面 / 视图 / 能量轴元数据（单位、标签、来源、ROI）的倍率。
+
+        多视图下不同页面可能拥有相同的能量轴，只凭 ``(energy_values, display_range)``
+        无法区分；实现该方法后宿主优先采用其返回值（返回 ``None`` 表示不介入），
+        未实现时回退到 ``energy_opacity_multiplier``。
+        """
         ...
 
 
@@ -546,6 +577,27 @@ class CanvasTestSurfaceProvider(Protocol):
     surface_kind: Literal["2d", "3d"]
 
     def create(self, *, view_id: str = "selftest-view") -> CanvasTestSurface:
+        ...
+
+
+class RefreshRequestingCanvas(Protocol):
+    """画布刷新调度扩展面：`core.canvas`（`ICanvasService`）新增的
+    `request_refresh` 声明（第 2 阶段刷新契约 §1）。
+
+    说明：`ICanvasService` 协议本体位于 `bandscope/contracts/services.py`；
+    本阶段分工只允许在 `contracts/canvas.py` 追加声明，不改既有协议。
+    """
+
+    def request_refresh(
+        self,
+        view_id: str,
+        *,
+        cause: str,
+        quality: str = "exact",
+        page_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        display_only: bool = False,
+    ) -> None:
         ...
 
 

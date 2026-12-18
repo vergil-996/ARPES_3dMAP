@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional
 
-from PyQt5.QtWidgets import QAction, QToolButton, QWidget
+from PyQt5.QtWidgets import QWidget
 
 from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
 from bandscope.contracts.plugin import BandScopePlugin, PluginContext
@@ -12,18 +12,22 @@ from bandscope.contracts.services import (
     CORE_SHELL,
     EVENT_WORKSPACE_FOCUS_CHANGED,
     EVENT_WORKSPACE_PAGE_DELETED,
+    EVENT_WORKSPACE_VIEW_CLOSED,
     EXT_AGENT_TOOLS,
     EXT_CANVAS_TOOLS,
     EXT_UI_SLOTS,
 )
-from bandscope.contracts.ui import AnchorSpec, SlotContribution
+from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
 
 from bandscope.builtin.crop_selection.manager import CropSelectionManager
 from bandscope.builtin.crop_selection.model import (
     CROP_ANCHOR_ID,
+    CROP_ENABLED_VIEW_KINDS,
     CROP_TOOL_ID,
+    CROP_VISIBLE_VIEW_KINDS,
+    NEW_REGION_ITEM_ID,
+    PATH_SLICE_PAGE_KIND,
     SELECTION_ANCHOR_ID,
-    SELECTION_MENU_ANCHOR_ID,
     SELECTION_TOOL_ID,
 )
 from bandscope.builtin.crop_selection.tools import (
@@ -36,6 +40,8 @@ COMMAND_APPLY_CROP = "builtin.crop_selection:apply_crop"
 COMMAND_APPLY_ERASE = "builtin.crop_selection:apply_erase"
 COMMAND_LIST_SELECTIONS = "builtin.crop_selection:list_selections"
 COMMAND_ADD_SELECTION = "builtin.crop_selection:add_selection"
+COMMAND_REMAP_SELECTIONS = "builtin.crop_selection:remap_selections"
+COMMAND_RESTORE_SELECTIONS = "builtin.crop_selection:restore_selections"
 
 #: 工具栏按钮对象名（离屏自测/验收用）。
 CROP_BUTTON_OBJECT_NAME = "crop_selection_crop_button"
@@ -67,18 +73,65 @@ def _on_toolbar_toggled(ctx: PluginContext, kind: str, checked: bool, button: An
         except Exception:
             pass
         return
-    manager.user_toggled_tool(kind, bool(checked), anchor_widget=button)
+    try:
+        manager.user_toggled_tool(kind, bool(checked), anchor_widget=button)
+    except Exception:  # noqa: BLE001
+        # 按钮槽里的异常会被 PyQt 升级为 qFatal：记日志并把按钮复位到工具真实状态。
+        logger = getattr(ctx, "logger", None)
+        if logger is not None:
+            logger.exception("裁剪/框选工具条开关失败：%s", kind)
+        try:
+            manager._sync_buttons()
+        except Exception:
+            pass
+
+
+def _configure_compact_button(
+    button: Any,
+    *,
+    object_name: str,
+    accessible_name: str,
+    tooltip: str,
+    icon_name: str,
+    checkable: bool,
+) -> Any:
+    """1.x _configure_button：28×26、quiet、空文本、无障碍名/提示与 16px 图标。"""
+    from PyQt5.QtCore import QSize, Qt
+    import bandscope.ui.theme as theme
+
+    button.setObjectName(object_name)
+    button.setAccessibleName(accessible_name)
+    button.setToolTip(tooltip)
+    button.setProperty("compactIconButton", True)
+    button.setText("")
+    button.setCheckable(bool(checkable))
+    button.setFocusPolicy(Qt.StrongFocus)
+    theme.set_button_icon(button, icon_name, 16)
+    button.setIconSize(QSize(16, 16))
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    theme.style_push_button(button, "quiet")
+    return button
+
+
+def _make_compact_button(parent: Optional[QWidget], **kwargs: Any) -> Any:
+    from bandscope.ui.ui_controls import ActionButton
+
+    parent_widget = parent if isinstance(parent, QWidget) else None
+    return _configure_compact_button(ActionButton(parent_widget), **kwargs)
 
 
 def crop_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> QWidget:
-    """模块级工厂：悬浮工具条 `anchor:tool.crop` 的裁剪开关按钮。"""
-    parent_widget = parent if isinstance(parent, QWidget) else None
-    button = QToolButton(parent_widget)
-    button.setObjectName(CROP_BUTTON_OBJECT_NAME)
-    button.setText("裁剪")
-    button.setToolTip("裁剪 / 置空")
-    button.setCheckable(True)
-    button.setAutoRaise(True)
+    """模块级工厂：悬浮工具条 `anchor:tool.crop` 的裁剪开关按钮（1.x 28×26 quiet 图标）。"""
+    button = _make_compact_button(
+        parent,
+        object_name=CROP_BUTTON_OBJECT_NAME,
+        accessible_name="裁剪",
+        tooltip="开启裁剪：在画布上拖动选区；浮窗里选「裁剪」或「置空」；Esc 退出裁剪模式",
+        icon_name="ic_fluent_crop_regular",
+        checkable=True,
+    )
+    button.setProperty("workspaceChecked", True)
     manager = _find_manager(ctx)
     if manager is not None:
         manager.register_button(CROP_TOOL_ID, button)
@@ -91,14 +144,16 @@ def crop_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> QWidge
 
 
 def selection_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> QWidget:
-    """模块级工厂：悬浮工具条 `anchor:tool.selection` 的框选开关按钮。"""
-    parent_widget = parent if isinstance(parent, QWidget) else None
-    button = QToolButton(parent_widget)
-    button.setObjectName(SELECTION_BUTTON_OBJECT_NAME)
-    button.setText("框选")
-    button.setToolTip("多选区框选")
-    button.setCheckable(True)
-    button.setAutoRaise(True)
+    """模块级工厂：悬浮工具条 `anchor:tool.selection` 的框选开关按钮（1.x 28×26 quiet 图标）。"""
+    button = _make_compact_button(
+        parent,
+        object_name=SELECTION_BUTTON_OBJECT_NAME,
+        accessible_name="框选范围",
+        tooltip="框选范围",
+        icon_name="ic_fluent_select_object_regular",
+        checkable=True,
+    )
+    button.setProperty("workspaceChecked", True)
     manager = _find_manager(ctx)
     if manager is not None:
         manager.register_button(SELECTION_TOOL_ID, button)
@@ -110,50 +165,48 @@ def selection_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> Q
     return button
 
 
-def _run_menu_action(ctx: PluginContext, action: str) -> None:
-    manager = _find_manager(ctx)
-    if manager is None:
-        return
-    try:
-        if action in ("crop", "erase"):
-            manager.menu_apply(action)
-        elif action == "selection_add":
-            manager.menu_add_selection()
-        elif action == "selection_remove":
-            manager.menu_remove_selection()
-    except Exception:
-        logger = getattr(ctx, "logger", None)
-        if logger is not None:
-            logger.exception("裁剪/框选菜单动作失败：%s", action)
-
-
-def _make_menu_action(ctx: PluginContext, action: str, text: str) -> QAction:
-    widget = QAction(text)
-    widget.setObjectName(f"crop_selection_menu_{action}")
-    widget.triggered.connect(
-        lambda _checked=False, _ctx=ctx, _action=action: _run_menu_action(_ctx, _action)
+def new_region_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> QWidget:
+    """模块级工厂：框选次栏 `anchor:sel.new_region` 的「新增框选范围」按钮。"""
+    button = _make_compact_button(
+        parent,
+        object_name="crop_selection_new_region_button",
+        accessible_name="新增框选范围",
+        tooltip="新增框选范围",
+        icon_name="ic_fluent_add_regular",
+        checkable=False,
     )
-    return widget
+
+    def _add(_checked: bool = False, _ctx: PluginContext = ctx) -> None:
+        manager = _find_manager(_ctx)
+        if manager is None:
+            return
+        try:
+            manager.menu_add_selection()
+        except Exception:
+            logger = getattr(_ctx, "logger", None)
+            if logger is not None:
+                logger.exception("新增框选范围失败")
+
+    button.clicked.connect(_add)
+    return button
 
 
-def crop_menu_action_factory(ctx: PluginContext) -> QAction:
-    """模块级工厂：右键选区菜单「裁剪」。"""
-    return _make_menu_action(ctx, "crop", "裁剪")
+# --------------------------------------------------------------------------- 可用性谓词
+
+def _croppable_page(context: Any) -> bool:
+    return str(getattr(context, "page_kind", "") or "") != PATH_SLICE_PAGE_KIND
 
 
-def erase_menu_action_factory(ctx: PluginContext) -> QAction:
-    """模块级工厂：右键选区菜单「置空」。"""
-    return _make_menu_action(ctx, "erase", "置空")
+def _crop_visible_predicate() -> VisibilityPredicate:
+    return VisibilityPredicate(view_kinds=CROP_VISIBLE_VIEW_KINDS)
 
 
-def selection_add_menu_action_factory(ctx: PluginContext) -> QAction:
-    """模块级工厂：右键选区菜单「新建选区」。"""
-    return _make_menu_action(ctx, "selection_add", "新建选区")
-
-
-def selection_remove_menu_action_factory(ctx: PluginContext) -> QAction:
-    """模块级工厂：右键选区菜单「移除当前选区」。"""
-    return _make_menu_action(ctx, "selection_remove", "移除当前选区")
+def _crop_enabled_predicate() -> VisibilityPredicate:
+    return VisibilityPredicate(
+        has_source=True,
+        view_kinds=CROP_ENABLED_VIEW_KINDS,
+        predicate=_croppable_page,
+    )
 
 
 class CropSelectionPlugin(BandScopePlugin):
@@ -175,6 +228,7 @@ class CropSelectionPlugin(BandScopePlugin):
             ctx.contribute(EXT_CANVAS_TOOLS, provider)
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, manager.on_workspace_page_deleted)
         ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, manager.on_workspace_focus_changed)
+        ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, manager.on_workspace_view_closed)
 
         ctx.contribute(
             EXT_UI_SLOTS,
@@ -182,6 +236,8 @@ class CropSelectionPlugin(BandScopePlugin):
                 item_id=CROP_ANCHOR_ID,
                 slot_id="canvas.floating_toolbar",
                 order=10.0,
+                when=_crop_visible_predicate(),
+                enabled_when=_crop_enabled_predicate(),
                 widget_factory=crop_toolbar_widget,
             ),
         )
@@ -191,25 +247,36 @@ class CropSelectionPlugin(BandScopePlugin):
                 item_id=SELECTION_ANCHOR_ID,
                 slot_id="canvas.floating_toolbar",
                 order=20.0,
+                when=_crop_visible_predicate(),
+                enabled_when=_crop_enabled_predicate(),
                 widget_factory=selection_toolbar_widget,
             ),
         )
-        for item_id, order, factory in (
-            ("builtin.crop_selection:menu_crop", 10.0, crop_menu_action_factory),
-            ("builtin.crop_selection:menu_erase", 20.0, erase_menu_action_factory),
-            ("builtin.crop_selection:menu_selection_add", 30.0, selection_add_menu_action_factory),
-            ("builtin.crop_selection:menu_selection_remove", 40.0, selection_remove_menu_action_factory),
-        ):
-            ctx.contribute(
-                EXT_UI_SLOTS,
-                SlotContribution(
-                    item_id=item_id,
-                    slot_id="canvas.context_menu",
-                    anchor=AnchorSpec(relative_to=SELECTION_MENU_ANCHOR_ID, position="after"),
-                    order=order,
-                    action_factory=factory,
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id=NEW_REGION_ITEM_ID,
+                slot_id="canvas.selection_toolbar",
+                anchor=AnchorSpec(relative_to="anchor:sel.new_region", position="after"),
+                order=30.0,
+                when=VisibilityPredicate(
+                    tool_ids=(SELECTION_TOOL_ID,),
+                    has_source=True,
+                    view_kinds=CROP_ENABLED_VIEW_KINDS,
+                    predicate=_croppable_page,
                 ),
-            )
+                enabled_when=VisibilityPredicate(
+                    tool_ids=(SELECTION_TOOL_ID,),
+                    has_source=True,
+                    view_kinds=CROP_ENABLED_VIEW_KINDS,
+                    predicate=_croppable_page,
+                ),
+                widget_factory=new_region_toolbar_widget,
+            ),
+        )
+        # 1.x 右键不再呼出范围浮窗，也不常驻「裁剪 / 置空 / 新建选区 / 移除当前选区」
+        # （G4-007）：裁剪 / 置空只在裁剪浮窗，「移除选区」只在框选浮窗，新增范围在次栏。
+        # 因此本插件不向 canvas.context_menu 贡献任何动作。
 
         shell = None
         try:
@@ -222,6 +289,8 @@ class CropSelectionPlugin(BandScopePlugin):
                 (COMMAND_APPLY_ERASE, "置空当前页", manager.command_apply_erase),
                 (COMMAND_LIST_SELECTIONS, "列出当前页框选", manager.command_list_selections),
                 (COMMAND_ADD_SELECTION, "新建框选", manager.command_add_selection),
+                (COMMAND_REMAP_SELECTIONS, "换算页面框选几何", manager.command_remap_selections),
+                (COMMAND_RESTORE_SELECTIONS, "恢复页面框选几何", manager.command_restore_selections),
             ):
                 try:
                     disposable = shell.register_command(command_id, title, handler)
@@ -290,13 +359,12 @@ __all__ = [
     "COMMAND_APPLY_CROP",
     "COMMAND_APPLY_ERASE",
     "COMMAND_LIST_SELECTIONS",
+    "COMMAND_REMAP_SELECTIONS",
+    "COMMAND_RESTORE_SELECTIONS",
     "CROP_BUTTON_OBJECT_NAME",
     "CropSelectionPlugin",
     "SELECTION_BUTTON_OBJECT_NAME",
-    "crop_menu_action_factory",
     "crop_toolbar_widget",
-    "erase_menu_action_factory",
-    "selection_add_menu_action_factory",
-    "selection_remove_menu_action_factory",
+    "new_region_toolbar_widget",
     "selection_toolbar_widget",
 ]

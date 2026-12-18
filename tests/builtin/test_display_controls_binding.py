@@ -635,11 +635,13 @@ class DisplayControlsIntervalBinderTests(_BindingCase):
         self.workspace.calls.clear()
         self.canvas.refreshed.clear()
         timeline.slider_time.setValue(2)
-        self.assertEqual(len(self.workspace.calls), 2)
+        # G3-021：只保留 IntervalBinder 一条写回通路（此前 state.remember_interval 会再写一次）。
+        self.assertEqual(len(self.workspace.calls), 1)
         call = self.workspace.calls[-1]
         self.assertFalse(call["recompute"])
         self.assertEqual(call["params"]["frame_index"], 2)
         self.assertIsNone(call["params"]["time_range"])
+        self.assertIsInstance(call["params"]["time_interval"], dict)
         self.assertIn("view-1", self.canvas.refreshed)
         stored = self.workspace.get_page("home-1").provenance["params"]
         self.assertEqual(stored["frame_index"], 2)

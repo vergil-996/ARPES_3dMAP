@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from bandscope.builtin.canvas.topics import CANVAS_SHOW_AXES_CHANGED_TOPIC
 from bandscope.contracts.services import CORE_CANVAS
 
 
@@ -26,6 +27,8 @@ def create_axis_title_menu(ctx: Any):
         return None
     view_kind = str(state.get("view_kind") or "")
     menu = QMenu("轴标题")
+    # 1.x：轴标题项平铺在主右键菜单中（而非嵌套子菜单）；直接调用工厂的测试仍可读取该 QMenu。
+    menu.setProperty("bandscopeFlattenMenu", True)
     if view_kind == "3d":
         edit = menu.addAction("轴标题…")
         edit.triggered.connect(
@@ -88,6 +91,102 @@ def create_axes_visibility_action(ctx: Any):
     if callable(setter):
         action.toggled.connect(lambda checked=False: setter(bool(checked)))
     return action
+
+
+def show_axes_visible(context: Any) -> bool:
+    """「显示坐标」仅 3D 体积态可见（主页 XY 切片态按非体积处理，G3-009）。"""
+    if str(getattr(context, "page_kind", "") or "") == "builtin:home":
+        params = getattr(context, "page_params", None)
+        if hasattr(params, "get"):
+            try:
+                if params.get("slice_axis") is not None:
+                    return False
+            except Exception:
+                pass
+    return True
+
+
+def create_axes_toggle_widget(parent: Any, ctx: Any):
+    """``canvas.floating_toolbar`` · ``anchor:tool.axes`` 的「显示坐标」开关按钮。"""
+    from PyQt5.QtCore import QSize, Qt
+    from PyQt5.QtWidgets import QToolButton, QWidget
+    import bandscope.ui.theme as theme
+
+    parent_widget = parent if isinstance(parent, QWidget) else None
+    service = None
+    if ctx is not None:
+        try:
+            service = ctx.get_service(CORE_CANVAS, required=False)
+        except Exception:
+            service = None
+    button = QToolButton(parent_widget)
+    button.setObjectName("builtin_canvas_axes_toggle")
+    button.setProperty("workspaceChecked", True)
+    button.setProperty("buttonKind", "quiet")
+    button.setStyleSheet(theme.tool_button_qss("quiet"))
+    button.setAccessibleName("显示坐标")
+    button.setToolTip("显示坐标")
+    button.setCheckable(True)
+    button.setAutoRaise(True)
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setFocusPolicy(Qt.StrongFocus)
+    button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+    try:
+        theme.set_button_icon(button, "ic_fluent_grid_regular", 16)
+    except Exception:
+        pass
+    button.setIconSize(QSize(16, 16))
+    getter = getattr(service, "show_3d_axes", None)
+    setter = getattr(service, "set_show_3d_axes", None)
+    try:
+        checked = bool(getter()) if callable(getter) else True
+    except Exception:
+        checked = True
+    blocked = button.blockSignals(True)
+    try:
+        button.setChecked(checked)
+    finally:
+        button.blockSignals(blocked)
+
+    def _on_toggled(value: bool) -> None:
+        if callable(setter):
+            try:
+                setter(bool(value))
+            except Exception:
+                pass
+
+    button.toggled.connect(_on_toggled)
+
+    subscriber = getattr(ctx, "subscribe", None)
+    disposable = None
+    if callable(subscriber) and callable(getter):
+        def _sync_axes(payload: Any = None) -> None:
+            try:
+                current = bool(getter())
+            except Exception:
+                return
+            if bool(button.isChecked()) == current:
+                return
+            prior = button.blockSignals(True)
+            try:
+                button.setChecked(current)
+            finally:
+                button.blockSignals(prior)
+
+        try:
+            disposable = subscriber(CANVAS_SHOW_AXES_CHANGED_TOPIC, _sync_axes)
+        except Exception:
+            disposable = None
+    if disposable is not None:
+        def _release_subscription(*_args: Any) -> None:
+            try:
+                disposable.release()
+            except Exception:
+                pass
+
+        button.destroyed.connect(_release_subscription)
+    return button
 
 
 def _sort_key(item: Any):

@@ -1,8 +1,9 @@
 """数据源轴分配对话框（由 ``builtin.data`` 界面层承接）。
 
 从旧 ``bandscope.ui.axis_assignment_dialog`` 迁入随附数据插件：保留原始维度 /
-文件坐标 / 扫描轴类型与名称、滑块停靠设置、恢复自动分配与绘制比例入口；**不包含任何
-定标按钮**（动量/能量定标入口由定标插件自行贡献）。
+文件坐标 / 扫描轴类型与名称、滑块停靠设置、恢复自动分配与绘制比例入口，以及 1.x 的
+「Kx / Ky 定标」「能量定标」两个按钮与信号（由界面层调用定标插件的公开命令打开对话框，
+插件之间不互相导入）。
 """
 from __future__ import annotations
 
@@ -47,9 +48,12 @@ _UNSET = object()
 
 
 class AxisAssignmentDialog(QDialog):
-    """源级轴分配编辑对话框：只声明绘制比例与基类的接受/取消。"""
+    """源级轴分配编辑对话框：定标、绘制比例入口与基类的接受/取消。"""
 
+    calibration_requested = pyqtSignal()
+    energy_calibration_requested = pyqtSignal()
     drawing_ratio_requested = pyqtSignal()
+    CALIBRATION_APPLIED = QDialog.Accepted + 1
 
     def __init__(
         self,
@@ -178,6 +182,20 @@ class AxisAssignmentDialog(QDialog):
         self.restore_button = QPushButton("恢复自动分配", self)
         self.restore_button.clicked.connect(self.restore_automatic)
         buttons_row.addWidget(self.restore_button)
+        self.calibration_button = QPushButton("Kx / Ky 定标", self)
+        self.calibration_button.setAccessibleName("Kx / Ky 两点距离定标")
+        self.calibration_button.setToolTip(
+            "在 XY 切片上选择两点并输入实际间距；统一缩放 Kx / Ky，不旋转或平移数据。"
+        )
+        self.calibration_button.clicked.connect(self.calibration_requested.emit)
+        buttons_row.addWidget(self.calibration_button)
+        self.energy_calibration_button = QPushButton("能量定标", self)
+        self.energy_calibration_button.setAccessibleName("能量两点间距定标")
+        self.energy_calibration_button.setToolTip(
+            "在 XZ 或 YZ 切片上选择两条水平线并输入能量间距；重新生成均匀能量坐标。"
+        )
+        self.energy_calibration_button.clicked.connect(self.energy_calibration_requested.emit)
+        buttons_row.addWidget(self.energy_calibration_button)
         self.drawing_ratio_button = QPushButton("绘制比例…", self)
         self.drawing_ratio_button.setAccessibleName("绘制比例设置")
         self.drawing_ratio_button.setToolTip(

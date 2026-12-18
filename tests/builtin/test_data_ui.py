@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -18,7 +19,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication, QDialog, QDialogButtonBox, QPushButton
+from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QPushButton
 
 from bandscope.builtin.data import ui_bridge
 from bandscope.builtin.data.settings_page import (
@@ -29,7 +30,6 @@ from bandscope.builtin.data.widgets import (
     AxisAssignmentButton,
     DrawingRatioButton,
     OpenDataButton,
-    SourceSwitcherWidget,
 )
 from bandscope.contracts.services import CORE_DATA, CORE_SHELL, CORE_WORKSPACE
 from bandscope.core import drawing_ratio as ratio_model
@@ -102,12 +102,6 @@ class DataUiFixture(unittest.TestCase):
         self.assertTrue(buttons)
         return buttons[0]
 
-    def switcher(self):
-        cell = self.host().anchor_cell("anchor:tb.source_switcher")
-        self.assertIsNotNone(cell)
-        widgets = cell.findChildren(SourceSwitcherWidget)
-        self.assertTrue(widgets)
-        return widgets[0]
 
     def action_button(self, item_id, cls):
         widgets = self.host().widgets_for_item(item_id)
@@ -119,12 +113,23 @@ class DataUiFixture(unittest.TestCase):
     def write_fixture(self, name="synthetic_4d.npz", shape=(4, 3, 5, 4)):
         return write_synthetic_4d(self.tmp_root / name, shape=shape)
 
+    def wait_for_open(self, button, timeout: float = 10.0) -> None:
+        """等待异步「打开数据」完成（读盘在工作线程，登记/建页在界面线程）。"""
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            process_events(self.app)
+            if not button.is_loading:
+                break
+            time.sleep(0.005)
+        process_events(self.app)
+        self.assertFalse(button.is_loading, "打开数据在超时前未完成")
+
     def open_fixture_via_button(self, name="synthetic_4d.npz", shape=(4, 3, 5, 4)):
         fixture = self.write_fixture(name, shape=shape)
         button = self.open_button()
         button.file_picker = lambda _parent: str(fixture["path"])
         button.click()
-        process_events(self.app)
+        self.wait_for_open(button)
         self.assertIsNotNone(button.last_outcome)
         self.assertTrue(button.last_outcome.receipt.ok, button.last_outcome.receipt)
         return fixture, button.last_outcome
@@ -137,15 +142,9 @@ class DataUiFixture(unittest.TestCase):
             )
         )
         slots = payload["contributes"]["ui_slots"]
-        self.assertEqual(
-            set(slots),
-            {
-                "anchor:tb.open_data",
-                "anchor:tb.source_switcher",
-                "builtin.data:axis_assignment",
-                "builtin.data:drawing_ratio",
-            },
-        )
+        # G2-009：数据源切换器只由 builtin.workspace 贡献，数据插件不再声明顶栏切换器。
+        self.assertEqual(set(slots), {"anchor:tb.open_data"})
+        self.assertNotIn("anchor:tb.source_switcher", slots)
         self.assertEqual(
             payload["contributes"]["settings_pages"], ["builtin.data:settings"]
         )
@@ -158,25 +157,25 @@ class DataUiFixture(unittest.TestCase):
         self.boot()
         host = self.host()
         ordered = [entry[0] for entry in host.ordered_items()]
-        for item_id in (
-            "anchor:tb.open_data",
-            "anchor:tb.source_switcher",
-            "builtin.data:axis_assignment",
-            "builtin.data:drawing_ratio",
-        ):
-            self.assertIn(item_id, ordered)
+        self.assertIn("anchor:tb.open_data", ordered)
 
         open_button = self.open_button()
-        switcher = self.switcher()
-        axis_button = self.action_button("builtin.data:axis_assignment", AxisAssignmentButton)
-        ratio_button = self.action_button("builtin.data:drawing_ratio", DrawingRatioButton)
         self.assertTrue(open_button.isEnabled())
-        self.assertFalse(switcher.isEnabled())
-        self.assertFalse(axis_button.isEnabled())
-        self.assertFalse(ratio_button.isEnabled())
         # anchor 未被其他插件重复贡献
         self.assertEqual(len(host.widgets_for_item("anchor:tb.open_data")), 1)
-        self.assertEqual(len(host.widgets_for_item("anchor:tb.source_switcher")), 1)
+        # 数据插件只贡献「打开数据」；顶栏只读数据源切换器已移除（G2-009）。
+        self.assertEqual(
+            [item.item_id for item in ui_bridge.build_slot_contributions()],
+            ["anchor:tb.open_data"],
+        )
+        self.assertFalse(hasattr(ui_bridge, "create_source_switcher"))
+        self.assertFalse(
+            [
+                combo
+                for combo in host.findChildren(QComboBox)
+                if combo.objectName() == "data_source_switcher"
+            ]
+        )
         # 控制器可经贡献方上下文解析
         instance = self.runtime.active_instance("builtin.data")
         controller = ui_bridge.controller_for(instance.context)
@@ -190,7 +189,7 @@ class DataUiFixture(unittest.TestCase):
         fixture = self.write_fixture()
         button.file_picker = lambda _parent: str(fixture["path"])
         button.click()
-        process_events(self.app)
+        self.wait_for_open(button)
         outcome = button.last_outcome
         self.assertIsNotNone(outcome)
         self.assertFalse(outcome.cancelled)
@@ -201,22 +200,17 @@ class DataUiFixture(unittest.TestCase):
         self.assertEqual(controller.notices[-1][0], "info")
         self.assertIn("已加载数据源", controller.notices[-1][1])
 
-        # 控件状态随数据源刷新
-        self.assertTrue(self.switcher().isEnabled())
-        self.assertEqual(len(self.switcher().items()), 1)
-        self.assertTrue(
-            self.action_button("builtin.data:axis_assignment", AxisAssignmentButton).isEnabled()
-        )
-        self.assertTrue(
-            self.action_button("builtin.data:drawing_ratio", DrawingRatioButton).isEnabled()
-        )
+        # 控制器状态随数据源刷新
+        self.assertTrue(button.isEnabled())
+        self.assertEqual(controller.active_source_id(), outcome.receipt.source_id)
+        self.assertEqual(len(controller.list_source_items()), 1)
 
         # 不支持的扩展名
         unsupported = self.tmp_root / "notes.txt"
         unsupported.write_text("not data", encoding="utf-8")
         button.file_picker = lambda _parent: str(unsupported)
         button.click()
-        process_events(self.app)
+        self.wait_for_open(button)
         bad = button.last_outcome
         self.assertFalse(bad.cancelled)
         self.assertFalse(bad.receipt.ok)
@@ -231,7 +225,7 @@ class DataUiFixture(unittest.TestCase):
         corrupt.write_bytes(b"this is not a valid npz payload")
         button.file_picker = lambda _parent: str(corrupt)
         button.click()
-        process_events(self.app)
+        self.wait_for_open(button)
         broken = button.last_outcome
         self.assertFalse(broken.receipt.ok)
         self.assertIn(broken.receipt.code, ("input_unavailable", "invalid_params"))
@@ -242,7 +236,7 @@ class DataUiFixture(unittest.TestCase):
         before = len(list(self.workspace.list_sources()))
         button.file_picker = lambda _parent: ""
         button.click()
-        process_events(self.app)
+        self.wait_for_open(button)
         cancelled = button.last_outcome
         self.assertTrue(cancelled.cancelled)
         self.assertIsNone(cancelled.receipt)
@@ -277,24 +271,21 @@ class DataUiFixture(unittest.TestCase):
         self.boot()
         self.open_fixture_via_button("first.npz")
         self.open_fixture_via_button("second.npz")
-        switcher = self.switcher()
-        self.assertEqual(len(switcher.items()), 2)
+        controller = self.open_button()._controller
+        self.assertEqual(len(controller.list_source_items()), 2)
         # 按工作区登记顺序取两条来源 ID
         records = list(self.workspace.list_sources())
         first_source_id = str(records[0].source_id)
         second_source_id = str(records[1].source_id)
         self.assertEqual(str(self.workspace.active_source_id()), second_source_id)
-        self.assertEqual(switcher.source_id(), second_source_id)
+        self.assertEqual(controller.active_source_id(), second_source_id)
 
-        index = switcher.findData(first_source_id)
-        self.assertGreaterEqual(index, 0)
-        switcher.setCurrentIndex(index)
+        switched = controller.switch_source(first_source_id)
+        self.assertTrue(switched.ok, switched)
         process_events(self.app)
         self.assertEqual(str(self.workspace.active_source_id()), first_source_id)
-        self.assertEqual(switcher.source_id(), first_source_id)
-        self.assertIn("已加载的数据源", switcher.toolTip())
+        self.assertEqual(controller.active_source_id(), first_source_id)
 
-        controller = self.open_button()._controller
         rejected = controller.switch_source("missing-source")
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.code, "source_not_found")
@@ -302,19 +293,46 @@ class DataUiFixture(unittest.TestCase):
         self.assertIn("无法切换数据源", controller.notices[-1][1])
 
     # ------------------------------------------------------------------ 轴分配
-    def test_axis_assignment_dialog_has_no_calibration_buttons(self):
+    def test_axis_assignment_dialog_has_calibration_buttons(self):
         self.boot()
         self.open_fixture_via_button()
         controller = self.open_button()._controller
+        source_id = str(self.workspace.active_source_id())
+        sources_before = list(self.workspace.list_sources())
+        pages_before = [page.page_id for page in self.workspace.list_pages()]
+        coords_before = [axis.values.copy() for axis in self.data.list_axes(source_id)]
         dialog = controller.build_axis_dialog()
         self.assertIsNotNone(dialog)
         try:
-            texts = [button.text() for button in dialog.findChildren(QPushButton)]
-            self.assertFalse(any("定标" in text for text in texts), texts)
-            self.assertFalse(hasattr(dialog, "calibration_button"))
-            self.assertFalse(hasattr(dialog, "energy_calibration_button"))
-            self.assertFalse(hasattr(dialog, "calibration_requested"))
-            self.assertFalse(hasattr(dialog, "energy_calibration_requested"))
+            buttons = list(dialog.findChildren(QPushButton))
+            texts = [button.text() for button in buttons]
+            self.assertIn("Kx / Ky 定标", texts)
+            self.assertIn("能量定标", texts)
+            self.assertLess(texts.index("恢复自动分配"), texts.index("Kx / Ky 定标"))
+            self.assertLess(texts.index("Kx / Ky 定标"), texts.index("能量定标"))
+            self.assertLess(texts.index("能量定标"), texts.index("绘制比例…"))
+            self.assertEqual(dialog.calibration_button.accessibleName(), "Kx / Ky 两点距离定标")
+            self.assertEqual(dialog.energy_calibration_button.accessibleName(), "能量两点间距定标")
+            self.assertIn("XY", dialog.calibration_button.toolTip())
+            self.assertIn("XZ", dialog.energy_calibration_button.toolTip())
+            self.assertTrue(hasattr(dialog, "calibration_requested"))
+            self.assertTrue(hasattr(dialog, "energy_calibration_requested"))
+            self.assertEqual(dialog.CALIBRATION_APPLIED, QDialog.Accepted + 1)
+            fired = []
+            dialog.calibration_requested.connect(lambda: fired.append("momentum"))
+            dialog.energy_calibration_requested.connect(lambda: fired.append("energy"))
+            dialog.calibration_button.click()
+            dialog.energy_calibration_button.click()
+            self.assertEqual(fired, ["momentum", "energy"])
+            # 最小数据运行时不加载定标插件：触发给出明确失败提示且不修改工作区。
+            self.assertEqual(controller.notices[-1][0], "error")
+            self.assertIn("定标", controller.notices[-1][1])
+            dialog.reject()
+            self.assertFalse(dialog.result() == QDialog.Accepted)
+            self.assertEqual(list(self.workspace.list_sources()), sources_before)
+            self.assertEqual([page.page_id for page in self.workspace.list_pages()], pages_before)
+            for original, current in zip(coords_before, self.data.list_axes(source_id)):
+                np.testing.assert_array_equal(current.values, original)
             self.assertTrue(dialog.drawing_ratio_button.isEnabled())
         finally:
             dialog.deleteLater()
@@ -342,11 +360,12 @@ class DataUiFixture(unittest.TestCase):
             return int(QDialog.Accepted)
 
         controller.dialog_runner = runner
-        axis_button = self.action_button("builtin.data:axis_assignment", AxisAssignmentButton)
-        axis_button.click()
+        cmd_receipt = self.shell.execute_command("builtin.data.open_axis_dialog")
+        self.assertTrue(cmd_receipt.ok, cmd_receipt)
         process_events(self.app)
         self.assertIn("dialog", captured)
-        self.assertFalse(any("定标" in text for text in captured["texts"]))
+        self.assertIn("Kx / Ky 定标", captured["texts"])
+        self.assertIn("能量定标", captured["texts"])
         updated = self.data.get_assignment(source_id)
         self.assertEqual(updated.scan_kind, "temperature")
         self.assertEqual(updated.scan_name, "温度")
@@ -366,7 +385,7 @@ class DataUiFixture(unittest.TestCase):
             return int(QDialog.Accepted)
 
         controller.dialog_runner = restore_runner
-        axis_button.click()
+        self.shell.execute_command("builtin.data.open_axis_dialog")
         process_events(self.app)
         restored = self.data.get_assignment(source_id)
         automatic = self.data.auto_assignment(source_id)
@@ -469,8 +488,7 @@ class DataUiFixture(unittest.TestCase):
             return int(QDialog.Accepted)
 
         controller.dialog_runner = runner
-        ratio_button = self.action_button("builtin.data:drawing_ratio", DrawingRatioButton)
-        ratio_button.click()
+        controller.open_drawing_ratio_dialog(None, source_id=source_id)
         process_events(self.app)
         self.assertIn("dialog", captured)
         self.assertAlmostEqual(self.data.drawing_ratio(source_id).x, 2.0)
@@ -500,7 +518,7 @@ class DataUiFixture(unittest.TestCase):
             return int(QDialog.Accepted)
 
         controller.dialog_runner = reset_runner
-        ratio_button.click()
+        controller.open_drawing_ratio_dialog(None, source_id=source_id)
         process_events(self.app)
         self.assertTrue(self.data.drawing_ratio(source_id).is_default())
 

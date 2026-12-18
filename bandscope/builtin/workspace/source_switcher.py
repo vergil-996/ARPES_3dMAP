@@ -14,7 +14,8 @@ from __future__ import annotations
 from typing import Iterable, List, Sequence, Tuple
 
 from PyQt5.QtCore import QEvent, Qt, pyqtSignal
-from PyQt5.QtWidgets import QComboBox, QHBoxLayout, QSizePolicy, QWidget
+from typing import Mapping
+from PyQt5.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSizePolicy, QWidget
 from siui.components.combobox_ import SiCapsuleComboBox
 
 from bandscope.ui import theme
@@ -40,6 +41,7 @@ class SourceSwitcher(SiCapsuleComboBox):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.NoInsert)
+        self._syncing = False
         theme.raise_well_on_card(self)
         self.currentIndexChanged.connect(self._emit_source_change)
         editor = self.lineEdit()
@@ -64,6 +66,7 @@ class SourceSwitcher(SiCapsuleComboBox):
         ]
         wanted_data = [(session_id, alias) for session_id, alias in wanted]
         self.blockSignals(True)
+        self._syncing = True
         try:
             if old != wanted_data:
                 self.clear()
@@ -79,6 +82,7 @@ class SourceSwitcher(SiCapsuleComboBox):
                 self.setCurrentIndex(-1)
             self._restore_editor_text()
         finally:
+            self._syncing = False
             self.blockSignals(False)
 
     def session_items(self) -> List[Tuple[str, str]]:
@@ -110,6 +114,8 @@ class SourceSwitcher(SiCapsuleComboBox):
         editor.setText(text)
 
     def _commit_alias(self):
+        if getattr(self, "_syncing", False):
+            return
         index = self.currentIndex()
         if index < 0:
             return
@@ -206,3 +212,127 @@ class SourceSwitcherBar(QWidget):
             self.switcher.setFocusPolicy(Qt.StrongFocus)
         else:
             self.switcher.setFocusPolicy(Qt.NoFocus)
+
+
+#: 单源只读徽标尺寸与文字省略宽度（对齐 1.x single_source_badge）。
+SINGLE_BADGE_WIDTH = 180
+SINGLE_BADGE_HEIGHT = 36
+SINGLE_BADGE_ELIDE_WIDTH = 164
+
+
+class SingleSourceBadge(QLabel):
+    """1 份数据源时的只读别名徽标：180×36，中间省略到 164px，tooltip 为完整别名。"""
+
+    def __init__(self, parent=None):
+        super().__init__("数据源", parent)
+        self.setObjectName("single_source_badge")
+        self.setFixedSize(SINGLE_BADGE_WIDTH, SINGLE_BADGE_HEIGHT)
+        self.setAlignment(Qt.AlignCenter)
+        self.hide()
+        self._alias = ""
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(
+            "color: %(T2)s; background: transparent; border: none; font-size: 11px;"
+            % {"T2": theme.TEXT_2}
+        )
+
+    def alias_text(self) -> str:
+        return self._alias
+
+    def apply_alias(self, alias: str) -> None:
+        self._alias = str(alias or "")
+        self.setText(
+            self.fontMetrics().elidedText(self._alias, Qt.ElideMiddle, SINGLE_BADGE_ELIDE_WIDTH)
+        )
+        self.setToolTip(self._alias)
+
+
+class SourceSwitcherGroup(QWidget):
+    """顶栏 ``anchor:tb.source_switcher`` 的 1.x 形态组合：单源徽标 + 可编辑切换器。
+
+    显隐规则（1.x ``_sync_source_switcher``）：
+
+    - 0 份数据源：整组隐藏，不占布局空间（不出现「（无数据源）」占位）；
+    - 1 份数据源：显示只读别名徽标，切换器隐藏且不占宽；
+    - 2 份及以上：隐藏徽标，显示可编辑 SourceSwitcherBar（220 px / 220 ms 收放）。
+    """
+
+    source_selected = pyqtSignal(str)
+    alias_committed = pyqtSignal(str, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("source_switcher_group")
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setFixedHeight(SINGLE_BADGE_HEIGHT)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.single_source_badge = SingleSourceBadge(self)
+        self.bar = SourceSwitcherBar(self)
+        layout.addWidget(self.single_source_badge, 0, Qt.AlignVCenter)
+        layout.addWidget(self.bar, 0, Qt.AlignVCenter)
+        self.bar.source_selected.connect(self.source_selected)
+        self.bar.alias_committed.connect(self.alias_committed)
+        self._items: List[Tuple[str, str]] = []
+        self._paths: dict = {}
+        self.setVisible(False)
+
+    # 兼容既有的切换器访问方式（tests/builtin/test_workspace_ui.py 经此驱动切换）。
+    @property
+    def switcher(self) -> SourceSwitcher:
+        return self.bar.switcher
+
+    def apply_sources(self, items: Iterable[Tuple[str, str]], active_id=None, *, paths=None):
+        self._items = [(str(session_id), str(alias)) for session_id, alias in (items or ())]
+        if isinstance(paths, Mapping):
+            self._paths = {str(key): value for key, value in paths.items()}
+        else:
+            self._paths = {}
+        count = len(self._items)
+        if count == 0:
+            self.single_source_badge.hide()
+            self.bar.apply_sources([], None)
+            self.bar.switcher.setToolTip("已加载的数据源")
+            self.setVisible(False)
+            return
+        self.setVisible(True)
+        self.bar.apply_sources(self._items, active_id)
+        if count == 1:
+            alias = self._items[0][1]
+            self.single_source_badge.apply_alias(alias)
+            self.single_source_badge.show()
+        else:
+            self.single_source_badge.hide()
+        self._sync_tooltip(active_id)
+
+    def _sync_tooltip(self, active_id) -> None:
+        active = str(active_id or "")
+        if not active and len(self._items) == 1:
+            active = self._items[0][0]
+        alias = ""
+        for session_id, candidate in self._items:
+            if session_id == active:
+                alias = candidate
+                break
+        lines: List[str] = []
+        if alias:
+            lines.append(alias)
+        path = self._paths.get(active) if active else None
+        if path:
+            lines.append(f"入口文件：{path}")
+        lines.append(
+            f"共 {len(self._items)} 份数据，可在下拉框改名（Enter 提交，Esc 撤销）"
+        )
+        self.bar.switcher.setToolTip("\n".join(lines))
+
+    def items(self) -> List[Tuple[str, str]]:
+        return list(self._items)
+
+    def is_expanded(self) -> bool:
+        return self.bar.is_expanded()
+
+    def apply_theme(self) -> None:
+        self.single_source_badge.apply_theme()

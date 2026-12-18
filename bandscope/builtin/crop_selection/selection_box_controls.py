@@ -290,6 +290,106 @@ class SelectionBoxController(QObject):
         self.set_selection(selection, notify=changed)
         return True
 
+    # ------------------------------------------------------------------ 几何换算（定标 / 改轴）
+    def geometry_snapshot(self, page_ids):
+        """记录指定页面的盒框条目、名称与活动编号，供回滚恢复。"""
+        snapshot = {}
+        for page_id in page_ids or ():
+            entries = [
+                (int(entry.selection_id), str(entry.name), entry.selection)
+                for entry in self.page_selections.entries_for_page(page_id)
+            ]
+            snapshot[page_id] = {
+                "entries": entries,
+                "active_id": self.page_selections.active_id(page_id),
+            }
+        return snapshot
+
+    def _refresh_after_geometry_change(self, changed_pages):
+        if self.page_id is not None and self.page_id in changed_pages:
+            active_id = self.page_selections.active_id(self.page_id)
+            entry = self.page_selections.entry(self.page_id, active_id)
+            self.selection = entry.selection if entry is not None else None
+            self._sync_popup()
+            self.selection_changed.emit()
+            self.entries_changed.emit()
+
+    def restore_page_selections(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return
+        changed_pages = []
+        for page_id, state in snapshot.items():
+            if not isinstance(state, dict):
+                continue
+            entries = list(state.get("entries") or ())
+            changed = False
+            id_map = {}
+            desired = {int(selection_id) for selection_id, _name, _selection in entries}
+            for entry in list(self.page_selections.entries_for_page(page_id)):
+                sid = int(entry.selection_id)
+                if sid not in desired:
+                    if self.page_selections.remove(page_id, sid):
+                        changed = True
+            for selection_id, name, selection in entries:
+                sid = int(selection_id)
+                existing = self.page_selections.entry(page_id, sid)
+                if existing is not None:
+                    if existing.selection != selection:
+                        self.page_selections.replace_selection(page_id, sid, selection)
+                        changed = True
+                    if existing.name != str(name):
+                        self.page_selections.rename(page_id, sid, str(name))
+                        changed = True
+                else:
+                    new_id = self.page_selections.add(page_id, selection, name=str(name))
+                    if new_id is not None:
+                        id_map[sid] = int(new_id)
+                        changed = True
+            target_active = state.get("active_id")
+            if target_active is not None:
+                target_active = id_map.get(int(target_active), int(target_active))
+            current_active = self.page_selections.active_id(page_id)
+            if current_active != target_active:
+                if target_active is None or self.page_selections.entry(page_id, target_active) is not None:
+                    self.page_selections.set_active(page_id, target_active)
+                    changed = True
+            if changed:
+                changed_pages.append(page_id)
+        self._refresh_after_geometry_change(changed_pages)
+
+    def remap_page_selections(self, page_ids, mapper, *, clear=False):
+        pages = list(page_ids or ())
+        snapshot = self.geometry_snapshot(pages)
+        remapped = 0
+        cleared = 0
+        changed_pages = []
+        try:
+            for page_id in pages:
+                entries = self.entries_for_page(page_id)
+                if clear:
+                    if entries or self.page_selections.active_id(page_id) is not None:
+                        removed = len(entries)
+                        self.page_selections.clear_page(page_id)
+                        cleared += removed
+                        changed_pages.append(page_id)
+                    continue
+                for entry in entries:
+                    if entry.selection is None:
+                        continue
+                    updated = mapper(entry.selection)
+                    if updated != entry.selection:
+                        self.page_selections.replace_selection(
+                            page_id, entry.selection_id, updated
+                        )
+                        remapped += 1
+                        if page_id not in changed_pages:
+                            changed_pages.append(page_id)
+        except Exception:
+            self.restore_page_selections(snapshot)
+            raise
+        self._refresh_after_geometry_change(changed_pages)
+        return {"snapshot": snapshot, "remapped": remapped, "cleared": cleared}
+
     # ------------------------------------------------------------------ 清理
     def deactivate(self):
         """工具关闭 / 视图失焦：收起浮窗并停用，各页盒框留着。"""

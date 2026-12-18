@@ -1141,6 +1141,10 @@ class ViewGrid(QWidget):
         if not self._pending_fallback_enabled:
             self._pending_timer.stop()
 
+    def is_pending(self) -> bool:
+        """当前是否处于「新页面尚未渲染完成、实时画布暂收」状态。"""
+        return bool(self._pending)
+
     def end_pending(self):
         """宿主确认新页面已经渲染完成：把实时画布放回活动格。"""
         if not self._pending:
@@ -1344,8 +1348,12 @@ class ViewGrid(QWidget):
             and any(existing is watched for existing in self._filter_targets)
         ):
             try:
-                position = watched.mapTo(self, event.pos())
-            except (AttributeError, TypeError):
+                if self.isAncestorOf(watched):
+                    position = watched.mapTo(self, event.pos())
+                else:
+                    # mapTo(非祖先) 在本机 Qt 上直接访问违例：改用全局坐标往返。
+                    position = self.mapFromGlobal(watched.mapToGlobal(event.pos()))
+            except (AttributeError, TypeError, RuntimeError):
                 position = QPoint(0, 0)
             if event_type == QEvent.DragEnter:
                 self._handle_drag_enter(event, position)

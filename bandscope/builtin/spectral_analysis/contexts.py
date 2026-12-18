@@ -294,12 +294,25 @@ def _frame_3d_context(
 
 
 def _selection_boxes(selections: Any) -> list:
+    return [box for box, _active in _selection_entries(selections)]
+
+
+def _selection_entries(selections: Any) -> list:
+    """返回 (CropSelection, active) 列表；映射条目带 active 标志时按其值，否则视为激活。"""
     if not selections:
         return []
-    try:
-        return [item.selection for item in normalize_selection_inputs(selections)]
-    except Exception:
-        return []
+    entries = []
+    for item in selections:
+        active = True
+        if isinstance(item, Mapping) and "active" in item:
+            active = bool(item.get("active"))
+        try:
+            parsed = normalize_selection_inputs([item])
+        except Exception:
+            continue
+        for selection in parsed:
+            entries.append((selection.selection, active))
+    return entries
 
 
 def _matching_boxes(context: Mapping[str, Any], boxes: list) -> list:
@@ -325,6 +338,7 @@ def _frame_intensity(
     boxes: list,
     *,
     has_erasure: bool,
+    allow_full_fallback: bool = True,
 ) -> float:
     matched = _matching_boxes(context, boxes)
     if matched:
@@ -332,9 +346,13 @@ def _frame_intensity(
             dict(context), matched, rotation_angle=context.get("rotation_angle")
         )
         if mask is None or not bool(np.any(mask)):
+            if not allow_full_fallback:
+                raise ValueError("请在当前二维切片页建立并激活有效框选范围。")
             return float("nan")
         data = np.asarray(context["data"])[mask]
     else:
+        if not allow_full_fallback:
+            raise ValueError("请在当前二维切片页建立并激活有效框选范围。")
         data = np.asarray(context["data"])
     if has_erasure:
         return float(np.nansum(data, dtype=np.float64))
@@ -356,6 +374,10 @@ def compute_slice_dos_curve(
     if array.ndim != 4:
         raise ValueError("当前数据不包含扫描轴，无法计算切片内强度积分。")
     frame_count = int(array.shape[3])
+    if frame_count <= 1:
+        raise ValueError(
+            f"切片内强度积分至少需要两个扫描帧，当前数据只有 {frame_count} 帧。"
+        )
     scan = getattr(source_snapshot, "scan", None)
     if scan is not None and getattr(scan, "values", None) is not None:
         scan_values = np.asarray(scan.values, dtype=np.float64).reshape(-1)
@@ -369,7 +391,8 @@ def compute_slice_dos_curve(
     e_flip = bool(params.get("e_flipped", False))
     regions = list(params.get("crop_regions") or [])
     has_erasure = _has_erasure(regions)
-    boxes = _selection_boxes(selections)
+    selection_entries = _selection_entries(selections)
+    boxes = [box for box, _active in selection_entries]
     view = display_context.get("view")
     intensities = []
 
@@ -417,6 +440,18 @@ def compute_slice_dos_curve(
             if low > up:
                 low, up = up, low
             rect = params.get("crop_rect")
+            expected_axes = (remaining[0], remaining[1])
+            active_boxes = [
+                box
+                for box, active in selection_entries
+                if active
+                and str(box.view) == "2d"
+                and tuple(box.axes) == expected_axes
+            ]
+            if not active_boxes:
+                raise ValueError(
+                    "请在当前二维切片页建立并激活有效框选范围（选区轴需与当前绘图轴一致）。"
+                )
             rect_tuple = None
             if isinstance(rect, Mapping):
                 try:
@@ -447,39 +482,44 @@ def compute_slice_dos_curve(
                     y_low = max(0, min(base_map.shape[1] - 1, y_low))
                     y_up = max(y_low, min(base_map.shape[1] - 1, y_up))
                     base_map = base_map[x_low : x_up + 1, y_low : y_up + 1]
+                else:
+                    x_low = 0
+                    x_up = int(base_map.shape[0]) - 1
+                    y_low = 0
+                    y_up = int(base_map.shape[1]) - 1
+                full_shape = tuple(int(coords[r].size) for r in SPATIAL_KEYS)
+                context_2d = {
+                    "view": "2d",
+                    "data": np.asarray(base_map, dtype=np.float32),
+                    "coords": {r: coords[r].copy() for r in SPATIAL_KEYS},
+                    "full_shape": full_shape,
+                    "data_bounds": (
+                        0, full_shape[0] - 1, 0, full_shape[1] - 1,
+                        0, full_shape[2] - 1,
+                    ),
+                    "plot_axes": {
+                        "x_key": remaining[0],
+                        "y_key": remaining[1],
+                        "x_label": DEFAULT_LABELS.get(remaining[0], remaining[0]),
+                        "y_label": DEFAULT_LABELS.get(remaining[1], remaining[1]),
+                    },
+                    "plot_logical_bounds": {
+                        "x_low": int(x_low),
+                        "x_up": int(x_up),
+                        "y_low": int(y_low),
+                        "y_up": int(y_up),
+                    },
+                    "slice_info": {
+                        "axis": int(axis_index),
+                        "index": int(params.get("mid", (low_c + up_c) // 2)),
+                        "mode": "integral",
+                        "range": (int(low_c), int(up_c)),
+                    },
+                    "rotation_angle": rotation,
+                    "e_flip": e_flip,
+                    "crop_empty": not bool(np.any(np.isfinite(base_map))),
+                }
                 if regions:
-                    full_shape = tuple(int(coords[r].size) for r in SPATIAL_KEYS)
-                    context_2d = {
-                        "view": "2d",
-                        "data": np.asarray(base_map, dtype=np.float32),
-                        "coords": {r: coords[r].copy() for r in SPATIAL_KEYS},
-                        "full_shape": full_shape,
-                        "data_bounds": (
-                            0, full_shape[0] - 1, 0, full_shape[1] - 1,
-                            0, full_shape[2] - 1,
-                        ),
-                        "plot_axes": {
-                            "x_key": remaining[0],
-                            "y_key": remaining[1],
-                            "x_label": DEFAULT_LABELS.get(remaining[0], remaining[0]),
-                            "y_label": DEFAULT_LABELS.get(remaining[1], remaining[1]),
-                        },
-                        "plot_logical_bounds": {
-                            "x_low": 0,
-                            "x_up": int(base_map.shape[0]) - 1,
-                            "y_low": 0,
-                            "y_up": int(base_map.shape[1]) - 1,
-                        },
-                        "slice_info": {
-                            "axis": int(axis_index),
-                            "index": int(params.get("mid", (low_c + up_c) // 2)),
-                            "mode": "integral",
-                            "range": (int(low_c), int(up_c)),
-                        },
-                        "rotation_angle": rotation,
-                        "e_flip": e_flip,
-                        "crop_empty": not bool(np.any(np.isfinite(base_map))),
-                    }
                     context_2d = replay_crop_regions(
                         context_2d, regions, rotation_angle=rotation
                     )
@@ -488,9 +528,14 @@ def compute_slice_dos_curve(
                         continue
                     base_map = np.asarray(context_2d["data"])
                 intensity_context = dict(context_2d)
-                intensity_context["data"] = base_map
+                intensity_context["data"] = np.asarray(base_map, dtype=np.float32)
                 intensities.append(
-                    _frame_intensity(intensity_context, boxes, has_erasure=has_erasure)
+                    _frame_intensity(
+                        intensity_context,
+                        active_boxes,
+                        has_erasure=has_erasure,
+                        allow_full_fallback=False,
+                    )
                 )
             return scan_values, np.asarray(intensities, dtype=np.float64), xlabel, "Intensity (a.u.)"
     raise ValueError("当前页面不支持切片内强度积分。")
@@ -501,18 +546,79 @@ def compute_slice_dos_curve(
 # ---------------------------------------------------------------------------
 
 
+def normalize_derivative_axis(value: Any, default: str = "E") -> str:
+    """把二阶导方向规整为 X/Y/E（接受 0/1/2、小写或带方向前缀的文字）。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError("二阶导方向必须是 X、Y 或 E。")
+    if isinstance(value, (int, np.integer)):
+        index = int(value)
+        if index in (0, 1, 2):
+            return SPATIAL_KEYS[index]
+        raise ValueError("二阶导方向必须是 X、Y 或 E。")
+    text = str(value).strip().upper()
+    if text in ("0", "1", "2"):
+        return SPATIAL_KEYS[int(text)]
+    if text[:1] in ("X", "Y", "E") and (len(text) == 1 or not text[1:2].isalpha()):
+        return text[:1]
+    raise ValueError("二阶导方向必须是 X、Y 或 E。")
+
+
 def compute_second_derivative_map(
     context: Mapping[str, Any],
     *,
     threshold: float = 0.0,
+    derivative_axis: Any = "E",
 ) -> Dict[str, Any]:
-    if context.get("view") != "2d":
-        raise ValueError("二阶导结果页当前仅支持二维（动量-能量）图来源。")
+    view = str(context.get("view") or "")
+    coords = context["coords"]
+    data = np.asarray(context.get("data"), dtype=np.float64)
+    if view == "3d":
+        axis_key = normalize_derivative_axis(derivative_axis, "E")
+        axis_index = AXIS_INDEX_BY_KEY[axis_key]
+        bounds = context.get("data_bounds") or ()
+        if len(bounds) != 6:
+            bounds = (
+                0, data.shape[0] - 1,
+                0, data.shape[1] - 1,
+                0, data.shape[2] - 1,
+            )
+        coords_out: Dict[str, np.ndarray] = {}
+        for index, role in enumerate(SPATIAL_KEYS):
+            values = np.asarray(coords[role], dtype=np.float64).reshape(-1)
+            low = max(0, min(int(bounds[2 * index]), max(int(values.size) - 1, 0)))
+            high = max(low, min(int(bounds[2 * index + 1]), max(int(values.size) - 1, 0)))
+            sliced = values[low : high + 1]
+            if sliced.size != int(data.shape[index]):
+                sliced = (
+                    values
+                    if values.size == int(data.shape[index])
+                    else np.arange(int(data.shape[index]), dtype=np.float64)
+                )
+            coords_out[role] = np.asarray(sliced, dtype=np.float64)
+        derivative = common.compute_axis_second_derivative(
+            data,
+            coordinate_axis=coords_out[axis_key],
+            derivative_axis=axis_index,
+            threshold=threshold,
+        )
+        return {
+            "view": "3d",
+            "data": np.asarray(derivative, dtype=np.float64),
+            "plot_axes": {"x_key": "X", "y_key": "Y"},
+            "coords": coords_out,
+            "x_values": coords_out["X"].copy(),
+            "y_values": coords_out["Y"].copy(),
+            "e_values": coords_out["E"].copy(),
+            "derivative_axis": axis_key,
+            "source_context": dict(context),
+        }
+    if view != "2d":
+        raise ValueError("二阶导仅支持三维主页或二维（动量-能量）图来源。")
     plot_axes = dict(context.get("plot_axes") or {})
     x_key = str(plot_axes.get("x_key") or "")
     y_key = str(plot_axes.get("y_key") or "")
-    coords = context["coords"]
-    data = np.asarray(context.get("data"), dtype=np.float64)
     if y_key == "E":
         y_low, y_up = _slice_bounds_for_role(context, "E")
         energy_axis = np.asarray(coords["E"], dtype=np.float64)[y_low : y_up + 1]
@@ -620,8 +726,81 @@ def build_edc_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any
     raise ValueError("EDC 页面缺少冻结的选区曲线快照（base_curve）。")
 
 
+def _frozen_slice_selections(slice_source: Mapping[str, Any]) -> list:
+    raw = slice_source.get("selections")
+    entries = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            if "selection" in item:
+                entries.append(
+                    {"selection": copy.deepcopy(item.get("selection")), "active": True}
+                )
+            else:
+                entries.append({"selection": copy.deepcopy(dict(item)), "active": True})
+    return entries
+
+
+def recompute_slice_dos_frozen(
+    page: Any,
+    params: Mapping[str, Any],
+    slice_source: Mapping[str, Any],
+    data: Any,
+) -> Optional[Dict[str, Any]]:
+    """按页面参数冻结的来源（选区 / 法向范围 / 裁剪链 / 扫描轴）重算 1D 曲线。"""
+    if data is None or not isinstance(slice_source, Mapping):
+        return None
+    source_page_id = slice_source.get("source_page_id") or params.get("source_page_id")
+    if not source_page_id:
+        return None
+    raw_snapshot = data.capture_view_data(page_id=str(source_page_id), scope="source_raw")
+    template = slice_source.get("display_template")
+    template = dict(template) if isinstance(template, Mapping) else {}
+    template.setdefault("view", "3d")
+    frozen_params = slice_source.get("source_params")
+    frozen_params = copy.deepcopy(dict(frozen_params)) if isinstance(frozen_params, Mapping) else {}
+    for key in ("axis_index", "low", "up", "mid", "crop_rect", "rotation_deg", "e_flipped"):
+        if key in slice_source and slice_source.get(key) is not None:
+            frozen_params[key] = copy.deepcopy(slice_source.get(key))
+    normal = slice_source.get("normal_range")
+    if isinstance(normal, Mapping):
+        for key in ("axis_index", "low", "up", "mid"):
+            if normal.get(key) is not None:
+                frozen_params[key] = copy.deepcopy(normal.get(key))
+    if "crop_regions" in slice_source:
+        frozen_params["crop_regions"] = copy.deepcopy(list(slice_source.get("crop_regions") or []))
+    frozen_params.setdefault("rotation_deg", slice_source.get("rotation_deg", 0.0))
+    frozen_params.setdefault("e_flipped", slice_source.get("e_flipped", False))
+    entries = _frozen_slice_selections(slice_source)
+    scan, intensity, xlabel, _ylabel = compute_slice_dos_curve(
+        raw_snapshot, template, frozen_params, selections=entries
+    )
+    context = _curve_context_base(
+        scan,
+        intensity,
+        title=str(getattr(page, "title", "") or "Slice Integrated Intensity"),
+        xlabel=str(params.get("xlabel") or xlabel or "Delay"),
+        ylabel="Intensity (a.u.)",
+        x_axis_key="delay",
+        source_title=str(params.get("source_title") or ""),
+    )
+    metadata_items = params.get("curve_metadata")
+    if isinstance(metadata_items, (list, tuple)):
+        context["curve_metadata"] = copy.deepcopy(list(metadata_items))
+    return context
+
+
 def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    slice_source = params.get("slice_source")
+    if data is not None and isinstance(slice_source, Mapping):
+        try:
+            recomputed = recompute_slice_dos_frozen(page, params, slice_source, data)
+        except Exception:
+            recomputed = None
+        if recomputed is not None:
+            return _replay_1d_context(recomputed, params)
     measured = params.get("measured_scan")
     if isinstance(measured, Mapping) and measured.get("x") is not None and measured.get("y") is not None:
         context = _curve_context_base(
@@ -1164,6 +1343,8 @@ __all__ = [
     "compute_second_derivative_map",
     "compute_slice_dos_curve",
     "context_from_snapshot",
+    "normalize_derivative_axis",
+    "recompute_slice_dos_frozen",
     "coords_from_snapshot",
     "render_map_from_context",
 ]

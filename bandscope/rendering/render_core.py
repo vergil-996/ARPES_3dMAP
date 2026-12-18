@@ -1857,10 +1857,11 @@ class VolumeRenderSession:
         )
 
         saved_camera = None
-        try:
-            saved_camera = self.plotter.camera_position
-        except Exception:
-            pass
+        if self.active:
+            try:
+                saved_camera = self.plotter.camera_position
+            except Exception:
+                pass
 
         token = self._array_token(source)
         normalized_full_shape = tuple(int(size) for size in (full_shape or source.shape))

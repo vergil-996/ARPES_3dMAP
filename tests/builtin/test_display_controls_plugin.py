@@ -53,7 +53,10 @@ EXPECTED_SLOTS = {
     "anchor:card.opacity": "sidebar.right.cards",
     "anchor:bottom.axis_interval": "canvas.bottom_bar",
     "anchor:bottom.timeline": "canvas.bottom_bar",
+    "anchor:tool.reset": "canvas.floating_toolbar",
+    "anchor:tool.flip": "canvas.floating_toolbar",
     "anchor:tool.rotation": "canvas.floating_toolbar",
+    "anchor:tool.focus": "canvas.floating_toolbar",
 }
 
 
@@ -141,11 +144,36 @@ class DisplayControlsActivationTests(unittest.TestCase):
             "anchor:card.opacity": ("3d",),
             "anchor:bottom.axis_interval": ("2d",),
             "anchor:bottom.timeline": ("2d", "3d"),
-            "anchor:tool.rotation": ("2d", "3d"),
         }
         for item in slots:
-            self.assertEqual(item.when.view_kinds, expected_kinds[item.item_id], item.item_id)
+            if item.item_id in expected_kinds:
+                self.assertEqual(item.when.view_kinds, expected_kinds[item.item_id], item.item_id)
+        by_id = {item.item_id: item for item in slots}
+        from bandscope.contracts.ui import WorkspaceContext
 
+        # 旋转按 1.x 条件在所有页面视图显示（含 1D），空视图隐藏。
+        rotation = by_id["anchor:tool.rotation"]
+        for kind in ("3d", "2d", "1d", "custom"):
+            self.assertTrue(rotation.when.matches(WorkspaceContext(view_kind=kind)), kind)
+        self.assertFalse(rotation.when.matches(WorkspaceContext(view_kind="empty")))
+        # 重置/翻转：非空页面视图显示；重置仅 3D 启用。（显示坐标由 builtin.canvas 贡献）
+        for item_id in ("anchor:tool.reset", "anchor:tool.flip"):
+            for kind in ("3d", "2d", "1d", "custom"):
+                self.assertTrue(by_id[item_id].when.matches(WorkspaceContext(view_kind=kind)), (item_id, kind))
+            self.assertFalse(by_id[item_id].when.matches(WorkspaceContext(view_kind="empty")), item_id)
+        self.assertTrue(
+            by_id["anchor:tool.reset"].enabled_when.matches(WorkspaceContext(view_kind="3d"))
+        )
+        self.assertFalse(
+            by_id["anchor:tool.reset"].enabled_when.matches(WorkspaceContext(view_kind="2d"))
+        )
+        # 专注画布仅多视图显示（>=2）。
+        focus = by_id["anchor:tool.focus"]
+        self.assertFalse(focus.when.matches(WorkspaceContext(view_kind="3d", view_count=1)))
+        self.assertTrue(focus.when.matches(WorkspaceContext(view_kind="3d", view_count=2)))
+        self.assertFalse(focus.when.matches(WorkspaceContext(view_kind="empty", view_count=2)))
+
+        self.assertNotIn("builtin.display_controls:preset_3d", by_id)
         state = kernel.service(STATE_SERVICE_ID)
         self.assertIsNotNone(state)
         self.assertTrue(state.health_check())
@@ -383,6 +411,68 @@ class HomePageProviderTests(unittest.TestCase):
         self.assertTrue(fields["active"])
         self.assertEqual(tuple(fields["color"].shape), (3, 2, 3))
         self.assertEqual(tuple(fields["alpha"].shape), (3, 2, 3))
+
+    def test_home_export_payload_mat_npz_with_crop_and_all_frames(self):
+        import io
+
+        from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot, ScanAxisSpec
+
+        nx, ny, ne, nt = 4, 3, 5, 2
+        array = np.arange(nx * ny * ne * nt, dtype=np.float32).reshape(nx, ny, ne, nt) + 1.0
+        axes = (
+            AxisSpec("X", "kx", "1/A", np.linspace(-2.0, 2.0, nx), True, True),
+            AxisSpec("Y", "ky", "1/A", np.linspace(-1.0, 1.0, ny), True, True),
+            AxisSpec("E", "E", "eV", np.arange(ne, dtype=np.float64), True, True),
+        )
+        scan = ScanAxisSpec("time", "Delay", "fs", np.asarray([0.0, 10.0]), True, nt)
+        snapshot = DataSnapshot(
+            scope=DataScope.SOURCE_RAW,
+            kind=DataKind.VOLUME_4D,
+            source_id="src",
+            array=array,
+            axes=axes,
+            data_generation=1,
+            scan=scan,
+            metadata={"has_scan_axis": True, "scan_type": "time"},
+        )
+
+        class FakeData:
+            def capture_view_data(
+                self, view_id=None, page_id=None, *, scope="displayed_current",
+                include_source_transforms=True,
+            ):
+                return snapshot
+
+        page = SimpleNamespace(
+            page_id="page-home-export", title="主页", page_kind="builtin:home",
+            provenance={"params": {"crop_bounds": [1, 2, 1, 2, 2, 3]}},
+        )
+        self.assertEqual(tuple(self.provider.export_formats), ("npz", "mat"))
+        info = self.provider.export_dialog_info(page)
+        self.assertEqual(info["title"], "Save current slice cube")
+        self.assertEqual(info["default_name"], "slice_cube.mat")
+        self.assertFalse(info["allow_tabular"])
+        payload = self.provider.export_payload(page, "npz", FakeData())
+        self.assertEqual(payload.suggested_filename, "slice_cube.npz")
+        with np.load(io.BytesIO(payload.data), allow_pickle=False) as archive:
+            self.assertEqual(
+                set(archive.files),
+                {"sample", "kx", "ky", "E", "time", "data_scope_id", "data_scope_label", "crop_bounds"},
+            )
+            np.testing.assert_array_equal(archive["sample"], array[1:3, 1:3, 2:4, :])
+            self.assertEqual(tuple(archive["sample"].shape), (2, 2, 2, 2))
+            np.testing.assert_allclose(archive["kx"], np.linspace(-2.0, 2.0, nx)[1:3])
+            np.testing.assert_allclose(archive["ky"], np.linspace(-1.0, 1.0, ny)[1:3])
+            np.testing.assert_allclose(archive["E"], np.arange(ne, dtype=np.float64)[2:4])
+            np.testing.assert_allclose(archive["time"], [0.0, 10.0])
+            self.assertEqual(archive["crop_bounds"].tolist(), [1, 2, 1, 2, 2, 3])
+        mat = self.provider.export_payload(page, "mat", FakeData())
+        self.assertEqual(mat.suggested_filename, "slice_cube.mat")
+        from scipy.io import loadmat
+
+        loaded = loadmat(io.BytesIO(mat.data))
+        np.testing.assert_array_equal(loaded["sample"], array[1:3, 1:3, 2:4, :])
+        self.assertIn("time", loaded)
 
     def test_export_payload_rejects_unsupported_format(self):
         with self.assertRaises(ContractError) as ctx:

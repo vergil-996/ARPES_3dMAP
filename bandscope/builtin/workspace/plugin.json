@@ -28,7 +28,9 @@
     }
   ],
   "contributes": {
-    "ui_slots": [],
+    "ui_slots": [
+      "anchor:tb.source_switcher"
+    ],
     "page_types": [],
     "canvas_tools": [],
     "exporters": [],

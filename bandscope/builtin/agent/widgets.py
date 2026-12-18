@@ -2,7 +2,7 @@
 """Agent 2.0 界面辅助：滚轮锁、宽度辅助、Markdown 流式视图、折叠块与输入框。
 
 等价覆盖旧 `ui/agent_common.py` 的通用控件辅助：
-- 未获焦点的下拉框/数字框忽略滚轮，避免表单滚动时误改值；
+- 下拉框和数字框忽略滚轮，避免表单滚动时误改值；
 - 宽度辅助：按像素宽度省略文本、可随宽度换行的 FlowLayout（标签/胶囊行）；
 - 流式 Markdown 视图：随文本增长自动调整高度，更新时保留选区；
 - 折叠块：单行标题展开/收起推理或工具详情；
@@ -16,33 +16,30 @@ from typing import Any, Callable, List, Optional
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from bandscope.ui import theme
+from bandscope.ui.ui_controls import ChevronComboBox
 
-class WheelLockedComboBox(QtWidgets.QComboBox):
-    """未获焦点时忽略滚轮，避免滚动页面时误改下拉选项。"""
+
+class WheelLockedComboBox(ChevronComboBox):
+    """即使已获焦点，也不允许滚轮改变模型或授权选项。"""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
     def wheelEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
-        if self.hasFocus():
-            super().wheelEvent(event)
-        else:
-            event.ignore()
+        event.ignore()
 
 
 class WheelLockedSpinBox(QtWidgets.QSpinBox):
-    """未获焦点时忽略滚轮，避免滚动页面时误改数值。"""
+    """滚动页面时始终忽略滚轮，避免误改数值。"""
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
     def wheelEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
-        if self.hasFocus():
-            super().wheelEvent(event)
-        else:
-            event.ignore()
+        event.ignore()
 
 
 def fit_text_width(text: Any, width: int, font: Optional[QtGui.QFont] = None,
@@ -148,6 +145,78 @@ class FlowLayout(QtWidgets.QLayout):
         return y + line_height - rect.y() + margins.bottom()
 
 
+def _button(title, callback, kind="secondary"):
+    button = QtWidgets.QPushButton(title)
+    button.setAutoDefault(False)
+    button.setDefault(False)
+    button.setCursor(QtCore.Qt.PointingHandCursor)
+    button.clicked.connect(callback)
+    theme.style_push_button(button, kind)
+    return button
+
+
+def _icon_button(name, tip, callback, kind="quiet"):
+    button = QtWidgets.QPushButton()
+    button.setProperty("compactIconButton", True)
+    button.setAutoDefault(False)
+    button.setDefault(False)
+    button.setCursor(QtCore.Qt.PointingHandCursor)
+    button.setToolTip(tip)
+    button.setAccessibleName(tip)
+    theme.style_push_button(button, kind)
+    theme.set_button_icon(button, name, 16, on_accent=kind == "primary")
+    button.setIconSize(QtCore.QSize(16, 16))
+    button.clicked.connect(callback)
+    return button
+
+
+def _note(text):
+    label = QtWidgets.QLabel(text)
+    label.setWordWrap(True)
+    label.setTextFormat(QtCore.Qt.PlainText)
+    label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+    return label
+
+
+def _mono(text):
+    body = QtWidgets.QPlainTextEdit(text)
+    body.setReadOnly(True)
+    body.setMaximumHeight(180)
+    body.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
+    # Inside the block: declarations appended after it are ignored.
+    body.setStyleSheet(f"QPlainTextEdit {{ font-family: {theme.FONT_MONO}; font-size: 11px;"
+                       " selection-background-color: palette(highlight);"
+                       " selection-color: palette(highlighted-text); }")
+    return body
+
+
+def _bubble(text):
+    label = QtWidgets.QLabel(text)
+    label.setObjectName("agent_message_user")
+    label.setWordWrap(True)
+    label.setTextFormat(QtCore.Qt.PlainText)
+    label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+    label.setCursor(QtCore.Qt.IBeamCursor)
+    label.setStyleSheet(f"background: {theme.BG_4}; color: {theme.TEXT_1};"
+                        f" border-radius: {theme.R_L}px; padding: 8px 12px;")
+    # The layout sizes the label by its own hint, which already includes the real padding.
+    label.setMaximumWidth(440)
+    row = QtWidgets.QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.addStretch(1)
+    row.addWidget(label)
+    holder = QtWidgets.QWidget()
+    holder.setLayout(row)
+    return holder
+
+
+def _line(text):
+    label = _note(text)
+    label.setAlignment(QtCore.Qt.AlignCenter)
+    label.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 12px;")
+    return label
+
+
 def _markdown_to_html(text: str) -> str:
     """小型 Markdown 降级渲染（代码块、粗体、行内代码、列表、标题）。"""
     lines = str(text or "").split("\n")
@@ -212,6 +281,20 @@ class MarkdownView(QtWidgets.QTextBrowser):
         )
         self.viewport().setAutoFillBackground(False)
 
+        self.viewport().setCursor(QtCore.Qt.IBeamCursor)
+        self.highlighted[QtCore.QUrl].connect(self._sync_cursor)
+
+    def _sync_cursor(self, link):
+        self.viewport().setCursor(QtCore.Qt.PointingHandCursor if not link.isEmpty() else QtCore.Qt.IBeamCursor)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.viewport().setCursor(QtCore.Qt.IBeamCursor)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.viewport().setCursor(QtCore.Qt.PointingHandCursor if self.anchorAt(event.pos()) else QtCore.Qt.IBeamCursor)
+
     def source_text(self) -> str:
         return self._source_text
 
@@ -241,7 +324,7 @@ class MarkdownView(QtWidgets.QTextBrowser):
             last = max(0, self.document().characterCount() - 1)
             restored = self.textCursor()
             restored.setPosition(min(anchor, last))
-            restored.setPosition(min(position, last), QtCore.QTextCursor.KeepAnchor)
+            restored.setPosition(min(position, last), QtGui.QTextCursor.KeepAnchor)
             self.setTextCursor(restored)
 
     def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
@@ -269,6 +352,10 @@ class FoldWidget(QtWidgets.QWidget):
         self.toggle.setCursor(QtCore.Qt.PointingHandCursor)
         self.toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self.toggle.setArrowType(QtCore.Qt.DownArrow if opened else QtCore.Qt.RightArrow)
+        self.toggle.setStyleSheet(
+            f"QToolButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+            " font-size: 12px; padding: 2px 4px; text-align: left; }"
+            f"QToolButton:hover {{ color: {theme.TEXT_1}; }}")
         self.body = body
         body.setParent(self)
         body.setVisible(bool(opened))
@@ -344,7 +431,153 @@ class MarkdownLabel(QtWidgets.QLabel):
         return self._markdown_text
 
 
+def format_tokens(value: Any) -> str:
+    """Compact token count for tooltips: 930, 12.4k, 1.20M."""
+    try:
+        count = int(value or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if count < 1000:
+        return str(count)
+    if count < 1000000:
+        return ("%.1f" % (count / 1000.0)).rstrip("0").rstrip(".") + "k"
+    return ("%.2f" % (count / 1000000.0)).rstrip("0").rstrip(".") + "M"
+
+
+class ContextRing(QtWidgets.QWidget):
+    """上下文占用环：弧长是占用比例，中间是百分比。"""
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("agent_context_ring")
+        self.setFixedSize(28, 28)
+        self.setAccessibleName("上下文占用")
+        self.share = 0.0
+        self.label = "0%"
+
+    def set_usage(self, used: Any, window: Any) -> None:
+        try:
+            used_value = float(used or 0)
+            window_value = float(window or 0)
+        except (TypeError, ValueError):
+            used_value, window_value = 0.0, 0.0
+        share = min(1.0, max(0.0, used_value / window_value)) if window_value > 0 else 0.0
+        percent = int(share * 100)
+        label = ("%d%%" % percent) if percent or not used_value else "<1%"
+        if (share, label) != (self.share, self.label):
+            self.share, self.label = share, label
+            self.update()
+
+    def paintEvent(self, _event: Any) -> None:  # noqa: N802 - Qt API
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        inset = 3
+        box = QtCore.QRectF(inset, inset, self.width() - 2 * inset, self.height() - 2 * inset)
+        painter.setPen(QtGui.QPen(QtGui.QColor(theme.BORDER_HEX), 2))
+        painter.drawEllipse(box)
+        if self.share > 0:
+            color = QtGui.QColor(theme.WARNING if self.share >= 0.8 else theme.ACCENT)
+            painter.setPen(QtGui.QPen(color, 2))
+            painter.drawArc(box, 90 * 16, -round(360 * 16 * self.share))
+        font = painter.font()
+        for size in (9, 8, 7):
+            font.setPixelSize(size)
+            if QtGui.QFontMetrics(font).horizontalAdvance(self.label) <= self.width() - 8:
+                break
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor(theme.TEXT_2))
+        painter.drawText(self.rect(), QtCore.Qt.AlignCenter, self.label)
+
+
+_CHIP_TEXT_LIMIT = 150
+
+
+class ChipWidget(QtWidgets.QFrame):
+    """Composer 内的一个已选 Skill/内置模式芯片（长名省略 + tooltip + 关闭按钮）。"""
+
+    def __init__(self, key: Any, full_text: str, on_close: Callable[[], Any], *,
+                 closable: bool = True, close_tip: str = "",
+                 parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self.key = key
+        self.full_name = str(full_text or "")
+        self._on_close = on_close
+        self.setObjectName("agentChip")
+        self.setStyleSheet(
+            f"QFrame#agentChip {{ background: {theme.BG_3}; border: 1px solid {theme.BORDER_HEX};"
+            f" border-radius: {theme.R_L}px; }}")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(8, 2, 4, 2)
+        layout.setSpacing(4)
+        self.label_widget = QtWidgets.QLabel(self)
+        self.label_widget.setTextFormat(QtCore.Qt.PlainText)
+        self.label_widget.setToolTip(self.full_name)
+        self.label_widget.setAccessibleName(self.full_name)
+        self.label_widget.setStyleSheet(f"color: {theme.TEXT_1}; font-size: 12px;")
+        elided = fit_text_width(self.full_name, _CHIP_TEXT_LIMIT, self.label_widget.font())
+        self.label_widget.setText(elided)
+        layout.addWidget(self.label_widget)
+        self.close_button = QtWidgets.QPushButton("×", self)
+        self.close_button.setObjectName("chipClose")
+        self.close_button.setFixedSize(18, 18)
+        self.close_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.close_button.setAutoDefault(False)
+        self.close_button.setDefault(False)
+        self.close_button.setAccessibleName("关闭 " + self.full_name)
+        self.close_button.setToolTip(close_tip or ("移除 " + self.full_name))
+        self.close_button.setEnabled(bool(closable))
+        self.close_button.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+            " font-size: 13px; padding: 0; min-width: 18px; }"
+            f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
+            f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}")
+        self.close_button.clicked.connect(self._clicked)
+        layout.addWidget(self.close_button)
+
+    def _clicked(self, _checked: bool = False) -> None:
+        if self.close_button.isEnabled() and callable(self._on_close):
+            self._on_close()
+
+    @property
+    def text(self) -> str:
+        return self.label_widget.text()
+
+
+class ChipRow(QtWidgets.QWidget):
+    """流式换行的芯片行；无芯片时整行隐藏且不占布局空间。"""
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("agent_chips_row")
+        self.flow = FlowLayout(self, margin=0, h_spacing=6, v_spacing=4)
+        self.setLayout(self.flow)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.hide()
+
+    def clear(self) -> None:
+        while self.flow.count():
+            item = self.flow.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def add_chip(self, chip: QtWidgets.QWidget) -> None:
+        self.flow.addWidget(chip)
+        self._sync_height()
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def _sync_height(self) -> None:
+        width = self.width() if self.width() > 0 else 320
+        self.setFixedHeight(max(24, self.flow.heightForWidth(width)))
+
+
 __all__ = [
     "WheelLockedComboBox", "WheelLockedSpinBox", "fit_text_width", "text_pixel_width",
-    "FlowLayout", "MarkdownView", "MarkdownLabel", "FoldWidget", "PromptEdit", "_markdown_to_html",
+    "FlowLayout", "MarkdownView", "MarkdownLabel", "FoldWidget", "PromptEdit",
+    "ContextRing", "ChipWidget", "ChipRow", "format_tokens", "_markdown_to_html",
 ]

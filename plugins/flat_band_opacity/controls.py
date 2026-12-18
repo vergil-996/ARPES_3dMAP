@@ -610,6 +610,8 @@ class FlatBandPanel(QWidget):
     def sync_context(self, context):
         """视图/能量轴变化时更新单位与提示；不修改任何参数。"""
         axis = getattr(context, "energy", None)
+        if axis is None and context is not None and hasattr(context, "values") and hasattr(context, "display_unit"):
+            axis = context
         self._axis = axis
         for row in self._rows.values():
             row.sync_axis(axis)

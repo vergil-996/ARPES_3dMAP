@@ -44,7 +44,10 @@
       "anchor:card.opacity",
       "anchor:bottom.axis_interval",
       "anchor:bottom.timeline",
-      "anchor:tool.rotation"
+      "anchor:tool.reset",
+      "anchor:tool.flip",
+      "anchor:tool.rotation",
+      "anchor:tool.focus"
     ],
     "page_types": [
       "builtin:home"

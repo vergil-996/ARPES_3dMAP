@@ -38,12 +38,13 @@
   ],
   "contributes": {
     "ui_slots": [
-      "canvas.floating_toolbar",
+      "canvas.selection_toolbar",
       "canvas.context_menu",
-      "anchor:tool.edc",
-      "anchor:tool.slice_dos",
+      "anchor:sel.edc",
+      "anchor:sel.slice_dos",
       "anchor:ctx.analysis_submenu",
-      "anchor:ctx.curve_ops"
+      "anchor:ctx.curve_ops",
+      "builtin.spectral_analysis:second_derivative_threshold"
     ],
     "page_types": [
       "builtin:edc_curve",

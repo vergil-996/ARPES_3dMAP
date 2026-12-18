@@ -96,6 +96,7 @@ class _WaterfallViewController:
         self._canvas = None
         self._title_label = None
         self._offset_button = None
+        self._last_result = None
         self._build_widget(parent_widget)
         self.render()
 
@@ -156,41 +157,83 @@ class _WaterfallViewController:
             return
         axes = self._axes
         axes.clear()
+        params = page_params(self._page)
+        stale_error = ""
         try:
-            result = params_to_result(page_params(self._page))
+            result = params_to_result(params)
+            self._last_result = result
         except Exception:
-            if self._canvas is not None:
-                self._canvas.draw_idle()
-            return
+            # 参数无效时保留上次成功结果，并在标题上明确标注（G6-080）。
+            result = self._last_result
+            if result is None:
+                if self._canvas is not None:
+                    self._canvas.draw_idle()
+                return
+            stale_error = "当前参数无法计算，显示上次成功结果"
         try:
             from bandscope.ui import theme
 
             axes.set_facecolor(theme.CANVAS_BG)
             text_color = theme.TEXT_1
             grid_color = theme.BORDER_HEX
+            accent_color = getattr(theme, "ACCENT", theme.TEXT_1)
         except Exception:
             axes.set_facecolor("#1b1d21")
             text_color = "#e6e6e6"
             grid_color = "#3a3d42"
-        palette = ("#4FC3F7", "#FFB74D", "#81C784", "#BA68C8", "#F06292", "#FFD54F")
+            accent_color = "#e7e9ec"
         energy = np.asarray(result.energy, dtype=np.float64).reshape(-1)
         curves = np.asarray(result.curves, dtype=np.float64)
+        if energy.size > 1 and float(energy[0]) > float(energy[-1]):
+            # 能量轴降序时翻转轴与曲线，按物理升序绘制。
+            energy = np.flip(energy, axis=0)
+            curves = np.flip(curves, axis=1)
+        k_values = np.asarray(result.k, dtype=np.float64).reshape(-1)
         offset_step = float(result.offset_step or OFFSET_STEP)
+        if result.curve_offsets is not None:
+            offsets = np.asarray(result.curve_offsets, dtype=np.float64).reshape(-1)
+        else:
+            offsets = np.arange(curves.shape[0], dtype=np.float64) * offset_step
+        if offsets.size != curves.shape[0]:
+            offsets = np.arange(curves.shape[0], dtype=np.float64) * offset_step
+        x_transform = axes.get_xaxis_transform()
         for index in range(curves.shape[0]):
-            y_values = energy + float(index) * offset_step
-            axes.plot(
-                curves[index, :],
-                y_values,
-                color=palette[index % len(palette)],
-                linewidth=1.4,
-            )
-        axes.set_title(str(result.plot_title or result.title or ""), color=text_color, fontsize=10)
+            curve = curves[index]
+            if not np.any(np.isfinite(curve)):
+                continue
+            offset = float(offsets[index])
+            axes.plot(curve + offset, energy, color=accent_color, linewidth=1.5)
+            if index < k_values.size:
+                axes.text(
+                    offset + 0.5,
+                    1.03,
+                    f"{float(k_values[index]):.2f}",
+                    color=text_color,
+                    fontsize=8,
+                    ha="center",
+                    va="bottom",
+                    transform=x_transform,
+                    clip_on=False,
+                )
+        title = str(result.plot_title or result.title or "")
+        if stale_error:
+            title = f"{title}  ⚠ {stale_error}"
+        axes.set_title(title, color=text_color, fontsize=10, pad=28)
         axes.set_xlabel(str(result.xlabel or ""), color=text_color)
         axes.set_ylabel(str(result.ylabel or ""), color=text_color)
         axes.tick_params(colors=text_color, labelsize=8)
         axes.grid(True, color=grid_color, linewidth=0.5, alpha=0.35)
         for spine in axes.spines.values():
             spine.set_color(grid_color)
+        axes.set_xlim(-0.1, max(1.25, (curves.shape[0] - 1) * offset_step + 1.1))
+        display_e_flip = params.get("display_e_flip")
+        if display_e_flip is None:
+            display_e_flip = params.get("e_flip")
+        if isinstance(display_e_flip, str):
+            display_e_flip = display_e_flip.strip().lower() in ("1", "true", "yes", "on")
+        if bool(display_e_flip):
+            # 瀑布图的 E 在纵轴：只反向显示方向，能量轴与采样保持原始排列。
+            axes.invert_yaxis()
         if self._canvas is not None:
             self._canvas.draw_idle()
 
@@ -230,6 +273,7 @@ class _WaterfallViewController:
         self._canvas = None
         self._title_label = None
         self._offset_button = None
+        self._last_result = None
         widget = self._widget
         self._widget = None
         if widget is not None:

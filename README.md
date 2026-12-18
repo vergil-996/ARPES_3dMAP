@@ -14,6 +14,8 @@ BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工
 
 ### v2.0.0 更新
 
+**从 1.x 升级**　安装包已包含 15 个随附插件，断网时也能使用基础功能。旧接口插件无法在 2.0 中加载。升级后请打开「设置 → 应用管理 → 插件管理」，从官方目录重新安装需要的 2.0 插件。第三方插件请向作者获取兼容版本。
+
 本版完成 BandScope 2.0 微内核与插件化改造：主程序拆为常驻微内核 `bandscope/kernel/`、冻结公共契约 `bandscope/contracts/`（`2.0-rc1`，9 个核心服务、10 个扩展点）与 15 个随附插件 `bandscope/builtin/`（`shell`、`workspace`、`data`、`canvas`、`updates`、`display_controls`、`denoise`、`crop_selection`、`local_enhancement`、`slicing`、`spectral_analysis`、`calibration`、`persistence`、`export`、`agent`，由 `bandscope/builtin/product_manifest.json` 声明）；外部官方插件 `flat_band_opacity`、`integral_demo`、`edc_waterfall`、`voxel_swarm_intro` 全部按 2.0 协议重写。
 
 - **启动与契约**：`start.py` 转发 `bandscope.kernel.bootstrap.main`；`start.py --agent-mcp <目标>` 转发 `bandscope.builtin.agent.mcp_bridge.main`。公共服务、扩展点与错误码契约冻结在 `bandscope/contracts/`，除 `ui.py` 外不导入 Qt / VTK。

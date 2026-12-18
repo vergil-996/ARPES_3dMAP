@@ -2,18 +2,18 @@
 """生成官方插件目录 ``plugins-index.json``（阶段 E）。
 
 目录跟着主程序 Release 一起发布，记录每个插件版本对应的**不可变** Release 资源
-地址、大小与 SHA-256。历史记录用 ``--merge`` 带进来：同一 id/version 一旦发布就
+地址、大小与 SHA-256。用 ``--merge`` 核对上一版签名目录：同一 id/version 一旦发布就
 不能换成不同内容，脚本会直接拒绝。
 
 用法::
 
     # 先打包并签名，再生成目录（目录本身由 sign_plugin.py --purpose catalog 签名）
     python scripts/release/build_plugin_catalog.py \\
-        --tag v1.13.0 --output release/plugins-index.json \\
-        release/BandScope-flat_band_opacity-1.0.1.bsplugin
+        --tag v2.0.0 --output release/plugins-index.json \\
+        release/BandScope-flat_band_opacity-2.0.0.bsplugin
 
-    # 聚合上一版目录，保留仍受支持宿主的历史包
-    python scripts/release/build_plugin_catalog.py --tag v1.13.0 \\
+    # 验签上一版目录并检查版本，只列本次资产
+    python scripts/release/build_plugin_catalog.py --tag v2.0.0 \\
         --merge previous/plugins-index.json --output release/plugins-index.json release/*.bsplugin
 """
 from __future__ import annotations
@@ -34,6 +34,8 @@ from bandscope.builtin.updates.catalog import (  # noqa: E402
     CATALOG_SCHEMA,
     MAX_PLUGIN_PACKAGE_BYTES,
     CatalogError,
+    compare_versions,
+    load_catalog,
     normalize_api_version,
     parse_catalog,
 )
@@ -41,7 +43,6 @@ from bandscope.kernel import compat as kernel_compat  # noqa: E402
 from bandscope.kernel.compat import SUPPORTED_API_VERSIONS  # noqa: E402
 from bandscope.kernel.packaging import inspect_package  # noqa: E402
 from bandscope.kernel.trust import (  # noqa: E402
-    PURPOSE_CATALOG,
     PURPOSE_PLUGIN,
     TRUSTED_PLUGIN_KEYS,
     TrustError,
@@ -86,9 +87,9 @@ def entry_from_package(package: Path, tag: str, *, require_signature: bool) -> d
         manifest = inspect_package(package, app_version=kernel_compat.KERNEL_APP_VERSION)
     except Exception as exc:  # 清单/包结构问题统一转成构建错误
         raise CatalogBuildError(f"{package.name} 无法解析：{exc}") from exc
-    if manifest.plugin_id not in package.name:
+    if package.name != f"BandScope-{manifest.id}-{manifest.version}.bsplugin":
         raise CatalogBuildError(
-            f"产物文件名与清单 id 不一致：{package.name} / {manifest.plugin_id}"
+            f"产物文件名与清单 id 不一致：{package.name} / {manifest.id}"
         )
 
     return {
@@ -113,41 +114,20 @@ def entry_from_package(package: Path, tag: str, *, require_signature: bool) -> d
     }
 
 
-def load_previous(path) -> list:
-    """读取上一版目录里的插件记录；有签名就先验签再聚合。"""
-    target = Path(path)
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CatalogBuildError(f"无法读取要合并的目录：{exc}") from exc
-    if sidecar_path(target).is_file():
-        try:
-            verify_file(target, purpose=PURPOSE_CATALOG)
-        except TrustError as exc:
-            raise CatalogBuildError(f"要合并的目录验签失败：{exc}") from exc
-    else:
-        print(f"注意：{target.name} 没有签名 sidecar，按未验证来源聚合。", file=sys.stderr)
-    entries = payload.get("plugins")
-    if not isinstance(entries, list):
-        raise CatalogBuildError("要合并的目录里 plugins 不是列表。")
-    return entries
-
-
-def merge_entries(new_entries: list, previous: list) -> list:
-    """把历史记录带进来；同一 id/version 的内容必须一模一样。"""
-    merged = {(item["id"], item["version"]): item for item in new_entries}
-    for item in previous:
-        key = (item.get("id"), item.get("version"))
-        existing = merged.get(key)
-        if existing is None:
-            merged[key] = item
+def check_history(entries, previous):
+    """历史目录只用于验签后的防回退和不可变性检查，旧资源仍留在原 Release。"""
+    current = {item["id"]: item for item in entries}
+    if len(current) != len(entries):
+        raise CatalogBuildError("每个插件只能发布一个版本。")
+    for old in previous:
+        item = current.get(old.plugin_id)
+        if item is None:
             continue
-        if existing.get("package", {}).get("sha256") != item.get("package", {}).get("sha256"):
-            raise CatalogBuildError(
-                f"{key[0]} {key[1]} 已在历史目录里，但内容不同；"
-                "同一 id/version 发布后不能再改内容，请提升插件版本。"
-            )
-    return list(merged.values())
+        delta = compare_versions(item["version"], old.version)
+        if delta < 0:
+            raise CatalogBuildError(f"{old.plugin_id} 不能降级到 {item['version']}。")
+        if delta == 0 and item["package"]["sha256"] != old.package.sha256:
+            raise CatalogBuildError(f"{old.plugin_id} {old.version} 内容不同，请提升插件版本。")
 
 
 def build(
@@ -163,8 +143,12 @@ def build(
         entry_from_package(Path(package), tag, require_signature=True)
         for package in packages
     ]
-    if merge is not None:
-        entries = merge_entries(entries, load_previous(merge))
+    previous = load_catalog(merge) if merge is not None else None
+    check_history(entries, previous.entries if previous else ())
+    last_revision = previous.revision if previous else 0
+    revision = revision or last_revision + 1
+    if revision <= last_revision:
+        raise CatalogBuildError(f"目录修订号必须大于 {last_revision}。")
     entries.sort(key=lambda item: (item["id"], item["version"]))
 
     if not TRUSTED_PLUGIN_KEYS:
@@ -197,9 +181,9 @@ def build(
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="生成官方插件目录")
     parser.add_argument("packages", nargs="+", help="已签名的 .bsplugin 文件")
-    parser.add_argument("--tag", required=True, help="本次 Release 的 tag，例如 v1.13.0")
+    parser.add_argument("--tag", required=True, help="本次 Release 的 tag，例如 v2.0.0")
     parser.add_argument("--output", required=True, help="输出 plugins-index.json 的路径")
-    parser.add_argument("--merge", default=None, help="上一版 plugins-index.json，用于保留历史记录")
+    parser.add_argument("--merge", default=None, help="上一版 plugins-index.json，用于验签、核对版本并递增修订号")
     parser.add_argument("--host-version", default=APP_VERSION, help="目录声明的目标宿主版本")
     parser.add_argument(
         "--revision",
@@ -209,15 +193,6 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
-    revision = int(args.revision)
-    if not revision and args.merge:
-        try:
-            revision = parse_catalog(Path(args.merge).read_bytes()).revision
-        except (OSError, CatalogError):
-            revision = 0
-    if not revision:
-        revision = 1
-
     try:
         output = build(
             args.packages,
@@ -225,9 +200,9 @@ def main(argv=None) -> int:
             output=Path(args.output),
             merge=args.merge,
             host_version=args.host_version,
-            revision=revision,
+            revision=args.revision,
         )
-    except (CatalogBuildError, OSError, ValueError) as exc:
+    except (CatalogError, CatalogBuildError, OSError, ValueError) as exc:
         print(f"目录生成失败：{exc}", file=sys.stderr)
         return 1
     print(f"已生成 {output}（修订号 {revision}，共 {_entry_count(output)} 条记录）")

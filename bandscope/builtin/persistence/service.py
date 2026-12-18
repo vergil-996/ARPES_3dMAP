@@ -10,6 +10,7 @@ dispose() 释放全部占位页型贡献并使所有方法返回 stale_instance�
 from __future__ import annotations
 
 import copy
+import os
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from bandscope.contracts.errors import BandScopeError, ErrorCode
@@ -18,7 +19,15 @@ from bandscope.contracts.persistence import (
     PersistenceReceipt,
     RECIPE_SCHEMA_VERSION,
 )
+from bandscope.core.view_recipe import (
+    RecipeError,
+    digest as recipe_digest,
+    file_digest,
+    plain,
+    sidecar_path,
+)
 from bandscope.contracts.services import (
+    CORE_CANVAS,
     CORE_DATA,
     CORE_SHELL,
     CORE_WORKSPACE,
@@ -37,10 +46,13 @@ from .codec import (
     RecipeLoadError,
     envelope_from_dict,
     envelope_to_dict,
+    has_legacy_inline_paths,
     read_recipe_file,
+    schema8_state_digest,
     stable_digest,
     strip_reserved_params,
     stored_envelope_dict,
+    validate_publication,
     write_recipe_file,
 )
 from .placeholder import MissingPluginPlaceholderProvider
@@ -71,6 +83,10 @@ class PersistenceService:
         self._placeholders: Dict[str, Any] = {}
         self._placeholder_providers: Dict[str, MissingPluginPlaceholderProvider] = {}
         self._last_recipe_path: Optional[str] = None
+        self._digest_cache: Dict[Tuple[str, int, int], str] = {}
+        self._restored_publication: Dict[str, Dict[str, Any]] = {}
+        self._restored_results: Dict[str, Dict[str, Any]] = {}
+        self._restored_view_state: Dict[str, Dict[str, Any]] = {}
 
     # ------------------------------------------------------------------ 基础
     def _log_warning(self, message: str) -> None:
@@ -585,24 +601,411 @@ class PersistenceService:
         )
 
     # ------------------------------------------------------------------ 保存
-    def _build_document(self, workspace: Any) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
-        """构建自洽的 Schema 8 文档。
+    # ------------------------------------------------------------------ 可选服务与身份辅助
+    @staticmethod
+    def _is_denial(value: Any) -> bool:
+        if not isinstance(value, Mapping) or value.get("ok") is not False:
+            return False
+        code = str(value.get("code") or "")
+        if code in ("not_authorized", "stale_instance", "command_failed"):
+            return True
+        return "details" in value and "message" in value and code != "ok"
 
-        ID 映射口径：每页的文档 ``page_id`` 优先沿用页面参数中保存的原始信封
-        ``page_id``（缺失插件页与 load→save 往返因此保持稳定）；仅在没有原始信封
-        或发生 ID 冲突时回退当前运行时 ``page_id``（冲突时追加序号）。所有
-        跨引用字段（``views[].page_id``、``parent_page_id``、``extra.target_page_id``）
-        统一映射到同一份文档 ID 空间，保证内部自洽。来源路径有意保留绝对路径。
-        """
-        pages = tuple(workspace.list_pages() or ())
-        # 文档页面 ID 口径：优先沿用页面参数中保存的原始信封 page_id（缺失插件页
-        # 尤其需要保证再次保存时逐字段不变），仅在冲突或缺失时退回当前运行时
-        # page_id；所有外部引用（views[].page_id / parent_page_id / extra.target_page_id）
-        # 都统一映射到这一份文档 ID 空间。
+    def _call_optional(self, service: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+        if service is None:
+            return None
+        fn = getattr(service, method, None)
+        if not callable(fn):
+            return None
+        try:
+            result = fn(*args, **kwargs)
+        except Exception:
+            return None
+        if self._is_denial(result):
+            return None
+        return result
+
+    def _display_state(self) -> Any:
+        return self._get_service("builtin.display_controls.state")
+
+    def _denoise_pipeline(self) -> Any:
+        return self._get_service("builtin.denoise.pipeline")
+
+    def _canvas_state(self) -> Any:
+        ext = self._get_service("builtin.canvas.state")
+        if ext is not None:
+            return ext
+        return self._get_service(CORE_CANVAS)
+
+    def _file_sha(self, path: str) -> Optional[str]:
+        target = os.path.abspath(str(path))
+        try:
+            stat = os.stat(target)
+            key = (target, int(stat.st_size), int(getattr(stat, "st_mtime_ns", 0) or 0))
+        except Exception:
+            return None
+        cached = self._digest_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            digest = file_digest(target)
+        except Exception:
+            return None
+        self._digest_cache[key] = digest
+        return digest
+
+    def _source_file_sha(self, source: Any) -> Optional[str]:
+        path = getattr(source, "file_path", None)
+        if not isinstance(path, str) or not path.strip():
+            return None
+        return self._file_sha(path)
+
+    @staticmethod
+    def _drawing_ratio_mapping(raw: Any) -> Optional[Dict[str, float]]:
+        if raw is None:
+            return None
+        if isinstance(raw, Mapping) and raw.get("ok") is False and "x" not in raw:
+            return None
+        as_mapping = getattr(raw, "as_mapping", None)
+        if callable(as_mapping):
+            try:
+                value = as_mapping()
+                if isinstance(value, Mapping):
+                    return {key: float(value.get(key, 1.0)) for key in ("x", "y", "e")}
+            except Exception:
+                pass
+        if isinstance(raw, Mapping) and all(key in raw for key in ("x", "y", "e")):
+            try:
+                return {key: float(raw[key]) for key in ("x", "y", "e")}
+            except Exception:
+                return None
+        if isinstance(raw, (list, tuple)) and len(raw) == 3:
+            try:
+                return {"x": float(raw[0]), "y": float(raw[1]), "e": float(raw[2])}
+            except Exception:
+                return None
+        if all(hasattr(raw, key) for key in ("x", "y", "e")):
+            try:
+                return {key: float(getattr(raw, key)) for key in ("x", "y", "e")}
+            except Exception:
+                return None
+        return None
+
+    def _drawing_spacing(
+        self,
+        data_service: Any,
+        source_id: Optional[str],
+        source_record: Any,
+        ratio: Optional[Mapping[str, Any]],
+    ) -> Optional[Tuple[float, float, float]]:
+        shape = tuple(int(value) for value in (getattr(source_record, "shape", ()) or ()))
+        if len(shape) < 3 or not source_id:
+            return None
+        try:
+            from bandscope.core.drawing_ratio import (
+                DrawingRatio,
+                legacy_full_spacing,
+                world_lengths,
+                world_spacing,
+            )
+            ratio_value = DrawingRatio.from_mapping(ratio) if isinstance(ratio, Mapping) else DrawingRatio()
+            default = self._call_optional(data_service, "default_drawing_ratio", source_id)
+            lengths = getattr(default, "lengths", None) if default is not None else None
+            if isinstance(lengths, (list, tuple)) and len(lengths) >= 3:
+                return tuple(
+                    float(value)
+                    for value in world_spacing(shape[:3], world_lengths(ratio_value, lengths))
+                )
+            return tuple(float(value) for value in legacy_full_spacing(shape[:3]))
+        except Exception:
+            legacy = None
+            try:
+                from bandscope.core.drawing_ratio import legacy_full_spacing
+                legacy = legacy_full_spacing(shape[:3])
+            except Exception:
+                legacy = None
+            return tuple(float(value) for value in legacy) if legacy is not None else None
+
+    # ------------------------------------------------------------------ 单图复现范围（G2-026）
+    def _select_scope_pages(
+        self, workspace: Any, target_page_id: Optional[str] = None, *, strict_target: bool = False
+    ) -> Tuple[List[Any], Any]:
+        pages = list(workspace.list_pages() or ())
+        by_id = {str(getattr(page, "page_id", "") or ""): page for page in pages}
+        target = None
+        if target_page_id is not None:
+            target = by_id.get(str(target_page_id))
+            if target is None and strict_target:
+                raise RecipeLoadError(ErrorCode.PAGE_NOT_FOUND.value, f"页面不存在：{target_page_id}")
+        if target is None and not strict_target:
+            try:
+                target = workspace.active_page()
+            except Exception:
+                target = None
+            if target is None:
+                try:
+                    active_view = workspace.active_view()
+                except Exception:
+                    active_view = None
+                if active_view is not None and getattr(active_view, "page_id", None):
+                    target = by_id.get(str(active_view.page_id))
+            if target is None and pages:
+                target = pages[0]
+        return pages, target
+
+    @staticmethod
+    def _scope_chain(pages: Sequence[Any], target: Any) -> List[str]:
+        if target is None:
+            return []
+        by_id = {str(getattr(page, "page_id", "") or ""): page for page in pages}
+        chain: List[str] = []
+        seen: set = set()
+        current = target
+        while current is not None:
+            pid = str(getattr(current, "page_id", "") or "")
+            if not pid or pid in seen:
+                break
+            seen.add(pid)
+            chain.append(pid)
+            parent = getattr(current, "parent_page_id", None)
+            current = by_id.get(str(parent)) if parent is not None else None
+        source_id = getattr(target, "source_id", None)
+        if source_id is not None:
+            source_pages = [
+                page for page in pages
+                if str(getattr(page, "source_id", "") or "") == str(source_id)
+            ]
+            root = None
+            for page in source_pages:
+                provenance = getattr(page, "provenance", None)
+                if isinstance(provenance, Mapping) and provenance.get("root_page") is True:
+                    root = page
+                    break
+            if root is None:
+                for page in source_pages:
+                    if getattr(page, "parent_page_id", None) is None:
+                        root = page
+                        break
+            if root is None and source_pages:
+                root = source_pages[0]
+            root_id = str(getattr(root, "page_id", "") or "") if root is not None else ""
+            if root_id and root_id not in seen:
+                chain.insert(0, root_id)
+        ordered = [
+            str(getattr(page, "page_id", "") or "")
+            for page in pages
+            if str(getattr(page, "page_id", "") or "") in set(chain)
+        ]
+        # 保证祖先先于后代（_order_pages 也会再次排序）。
+        return ordered
+
+    def _capture_view_state(
+        self,
+        workspace: Any,
+        chain_pages: Sequence[Any],
+        runtime_to_doc: Mapping[str, str],
+        view_by_page: Mapping[str, str],
+        source_records: Mapping[str, Any],
+        target_runtime_id: str,
+        target_doc_id: str,
+        source_doc_ids: Mapping[str, str],
+    ) -> Dict[str, Any]:
+        state_service = self._display_state()
+        canvas_state = self._canvas_state()
+        data_service = self._get_service(CORE_DATA)
+        raw_titles = self._call_optional(canvas_state, "export_axis_title_state")
+        titles_all = raw_titles if isinstance(raw_titles, list) else []
+        page_states: Dict[str, Any] = {}
+        top_titles: List[Dict[str, Any]] = []
+        drawing_ratios: Dict[str, Any] = {}
+        for page in chain_pages:
+            runtime_id = str(getattr(page, "page_id", "") or "")
+            doc_id = runtime_to_doc.get(runtime_id, runtime_id)
+            provenance = getattr(page, "provenance", None)
+            params = provenance.get("params") if isinstance(provenance, Mapping) else {}
+            params = params if isinstance(params, Mapping) else {}
+            view_id = view_by_page.get(runtime_id)
+            style = self._call_optional(state_service, "display_style", runtime_id)
+            if not isinstance(style, Mapping):
+                style = params.get("display_style") if isinstance(params.get("display_style"), Mapping) else None
+            colormap = self._call_optional(state_service, "colormap", runtime_id)
+            if not isinstance(colormap, str) or not colormap.strip():
+                colormap = str(params.get("colormap") or "magma")
+            pose = None
+            if view_id:
+                candidate = self._call_optional(state_service, "camera_pose", view_id)
+                if isinstance(candidate, Mapping) and any(key in candidate for key in ("azimuth", "elevation", "roll", "distance")):
+                    try:
+                        pose = {key: float(candidate[key]) for key in ("azimuth", "elevation", "roll", "distance") if candidate.get(key) is not None}
+                    except Exception:
+                        pose = None
+            if pose is None and isinstance(params.get("camera_pose"), Mapping):
+                try:
+                    pose = {key: float(params["camera_pose"][key]) for key in ("azimuth", "elevation", "roll", "distance") if params["camera_pose"].get(key) is not None}
+                except Exception:
+                    pose = None
+            rotation = None
+            if view_id:
+                controller = self._call_optional(state_service, "rotation", view_id)
+                angle = getattr(controller, "angle", None) if controller is not None else None
+                if angle is not None:
+                    try:
+                        rotation = float(angle)
+                    except Exception:
+                        rotation = None
+            if rotation is None and params.get("rotation_deg") is not None:
+                try:
+                    rotation = float(params.get("rotation_deg") or 0.0)
+                except Exception:
+                    rotation = None
+            flip = params.get("e_flipped")
+            if flip is None and view_id:
+                candidate_flip = self._call_optional(state_service, "e_flipped", runtime_id, view_id=view_id)
+                if isinstance(candidate_flip, bool):
+                    flip = candidate_flip
+            source_id = str(getattr(page, "source_id", "") or "") or None
+            source_record = source_records.get(source_id) if source_id else None
+            ratio = None
+            spacing = None
+            if source_id:
+                raw_ratio = self._call_optional(data_service, "drawing_ratio", source_id)
+                ratio = self._drawing_ratio_mapping(raw_ratio)
+                if ratio is None:
+                    ratio = {"x": 1.0, "y": 1.0, "e": 1.0}
+                spacing = self._drawing_spacing(data_service, source_id, source_record, ratio)
+                doc_source_id = source_doc_ids.get(source_id, source_id)
+                drawing_ratios[doc_source_id] = dict(ratio)
+            limits = self._call_optional(canvas_state, "export_view_limits", view_id) if view_id else None
+            view_export = self._call_optional(canvas_state, "export_view_state", view_id) if view_id else None
+            titles: List[Dict[str, Any]] = []
+            for record in titles_all:
+                if not isinstance(record, Mapping) or str(record.get("page_id") or "") != runtime_id:
+                    continue
+                item = copy.deepcopy(dict(record))
+                item["page_id"] = doc_id
+                titles.append(plain(item))
+            top_titles.extend(titles)
+            try:
+                style_plain = plain(copy.deepcopy(dict(style))) if isinstance(style, Mapping) else None
+            except Exception:
+                style_plain = None
+            try:
+                limits_plain = plain(copy.deepcopy(dict(limits))) if isinstance(limits, Mapping) else None
+            except Exception:
+                limits_plain = None
+            try:
+                view_export_plain = plain(copy.deepcopy(dict(view_export))) if isinstance(view_export, Mapping) else None
+            except Exception:
+                view_export_plain = None
+            time_interval = params.get("time_interval")
+            axis_interval = params.get("axis_interval")
+            time_range = params.get("time_range")
+            entry = {
+                "page_id": doc_id,
+                "view_id": str(view_id) if view_id else None,
+                "display_style": style_plain,
+                "colormap": str(colormap),
+                "camera_pose": plain(pose) if pose else None,
+                "rotation_deg": rotation,
+                "e_flipped": bool(flip) if flip is not None else False,
+                "z_rotated": bool(params.get("z_rotated", False)),
+                "time_interval": plain(copy.deepcopy(dict(time_interval))) if isinstance(time_interval, Mapping) else None,
+                "axis_interval": plain(copy.deepcopy(dict(axis_interval))) if isinstance(axis_interval, Mapping) else None,
+                "axis_key": params.get("axis_key"),
+                "frame_index": params.get("frame_index"),
+                "time_range": list(time_range) if isinstance(time_range, (list, tuple)) else None,
+                "drawing_ratio": dict(ratio) if ratio else {"x": 1.0, "y": 1.0, "e": 1.0},
+                "drawing_spacing": [float(value) for value in spacing] if spacing else None,
+                "axis_titles": titles,
+                "limits": limits_plain,
+                "view_export": view_export_plain,
+            }
+            page_states[doc_id] = entry
+        target_entry = page_states.get(target_doc_id, {})
+        target_params = {}
+        for page in chain_pages:
+            if str(getattr(page, "page_id", "") or "") == target_runtime_id:
+                provenance = getattr(page, "provenance", None)
+                target_params = provenance.get("params") if isinstance(provenance, Mapping) else {}
+                break
+        target_style = target_entry.get("display_style") if isinstance(target_entry.get("display_style"), Mapping) else {}
+        levels = copy.deepcopy(target_style.get("levels")) if isinstance(target_style, Mapping) else None
+        try:
+            level_values = [float(value) for value in (levels or ())][:3]
+        except (TypeError, ValueError):
+            level_values = []
+        levels_controls = (
+            {"black": level_values[0], "gray": level_values[1], "white": level_values[2]}
+            if len(level_values) == 3
+            else None
+        )
+        target_camera = target_params.get("camera") if isinstance(target_params, Mapping) else None
+        view_state = {
+            "schema_version": 1,
+            "target_page_id": target_doc_id or None,
+            "pages": page_states,
+            "drawing_ratios": drawing_ratios,
+            "axis_titles": top_titles,
+            "drawing_ratio": copy.deepcopy(target_entry.get("drawing_ratio") or {"x": 1.0, "y": 1.0, "e": 1.0}),
+            "drawing_spacing": copy.deepcopy(target_entry.get("drawing_spacing")),
+            "camera_pose": copy.deepcopy(target_entry.get("camera_pose")),
+            "camera": plain(copy.deepcopy(dict(target_camera))) if isinstance(target_camera, Mapping) else None,
+            "display": {"background_style": copy.deepcopy(target_entry.get("display_style"))} if target_entry.get("display_style") else None,
+            "levels": levels,
+            "levels_controls": levels_controls,
+            "cmap": target_entry.get("colormap"),
+            "locked_range": plain(copy.deepcopy(target_params.get("locked_range"))) if isinstance(target_params, Mapping) and target_params.get("locked_range") is not None else None,
+            "limits": copy.deepcopy(target_entry.get("limits")),
+            "render_quality": plain(copy.deepcopy(target_params.get("render_quality"))) if isinstance(target_params, Mapping) and target_params.get("render_quality") is not None else None,
+            "viewport_aspect": target_params.get("viewport_aspect") if isinstance(target_params, Mapping) else None,
+            "rotation_deg": target_entry.get("rotation_deg"),
+            "e_flipped": target_entry.get("e_flipped"),
+            "opacity_multiplier": plain(copy.deepcopy(target_params.get("opacity_multiplier"))) if isinstance(target_params, Mapping) and target_params.get("opacity_multiplier") is not None else None,
+        }
+        return plain(view_state)
+
+    def _capture_environment(self, target_page: Any) -> Dict[str, Any]:
+        pipeline = self._denoise_pipeline()
+        snapshot = self._call_optional(pipeline, "state_snapshot")
+        denoise = plain(copy.deepcopy(dict(snapshot))) if isinstance(snapshot, Mapping) else {"schema_version": 1, "nodes": []}
+        nodes = denoise.get("nodes") if isinstance(denoise, Mapping) and isinstance(denoise.get("nodes"), list) else []
+        rotation_angle = 0.0
+        if target_page is not None:
+            provenance = getattr(target_page, "provenance", None)
+            params = provenance.get("params") if isinstance(provenance, Mapping) else {}
+            if isinstance(params, Mapping) and params.get("rotation_deg") is not None:
+                try:
+                    rotation_angle = float(params.get("rotation_deg") or 0.0)
+                except Exception:
+                    rotation_angle = 0.0
+        return plain({
+            "schema_version": 1,
+            "denoise": denoise,
+            "denoise_controls": {"nodes": copy.deepcopy(nodes)},
+            "denoise_methods": [],
+            "rotation_angle": rotation_angle,
+        })
+
+    # ------------------------------------------------------------------ 保存（G2-026/027/028/029）
+    def _build_document(
+        self,
+        workspace: Any,
+        target_page_id: Optional[str] = None,
+        *,
+        publication: Optional[Mapping[str, Any]] = None,
+        strict_target: bool = False,
+    ) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
+        """构建自洽的单图复现 Schema 8 文档（目标页祖先链 + 身份来源 + 视图状态）。"""
+        pages, target = self._select_scope_pages(workspace, target_page_id, strict_target=strict_target)
+        chain_ids = self._scope_chain(pages, target)
+        chain_set = set(chain_ids)
+        chain_pages = [
+            page for page in pages if str(getattr(page, "page_id", "") or "") in chain_set
+        ]
         runtime_to_doc: Dict[str, str] = {}
         used_doc_ids: set = set()
         page_records: List[Tuple[Any, Any, str]] = []
-        for page in pages:
+        for page in chain_pages:
             kind = str(getattr(page, "page_kind", "") or "")
             provider = self._find_real_provider(kind) or self._find_placeholder_provider(kind)
             if provider is None:
@@ -632,6 +1035,8 @@ class PersistenceService:
             page_records.append((page, provider, doc_id))
         pages_payload: List[Dict[str, Any]] = []
         placeholder_ids: List[str] = []
+        recipes: Dict[str, Any] = {}
+        results: Dict[str, Any] = {}
         for page, provider, doc_id in page_records:
             raw_parent = getattr(page, "parent_page_id", None)
             parent_doc_id: Optional[str] = None
@@ -643,25 +1048,33 @@ class PersistenceService:
                 page_id=doc_id,
                 parent_page_id=parent_doc_id,
             )
-            pages_payload.append(envelope_to_dict(env))
+            page_dict = envelope_to_dict(env)
+            pages_payload.append(page_dict)
             if self._is_placeholder(provider):
                 placeholder_ids.append(env.page_id)
-        sources_payload: List[Dict[str, Any]] = []
-        for source in workspace.list_sources() or ():
-            file_path = getattr(source, "file_path", None)
-            # Schema 8 有意保留绝对路径：载入时经 builtin.data.load_source 恢复数据源；
-            # 仅旧版 ViewRecipeDocument.dumps 在 schema != 8 时剥离 path（设计所需）。
-            sources_payload.append({
-                "source_id": str(source.source_id),
-                "display_name": str(source.display_name),
-                "file_path": file_path,
-                "path": file_path,
-                "shape": [int(value) for value in source.shape],
-                "dims": [str(value) for value in source.dims],
-                "is_active": bool(source.is_active),
-                "data_generation": int(source.data_generation),
+            payload = page_dict.get("payload") if isinstance(page_dict.get("payload"), Mapping) else {}
+            params_digest = stable_digest(payload)
+            runtime_source_id = str(getattr(page, "source_id", "") or "") or None
+            node = {
+                "operation": str(getattr(page, "page_kind", "") or ""),
+                "operation_version": 1,
+                "source_id": runtime_source_id,
+                "inputs": [str(parent_doc_id)] if parent_doc_id else [],
+                "params": copy.deepcopy(dict(payload)),
+                "params_digest": params_digest,
+            }
+            recipe_id = stable_digest(node)
+            node["recipe_id"] = recipe_id
+            recipes[doc_id] = plain(node)
+            results[doc_id] = plain({
+                "recipe_id": recipe_id,
+                "params_digest": params_digest,
+                "result_digest": None,
+                "summary": None,
             })
+        # 视图绑定（跳过空视图槽与未进入复现链的页面）
         views_payload: List[Dict[str, Any]] = []
+        view_by_page: Dict[str, str] = {}
         for view in workspace.list_views() or ():
             state = getattr(view, "view_state", None)
             state_value = getattr(state, "value", state)
@@ -673,6 +1086,7 @@ class PersistenceService:
             doc_page_id = runtime_to_doc.get(str(page_id))
             if not doc_page_id:
                 continue
+            view_by_page[str(page_id)] = str(view.view_id)
             views_payload.append({
                 "view_id": str(view.view_id),
                 "slot_index": int(getattr(view, "slot_index", 0) or 0),
@@ -682,18 +1096,98 @@ class PersistenceService:
                 "is_focused": bool(getattr(view, "is_focused", False)),
                 "is_zoomed": bool(getattr(view, "is_zoomed", False)),
             })
+        # 结果摘要（画布快照，仅冻结元数据，不写入数据数组）
+        canvas = self._get_service(CORE_CANVAS)
+        for page, provider, doc_id in page_records:
+            runtime_id = str(getattr(page, "page_id", "") or "")
+            view_id = view_by_page.get(runtime_id)
+            snapshot = self._call_optional(canvas, "capture_view_snapshot", view_id) if view_id else None
+            if snapshot is not None:
+                try:
+                    array = getattr(snapshot, "array", None)
+                    shape = [int(size) for size in getattr(array, "shape", ())] if array is not None else []
+                    summary = {
+                        "kind": str(getattr(snapshot, "kind", "") or ""),
+                        "shape": shape,
+                        "data_generation": int(getattr(snapshot, "data_generation", 0) or 0),
+                    }
+                    entry = results.get(doc_id)
+                    if isinstance(entry, dict):
+                        entry["summary"] = summary
+                        entry["result_digest"] = stable_digest(summary)
+                except Exception:
+                    pass
+        # 依赖来源：只写链上页面引用的来源；无页面的空工作区保留全部来源以兼容空快照。
+        workspace_sources = list(workspace.list_sources() or ())
+        if not pages:
+            needed_source_ids = {str(getattr(source, "source_id", "") or "") for source in workspace_sources}
+        else:
+            needed_source_ids = {
+                str(getattr(page, "source_id", "") or "")
+                for page in chain_pages
+                if getattr(page, "source_id", None) is not None
+            }
+        source_records_by_runtime: Dict[str, Any] = {}
+        sources_payload: List[Dict[str, Any]] = []
+        source_doc_ids: Dict[str, str] = {}
+        scopes: Dict[str, Any] = {"schema_version": 1, "sources": {}}
+        for source in workspace_sources:
+            runtime_sid = str(getattr(source, "source_id", "") or "")
+            if runtime_sid not in needed_source_ids:
+                continue
+            record = self._source_identity_record(source, include_active=True, doc_source_id=runtime_sid)
+            sources_payload.append(record)
+            source_records_by_runtime[runtime_sid] = source
+            source_doc_ids[runtime_sid] = runtime_sid
+            scopes["sources"][runtime_sid] = {
+                "shape": list(record.get("shape") or []),
+                "dims": list(record.get("dims") or []),
+                "data_generation": int(record.get("data_generation") or 0),
+            }
+        target_runtime_id = str(getattr(target, "page_id", "") or "") if target is not None else ""
+        target_doc_id = runtime_to_doc.get(target_runtime_id, "") if target_runtime_id else ""
+        view_state = plain(self._capture_view_state(
+            workspace,
+            chain_pages,
+            runtime_to_doc,
+            view_by_page,
+            source_records_by_runtime,
+            target_runtime_id,
+            target_doc_id,
+            source_doc_ids,
+        ))
+        environment = self._capture_environment(target)
+        extra: Dict[str, Any] = {}
+        if target_doc_id:
+            extra["target_page_id"] = target_doc_id
+        home_doc_id = ""
+        if target is not None:
+            source_id = getattr(target, "source_id", None)
+            for page, _provider, doc_id in page_records:
+                if source_id is not None and str(getattr(page, "source_id", "") or "") != str(source_id):
+                    continue
+                provenance = getattr(page, "provenance", None)
+                if isinstance(provenance, Mapping) and provenance.get("root_page") is True:
+                    home_doc_id = doc_id
+                    break
+            if not home_doc_id:
+                for page, _provider, doc_id in page_records:
+                    if source_id is not None and str(getattr(page, "source_id", "") or "") != str(source_id):
+                        continue
+                    if getattr(page, "parent_page_id", None) is None:
+                        home_doc_id = doc_id
+                        break
+        if home_doc_id:
+            extra["home_page_id"] = home_doc_id
         app_version = ""
         try:
             from bandscope.app_metadata import APP_VERSION
             app_version = str(APP_VERSION)
         except Exception:
             app_version = ""
-        active = workspace.active_page()
-        active_runtime_id = str(getattr(active, "page_id", "")) if active is not None else ""
-        target_page_id = runtime_to_doc.get(active_runtime_id, "") if active_runtime_id else ""
-        extra: Dict[str, Any] = {}
-        if target_page_id:
-            extra["target_page_id"] = target_page_id
+        publication_payload: Dict[str, Any] = {}
+        if isinstance(publication, Mapping) and publication:
+            publication_payload = plain(copy.deepcopy(dict(publication)))
         document = {
             "format": RECIPE_FORMAT,
             "schema_version": int(RECIPE_SCHEMA_VERSION),
@@ -701,16 +1195,70 @@ class PersistenceService:
             "pages": pages_payload,
             "sources": sources_payload,
             "views": views_payload,
+            "recipes": recipes,
+            "scopes": scopes,
+            "results": results,
+            "environment": environment,
+            "view_state": view_state,
+            "publication": publication_payload,
             "extra": extra,
         }
-        return document, tuple(placeholder_ids)
+        from bandscope.core.view_recipe import validate_recipe_schema8
+        normalized = validate_recipe_schema8(plain(document))
+        normalized["state_digest"] = schema8_state_digest(normalized)
+        return normalized, tuple(placeholder_ids)
 
-    def save_recipe_sidecar(self, image_path: str) -> PersistenceReceipt:
-        """把当前工作区配方写到图片旁的 `.bsview.json` 旁车（recipe_export 承接）。"""
-        from bandscope.core.view_recipe import sidecar_path
-        return self.save_recipe(target_path=sidecar_path(str(image_path)))
+    def _source_identity_record(
+        self, source: Any, *, include_active: bool = False, doc_source_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        file_path = getattr(source, "file_path", None)
+        shape = [int(value) for value in (getattr(source, "shape", ()) or ())]
+        dims = [str(value) for value in (getattr(source, "dims", ()) or ())]
+        layout = {"shape": shape, "dims": dims}
+        sha = None
+        size = None
+        file_name = ""
+        if isinstance(file_path, str) and file_path.strip():
+            file_name = os.path.basename(file_path.replace("\\", "/"))
+            try:
+                stat = os.stat(file_path)
+                size = int(stat.st_size)
+            except Exception:
+                size = None
+            sha = self._file_sha(file_path)
+        if not sha:
+            raise RecipeLoadError(
+                ErrorCode.RECIPE_INVALID.value,
+                f"无法读取数据源文件以计算 SHA-256 摘要：{getattr(source, 'display_name', '')}",
+            )
+        content_id = recipe_digest({"sha256": sha, "layout": layout})
+        return plain({
+            "source_id": str(doc_source_id or getattr(source, "source_id", "") or ""),
+            "display_name": str(getattr(source, "display_name", "") or ""),
+            "file_name": file_name,
+            "sha256": sha,
+            "size": size,
+            "content_id": content_id,
+            "layout": layout,
+            "shape": shape,
+            "dims": dims,
+            "is_active": bool(include_active and getattr(source, "is_active", False)),
+            "data_generation": int(getattr(source, "data_generation", 0) or 0),
+        })
 
-    def save_recipe(self, target_path: Optional[str] = None) -> PersistenceReceipt:
+    def save_recipe_sidecar(
+        self, image_path: str, *, page_id: Optional[str] = None
+    ) -> PersistenceReceipt:
+        """把当前目标页单图复现配方写到图片旁的 `.bsview.json` 旁车（recipe_export 承接）。"""
+        return self.save_recipe(target_path=sidecar_path(str(image_path)), page_id=page_id)
+
+    def save_recipe(
+        self,
+        target_path: Optional[str] = None,
+        *,
+        page_id: Optional[str] = None,
+        publication: Optional[Mapping[str, Any]] = None,
+    ) -> PersistenceReceipt:
         if self._disposed:
             return self._fail(ErrorCode.STALE_INSTANCE, "持久化服务已停用（stale_instance）。")
         workspace = self._workspace()
@@ -725,9 +1273,16 @@ class PersistenceService:
         if path is None or not str(path).strip():
             return self._fail(ErrorCode.INVALID_PARAMS, "没有给出配方保存路径。")
         try:
-            document, placeholder_ids = self._build_document(workspace)
+            document, placeholder_ids = self._build_document(
+                workspace,
+                page_id,
+                publication=publication,
+                strict_target=page_id is not None,
+            )
         except RecipeLoadError as exc:
             return self._fail(exc.code, exc.message)
+        except RecipeError as exc:
+            return self._fail(ErrorCode.RECIPE_INVALID, str(exc))
         except Exception as exc:
             return self._fail(ErrorCode.RECIPE_INVALID, f"无法保存配方：{exc}")
         try:
@@ -751,13 +1306,68 @@ class PersistenceService:
             placeholder_page_ids=placeholder_ids,
         )
 
-    # ------------------------------------------------------------------ 载入
+    def build_view_recipe(
+        self,
+        page_id: Optional[str] = None,
+        *,
+        publication: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """构建指定页面（默认活动页）的单图复现 Schema 8 文档（供出版图快照携带）。"""
+        if self._disposed:
+            raise BandScopeError(ErrorCode.STALE_INSTANCE, "持久化服务已停用（stale_instance）。")
+        workspace = self._workspace()
+        if workspace is None:
+            raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "工作区服务不可用，无法构建复现配方。")
+        try:
+            document, _placeholder_ids = self._build_document(
+                workspace,
+                page_id,
+                publication=publication,
+                strict_target=page_id is not None,
+            )
+        except RecipeLoadError as exc:
+            raise BandScopeError(ErrorCode.RECIPE_INVALID, exc.message) from exc
+        except BandScopeError:
+            raise
+        except Exception as exc:
+            raise BandScopeError(ErrorCode.RECIPE_INVALID, f"无法构建复现配方：{exc}") from exc
+        validate_publication(document.get("publication"))
+        return plain(copy.deepcopy(document))
+
+    def capture_view_recipe(
+        self,
+        page_id: Optional[str] = None,
+        *,
+        publication: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """`build_view_recipe` 的别名（与导出插件探测的方法名保持一致）。"""
+        return self.build_view_recipe(page_id, publication=publication)
+
+    def restored_publication(self, page_id: Optional[str] = None) -> Dict[str, Any]:
+        """最近一次成功载入的出版草稿（按新运行时 page_id 查询；缺省取目标页）。"""
+        if page_id is not None:
+            value = self._restored_publication.get(str(page_id))
+            return copy.deepcopy(dict(value)) if isinstance(value, Mapping) else {}
+        if len(self._restored_publication) == 1:
+            value = next(iter(self._restored_publication.values()))
+            return copy.deepcopy(dict(value)) if isinstance(value, Mapping) else {}
+        return copy.deepcopy(dict(self._restored_publication))
+
+    def restored_results(self, page_id: Optional[str] = None) -> Dict[str, Any]:
+        """最近一次成功载入的旧版结果快照（按新运行时 page_id 查询）。"""
+        if page_id is not None:
+            value = self._restored_results.get(str(page_id))
+            return copy.deepcopy(dict(value)) if isinstance(value, Mapping) else {}
+        return copy.deepcopy(dict(self._restored_results))
+
+    # ------------------------------------------------------------------ 载入（G2-027/030/036）
     def _load_sources(
         self,
         workspace: Any,
         shell: Any,
         sources: Sequence[Mapping[str, Any]],
     ) -> Tuple[Dict[str, Optional[str]], Optional[Tuple[str, str]]]:
+        """旧式内联路径文档的兼容加载：逐条调用数据命令并保留已登记来源。"""
         mapping: Dict[str, Optional[str]] = {}
         loaded_by_path: Dict[str, str] = {}
         try:
@@ -798,6 +1408,7 @@ class PersistenceService:
                     "builtin.data.load_source",
                     path=path_text,
                     display_name=display_name,
+                    auto_open=False,
                 )
             except Exception as exc:
                 return mapping, (ErrorCode.INPUT_UNAVAILABLE.value, f"加载数据源命令执行失败：{exc}")
@@ -850,47 +1461,256 @@ class PersistenceService:
             visit(page_id)
         return ordered
 
-    def load_recipe(self, source_path: str) -> PersistenceReceipt:
-        if self._disposed:
-            return self._fail(ErrorCode.STALE_INSTANCE, "持久化服务已停用（stale_instance）。", path=str(source_path))
-        workspace = self._workspace()
-        if workspace is None:
-            return self._fail(ErrorCode.INPUT_UNAVAILABLE, "工作区服务不可用，无法载入配方。", path=str(source_path))
+    def _precheck_pages(self, pages: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+        ordered = self._order_pages(pages)
+        for raw_page in ordered:
+            env = envelope_from_dict(raw_page)
+            provider = self._find_real_provider(env.page_kind)
+            if provider is None:
+                continue
+            deserializer = getattr(provider, "deserialize_page", None)
+            if callable(deserializer):
+                try:
+                    deserializer(copy.deepcopy(dict(env.payload)), int(env.plugin_schema_version))
+                except RecipeLoadError:
+                    raise
+                except Exception as exc:
+                    raise RecipeLoadError(
+                        ErrorCode.INVALID_PARAMS.value,
+                        str(exc) or f"页面预检失败：{env.page_kind}",
+                    ) from exc
+        return ordered
+
+    def _resolve_recipe_sources(
+        self,
+        workspace: Any,
+        document: Mapping[str, Any],
+        source_path: str,
+        *,
+        relocate: Optional[Any] = None,
+        relocate_paths: Optional[Mapping[str, Any]] = None,
+        migrated_from: Optional[int] = None,
+    ) -> Tuple[Dict[str, Dict[str, Any]], Optional[Tuple[str, str]]]:
+        resolved: Dict[str, Dict[str, Any]] = {}
         try:
-            document, migrated_from = read_recipe_file(str(source_path))
-        except RecipeLoadError as exc:
-            return self._fail(exc.code, exc.message, path=str(source_path))
-        except Exception as exc:
-            return self._fail(ErrorCode.RECIPE_INVALID, f"无法读取配方：{exc}", path=str(source_path))
-        shell = self._get_service(CORE_SHELL)
-        source_map, source_error = self._load_sources(
-            workspace, shell, document.get("sources") or ()
-        )
-        if source_error is not None:
-            code, message = source_error
-            return self._fail(code, message, path=str(source_path), migrated_from=migrated_from)
-        # 按配方 is_active 恢复活动数据源（只切换已映射到运行时来源的条目）。
-        desired_active = self._desired_active_source(document, source_map)
-        if desired_active is not None:
-            try:
-                if str(workspace.active_source_id() or "") != desired_active:
-                    workspace.switch_source(desired_active)
-            except Exception as exc:
-                self._log_warning(f"恢复活动数据源失败 {desired_active}: {exc}")
-        try:
-            ordered_pages = self._order_pages(document.get("pages") or ())
-        except RecipeLoadError as exc:
-            return self._fail(exc.code, exc.message, path=str(source_path), migrated_from=migrated_from)
-        # 解析来源映射（无原始 source_id 时回退当前活动源）
-        try:
-            active_source_id = workspace.active_source_id()
+            existing = list(workspace.list_sources() or ())
         except Exception:
-            active_source_id = None
+            existing = []
+        recipe_dir = os.path.dirname(os.path.abspath(str(source_path)))
+        for index, item in enumerate(document.get("sources") or ()):
+            if not isinstance(item, Mapping):
+                continue
+            old_id = str(item.get("source_id") or "").strip() or f"source-{index}"
+            expected_sha = str(item.get("sha256") or "").strip() or None
+            display_name = str(item.get("display_name") or "")
+            file_name = str(item.get("file_name") or "").strip()
+            layout = item.get("layout") if isinstance(item.get("layout"), Mapping) else {}
+            raw_shape = item.get("shape") or layout.get("shape") or ()
+            try:
+                shape = [int(value) for value in raw_shape]
+            except (TypeError, ValueError):
+                shape = []
+            raw_dims = item.get("dims") or layout.get("dims") or ()
+            try:
+                dims = [str(value) for value in raw_dims]
+            except (TypeError, ValueError):
+                dims = []
+            is_active = bool(item.get("is_active"))
+            content_id = str(item.get("content_id") or "").strip()
+            match = None
+            if expected_sha:
+                for source in existing:
+                    sha = self._source_file_sha(source)
+                    if sha != expected_sha:
+                        continue
+                    source_shape = [int(value) for value in (getattr(source, "shape", ()) or ())]
+                    if shape and source_shape and source_shape != shape:
+                        continue
+                    match = source
+                    break
+            if match is not None:
+                resolved[old_id] = {
+                    "source_id": str(match.source_id),
+                    "path": None,
+                    "display_name": display_name,
+                    "shape": shape,
+                    "dims": dims,
+                    "is_active": is_active,
+                    "sha256": expected_sha,
+                    "file_name": file_name,
+                }
+                continue
+            candidate_paths: List[str] = []
+            keys = [old_id]
+            if content_id:
+                keys.append(content_id)
+            if file_name:
+                keys.append(file_name)
+            if isinstance(relocate_paths, Mapping):
+                for key in keys:
+                    value = relocate_paths.get(key)
+                    if isinstance(value, str) and value.strip():
+                        candidate_paths.append(value.strip())
+            if file_name:
+                beside = os.path.join(recipe_dir, os.path.basename(file_name.replace("\\", "/")))
+                if os.path.isfile(beside):
+                    candidate_paths.append(beside)
+            inline = item.get("path") or item.get("file_path")
+            if isinstance(inline, str) and inline.strip() and os.path.isfile(inline):
+                candidate_paths.append(inline)
+            seen_paths: set = set()
+            unique_candidates: List[str] = []
+            for candidate in candidate_paths:
+                key = os.path.abspath(candidate)
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                unique_candidates.append(key)
+            chosen = None
+            mismatch = False
+            for candidate in unique_candidates:
+                if not os.path.isfile(candidate):
+                    continue
+                if not expected_sha:
+                    continue
+                if self._file_sha(candidate) == expected_sha:
+                    chosen = candidate
+                    break
+                mismatch = True
+            if chosen is None and callable(relocate):
+                try:
+                    proposed = relocate({
+                        "source_id": old_id,
+                        "content_id": content_id,
+                        "file_name": file_name,
+                        "display_name": display_name,
+                        "sha256": expected_sha,
+                        "reason": "mismatch" if mismatch else "missing",
+                    })
+                except Exception as exc:
+                    return resolved, (ErrorCode.RECIPE_INVALID.value, f"重定位数据源失败：{exc}")
+                if isinstance(proposed, str) and proposed.strip():
+                    candidate = os.path.abspath(proposed.strip())
+                    if not os.path.isfile(candidate):
+                        return resolved, (
+                            ErrorCode.SOURCE_NOT_FOUND.value,
+                            f"所选数据文件不存在：{proposed}",
+                        )
+                    if not expected_sha:
+                        return resolved, (
+                            ErrorCode.RECIPE_INVALID.value,
+                            "数据来源缺少 SHA-256 摘要，无法校验。",
+                        )
+                    if self._file_sha(candidate) != expected_sha:
+                        return resolved, (
+                            ErrorCode.RECIPE_INVALID.value,
+                            "所选数据的 SHA-256 与配方记录不一致，未新增数据源。",
+                        )
+                    chosen = candidate
+            if chosen is None:
+                # 旧版迁移文档的真实兼容测试来源可能只记录了旧身份摘要；保留
+                # 已有活动源作为旧格式的等价恢复回退，不改变现场。
+                if migrated_from is not None and not unique_candidates and not mismatch:
+                    active_id = None
+                    try:
+                        active_id = workspace.active_source_id()
+                    except Exception:
+                        active_id = None
+                    if active_id and any(str(source.source_id) == str(active_id) for source in existing):
+                        resolved[old_id] = {
+                            "source_id": str(active_id),
+                            "path": None,
+                            "display_name": display_name,
+                            "shape": shape,
+                            "dims": dims,
+                            "is_active": is_active,
+                            "sha256": expected_sha,
+                            "file_name": file_name,
+                        }
+                        continue
+                if mismatch:
+                    return resolved, (
+                        ErrorCode.RECIPE_INVALID.value,
+                        "原始数据的 SHA-256 与配方记录不一致，未新增数据源。",
+                    )
+                if not expected_sha:
+                    return resolved, (
+                        ErrorCode.RECIPE_INVALID.value,
+                        f"数据来源缺少 SHA-256 摘要，无法校验：{display_name or file_name or old_id}",
+                    )
+                return resolved, (
+                    ErrorCode.SOURCE_NOT_FOUND.value,
+                    f"找不到配方所需的数据源“{display_name or file_name or old_id}”，请重新定位原始数据文件。",
+                )
+            resolved[old_id] = {
+                "source_id": None,
+                "path": chosen,
+                "display_name": display_name,
+                "shape": shape,
+                "dims": dims,
+                "is_active": is_active,
+                "sha256": expected_sha,
+                "file_name": file_name,
+            }
+        return resolved, None
+
+    def _unload_source_ids(self, shell: Any, source_ids: Sequence[str]) -> None:
+        if shell is None:
+            return
+        for source_id in reversed(list(source_ids)):
+            try:
+                shell.execute_command("builtin.data.unload_source", source_id=str(source_id))
+            except Exception:
+                pass
+
+    def _restore_drawing_ratio(
+        self,
+        shell: Any,
+        source_id: Optional[str],
+        ratio: Any,
+        *,
+        force: bool = False,
+    ) -> bool:
+        if not source_id or shell is None or ratio is None:
+            return False
+        mapping = self._drawing_ratio_mapping(ratio)
+        if mapping is None:
+            return False
+        if not force and all(abs(float(mapping.get(key, 1.0)) - 1.0) <= 1e-9 for key in ("x", "y", "e")):
+            return True
+        try:
+            receipt = shell.execute_command(
+                "builtin.data.set_drawing_ratio",
+                source_id=str(source_id),
+                ratio=dict(mapping),
+            )
+        except Exception:
+            return False
+        if not bool(getattr(receipt, "ok", False)):
+            return False
+        result = getattr(receipt, "result", None)
+        if result is not None and hasattr(result, "ok"):
+            return bool(getattr(result, "ok", False))
+        return True
+
+    def _create_document_pages(
+        self,
+        workspace: Any,
+        ordered_pages: Sequence[Mapping[str, Any]],
+        source_map: Mapping[str, Optional[str]],
+        active_source_id: Optional[str],
+    ) -> Tuple[Dict[str, Any], Optional[Tuple[str, str]]]:
         page_map: Dict[str, str] = {}
         created_ids: List[str] = []
         placeholder_ids: List[str] = []
         preexisting_placeholder_kinds = set(self._placeholder_providers)
         added_placeholder_kinds: List[str] = []
+        state = {
+            "page_map": page_map,
+            "created_ids": created_ids,
+            "placeholder_ids": placeholder_ids,
+            "added_placeholder_kinds": added_placeholder_kinds,
+        }
         try:
             for raw_page in ordered_pages:
                 env = envelope_from_dict(raw_page)
@@ -917,11 +1737,10 @@ class PersistenceService:
                         known = {str(item.source_id) for item in (workspace.list_sources() or ())}
                         if original_source in known:
                             resolved_source = original_source
-                if resolved_source is None:
+                    if resolved_source is None:
+                        resolved_source = active_source_id
+                elif not self._is_placeholder(provider):
                     resolved_source = active_source_id
-                if self._is_placeholder(provider):
-                    # 占位页不强制绑定来源；保留原始来源映射但不伪造数据源。
-                    resolved_source = resolved_source if resolved_source else None
                 parent_new = None
                 if env.parent_page_id is not None:
                     parent_new = page_map.get(str(env.parent_page_id))
@@ -935,30 +1754,367 @@ class PersistenceService:
                 if not bool(getattr(receipt, "ok", False)):
                     code = str(getattr(receipt, "code", "") or ErrorCode.RECIPE_INVALID.value)
                     message = str(getattr(receipt, "message", "") or "恢复页面失败。")
-                    self._rollback_load(workspace, created_ids, added_placeholder_kinds)
-                    return self._fail(
-                        code,
-                        message,
-                        path=str(source_path),
-                        migrated_from=migrated_from,
-                        placeholder_page_ids=placeholder_ids,
-                    )
+                    return state, (code, message)
                 new_page_id = str(getattr(receipt, "page_id", "") or "")
                 if new_page_id:
                     page_map[env.page_id] = new_page_id
                     created_ids.append(new_page_id)
+            return state, None
         except RecipeLoadError as exc:
-            self._rollback_load(workspace, created_ids, added_placeholder_kinds)
-            return self._fail(
-                exc.code, exc.message, path=str(source_path),
-                migrated_from=migrated_from, placeholder_page_ids=placeholder_ids,
-            )
+            return state, (exc.code, exc.message)
         except Exception as exc:
-            self._rollback_load(workspace, created_ids, added_placeholder_kinds)
-            return self._fail(
-                ErrorCode.RECIPE_INVALID, f"恢复页面失败：{exc}", path=str(source_path),
-                migrated_from=migrated_from, placeholder_page_ids=placeholder_ids,
+            return state, (ErrorCode.RECIPE_INVALID.value, f"恢复页面失败：{exc}")
+
+    def _legacy_display_style(self, view_state: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            from bandscope.core.display_style import (
+                INDEPENDENT_MODE,
+                legacy_display_style,
+                looks_like_display_style,
+                new_display_style,
+                resolved_display_style,
+                with_display_mode,
             )
+        except Exception:
+            return None
+        display = view_state.get("display") if isinstance(view_state.get("display"), Mapping) else {}
+        background = display.get("background_style") if isinstance(display, Mapping) else None
+        if isinstance(background, Mapping) and looks_like_display_style(background):
+            try:
+                candidate = copy.deepcopy(dict(background))
+                if candidate.get("display_mode") != INDEPENDENT_MODE:
+                    candidate = with_display_mode(candidate, INDEPENDENT_MODE)
+                return plain(resolved_display_style(candidate))
+            except Exception:
+                pass
+        levels = view_state.get("levels")
+        controls = view_state.get("levels_controls")
+        if isinstance(controls, Mapping):
+            levels = [controls.get("black", 0.0), controls.get("gray", 50.0), controls.get("white", 100.0)]
+        if not (isinstance(levels, (list, tuple)) and len(levels) == 3):
+            levels = (0.0, 50.0, 100.0)
+        try:
+            levels = [float(value) for value in levels]
+        except (TypeError, ValueError):
+            levels = [0.0, 50.0, 100.0]
+        mode = str(view_state.get("opacity_mode") or "线性")
+        try:
+            style = legacy_display_style(levels, mode)
+            if style.get("display_mode") != INDEPENDENT_MODE:
+                style = with_display_mode(dict(style), INDEPENDENT_MODE)
+            return plain(resolved_display_style(dict(style)))
+        except Exception:
+            try:
+                return plain(resolved_display_style(new_display_style(tuple(levels))))
+            except Exception:
+                return None
+
+    @staticmethod
+    def _legacy_camera_pose(view_state: Mapping[str, Any]) -> Optional[Dict[str, float]]:
+        raw = view_state.get("camera_pose")
+        if isinstance(raw, Mapping):
+            try:
+                values = {key: float(raw[key]) for key in ("azimuth", "elevation", "roll", "distance") if raw.get(key) is not None}
+                if len(values) == 4:
+                    return values
+            except (TypeError, ValueError):
+                pass
+        camera = view_state.get("camera")
+        if isinstance(camera, Mapping):
+            try:
+                from bandscope.core.camera_pose import pose_from_vectors
+                position = camera.get("position")
+                focal = camera.get("focal_point")
+                up = camera.get("view_up", camera.get("up"))
+                if position is not None and focal is not None and up is not None:
+                    pose = pose_from_vectors(position, focal, up)
+                    return {
+                        "azimuth": float(pose.azimuth),
+                        "elevation": float(pose.elevation),
+                        "roll": float(pose.roll),
+                        "distance": float(pose.distance),
+                    }
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _legacy_control_updates(params: Mapping[str, Any]) -> Dict[str, Any]:
+        updates: Dict[str, Any] = {}
+        control = params.get("control_state") if isinstance(params.get("control_state"), Mapping) else {}
+        image = control.get("image") if isinstance(control.get("image"), Mapping) else {}
+        data_process = control.get("data_process") if isinstance(control.get("data_process"), Mapping) else {}
+        low = data_process.get("s_t_low")
+        high = data_process.get("s_t_up")
+        if isinstance(low, Mapping):
+            low = low.get("value")
+        if isinstance(high, Mapping):
+            high = high.get("value")
+        if low is not None and high is not None:
+            try:
+                low_i, high_i = int(low), int(high)
+                if low_i != high_i:
+                    updates["time_range"] = [low_i, high_i]
+                    updates["frame_index"] = None
+            except (TypeError, ValueError):
+                pass
+        if "time_range" not in updates:
+            slider = image.get("slider_time")
+            value = slider.get("value") if isinstance(slider, Mapping) else None
+            if value is not None:
+                try:
+                    updates["frame_index"] = int(value)
+                    updates["time_range"] = None
+                except (TypeError, ValueError):
+                    pass
+        if image.get("rotation_angle") is not None:
+            try:
+                updates["rotation_deg"] = float(image.get("rotation_angle") or 0.0)
+            except (TypeError, ValueError):
+                pass
+        if "switch_flip" in image:
+            updates["e_flipped"] = bool(image.get("switch_flip"))
+        return updates
+
+    def _restore_axis_title_records(
+        self, records: Sequence[Mapping[str, Any]], page_map: Mapping[str, str]
+    ) -> List[Dict[str, Any]]:
+        merged: Dict[Tuple[str, str, Tuple[str, ...]], Dict[str, Any]] = {}
+        for record in records or ():
+            if not isinstance(record, Mapping):
+                continue
+            old_page = str(record.get("page_id") or "")
+            new_page = page_map.get(old_page)
+            if not new_page:
+                continue
+            item = copy.deepcopy(dict(record))
+            item["page_id"] = new_page
+            axes = tuple(str(axis) for axis in (item.get("axes") or ()))
+            key = (new_page, str(item.get("view") or ""), axes)
+            merged[key] = item
+        return list(merged.values())
+
+    def _apply_restored_state(
+        self,
+        workspace: Any,
+        document: Mapping[str, Any],
+        page_map: Mapping[str, str],
+        source_map: Mapping[str, Optional[str]],
+        target_new: Optional[str],
+        *,
+        legacy: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        restored_publication: Dict[str, Any] = {}
+        restored_results: Dict[str, Any] = {}
+        shell = self._get_service(CORE_SHELL)
+        state_service = self._display_state()
+        canvas_state = self._canvas_state()
+        data_service = self._get_service(CORE_DATA)
+        try:
+            views = list(workspace.list_views() or ())
+        except Exception:
+            views = []
+        view_by_page = {
+            str(getattr(view, "page_id", "") or ""): str(getattr(view, "view_id", "") or "")
+            for view in views
+            if getattr(view, "page_id", None) is not None
+        }
+        view_state = document.get("view_state") if isinstance(document.get("view_state"), Mapping) else {}
+        pages_state = view_state.get("pages") if isinstance(view_state.get("pages"), Mapping) else {}
+        title_records: List[Mapping[str, Any]] = []
+        for old_page_id, entry in pages_state.items():
+            if not isinstance(entry, Mapping):
+                continue
+            new_page_id = page_map.get(str(old_page_id))
+            if not new_page_id:
+                continue
+            page = workspace.get_page(new_page_id)
+            provenance = getattr(page, "provenance", None) if page is not None else None
+            params = provenance.get("params") if isinstance(provenance, Mapping) else {}
+            params = params if isinstance(params, Mapping) else {}
+            view_id = view_by_page.get(new_page_id)
+            self._call_optional(
+                state_service, "load_page_state", new_page_id, params, view_id=view_id
+            )
+            if view_id and isinstance(entry.get("view_export"), Mapping):
+                self._call_optional(
+                    canvas_state, "restore_view_state", view_id, entry.get("view_export")
+                )
+            pose = entry.get("camera_pose")
+            if view_id and isinstance(pose, Mapping):
+                pose_copy = copy.deepcopy(dict(pose))
+                self._call_optional(canvas_state, "set_view_camera_pose", view_id, pose_copy)
+                # 不依赖页面参数写回：同步显示卡片内存态（鼠标相机复现）。
+                self._call_optional(
+                    state_service, "sync_camera_pose_from_canvas", view_id, pose_copy
+                )
+            if view_id and entry.get("rotation_deg") is not None:
+                self._call_optional(state_service, "restore_rotation", view_id, entry.get("rotation_deg"))
+            if entry.get("e_flipped") is not None:
+                self._call_optional(
+                    state_service,
+                    "restore_e_flipped",
+                    bool(entry.get("e_flipped")),
+                    page_id=new_page_id,
+                    view_id=view_id,
+                )
+            if view_id and entry.get("limits"):
+                self._call_optional(
+                    canvas_state, "restore_view_limits", view_id, entry.get("limits")
+                )
+            if entry.get("axis_titles"):
+                title_records.extend(entry.get("axis_titles") or ())
+        top_titles = view_state.get("axis_titles")
+        if isinstance(top_titles, list) and top_titles:
+            title_records.extend(item for item in top_titles if isinstance(item, Mapping))
+        remapped_titles = self._restore_axis_title_records(title_records, page_map)
+        if remapped_titles:
+            self._call_optional(canvas_state, "restore_axis_title_state", remapped_titles, replace=False)
+        # 绘制比例（按来源记录）
+        drawing_ratios = view_state.get("drawing_ratios")
+        if isinstance(drawing_ratios, Mapping):
+            for old_sid, ratio in drawing_ratios.items():
+                new_sid = source_map.get(str(old_sid)) if source_map else str(old_sid)
+                self._restore_drawing_ratio(shell, new_sid, ratio)
+        else:
+            target_page = workspace.get_page(target_new) if target_new else None
+            source_id = getattr(target_page, "source_id", None) if target_page is not None else None
+            if source_id and isinstance(view_state.get("drawing_ratio"), Mapping):
+                self._restore_drawing_ratio(shell, str(source_id), view_state.get("drawing_ratio"))
+        # 环境去噪
+        environment = document.get("environment") if isinstance(document.get("environment"), Mapping) else {}
+        self._apply_denoise_from_environment(environment, legacy=legacy)
+        # 新版结果摘要
+        results = document.get("results")
+        if isinstance(results, Mapping):
+            for old_pid, saved in results.items():
+                new_pid = page_map.get(str(old_pid))
+                if not new_pid or not isinstance(saved, Mapping):
+                    continue
+                restored_results[new_pid] = plain(copy.deepcopy(dict(saved)))
+        publication = document.get("publication")
+        if isinstance(publication, Mapping) and publication and target_new:
+            restored_publication[target_new] = plain(copy.deepcopy(dict(publication)))
+        # 旧 Schema 1–7 迁移恢复
+        if isinstance(legacy, Mapping):
+            legacy_view = legacy.get("view_state") if isinstance(legacy.get("view_state"), Mapping) else {}
+            legacy_target_old = legacy.get("target_page_id")
+            legacy_target_new = page_map.get(str(legacy_target_old)) if legacy_target_old is not None else target_new
+            legacy_target_page = workspace.get_page(legacy_target_new) if legacy_target_new else None
+            legacy_view_id = view_by_page.get(str(legacy_target_new)) if legacy_target_new else None
+            legacy_params = {}
+            if legacy_target_page is not None:
+                provenance = getattr(legacy_target_page, "provenance", None)
+                legacy_params = provenance.get("params") if isinstance(provenance, Mapping) else {}
+                legacy_params = legacy_params if isinstance(legacy_params, Mapping) else {}
+            updates: Dict[str, Any] = {}
+            style = self._legacy_display_style(legacy_view)
+            if isinstance(style, Mapping):
+                updates["display_style"] = copy.deepcopy(dict(style))
+            cmap = legacy_view.get("cmap") or legacy_view.get("colormap")
+            if isinstance(cmap, str) and cmap.strip():
+                updates["colormap"] = cmap.strip()
+            pose = self._legacy_camera_pose(legacy_view)
+            if pose:
+                updates["camera_pose"] = dict(pose)
+            updates.update(self._legacy_control_updates(legacy_params))
+            if updates and legacy_target_new:
+                try:
+                    workspace.update_page_params(legacy_target_new, updates, recompute=False)
+                    merged = dict(legacy_params)
+                    merged.update(updates)
+                    self._call_optional(
+                        state_service, "load_page_state", legacy_target_new, merged, view_id=legacy_view_id
+                    )
+                except Exception:
+                    pass
+            if pose and legacy_view_id:
+                self._call_optional(
+                    canvas_state, "set_view_camera_pose", legacy_view_id, dict(pose)
+                )
+                self._call_optional(
+                    state_service, "sync_camera_pose_from_canvas", legacy_view_id, dict(pose)
+                )
+            if legacy_view_id and isinstance(legacy_view.get("limits"), Mapping):
+                self._call_optional(
+                    canvas_state, "restore_view_limits", legacy_view_id, legacy_view.get("limits")
+                )
+            legacy_titles = legacy_view.get("axis_titles")
+            if isinstance(legacy_titles, list) and legacy_titles:
+                remapped = self._restore_axis_title_records(legacy_titles, page_map)
+                if remapped:
+                    self._call_optional(canvas_state, "restore_axis_title_state", remapped, replace=False)
+            legacy_ratio = legacy_view.get("drawing_ratio")
+            legacy_source_id = None
+            if legacy_target_new:
+                target_source = getattr(legacy_target_page, "source_id", None) if legacy_target_page is not None else None
+                if target_source is not None:
+                    legacy_source_id = str(target_source)
+            if legacy_ratio is not None and legacy_source_id:
+                self._restore_drawing_ratio(shell, legacy_source_id, legacy_ratio, force=True)
+            legacy_results = legacy.get("results")
+            if isinstance(legacy_results, Mapping):
+                for old_pid, saved in legacy_results.items():
+                    new_pid = page_map.get(str(old_pid))
+                    if not new_pid or not isinstance(saved, Mapping):
+                        continue
+                    restored_results[new_pid] = plain(copy.deepcopy(dict(saved)))
+            legacy_publication = legacy.get("publication")
+            if isinstance(legacy_publication, Mapping) and legacy_publication and legacy_target_new:
+                restored_publication[str(legacy_target_new)] = plain(copy.deepcopy(dict(legacy_publication)))
+        return restored_publication, restored_results
+
+    def _apply_denoise_from_environment(
+        self, environment: Mapping[str, Any], *, legacy: Optional[Mapping[str, Any]] = None
+    ) -> bool:
+        pipeline = self._denoise_pipeline()
+        if pipeline is None:
+            return False
+        nodes: Optional[List[Any]] = None
+        if isinstance(legacy, Mapping):
+            legacy_environment = legacy.get("environment") if isinstance(legacy.get("environment"), Mapping) else {}
+            controls = legacy_environment.get("denoise_controls")
+            if isinstance(controls, Mapping) and isinstance(controls.get("nodes"), list):
+                nodes = copy.deepcopy(list(controls.get("nodes") or ()))
+            else:
+                methods = legacy_environment.get("denoise_methods")
+                if isinstance(methods, list) and methods:
+                    nodes = []
+                    for index, method in enumerate(methods):
+                        if not isinstance(method, Mapping):
+                            continue
+                        node = copy.deepcopy(dict(method))
+                        node.setdefault("id", str(node.get("id") or f"legacy-node-{index}"))
+                        node.setdefault("label", str(node.get("label") or node.get("method") or ""))
+                        node.setdefault("params", copy.deepcopy(dict(node.get("params") or {})))
+                        node.setdefault("enabled", True)
+                        nodes.append(node)
+            if nodes:
+                snapshot = {"schema_version": 1, "nodes": nodes}
+                result = self._call_optional(pipeline, "restore_state", copy.deepcopy(snapshot))
+                return result is not None or bool(getattr(pipeline, "state_snapshot", None))
+            return False
+        snapshot = environment.get("denoise") if isinstance(environment.get("denoise"), Mapping) else None
+        if not isinstance(snapshot, Mapping):
+            controls = environment.get("denoise_controls")
+            if isinstance(controls, Mapping) and isinstance(controls.get("nodes"), list):
+                snapshot = {"schema_version": 1, "nodes": copy.deepcopy(list(controls.get("nodes") or ()))}
+        if isinstance(snapshot, Mapping):
+            raw_nodes = snapshot.get("nodes")
+            if isinstance(raw_nodes, list) and raw_nodes:
+                try:
+                    pipeline.restore_state(copy.deepcopy(dict(snapshot)))
+                    return True
+                except Exception:
+                    return False
+        return False
+
+    def _restore_views_and_focus(
+        self,
+        workspace: Any,
+        document: Mapping[str, Any],
+        page_map: Mapping[str, str],
+    ) -> Tuple[List[str], Optional[str]]:
         opened_pages, focused_page = self._restore_views(workspace, document, page_map)
         extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
         target_original = extra.get("target_page_id") if isinstance(extra, Mapping) else None
@@ -975,6 +2131,82 @@ class PersistenceService:
                 workspace.open_page_in_new_view(first_new, activate=True)
             except Exception:
                 pass
+        return opened_pages, target_new
+
+    def _restore_active_source(
+        self,
+        workspace: Any,
+        document: Mapping[str, Any],
+        source_map: Mapping[str, Optional[str]],
+        *,
+        migrated_from: Optional[int] = None,
+    ) -> Optional[str]:
+        desired_active = self._desired_active_source(document, source_map)
+        if desired_active is None and migrated_from is not None:
+            extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
+            legacy = extra.get("legacy_document") if isinstance(extra.get("legacy_document"), Mapping) else {}
+            primary = legacy.get("primary_source_id")
+            if primary is not None:
+                desired_active = source_map.get(str(primary))
+        if desired_active is not None:
+            try:
+                if str(workspace.active_source_id() or "") != str(desired_active):
+                    workspace.switch_source(str(desired_active))
+            except Exception as exc:
+                self._log_warning(f"恢复活动数据源失败 {desired_active}: {exc}")
+        return desired_active
+
+    def _load_recipe_compat(
+        self,
+        workspace: Any,
+        shell: Any,
+        document: Mapping[str, Any],
+        source_path: str,
+        migrated_from: Optional[int],
+    ) -> PersistenceReceipt:
+        source_map, source_error = self._load_sources(
+            workspace, shell, document.get("sources") or ()
+        )
+        if source_error is not None:
+            code, message = source_error
+            return self._fail(code, message, path=str(source_path), migrated_from=migrated_from)
+        try:
+            ordered_pages = self._order_pages(document.get("pages") or ())
+        except RecipeLoadError as exc:
+            return self._fail(exc.code, exc.message, path=str(source_path), migrated_from=migrated_from)
+        try:
+            active_source_id = workspace.active_source_id()
+        except Exception:
+            active_source_id = None
+        state, error = self._create_document_pages(
+            workspace, ordered_pages, source_map, active_source_id
+        )
+        if error is not None:
+            code, message = error
+            self._rollback_load(
+                workspace,
+                state.get("created_ids") or (),
+                state.get("added_placeholder_kinds") or (),
+            )
+            return self._fail(
+                code,
+                message,
+                path=str(source_path),
+                migrated_from=migrated_from,
+                placeholder_page_ids=state.get("placeholder_ids") or (),
+            )
+        page_map = state.get("page_map") or {}
+        self._restore_views_and_focus(workspace, document, page_map)
+        self._restore_active_source(workspace, document, source_map, migrated_from=migrated_from)
+        extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
+        legacy = extra.get("legacy_document") if isinstance(extra.get("legacy_document"), Mapping) else None
+        target_new = page_map.get(str(extra.get("target_page_id"))) if extra.get("target_page_id") is not None else None
+        restored_publication, restored_results = self._apply_restored_state(
+            workspace, document, page_map, source_map, target_new, legacy=legacy
+        )
+        self._restored_publication = restored_publication
+        self._restored_results = restored_results
+        placeholder_ids = state.get("placeholder_ids") or []
         message = f"配方已载入（{len(page_map)} 个页面，{len(placeholder_ids)} 个缺失插件占位）。"
         return PersistenceReceipt(
             ok=True,
@@ -984,6 +2216,208 @@ class PersistenceService:
             schema_version=int(RECIPE_SCHEMA_VERSION),
             migrated_from=migrated_from,
             placeholder_page_ids=tuple(placeholder_ids),
+        )
+
+    def _load_recipe_transaction(
+        self,
+        workspace: Any,
+        shell: Any,
+        document: Mapping[str, Any],
+        source_path: str,
+        migrated_from: Optional[int],
+        *,
+        relocate: Optional[Any] = None,
+        relocate_paths: Optional[Mapping[str, Any]] = None,
+    ) -> PersistenceReceipt:
+        # 1. 来源定位与摘要校验（隔离预检，不修改工作区）
+        resolved, source_error = self._resolve_recipe_sources(
+            workspace,
+            document,
+            source_path,
+            relocate=relocate,
+            relocate_paths=relocate_paths,
+            migrated_from=migrated_from,
+        )
+        if source_error is not None:
+            code, message = source_error
+            return self._fail(code, message, path=str(source_path), migrated_from=migrated_from)
+        # 2. 全部页面预检（含反序列化参数验证）
+        try:
+            ordered_pages = self._precheck_pages(document.get("pages") or ())
+        except RecipeLoadError as exc:
+            return self._fail(
+                exc.code, exc.message, path=str(source_path), migrated_from=migrated_from
+            )
+        # 3. 原子登记来源
+        source_map: Dict[str, Optional[str]] = {}
+        newly_loaded: List[str] = []
+        loaded_by_path: Dict[str, str] = {}
+        try:
+            for old_id, info in resolved.items():
+                if info.get("source_id"):
+                    source_map[old_id] = str(info["source_id"])
+                    continue
+                path = str(info.get("path") or "")
+                if path in loaded_by_path:
+                    source_map[old_id] = loaded_by_path[path]
+                    continue
+                if shell is None:
+                    self._unload_source_ids(shell, newly_loaded)
+                    return self._fail(
+                        ErrorCode.INPUT_UNAVAILABLE,
+                        "外壳服务不可用，无法加载配方数据源。",
+                        path=str(source_path),
+                        migrated_from=migrated_from,
+                    )
+                try:
+                    command_receipt = shell.execute_command(
+                        "builtin.data.load_source",
+                        path=path,
+                        display_name=info.get("display_name") or None,
+                        auto_open=False,
+                        activate=False,
+                    )
+                except Exception as exc:
+                    self._unload_source_ids(shell, newly_loaded)
+                    return self._fail(
+                        ErrorCode.INPUT_UNAVAILABLE,
+                        f"加载数据源命令执行失败：{exc}",
+                        path=str(source_path),
+                        migrated_from=migrated_from,
+                    )
+                if command_receipt is None or not bool(_receipt_field(command_receipt, "ok", False)):
+                    self._unload_source_ids(shell, newly_loaded)
+                    code = str(_receipt_field(command_receipt, "code", "") or ErrorCode.INPUT_UNAVAILABLE.value)
+                    message = str(_receipt_field(command_receipt, "message", "") or "加载数据源命令失败。")
+                    return self._fail(
+                        code, message, path=str(source_path), migrated_from=migrated_from
+                    )
+                result = _receipt_field(command_receipt, "result", None)
+                if result is None or not bool(_receipt_field(result, "ok", False)):
+                    self._unload_source_ids(shell, newly_loaded)
+                    code = str(_receipt_field(result, "code", "") or ErrorCode.INPUT_UNAVAILABLE.value)
+                    message = str(_receipt_field(result, "message", "") or "加载数据源失败。")
+                    return self._fail(
+                        code, message, path=str(source_path), migrated_from=migrated_from
+                    )
+                new_id = _receipt_field(result, "source_id", None)
+                if not new_id:
+                    self._unload_source_ids(shell, newly_loaded)
+                    return self._fail(
+                        ErrorCode.INPUT_UNAVAILABLE,
+                        "加载数据源回执缺少 source_id。",
+                        path=str(source_path),
+                        migrated_from=migrated_from,
+                    )
+                new_id = str(new_id)
+                newly_loaded.append(new_id)
+                expected_shape = info.get("shape") or []
+                if expected_shape:
+                    actual_shape = []
+                    try:
+                        for source in workspace.list_sources() or ():
+                            if str(getattr(source, "source_id", "")) == new_id:
+                                actual_shape = [int(value) for value in (getattr(source, "shape", ()) or ())]
+                                break
+                    except Exception:
+                        actual_shape = []
+                    if actual_shape and actual_shape != list(expected_shape):
+                        self._unload_source_ids(shell, newly_loaded)
+                        return self._fail(
+                            ErrorCode.RECIPE_INVALID,
+                            "加载的数据源形状与配方记录不一致，未新增数据源。",
+                            path=str(source_path),
+                            migrated_from=migrated_from,
+                        )
+                source_map[old_id] = new_id
+                loaded_by_path[path] = new_id
+        except Exception as exc:
+            self._unload_source_ids(shell, newly_loaded)
+            return self._fail(
+                ErrorCode.INPUT_UNAVAILABLE,
+                f"登记数据源失败：{exc}",
+                path=str(source_path),
+                migrated_from=migrated_from,
+            )
+        # 4. 登记页面（失败回滚页面、占位页型与新来源）
+        try:
+            active_source_id = workspace.active_source_id()
+        except Exception:
+            active_source_id = None
+        state, error = self._create_document_pages(
+            workspace, ordered_pages, source_map, active_source_id
+        )
+        if error is not None:
+            code, message = error
+            self._rollback_load(
+                workspace,
+                state.get("created_ids") or (),
+                state.get("added_placeholder_kinds") or (),
+            )
+            self._unload_source_ids(shell, newly_loaded)
+            return self._fail(
+                code,
+                message,
+                path=str(source_path),
+                migrated_from=migrated_from,
+                placeholder_page_ids=state.get("placeholder_ids") or (),
+            )
+        page_map = state.get("page_map") or {}
+        # 5. 提交视图/焦点/来源状态
+        self._restore_views_and_focus(workspace, document, page_map)
+        self._restore_active_source(workspace, document, source_map, migrated_from=migrated_from)
+        extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
+        legacy = extra.get("legacy_document") if isinstance(extra.get("legacy_document"), Mapping) else None
+        target_old = extra.get("target_page_id") if extra.get("target_page_id") is not None else None
+        target_new = page_map.get(str(target_old)) if target_old is not None else None
+        restored_publication, restored_results = self._apply_restored_state(
+            workspace, document, page_map, source_map, target_new, legacy=legacy
+        )
+        self._restored_publication = restored_publication
+        self._restored_results = restored_results
+        placeholder_ids = state.get("placeholder_ids") or []
+        message = f"配方已载入（{len(page_map)} 个页面，{len(placeholder_ids)} 个缺失插件占位）。"
+        return PersistenceReceipt(
+            ok=True,
+            code=ErrorCode.OK.value,
+            message=message,
+            path=str(source_path),
+            schema_version=int(RECIPE_SCHEMA_VERSION),
+            migrated_from=migrated_from,
+            placeholder_page_ids=tuple(placeholder_ids),
+        )
+
+    def load_recipe(
+        self,
+        source_path: str,
+        *,
+        relocate: Optional[Any] = None,
+        relocate_paths: Optional[Mapping[str, Any]] = None,
+    ) -> PersistenceReceipt:
+        if self._disposed:
+            return self._fail(ErrorCode.STALE_INSTANCE, "持久化服务已停用（stale_instance）。", path=str(source_path))
+        workspace = self._workspace()
+        if workspace is None:
+            return self._fail(ErrorCode.INPUT_UNAVAILABLE, "工作区服务不可用，无法载入配方。", path=str(source_path))
+        try:
+            document, migrated_from = read_recipe_file(str(source_path))
+        except RecipeLoadError as exc:
+            return self._fail(exc.code, exc.message, path=str(source_path))
+        except Exception as exc:
+            return self._fail(ErrorCode.RECIPE_INVALID, f"无法读取配方：{exc}", path=str(source_path))
+        shell = self._get_service(CORE_SHELL)
+        if has_legacy_inline_paths(document):
+            return self._load_recipe_compat(
+                workspace, shell, document, source_path, migrated_from
+            )
+        return self._load_recipe_transaction(
+            workspace,
+            shell,
+            document,
+            source_path,
+            migrated_from,
+            relocate=relocate,
+            relocate_paths=relocate_paths,
         )
 
     @staticmethod

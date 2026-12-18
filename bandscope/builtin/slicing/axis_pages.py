@@ -194,13 +194,19 @@ def _axis_interval_binding(params: Mapping[str, Any], axes, axis_index: int) -> 
     )
 
 
-def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any]):
+def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any], *, snapshot_resolver=None):
     """按轴积分计算同一口径抽取来源三维体与有效坐标（旋转 / 裁剪重放之后）。"""
 
     settings = source_settings(params)
     frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
     source_page_id = params.get("source_page_id") or frozen.get("source_page_id")
-    info = capture_source_volume(data, page, settings, source_page_id=source_page_id)
+    info = capture_source_volume(
+        data,
+        page,
+        settings,
+        source_page_id=source_page_id,
+        snapshot_resolver=snapshot_resolver,
+    )
     volume = np.asarray(info["volume"])
     coords = {
         role: np.array(info["coords"][role], dtype=np.float64, copy=True)
@@ -297,9 +303,13 @@ def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any]):
     return volume, effective_coords
 
 
-def _axis_locator_scene(page, data, params: Mapping[str, Any], data_axes) -> Optional[SliceLocatorScene]:
+def _axis_locator_scene(
+    page, data, params: Mapping[str, Any], data_axes, *, snapshot_resolver=None
+) -> Optional[SliceLocatorScene]:
     axis_index = _resolve_axis_index(params)
-    volume, effective_coords = _axis_locator_volume_and_coords(page, data, params)
+    volume, effective_coords = _axis_locator_volume_and_coords(
+        page, data, params, snapshot_resolver=snapshot_resolver
+    )
     if volume is None or effective_coords is None:
         return None
     axis_key = AXIS_KEYS[axis_index]
@@ -376,14 +386,28 @@ def _rect_tuple(raw, shape) -> Optional[Tuple[int, int, int, int]]:
     return x_low, x_up, y_low, y_up
 
 
-def compute_axis_slice_model(page, data, *, crop_page: bool = False, cancel: Any = None, workspace: Any = None):
+def compute_axis_slice_model(
+    page,
+    data,
+    *,
+    crop_page: bool = False,
+    cancel: Any = None,
+    workspace: Any = None,
+    snapshot_resolver: Any = None,
+):
     """计算轴积分结果快照与摘要；供提供者、导出与测试共用。"""
     params = page_params(page)
     axis_index = _resolve_axis_index(params)
     settings = source_settings(params)
     frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
     source_page_id = params.get("source_page_id") or frozen.get("source_page_id")
-    info = capture_source_volume(data, page, settings, source_page_id=source_page_id)
+    info = capture_source_volume(
+        data,
+        page,
+        settings,
+        source_page_id=source_page_id,
+        snapshot_resolver=snapshot_resolver,
+    )
     volume = np.asarray(info["volume"])
     coords = {role: np.array(info["coords"][role], dtype=np.float64, copy=True) for role in ("X", "Y", "E")}
     base_specs = info["axis_specs"]
@@ -394,9 +418,7 @@ def compute_axis_slice_model(page, data, *, crop_page: bool = False, cancel: Any
         rotation_effective = float(rotation_raw or 0.0)
     except (TypeError, ValueError):
         rotation_effective = 0.0
-    if abs(rotation_effective) >= 1e-6 and volume.ndim == 3:
-        volume = np.ascontiguousarray(rotate_volume_xy(volume, rotation_effective))
-    else:
+    if abs(rotation_effective) < 1e-6 or volume.ndim != 3:
         rotation_effective = 0.0
 
     def _view_of(region: Any) -> str:
@@ -418,6 +440,12 @@ def compute_axis_slice_model(page, data, *, crop_page: bool = False, cancel: Any
         0, int(volume.shape[1]) - 1,
         0, int(volume.shape[2]) - 1,
     ) if volume.ndim == 3 else (0, 0, 0, 0, 0, 0)
+    # Crop replay needs the complete rotated grid. Otherwise defer sampling
+    # until the integration interval is known.
+    deferred = bool(rotation_effective and not regions_3d
+                    and crop_bounds_from_settings(settings, volume.shape) is None)
+    if rotation_effective and not deferred:
+        volume = rotate_volume_xy(volume, rotation_effective)
     if regions_3d:
         rotation_3d = rotation_effective
         ctx_3d = {
@@ -507,7 +535,11 @@ def compute_axis_slice_model(page, data, *, crop_page: bool = False, cancel: Any
             raise
     slicer = [slice(None)] * 3
     slicer[axis_index] = slice(low, up + 1)
-    result = np.sum(volume[tuple(slicer)], axis=axis_index, dtype=np.float32)
+    if deferred:
+        slab = rotate_volume_xy(volume, rotation_effective, region=tuple(slicer))
+    else:
+        slab = volume[tuple(slicer)]
+    result = np.sum(slab, axis=axis_index, dtype=np.float32)
     remaining = [AXIS_KEYS[i] for i in range(3) if i != axis_index]
     result_coords = {role: np.array(effective_coords[role], dtype=np.float64, copy=True) for role in remaining}
     rect = _rect_tuple(params.get("crop_rect"), result.shape)
@@ -620,6 +652,7 @@ def compute_axis_slice_model(page, data, *, crop_page: bool = False, cancel: Any
     y_axis = _spec(remaining[1])
     base_metadata = {
         "integration": "axis_sum",
+        "rotation_applied": bool(rotation_deg),
         "plane": AXIS_PLANE_NAMES[axis_index].lower(),
         "axis_index": int(axis_index),
         "low": int(low),
@@ -739,10 +772,12 @@ class _AxisIntegralBase:
     owner_plugin_id = "builtin.slicing"
     crop_page = False
 
-    def __init__(self, workspace: Any = None) -> None:
+    def __init__(self, workspace: Any = None, snapshot_resolver: Any = None) -> None:
         self.compute_calls = []
         self.summaries: Dict[str, Any] = {}
         self._workspace = workspace
+        #: 派生结果页的来源快照解析器（返回 None 时按原始体抓取）。
+        self._snapshot_resolver = snapshot_resolver
 
     def _workspace_service(self) -> Any:
         workspace = self._workspace
@@ -771,7 +806,12 @@ class _AxisIntegralBase:
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         self.compute_calls.append(str(getattr(page, "page_id", "")))
         snapshot, summary = compute_axis_slice_model(
-            page, data, crop_page=self.crop_page, cancel=cancel, workspace=self._workspace_service()
+            page,
+            data,
+            crop_page=self.crop_page,
+            cancel=cancel,
+            workspace=self._workspace_service(),
+            snapshot_resolver=self._snapshot_resolver,
         )
         self.summaries[str(getattr(page, "page_id", ""))] = summary
         return snapshot
@@ -814,7 +854,9 @@ class _AxisIntegralBase:
             except Exception:
                 data_axes = None
         try:
-            return _axis_locator_scene(page, data, params, data_axes)
+            return _axis_locator_scene(
+                page, data, params, data_axes, snapshot_resolver=self._snapshot_resolver
+            )
         except Exception:
             return None
 
@@ -822,7 +864,11 @@ class _AxisIntegralBase:
         if str(format_id) != "npz":
             raise ValueError(f"不支持的导出格式：{format_id!r}")
         snapshot, summary = compute_axis_slice_model(
-            page, data, crop_page=self.crop_page, workspace=self._workspace_service()
+            page,
+            data,
+            crop_page=self.crop_page,
+            workspace=self._workspace_service(),
+            snapshot_resolver=self._snapshot_resolver,
         )
         buffer = io.BytesIO()
         np.savez(

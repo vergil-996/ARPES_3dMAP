@@ -237,7 +237,7 @@ EXPECTED_ERROR_CODES: Tuple[str, ...] = (
 EXPECTED_SLOT_IDS: Tuple[str, ...] = (
     "top_toolbar.left", "top_toolbar.right", "sidebar.right.cards", "canvas.floating_toolbar",
     "canvas.bottom_bar", "canvas.context_menu", "page_tree.context_menu", "statusbar.left",
-    "statusbar.right", "settings.categories",
+    "statusbar.right", "settings.categories", "canvas.selection_toolbar",
 )
 
 EXPECTED_ANCHOR_IDS: Dict[str, Tuple[str, ...]] = {
@@ -254,7 +254,11 @@ EXPECTED_ANCHOR_IDS: Dict[str, Tuple[str, ...]] = {
         "anchor:tool.crop", "anchor:tool.selection", "anchor:tool.slice_xy",
         "anchor:tool.slice_xz", "anchor:tool.slice_yz", "anchor:tool.path_slice",
         "anchor:tool.rotation", "anchor:tool.edc", "anchor:tool.slice_dos",
-        "anchor:tool.export",
+        "anchor:tool.export", "anchor:tool.preset_3d", "anchor:tool.reset",
+        "anchor:tool.axes", "anchor:tool.flip", "anchor:tool.focus",
+    ),
+    "canvas.selection_toolbar": (
+        "anchor:sel.edc", "anchor:sel.slice_dos", "anchor:sel.new_region",
     ),
     "canvas.bottom_bar": (
         "anchor:bottom.axis_interval", "anchor:bottom.timeline", "anchor:bottom.path_strip",
@@ -873,6 +877,7 @@ class ContractFreezeTests(unittest.TestCase):
                 "workspace.page_deleted", "workspace.view_opened", "workspace.view_closed",
                 "workspace.focus_changed",
                 "canvas.volume_loaded", "canvas.volume_transition", "canvas.volume_migration",
+                "canvas.tool_changed",
                 "data.source_loaded", "data.source_unloaded",
                 "kernel.plugin_deactivated", "kernel.plugin_reloaded",
                 "kernel.plugin_activated",

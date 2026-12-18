@@ -118,6 +118,12 @@ def surface_map_model(page_id: str, snapshot: DataSnapshot) -> DataSnapshot:
         kind=DataKind.MAP_2D,
         array=transposed,
         axes=axes,
+        metadata={
+            **dict(getattr(snapshot, "metadata", None) or {}),
+            # 已是行列顺序：与 display_map 转置后的标记一致，渲染面不再二次转置。
+            "image_order": "yx",
+            "result_shape": tuple(int(size) for size in transposed.shape),
+        },
     )
 
 

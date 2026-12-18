@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import io
 from dataclasses import replace
 from typing import Any, Dict, Mapping, Optional
 
@@ -11,6 +12,7 @@ import numpy as np
 from bandscope.builtin.display_controls.render_support import (
     integrate_metadata,
     replay_crop_regions,
+    resolve_render_spacing,
     rotate_volume_xy,
     rotation_valid_mask,
 )
@@ -26,6 +28,7 @@ from bandscope.core.interval_binding import (
     IntervalBinding,
 )
 from bandscope.core.slice_locator_scene import SliceLocatorScene
+from bandscope.rendering.drawing_geometry import display_map
 
 #: 数据服务从页面 params 读取的显示状态键（与 ``builtin.data`` 的 _KNOWN_DISPLAY_KEYS 对齐）。
 _DISPLAY_KEYS = (
@@ -222,6 +225,213 @@ def _home_slice_axis(params: Mapping[str, Any]) -> Optional[int]:
                 flat = [index for index in range(3) if bounds[2 * index] == bounds[2 * index + 1]]
                 return flat[0] if len(flat) == 1 else None
     return None
+
+
+def _home_slice_is_2d(params: Mapping[str, Any]) -> bool:
+    """数据服务会按单层切片返回 ``MAP_2D`` 的主页参数（``slice_axis`` / ``slice_info``）。
+
+    与 ``core.data.capture_view_data`` 的解析同口径：显式 ``slice_axis`` 优先，其次
+    ``slice_info.axis``。3D 裁剪塌缩一根轴（``crop_regions`` / ``crop_bounds``）仍返回
+    三维薄片，不在此列。
+    """
+    if params.get("slice_axis") is not None:
+        return True
+    info = params.get("slice_info")
+    return isinstance(info, Mapping) and info.get("axis") is not None
+
+
+def _slice_2d_regions(params: Mapping[str, Any]) -> list:
+    """主页单层切片页上的二维裁剪区域（``view == "2d"``）。"""
+    regions = params.get("crop_regions")
+    if not isinstance(regions, (list, tuple)):
+        return []
+    return [
+        region for region in regions
+        if isinstance(region, Mapping) and str(region.get("view") or "") == "2d"
+    ]
+
+
+def _slice_2d_context(snapshot: Any, page: Any, data: Any) -> Dict[str, Any]:
+    """主页单层切片结果的二维裁剪上下文（与裁剪工具的上下文同口径）。
+
+    坐标取完整源坐标，``plot_logical_bounds`` 记录当前显示范围在完整网格里的位置，
+    选区的 ``logical_bounds`` 因此能与裁剪工具写入的索引对齐。
+    """
+    axes = tuple(getattr(snapshot, "axes", ()) or ())[:2]
+    if len(axes) < 2:
+        raise ValueError("主页单层切片页缺少二维坐标轴。")
+    x_axis, y_axis = axes[0], axes[1]
+    x_key, y_key = _axis_role(x_axis, 0), _axis_role(y_axis, 1)
+    if x_key == y_key or x_key not in _SPATIAL_ROLES or y_key not in _SPATIAL_ROLES:
+        raise ValueError("主页单层切片页的坐标轴角色无效。")
+    normal_role = next(role for role in _SPATIAL_ROLES if role not in (x_key, y_key))
+    normal_position = _SPATIAL_ROLES.index(normal_role)
+    array = np.asarray(snapshot.array)
+    source_id = str(
+        getattr(page, "source_id", None) or getattr(snapshot, "source_id", "") or ""
+    )
+    full_axes: Dict[str, Any] = {}
+    if data is not None and source_id:
+        try:
+            for axis in tuple(data.list_axes(source_id) or ()):
+                role = str(getattr(axis, "role", "") or "").strip().upper()
+                if role in _SPATIAL_ROLES:
+                    full_axes[role] = axis
+        except Exception:
+            full_axes = {}
+    coords: Dict[str, np.ndarray] = {}
+    for role in _SPATIAL_ROLES:
+        axis = full_axes.get(role)
+        if axis is None:
+            axis = x_axis if role == x_key else y_axis if role == y_key else None
+        values = (
+            np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+            if axis is not None else np.asarray([], dtype=np.float64)
+        )
+        if not values.size:
+            raise ValueError(f"主页单层切片页缺少 {role} 轴坐标。")
+        coords[role] = values
+    full_shape = tuple(int(coords[role].size) for role in _SPATIAL_ROLES)
+    x_low, x_up = HomePageProvider._match_axis_bounds(
+        coords[x_key], np.asarray(x_axis.values, dtype=np.float64).reshape(-1),
+        full_shape[_SPATIAL_ROLES.index(x_key)],
+    )
+    y_low, y_up = HomePageProvider._match_axis_bounds(
+        coords[y_key], np.asarray(y_axis.values, dtype=np.float64).reshape(-1),
+        full_shape[_SPATIAL_ROLES.index(y_key)],
+    )
+    if (x_up - x_low + 1, y_up - y_low + 1) != tuple(array.shape):
+        raise ValueError("主页单层切片页的显示范围与完整网格不一致。")
+    metadata = getattr(snapshot, "metadata", None)
+    slice_meta = metadata.get("slice") if isinstance(metadata, Mapping) else None
+    index = 0
+    if isinstance(slice_meta, Mapping) and str(slice_meta.get("axis", "")).strip().upper() == normal_role:
+        try:
+            index = max(0, int(slice_meta.get("index", 0) or 0))
+        except (TypeError, ValueError):
+            index = 0
+    index = min(index, full_shape[normal_position] - 1)
+    data_bounds = [0] * 6
+    for role, (low, high) in (
+        (x_key, (x_low, x_up)), (y_key, (y_low, y_up)), (normal_role, (index, index)),
+    ):
+        position = _SPATIAL_ROLES.index(role)
+        data_bounds[2 * position] = int(low)
+        data_bounds[2 * position + 1] = int(high)
+    context: Dict[str, Any] = {
+        "view": "2d",
+        "data": array,
+        "coords": coords,
+        "full_shape": full_shape,
+        "data_bounds": tuple(data_bounds),
+        "plot_axes": {
+            "x_key": x_key,
+            "y_key": y_key,
+            "x_label": str(getattr(x_axis, "label", "") or x_key),
+            "y_label": str(getattr(y_axis, "label", "") or y_key),
+        },
+        "plot_logical_bounds": {
+            "x_low": int(x_low), "x_up": int(x_up), "y_low": int(y_low), "y_up": int(y_up),
+        },
+        "slice_info": {"axis": normal_position, "index": int(index)},
+        "rotation_angle": float(getattr(snapshot, "rotation_deg", 0.0) or 0.0),
+        "e_flip": bool(getattr(snapshot, "e_flipped", False)),
+        "crop_empty": not bool(np.any(np.isfinite(array))) if array.size else True,
+    }
+    mask = getattr(snapshot, "mask", None)
+    if mask is not None and np.asarray(mask).shape == array.shape:
+        context["spatial_valid_mask"] = np.asarray(mask, dtype=bool)
+    return context
+
+
+def _rotate_single_slice(snapshot, data, page_id):
+    """Resample before extracting the plane, preserving raw capture semantics."""
+    meta = snapshot.metadata or {}
+    plane = meta.get("slice")
+    angle = snapshot.rotation_deg
+    if not plane or meta.get("rotation_applied") or abs(angle) < 1e-6:
+        return snapshot
+    source = data.capture_view_data(page_id=page_id, scope="source_raw")
+    volume = np.asarray(source.array)
+    if volume.ndim == 4:
+        if meta.get("time_range") and meta.get("aggregation") == "time_interval_sum":
+            low, high = meta["time_range"]
+            volume = volume[..., low:high + 1].sum(axis=3, dtype=np.float32)
+        else:
+            volume = volume[..., int(meta.get("frame_index") or 0)]
+    axis = _SPATIAL_ROLES.index(plane["axis"])
+    index = int(plane["index"])
+    bounds = meta.get("crop_bounds")
+    region = [slice(None)] * 3
+    if bounds:
+        region = [slice(bounds[i], bounds[i + 1] + 1) for i in (0, 2, 4)]
+    region[axis] = slice(index, index + 1)
+    slab = rotate_volume_xy(volume, angle, region=tuple(region))
+    return replace(snapshot, array=slab.squeeze(axis), metadata={**meta, "rotation_applied": True})
+
+
+def _apply_slice_2d_regions(snapshot: Any, params: Mapping[str, Any], page: Any, data: Any) -> Any:
+    """按页参数重放二维裁剪 / 置空区域，返回裁剪后的单层切片快照（仍按横纵轴顺序）。"""
+    regions = _slice_2d_regions(params)
+    if not regions:
+        return snapshot
+    context = _slice_2d_context(snapshot, page, data)
+    rotation_angle = float(context.get("rotation_angle") or 0.0)
+    replayed = replay_crop_regions(context, regions, rotation_angle=rotation_angle)
+    if replayed.get("crop_empty"):
+        raise ValueError("裁剪范围内没有有效数据。")
+    data_out = np.asarray(replayed["data"])
+    bounds = dict(replayed.get("plot_logical_bounds") or context["plot_logical_bounds"])
+    plot_axes = dict(replayed.get("plot_axes") or context["plot_axes"])
+    x_key, y_key = str(plot_axes.get("x_key")), str(plot_axes.get("y_key"))
+    coords = context["coords"]
+    x_values = np.asarray(coords[x_key], dtype=np.float64).reshape(-1)[
+        int(bounds["x_low"]): int(bounds["x_up"]) + 1
+    ]
+    y_values = np.asarray(coords[y_key], dtype=np.float64).reshape(-1)[
+        int(bounds["y_low"]): int(bounds["y_up"]) + 1
+    ]
+    if tuple(data_out.shape) != (x_values.size, y_values.size):
+        raise ValueError("主页单层切片页的裁剪结果与坐标范围不一致。")
+    axes = tuple(getattr(snapshot, "axes", ()) or ())[:2]
+    new_axes = (_axis_with_values(axes[0], x_values), _axis_with_values(axes[1], y_values))
+    normal_role = next(role for role in _SPATIAL_ROLES if role not in (x_key, y_key))
+    index = int(context["slice_info"]["index"])
+    crop_bounds = [0] * 6
+    for role, (low, high) in (
+        (x_key, (int(bounds["x_low"]), int(bounds["x_up"]))),
+        (y_key, (int(bounds["y_low"]), int(bounds["y_up"]))),
+        (normal_role, (index, index)),
+    ):
+        position = _SPATIAL_ROLES.index(role)
+        crop_bounds[2 * position] = low
+        crop_bounds[2 * position + 1] = high
+    metadata = dict(getattr(snapshot, "metadata", None) or {})
+    metadata["crop_bounds"] = tuple(crop_bounds)
+    metadata["crop_regions_applied"] = len(regions)
+    metadata["result_shape"] = tuple(int(size) for size in data_out.shape)
+    mask = getattr(snapshot, "mask", None)
+    new_mask = None
+    if mask is not None and np.asarray(mask).shape == np.asarray(snapshot.array).shape:
+        mask_context = dict(
+            context,
+            data=np.asarray(mask, dtype=np.float32),
+            spatial_valid_mask=None,
+            crop_empty=False,
+        )
+        try:
+            mask_replayed = replay_crop_regions(mask_context, regions, rotation_angle=rotation_angle)
+            mask_data = np.asarray(mask_replayed["data"])
+            new_mask = np.isfinite(mask_data) & (mask_data > 0)
+        except Exception:
+            new_mask = None
+    return replace(
+        snapshot,
+        array=np.ascontiguousarray(data_out),
+        axes=new_axes,
+        mask=new_mask,
+        metadata=metadata,
+    )
 
 
 def _home_slice_index(params: Mapping[str, Any], axis_index: int, space: AxisSpace) -> Optional[int]:
@@ -457,7 +667,16 @@ class HomePageProvider:
     requires_source = True
     can_duplicate = True
     surface_kind = "3d"
-    export_formats: tuple = ()
+    export_formats: tuple = ("npz", "mat")
+
+    def surface_kind_for(self, page: Any) -> str:
+        """按页面解析渲染面：主页停在单层切片态时按二维出图（与 1.x 主页切片页同口径）。
+
+        只有显式切片参数会让数据服务返回 ``MAP_2D``；3D 裁剪塌缩一根轴仍返回三维薄片，
+        保持 3D 渲染面与 3D 工具栏。
+        """
+        params = _page_params(page)
+        return "2d" if _home_slice_is_2d(params) else "3d"
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         raw = init_args.get("params") if isinstance(init_args, Mapping) else {}
@@ -473,6 +692,12 @@ class HomePageProvider:
             raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "主页渲染需要 core.data 服务。")
         snapshot = data.capture_view_data(page_id=page_id, scope="displayed_current")
         params = _page_params(page)
+        if isinstance(snapshot, DataSnapshot) and snapshot.kind is DataKind.MAP_2D:
+            # 单层切片页上的二维裁剪 / 置空必须落到渲染结果里，不能只登记参数。
+            snapshot = _rotate_single_slice(snapshot, data, page_id)
+            snapshot = _apply_slice_2d_regions(snapshot, params, page, data)
+        if isinstance(snapshot, DataSnapshot):
+            snapshot = display_map(snapshot)
         keys = (
             "crop_regions",
             "local_enhancement",
@@ -488,8 +713,33 @@ class HomePageProvider:
         if snapshot.kind is not DataKind.VOLUME_3D or array.ndim != 3:
             metadata = integrate_metadata(params, array.shape, context=None, base=snapshot.metadata)
             return replace(snapshot, metadata=metadata)
+        return self._volume_model(page, data, snapshot, params)
+
+    def prepare_volume_preview(self, page, data, snapshot, *, previous=None):
+        """在 UI 线程解析服务依赖，只把大体数据的 CPU 显示映射交给工作线程。"""
+        if (not isinstance(snapshot, DataSnapshot) or snapshot.kind is not DataKind.VOLUME_3D
+                or snapshot.array.ndim != 3 or snapshot.array.size < 500_000):
+            return None
+        from bandscope.core.display_style import is_independent
+        from bandscope.processing import gpu_display
+
+        params = _page_params(page)
+        enhancement = params.get("local_enhancement") or {}
+        if (gpu_display.enabled() or not is_independent(params.get("display_style"))
+                or not isinstance(enhancement, Mapping) or enhancement.get("regions")):
+            return None
+        return self._volume_model(
+            page, data, snapshot, copy.deepcopy(params), defer=True, previous=previous
+        )
+
+    @staticmethod
+    def _volume_model(page, data, snapshot, params, *, defer=False, previous=None):
+        array = np.asarray(snapshot.array)
         role_coords = _coords_by_role(snapshot.axes)
         full_shape = tuple(int(size) for size in array.shape)
+        source_id = str(
+            getattr(page, "source_id", None) or getattr(snapshot, "source_id", "") or ""
+        )
         rotation_angle = float(
             params.get("rotation_deg", getattr(snapshot, "rotation_deg", 0.0)) or 0.0
         )
@@ -569,17 +819,43 @@ class HomePageProvider:
             _axis_with_values(axis, coords_new[_axis_role(axis, index)])
             for index, axis in enumerate(snapshot.axes[:3])
         )
-        metadata = integrate_metadata(params, data_out.shape, context=context, base=snapshot.metadata)
-        metadata["rotation_deg"] = float(rotation_angle)
-        if rotated:
-            metadata["rotation_applied"] = True
-        return replace(
-            snapshot,
-            array=np.ascontiguousarray(data_out),
-            axes=new_axes,
-            rotation_deg=rotation_angle,
-            metadata=metadata,
+        # 重放使用局部索引，网格与坐标轴需要完整源中的绝对边界。
+        render_meta = dict(snapshot.metadata or {})
+        if regions and render_meta.get("source_shape") is not None:
+            prior = render_meta.get("crop_bounds")
+            offsets = (0, 0, 0)
+            if isinstance(prior, (list, tuple, np.ndarray)) and len(prior) == 6:
+                offsets = tuple(int(prior[i]) for i in (0, 2, 4))
+            render_meta["crop_bounds"] = tuple(
+                int(value) + offsets[i // 2] for i, value in enumerate(bounds)
+            )
+        # 增强通道和画布按同一完整域计算间距。
+        render_spacing = resolve_render_spacing(
+            data,
+            source_id,
+            render_meta,
+            tuple(int(size) for size in np.asarray(data_out).shape),
         )
+        context = dict(context)
+        context["spacing"] = render_spacing
+
+        def finish():
+            metadata = integrate_metadata(
+                params, data_out.shape, context=context, base=render_meta,
+                previous=previous if data_out is snapshot.array else None,
+            )
+            metadata["rotation_deg"] = float(rotation_angle)
+            if rotated:
+                metadata["rotation_applied"] = True
+            return replace(
+                snapshot,
+                array=np.ascontiguousarray(data_out),
+                axes=new_axes,
+                rotation_deg=rotation_angle,
+                metadata=metadata,
+            )
+
+        return finish if defer else finish()
 
     def create_view_controller(self, view_id: str, page: Any, parent_widget: Any, ctx: Any) -> HomeViewController:
         return HomeViewController(view_id, page, ctx)
@@ -594,6 +870,188 @@ class HomePageProvider:
 
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return _normalize_home_params(payload if isinstance(payload, Mapping) else {})
+
+    def export_dialog_info(self, page: Any, data: Any = None) -> Dict[str, Any]:
+        return {
+            "title": "Save current slice cube",
+            "default_name": "slice_cube.mat",
+            "allow_tabular": False,
+        }
+
+    @staticmethod
+    def _axis_by_role(snapshot: Any) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        for index, axis in enumerate(tuple(getattr(snapshot, "axes", ()) or ())[:3]):
+            role = str(getattr(axis, "role", "") or "").strip().upper()
+            if role not in ("X", "Y", "E"):
+                role = ("X", "Y", "E")[index % 3]
+            result[role] = axis
+        return result
+
+    @staticmethod
+    def _match_axis_bounds(raw_values: np.ndarray, shown_values: np.ndarray, size: int) -> tuple:
+        raw = np.asarray(raw_values, dtype=np.float64).reshape(-1)
+        shown = np.asarray(shown_values, dtype=np.float64).reshape(-1)
+        if raw.size == 0 or shown.size == 0:
+            return 0, max(int(size) - 1, 0)
+        def nearest(value: float) -> Optional[int]:
+            hits = np.nonzero(np.isclose(raw, float(value), rtol=1e-7, atol=1e-9))[0]
+            return int(hits[0]) if hits.size else None
+        low = nearest(shown[0])
+        high = nearest(shown[-1])
+        if low is None and shown.size:
+            low = int(np.argmin(np.abs(raw - float(shown[0]))))
+        if high is None and shown.size:
+            high = int(np.argmin(np.abs(raw - float(shown[-1]))))
+        low = max(0, min(int(size) - 1, int(low if low is not None else 0)))
+        high = max(0, min(int(size) - 1, int(high if high is not None else int(size) - 1)))
+        return min(low, high), max(low, high)
+
+    def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
+        fmt = str(format_id or "").strip().lower()
+        if fmt not in self.export_formats:
+            raise ContractError(
+                ErrorCode.UNSUPPORTED_FORMAT,
+                f"{self.page_kind} 不支持导出格式：{format_id!r}",
+            )
+        if data is None:
+            raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "主页导出需要 core.data 服务。")
+        page_id = str(getattr(page, "page_id", "") or "")
+        try:
+            raw = data.capture_view_data(page_id=page_id, scope="source_raw")
+        except Exception as exc:
+            raise ContractError(ErrorCode.INPUT_UNAVAILABLE, f"无法读取主页来源数据：{exc}") from exc
+        raw_array = np.asarray(getattr(raw, "array"))
+        if raw_array.ndim == 4:
+            sample_source = raw_array
+            has_time = True
+        elif raw_array.ndim == 3:
+            sample_source = raw_array
+            has_time = False
+        else:
+            raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "主页来源数据必须是 3D 或 4D 体。")
+        raw_axes_by_role = self._axis_by_role(raw)
+        raw_coords = {}
+        for role in ("X", "Y", "E"):
+            axis = raw_axes_by_role.get(role)
+            raw_coords[role] = (
+                np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+                if axis is not None else np.arange(sample_source.shape[("X", "Y", "E").index(role)], dtype=np.float64)
+            )
+        bounds = [(0, int(sample_source.shape[i]) - 1) for i in range(3)]
+        params = _page_params(page)
+        explicit_crop = params.get("crop_bounds")
+        if isinstance(explicit_crop, (list, tuple, np.ndarray)) and len(explicit_crop) == 6:
+            try:
+                for i in range(3):
+                    low = max(0, min(int(sample_source.shape[i]) - 1, int(explicit_crop[2 * i])))
+                    high = max(low, min(int(sample_source.shape[i]) - 1, int(explicit_crop[2 * i + 1])))
+                    bounds[i] = (min(low, high), max(low, high))
+            except (TypeError, ValueError):
+                pass
+        if params.get("crop_regions"):
+            try:
+                displayed = self.compute_render_model(page, data, None)
+                shown_axes = self._axis_by_role(displayed)
+                for i, role in enumerate(("X", "Y", "E")):
+                    shown = np.asarray(
+                        getattr(shown_axes.get(role), "values", ()), dtype=np.float64
+                    ).reshape(-1)
+                    if shown.size:
+                        bounds[i] = self._match_axis_bounds(
+                            raw_coords[role], shown, int(sample_source.shape[i])
+                        )
+            except Exception:
+                pass
+        x_low, x_high = bounds[0]
+        y_low, y_high = bounds[1]
+        e_low, e_high = bounds[2]
+        sliced = sample_source[x_low:x_high + 1, y_low:y_high + 1, e_low:e_high + 1]
+        payload: Dict[str, Any] = {
+            "sample": np.asarray(sliced, dtype=np.float32),
+            "kx": np.asarray(raw_coords["X"][x_low:x_high + 1], dtype=np.float32),
+            "ky": np.asarray(raw_coords["Y"][y_low:y_high + 1], dtype=np.float32),
+            "E": np.asarray(raw_coords["E"][e_low:e_high + 1], dtype=np.float32),
+        }
+        scan = getattr(raw, "scan", None)
+        delay = None
+        scan_type = None
+        scan_name = None
+        scan_unit = None
+        if scan is not None:
+            try:
+                values = np.asarray(getattr(scan, "values", ()), dtype=np.float64).reshape(-1)
+                if values.size:
+                    delay = values
+            except Exception:
+                delay = None
+            scan_type = str(getattr(scan, "scan_type", "") or "") or None
+            scan_name = str(getattr(scan, "label", "") or "") or None
+            scan_unit = str(getattr(scan, "unit", "") or "") or None
+        if delay is None:
+            delay = np.asarray([], dtype=np.float64)
+        low_t, high_t = 0, max(int(delay.size) - 1, 0)
+        for key in ("time_range",):
+            raw_range = params.get(key)
+            if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+                try:
+                    a, b = sorted((int(raw_range[0]), int(raw_range[1])))
+                    low_t = max(0, min(max(int(delay.size) - 1, 0), a))
+                    high_t = max(low_t, min(max(int(delay.size) - 1, 0), b))
+                except (TypeError, ValueError):
+                    pass
+        if params.get("frame_index") is not None:
+            try:
+                frame = max(0, min(max(int(delay.size) - 1, 0), int(params.get("frame_index"))))
+                low_t = high_t = frame
+            except (TypeError, ValueError):
+                pass
+        non_time_scan = bool(scan_type and str(scan_type).strip().lower() != "time")
+        if non_time_scan and delay.size:
+            payload.update(
+                {
+                    "scan_coordinates": delay.copy(),
+                    "scan_type": np.asarray([str(scan_type)]),
+                    "scan_name": np.asarray([str(scan_name or scan_type)]),
+                    "scan_unit": np.asarray([str(scan_unit or "")]),
+                    "scan_range": np.asarray(
+                        sorted((float(delay[low_t]), float(delay[high_t]))), dtype=np.float64
+                    ),
+                    "scan_indices": np.asarray([low_t, high_t], dtype=np.int32),
+                }
+            )
+        else:
+            payload["time"] = np.asarray(delay, dtype=np.float32) if has_time or delay.size else np.asarray(delay, dtype=np.float32)
+        cropped = (
+            x_low != 0 or x_high != int(sample_source.shape[0]) - 1
+            or y_low != 0 or y_high != int(sample_source.shape[1]) - 1
+            or e_low != 0 or e_high != int(sample_source.shape[2]) - 1
+        )
+        payload["data_scope_id"] = np.asarray(["full"])
+        payload["data_scope_label"] = np.asarray(["完整数据"])
+        if cropped:
+            payload["crop_bounds"] = np.asarray(
+                [x_low, x_high, y_low, y_high, e_low, e_high], dtype=np.int32
+            )
+        if fmt == "npz":
+            buffer = io.BytesIO()
+            np.savez(buffer, **{str(key): np.asarray(value) for key, value in payload.items()})
+            return ExportPayload(
+                format_id="npz",
+                suggested_filename="slice_cube.npz",
+                mime_type="application/octet-stream",
+                data=buffer.getvalue(),
+            )
+        from scipy.io import savemat
+
+        buffer = io.BytesIO()
+        savemat(buffer, {str(key): np.asarray(value) for key, value in payload.items()})
+        return ExportPayload(
+            format_id="mat",
+            suggested_filename="slice_cube.mat",
+            mime_type="application/octet-stream",
+            data=buffer.getvalue(),
+        )
 
     def interval_binding(self, page: Any, axes: Any, *, kind: str) -> Optional[IntervalBinding]:
         """可选协议：主页的时间轴 / 单层切片轴区间绑定。"""
@@ -731,11 +1189,6 @@ class HomePageProvider:
             data_key=data_key,
         )
 
-    def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
-        raise ContractError(
-            ErrorCode.UNSUPPORTED_FORMAT,
-            f"主页暂不支持导出格式：{format_id!r}",
-        )
 
 
 __all__ = ["HomePageProvider", "HomeViewController"]

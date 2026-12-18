@@ -2,8 +2,9 @@
 """core.export 的随附默认实现：按页型声明格式分派导出器，零静默降级。"""
 from __future__ import annotations
 
+import copy
 import os
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -12,12 +13,19 @@ from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload, ExportReceipt, ExporterProvider
 from bandscope.contracts.services import (
     CORE_DATA,
+    CORE_PERSISTENCE,
     CORE_WORKSPACE,
     EXT_EXPORTERS,
     EXT_PAGE_TYPES,
 )
 
 PLUGIN_ID = "builtin.export"
+
+
+def page_params_for_recipe(page: Any) -> Dict[str, Any]:
+    from .publication_state import page_params
+
+    return page_params(page)
 
 #: 出版图格式必须由页型提供者通过 export_payload 产出，禁止绕过提供者回退通用渲染通道。
 _FIGURE_FORMATS = frozenset({"png", "pdf", "svg"})
@@ -135,18 +143,41 @@ class ExportService:
         )
 
     # ------------------------------------------------------------------ 契约方法
+    def _provider_formats(self, provider: Any, page: Any) -> Tuple[str, ...]:
+        getter = getattr(provider, "export_formats_for", None)
+        if callable(getter):
+            try:
+                declared = getter(page)
+                if declared is not None:
+                    return tuple(
+                        str(item) for item in declared if str(item or "").strip()
+                    )
+            except Exception:
+                pass
+        return tuple(
+            str(item) for item in (getattr(provider, "export_formats", ()) or ())
+            if str(item or "").strip()
+        )
+
+    def _formats_for_page(self, page: Any, provider: Any) -> Tuple[str, ...]:
+        formats = list(self._provider_formats(provider, page))
+        try:
+            from . import axis_integral
+
+            for item in axis_integral.supported_formats(page):
+                if item not in formats:
+                    formats.append(item)
+        except Exception:
+            pass
+        return tuple(formats)
+
     def list_formats(self, page_id: str) -> Sequence[str]:
         if self._disposed:
             return ()
         page, provider, failure = self._page_and_provider(page_id)
         if failure is not None or provider is None or page is None:
             return ()
-        formats = []
-        for item in tuple(getattr(provider, "export_formats", ()) or ()):
-            text = str(item or "").strip()
-            if text:
-                formats.append(text)
-        return tuple(formats)
+        return self._formats_for_page(page, provider)
 
     def capture_page_snapshot(self, page_id: str) -> DataSnapshot:
         """抓取指定页面的只读 DataSnapshot（供插件内 Blender 编排等复用）。"""
@@ -174,12 +205,59 @@ class ExportService:
                 code = ErrorCode.INPUT_UNAVAILABLE
             raise BandScopeError(code, failure.message)
         assert page is not None and provider is not None
-        data = self._snapshot_for_page(page, provider, self._get_service(CORE_DATA))
-        return publication_snapshot_from_data(
+        data_service = self._get_service(CORE_DATA)
+        snapshot = self._publication_snapshot_for_page(page, provider, data_service)
+        snapshot.source_page_id = str(getattr(page, "page_id", "") or "") or snapshot.source_page_id
+        if not snapshot.source_page_title:
+            snapshot.source_page_title = str(getattr(page, "title", "") or "")
+        if not snapshot.source_session_id:
+            snapshot.source_session_id = str(getattr(page, "source_id", "") or "") or None
+        recipe, error = self._capture_view_recipe(str(page_id))
+        if recipe is not None:
+            snapshot.view_recipe = recipe
+            snapshot.recipe_error = ""
+        else:
+            snapshot.view_recipe = None
+            snapshot.recipe_error = str(error or "missing scientific state")
+        return snapshot
+
+    def _publication_snapshot_for_page(self, page: Any, provider: Any, data_service: Any) -> Any:
+        from bandscope.exporting.publication_models import PublicationSnapshot
+
+        hook = getattr(provider, "publication_snapshot", None)
+        result = None
+        if callable(hook):
+            result = hook(page, data_service)
+            if isinstance(result, PublicationSnapshot):
+                return result
+            if isinstance(result, Mapping):
+                result = None
+            elif result is not None:
+                return result
+        model = None
+        compute = getattr(provider, "compute_render_model", None)
+        if callable(compute):
+            model = compute(page, data_service, None)
+        if isinstance(model, Mapping) or (model is not None and not isinstance(model, DataSnapshot)
+                                          and not hasattr(model, "array")
+                                          and not hasattr(model, "y")):
+            # 多曲线/比较/对数等页型必须由提供者显式提供出版快照契约，禁止回退到来源原始数据。
+            raise BandScopeError(
+                ErrorCode.INPUT_UNAVAILABLE,
+                f"页型 {getattr(page, 'page_kind', '')} 的结果不是只读快照，且提供者未实现公开出版快照契约。",
+            )
+        data = self._snapshot_from_model(page, model, data_service)
+        from .publication_state import publication_snapshot_from_data as _freeze
+
+        snapshot = _freeze(
             page,
             data,
             source_session_id=str(getattr(page, "source_id", "") or "") or None,
+            data_service=data_service,
+            ctx=self._ctx,
+            workspace=self._workspace(),
         )
+        return snapshot
 
     def _snapshot_for_page(self, page: Any, provider: Any, data_service: Any) -> DataSnapshot:
         compute = getattr(provider, "compute_render_model", None)
@@ -187,28 +265,33 @@ class ExportService:
         cancel = None
         if callable(compute):
             model = compute(page, data_service, cancel)
+        return self._snapshot_from_model(page, model, data_service)
+
+    def _snapshot_from_model(self, page: Any, model: Any, data_service: Any) -> DataSnapshot:
         if isinstance(model, DataSnapshot):
             return model
+        if model is None or isinstance(model, Mapping):
+            # 禁止把结果上下文（比较/对数/曲线组 dict）静默回退为来源原始数据。
+            raise BandScopeError(
+                ErrorCode.INPUT_UNAVAILABLE,
+                "页型提供者未返回只读 DataSnapshot；请由提供者实现公开快照/载荷契约。",
+            )
         # 兼容返回 Curve / Map2D / 通用带 array+axes 的对象
-        if model is not None:
-            array = getattr(model, "array", None)
-            axes = tuple(getattr(model, "axes", ()) or ())
-            if array is not None:
-                if not axes:
-                    axes = tuple(getattr(model, "axes", ()) or ())
-                if len(axes) >= 2:
-                    xs = getattr(axes[0], "values", None)
-                    ys = getattr(axes[1], "values", None)
-                    if xs is not None and ys is not None:
-                        return DataSnapshot(
-                            scope=getattr(model, "scope", DataScope.DISPLAYED_CURRENT),
-                            kind=getattr(model, "kind", None) or _snapshot_kind_for_array(array),
-                            source_id=str(getattr(model, "source_id", "") or ""),
-                            array=np.asarray(array),
-                            axes=tuple(axes[:3]),
-                            data_generation=int(getattr(model, "data_generation", 0) or 0),
-                            page_id=str(getattr(page, "page_id", "") or ""),
-                        )
+        array = getattr(model, "array", None)
+        axes = tuple(getattr(model, "axes", ()) or ())
+        if array is not None and len(axes) >= 2:
+            xs = getattr(axes[0], "values", None)
+            ys = getattr(axes[1], "values", None)
+            if xs is not None and ys is not None:
+                return DataSnapshot(
+                    scope=getattr(model, "scope", DataScope.DISPLAYED_CURRENT),
+                    kind=getattr(model, "kind", None) or _snapshot_kind_for_array(array),
+                    source_id=str(getattr(model, "source_id", "") or ""),
+                    array=np.asarray(array),
+                    axes=tuple(axes[:3]),
+                    data_generation=int(getattr(model, "data_generation", 0) or 0),
+                    page_id=str(getattr(page, "page_id", "") or ""),
+                )
         # 返回对象为 Curve / Map2D 契约类型
         try:
             from bandscope.contracts.data import AxisSpec, Curve, Map2D
@@ -245,14 +328,6 @@ class ExportService:
                 data_generation=0,
                 page_id=str(getattr(page, "page_id", "") or ""),
             )
-        if data_service is not None:
-            try:
-                return data_service.capture_view_data(
-                    page_id=str(getattr(page, "page_id", "") or ""),
-                    scope="displayed_current",
-                )
-            except Exception as exc:
-                self._log_warning(f"抓取页面导出快照失败：{exc}")
         raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "无法取得页面导出数据。")
 
     def _write_payload(self, payload: Any, target_path: str, format_id: str, overwrite: bool) -> ExportReceipt:
@@ -327,7 +402,7 @@ class ExportService:
                 bytes_written=0,
             )
         assert page is not None and provider is not None
-        supported = tuple(str(item) for item in (getattr(provider, "export_formats", ()) or ()))
+        supported = self._formats_for_page(page, provider)
         if fmt not in supported:
             return self._fail(
                 ErrorCode.UNSUPPORTED_FORMAT,
@@ -341,6 +416,24 @@ class ExportService:
         if os.path.exists(target) and not overwrite:
             return self._fail(ErrorCode.FILE_EXISTS, f"目标文件已存在：{target}", format_id=fmt, path=target)
         data_service = self._get_service(CORE_DATA)
+        try:
+            from . import axis_integral
+
+            if axis_integral.handles(page, fmt):
+                payload = axis_integral.build_payload(
+                    page, fmt, data_service, self._workspace(), provider
+                )
+                if payload is not None:
+                    return self._write_payload(payload, target, fmt, overwrite)
+        except BandScopeError as exc:
+            return self._fail(exc.code, exc.message, format_id=fmt, path=target)
+        except Exception as exc:
+            return self._fail(
+                ErrorCode.OUTPUT_VALIDATION_FAILED,
+                f"轴积分页导出载荷生成失败：{exc}",
+                format_id=fmt,
+                path=target,
+            )
         publication_format = fmt in _FIGURE_FORMATS
         # 1) 页型提供者自己的 export_payload 优先（可产出专用载荷）
         payload_method = getattr(provider, "export_payload", None)
@@ -420,6 +513,369 @@ class ExportService:
             )
         return self._fail(ErrorCode.OUTPUT_VALIDATION_FAILED, "导出器未返回有效回执。", format_id=fmt, path=target)
 
+    # ------------------------------------------------------------------ 复现配方
+    def _recipe_plain(self, value: Any) -> Any:
+        from bandscope.core.view_recipe import RecipeError, plain
+
+        try:
+            return plain(value)
+        except RecipeError:
+            if isinstance(value, Mapping):
+                return {str(k): self._recipe_plain(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [self._recipe_plain(v) for v in value]
+            if isinstance(value, float) and not np.isfinite(value):
+                return None
+            return str(value)
+
+    def _unwrap_recipe_result(self, result: Any) -> Optional[Dict[str, Any]]:
+        from bandscope.core.view_recipe import (
+            RECIPE_SCHEMA_VERSION,
+            migrate_document_to_schema8,
+            validate_recipe_schema8,
+        )
+
+        if result is None:
+            return None
+        doc = result
+        if isinstance(result, Mapping):
+            if result.get("ok") is False or (
+                "code" in result and "schema_version" not in result and "pages" not in result
+            ):
+                return None
+            if isinstance(result.get("document"), Mapping):
+                doc = result["document"]
+            elif "pages" not in result and isinstance(result.get("data"), Mapping):
+                doc = result["data"]
+        elif not isinstance(doc, Mapping):
+            candidate = getattr(result, "document", None) or getattr(result, "data", None)
+            if isinstance(candidate, Mapping):
+                doc = candidate
+        if not isinstance(doc, Mapping):
+            return None
+        version = doc.get("schema_version")
+        if isinstance(version, str) and version.strip().isdigit():
+            version = int(version.strip())
+        try:
+            normalized = None
+            if version == RECIPE_SCHEMA_VERSION:
+                normalized = validate_recipe_schema8(copy.deepcopy(dict(doc)))
+            elif isinstance(version, int) and 1 <= version < RECIPE_SCHEMA_VERSION and "pages" in doc:
+                normalized = migrate_document_to_schema8(copy.deepcopy(dict(doc)))
+            if normalized is None:
+                return None
+            # 复现文件不写机器绝对路径（G2-027）；来源以 SHA-256 / 身份字段重定位。
+            sources = normalized.get("sources")
+            if isinstance(sources, list):
+                for source in sources:
+                    if isinstance(source, dict):
+                        source.pop("path", None)
+                        source.pop("file_path", None)
+            return normalized
+        except Exception:
+            return None
+        return None
+
+    def _recipe_denial_text(self, result: Any) -> str:
+        if result is None:
+            return ""
+        code = getattr(result, "code", None)
+        message = getattr(result, "message", None)
+        if isinstance(result, Mapping):
+            code = result.get("code", code)
+            message = result.get("message", message)
+        if code or message:
+            return str(message or code)
+        return ""
+
+    def _local_view_recipe(self, page_id: str) -> Optional[Dict[str, Any]]:
+        """本地 Schema 8 单图配方（仅持久化服务无公开冻结方法时的显式回退）。"""
+        import hashlib
+        import json
+
+        from bandscope.core.view_recipe import FORMAT, RECIPE_SCHEMA_VERSION, validate_recipe_schema8
+
+        workspace = self._workspace()
+        if workspace is None:
+            return None
+        target = workspace.get_page(str(page_id))
+        if target is None:
+            return None
+        # 单图复现语义（G2-026）：目标页 + 祖先链及其依赖来源页面。
+        ordered: list = []
+        seen = set()
+        queue = [target]
+        while queue:
+            current = queue.pop(0)
+            current_id = str(getattr(current, "page_id", "") or "")
+            if not current_id or current_id in seen:
+                continue
+            seen.add(current_id)
+            ordered.append(current)
+            parent_id = getattr(current, "parent_page_id", None)
+            if parent_id:
+                try:
+                    parent = workspace.get_page(str(parent_id))
+                except Exception:
+                    parent = None
+                if parent is not None:
+                    queue.append(parent)
+            params = page_params_for_recipe(current)
+            refs = [params.get("source_page_id")]
+            for nested_key in ("edc_source", "slice_source", "source_3d"):
+                nested = params.get(nested_key)
+                if isinstance(nested, Mapping):
+                    refs.append(nested.get("source_page_id"))
+                    nested_params = nested.get("params")
+                    if isinstance(nested_params, Mapping):
+                        refs.append(nested_params.get("source_page_id"))
+            for ref in refs:
+                if not ref or str(ref) in seen:
+                    continue
+                try:
+                    ref_page = workspace.get_page(str(ref))
+                except Exception:
+                    ref_page = None
+                if ref_page is not None:
+                    queue.append(ref_page)
+        kept_ids = {str(getattr(page, "page_id", "") or "") for page in ordered}
+        app_version = ""
+        try:
+            from bandscope.app_metadata import APP_VERSION
+
+            app_version = str(APP_VERSION)
+        except Exception:
+            app_version = ""
+        pages_payload = []
+        source_ids = []
+        for page in ordered:
+            kind = str(getattr(page, "page_kind", "") or "")
+            provider = self._real_provider_for(kind)
+            params = page_params_for_recipe(page)
+            payload = None
+            serializer = getattr(provider, "serialize_page", None) if provider is not None else None
+            if callable(serializer):
+                try:
+                    serialized = serializer(page)
+                    if isinstance(serialized, Mapping):
+                        payload = serialized
+                except Exception:
+                    payload = None
+            if payload is None:
+                payload = params
+            payload = {
+                str(key): value for key, value in dict(payload).items()
+                if not str(key).startswith("__bandscope_")
+            }
+            provenance = getattr(page, "provenance", None)
+            provenance = provenance if isinstance(provenance, Mapping) else {}
+            display_state = provenance.get("display_state")
+            display_state = dict(display_state) if isinstance(display_state, Mapping) else {}
+            extra_provenance = {
+                str(key): self._recipe_plain(value)
+                for key, value in provenance.items()
+                if key not in ("params", "display_state")
+            }
+            source_id = getattr(page, "source_id", None)
+            if source_id is not None:
+                extra_provenance.setdefault("source_id", str(source_id))
+                if str(source_id) not in source_ids:
+                    source_ids.append(str(source_id))
+            parent_id = getattr(page, "parent_page_id", None)
+            mapped_parent = str(parent_id) if parent_id and str(parent_id) in kept_ids else None
+            pages_payload.append(
+                {
+                    "page_id": str(getattr(page, "page_id", "") or ""),
+                    "parent_page_id": mapped_parent,
+                    "page_kind": kind,
+                    "owner_plugin_id": str(getattr(page, "owner_plugin_id", "") or ""),
+                    "plugin_version": str(getattr(provider, "plugin_version", "") or "") if provider is not None else "",
+                    "plugin_schema_version": int(getattr(provider, "page_schema_version", 1) or 1) if provider is not None else 1,
+                    "title": str(getattr(page, "title", "") or ""),
+                    "display_state": self._recipe_plain(display_state),
+                    "payload": self._recipe_plain(payload),
+                    "provenance": extra_provenance,
+                }
+            )
+        sources_payload = []
+        try:
+            sources = list(workspace.list_sources() or ())
+        except Exception:
+            sources = []
+        for source in sources:
+            sid = str(getattr(source, "source_id", "") or "")
+            if sid not in source_ids:
+                continue
+            record: Dict[str, Any] = {
+                "source_id": sid,
+                "source_id_kind": "source",
+                "display_name": str(getattr(source, "display_name", "") or ""),
+                "shape": [int(value) for value in (getattr(source, "shape", ()) or ())],
+                "dims": [str(value) for value in (getattr(source, "dims", ()) or ())],
+                "is_active": bool(getattr(source, "is_active", False)),
+                "data_generation": int(getattr(source, "data_generation", 0) or 0),
+                "layout": {},
+            }
+            path = getattr(source, "file_path", None)
+            if path and os.path.isfile(str(path)):
+                try:
+                    digest = hashlib.sha256()
+                    with open(str(path), "rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    record["sha256"] = digest.hexdigest()
+                    record["size"] = int(os.path.getsize(str(path)))
+                except OSError:
+                    pass
+            sources_payload.append(record)
+        views_payload = []
+        try:
+            views = list(workspace.list_views() or ())
+        except Exception:
+            views = []
+        for view in views:
+            page_ref = getattr(view, "page_id", None)
+            if not page_ref or str(page_ref) not in kept_ids:
+                continue
+            state = getattr(view, "view_state", None)
+            state_value = getattr(state, "value", state)
+            if str(state_value) == "empty":
+                continue
+            views_payload.append(
+                {
+                    "view_id": str(getattr(view, "view_id", "") or ""),
+                    "slot_index": int(getattr(view, "slot_index", 0) or 0),
+                    "view_state": "bound",
+                    "page_id": str(page_ref),
+                    "source_id": getattr(view, "source_id", None),
+                    "is_focused": bool(getattr(view, "is_focused", False)),
+                    "is_zoomed": bool(getattr(view, "is_zoomed", False)),
+                }
+            )
+        document = {
+            "format": FORMAT,
+            "schema_version": RECIPE_SCHEMA_VERSION,
+            "app_version": app_version,
+            "pages": pages_payload,
+            "sources": sources_payload,
+            "views": views_payload,
+            "extra": {"target_page_id": str(page_id)},
+        }
+        try:
+            return validate_recipe_schema8(document)
+        except Exception:
+            return None
+
+    def _capture_view_recipe(self, page_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """同一时刻配方：优先持久化服务的公开冻结方法，其次本地 Schema 8 回退。"""
+        errors: List[str] = []
+        persistence = self._get_service(CORE_PERSISTENCE)
+        if persistence is not None:
+            for name in (
+                "capture_view_recipe",
+                "freeze_view_recipe",
+                "capture_recipe_document",
+                "build_view_recipe",
+                "capture_page_recipe",
+                "freeze_page_recipe",
+                "page_recipe_document",
+                "create_view_recipe",
+            ):
+                method = getattr(persistence, name, None)
+                if not callable(method):
+                    continue
+                result = None
+                try:
+                    result = method(str(page_id))
+                except TypeError:
+                    try:
+                        result = method(page_id=str(page_id))
+                    except Exception as exc:
+                        errors.append(str(exc))
+                        continue
+                except Exception as exc:
+                    errors.append(str(exc))
+                    continue
+                doc = self._unwrap_recipe_result(result)
+                if doc is not None:
+                    return doc, ""
+                text = self._recipe_denial_text(result)
+                if text:
+                    errors.append(text)
+        try:
+            document = self._local_view_recipe(str(page_id))
+            if document is not None:
+                return document, ""
+        except Exception as exc:
+            errors.append(str(exc))
+        message = "；".join(item for item in errors if item) or "无法冻结当前页复现配方。"
+        return None, message
+
+    def capture_view_recipe(self, page_id: str) -> Dict[str, Any]:
+        """公开辅助：抓取当前页同一时刻 Schema 8 复现配方（不含路径）。"""
+        recipe, error = self._capture_view_recipe(str(page_id))
+        if recipe is None:
+            raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, error or "无法冻结复现配方。")
+        return recipe
+
+    def dialog_spec(self, page_id: str) -> Dict[str, Any]:
+        """数据导出对话框的按页标题 / 默认名 / 过滤器信息（G5-025）。"""
+        page, provider, failure = self._page_and_provider(page_id)
+        if failure is not None or provider is None or page is None:
+            return {
+                "ok": False,
+                "code": failure.code if failure is not None else ErrorCode.PAGE_NOT_FOUND.value,
+                "message": failure.message if failure is not None else "页面不存在。",
+                "title": "导出数据",
+                "default_name": "",
+                "formats": (),
+                "data_formats": (),
+                "allow_tabular": False,
+            }
+        try:
+            from . import axis_integral
+
+            axis_info = axis_integral.dialog_info(
+                page, self._workspace(), provider, self._get_service(CORE_DATA)
+            )
+        except Exception:
+            axis_info = None
+        info: Dict[str, Any] = {}
+        getter = getattr(provider, "export_dialog_info", None)
+        if callable(getter):
+            try:
+                candidate = getter(page, self._get_service(CORE_DATA))
+                if isinstance(candidate, Mapping):
+                    info = dict(candidate)
+            except Exception:
+                info = {}
+        if axis_info:
+            info = {**info, **axis_info}
+        formats = self._formats_for_page(page, provider)
+        data_formats = [fmt for fmt in ("mat", "npz", "txt", "csv") if fmt in formats]
+        allow_tabular = bool(info.get("allow_tabular", any(fmt in data_formats for fmt in ("txt", "csv"))))
+        if not allow_tabular:
+            data_formats = [fmt for fmt in data_formats if fmt not in ("txt", "csv")]
+        title = str(info.get("title") or "")
+        default_name = str(info.get("default_name") or "")
+        if not title:
+            display_name = str(getattr(provider, "display_name", "") or "当前页面")
+            title = f"导出{display_name}结果"
+        if not default_name:
+            fallback = str(getattr(page, "title", "") or getattr(page, "page_kind", "") or "result")
+            cleaned = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in fallback).strip("._")
+            default_name = f"{cleaned or 'result'}.mat"
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "message": "",
+            "title": title,
+            "default_name": default_name,
+            "formats": tuple(formats),
+            "data_formats": tuple(data_formats),
+            "allow_tabular": allow_tabular,
+        }
+
     def health_check(self) -> bool:
         if self._disposed:
             return False
@@ -440,133 +896,19 @@ def _snapshot_kind_for_array(array: Any) -> DataKind:
     return DataKind.VOLUME_4D
 
 
-def _default_publication_camera() -> Dict[str, Any]:
-    return {
-        "position": (-260.0, -350.0, 280.0),
-        "focal_point": (100.0, 100.0, 100.0),
-        "view_up": (0.0, 0.0, -1.0),
-        "parallel_projection": False,
-        "parallel_scale": 120.0,
-        "view_angle": 35.0,
-        "clipping_range": (1.0, 2000.0),
-    }
-
-
 def publication_snapshot_from_data(
     page: Any,
     data: Any,
     *,
     source_session_id: Optional[str] = None,
 ) -> Any:
-    """把只读 DataSnapshot 适配为出版图 PublicationSnapshot（1D/2D/3D）。"""
-    import datetime
-    import uuid
+    """兼容入口：把只读 DataSnapshot 适配为 PublicationSnapshot（1D/2D/3D）。"""
+    from .publication_state import publication_snapshot_from_data as _impl
 
-    from bandscope.core.display_style import legacy_render_quality
-    from bandscope.contracts.data import DataKind
-    from bandscope.contracts.errors import ContractError
-    from bandscope.exporting.publication_models import PublicationSnapshot
-
-    if not isinstance(data, DataSnapshot):
-        raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "出版图快照需要只读 DataSnapshot。")
-    kind = getattr(data, "kind", None)
-    if kind is DataKind.CURVE_1D or kind is DataKind.MAP_2D:
-        from .exporters import PublicationExporter
-
-        exporter = PublicationExporter()
-        if kind is DataKind.CURVE_1D:
-            snapshot = exporter._snapshot_1d(page, data)
-        else:
-            snapshot = exporter._snapshot_2d(page, data)
-        if source_session_id is not None:
-            snapshot.source_session_id = source_session_id
-        return snapshot
-    if kind is not DataKind.VOLUME_3D:
-        raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "出版图快照只支持 1D / 2D / 3D 页面数据。")
-
-    from bandscope.core.drawing_ratio import legacy_full_spacing
-    from bandscope.exporting.publication_renderers import compute_level_info
-
-    volume = np.asarray(data.array, dtype=np.float32)
-    if volume.ndim != 3 or volume.size == 0:
-        raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "3D 出版图快照需要非空三维体数据。")
-    axes = tuple(getattr(data, "axes", ()) or ())
-    full_shape = tuple(int(value) for value in volume.shape)
-    coords: Dict[str, np.ndarray] = {}
-    coord_sources: Dict[str, str] = {}
-    coord_units: Dict[str, Optional[str]] = {}
-    axis_titles = []
-    for index, key in enumerate(("X", "Y", "E")):
-        axis = axes[index] if len(axes) > index else None
-        values = getattr(axis, "values", None)
-        if values is None:
-            values_array = np.arange(full_shape[index], dtype=np.float64)
-            source = "index"
-        else:
-            values_array = np.asarray(values, dtype=np.float64).reshape(-1)
-            if values_array.size != full_shape[index]:
-                values_array = np.arange(full_shape[index], dtype=np.float64)
-                source = "index"
-            else:
-                source = "file"
-        coords[key] = values_array
-        coord_sources[key] = source
-        unit = getattr(axis, "unit", None)
-        coord_units[key] = str(unit) if isinstance(unit, str) and unit else None
-        label = str(getattr(axis, "label", "") or key)
-        axis_titles.append(f"{label} ({unit})" if coord_units[key] else label)
-    coords["delay"] = np.asarray([], dtype=np.float64)
-    data_bounds = (0, full_shape[0] - 1, 0, full_shape[1] - 1, 0, full_shape[2] - 1)
-    spacing = tuple(float(value) for value in legacy_full_spacing(full_shape))
-    levels = (10.0, 50.0, 90.0)
-    level_info = compute_level_info(volume, levels, include_zero=False)
-    page_id = str(getattr(page, "page_id", "") or "") or str(getattr(data, "page_id", "") or "")
-    title = str(getattr(page, "title", "") or "")
-    payload = {
-        "volume": volume,
-        "data_bounds": data_bounds,
-        "full_shape": full_shape,
-        "spacing": spacing,
-        "clip_render_bounds": None,
-        "include_zero": False,
-        "opacity_mode": "linear",
-        "opacity_multiplier": None,
-        "show_axes": True,
-        "viewport_aspect": 1.0,
-        "level_info": level_info,
-        "intensity_label": "Intensity (a.u.)",
-        "axis_titles": axis_titles or ["X", "Y", "E"],
-        "enhancement": None,
-        "display": {
-            "background_style": None,
-            "resolved_range": None,
-            "state": None,
-            "resolved": False,
-        },
-        "render_quality": legacy_render_quality(),
-    }
-    return PublicationSnapshot(
-        snapshot_id=uuid.uuid4().hex,
-        source_page_id=page_id,
-        source_page_title=title,
-        page_kind=str(getattr(page, "page_kind", "") or ""),
-        view="3d",
-        view_family="3d",
-        captured_at=datetime.datetime.now().isoformat(timespec="seconds"),
-        cmap_name="magma",
-        levels_params=levels,
-        locked_range=None,
-        coords=coords,
-        coord_sources=coord_sources,
-        coord_units=coord_units,
-        camera=_default_publication_camera(),
-        payload=payload,
-        source_desc=title,
-        home_frame_index=None,
-        source_revision=(page_id, str(getattr(data, "data_generation", 0) or 0)),
-        source_session_id=source_session_id or str(getattr(data, "source_id", "") or "") or None,
-        view_recipe=None,
-        recipe_error="missing scientific state",
+    return _impl(
+        page,
+        data,
+        source_session_id=source_session_id,
     )
 
 

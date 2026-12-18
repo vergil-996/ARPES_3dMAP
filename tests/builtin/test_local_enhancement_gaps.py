@@ -81,6 +81,7 @@ class _Map2DProvider(_Volume3DProvider):
             kind=DataKind.MAP_2D,
             array=np.ascontiguousarray(array.T),
             axes=tuple(snapshot.axes[:2]),
+            metadata={**(snapshot.metadata or {}), "image_order": "yx"},
         )
 
 
@@ -351,7 +352,8 @@ class LocalEnhancementGapTests(unittest.TestCase):
         self.assertIsNotNone(target)
         self.assertEqual(target["region_id"], rid)
         self.assertEqual(target["label"], "R1")
-        self.assertEqual(target["band_target"], ("region", rid))
+        # 1.x 对齐：点击区域内部仅命中区域删除，不命中色带复制/粘贴。
+        self.assertIsNone(target["band_target"])
         action = self._menu_contribution(
             "builtin.local_enhancement:menu_delete_region"
         ).action_factory(self.enh_ctx)
@@ -543,11 +545,27 @@ class LocalEnhancementGapTests(unittest.TestCase):
         menu = canvas_service.open_context_menu(view_id, None, tuple(viewport), execute=False)
         try:
             self.assertIsNotNone(menu)
-            texts = [action.text() for action in menu.actions() if action.text()]
-            self.assertIn("复制色带", texts)
-            self.assertIn("粘贴色带", texts)
+            actions = list(menu.actions())
+            texts = [action.text() for action in actions if action.text()]
+            # 1.x 对齐：点击区域内部（非色带）不出现色带复制/粘贴，且按「删除 → 添加 → 显示全部」顺序展示。
+            self.assertNotIn("复制色带", texts)
+            self.assertNotIn("粘贴色带", texts)
+            self.assertIn("添加局部增强区域", texts)
+            self.assertIn("删除增强区域「R1」", texts)
+            self.assertIn("显示全部增强区域", texts)
+            self.assertLess(texts.index("删除增强区域「R1」"), texts.index("添加局部增强区域"))
+            self.assertNotIn("锁定/解锁增强范围", texts)
+            show_all_action = next(
+                action for action in actions if action.text() == "显示全部增强区域"
+            )
+            self.assertTrue(show_all_action.isCheckable())
+            self.assertFalse(show_all_action.isChecked())
+            self.assertTrue(show_all_action.isEnabled())
+            show_all_action.trigger()
+            self.assertTrue(self._state(page.page_id)["show_all_regions"])
+            self.assertTrue((self.enh_runtime.card_state() or {}).get("show_all"))
             delete_action = next(
-                action for action in menu.actions()
+                action for action in actions
                 if action.text() == "删除增强区域「R1」"
             )
             delete_action.trigger()
@@ -644,56 +662,88 @@ class LocalEnhancementGapTests(unittest.TestCase):
             state["regions"][1]["bounds"] = (2.5, 3.0, 0.0, 0.5)
 
         self._update_state(page.page_id, seed)
-        # 无右键上下文时所有菜单工厂仍返回带 objectName 的动作（程序化菜单兜底）。
+        from PyQt5.QtWidgets import QMenu
+
+        # 无右键上下文时增强区菜单工厂仍返回带 objectName 的动作（程序化兜底）；
+        # 色带复制/粘贴未命中色带时不插入任何菜单项（G4-017）。
         for item_id in (
             "builtin.local_enhancement:menu_add_region",
             "builtin.local_enhancement:menu_delete_region",
-            "builtin.local_enhancement:menu_toggle_lock",
-            "builtin.local_enhancement:menu_copy_color_band",
-            "builtin.local_enhancement:menu_paste_color_band",
+            "builtin.local_enhancement:menu_show_all_regions",
         ):
             action = self._menu_contribution(item_id).action_factory(self.enh_ctx)
             self.assertIsNotNone(action, item_id)
             self.assertTrue(action.objectName(), item_id)
 
-        def open_on_region(region):
+        def fill_band_menu(menu):
+            factories = [
+                self._menu_contribution(item_id).widget_factory
+                for item_id in (
+                    "builtin.local_enhancement:menu_copy_color_band",
+                    "builtin.local_enhancement:menu_paste_color_band",
+                )
+            ]
+            for factory in factories:
+                self.assertIsNone(factory(menu, self.enh_ctx))
+            return [action for action in menu.actions() if action.text()]
+
+        no_context_menu = QMenu()
+        self.assertEqual(fill_band_menu(no_context_menu), [])
+        no_context_menu.deleteLater()
+
+        def open_on_region(region, *, on_colorbar=True):
             context = self.enh_runtime.context_for(page)
             bounds = physical_bounds(context, region["bounds"])
             center = ((bounds[0] + bounds[1]) / 2.0, (bounds[2] + bounds[3]) / 2.0)
             viewport = canvas.map_2d_data_to_viewport(view_id, *center)
             self.assertIsNotNone(viewport)
-            self.enh_runtime._on_context_menu_requested(
-                {
-                    "view_id": view_id,
-                    "view_kind": "2d",
-                    "page_id": page.page_id,
-                    "viewport_xy": tuple(viewport),
-                    "data_xy": center,
-                }
-            )
+            payload = {
+                "view_id": view_id,
+                "view_kind": "2d",
+                "page_id": page.page_id,
+                "viewport_xy": tuple(viewport),
+                "data_xy": center,
+            }
+            if on_colorbar:
+                band = ("region", region["region_id"])
+                payload["band_target"] = band
+                payload["hit_object"] = {"kind": "colorbar", "band_target": band}
+            else:
+                payload["hit_object"] = {"kind": "plot", "band_target": None}
+            self.enh_runtime._on_context_menu_requested(payload)
 
-        # 右键命中只针对当前轮廓可见区域：全部显示下两个区域都可被右键命中。
+        # 1.x 对齐：点击普通图像/区域内部（非色带）不出现色带复制/粘贴。
         self.assertTrue(self.enh_runtime.select_target("__show_all__"))
         state_now = self._state(page.page_id)
+        open_on_region(
+            next(r for r in state_now["regions"] if r["region_id"] == id1),
+            on_colorbar=False,
+        )
+        plot_menu = QMenu()
+        self.assertEqual(fill_band_menu(plot_menu), [])
+        plot_menu.deleteLater()
+
+        # 右键命中色带时出现复制/粘贴并可在区域色带间传递。
         open_on_region(next(r for r in state_now["regions"] if r["region_id"] == id1))
-        copy_action = self._menu_contribution(
-            "builtin.local_enhancement:menu_copy_color_band"
-        ).action_factory(self.enh_ctx)
-        paste_action = self._menu_contribution(
-            "builtin.local_enhancement:menu_paste_color_band"
-        ).action_factory(self.enh_ctx)
+        hit_menu = QMenu()
+        hit_actions = fill_band_menu(hit_menu)
+        self.assertEqual([a.text() for a in hit_actions[:2]], ["复制色带", "粘贴色带"])
+        copy_action, paste_action = hit_actions[0], hit_actions[1]
         self.assertTrue(copy_action.isEnabled())
         self.assertFalse(paste_action.isEnabled())
         copy_action.trigger()
         self.assertEqual(
             self.enh_runtime.color_band_clipboard["levels"], (11.0, 61.0, 91.0)
         )
+        hit_menu.deleteLater()
         open_on_region(next(r for r in state_now["regions"] if r["region_id"] == id2))
-        paste_action = self._menu_contribution(
-            "builtin.local_enhancement:menu_paste_color_band"
-        ).action_factory(self.enh_ctx)
+        paste_menu = QMenu()
+        paste_actions = fill_band_menu(paste_menu)
+        paste_action = paste_actions[1]
+        self.assertEqual(paste_action.text(), "粘贴色带")
         self.assertTrue(paste_action.isEnabled())
         paste_action.trigger()
+        paste_menu.deleteLater()
         updated = self._state(page.page_id)
         region2 = next(r for r in updated["regions"] if r["region_id"] == id2)
         self.assertEqual(tuple(region2["style"]["levels"]), (11.0, 61.0, 91.0))

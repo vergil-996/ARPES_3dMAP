@@ -1,9 +1,10 @@
 import math
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, QSignalBlocker, pyqtSignal
+from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, QSignalBlocker, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractSpinBox,
+    QApplication,
     QFrame,
     QLabel,
     QVBoxLayout,
@@ -149,6 +150,7 @@ class RotationDialPanel(QFrame):
     rotation_committed = pyqtSignal(float)
     angle_presented = pyqtSignal(float)
     closed = pyqtSignal()
+    reset_position_requested = pyqtSignal()
 
     #: 面板圆角半径。
     CORNER_RADIUS = 8
@@ -161,14 +163,28 @@ class RotationDialPanel(QFrame):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self._editor_dirty = False
         self._suppress_commit = False
+        self._dismissing = False
+        self._drag_offset = None
+        self._view_key = None
+        self._user_positions = {}
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setContentsMargins(14, 10, 14, 12)
         layout.setSpacing(8)
-        title = QLabel("Kx–Ky 平面旋转 / °", self)
-        title.setStyleSheet(theme.field_label_qss())
-        title.setAlignment(Qt.AlignCenter)
-        layout.addWidget(title)
+
+        self.drag_handle = QFrame(self)
+        self.drag_handle.setObjectName("rotation_dial_drag_handle")
+        self.drag_handle.setFixedSize(28, 4)
+        self.drag_handle.setCursor(Qt.SizeAllCursor)
+        self.drag_handle.setToolTip("按住拖动旋转面板；双击复位")
+        self.drag_handle.setAttribute(Qt.WA_StyledBackground, True)
+        layout.addWidget(self.drag_handle, 0, Qt.AlignHCenter)
+
+        self.title_label = QLabel("Kx–Ky 平面旋转 / °", self)
+        self.title_label.setAlignment(Qt.AlignCenter)
+        self.title_label.setCursor(Qt.SizeAllCursor)
+        self.title_label.setToolTip("按住拖动旋转面板；双击复位")
+        layout.addWidget(self.title_label)
 
         self.dial = RotationDial(self)
         self.edit_rotation = RotationSpinBox(self.dial)
@@ -197,7 +213,113 @@ class RotationDialPanel(QFrame):
         self.edit_rotation.textChanged.connect(self._on_editor_text_changed)
         self.edit_rotation.editingFinished.connect(self._on_editing_finished)
         self.zero_button.clicked.connect(self.zero_angle)
+        self.apply_theme()
         self.adjustSize()
+
+    def apply_theme(self):
+        self.drag_handle.setStyleSheet(
+            "QFrame#rotation_dial_drag_handle {"
+            f" background-color: {theme.BORDER_STRONG};"
+            " border: none; border-radius: 2px; }"
+            "QFrame#rotation_dial_drag_handle:hover {"
+            f" background-color: {theme.TEXT_3}; }}"
+        )
+        self.title_label.setStyleSheet(theme.field_label_qss())
+        self.update()
+
+    @property
+    def is_dismissing(self):
+        return bool(self._dismissing)
+
+    def set_view_key(self, view_key):
+        self._view_key = view_key
+
+    def remembered_position(self, view_key=None):
+        key = self._view_key if view_key is None else view_key
+        pos = self._user_positions.get(key)
+        return QPoint(pos) if pos is not None else None
+
+    def forget_view_position(self, view_key):
+        self._user_positions.pop(view_key, None)
+
+    def forget_positions(self):
+        self._user_positions.clear()
+
+    def _clamp_position(self, point):
+        point = QPoint(point)
+        screen = QApplication.screenAt(point) or QApplication.primaryScreen()
+        if screen is None:
+            return point
+        area = screen.availableGeometry()
+        max_x = max(area.left(), area.right() - self.width() + 1)
+        max_y = max(area.top(), area.bottom() - self.height() + 1)
+        return QPoint(
+            max(area.left(), min(point.x(), max_x)),
+            max(area.top(), min(point.y(), max_y)),
+        )
+
+    def _default_position(self, anchor_widget):
+        if anchor_widget is not None:
+            anchor = anchor_widget.mapToGlobal(QPoint(0, 0))
+            x = anchor.x() - self.width() - 8
+            y = anchor.y() - self.height() // 2 + anchor_widget.height() // 2
+            return self._clamp_position(QPoint(x, y))
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            center = area.center()
+            return self._clamp_position(
+                QPoint(center.x() - self.width() // 2, center.y() - self.height() // 2)
+            )
+        return QPoint(8, 8)
+
+    def show_near(self, anchor_widget=None, *, view_key=None):
+        """优先恢复该视图拖动记住的位置，否则在旋转按钮左侧打开。"""
+        self.adjustSize()
+        self._view_key = view_key
+        remembered = self._user_positions.get(view_key)
+        if remembered is not None:
+            self.move(self._clamp_position(remembered))
+        else:
+            self.move(self._default_position(anchor_widget))
+        self.show()
+        self.raise_()
+
+    def reset_position_near(self, anchor_widget=None):
+        self._user_positions.pop(self._view_key, None)
+        self.adjustSize()
+        self.move(self._default_position(anchor_widget))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_offset is None:
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None:
+            self.move(self._clamp_position(event.globalPos() - self._drag_offset))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_offset is not None and event.button() == Qt.LeftButton:
+            self._drag_offset = None
+            self._user_positions[self._view_key] = QPoint(self.pos())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = None
+            self._user_positions.pop(self._view_key, None)
+            self.reset_position_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -265,12 +387,15 @@ class RotationDialPanel(QFrame):
 
     def dismiss(self):
         self.dial.cancel_drag()
+        self._drag_offset = None
         self._editor_dirty = False
         self._suppress_commit = True
+        self._dismissing = True
         try:
             self.hide()
         finally:
             self._suppress_commit = False
+            self._dismissing = False
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -286,6 +411,7 @@ class RotationDialPanel(QFrame):
         self.edit_rotation.selectAll()
 
     def hideEvent(self, event):
+        self._drag_offset = None
         self.dial.cancel_drag()
         if self._editor_dirty and not self._suppress_commit:
             self.commit_editor()

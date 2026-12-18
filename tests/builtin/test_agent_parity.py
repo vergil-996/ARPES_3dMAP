@@ -124,6 +124,7 @@ class AgentParityCase(unittest.TestCase):
         self.ar.export_dir = self.export_dir
         self.provider_store = FakeProviderStore()
         self.ar.set_provider_store(self.provider_store)
+        self.ar.config.model_fetcher = lambda key, endpoint: []
         self.ar.skill_store = SkillStore(root=self.tmp / "skills")
         self.ar.set_authorization_level("auto")
         # 离线确定性 transport 测试不需要真实密钥/网络，但不伪造真实模型调用。
@@ -136,6 +137,7 @@ class AgentParityCase(unittest.TestCase):
             self.runtime.shutdown()
         except Exception:
             pass
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
         self._tmp.cleanup()
 
     # ------------------------------------------------------------------ 辅助
@@ -772,20 +774,20 @@ class RichInterfaceTests(AgentParityCase):
         self.assertEqual(dialog.windowTitle(), "BandScope Agent")
         dialog.show()
         self.app.processEvents()
-        # 模式切换按钮位于发送框上方（版面顺序）。
+        # 通过窗口实际展示的气泡菜单切换工作模式。
         self.assertLess(
-            dialog.mode_authoring_button.mapTo(dialog, QtCore.QPoint(0, 0)).y(),
-            dialog.input.mapTo(dialog, QtCore.QPoint(0, 0)).y(),
+            dialog.work_bubble.mapTo(dialog, QtCore.QPoint()).y(),
+            dialog.input.mapTo(dialog, QtCore.QPoint()).y(),
         )
-        self.assertEqual(dialog.mode_analysis_button.text(), "处理分析")
-        self.assertEqual(dialog.mode_authoring_button.text(), "插件制作")
-        self.assertTrue(dialog.mode_analysis_button.isChecked())
-        dialog.mode_authoring_button.click()
+        menu = dialog._work_menu()
+        self.assertEqual([a.text() for a in menu.actions()], ["处理分析", "插件制作"])
+        self.assertTrue(menu.actions()[0].isChecked())
+        menu.actions()[1].trigger()
         self.assertEqual(dialog.controller.session.work_mode, "authoring")
-        self.assertTrue(dialog.mode_authoring_button.isChecked())
+        self.assertTrue(dialog._work_menu().actions()[1].isChecked())
         reloaded = self.ar.sessions_store.load(dialog.controller.session.id)
         self.assertEqual(reloaded.work_mode, "authoring")
-        dialog.mode_analysis_button.click()
+        dialog._work_menu().actions()[0].trigger()
         self.assertEqual(dialog.controller.session.work_mode, "analysis")
 
         # 会话列表：新建、切换、重命名、删除；左栏与右栏均来自会话持久化。
@@ -819,14 +821,16 @@ class RichInterfaceTests(AgentParityCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(dialog.controller.wait_idle(5), "idle")
         dialog.refresh_all()
-        self.assertEqual(dialog.tool_list.count(), 1)
-        self.assertIn("get_workspace", dialog.tool_list.item(0).text())
-        dialog.tool_list.setCurrentRow(0)
-        self.assertIn("get_workspace", dialog.tool_detail.toPlainText())
+        self.assertEqual(len(dialog._tool_items), 1)
+        tool = next(iter(dialog._tool_items.values()))
+        self.assertIn("get_workspace", tool.toggle.text())
+        tool.toggle.click()
+        self.assertIn('"arguments"', tool.body.toPlainText())
+        self.assertIn('"result"', tool.body.toPlainText())
         user_labels = dialog.feed.findChildren(QtWidgets.QLabel, "agent_message_user")
-        assistant_labels = dialog.feed.findChildren(QtWidgets.QLabel, "agent_message_assistant")
+        assistant_labels = dialog.feed.findChildren(QtWidgets.QTextBrowser, "agent_message_assistant")
         self.assertTrue(any("检查界面工具历史" in label.text() for label in user_labels))
-        self.assertTrue(any("界面回合完成。" in label.text() for label in assistant_labels))
+        self.assertTrue(any("界面回合完成。" in label.toPlainText() for label in assistant_labels))
 
         # 提问卡在界面中渲染并提交回答。
         transport, _ = self.scripted([

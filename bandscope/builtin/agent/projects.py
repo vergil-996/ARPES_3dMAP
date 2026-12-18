@@ -157,6 +157,13 @@ class ProjectService:
             items.append(self._info_dict(info))
         return {"ok": True, "projects": items, "projects_directory": str(self.root)}
 
+    def summary(self, project_id: str) -> Dict[str, Any]:
+        """读取一个工程的清单和摘要，避免每次写入都遍历其他工程。"""
+        try:
+            return {"project_id": project_id, **self._info_dict(self.store.get(project_id))}
+        except (projects_module.ProjectError, OSError):
+            return {"project_id": project_id, "missing": True}
+
     def find_project(self, name: str) -> Dict[str, Any]:
         matches = [self._info_dict(info) for info in self.store.find(str(name or ""))]
         return {"ok": True, "matches": matches, "count": len(matches)}

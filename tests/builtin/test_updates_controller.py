@@ -29,6 +29,7 @@ from bandscope.builtin.updates.controller import (
     is_smoke_invocation,
 )
 from bandscope.builtin.updates.service import (
+    FAILURE_SNOOZE_SETTING,
     LAST_CHECK_SETTING,
     NEW_VERSION_SNOOZE_SETTING,
     SKIPPED_VERSION_SETTING,
@@ -388,7 +389,7 @@ class ControllerSchedulingTests(_AppMixin, unittest.TestCase):
         )
         self.assertEqual(len(github.calls), 1)
 
-    def test_offline_automatic_check_fails_silently(self):
+    def test_offline_automatic_check_failure_is_visible_with_proxy_hint_and_snooze(self):
         github = _FakeGithubClient(error=RuntimeError("无法连接 GitHub 更新服务：模拟断网"))
         service = self._service(github_client=github)
         controller = self._controller(service)
@@ -401,6 +402,49 @@ class ControllerSchedulingTests(_AppMixin, unittest.TestCase):
         )
         self.assertFalse(controller.last_check_payload["ok"])
         self.assertIn("模拟断网", controller.last_check_payload["message"])
+        controller._show_message.assert_called_once()
+        args, kwargs = controller._show_message.call_args
+        self.assertEqual(args[0], "自动检查更新失败")
+        self.assertIn("模拟断网", args[1])
+        self.assertIn("VPN 或网络代理", args[1])
+        self.assertEqual(kwargs.get("extra_button"), "三天内不再提示")
+        self.assertTrue(any(level == "warning" for level, _text in statuses))
+        self.assertTrue(self.store.get(LAST_CHECK_SETTING))
+
+        # 点击「三天内不再提示」写入三天免打扰，后台检查不被跳过
+        self.store.delete(LAST_CHECK_SETTING)
+        calls_before = len(github.calls)
+        controller._show_message = Mock(return_value=True)
+        self.assertTrue(controller.check_for_updates(manual=False))
+        self.assertTrue(
+            _pump(
+                self.app,
+                lambda: len(github.calls) == calls_before + 1 and not controller.is_busy(),
+            )
+        )
+        controller._show_message.assert_called_once()
+        self.assertTrue(service.failure_snoozed())
+        deadline = datetime.fromisoformat(
+            str(self.store.get(FAILURE_SNOOZE_SETTING)).replace("Z", "+00:00")
+        )
+        self.assertAlmostEqual(
+            (deadline - datetime.now(timezone.utc)).total_seconds(),
+            timedelta(days=3).total_seconds(),
+            delta=60,
+        )
+
+        # 免打扰期内自动失败静默，但 12 小时周期到点仍照常发起检查
+        self.store.delete(LAST_CHECK_SETTING)
+        controller._show_message = Mock(return_value=False)
+        statuses.clear()
+        calls_before = len(github.calls)
+        self.assertTrue(controller.check_automatically())
+        self.assertTrue(
+            _pump(
+                self.app,
+                lambda: len(github.calls) == calls_before + 1 and not controller.is_busy(),
+            )
+        )
         controller._show_message.assert_not_called()
         self.assertFalse(any(level == "warning" for level, _text in statuses))
         self.assertTrue(self.store.get(LAST_CHECK_SETTING))

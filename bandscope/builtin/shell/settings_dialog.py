@@ -93,16 +93,51 @@ class SettingsDialog(QDialog):
         self.stack = QStackedWidget(self)
         self.stack.setObjectName("SettingsStack")
 
+        # 左侧导航列：分类树 + settings.categories 槽位宿主（真实消费契约槽位）。
+        self.category_slot_host = self._make_category_slot_host(self)
+        left_column = QWidget(self)
+        left_column.setObjectName("SettingsNavigationColumn")
+        left_layout = QVBoxLayout(left_column)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
+        left_layout.addWidget(self.navigation, 1)
+        if self.category_slot_host is not None:
+            left_layout.addWidget(self.category_slot_host, 0)
+
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(12)
-        layout.addWidget(self.navigation)
+        layout.addWidget(left_column)
         layout.addWidget(self.stack, 1)
 
         self.refresh_pages()
         self.navigation.currentItemChanged.connect(self._on_current_item_changed)
 
     # -- 页面发现与重建 ---------------------------------------------------
+
+    def _make_category_slot_host(self, parent: QWidget) -> Optional[QWidget]:
+        maker = getattr(self._shell, "make_category_host", None)
+        if not callable(maker):
+            return None
+        try:
+            host = maker(parent)
+        except Exception:
+            return None
+        if not isinstance(host, QWidget):
+            return None
+        host.setObjectName("SettingsCategorySlotHost")
+        return host
+
+    def _refresh_category_slot(self) -> None:
+        host = self.category_slot_host
+        if host is None:
+            return
+        refresh = getattr(host, "refresh", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except RuntimeError:
+                pass
 
     def _collect_specs(self) -> List[SettingsPageSpec]:
         specs: List[SettingsPageSpec] = []
@@ -230,6 +265,7 @@ class SettingsDialog(QDialog):
 
     def refresh_pages(self) -> bool:
         """重新读取 `ext.settings_pages`；贡献集合变化时重建导航与页面。"""
+        self._refresh_category_slot()
         specs = self._sorted_specs(self._collect_specs())
         signature = tuple(
             (spec.page_id, spec.title, spec.category, float(spec.order), id(spec.factory))

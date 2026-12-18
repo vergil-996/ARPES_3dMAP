@@ -149,10 +149,12 @@ class Plugin(BandScopePlugin):
 
 ### 稳定槽位与锚点
 
-`bandscope/contracts/ui.py` 定义 `SLOT_IDS`：`top_toolbar.left`、`top_toolbar.right`、`sidebar.right.cards`、`canvas.floating_toolbar`、`canvas.bottom_bar`、`canvas.context_menu`、`page_tree.context_menu`、`statusbar.left`、`statusbar.right`、`settings.categories`。各槽位的标准锚点见 `ANCHOR_IDS`（如 `anchor:card.denoise`、`anchor:ctx.analysis_submenu`、`anchor:settings.plugins`、`anchor:tb.agent`、`anchor:status.agent_pet`）。
+`bandscope/contracts/ui.py` 定义 `SLOT_IDS`：`top_toolbar.left`、`top_toolbar.right`、`sidebar.right.cards`、`canvas.floating_toolbar`、`canvas.bottom_bar`、`canvas.context_menu`、`page_tree.context_menu`、`statusbar.left`、`statusbar.right`、`settings.categories`、`canvas.selection_toolbar`（框选工具的次级面板，由外壳承载，只在框选工具激活时出现）。各槽位的标准锚点见 `ANCHOR_IDS`（如 `anchor:card.denoise`、`anchor:ctx.analysis_submenu`、`anchor:settings.plugins`、`anchor:tb.agent`、`anchor:status.agent_pet`）。悬浮工具栏除原有工具锚点外还有 `anchor:tool.preset_3d`、`anchor:tool.reset`、`anchor:tool.axes`、`anchor:tool.flip`、`anchor:tool.focus`；框选次级面板的锚点是 `anchor:sel.edc`、`anchor:sel.slice_dos`、`anchor:sel.new_region`。`SUBMENU_TITLES` 把菜单锚点映射到子菜单标题（例如 `anchor:ctx.analysis_submenu` → 「处理分析」），宿主按锚点把动作收进同一个真实子菜单，该锚点没有可贡献动作时整个子菜单不创建。
 
 - `AnchorSpec(relative_to, position)`：`position` 取 `before` / `after` / `inside_header` / `inside_footer`；`relative_to=None` 表示槽位末尾。
-- `SlotContribution(item_id, slot_id, anchor=None, order=100.0, when=None, widget_factory=None, action_factory=None)`：同锚点按 `order` 升序、再按 `item_id` 稳定排序；`when` 为 `VisibilityPredicate(view_kinds=?, has_source=?, page_kinds=?, predicate=?)`。
+- `SlotContribution(item_id, slot_id, anchor=None, order=100.0, when=None, enabled_when=None, widget_factory=None, action_factory=None)`：同锚点按 `order` 升序、再按 `item_id` 稳定排序；`when` 为 `VisibilityPredicate`，不满足时整项隐藏；`enabled_when` 同构，不满足时保留但禁用（菜单项同样禁用）。
+- `VisibilityPredicate(view_kinds=?, has_source=?, page_kinds=?, min_view_count=?, tool_ids=?, min_scan_frames=?, predicate=?)`：除视图类型、数据源与页型外，还可要求「至少 N 个视图」（如「专注画布」要求 2 个）、「这些工具之一处于激活状态」（框选次级面板）、「扫描轴至少 N 帧」（切片内强度积分要求 ≥2）。
+- `WorkspaceContext` 除 `view_kind` / `page_kind` / `has_source` / `source_id` / `page_id` / `view_id` 外还提供 `view_count`、`page_params`、`active_tool_ids`、`scan_frames`、`return_3d_page_id`，供上述谓词与自定义 `predicate` 使用。
 - `SettingsPageSpec(page_id, title, category, factory, order=100.0)`。插件管理页的条目级「设置」按钮按 `page_id` 以 `<plugin_id>:` 或 `<plugin_id>.` 开头匹配到对应插件（例如 `edc_waterfall:settings`）。
 - `IShellService.register_command(command_id, title, handler, *, shortcut="", when=None)` 注册命令，`execute_command` 返回 `CommandReceipt(ok, code, message, result)`。
 
@@ -329,9 +331,11 @@ python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release
 
 ### 官方目录
 
+15 个随附插件由产品清单管理，随 CPU 和 NVIDIA 安装包升级。四个外部官方插件各自维护版本，共用同一套签名包，当前随应用 Release 发布。改动包内代码、资源、自测或兼容声明前先核对已发布版本，内容变化须升版。已发布包保留在原 Release，新目录只指向本次上传的资产。发布前在仓库根运行 `python scripts/validation/verify_v2_plugin_release.py`。
+
 `bandscope.builtin.updates.catalog` 负责官方目录：
 
-- 文件名为 `plugins-index.json`，schema 1，目录自身带 `.sig` 验签；目录记录 `revision`、`generated_at`、`host`（`app_version`、`api_versions`）与 `entries`；每个条目包含 `id`、`name`、`version`、`requires_app`、`api_version`、`notes`、`package`（`name`/`url`/`size`/`sha256`）与 `signature`（同结构）。
+- 文件名为 `plugins-index.json`，schema 1，目录自身带 `.sig` 验签；目录记录 `revision`、`generated_at`、`host`（`app_version`、`api_versions`）与 `plugins`（解析后为 `Catalog.entries`）；每个条目包含 `id`、`name`、`version`、`requires_app`、`api_version`、`notes`、`package`（`name`/`url`/`size`/`sha256`）与 `signature`（同结构）。
 - 目录解析与兼容评估由 `parse_catalog` / `evaluate_compatibility` / `match_catalog_entry` 完成，状态取 `installable`、`update_available`、`up_to_date`、`incompatible`、`not_in_catalog`；只推荐稳定版本，不选预发布、不自动降级。
 - 缓存由 `catalog_cache_dir()` 决定（默认数据根下 `plugins/`，受 `BANDSCOPE_EXTENSION_ROOT` 隔离影响），`store_cached_catalog` 拒绝用更低 `revision` 替换已接受目录；缓存同样验签，损坏或验签失败视为无缓存。
 - `CatalogClient`（`fetch_catalog` / `download_package`）经更新源取目录与插件包，核对大小与 SHA-256 并验签，失败时清理半成品；`core.updates` 的 `IUpdateService.fetch_official_catalog()` 与 `download_official_package(entry, target_dir=...)` 封装在线目录与下载；下载成功后由内核 `kernel.plugin_admin` 与 `PluginManager.install_catalog_entry` 校验并安装。

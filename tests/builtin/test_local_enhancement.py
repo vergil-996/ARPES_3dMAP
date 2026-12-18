@@ -18,7 +18,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 import numpy as np
 
 from PyQt5.QtCore import QCoreApplication, QEvent
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.contracts.canvas import (
     Box3D,
@@ -261,8 +261,15 @@ class LocalEnhancementTests(unittest.TestCase):
         self.assertIsNotNone(card)
         self.assertEqual(type(card).__name__, "DisplayTargetCard")
         self.assertIn(card, self.enh_runtime._cards)
-        # 卡片按钮驱动：新建区域 -> 下拉出现 R1，删除恢复背景与全部显示。
-        card.add_button.click()
+        # G4-018：1.x 卡片无头部新建/删除按钮，仅标题 + 下拉框 + 锁定按钮。
+        self.assertEqual(card.title_label.text(), "显示对象")
+        self.assertFalse(hasattr(card, "add_button"))
+        self.assertFalse(hasattr(card, "delete_button"))
+        self.assertIsNone(card.findChild(QWidget, "enhancement_add_button"))
+        self.assertIsNone(card.findChild(QWidget, "enhancement_delete_button"))
+        # 通过右键/内部同一个 runtime 入口新建区域 -> 下拉出现 R1，删除恢复背景与全部显示。
+        created = self.enh_runtime.add_region()
+        self.assertIsNotNone(created)
         state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
         self.assertEqual(len(state["regions"]), 1)
         region = state["regions"][0]
@@ -276,7 +283,9 @@ class LocalEnhancementTests(unittest.TestCase):
         combo_texts = [card.combo.itemText(i) for i in range(card.combo.count())]
         self.assertIn("R1", combo_texts)
         self.assertEqual(card.combo.currentData(), region["region_id"])
-        self.assertTrue(card.delete_button.isEnabled())
+        self.assertEqual(
+            (self.enh_runtime.card_state() or {}).get("selected_id"), region["region_id"]
+        )
         # 重命名（下拉框可编辑提交）同步 name/label。
         card.combo.rename_committed.emit("ROI-A")
         renamed_state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
@@ -293,13 +302,43 @@ class LocalEnhancementTests(unittest.TestCase):
         card.combo.setCurrentIndex(card.combo.findData("__show_all__"))
         show_all_state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
         self.assertTrue(show_all_state["show_all_regions"])
-        self.assertFalse(card.delete_button.isEnabled())
+        self.assertTrue((self.enh_runtime.card_state() or {}).get("show_all"))
         card.combo.setCurrentIndex(card.combo.findData(region["region_id"]))
-        card.delete_button.click()
+        self.assertTrue(self.enh_runtime.delete_region(region["region_id"]))
         self.assertEqual(len(workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]["regions"]), 0)
         self.assertEqual(card.combo.count(), 2)
-        self.assertFalse(card.delete_button.isEnabled())
+        self.assertEqual((self.enh_runtime.card_state() or {}).get("regions"), [])
         del fixture
+
+    def test_right_panel_card_order_matches_1x_under_order_item_id_sort(self):
+        """G3-020：相机 → 显示对象 → 色阶 → 不透明度 → 去噪（按 (order, item_id) 排序）。"""
+        from bandscope.contracts.services import EXT_UI_SLOTS
+
+        workspace, _data, _canvas, _shell = self.boot()
+        contributions = [
+            item
+            for item in self.runtime.extensions.contributions(EXT_UI_SLOTS)
+            if getattr(item, "slot_id", "") == "sidebar.right.cards"
+        ]
+        ordered_ids = [
+            item.item_id
+            for item in sorted(contributions, key=lambda c: (float(c.order), str(c.item_id)))
+        ]
+        expected = [
+            "anchor:card.camera",
+            "anchor:card.display_target",
+            "anchor:card.levels",
+            "anchor:card.opacity",
+            "anchor:card.denoise",
+        ]
+        present = [item_id for item_id in ordered_ids if item_id in expected]
+        self.assertEqual(present, expected)
+        by_id = {item.item_id: float(item.order) for item in contributions}
+        self.assertLess(by_id["anchor:card.camera"], by_id["anchor:card.display_target"])
+        self.assertLess(by_id["anchor:card.display_target"], by_id["anchor:card.levels"])
+        self.assertLess(by_id["anchor:card.levels"], by_id["anchor:card.opacity"])
+        self.assertLess(by_id["anchor:card.opacity"], by_id["anchor:card.denoise"])
+        del workspace
 
     # ------------------------------------------------------------------ 3D Box3D 拖动/缩放与相机仲裁
     def test_3d_box3d_overlay_drag_resize_and_camera_arbitration(self):
@@ -313,6 +352,8 @@ class LocalEnhancementTests(unittest.TestCase):
         region = self.enh_runtime.add_region()
         self.assertIsNotNone(region)
         rid = region["region_id"]
+        # 1.x 对齐：添加区域后立即激活交互盒编辑工具并发出 7 个 3D 手柄（无需二次激活）。
+        self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
         self.assertTrue(proxy_canvas.activate_tool(view_id, "builtin.local_enhancement:region_edit"))
         self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
         items = self._layer_items(view_id)
@@ -320,6 +361,7 @@ class LocalEnhancementTests(unittest.TestCase):
         self.assertEqual(len(boxes), 1)
         box = boxes[0]
         self.assertEqual(box.hit_id, f"region:{rid}")
+        self.assertFalse(box.style.dim_volume)
         e_a = _phys_from_index(fixture["E"], 4.0 / 3.0)
         e_b = _phys_from_index(fixture["E"], 8.0 / 3.0)
         np.testing.assert_allclose(
@@ -328,9 +370,15 @@ class LocalEnhancementTests(unittest.TestCase):
             atol=1e-6,
         )
         handles = [i for i in items if isinstance(i, Handle3D)]
-        self.assertEqual(len(handles), 8)
+        self.assertEqual(len(handles), 7)
+        self.assertEqual(
+            {h.hit_id.split(":")[-1] for h in handles},
+            {"x0", "x1", "y0", "y1", "e0", "e1", "c"},
+        )
         self.assertTrue(all(h.hit_id.startswith(f"handle3d:{rid}:") for h in handles))
-        self.assertTrue(any(isinstance(i, Label3D) and i.id == f"label:{rid}" for i in items))
+        self.assertTrue(all(h.radius_px >= 12.0 for h in handles))
+        # 3D 视图不绘制区域标记：只有盒框与手柄。
+        self.assertFalse(any(isinstance(i, Label3D) for i in items))
         tool = self.enh_runtime.tool
         # 拖动：垂直射线穿过盒中心；移动射线 +0.1/+0.05 世界坐标 → 数据坐标平移。
         center_data = (0.0, 0.0, 0.0)
@@ -390,7 +438,61 @@ class LocalEnhancementTests(unittest.TestCase):
             box_after.bounds_data[2][0], box_after.bounds_data[2][1],
         )
         np.testing.assert_allclose(box_physical, expected_physical, atol=1e-5)
-        # 缩放手柄：拖右上后角 111。
+        # 1.x 六面手柄缩放：拖动 x1 面中心沿 X 轴扩展。
+        x1_before = box_after.bounds_data[0][1]
+        face_press_world = proxy_canvas.map_3d_data_to_world(
+            view_id,
+            (
+                x1_before,
+                (box_after.bounds_data[1][0] + box_after.bounds_data[1][1]) / 2.0,
+                (box_after.bounds_data[2][0] + box_after.bounds_data[2][1]) / 2.0,
+            ),
+        )
+        face_press_ray = RaySegment3D(
+            origin_world=(face_press_world[0], face_press_world[1], -5.0),
+            direction_world=(0.0, 0.0, 1.0),
+        )
+        face_move_ray = RaySegment3D(
+            origin_world=(face_press_world[0] + 0.05, face_press_world[1], -5.0),
+            direction_world=(0.0, 0.0, 1.0),
+        )
+        self.assertIs(
+            tool.on_pointer_event(
+                PointerEvent3D(
+                    view_id=view_id, page_id=page.page_id, phase="press", button="left",
+                    modifiers=frozenset(), viewport_xy=(0.0, 0.0), ray=face_press_ray,
+                    hit_overlay_id=f"handle3d:{rid}:x1", hit_handle_id=f"handle3d:{rid}:x1",
+                    display_scope="single_frame", frame_index=0,
+                )
+            ),
+            EventAction.CONSUME,
+        )
+        self.assertIs(
+            tool.on_pointer_event(
+                PointerEvent3D(
+                    view_id=view_id, page_id=page.page_id, phase="move", button="left",
+                    modifiers=frozenset(), viewport_xy=(10.0, 0.0), ray=face_move_ray,
+                    display_scope="single_frame", frame_index=0,
+                )
+            ),
+            EventAction.CONSUME,
+        )
+        self.assertIs(
+            tool.on_pointer_event(
+                PointerEvent3D(
+                    view_id=view_id, page_id=page.page_id, phase="release", button="left",
+                    modifiers=frozenset(), viewport_xy=(10.0, 0.0), ray=face_move_ray,
+                    display_scope="single_frame", frame_index=0,
+                )
+            ),
+            EventAction.CONSUME,
+        )
+        box_after_face = next(i for i in self._layer_items(view_id) if isinstance(i, Box3D))
+        self.assertGreater(box_after_face.bounds_data[0][1], x1_before)
+        np.testing.assert_allclose(box_after_face.bounds_data[1], box_after.bounds_data[1], atol=1e-5)
+        np.testing.assert_allclose(box_after_face.bounds_data[2], box_after.bounds_data[2], atol=1e-5)
+        box_after = box_after_face
+        # 缩放手柄：兼容旧 3-bit 角点手柄 111。
         corner_before = (box_after.bounds_data[0][1], box_after.bounds_data[1][1], box_after.bounds_data[2][1])
         resize_press = PointerEvent3D(
             view_id=view_id, page_id=page.page_id, phase="press", button="left",
@@ -463,6 +565,8 @@ class LocalEnhancementTests(unittest.TestCase):
         region = self.enh_runtime.add_region()
         self.assertIsNotNone(region)
         rid = region["region_id"]
+        # 1.x 对齐：2D 新增区域同样自动激活编辑工具并给出 9 个手柄（四角、四边中点、中心）。
+        self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
         self.assertTrue(proxy_canvas.activate_tool(view_id, "builtin.local_enhancement:region_edit"))
         items = self._layer_items(view_id)
         rects = [i for i in items if isinstance(i, Rect2D)]
@@ -470,7 +574,12 @@ class LocalEnhancementTests(unittest.TestCase):
         rect = rects[0]
         self.assertEqual(rect.id, f"region:{rid}")
         np.testing.assert_allclose((rect.x0, rect.x1, rect.y0, rect.y1), (-0.4, 0.4, -2.0 / 3.0, 2.0 / 3.0), atol=1e-6)
-        self.assertEqual(len([i for i in items if isinstance(i, Handle2D)]), 4)
+        handles_2d = [i for i in items if isinstance(i, Handle2D)]
+        self.assertEqual(len(handles_2d), 9)
+        self.assertEqual(
+            {h.hit_id.split(":")[-1] for h in handles_2d},
+            {"x0y0", "x1y0", "x1y1", "x0y1", "x0", "x1", "y0", "y1", "c"},
+        )
         self.assertTrue(any(isinstance(i, Text2D) for i in items))
         state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
         bounds_before = tuple(state["regions"][0]["bounds"])
@@ -757,6 +866,110 @@ class LocalEnhancementTests(unittest.TestCase):
         # 停用后插件实例的运行时引用已清空。
         self.assertIsNone(self.plugin.runtime)
         del data, fixture
+
+    def test_add_region_opens_popup_with_coords_rename_remove_escape_and_preemption(self):
+        from bandscope.contracts.services import EXT_UI_SLOTS
+
+        workspace, _data, canvas, _shell = self.boot(window=True)
+        _fixture, source_id = self._load_fixture(name="enh_popup.npz")
+        page, receipt = self._make_page(
+            "test.enh:volume3d", source_id, {"frame_index": 0}, title="浮窗验证"
+        )
+        view_id = receipt.view_id
+        card_item = next(
+            item for item in self.enh_ctx.contributions(EXT_UI_SLOTS)
+            if item.item_id == "anchor:card.display_target"
+        )
+        card = card_item.widget_factory(None, self.enh_ctx)
+        self.addCleanup(card.deleteLater)
+
+        # 1. 添加区域即自动激活编辑工具、弹出坐标/改名/移除浮窗。
+        region = self.enh_runtime.add_region()
+        self.assertIsNotNone(region)
+        rid = region["region_id"]
+        self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
+        popup = self.enh_runtime.popup
+        self.assertIsNotNone(popup)
+        self.assertTrue(popup.isVisible())
+        self.assertEqual(popup.remove_button.text(), "移除选区")
+        self.assertTrue(popup.remove_button.isEnabled())
+        self.assertIn("R1", popup.title_label.text())
+        self.assertEqual(popup.name_edit.placeholderText(), "R1")
+
+        # 2. 在浮窗中实时改名，下拉框/标题/叠加层同步；清空后恢复默认 R1。
+        popup.name_edit.setText("Gamma")
+        popup.name_edit.textEdited.emit("Gamma")
+        state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
+        self.assertEqual(state["regions"][0]["name"], "Gamma")
+        self.assertEqual(state["regions"][0]["label"], "Gamma")
+        self.assertIn("Gamma", popup.title_label.text())
+        self.assertIn("Gamma", card.combo.currentText())
+        popup.name_edit.setText("")
+        popup.name_edit.textEdited.emit("")
+        state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
+        self.assertEqual(state["regions"][0]["name"], "R1")
+        self.assertIn("R1", popup.title_label.text())
+
+        # 3. 浮窗坐标输入生效，且非法上下限被拦截报错。
+        popup.edits[0].setText("0.5")
+        popup.edits[1].setText("0.1")
+        popup.edits[1].editingFinished.emit()
+        self.assertTrue(popup.error_label.isVisible())
+        popup.edits[0].setText("-0.6")
+        popup.edits[1].setText("0.6")
+        popup.edits[1].editingFinished.emit()
+        self.assertFalse(popup.error_label.isVisible())
+        box = next(i for i in self._layer_items(view_id) if isinstance(i, Box3D))
+        np.testing.assert_allclose(box.bounds_data[0], (-0.6, 0.6), atol=1e-4)
+
+        # 4. 两级 Esc：第一次先收浮窗并保留选中与工具；轻点盒框再次呼出浮窗；第二次 Esc 回到背景。
+        self.assertTrue(canvas._handle_escape(view_id))
+        self.assertFalse(popup.isVisible())
+        self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
+        center_world = canvas.map_3d_data_to_world(view_id, (0.0, 0.0, 0.0))
+        tap_ray = RaySegment3D(
+            origin_world=(center_world[0], center_world[1], -5.0),
+            direction_world=(0.0, 0.0, 1.0),
+        )
+        tap_press = PointerEvent3D(
+            view_id=view_id, page_id=page.page_id, phase="press", button="left",
+            modifiers=frozenset(), viewport_xy=(200.0, 200.0), ray=tap_ray,
+            hit_overlay_id=f"region:{rid}", display_scope="single_frame", frame_index=0,
+        )
+        tap_release = replace(tap_press, phase="release", viewport_xy=(201.0, 201.0))
+        self.assertIs(self.enh_runtime.tool.on_pointer_event(tap_press), EventAction.CONSUME)
+        self.assertIs(self.enh_runtime.tool.on_pointer_event(tap_release), EventAction.CONSUME)
+        self.assertTrue(popup.isVisible())
+        self.assertTrue(canvas._handle_escape(view_id))
+        self.assertFalse(popup.isVisible())
+        self.assertTrue(canvas._handle_escape(view_id))
+        state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
+        self.assertIsNone(state["selected_id"])
+        self.assertIsNone(canvas.active_tool(view_id))
+
+        # 5. 重新选中区域后，模拟其他工具抢占并退出：增强叠加层先隐藏再自动恢复。
+        self.assertTrue(self.enh_runtime.select_target(rid))
+        self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
+        self.assertTrue(any(isinstance(i, Box3D) for i in self._layer_items(view_id)))
+        canvas.deactivate_tool(view_id, reason="preempted")
+        self.enh_runtime._on_canvas_tool_changed(
+            {"view_id": view_id, "tool_id": "builtin.crop_selection:crop", "active": True}
+        )
+        self.assertEqual(list(self._layer_items(view_id)), [])
+        self.enh_runtime._on_canvas_tool_changed(
+            {"view_id": view_id, "tool_id": "builtin.crop_selection:crop", "active": False}
+        )
+        self.assertIs(canvas.active_tool(view_id), self.enh_runtime.tool)
+        self.assertTrue(any(isinstance(i, Box3D) for i in self._layer_items(view_id)))
+
+        # 6. 点击浮窗「移除选区」删除区域并收起浮窗、停用编辑工具。
+        self.assertTrue(self.enh_runtime.show_popup_for_view(view_id))
+        self.assertTrue(popup.isVisible())
+        popup.remove_button.click()
+        state = workspace.get_page(page.page_id).provenance["params"]["local_enhancement"]
+        self.assertEqual(state["regions"], [])
+        self.assertFalse(popup.isVisible())
+        self.assertIsNone(canvas.active_tool(view_id))
 
 
 if __name__ == "__main__":

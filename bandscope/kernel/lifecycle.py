@@ -1042,6 +1042,8 @@ SHELL_CONTRACT_METHODS: Tuple[str, ...] = (
     "contribute_region",
     "list_slots",
     "list_anchors",
+    "refresh_slots",
+    "build_context_menu",
     "register_command",
     "execute_command",
     "show_toast",
@@ -1049,6 +1051,28 @@ SHELL_CONTRACT_METHODS: Tuple[str, ...] = (
     "set_theme",
     "open_settings",
     "health_check",
+)
+
+#: 核心服务中仅允许指定核心提供者经服务代理调用的特权方法。
+#: (目标服务 ID, 方法名) -> 允许的调用方核心服务 ID（按其当前提供者动态判定）。
+#: 目标服务的冻结契约仍声明这些方法，但授权器按调用方实例限制，避免任意插件调用。
+PRIVILEGED_CORE_METHOD_CALLERS: Dict[Tuple[str, str], str] = {
+    (CORE_CANVAS, "subscribe_refresh_status"): CORE_SHELL,
+    (CORE_DATA, "list_sources"): CORE_WORKSPACE,
+    (CORE_DATA, "unload_source"): CORE_WORKSPACE,
+    (CORE_WORKSPACE, "reorder_page"): CORE_SHELL,
+}
+
+#: 外壳服务中仅允许指定核心提供者经服务代理调用的特权方法。
+PRIVILEGED_SHELL_METHOD_CALLERS: Dict[str, str] = {
+    "refresh_slots": CORE_WORKSPACE,
+    "build_context_menu": CORE_WORKSPACE,
+}
+
+#: 画布体事件抽样点数方法：非提供者仅允许为调用方自身 plugin_id 登记或清除。
+CANVAS_PLUGIN_SCOPED_METHODS: Tuple[str, ...] = (
+    "set_volume_event_point_limit",
+    "clear_volume_event_point_limit",
 )
 
 def _protocol_contract_methods(protocol_cls: Any) -> Tuple[str, ...]:
@@ -1320,9 +1344,36 @@ class KernelRuntime:
                 service_id=service_id,
                 method=method,
             )
+        required_caller_service = PRIVILEGED_CORE_METHOD_CALLERS.get((service_id, method))
+        if required_caller_service is not None:
+            required_owner = self.services.owner_of(required_caller_service) or ""
+            if plugin_id and plugin_id == required_owner:
+                return True, None
+            return False, KernelServiceDenial(
+                ErrorCode.NOT_AUTHORIZED,
+                f"插件 {plugin_id or '未知插件'} 无权经服务代理调用 {service_id}.{method}；"
+                f"仅当前 {required_caller_service} 提供者可调用。",
+                service_id=service_id,
+                method=method,
+            )
         owner = self.services.owner_of(service_id) or ""
         if plugin_id and plugin_id == owner:
             return True, None
+        if service_id == CORE_CANVAS and method in CANVAS_PLUGIN_SCOPED_METHODS:
+            target_plugin_id = ""
+            if args and isinstance(args[0], str):
+                target_plugin_id = str(args[0])
+            elif isinstance(kwargs.get("plugin_id"), str):
+                target_plugin_id = str(kwargs.get("plugin_id"))
+            if plugin_id and target_plugin_id == plugin_id:
+                return True, None
+            return False, KernelServiceDenial(
+                ErrorCode.NOT_AUTHORIZED,
+                f"插件 {plugin_id or '未知插件'} 无权经服务代理调用 {service_id}.{method}；"
+                "仅可为调用方自身登记或清除体数据事件抽样点数。",
+                service_id=service_id,
+                method=method,
+            )
         contract_methods = CORE_SERVICE_CONTRACT_METHODS.get(service_id, ())
         if method in contract_methods:
             return True, None
@@ -1424,6 +1475,18 @@ class KernelRuntime:
         owner = self.services.owner_of(CORE_SHELL) or ""
         if plugin_id and plugin_id == owner:
             return True, None
+        required_caller_service = PRIVILEGED_SHELL_METHOD_CALLERS.get(method)
+        if required_caller_service is not None:
+            required_owner = self.services.owner_of(required_caller_service) or ""
+            if plugin_id and plugin_id == required_owner:
+                return True, None
+            return False, KernelServiceDenial(
+                ErrorCode.NOT_AUTHORIZED,
+                f"插件 {plugin_id or '未知插件'} 无权经服务代理调用外壳方法：{method}；"
+                f"仅当前 {required_caller_service} 提供者可调用。",
+                service_id=CORE_SHELL,
+                method=method,
+            )
         if method in SHELL_CONTRACT_METHODS:
             return True, None
         return False, KernelServiceDenial(

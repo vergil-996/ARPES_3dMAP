@@ -21,7 +21,6 @@ from PyQt5.QtWidgets import (
 
 import bandscope.ui.theme as theme
 from .page_tree import PageTreePanel
-from .source_switcher import SourceSwitcherBar
 from .view_grid import PAGE_MIME, ViewGrid
 
 #: 空视图槽的默认标题（显示在视图标题条上）。
@@ -33,6 +32,15 @@ class WorkspaceViewGrid(ViewGrid):
 
     #: ``(page_id, target_view_id)``；拖到无具体视图格的区域时 ``target_view_id`` 为空串。
     page_drop_at_requested = pyqtSignal(str, str)
+
+    def focused_view_widget(self) -> Optional[QWidget]:
+        """返回当前聚焦视图的画面区容器（供外壳悬浮工具栏精确定位）。"""
+        active_id = getattr(self, "_active_id", None)
+        if active_id:
+            body = getattr(self, "_bodies", {}).get(active_id)
+            if isinstance(body, QWidget) and body.isVisible():
+                return body
+        return None
 
     def _handle_drop(self, event, position):
         mime = event.mimeData()
@@ -168,7 +176,7 @@ class EmptySlotGuide(QFrame):
 
 
 class WorkspaceLeftPanel(QWidget):
-    """左侧工作区面板：顶部数据源切换器 + 常驻页面树。"""
+    """左侧工作区面板：只保留常驻页面树（数据源切换器唯一入口在顶栏）。"""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -177,8 +185,6 @@ class WorkspaceLeftPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        self.source_bar = SourceSwitcherBar(self)
-        layout.addWidget(self.source_bar)
         self.page_tree = PageTreePanel(self)
         layout.addWidget(self.page_tree, 1)
 

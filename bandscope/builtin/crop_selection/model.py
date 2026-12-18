@@ -31,6 +31,14 @@ CROP_ANCHOR_ID = "anchor:tool.crop"
 SELECTION_ANCHOR_ID = "anchor:tool.selection"
 #: 浮窗/右键菜单的选区锚点。
 SELECTION_MENU_ANCHOR_ID = "anchor:ctx.selection"
+#: 框选次栏「新增框选范围」贡献项 ID。
+NEW_REGION_ITEM_ID = "builtin.crop_selection:new_region"
+#: 不参与裁剪/框选的路径切片页型（1.x 字面条件）。
+PATH_SLICE_PAGE_KIND = "builtin:path_slice"
+
+#: 裁剪/框选按钮可用的视图类型（1D/比较页保留按钮位置但禁用）。
+CROP_VISIBLE_VIEW_KINDS = ("2d", "3d", "1d", "1d_comparison", "custom")
+CROP_ENABLED_VIEW_KINDS = ("2d", "3d")
 
 #: 插件事件主题（仅使用自己的命名空间）。
 EVENT_TOOL_ACTIVATED = "builtin.crop_selection.tool_activated"
@@ -650,6 +658,10 @@ __all__ = [
     "EVENT_SELECTION_CHANGED",
     "EVENT_TOOL_ACTIVATED",
     "EVENT_TOOL_DEACTIVATED",
+    "CROP_ENABLED_VIEW_KINDS",
+    "CROP_VISIBLE_VIEW_KINDS",
+    "NEW_REGION_ITEM_ID",
+    "PATH_SLICE_PAGE_KIND",
     "SELECTION_ANCHOR_ID",
     "SELECTION_MENU_ANCHOR_ID",
     "SELECTION_TOOL_ID",

@@ -210,6 +210,48 @@ class BootstrapTests(unittest.TestCase):
             finally:
                 runtime.shutdown()
 
+    def test_bind_main_window_exit_closes_remaining_windows_and_quits(self):
+        from PyQt5 import QtCore, QtWidgets
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = KernelRuntime(data_root=Path(tmp) / "data")
+            extra_window = QtWidgets.QDialog()
+            extra_window.show()
+            app.processEvents()
+            self.assertTrue(extra_window.isVisible())
+            sub = bootstrap._bind_main_window_exit(app, runtime)
+            timed_out = False
+
+            def _fail_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                app.quit()
+
+            guard = QtCore.QTimer()
+            guard.setSingleShot(True)
+            guard.timeout.connect(_fail_timeout)
+            guard.start(3000)
+            try:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: runtime.events.publish(
+                        bootstrap.EVENT_SHELL_WINDOW_CLOSING,
+                        {"reason": "main_window_closed"},
+                    ),
+                )
+                rc = app.exec_()
+                self.assertFalse(timed_out, "主窗口关闭事件未触发 Qt 事件循环退出")
+                self.assertEqual(rc, 0)
+                self.assertFalse(extra_window.isVisible())
+            finally:
+                guard.stop()
+                if sub is not None:
+                    sub.release()
+                extra_window.close()
+                extra_window.deleteLater()
+                runtime.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
+
+from bandscope.ui.ui_controls import ActionButton
 
 from .registry import runtime_for_context
 
@@ -23,10 +25,21 @@ AGENT_ROLLBACK_BUTTON_OBJECT = "bandscope_agent_rollback_button"
 AGENT_RISK_BANNER_OBJECT = "bandscope_agent_risk_banner"
 
 
+class _AgentToolbarButton(ActionButton):
+    def sizeHint(self):
+        # 换肤时 Qt 会按样式表重算最小尺寸，保留旧版顶栏的布局尺寸。
+        return QtCore.QSize(74, 32)
+
+
 def create_agent_toolbar_button(parent, ctx):
     """top_toolbar.right · anchor:tb.agent 的模块级控件工厂。"""
+    from bandscope.ui import theme
+
     runtime = runtime_for_context(ctx)
-    button = QtWidgets.QPushButton("Agent", parent if isinstance(parent, QtWidgets.QWidget) else None)
+    button = _AgentToolbarButton(parent if isinstance(parent, QtWidgets.QWidget) else None)
+    button.setText("Agent")
+    button.setFixedSize(button.sizeHint())
+    theme.style_push_button(button, "quiet")
     button.setObjectName(AGENT_TOOLBAR_OBJECT)
     button.setToolTip("打开 BandScope Agent（多会话并行、插件制作与离屏自测）")
     if runtime is not None:

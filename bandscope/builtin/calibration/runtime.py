@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""builtin.calibration 运行时：定标派生数据源、对话框生命周期与定标体导出。"""
+"""builtin.calibration 运行时：原位定标事务、显式派生源、对话框生命周期与定标体导出。"""
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import numpy as np
 
 from bandscope.contracts.data import (
     DataKind,
@@ -14,8 +16,12 @@ from bandscope.contracts.data import (
     Volume4D,
 )
 from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.services import CORE_SHELL
 
 from . import snapshot as snapshot_lib
+
+COMMAND_APPLY_CALIBRATION = "builtin.data.apply_calibration"
+_ROLES = ("X", "Y", "E")
 
 
 def _ok(message: str = "ok", **extra: Any) -> Dict[str, Any]:
@@ -41,8 +47,21 @@ def _float_point(value: Any, name: str) -> List[float]:
     return arr
 
 
+def _parse_axis_view(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, np.integer)):
+        number = int(value)
+        return number if 0 <= number <= 2 else None
+    if isinstance(value, str):
+        name = value.strip().upper()
+        if name in _ROLES:
+            return _ROLES.index(name)
+    return None
+
+
 class CalibrationRuntime:
-    """插件级运行时：只经冻结契约方法访问工作区/数据/画布/外壳。"""
+    """插件级运行时：只经冻结契约方法与公开命令访问工作区/数据/画布/外壳。"""
 
     def __init__(
         self,
@@ -61,8 +80,11 @@ class CalibrationRuntime:
         self._logger = getattr(ctx, "logger", None)
         self._closed = False
         self._dialogs: List[Any] = []
+        self._active_dialogs: Dict[str, Any] = {}
         self.last_snapshot: Optional[DataSnapshot] = None
         self.events: list = []
+        self.notices: list = []
+        self.last_error: Optional[str] = None
 
     # ------------------------------------------------------------------ 基础
     def deactivate(self) -> None:
@@ -74,6 +96,7 @@ class CalibrationRuntime:
             except Exception:
                 pass
         self._dialogs.clear()
+        self._active_dialogs.clear()
         self.last_snapshot = None
         self._ctx = None
         self._workspace = None
@@ -91,12 +114,158 @@ class CalibrationRuntime:
         except Exception:
             pass
 
+    def _notify(self, level: str, message: str) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        entry = (str(level or "info"), text)
+        self.notices.append(entry)
+        if entry[0] in ("error", "warning"):
+            self.last_error = text
+        shell = self._shell
+        if shell is None:
+            return
+        try:
+            shell.show_toast(entry[0], entry[1])
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 上下文
+    @staticmethod
+    def _page_params(page: Any) -> Dict[str, Any]:
+        provenance = getattr(page, "provenance", None)
+        if isinstance(provenance, Mapping):
+            params = provenance.get("params")
+            if isinstance(params, Mapping):
+                return dict(params)
+        return {}
+
+    def _context_page(self, source_id: Optional[str] = None) -> Any:
+        workspace = self._workspace
+        if workspace is None:
+            return None
+        try:
+            active = workspace.active_page()
+        except Exception:
+            active = None
+        sid = str(source_id).strip() if source_id else ""
+        if not sid:
+            try:
+                active_source = workspace.active_source_id()
+            except Exception:
+                active_source = None
+            sid = str(active_source or "").strip()
+        if active is not None:
+            active_source_id = str(getattr(active, "source_id", "") or "")
+            if not sid or active_source_id == sid:
+                return active
+        if not sid:
+            return active
+        try:
+            pages = list(workspace.list_pages(sid) or ())
+        except Exception:
+            pages = []
+        if not pages:
+            return None
+        for page in pages:
+            if str(getattr(page, "page_kind", "") or "") == "builtin:home":
+                return page
+        return pages[0]
+
+    def _calibration_context(
+        self, source_id: Optional[str], snapshot: DataSnapshot
+    ) -> Dict[str, Any]:
+        """从当前页参数取能量切片 / 扫描帧（G2-020，与 1.x 一致）。"""
+        page = self._context_page(source_id)
+        params = self._page_params(page) if page is not None else {}
+        shape = tuple(int(size) for size in np.asarray(getattr(snapshot, "array", ())).shape)
+        if len(shape) == 3:
+            nx, ny, ne, nt = shape[0], shape[1], shape[2], 1
+        elif len(shape) >= 4:
+            nx, ny, ne, nt = shape[0], shape[1], shape[2], shape[3]
+        else:
+            nx = ny = ne = nt = 1
+        energy_index = 0
+        info = params.get("home_slice_info") or params.get("slice_info")
+        info = info if isinstance(info, Mapping) else {}
+        if _parse_axis_view(info.get("axis")) == 2:
+            try:
+                energy_index = int(info.get("index", 0) or 0)
+            except (TypeError, ValueError):
+                energy_index = 0
+        elif _parse_axis_view(params.get("slice_axis")) == 2:
+            try:
+                energy_index = int(params.get("slice_index", 0) or 0)
+            except (TypeError, ValueError):
+                energy_index = 0
+        energy_index = max(0, min(energy_index, max(ne - 1, 0)))
+        scan_index = 0
+        frame_raw = params.get("frame_index")
+        if isinstance(frame_raw, (int, np.integer)) and not isinstance(frame_raw, bool):
+            scan_index = int(frame_raw)
+        else:
+            time_range = params.get("time_range")
+            if isinstance(time_range, (list, tuple)) and len(time_range) == 2:
+                try:
+                    scan_index = int(time_range[0])
+                except (TypeError, ValueError):
+                    scan_index = 0
+        scan_index = max(0, min(scan_index, max(nt - 1, 0)))
+        normal_index = 0
+        slice_role = _parse_axis_view(info.get("axis"))
+        if slice_role is None:
+            slice_role = _parse_axis_view(params.get("slice_axis"))
+        slice_index = params.get("slice_index")
+        if slice_role is not None and isinstance(slice_index, (int, np.integer)) and not isinstance(slice_index, bool):
+            if slice_role == 1:
+                normal_index = int(slice_index)
+            elif slice_role == 0:
+                normal_index = int(slice_index)
+        return {
+            "page": page,
+            "page_id": str(getattr(page, "page_id", "") or "") or None,
+            "params": params,
+            "energy_index": energy_index,
+            "scan_index": scan_index,
+            "normal_index": max(0, min(normal_index, max(max(nx, ny) - 1, 0))),
+            "shape": (nx, ny, ne, nt),
+        }
+
+    def _main_window_parent(self, explicit: Any = None) -> Any:
+        if explicit is not None:
+            return explicit
+        try:
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+        except Exception:
+            app = None
+        if app is None:
+            return None
+        try:
+            widgets = list(app.topLevelWidgets())
+        except Exception:
+            widgets = []
+        for widget in widgets:
+            try:
+                if str(widget.objectName()) == "BandScopeShellWindow":
+                    return widget
+            except Exception:
+                continue
+        try:
+            return app.activeWindow()
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------ 快照
     def _source_snapshot(
         self,
         *,
         view_id: Optional[str] = None,
         page_id: Optional[str] = None,
+        source_id: Optional[str] = None,
     ) -> DataSnapshot:
+        """定标专用原始快照：source_raw 且不应用源级变换（G2-019）。"""
         if self._data is None:
             raise ValueError("数据服务不可用。")
         kwargs: Dict[str, Any] = {}
@@ -105,20 +274,39 @@ class CalibrationRuntime:
         if page_id:
             kwargs["page_id"] = str(page_id)
         if not kwargs and self._workspace is not None:
-            try:
-                page = self._workspace.active_page()
-                view = self._workspace.active_view()
-            except Exception:
-                page = None
-                view = None
+            page = self._context_page(source_id)
             if page is not None and getattr(page, "page_id", None):
                 kwargs["page_id"] = str(page.page_id)
-            elif view is not None and getattr(view, "view_id", None):
-                kwargs["view_id"] = str(view.view_id)
-        snapshot = self._data.capture_view_data(scope="source_raw", **kwargs)
+        try:
+            snapshot = self._data.capture_view_data(
+                scope="source_raw", include_source_transforms=False, **kwargs
+            )
+        except TypeError:
+            snapshot = self._data.capture_view_data(scope="source_raw", **kwargs)
         if not isinstance(snapshot, DataSnapshot):
             raise ValueError("数据服务未返回 DataSnapshot。")
-        return snapshot
+        metadata = dict(snapshot.metadata or {})
+        metadata["calibration_uses_raw_intensity"] = True
+        metadata["source_transforms_applied"] = []
+        return DataSnapshot(
+            scope=snapshot.scope,
+            kind=snapshot.kind,
+            source_id=snapshot.source_id,
+            array=snapshot.array,
+            axes=snapshot.axes,
+            data_generation=snapshot.data_generation,
+            page_id=snapshot.page_id,
+            view_id=snapshot.view_id,
+            scan=snapshot.scan,
+            frame_index=snapshot.frame_index,
+            time_interval=snapshot.time_interval,
+            rotation_deg=snapshot.rotation_deg,
+            e_flipped=snapshot.e_flipped,
+            z_rotated=snapshot.z_rotated,
+            mask=snapshot.mask,
+            metadata=metadata,
+            block_source=snapshot.block_source,
+        )
 
     def _source_label(self, source_id: Optional[str]) -> str:
         workspace = self._workspace
@@ -156,20 +344,24 @@ class CalibrationRuntime:
             pass
 
     def _write_page_calibration_state(
-        self, meta: Mapping[str, Any], calibrated_source_id: Optional[str]
+        self,
+        meta: Mapping[str, Any],
+        calibrated_source_id: Optional[str],
+        *,
+        page_id: Optional[str] = None,
     ) -> None:
-        """把已应用的定标记录写回当前页面参数（经工作区契约 update_page_params）。"""
+        """把已应用的定标记录写回当前/目标页面参数（经工作区契约 update_page_params）。"""
         workspace = self._workspace
         if workspace is None:
             return
-        try:
-            page = workspace.active_page()
-        except Exception:
-            page = None
-        if page is None:
-            return
-        page_id = str(getattr(page, "page_id", "") or "")
-        if not page_id:
+        target_id = str(page_id or "") or ""
+        if not target_id:
+            try:
+                page = workspace.active_page()
+            except Exception:
+                page = None
+            target_id = str(getattr(page, "page_id", "") or "") if page is not None else ""
+        if not target_id:
             return
         updater = getattr(workspace, "update_page_params", None)
         if not callable(updater):
@@ -180,15 +372,206 @@ class CalibrationRuntime:
             "calibrated_source_id": str(calibrated_source_id or ""),
         }
         try:
-            updater(page_id, {"calibration_applied": record}, recompute=True)
+            updater(target_id, {"calibration_applied": record}, recompute=True)
         except Exception:
             pass
 
-    def _register_volume(self, result: NumericVolumeResult, meta: Mapping[str, Any], *, activate: bool) -> Dict[str, Any]:
+    def _refresh_source_views(self, source_id: Optional[str]) -> None:
+        canvas = self._canvas
+        workspace = self._workspace
+        if canvas is None or workspace is None or not source_id:
+            return
+        view_ids: List[str] = []
+        try:
+            for record in workspace.list_views() or ():
+                owner = str(getattr(record, "source_id", "") or "")
+                if owner == str(source_id):
+                    view_id = str(getattr(record, "view_id", "") or "")
+                    if view_id:
+                        view_ids.append(view_id)
+        except Exception:
+            view_ids = []
+        request = getattr(canvas, "request_refresh", None)
+        refresh = getattr(canvas, "refresh_view", None)
+        for view_id in view_ids:
+            try:
+                if callable(request):
+                    request(
+                        view_id,
+                        cause="calibration",
+                        quality="exact",
+                        source_id=str(source_id),
+                    )
+                elif callable(refresh):
+                    refresh(view_id)
+            except Exception:
+                continue
+
+    def _ensure_source_home(self, source_id: str, *, has_scan: bool) -> Optional[str]:
+        """派生源登记后确保存在主页（工作区自动建页未触发时的兜底）。"""
+        workspace = self._workspace
+        if workspace is None or not source_id:
+            return None
+        try:
+            pages = list(workspace.list_pages(source_id) or ())
+        except Exception:
+            pages = []
+        for page in pages:
+            if str(getattr(page, "page_kind", "") or "") == "builtin:home":
+                return str(getattr(page, "page_id", "") or "") or None
+        title = self._source_label(source_id) or "主页"
+        if title == "data":
+            title = "主页"
+        params = {"frame_index": 0} if has_scan else {}
+        try:
+            receipt = workspace.create_page(
+                "builtin:home",
+                source_id=source_id,
+                params=params,
+                title=title,
+                open_view=False,
+                activate=True,
+            )
+        except Exception:
+            return None
+        if bool(getattr(receipt, "ok", False)):
+            return str(getattr(receipt, "page_id", "") or "") or None
+        return None
+
+    def _record_applied(
+        self,
+        *,
+        source_id: str,
+        calibrated_source_id: str,
+        meta: Mapping[str, Any],
+        new_snapshot: Optional[DataSnapshot],
+        message: str,
+        mode: str,
+    ) -> Dict[str, Any]:
+        self.last_snapshot = new_snapshot
+        payload = _ok(
+            message,
+            source_id=calibrated_source_id,
+            calibration=dict(meta),
+            mode=mode,
+        )
+        if calibrated_source_id:
+            payload["calibrated_source_id"] = calibrated_source_id
+        self._publish(
+            "builtin.calibration.applied",
+            {
+                "source_id": calibrated_source_id,
+                "origin_source_id": source_id,
+                "calibrated_source_id": calibrated_source_id,
+                "kind": str(meta.get("kind") or ""),
+                "mode": mode,
+            },
+        )
+        return payload
+
+    def _apply_in_place(
+        self,
+        result: NumericVolumeResult,
+        meta: Mapping[str, Any],
+        snapshot: Any,
+        *,
+        source_id: Optional[str],
+        page_id: Optional[str],
+        message: str,
+    ) -> Dict[str, Any]:
+        kind = str(meta.get("kind") or "")
+        axes = {str(getattr(axis, "role", "")): axis for axis in (getattr(result.volume, "axes", ()) or ())}
+        kwargs: Dict[str, Any] = {"source_id": source_id, "kind": kind, "metadata": dict(meta)}
+        units: Dict[str, Optional[str]] = {}
+        if kind in ("momentum", "momentum_zero"):
+            for role, key in (("X", "x"), ("Y", "y")):
+                axis = axes.get(role)
+                if axis is None:
+                    return _fail(ErrorCode.INVALID_PARAMS, f"定标结果缺少 {role} 轴。")
+                kwargs[key] = np.asarray(axis.values, dtype=np.float64).tolist()
+                units[role] = str(getattr(axis, "unit", "") or "") or None
+        elif kind in ("energy", "energy_zero"):
+            axis = axes.get("E")
+            if axis is None:
+                return _fail(ErrorCode.INVALID_PARAMS, "定标结果缺少 E 轴。")
+            kwargs["e"] = np.asarray(axis.values, dtype=np.float64).tolist()
+            units["E"] = str(getattr(axis, "unit", "") or "") or None
+        else:
+            return _fail(ErrorCode.INVALID_PARAMS, f"未知的定标类型：{kind}")
+        kwargs["units"] = units
+        receipt_payload = self._invoke_data_calibration(kwargs)
+        if receipt_payload is None or not receipt_payload.get("ok"):
+            code = (receipt_payload or {}).get("code", "invalid_params")
+            text = (receipt_payload or {}).get("message", "原位定标失败。")
+            return _fail(code, str(text))
+        resolved_source = str(receipt_payload.get("source_id") or source_id or "")
+        new_snapshot = self._snapshot_from_result(result, resolved_source)
+        self._write_page_calibration_state(meta, resolved_source, page_id=page_id)
+        self._refresh_source_views(resolved_source)
+        return self._record_applied(
+            source_id=str(meta.get("source_id") or source_id or resolved_source),
+            calibrated_source_id=resolved_source,
+            meta=meta,
+            new_snapshot=new_snapshot,
+            message=message,
+            mode="in_place",
+        )
+
+    def _invoke_data_calibration(self, kwargs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        shell = self._shell
+        if shell is None:
+            getter = getattr(self._ctx, "get_service", None) if self._ctx is not None else None
+            if callable(getter):
+                try:
+                    shell = getter(CORE_SHELL, required=False)
+                except Exception:
+                    shell = None
+        if shell is None:
+            return {
+                "ok": False,
+                "code": "command_unavailable",
+                "message": "外壳服务不可用，无法执行原位定标命令。",
+            }
+        try:
+            receipt = shell.execute_command(COMMAND_APPLY_CALIBRATION, **dict(kwargs))
+        except Exception as exc:
+            return {"ok": False, "code": "command_failed", "message": str(exc)}
+        if not bool(getattr(receipt, "ok", False)):
+            return {
+                "ok": False,
+                "code": str(getattr(receipt, "code", "command_failed")),
+                "message": str(getattr(receipt, "message", "") or "原位定标命令执行失败。"),
+            }
+        result = getattr(receipt, "result", None)
+        if isinstance(result, Mapping):
+            return dict(result)
+        if result is not None and hasattr(result, "ok"):
+            return {
+                "ok": bool(getattr(result, "ok", False)),
+                "code": str(getattr(result, "code", "") or ""),
+                "message": str(getattr(result, "message", "") or ""),
+                "source_id": getattr(result, "source_id", None),
+            }
+        return {"ok": False, "code": "invalid_result", "message": "原位定标命令未返回回执。"}
+
+    def _register_volume(
+        self,
+        result: NumericVolumeResult,
+        meta: Mapping[str, Any],
+        *,
+        activate: bool,
+        source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if self._data is None:
             return _fail(ErrorCode.INPUT_UNAVAILABLE, "数据服务不可用。")
         try:
-            receipt = self._data.register_derived_volume(result, activate=bool(activate))
+            try:
+                receipt = self._data.register_derived_volume(
+                    result, activate=bool(activate), auto_open=True
+                )
+            except TypeError:
+                receipt = self._data.register_derived_volume(result, activate=bool(activate))
         except Exception as exc:
             return _fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"定标派生体登记失败：{exc}")
         if not getattr(receipt, "ok", False):
@@ -197,27 +580,32 @@ class CalibrationRuntime:
                 "code": str(getattr(receipt, "code", "output_validation_failed")),
                 "message": str(getattr(receipt, "message", "定标派生体登记失败。")),
             }
+        new_source_id = str(getattr(receipt, "source_id", "") or "")
         if activate:
-            self._activate_workspace_source(receipt.source_id)
-        self._write_page_calibration_state(meta, receipt.source_id)
-        new_snapshot = self._snapshot_from_result(result, receipt.source_id)
-        self.last_snapshot = new_snapshot
-        payload = _ok(
-            str(getattr(receipt, "message", "") or "定标已应用。"),
-            source_id=receipt.source_id,
-            file_path=receipt.file_path,
-            calibration=dict(meta),
+            self._activate_workspace_source(new_source_id)
+        has_scan = isinstance(getattr(result, "volume", None), Volume4D)
+        home_page_id = self._ensure_source_home(new_source_id, has_scan=has_scan) if new_source_id else None
+        if home_page_id:
+            try:
+                self._workspace.activate_page(home_page_id)
+            except Exception:
+                pass
+        self._write_page_calibration_state(
+            meta, new_source_id, page_id=home_page_id or page_id
         )
-        if self._workspace is not None and receipt.source_id:
-            payload["calibrated_source_id"] = receipt.source_id
-        self._publish(
-            "builtin.calibration.applied",
-            {
-                "source_id": receipt.source_id,
-                "origin_source_id": str(meta.get("source_id") or ""),
-                "kind": str(meta.get("kind") or ""),
-            },
+        if new_source_id:
+            self._refresh_source_views(new_source_id)
+        new_snapshot = self._snapshot_from_result(result, new_source_id)
+        base_message = str(getattr(receipt, "message", "") or "定标已派生为新数据源。")
+        payload = self._record_applied(
+            source_id=str(meta.get("source_id") or source_id or ""),
+            calibrated_source_id=new_source_id,
+            meta=meta,
+            new_snapshot=new_snapshot,
+            message=base_message,
+            mode="derived",
         )
+        payload["file_path"] = getattr(receipt, "file_path", None)
         return payload
 
     @staticmethod
@@ -232,7 +620,7 @@ class CalibrationRuntime:
                 axes=tuple(volume.axes),
                 data_generation=0,
                 scan=volume.scan,
-                metadata={"scope": "source_raw"},
+                metadata={"scope": "source_raw", "calibration_uses_raw_intensity": True},
             )
         if isinstance(volume, Volume3D):
             return DataSnapshot(
@@ -242,9 +630,38 @@ class CalibrationRuntime:
                 array=volume.array,
                 axes=tuple(volume.axes),
                 data_generation=0,
-                metadata={"scope": "source_raw"},
+                metadata={"scope": "source_raw", "calibration_uses_raw_intensity": True},
             )
         return None
+
+    def _apply_result(
+        self,
+        result: NumericVolumeResult,
+        meta: Mapping[str, Any],
+        snapshot: Any,
+        *,
+        source_id: Optional[str],
+        page_id: Optional[str],
+        activate: bool,
+        as_new_source: bool,
+        message: str,
+    ) -> Dict[str, Any]:
+        if as_new_source:
+            return self._register_volume(
+                result,
+                meta,
+                activate=activate,
+                source_id=source_id,
+                page_id=page_id,
+            )
+        return self._apply_in_place(
+            result,
+            meta,
+            snapshot,
+            source_id=source_id,
+            page_id=page_id,
+            message=message,
+        )
 
     # ------------------------------------------------------------------ 定标动作
     def apply_momentum(
@@ -258,12 +675,18 @@ class CalibrationRuntime:
         snapshot: Any = None,
         activate: bool = True,
         title: Optional[str] = None,
+        source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        as_new_source: bool = False,
     ) -> Dict[str, Any]:
         try:
             if snapshot is None:
-                snapshot = self._source_snapshot()
+                snapshot = self._source_snapshot(page_id=page_id, source_id=source_id)
             data = snapshot_lib.prepare_snapshot(snapshot)
-            label = self._source_label(str(getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or ""))
+            resolved_source = str(
+                getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or source_id or ""
+            )
+            label = self._source_label(resolved_source)
             target_title = str(title or f"{self._safe_stem(label)}_momentum_calibrated")
             result, meta = snapshot_lib.momentum_result(
                 snapshot,
@@ -274,9 +697,19 @@ class CalibrationRuntime:
                 zero_point=None if zero_point is None else _float_point(zero_point, "zero_point"),
                 title=target_title,
             )
+            meta["source_id"] = resolved_source or meta.get("source_id", "")
         except Exception as exc:
             return _fail(ErrorCode.INVALID_PARAMS, str(exc or "动量定标失败。"))
-        return self._register_volume(result, meta, activate=activate)
+        return self._apply_result(
+            result,
+            meta,
+            snapshot,
+            source_id=resolved_source,
+            page_id=page_id,
+            activate=activate,
+            as_new_source=as_new_source,
+            message="Kx / Ky 定标已应用。",
+        )
 
     def apply_momentum_zero(
         self,
@@ -285,21 +718,37 @@ class CalibrationRuntime:
         snapshot: Any = None,
         activate: bool = True,
         title: Optional[str] = None,
+        source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        as_new_source: bool = False,
     ) -> Dict[str, Any]:
         try:
             if snapshot is None:
-                snapshot = self._source_snapshot()
+                snapshot = self._source_snapshot(page_id=page_id, source_id=source_id)
             data = snapshot_lib.prepare_snapshot(snapshot)
-            label = self._source_label(str(getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or ""))
+            resolved_source = str(
+                getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or source_id or ""
+            )
+            label = self._source_label(resolved_source)
             target_title = str(title or f"{self._safe_stem(label)}_momentum_zero")
             result, meta = snapshot_lib.momentum_zero_result(
                 snapshot,
                 _float_point(zero_point, "zero_point"),
                 title=target_title,
             )
+            meta["source_id"] = resolved_source or meta.get("source_id", "")
         except Exception as exc:
             return _fail(ErrorCode.INVALID_PARAMS, str(exc or "动量零点标定失败。"))
-        return self._register_volume(result, meta, activate=activate)
+        return self._apply_result(
+            result,
+            meta,
+            snapshot,
+            source_id=resolved_source,
+            page_id=page_id,
+            activate=activate,
+            as_new_source=as_new_source,
+            message="Kx / Ky 零点已应用，原有定标比例保持不变。",
+        )
 
     def apply_energy(
         self,
@@ -312,12 +761,18 @@ class CalibrationRuntime:
         snapshot: Any = None,
         activate: bool = True,
         title: Optional[str] = None,
+        source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        as_new_source: bool = False,
     ) -> Dict[str, Any]:
         try:
             if snapshot is None:
-                snapshot = self._source_snapshot()
+                snapshot = self._source_snapshot(page_id=page_id, source_id=source_id)
             data = snapshot_lib.prepare_snapshot(snapshot)
-            label = self._source_label(str(getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or ""))
+            resolved_source = str(
+                getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or source_id or ""
+            )
+            label = self._source_label(resolved_source)
             target_title = str(title or f"{self._safe_stem(label)}_energy_calibrated")
             result, meta = snapshot_lib.energy_result(
                 snapshot,
@@ -328,9 +783,19 @@ class CalibrationRuntime:
                 zero_index=None if zero_index is None else float(zero_index),
                 title=target_title,
             )
+            meta["source_id"] = resolved_source or meta.get("source_id", "")
         except Exception as exc:
             return _fail(ErrorCode.INVALID_PARAMS, str(exc or "能量定标失败。"))
-        return self._register_volume(result, meta, activate=activate)
+        return self._apply_result(
+            result,
+            meta,
+            snapshot,
+            source_id=resolved_source,
+            page_id=page_id,
+            activate=activate,
+            as_new_source=as_new_source,
+            message="能量定标已应用。",
+        )
 
     def apply_energy_zero(
         self,
@@ -339,19 +804,35 @@ class CalibrationRuntime:
         snapshot: Any = None,
         activate: bool = True,
         title: Optional[str] = None,
+        source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
+        as_new_source: bool = False,
     ) -> Dict[str, Any]:
         try:
             if snapshot is None:
-                snapshot = self._source_snapshot()
+                snapshot = self._source_snapshot(page_id=page_id, source_id=source_id)
             data = snapshot_lib.prepare_snapshot(snapshot)
-            label = self._source_label(str(getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or ""))
+            resolved_source = str(
+                getattr(data.snapshot, "source_id", "") or getattr(snapshot, "source_id", "") or source_id or ""
+            )
+            label = self._source_label(resolved_source)
             target_title = str(title or f"{self._safe_stem(label)}_energy_zero")
             result, meta = snapshot_lib.energy_zero_result(
                 snapshot, float(zero_index), title=target_title
             )
+            meta["source_id"] = resolved_source or meta.get("source_id", "")
         except Exception as exc:
             return _fail(ErrorCode.INVALID_PARAMS, str(exc or "能量零点标定失败。"))
-        return self._register_volume(result, meta, activate=activate)
+        return self._apply_result(
+            result,
+            meta,
+            snapshot,
+            source_id=resolved_source,
+            page_id=page_id,
+            activate=activate,
+            as_new_source=as_new_source,
+            message="能量零点已应用，原有定标比例保持不变。",
+        )
 
     # ------------------------------------------------------------------ 导出
     def export_calibrated(self, path: str, *, snapshot: Any = None) -> Dict[str, Any]:
@@ -367,18 +848,47 @@ class CalibrationRuntime:
             return _fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"保存定标数据体失败：{exc}")
 
     # ------------------------------------------------------------------ 对话框
-    def _track_dialog(self, dialog: Any) -> None:
+    def _dialog_alive(self, dialog: Any) -> bool:
+        if dialog is None:
+            return False
+        try:
+            from PyQt5 import sip
+
+            if sip.isdeleted(dialog):
+                return False
+        except Exception:
+            pass
+        try:
+            if dialog in self._dialogs:
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _track_dialog(self, kind: str, dialog: Any) -> None:
+        key = str(kind)
+        self._active_dialogs[key] = dialog
         self._dialogs.append(dialog)
         try:
-            dialog.finished.connect(lambda _code=0, dlg=dialog: self._drop_dialog(dlg))
+            dialog.finished.connect(lambda _code=0, dlg=dialog, k=key: self._drop_dialog(k, dlg))
         except Exception:
             pass
 
-    def _drop_dialog(self, dialog: Any) -> None:
+    def _drop_dialog(self, kind: str, dialog: Any) -> None:
+        if self._active_dialogs.get(str(kind)) is dialog:
+            self._active_dialogs.pop(str(kind), None)
         if dialog in self._dialogs:
             self._dialogs.remove(dialog)
         try:
             dialog.deleteLater()
+        except Exception:
+            pass
+
+    def _focus_existing(self, dialog: Any) -> None:
+        try:
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
         except Exception:
             pass
 
@@ -415,18 +925,42 @@ class CalibrationRuntime:
         *,
         parent: Any = None,
         snapshot: Any = None,
-        energy_index: int = 0,
-        scan_index: int = 0,
+        energy_index: Optional[int] = None,
+        scan_index: Optional[int] = None,
+        source_id: Optional[str] = None,
     ):
+        if self._closed:
+            return None
+        existing = self._active_dialogs.get("momentum")
+        if self._dialog_alive(existing):
+            self._focus_existing(existing)
+            return existing
         from .dialogs import MomentumCalibrationDialog
 
-        target = snapshot if snapshot is not None else self._source_snapshot()
-        dialog = MomentumCalibrationDialog(
-            target,
-            energy_index=int(energy_index),
-            scan_index=int(scan_index),
-            parent=parent,
+        try:
+            context = (
+                self._resolve_dialog_context(source_id, snapshot)
+            )
+            target = context["snapshot"]
+            energies = context["context"]["energy_index"] if energy_index is None else int(energy_index)
+            scans = context["context"]["scan_index"] if scan_index is None else int(scan_index)
+            shape = context["context"]["shape"]
+            energies = max(0, min(int(energies), max(shape[2] - 1, 0)))
+            scans = max(0, min(int(scans), max(shape[3] - 1, 0)))
+            dialog = MomentumCalibrationDialog(
+                target,
+                energy_index=energies,
+                scan_index=scans,
+                parent=self._main_window_parent(parent),
+            )
+        except Exception as exc:
+            self._notify("error", f"无法打开 Kx / Ky 定标：{exc}")
+            return None
+        dialog.setModal(False)
+        dialog._calibration_source_id = str(
+            context["source_id"] or getattr(target, "source_id", "") or ""
         )
+        dialog._calibration_page_id = context["context"].get("page_id")
 
         def _apply(point_a, point_b, target_distance, unit, dlg=dialog):
             result = self.apply_momentum(
@@ -436,6 +970,8 @@ class CalibrationRuntime:
                 unit,
                 zero_point=getattr(dlg, "zero_point", None),
                 snapshot=getattr(dlg, "snapshot", None),
+                source_id=getattr(dlg, "_calibration_source_id", None),
+                page_id=getattr(dlg, "_calibration_page_id", None),
             )
             if result.get("ok"):
                 new_snapshot = self.last_snapshot
@@ -450,7 +986,10 @@ class CalibrationRuntime:
 
         def _zero(zero_point, dlg=dialog):
             result = self.apply_momentum_zero(
-                zero_point, snapshot=getattr(dlg, "snapshot", None)
+                zero_point,
+                snapshot=getattr(dlg, "snapshot", None),
+                source_id=getattr(dlg, "_calibration_source_id", None),
+                page_id=getattr(dlg, "_calibration_page_id", None),
             )
             if result.get("ok"):
                 new_snapshot = self.last_snapshot
@@ -469,9 +1008,30 @@ class CalibrationRuntime:
         dialog.apply_requested.connect(_apply)
         dialog.zero_apply_requested.connect(_zero)
         dialog.save_requested.connect(_save)
-        self._track_dialog(dialog)
+        self._track_dialog("momentum", dialog)
         dialog.show()
+        dialog.raise_()
         return dialog
+
+    def _resolve_dialog_context(
+        self, source_id: Optional[str], snapshot: Any
+    ) -> Dict[str, Any]:
+        if snapshot is None:
+            page = self._context_page(source_id)
+            page_id = str(getattr(page, "page_id", "") or "") or None
+            target = self._source_snapshot(page_id=page_id, source_id=source_id)
+        else:
+            target = snapshot
+        resolved_source = str(
+            getattr(target, "source_id", "") or source_id or ""
+        )
+        if not resolved_source and self._workspace is not None:
+            try:
+                resolved_source = str(self._workspace.active_source_id() or "")
+            except Exception:
+                resolved_source = ""
+        context = self._calibration_context(resolved_source or source_id, target)
+        return {"snapshot": target, "source_id": resolved_source, "context": context}
 
     def open_energy_dialog(
         self,
@@ -479,19 +1039,47 @@ class CalibrationRuntime:
         parent: Any = None,
         snapshot: Any = None,
         plane: str = "XZ",
-        normal_index: int = 0,
-        scan_index: int = 0,
+        normal_index: Optional[int] = None,
+        scan_index: Optional[int] = None,
+        source_id: Optional[str] = None,
     ):
+        if self._closed:
+            return None
+        existing = self._active_dialogs.get("energy")
+        if self._dialog_alive(existing):
+            self._focus_existing(existing)
+            return existing
         from .dialogs import EnergyCalibrationDialog
 
-        target = snapshot if snapshot is not None else self._source_snapshot()
-        dialog = EnergyCalibrationDialog(
-            target,
-            plane=str(plane or "XZ"),
-            normal_index=int(normal_index),
-            scan_index=int(scan_index),
-            parent=parent,
+        try:
+            resolved = self._resolve_dialog_context(source_id, snapshot)
+            target = resolved["snapshot"]
+            context = resolved["context"]
+            shape = context["shape"]
+            plane_name = str(plane or "XZ").upper()
+            if plane_name not in ("XZ", "YZ"):
+                plane_name = "XZ"
+            normal_axis = "Y" if plane_name == "XZ" else "X"
+            normal_dim = shape[1] if normal_axis == "Y" else shape[0]
+            normals = context["normal_index"] if normal_index is None else int(normal_index)
+            normals = max(0, min(int(normals), max(int(normal_dim) - 1, 0)))
+            scans = context["scan_index"] if scan_index is None else int(scan_index)
+            scans = max(0, min(int(scans), max(shape[3] - 1, 0)))
+            dialog = EnergyCalibrationDialog(
+                target,
+                plane=plane_name,
+                normal_index=normals,
+                scan_index=scans,
+                parent=self._main_window_parent(parent),
+            )
+        except Exception as exc:
+            self._notify("error", f"无法打开能量定标：{exc}")
+            return None
+        dialog.setModal(False)
+        dialog._calibration_source_id = str(
+            resolved["source_id"] or getattr(target, "source_id", "") or ""
         )
+        dialog._calibration_page_id = context.get("page_id")
 
         def _apply(reference_index, second_index, target_spacing, unit, dlg=dialog):
             result = self.apply_energy(
@@ -501,6 +1089,8 @@ class CalibrationRuntime:
                 unit,
                 zero_index=getattr(dlg, "zero_index", None),
                 snapshot=getattr(dlg, "snapshot", None),
+                source_id=getattr(dlg, "_calibration_source_id", None),
+                page_id=getattr(dlg, "_calibration_page_id", None),
             )
             if result.get("ok"):
                 new_snapshot = self.last_snapshot
@@ -515,7 +1105,10 @@ class CalibrationRuntime:
 
         def _zero(zero_index, dlg=dialog):
             result = self.apply_energy_zero(
-                zero_index, snapshot=getattr(dlg, "snapshot", None)
+                zero_index,
+                snapshot=getattr(dlg, "snapshot", None),
+                source_id=getattr(dlg, "_calibration_source_id", None),
+                page_id=getattr(dlg, "_calibration_page_id", None),
             )
             if result.get("ok"):
                 new_snapshot = self.last_snapshot
@@ -534,8 +1127,9 @@ class CalibrationRuntime:
         dialog.apply_requested.connect(_apply)
         dialog.zero_apply_requested.connect(_zero)
         dialog.save_requested.connect(_save)
-        self._track_dialog(dialog)
+        self._track_dialog("energy", dialog)
         dialog.show()
+        dialog.raise_()
         return dialog
 
 

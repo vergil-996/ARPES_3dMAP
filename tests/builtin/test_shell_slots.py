@@ -140,8 +140,10 @@ class EmptyShellTests(_AppMixin, unittest.TestCase):
     def test_empty_plugin_window_renders_with_all_slots_and_anchors(self):
         service = self.shell
         self.assertEqual(tuple(service.list_slots()), tuple(SLOT_IDS))
-        self.assertEqual(len(service.list_slots()), 10)
-        self.assertEqual(len(service.list_anchors()), 44)
+        # 契约面固定值：10 个原有槽位 + 第 3 阶段新增的 canvas.selection_toolbar。
+        self.assertEqual(len(service.list_slots()), 11)
+        # 44 个原有锚点 + 悬浮工具栏新增 5 个（preset_3d/reset/axes/flip/focus）+ 次栏 3 个。
+        self.assertEqual(len(service.list_anchors()), 52)
         for slot_id in SLOT_IDS:
             self.assertEqual(tuple(service.list_anchors(slot_id)), tuple(ANCHOR_IDS[slot_id]))
         self.assertEqual(tuple(service.list_anchors("unknown.slot")), ())

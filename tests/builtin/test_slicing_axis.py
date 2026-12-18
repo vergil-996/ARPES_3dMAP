@@ -399,6 +399,37 @@ class SlicingAxisTests(unittest.TestCase):
         self.assertEqual(tuple(snapshot.axes[0].values), tuple(fixture["kx"]))
         self.assertEqual(tuple(snapshot.axes[1].values), tuple(fixture["ky"]))
 
+    def test_rotation_samples_volume_once_for_all_planes(self):
+        from scipy.ndimage import rotate
+        from bandscope.builtin.canvas.surfaces import BuiltinSurface2D
+
+        workspace, data, _, _ = self.boot(window=True)
+        fixture, source_id = self.load_source(data, shape=(9, 7, 11, 2))
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 0})
+        surface = BuiltinSurface2D()
+        self.addCleanup(surface.dispose)
+        rotated = rotate(fixture["data"][..., 0], 32, reshape=False, order=1)
+        for axis in range(3):
+            with self.subTest(axis=axis):
+                receipt, = self.plugin.runtime.create_axis_slice((axis,), source_page=source)
+                workspace.update_page_params(receipt.page_id, {"rotation_deg": 32.0})
+                page = workspace.get_page(receipt.page_id)
+                snap = self.plugin.axis_provider.compute_render_model(page, data, _CancelToken())
+                low, up = snap.metadata["low"], snap.metadata["up"]
+                expected = rotated.take(range(low, up + 1), axis=axis).sum(axis=axis).T
+                np.testing.assert_allclose(snap.array, expected, rtol=1e-5, atol=1e-5)
+                self.assertTrue(snap.metadata["rotation_applied"])
+                surface.render_map_snapshot(snap)
+                self.assertEqual(surface._rotation_deg, 0.0)
+                artist = surface.ax.images[0]
+                workspace.update_page_params(receipt.page_id, {"rotation_deg": 11.0})
+                updated = workspace.get_page(receipt.page_id)
+                preview = self.plugin.axis_provider.compute_render_model(updated, data, _CancelToken())
+                surface.render_map_snapshot(preview, rotation_preview=True)
+                self.assertIs(surface.ax.images[0], artist)
+                self.assertFalse(np.array_equal(snap.array, preview.array))
+                np.testing.assert_array_equal(surface._map_record["array"], preview.array)
+
     def test_axis_provider_consumes_crop_chain_display_state_and_enhancement(self):
         from bandscope.core.crop_model import CropSelection
         from bandscope.core.display_style import new_display_style
@@ -465,6 +496,87 @@ class SlicingAxisTests(unittest.TestCase):
         self.assertTrue(fields["active"])
         self.assertEqual(tuple(fields["color"].shape), tuple(snapshot.array.shape))
         self.assertEqual(tuple(fields["alpha"].shape), tuple(snapshot.array.shape))
+
+    def test_axis_provider_applies_locked_background_range(self):
+        from bandscope.core.crop_model import CropSelection
+        from bandscope.core.display_style import new_display_style
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data, name="axis_bg_lock.npz")
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 0})
+        receipt = self.plugin.runtime.create_axis_slice((2,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        style = new_display_style(
+            levels=(5.0, 45.0, 95.0), opacity_points=[[0.0, 0.0], [1.0, 1.0]]
+        )
+        style["opacity"]["interpolation"] = "linear"
+        region = CropSelection(
+            "2d",
+            ("X", "Y"),
+            (
+                float(fixture["kx"][0]),
+                float(fixture["kx"][2]),
+                float(fixture["ky"][0]),
+                float(fixture["ky"][1]),
+            ),
+        )
+        enhancement_region = {
+            "region_id": "r2d",
+            "name": "R1",
+            "label": "R1",
+            "view": "2d",
+            "axes": ("X", "Y"),
+            "bounds": (0.0, 2.0, 0.0, 1.0),
+            "enabled": True,
+            "style": style,
+            "projection_visible": True,
+        }
+        locked = (5.0, 40.0)
+        updated = workspace.update_page_params(
+            receipt.page_id,
+            {
+                "crop_regions": [region.to_dict()],
+                "display_style": style,
+                "colormap": "magma",
+                "local_enhancement": {
+                    "background": style,
+                    "regions": [enhancement_region],
+                    "revision": 1,
+                    "common": False,
+                    "background_locked_range": list(locked),
+                },
+            },
+        )
+        self.assertTrue(updated.ok, updated.message)
+        page = workspace.get_page(receipt.page_id)
+        snapshot = self.plugin.axis_provider.compute_render_model(
+            page, data, _CancelToken()
+        )
+        fields = snapshot.metadata["enhancement"]
+        self.assertIsNotNone(fields)
+        self.assertEqual(tuple(fields["background_range"]), locked)
+        self.assertAlmostEqual(
+            float(fields["background_level_info"]["data_min"]), locked[0]
+        )
+        self.assertAlmostEqual(
+            float(fields["background_level_info"]["data_max"]), locked[1]
+        )
+        # 反例：移除锁定范围后，背景统计回到实际数据范围（不再是锁定值）
+        state = dict(page.provenance["params"]["local_enhancement"])
+        state.pop("background_locked_range", None)
+        state["revision"] = 2
+        unlocked_update = workspace.update_page_params(
+            receipt.page_id, {"local_enhancement": state}
+        )
+        self.assertTrue(unlocked_update.ok, unlocked_update.message)
+        unlocked = self.plugin.axis_provider.compute_render_model(
+            workspace.get_page(receipt.page_id), data, _CancelToken()
+        )
+        unlocked_fields = unlocked.metadata["enhancement"]
+        self.assertIsNotNone(unlocked_fields)
+        self.assertNotEqual(
+            tuple(unlocked_fields["background_range"]), locked
+        )
 
     # ------------------------------------------------------------------ 底栏区间绑定（axis / time）
     def test_axis_and_crop_providers_bind_axis_interval_and_write_params(self):

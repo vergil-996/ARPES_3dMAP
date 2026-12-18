@@ -60,7 +60,8 @@ class V2VolumeEventPluginTests(unittest.TestCase):
         self.swarm = self.plugin.runtime
         self.assertIsNotNone(self.swarm)
         npz = write_synthetic_4d(base / "synthetic.npz", shape=SHAPE)
-        self.source_id = load_source_via_shell(self.runtime, npz)
+        # 本用例自己建页并逐条断言体积事件与叠加层，显式关闭「加载后自动建主页」。
+        self.source_id = load_source_via_shell(self.runtime, npz, auto_open=False)
         self.workspace = self.runtime.services.lookup("core.workspace")
         self.canvas = self.runtime.services.lookup("core.canvas")
 
@@ -129,15 +130,16 @@ class V2VolumeEventPluginTests(unittest.TestCase):
             if attached.surface is not None:
                 self.assertEqual(len(attached.surface.overlay_items), 0)
 
-    def test_page_migration_drives_paired_swarm_runs_in_two_views(self):
+    def test_derived_child_page_drives_paired_swarm_runs_in_two_views(self):
+        """体数据迁移仍由派生裁剪子页驱动（同一页面已不能同时绑定两个视图，见 G1-029）。"""
         page = self._create_page()
         self.assertEqual(self.swarm.step_animations(10.0), 0)
-        empty = self.workspace.open_empty_view(activate=False)
-        self.assertTrue(empty.ok, empty.message)
-        attached = self.workspace.attach_page_to_view(
-            empty.view_id, page.page_id, activate=True
+        empty = self._create_page(
+            title="裁剪子页",
+            parent_page_id=page.page_id,
+            params={"crop_regions": [dict(CROP_REGION)]},
         )
-        self.assertTrue(attached.ok, attached.message)
+        self.assertNotEqual(empty.view_id, page.view_id)
         runs = {run.kind: run for run in self.swarm.active_runs}
         self.assertIn("migrate_out", runs)
         self.assertIn("migrate_in", runs)
@@ -161,12 +163,12 @@ class V2VolumeEventPluginTests(unittest.TestCase):
         self.assertEqual(len(self.canvas._overlays.overlays(empty.view_id)), 0)
 
         # 再次触发迁移并在播放中途卸载插件：不得留下幽灵叠加层。
-        second_empty = self.workspace.open_empty_view(activate=False)
-        self.assertTrue(second_empty.ok, second_empty.message)
-        retarget = self.workspace.attach_page_to_view(
-            second_empty.view_id, page.page_id, activate=True
+        second_empty = self._create_page(
+            title="第二个裁剪子页",
+            parent_page_id=page.page_id,
+            params={"crop_regions": [dict(CROP_REGION)]},
         )
-        self.assertTrue(retarget.ok, retarget.message)
+        self.assertNotEqual(second_empty.view_id, page.view_id)
         self.assertTrue(self.swarm.active_runs)
         self.assertTrue(self.runtime.deactivate_plugin(PLUGIN_ID))
         self.assertEqual(len(self.swarm.active_runs), 0)

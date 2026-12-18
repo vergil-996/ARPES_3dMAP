@@ -29,12 +29,12 @@
 
 ## 发布流程
 
-1. 改版本号（引用点见 [构建与发布](docs/development/releasing.md)）、写 README 更新段落，跑发布链路预检（版本核对、编译、签名密钥、插件流程）后提交；完整回归由 CI 在标签上执行，发布准备阶段不在本机重复全量回归。推送 `vX.Y.Z` 标签触发 CI。GitHub 推送与标签需要代理开启；本机 `git` 不读系统代理，需显式 `-c http.proxy=… -c https.proxy=…`。
-2. CI（test → 插件 → 构建 → release）产出两个签名安装包及 `.sha256`、插件包和 `plugins-index.json`。**对外发布只用 CI 产物**，本机打包（无签名、哈希不一致）仅限开发验证；GitHub 与 MatElab 两个源发同一份文件（安装包、插件包与 `plugins-index.json`）。
-3. 下载安装包并按 `.sha256` 边车校验后再分发。
+1. 15 个随附插件随主程序交付，4 个独立官方插件各自维护版本，包内容变更须升插件版本。改版本号（引用点见 [构建与发布](docs/development/releasing.md)）、写 README 更新段落，跑发布链路预检（版本核对、编译、签名密钥、`python scripts/validation/verify_v2_plugin_release.py`）后提交；完整回归由 CI 在标签上执行，发布准备阶段不在本机重复全量回归。推送 `vX.Y.Z` 标签触发 CI。GitHub 推送与标签需要代理开启；本机 `git` 不读系统代理，需显式 `-c http.proxy=… -c https.proxy=…`。
+2. 标签 CI 复用严格架构守护与分段回归（含官方插件数值及交互自测），通过后并行执行插件与双构型构建。上一版目录必须验签，核对不可变版本与防降级，修订号递增，只发布本次资产。插件签名及 MatElab 离线预检、两种冻结包静态审计及断网空目录首启全部通过后，CI 产出两个签名安装包及 `.sha256`、插件包和 `plugins-index.json`。**对外发布只用 CI 产物**，本机打包（无签名、哈希不一致）仅限开发验证；GitHub 与 MatElab 两个源发同一份文件（安装包、插件包与 `plugins-index.json`）。
+3. 下载同一 Release 的安装包、插件包、目录及全部校验文件，按 `.sha256` 核对安装包和插件包，用 MatElab 发布命令加 `--dry-run` 核对完整文件集后再分发。**GitHub** 发布后用客户端逻辑在隔离环境验证：`check_for_update` 从上一版本能发现新版本，文件名/大小/SHA-256 与 CI 一致；抽样或完整下载校验，并经客户端验签目录和下载安装至少一个官方插件。2.0 首发另按 releasing.md 验证 1.x 升级和旧插件隔离。
 4. **等待维护者关闭代理**：MatElab 走所内直连，代理开启时无法访问。此步骤必须显式等待，不能在代理仍开启时尝试发布，也不能自行切换代理。
 5. MatElab 发布：`python scripts/release/publish_matelab.py --version X.Y.Z --installer CPU=… --installer NVIDIA=… --notes … --catalog release/plugins-index.json`。脚本走「分片上传 → 创建空记录 → update 搭模块」，记录含「manifest」（富文本 JSON：version/notes/published_at）、「安装包」（文件集）与「插件」（文件集：`plugins-index.json`、`.sig` 及目录引用的全部 `.bsplugin` 与 `.bsplugin.sig`）三个模块，标题固定 `BandScope vX.Y.Z`；不需要模板，不需要手工建记录结构。`--catalog` 上传前校验目录与各包签名、核对目录声明的宿主版本并比对服务器回传摘要；`--dry-run` 只做本地校验；`--attach-plugins` 给既有记录追加「插件」模块（不重传安装包）；`--plugins-only` 用于不带安装包的测试记录。实测细节（文件名改写、delModule 参数形式、慢网断点续传）见 releasing.md「实测注意」。
-6. **GitHub** 发布后用客户端逻辑只读验证：`check_for_update` 从上一版本能发现新版本，文件名/大小/SHA-256 与 CI 一致；抽样或完整下载校验通过才算发出。**MatElab 不做回传校验**：安装包上传完成、发布记录创建成功后即视为发出，不再下载回来复验（2026-10-20 约定）。插件链路首次发布时例外：经客户端完整下载一个插件包并验签一次（`python scripts/validation/verify_matelab_release.py download-plugin --plugin-id <id>`），之后沿用同一约定。
+6. **MatElab 不做回传校验**：安装包上传完成、发布记录创建成功后即视为发出，不再下载回来复验（2026-10-20 约定）。插件链路首次发布时例外：经客户端完整下载一个插件包并验签一次（`python scripts/validation/verify_matelab_release.py download-plugin --plugin-id <id>`），之后沿用同一约定。
 7. 收尾：更新计划/交接文档的验收记录（如实标注未执行项），README 与 releasing.md 同步，提交推送。**推送需要再次等待维护者开启代理**；若代理仍关闭，保留本地提交并明确告知待补推，不能写成已推送。
 8. 清理本地 `release/`：只保留历次上传状态/审计记录 `.matelab-publish-*.json`；安装包、`.sha256`、插件包、插件目录、发布说明文本等其余产物均可删除——正式产物在 GitHub Release，CI 可重新下载，不把 `release/` 当长期归档，也不提交。
 

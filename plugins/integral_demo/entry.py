@@ -52,6 +52,30 @@ COMMAND_CANCEL = "integral_demo:cancel"
 
 _RUNTIMES: Dict[str, "IntegralDemoRuntime"] = {}
 
+#: 非二维 MAP 结果页（一维曲线 / 曲线集合 / 自定义页）：不显示积分卡片（G6-071）。
+_NON_MAP_2D_PAGE_KINDS = frozenset(
+    {
+        "builtin:generic_curve",
+        "builtin:curve_comparison",
+        "builtin:log_curve",
+        "builtin:generic_curves",
+        "builtin:edc_curve",
+        "builtin:slice_dos",
+        "builtin:energy_dos",
+        "edc_waterfall:waterfall",
+    }
+)
+
+
+def integral_demo_card_visible(context: Any) -> bool:
+    """卡片只对具备二维结果来源的 MAP 2D 页面可见，排除曲线/空白页。"""
+    page_kind = str(getattr(context, "page_kind", "") or "")
+    if not page_kind:
+        return False
+    if page_kind in _NON_MAP_2D_PAGE_KINDS or "curve" in page_kind.lower():
+        return False
+    return bool(getattr(context, "has_source", False))
+
 
 def create_integral_demo_card(parent: Optional[QWidget], ctx: PluginContext) -> QWidget:
     parent_widget = parent if isinstance(parent, QWidget) else None
@@ -152,6 +176,7 @@ class IntegralDemoRuntime:
         self.last_axis = AXIS_X
         self._cards: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._handle: Any = None
+        self._current_task_id: str = ""
         self._tasks: Dict[str, Dict[str, Any]] = {}
         self._processed: set = set()
         self._closed = False
@@ -342,6 +367,7 @@ class IntegralDemoRuntime:
             "axis": selected,
         }
         self._handle = handle
+        self._current_task_id = task_id
         self._notify_cards(
             message=f"已提交：{'沿 x 轴积分' if selected == 'x' else '沿 y 轴积分'}，"
             f"快照 {array.shape[0]}×{array.shape[1]}。",
@@ -382,8 +408,23 @@ class IntegralDemoRuntime:
             return
         if task_id:
             self._processed.add(task_id)
+        current_handle = self._handle
+        is_current = current_handle is handle or bool(
+            task_id
+            and task_id == (self._current_task_id or str(getattr(current_handle, "task_id", "") or ""))
+        )
+        if not is_current:
+            # 旧任务（已取消 / 被新任务替换）的迟到回调：只清理自己的任务记录，
+            # 不覆盖当前任务句柄、卡片状态或页面登记（G6-066）。
+            pending = self._tasks.get(task_id)
+            if pending is not None and pending.get("handle") is handle:
+                self._tasks.pop(task_id, None)
+            elif task_id and pending is not None:
+                self._tasks.pop(task_id, None)
+            return
         pending = self._tasks.pop(task_id, {})
         self._handle = None
+        self._current_task_id = ""
         try:
             from bandscope.contracts.compute import TaskState
 
@@ -457,6 +498,7 @@ class IntegralDemoRuntime:
         self._closed = True
         handle = self._handle
         self._handle = None
+        self._current_task_id = ""
         if handle is not None:
             try:
                 if not handle.done():
@@ -541,7 +583,10 @@ class IntegralDemoPlugin(BandScopePlugin):
                 slot_id="sidebar.right.cards",
                 anchor=AnchorSpec(relative_to="anchor:card.denoise", position="after"),
                 order=30.0,
-                when=VisibilityPredicate(view_kinds=("2d",)),
+                when=VisibilityPredicate(
+                    view_kinds=("2d",),
+                    predicate=integral_demo_card_visible,
+                ),
                 widget_factory=create_integral_demo_card,
             ),
         )

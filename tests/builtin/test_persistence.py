@@ -226,6 +226,13 @@ class ViewRecipeSchema8MigrationTests(unittest.TestCase):
         # Schema 8 幂等校验
         self.assertEqual(validate_recipe_schema8(first), first)
         self.assertEqual(migrate_document_to_schema8(first), first)
+        # 迁移产物必须封上 Schema 8 科学状态摘要，旧格式文件才能通过完整性校验
+        from bandscope.builtin.persistence.codec import (
+            schema8_state_digest,
+            validate_schema8_integrity,
+        )
+        self.assertEqual(first["state_digest"], schema8_state_digest(first))
+        validate_schema8_integrity(first)
 
     def test_schema8_validation_rejects_duplicate_or_dangling_pages(self):
         doc = {
@@ -250,6 +257,87 @@ class ViewRecipeSchema8MigrationTests(unittest.TestCase):
             validate_recipe_schema8(dangling)
         with self.assertRaises(RecipeError):
             validate_recipe_schema8({"schema_version": 99, "pages": []})
+
+    def test_schema8_integrity_requires_digest_except_legacy_documents(self):
+        from bandscope.builtin.persistence.codec import (
+            RecipeLoadError,
+            is_legacy_schema8_document,
+            read_recipe_file,
+            schema8_state_digest,
+            validate_schema8_integrity,
+        )
+
+        page = {
+            "page_id": "p1", "parent_page_id": None, "page_kind": "builtin:home",
+            "owner_plugin_id": "builtin.display_controls", "plugin_version": "2.0.0",
+            "plugin_schema_version": 1, "title": "T",
+            "display_state": {}, "payload": {"frame_index": 1},
+            "provenance": {"source_id": "s1"},
+        }
+        modern = {
+            "format": "bandscope.view",
+            "schema_version": 8,
+            "app_version": "2.0.0",
+            "pages": [page],
+            "sources": [{"source_id": "s1", "sha256": "a" * 64, "size": 1, "layout": {}}],
+            "views": [{
+                "view_id": "v1", "slot_index": 0, "view_state": "bound",
+                "page_id": "p1", "source_id": "s1", "is_focused": True, "is_zoomed": False,
+            }],
+            "recipes": {},
+            "results": {},
+            "environment": {"denoise_methods": []},
+            "view_state": {"pages": {}},
+            "extra": {"target_page_id": "p1"},
+        }
+        modern["state_digest"] = schema8_state_digest(modern)
+        validate_schema8_integrity(modern)
+        self.assertFalse(is_legacy_schema8_document(modern))
+
+        missing = copy.deepcopy(modern)
+        missing.pop("state_digest")
+        self.assertFalse(is_legacy_schema8_document(missing))
+        with self.assertRaises(RecipeLoadError):
+            validate_schema8_integrity(missing)
+
+        stale = copy.deepcopy(modern)
+        stale["pages"][0]["payload"]["frame_index"] = 2
+        with self.assertRaises(RecipeLoadError):
+            validate_schema8_integrity(stale)
+
+        legacy = {
+            "format": "bandscope.view",
+            "schema_version": 8,
+            "app_version": "2.0.0",
+            "pages": [{
+                "page_id": "legacy-p1", "parent_page_id": None,
+                "page_kind": "probe:handwritten", "owner_plugin_id": "probe.owner",
+                "plugin_version": "1.0.0", "plugin_schema_version": 1,
+                "title": "手写旧文档", "display_state": {}, "payload": {"a": 1},
+                "provenance": {},
+            }],
+            "sources": [],
+            "views": [],
+            "extra": {"target_page_id": "legacy-p1"},
+        }
+        self.assertTrue(is_legacy_schema8_document(legacy))
+        validate_schema8_integrity(legacy)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            missing_path = root / "modern-missing-digest.bsview.json"
+            missing_path.write_text(json.dumps(missing, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(RecipeLoadError):
+                read_recipe_file(str(missing_path))
+            stale_path = root / "modern-stale-digest.bsview.json"
+            stale_path.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(RecipeLoadError):
+                read_recipe_file(str(stale_path))
+            legacy_path = root / "legacy-missing-digest.bsview.json"
+            legacy_path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+            loaded, original = read_recipe_file(str(legacy_path))
+            self.assertIsNone(original)
+            self.assertEqual(loaded["pages"][0]["page_id"], "legacy-p1")
 
 
 class PersistencePluginRuntimeTests(unittest.TestCase):
@@ -285,8 +373,13 @@ class PersistencePluginRuntimeTests(unittest.TestCase):
     def _load_synthetic(self, runtime, name: str = "synthetic.npz"):
         shell = runtime.services.lookup(CORE_SHELL)
         fixture = write_synthetic_4d(self.tmp_root / name)
+        # 本文件测的是持久化往返：页面与视图由用例自己建立，因此显式关闭
+        # 「加载后自动建主页」（第 3 阶段起 shell 命令默认 auto_open=True）。
         command = shell.execute_command(
-            "builtin.data.load_source", path=str(fixture["path"]), display_name="合成 4D"
+            "builtin.data.load_source",
+            path=str(fixture["path"]),
+            display_name="合成 4D",
+            auto_open=False,
         )
         self.assertTrue(command.ok, command)
         self.assertTrue(command.result.ok, command.result)
@@ -603,6 +696,8 @@ class PersistencePluginRuntimeTests(unittest.TestCase):
         self.assertEqual(first["extra"]["migrated_from_schema"], 7)
         self.assertEqual(first["pages"][0]["page_kind"], "builtin:home")
         self.assertEqual(first["pages"][0]["payload"], migrated7["pages"][0]["params"])
+        from bandscope.builtin.persistence.codec import schema8_state_digest
+        self.assertEqual(first["state_digest"], schema8_state_digest(first))
 
     def test_existing_provider_recipe_roundtrip_preserves_envelope_fields(self):
         runtime = self._boot()

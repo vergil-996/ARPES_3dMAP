@@ -123,6 +123,7 @@ def make_agent_tools(runtime: Any):
                 zero_point=zero_point,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
+                as_new_source=bool(body.get("as_new_source", False)),
             )
         )
 
@@ -139,6 +140,7 @@ def make_agent_tools(runtime: Any):
                 zero_point,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
+                as_new_source=bool(body.get("as_new_source", False)),
             )
         )
 
@@ -166,6 +168,7 @@ def make_agent_tools(runtime: Any):
                 zero_index=zero_index,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
+                as_new_source=bool(body.get("as_new_source", False)),
             )
         )
 
@@ -182,6 +185,7 @@ def make_agent_tools(runtime: Any):
                 zero_index,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
+                as_new_source=bool(body.get("as_new_source", False)),
             )
         )
 
@@ -198,7 +202,7 @@ def make_agent_tools(runtime: Any):
         AgentToolContribution(
             tool_id="builtin.calibration:momentum_calibration",
             title="动量两点定标（Kx/Ky + K0）",
-            description_plain="用两个 XY 切片逻辑点与目标物理间距统一缩放 Kx、Ky，可选独立零点 K0；生成新的定标派生数据源。",
+            description_plain="用两个 XY 切片逻辑点与目标物理间距统一缩放 Kx、Ky，可选独立零点 K0；默认原位更新当前数据源坐标，as_new_source=true 时另存为新的定标派生数据源。",
             handler=momentum_handler,
             parameters_schema={
                 "type": "object",
@@ -209,6 +213,7 @@ def make_agent_tools(runtime: Any):
                     "unit": {"type": "string"},
                     "zero_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                     "activate": {"type": "boolean"},
+                    "as_new_source": {"type": "boolean"},
                 },
                 "required": ["point_a", "point_b", "target_distance"],
                 "additionalProperties": False,
@@ -219,13 +224,14 @@ def make_agent_tools(runtime: Any):
         AgentToolContribution(
             tool_id="builtin.calibration:momentum_zero",
             title="仅应用动量零点 K0",
-            description_plain="只平移 Kx、Ky 使给定 K0 为零，保留当前比例与单位。",
+            description_plain="只平移 Kx、Ky 使给定 K0 为零，保留当前比例与单位；默认原位更新，as_new_source=true 时另存为新的定标派生数据源。",
             handler=momentum_zero_handler,
             parameters_schema={
                 "type": "object",
                 "properties": {
                     "zero_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                     "activate": {"type": "boolean"},
+                    "as_new_source": {"type": "boolean"},
                 },
                 "required": ["zero_point"],
                 "additionalProperties": False,
@@ -236,7 +242,7 @@ def make_agent_tools(runtime: Any):
         AgentToolContribution(
             tool_id="builtin.calibration:energy_calibration",
             title="能量两点定标（E1/E2 + E0）",
-            description_plain="以两个能量参考逻辑索引与目标间距重新生成均匀能量轴，可选独立零点 E0；生成新的定标派生数据源。",
+            description_plain="以两个能量参考逻辑索引与目标间距重新生成均匀能量轴，可选独立零点 E0；默认原位更新当前数据源坐标，as_new_source=true 时另存为新的定标派生数据源。",
             handler=energy_handler,
             parameters_schema={
                 "type": "object",
@@ -247,6 +253,7 @@ def make_agent_tools(runtime: Any):
                     "unit": {"type": "string"},
                     "zero_index": {"type": "number"},
                     "activate": {"type": "boolean"},
+                    "as_new_source": {"type": "boolean"},
                 },
                 "required": ["reference_index", "second_index", "target_spacing"],
                 "additionalProperties": False,
@@ -257,13 +264,14 @@ def make_agent_tools(runtime: Any):
         AgentToolContribution(
             tool_id="builtin.calibration:energy_zero",
             title="仅应用能量零点 E0",
-            description_plain="只平移能量轴使给定 E0 为零，保留当前比例与单位。",
+            description_plain="只平移能量轴使给定 E0 为零，保留当前比例与单位；默认原位更新，as_new_source=true 时另存为新的定标派生数据源。",
             handler=energy_zero_handler,
             parameters_schema={
                 "type": "object",
                 "properties": {
                     "zero_index": {"type": "number"},
                     "activate": {"type": "boolean"},
+                    "as_new_source": {"type": "boolean"},
                 },
                 "required": ["zero_index"],
                 "additionalProperties": False,
@@ -337,9 +345,26 @@ class CalibrationPlugin(BandScopePlugin):
             shell = None
         if shell is None:
             return
+        def _open_momentum(**kwargs):
+            return runtime.open_momentum_dialog(
+                source_id=kwargs.get("source_id"),
+                energy_index=kwargs.get("energy_index"),
+                scan_index=kwargs.get("scan_index"),
+                parent=kwargs.get("parent"),
+            )
+
+        def _open_energy(**kwargs):
+            return runtime.open_energy_dialog(
+                source_id=kwargs.get("source_id"),
+                plane=kwargs.get("plane") or "XZ",
+                normal_index=kwargs.get("normal_index"),
+                scan_index=kwargs.get("scan_index"),
+                parent=kwargs.get("parent"),
+            )
+
         commands = (
-            (COMMAND_OPEN_MOMENTUM, "打开 Kx / Ky 两点定标对话框", lambda **_kw: runtime.open_momentum_dialog()),
-            (COMMAND_OPEN_ENERGY, "打开能量两点定标对话框", lambda **_kw: runtime.open_energy_dialog()),
+            (COMMAND_OPEN_MOMENTUM, "打开 Kx / Ky 两点定标对话框", _open_momentum),
+            (COMMAND_OPEN_ENERGY, "打开能量两点定标对话框", _open_energy),
         )
         for command_id, title, handler in commands:
             existing = self._command_disposables.pop(command_id, None)
@@ -382,21 +407,5 @@ class CalibrationPlugin(BandScopePlugin):
 
 
 def _slot_contributions():
-    return (
-        SlotContribution(
-            item_id=SLOT_MOMENTUM_CALIBRATION,
-            slot_id="canvas.context_menu",
-            anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
-            order=10.0,
-            when=VisibilityPredicate(has_source=True),
-            action_factory=create_momentum_calibration_action,
-        ),
-        SlotContribution(
-            item_id=SLOT_ENERGY_CALIBRATION,
-            slot_id="canvas.context_menu",
-            anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
-            order=20.0,
-            when=VisibilityPredicate(has_source=True),
-            action_factory=create_energy_calibration_action,
-        ),
-    )
+    # 1.x：动量/能量两点定标入口位于坐标轴分配对话框与命令/Agent 工具，不在视图右键菜单中。
+    return ()

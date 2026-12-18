@@ -221,6 +221,62 @@ class SourceCore:
             source_layout=validated.to_layout(coord_sources),
         )
 
+    def copy_with_calibrated_coordinates(
+        self,
+        *,
+        x: Any = None,
+        y: Any = None,
+        e: Any = None,
+        units: Optional[Mapping[str, Optional[str]]] = None,
+    ) -> "SourceCore":
+        """原位定标核心事务：只换坐标候选/单位，保留原始文件候选与自动分配。
+
+        与 1.x `AnalyzerCore.copy_with_momentum_calibration / copy_with_energy_calibration`
+        口径一致：定标坐标写进 `coordinate_candidates`（键为 `kx` / `ky` / `E`），
+        `original_coordinate_candidates` 与 `original_coordinate_candidate_units`
+        保持原始文件快照，使「恢复自动分配」能清回定标前坐标。
+        """
+        updated = self.axis_assignment.clone()
+        updated.manual = True
+        candidates = dict(self.coordinate_candidates)
+        candidate_units = {
+            role: dict(values) for role, values in self.coordinate_candidate_units.items()
+        }
+        unit_map = dict(units or {})
+
+        def apply_role(role: str, key: str, values: Any) -> None:
+            array = np.asarray(values, dtype=np.float64).reshape(-1)
+            expected = updated.axis_length(role)
+            if int(array.size) != int(expected):
+                raise ValueError(
+                    f"{ROLE_LABELS.get(role, role)} 定标坐标长度 {array.size} 与轴长 {expected} 不匹配。"
+                )
+            if not array.size or not np.isfinite(array).all():
+                raise ValueError(f"{ROLE_LABELS.get(role, role)} 定标坐标必须是非空有限数值。")
+            candidates[key] = array
+            updated.coord_keys[role] = key
+            unit = unit_map.get(role)
+            updated.coord_units[role] = unit
+            candidate_units.setdefault(role, {})[key] = unit
+
+        if x is not None:
+            apply_role("X", "kx", x)
+        if y is not None:
+            apply_role("Y", "ky", y)
+        if e is not None:
+            apply_role("E", "E", e)
+        if x is None and y is None and e is None:
+            raise ValueError("定标事务至少需要一条新坐标轴。")
+        return SourceCore.apply_assignment(
+            self.source_array,
+            updated,
+            candidates=candidates,
+            automatic=self.auto_axis_assignment,
+            candidate_units=candidate_units,
+            original_candidates=self.original_coordinate_candidates,
+            original_candidate_units=self.original_coordinate_candidate_units,
+        )
+
     def copy_with_assignment(
         self,
         assignment: AxisAssignment,

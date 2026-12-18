@@ -110,7 +110,7 @@ class RefreshCoordinator(QObject):
     """Coalesce UI refreshes and run at most one numerical job at a time.
 
     VTK/Qt rendering is deliberately not performed here.  The coordinator only
-    emits requests/results back to the GUI thread. During one continuous rotation,
+    emits requests/results back to the GUI thread. During rotation or an opted-in continuous drag,
     a completed preview can be presented after newer input arrives; a newer presented
     frame, another interaction, or an exact dispatch still makes it obsolete.
     """
@@ -205,12 +205,16 @@ class RefreshCoordinator(QObject):
         self._exact_timer.start(self.exact_idle_ms)
         self.status_changed.emit("preview", "")
 
-    def schedule_preview(self, request: RefreshRequest):
+    def schedule_preview(self, request: RefreshRequest, *, preview_interval_ms=None):
         self._latest_generation[request.page_id] = request.generation
         self._latest_cause[request.page_id] = request.cause
         self._pending_preview = request
         if not self._preview_timer.isActive():
-            self._preview_timer.start(self._preview_delay(self.preview_interval_ms))
+            # Rotation events are already coalesced by the dial scheduler.
+            interval = self.preview_interval_ms if preview_interval_ms is None else int(preview_interval_ms)
+            if request.cause == RefreshCause.ROTATION:
+                interval = 0
+            self._preview_timer.start(self._preview_delay(interval))
         self.status_changed.emit("preview", "")
 
     def schedule_exact(self, request: RefreshRequest, *, immediate=False):
@@ -368,7 +372,7 @@ class RefreshCoordinator(QObject):
             not is_current
             and not cancelled
             and request.quality == RenderQuality.PREVIEW
-            and request.cause == RefreshCause.ROTATION
+            and (request.cause == RefreshCause.ROTATION or request.snapshot.get("progressive_preview"))
             and self._latest_cause.get(page_id) == request.cause
             and request.generation > self._presented_generation.get(page_id, 0)
             and request.generation > self._latest_exact_dispatch.get(page_id, 0)

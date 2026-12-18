@@ -1086,9 +1086,10 @@ class OpacityCurveEditor(QWidget):
 
     def set_opacity(self, opacity):
         self.curve.set_opacity(opacity)
-        self.interpolation_selector.set_interpolation(
-            self.curve.interpolation(), animate=False,
-        )
+        # 预览和提交都会回写样式，只有外部切换模式才需要立即定位滑块。
+        mode = self.curve.interpolation()
+        if self.interpolation_selector.interpolation() != mode:
+            self.interpolation_selector.set_interpolation(mode, animate=False)
 
     def selected_index(self):
         return self.curve.selected_index()

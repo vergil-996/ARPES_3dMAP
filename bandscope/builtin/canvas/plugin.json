@@ -13,6 +13,11 @@
       "service_id": "core.canvas",
       "version": "2.0",
       "role": "core_provider"
+    },
+    {
+      "service_id": "builtin.canvas.state",
+      "version": "2.0",
+      "role": "extension"
     }
   ],
   "consumes_services": [
@@ -31,7 +36,7 @@
     "ui_slots": [
       "anchor:ctx.axis_title",
       "builtin.canvas:menu_axis_title",
-      "builtin.canvas:menu_axes_visibility"
+      "anchor:tool.axes"
     ],
     "page_types": [],
     "canvas_tools": [],

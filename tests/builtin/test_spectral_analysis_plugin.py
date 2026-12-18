@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -38,6 +39,7 @@ from bandscope.contracts.services import (
     EXT_PAGE_TYPES,
     EXT_UI_SLOTS,
 )
+from bandscope.contracts.ui import WorkspaceContext
 from bandscope.core.crop_model import (
     CropSelection,
     index_interval,
@@ -79,6 +81,37 @@ def process_events(app: QApplication, rounds: int = 3) -> None:
     for _ in range(rounds):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
+
+
+def write_curvature_4d(path: Path, *, shape=(5, 6, 7, 2)) -> dict:
+    """已知曲率合成 4D：每个方向 i 满足 -d2I/dq2 = 2（物理坐标，非索引）。"""
+    nx, ny, ne, nt = (int(v) for v in shape)
+    kx = np.linspace(-1.0, 1.0, nx, dtype=np.float64)
+    ky = np.linspace(-2.0, 2.0, ny, dtype=np.float64)
+    energy = np.linspace(-1.5, 1.5, ne, dtype=np.float64)
+    frame = -(
+        kx[:, None, None] ** 2 + ky[None, :, None] ** 2 + energy[None, None, :] ** 2
+    )
+    data = np.empty((nx, ny, ne, nt), dtype=np.float64)
+    for index in range(nt):
+        data[..., index] = frame * (1.0 + index)
+    scan = np.linspace(0.0, 60.0, nt, dtype=np.float64)
+    np.savez(
+        str(path),
+        sample=data,
+        kx=kx,
+        ky=ky,
+        E=energy,
+        time=scan,
+        axis_order=np.asarray(["X", "Y", "E", "T"]),
+        scan_type=np.asarray(["time"]),
+        scan_name=np.asarray(["Delay"]),
+        kx_unit=np.asarray(["Å⁻¹"]),
+        ky_unit=np.asarray(["Å⁻¹"]),
+        E_unit=np.asarray(["eV"]),
+        time_unit=np.asarray(["fs"]),
+    )
+    return {"path": path, "data": data, "kx": kx, "ky": ky, "E": energy, "scan": scan, "shape": tuple(shape)}
 
 
 def write_static_3d(path: Path) -> dict:
@@ -323,8 +356,8 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
             if str(getattr(item, "item_id", "")).startswith("builtin.spectral_analysis:")
         }
         expected = {
-            "builtin.spectral_analysis:edc": ("canvas.floating_toolbar", "anchor:tool.edc", None),
-            "builtin.spectral_analysis:slice_dos": ("canvas.floating_toolbar", "anchor:tool.slice_dos", None),
+            "builtin.spectral_analysis:edc": ("canvas.selection_toolbar", "anchor:sel.edc", None),
+            "builtin.spectral_analysis:slice_dos": ("canvas.selection_toolbar", "anchor:sel.slice_dos", None),
             "builtin.spectral_analysis:energy_dos": ("canvas.context_menu", "anchor:ctx.analysis_submenu", 10.0),
             "builtin.spectral_analysis:second_derivative": ("canvas.context_menu", "anchor:ctx.analysis_submenu", 40.0),
             "builtin.spectral_analysis:copy_curve": ("canvas.context_menu", "anchor:ctx.curve_ops", 10.0),
@@ -601,7 +634,7 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ Slice DOS
     def test_slice_dos_numerical_equivalence_and_static_rejection(self):
-        workspace, data, _canvas, _shell = self.boot()
+        workspace, data, _canvas, shell = self.boot()
         fixture, source_id = self.load_source(data)
         home = self.make_home(workspace, source_id)
         receipt = self.plugin.runtime.create_slice_dos(
@@ -625,11 +658,107 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
         load = data.load_source(str(static["path"]), display_name="静态 3D")
         self.assertTrue(load.ok, load.message)
         static_home = self.make_home(workspace, load.source_id)
+        pages_before = len(workspace.list_pages())
         bad = self.plugin.runtime.create_slice_dos(
             static_home.page_id, open_view=False, activate=False
         )
         self.assertFalse(bad.ok)
         self.assertEqual(bad.code, ErrorCode.INPUT_UNAVAILABLE.value)
+        self.assertIn("扫描", bad.message)
+        self.assertEqual(len(workspace.list_pages()), pages_before)
+        # 4D 单帧（shape[3] <= 1）同样拒绝且不建页
+        single_fixture = write_synthetic_4d(
+            self.tmp_root / "single_frame.npz", shape=(4, 3, 5, 1)
+        )
+        single_load = data.load_source(str(single_fixture["path"]), display_name="单帧 4D")
+        self.assertTrue(single_load.ok, single_load.message)
+        single_home = self.make_home(workspace, single_load.source_id)
+        pages_before = len(workspace.list_pages())
+        single_bad = self.plugin.runtime.create_slice_dos(
+            single_home.page_id, open_view=False, activate=False
+        )
+        self.assertFalse(single_bad.ok)
+        self.assertEqual(single_bad.code, ErrorCode.INPUT_UNAVAILABLE.value)
+        self.assertIn("扫描", single_bad.message)
+        self.assertEqual(len(workspace.list_pages()), pages_before)
+        # 2D 轴积分页：无选区 / 错误 axes 选区均拒绝且不建页
+        sliced = shell.execute_command(
+            "builtin.slicing:slice_three_directions", source_page_id=home.page_id
+        )
+        self.assertTrue(sliced.ok, sliced.message)
+        target = None
+        for item in tuple(sliced.result or ()):
+            candidate = workspace.get_page(item.page_id)
+            if int(candidate.provenance["params"].get("axis_index", -1)) == 2:
+                target = candidate
+                break
+        self.assertIsNotNone(target)
+        pages_before = len(workspace.list_pages())
+        no_selection = self.plugin.runtime.create_slice_dos(
+            target.page_id, open_view=False, activate=False
+        )
+        self.assertFalse(no_selection.ok)
+        self.assertEqual(no_selection.code, ErrorCode.INPUT_UNAVAILABLE.value)
+        self.assertIn("有效框选范围", no_selection.message)
+        self.assertEqual(len(workspace.list_pages()), pages_before)
+        views = [
+            view
+            for view in workspace.list_views()
+            if str(getattr(view, "page_id", "")) == target.page_id
+        ]
+        self.assertTrue(views)
+        view_id = str(views[0].view_id)
+        wrong = box2d_from_indices(fixture, ("Y", "E"), ((0, 1), (0, 2)))
+        self.set_selections(self.runtime, shell, view_id, [wrong])
+        wrong_axes = self.plugin.runtime.create_slice_dos(
+            target.page_id, open_view=False, activate=False
+        )
+        self.assertFalse(wrong_axes.ok)
+        self.assertEqual(wrong_axes.code, ErrorCode.INPUT_UNAVAILABLE.value)
+        self.assertIn("有效框选范围", wrong_axes.message)
+        self.assertEqual(len(workspace.list_pages()), pages_before)
+        # 正确 axes 与激活选区才成功，并与手算一致
+        correct = box2d_from_indices(fixture, ("X", "Y"), ((0, 1), (0, 2)))
+        self.set_selections(self.runtime, shell, view_id, [correct])
+        good = self.plugin.runtime.create_slice_dos(
+            target.page_id, open_view=False, activate=False
+        )
+        self.assertTrue(good.ok, good.message)
+        self.assertEqual(len(workspace.list_pages()), pages_before + 1)
+        good_page = workspace.get_page(good.page_id)
+        params = target.provenance["params"]
+        low = int(params.get("low", 0))
+        up = int(params.get("up", low))
+        low, up = sorted((low, up))
+        data_raw = fixture["data"]
+        frame_maps = data_raw[:, :, low : up + 1, :].sum(axis=2, dtype=np.float32)
+        manually = np.array(
+            [frame_maps[0:2, 0:3, t].sum(dtype=np.float64) for t in range(data_raw.shape[3])],
+            dtype=np.float64,
+        )
+        good_snapshot = provider.compute_render_model(good_page, data, _Cancel())
+        np.testing.assert_allclose(good_snapshot.array, manually, atol=1e-3)
+        # T 入口锁定：扫描帧 <= 1 时禁用（与 slot min_scan_frames=2 一致）
+        slots = {
+            getattr(item, "item_id", ""): item
+            for item in self.ctx.contributions(EXT_UI_SLOTS)
+            if str(getattr(item, "item_id", "")).startswith("builtin.spectral_analysis:")
+        }
+        t_slot = slots["builtin.spectral_analysis:slice_dos"]
+        self.assertIsNotNone(t_slot.enabled_when)
+        base_ctx = dict(
+            view_kind="3d",
+            page_kind="builtin:home",
+            has_source=True,
+            page_params={"frame_index": 0},
+            active_tool_ids=("builtin.crop_selection:selection",),
+        )
+        self.assertTrue(t_slot.when.matches(WorkspaceContext(**base_ctx)))
+        self.assertFalse(t_slot.enabled_when.matches(WorkspaceContext(scan_frames=0, **base_ctx)))
+        self.assertFalse(t_slot.enabled_when.matches(WorkspaceContext(scan_frames=1, **base_ctx)))
+        self.assertTrue(t_slot.enabled_when.matches(WorkspaceContext(scan_frames=2, **base_ctx)))
+        static_ctx = dict(base_ctx, has_source=True, scan_frames=0)
+        self.assertFalse(t_slot.enabled_when.matches(WorkspaceContext(**static_ctx)))
 
     def test_slice_dos_uses_selection_union_mask(self):
         workspace, data, _canvas, shell = self.boot()
@@ -691,6 +820,67 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
         slice_png = provider.export_payload(page, "png", data)
         self.assertEqual(decode_png_rgba(slice_png.data).shape[2], 4)
 
+    def test_slice_dos_cropped_axis_integral_crop_uses_absolute_plot_bounds(self):
+        workspace, data, _canvas, shell = self.boot()
+        fixture, source_id = self.load_source(data, name="crop4d.npz", shape=(4, 5, 7, 2))
+        home = self.make_home(workspace, source_id)
+        params = {
+            "axis_index": 0,
+            "source_page_id": home.page_id,
+            "source_3d": dict(home.provenance["params"], source_page_id=home.page_id),
+            "low": 0,
+            "up": 3,
+            "mid": 1,
+            "crop_rect": {"x_low": 1, "x_up": 3, "y_low": 2, "y_up": 5},
+        }
+        receipt = workspace.create_page(
+            "builtin:axis_integral_crop",
+            source_id=source_id,
+            parent_page_id=home.page_id,
+            params=params,
+            title="X 积分裁剪页",
+            open_view=True,
+            activate=True,
+        )
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        view_id = str(receipt.view_id)
+        ky, energy = fixture["ky"], fixture["E"]
+        bounds = []
+        for low, high in ((ky[1], ky[3]), (energy[2], energy[5])):
+            bounds.extend(sorted((float(low), float(high))))
+        selection = CropSelection("2d", ("Y", "E"), tuple(bounds))
+        entries = self.set_selections(self.runtime, shell, view_id, [selection])
+        self.assertEqual(len(entries), 1)
+        created = self.plugin.runtime.create_slice_dos(
+            page.page_id, open_view=False, activate=False
+        )
+        self.assertTrue(created.ok, created.message)
+        slice_page = workspace.get_page(created.page_id)
+        provider = self.plugin.provider("builtin:slice_dos")
+        snapshot = provider.compute_render_model(slice_page, data, _Cancel())
+        raw = fixture["data"]
+        # 轴积分页 (axis_index=0) 沿 X 求和；crop_rect 把可见区域裁到 Y 1..3、E 2..5；
+        # 选区恰好覆盖可见裁剪区域，逐帧手算 = 原始 4D 对应体素的逐帧和。
+        expected = np.array(
+            [
+                np.sum(raw[:, 1:4, 2:6, frame], dtype=np.float32).sum(dtype=np.float64)
+                for frame in range(raw.shape[3])
+            ],
+            dtype=np.float64,
+        )
+        self.assertEqual(len(expected), 2)
+        np.testing.assert_allclose(snapshot.array, expected, atol=1e-4, rtol=0)
+        # 非零偏移若被忽略（从 0 开始切片）会得到不同结果。
+        unshifted = np.array(
+            [
+                np.sum(raw[:, 0:3, 0:4, frame], dtype=np.float32).sum(dtype=np.float64)
+                for frame in range(raw.shape[3])
+            ],
+            dtype=np.float64,
+        )
+        self.assertFalse(np.allclose(snapshot.array, unshifted, atol=1e-3))
+
     # ------------------------------------------------------------------ Energy DOS + 裁剪/裁空
     def test_energy_dos_numerical_equivalence_and_1d_crop_flip(self):
         workspace, data, _canvas, _shell = self.boot()
@@ -741,15 +931,65 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
         self.assertEqual(decode_png_rgba(energy_png.data).shape[2], 4)
 
     # ------------------------------------------------------------------ 二阶导
-    def test_second_derivative_matches_pure_algorithm_and_rejects_3d(self):
+    def test_second_derivative_matches_pure_algorithm_and_3d_directions(self):
         workspace, data, _canvas, shell = self.boot()
         fixture, source_id = self.load_source(data)
         home = self.make_home(workspace, source_id)
-        bad = self.plugin.runtime.create_second_derivative(
-            home.page_id, open_view=False, activate=False
+        # 3D 主页右键「二阶导」入口可用
+        slots = {
+            getattr(item, "item_id", ""): item
+            for item in self.ctx.contributions(EXT_UI_SLOTS)
+            if str(getattr(item, "item_id", "")).startswith("builtin.spectral_analysis:")
+        }
+        sd_slot = slots["builtin.spectral_analysis:second_derivative"]
+        self.assertTrue(
+            sd_slot.when.matches(
+                WorkspaceContext(view_kind="3d", page_kind="builtin:home", has_source=True)
+            )
         )
-        self.assertFalse(bad.ok)
-        self.assertEqual(bad.code, ErrorCode.INVALID_PARAMS.value)
+        # 已知曲率合成 4D（坐标间距非 1；若误用索引求导会得到 != 2）
+        curve_fixture = write_curvature_4d(self.tmp_root / "curvature4d.npz")
+        curve_load = data.load_source(str(curve_fixture["path"]), display_name="已知曲率 4D")
+        self.assertTrue(curve_load.ok, curve_load.message)
+        curve_home = self.make_home(workspace, curve_load.source_id)
+        pages_before = len(workspace.list_pages())
+        # 取消方向选择：不建页
+        with patch.object(
+            self.plugin.runtime, "_ask_derivative_axis", return_value=None
+        ) as ask:
+            cancelled = self.plugin.runtime.create_second_derivative(
+                curve_home.page_id, open_view=False, activate=False
+            )
+        self.assertTrue(ask.called)
+        self.assertFalse(cancelled.ok)
+        self.assertEqual(cancelled.code, ErrorCode.CANCELLED.value)
+        self.assertEqual(len(workspace.list_pages()), pages_before)
+        # 选择 X / Y / E：三维结果均为 2（-d2/dq2 of -(qx^2+qy^2+qE^2)）
+        provider3d = self.plugin.provider("builtin:second_derivative")
+        for direction in ("X", "Y", "E"):
+            with patch.object(
+                self.plugin.runtime, "_ask_derivative_axis", return_value=direction
+            ) as ask_direction:
+                receipt3d = self.plugin.runtime.create_second_derivative(
+                    curve_home.page_id, open_view=False, activate=False
+                )
+            self.assertTrue(ask_direction.called)
+            self.assertTrue(receipt3d.ok, receipt3d.message)
+            page3d = workspace.get_page(receipt3d.page_id)
+            self.assertEqual(page3d.page_kind, "builtin:second_derivative")
+            self.assertEqual(page3d.provenance["params"]["derivative_axis"], direction)
+            snapshot3d = provider3d.compute_render_model(page3d, data, _Cancel())
+            self.assertEqual(snapshot3d.kind, DataKind.VOLUME_3D)
+            self.assertEqual(snapshot3d.array.shape, curve_fixture["data"].shape[:3])
+            np.testing.assert_allclose(snapshot3d.array, 2.0, atol=2e-3)
+            self.assertEqual([axis.role for axis in snapshot3d.axes[:3]], ["X", "Y", "E"])
+            np.testing.assert_allclose(snapshot3d.axes[0].values, curve_fixture["kx"])
+            np.testing.assert_allclose(snapshot3d.axes[1].values, curve_fixture["ky"])
+            np.testing.assert_allclose(snapshot3d.axes[2].values, curve_fixture["E"])
+            exported3d = provider3d.export_payload(page3d, "npz", data)
+            with np.load(io.BytesIO(exported3d.data)) as archive:
+                np.testing.assert_allclose(archive["sample"], 2.0, atol=2e-3)
+                self.assertEqual(archive["derivative_axis"].tolist(), [direction])
         # 用切片插件创建包含 E 轴的二维页
         result = shell.execute_command(
             "builtin.slicing:slice_three_directions", source_page_id=home.page_id

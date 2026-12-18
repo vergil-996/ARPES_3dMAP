@@ -17,11 +17,16 @@ from bandscope.contracts.services import EXT_AGENT_TOOLS, EXT_CANVAS_TOOLS, EXT_
 from bandscope.contracts.ui import SlotContribution
 from bandscope.kernel.manifest import validate_manifest_payload
 
+import numpy as np
+
+from bandscope.core.crop_model import CropSelection
 from bandscope.builtin.crop_selection.entry import (
     COMMAND_ADD_SELECTION,
     COMMAND_APPLY_CROP,
     COMMAND_APPLY_ERASE,
     COMMAND_LIST_SELECTIONS,
+    COMMAND_REMAP_SELECTIONS,
+    COMMAND_RESTORE_SELECTIONS,
     CROP_BUTTON_OBJECT_NAME,
     SELECTION_BUTTON_OBJECT_NAME,
 )
@@ -29,7 +34,6 @@ from bandscope.builtin.crop_selection.model import (
     CROP_ANCHOR_ID,
     CROP_TOOL_ID,
     SELECTION_ANCHOR_ID,
-    SELECTION_MENU_ANCHOR_ID,
     SELECTION_TOOL_ID,
 )
 from tests.builtin.test_crop_selection_support import CropFixture
@@ -99,7 +103,10 @@ class CropSelectionContributionTests(unittest.TestCase):
             item
             for item in self.fx.kernel.contributions(EXT_UI_SLOTS)
             if isinstance(item, SlotContribution)
-            and item.item_id.startswith(("anchor:tool.", "builtin.crop_selection:"))
+            and (
+                item.item_id in (CROP_ANCHOR_ID, SELECTION_ANCHOR_ID)
+                or item.item_id.startswith("builtin.crop_selection:")
+            )
             and item.slot_id in ("canvas.floating_toolbar", "canvas.context_menu")
         ]
         toolbar = {item.item_id: item for item in slots if item.slot_id == "canvas.floating_toolbar"}
@@ -109,14 +116,9 @@ class CropSelectionContributionTests(unittest.TestCase):
             self.assertIsNotNone(item.widget_factory)
             self.assertIsNone(getattr(item.widget_factory, "__self__", None))
 
+        # 1.x 右键不常驻裁剪 / 置空 / 新建选区 / 移除当前选区（G4-007）：本插件不贡献右键项。
         menu = [item for item in slots if item.slot_id == "canvas.context_menu"]
-        self.assertEqual(len(menu), 4)
-        for item in menu:
-            self.assertIsNotNone(item.anchor)
-            self.assertEqual(item.anchor.relative_to, SELECTION_MENU_ANCHOR_ID)
-            self.assertEqual(item.anchor.position, "after")
-            self.assertIsNotNone(item.action_factory)
-            self.assertIsNone(getattr(item.action_factory, "__self__", None))
+        self.assertEqual(menu, [])
 
     def test_agent_tools_and_commands_are_executable(self):
         tools = list(self.fx.kernel.contributions(EXT_AGENT_TOOLS))
@@ -165,7 +167,12 @@ class CropSelectionContributionTests(unittest.TestCase):
         self.assertFalse(selection_button.isChecked())
         self.assertFalse(crop_button.isChecked())
 
-    def test_context_menu_actions_drive_manager(self):
+    def test_plugin_contributes_no_context_menu_actions(self):
+        """1.x 右键只出轴标题菜单：四项常驻动作已移除（G4-007）。
+
+        裁剪 / 置空只在裁剪浮窗，「移除选区」只在框选浮窗，新增范围在框选次栏；
+        管理器入口本身保持可用（命令与 Agent 工具走它）。
+        """
         fx = CropFixture()
         self.addCleanup(fx.close)
         fx.add_map_view("v-menu", "p-menu")
@@ -176,23 +183,105 @@ class CropSelectionContributionTests(unittest.TestCase):
             and item.slot_id == "canvas.context_menu"
             and item.item_id.startswith("builtin.crop_selection:")
         ]
-        by_text = {}
-        for item in contributions:
-            with fx.as_plugin():
-                action = item.action_factory(fx.plugin_ctx)
-            by_text[action.text()] = action
-            self.addCleanup(action.deleteLater)
-        self.assertEqual(set(by_text), {"裁剪", "置空", "新建选区", "移除当前选区"})
-        by_text["新建选区"].trigger()
+        self.assertEqual(contributions, [])
+
+        self.assertEqual(fx.manager.menu_add_selection(), 1)
         self.assertEqual(fx.active_tool("v-menu").tool_id, SELECTION_TOOL_ID)
-        self.assertEqual(fx.manager.selection_controller.active_selection_id, 1)
-        by_text["新建选区"].trigger()
-        self.assertEqual(fx.manager.selection_controller.active_selection_id, 2)
-        by_text["移除当前选区"].trigger()
+        self.assertEqual(fx.manager.menu_add_selection(), 2)
+        self.assertTrue(fx.manager.menu_remove_selection())
         self.assertEqual(
             [entry.selection_id for entry in fx.manager.selection_controller.entries_for_page("p-menu")],
             [1],
         )
+
+
+class CropSelectionGeometryRemapTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = CropFixture(with_shell=True)
+        self.addCleanup(self.fx.close)
+
+    def _remap(self, page_ids, old_coords, new_coords, **kwargs):
+        receipt = self.fx.shell.execute_command(
+            COMMAND_REMAP_SELECTIONS,
+            page_ids=page_ids,
+            old_coords=old_coords,
+            new_coords=new_coords,
+            **kwargs,
+        )
+        self.assertTrue(receipt.ok, receipt.message)
+        return receipt.result
+
+    def test_remap_updates_selection_and_draft_restore_and_clear(self):
+        fx = self.fx
+        fx.add_map_view("v-remap", "p-remap")
+        fx.activate_tool("v-remap", SELECTION_TOOL_ID)
+        controller = fx.manager.selection_controller
+        selection = CropSelection("2d", ("X", "Y"), (1.0, 3.0, 10.0, 30.0))
+        self.assertTrue(controller.update_selection(controller.active_selection_id, selection))
+        crop = fx.manager.crop_controller
+        draft = CropSelection("2d", ("X", "Y"), (2.0, 4.0, 20.0, 40.0))
+        crop.page_id = "p-remap"
+        crop.set_selection(draft)
+        old = {"X": np.arange(6, dtype=float).tolist(), "Y": [10.0, 20.0, 30.0, 40.0, 50.0]}
+        new = {"X": [0.0, 2.0, 4.0, 6.0, 8.0, 10.0], "Y": [10.0, 20.0, 30.0, 40.0, 50.0]}
+        result = self._remap(["p-remap"], old, new)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["remapped"], 2)
+        listed = fx.shell.execute_command(COMMAND_LIST_SELECTIONS, view_id="v-remap")
+        self.assertTrue(listed.ok, listed.message)
+        entries = list(listed.result.get("entries") or ())
+        self.assertEqual(len(entries), 1)
+        np.testing.assert_allclose(
+            entries[0]["selection"]["bounds"], (2.0, 6.0, 10.0, 30.0), atol=1e-9
+        )
+        np.testing.assert_allclose(
+            crop.selection_for_page("p-remap").bounds, (4.0, 8.0, 20.0, 40.0), atol=1e-9
+        )
+        restored = fx.shell.execute_command(
+            COMMAND_RESTORE_SELECTIONS, snapshot=result["snapshot"]
+        )
+        self.assertTrue(restored.ok, restored.message)
+        listed2 = fx.shell.execute_command(COMMAND_LIST_SELECTIONS, view_id="v-remap")
+        entries2 = list(listed2.result.get("entries") or ())
+        np.testing.assert_allclose(
+            entries2[0]["selection"]["bounds"], selection.bounds, atol=1e-9
+        )
+        np.testing.assert_allclose(
+            crop.selection_for_page("p-remap").bounds, draft.bounds, atol=1e-9
+        )
+        cleared = self._remap(["p-remap"], {}, {}, clear=True)
+        self.assertTrue(cleared["ok"])
+        listed3 = fx.shell.execute_command(COMMAND_LIST_SELECTIONS, view_id="v-remap")
+        self.assertEqual(list(listed3.result.get("entries") or []), [])
+        self.assertIsNone(listed3.result.get("active_id"))
+        self.assertIsNone(crop.selection_for_page("p-remap"))
+
+    def test_remap_failure_rolls_back_partial_selection_updates(self):
+        fx = self.fx
+        fx.add_map_view("v-fail", "p-fail")
+        fx.activate_tool("v-fail", SELECTION_TOOL_ID)
+        controller = fx.manager.selection_controller
+        first = CropSelection("2d", ("X", "Y"), (1.0, 3.0, 10.0, 30.0))
+        self.assertTrue(controller.update_selection(controller.active_selection_id, first))
+        second = CropSelection("2d", ("Y", "E"), (10.0, 30.0, 0.0, 2.0))
+        added = fx.shell.execute_command(COMMAND_ADD_SELECTION, view_id="v-fail")
+        self.assertTrue(added.ok, added.message)
+        self.assertTrue(controller.update_selection(controller.active_selection_id, second))
+        old = {
+            "X": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            "Y": [10.0, 20.0, 30.0, 40.0, 50.0],
+            "E": [0.0, 1.0, 2.0, 3.0],
+        }
+        new = {"X": [0.0, 2.0, 4.0, 6.0, 8.0, 10.0], "Y": [10.0, 20.0, 30.0, 40.0, 50.0]}
+        result = self._remap(["p-fail"], old, new)
+        self.assertFalse(result.get("ok"))
+        self.assertIn("无法换算", result.get("message") or "")
+        listed = fx.shell.execute_command(COMMAND_LIST_SELECTIONS, view_id="v-fail")
+        entries = list(listed.result.get("entries") or ())
+        self.assertEqual(len(entries), 2)
+        by_id = {int(entry["selection_id"]): entry["selection"] for entry in entries}
+        np.testing.assert_allclose(by_id[1]["bounds"], first.bounds, atol=1e-9)
+        np.testing.assert_allclose(by_id[2]["bounds"], second.bounds, atol=1e-9)
 
 
 class CropSelectionRealKernelTests(unittest.TestCase):

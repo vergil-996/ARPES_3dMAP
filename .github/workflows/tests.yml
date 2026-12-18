@@ -4,6 +4,11 @@ on:
   push:
     branches: ['**']
   pull_request:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -23,6 +28,11 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
+      - name: Validate release metadata
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python scripts/release/check_release_version.py "$env:RELEASE_TAG"
       - name: Compile project sources
         run: python -m compileall -q bandscope plugins scripts tests start.py
       # 架构不变量在严格模式下必须 100% 绿灯（旧文件已删除、两张白名单为空）。

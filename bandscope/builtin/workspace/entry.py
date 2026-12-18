@@ -25,9 +25,10 @@ from bandscope.contracts.services import (
     EXT_SHELL_REGIONS,
     SERVICE_CONTRACT_VERSION,
 )
-from bandscope.contracts.ui import RegionContribution
+from bandscope.contracts.services import EXT_UI_SLOTS
+from bandscope.contracts.ui import RegionContribution, SlotContribution, VisibilityPredicate
 
-from .service import WorkspaceService
+from .service import CANVAS_VIEW_RENDERED_TOPIC, WorkspaceService
 
 
 def create_left_region(parent, ctx):
@@ -38,6 +39,12 @@ def create_left_region(parent, ctx):
 def create_center_region(parent, ctx):
     service = ctx.get_service(CORE_WORKSPACE)
     return service.create_center_region(parent)
+
+
+def create_source_switcher_widget(parent, ctx):
+    """顶栏唯一数据源入口：0 源隐藏 / 1 源只读徽标 / 2+ 可编辑 SourceSwitcher。"""
+    service = ctx.get_service(CORE_WORKSPACE)
+    return service.create_source_switcher_widget(parent)
 
 
 class WorkspacePlugin(BandScopePlugin):
@@ -72,12 +79,23 @@ class WorkspacePlugin(BandScopePlugin):
                 order=100.0,
             ),
         )
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id="anchor:tb.source_switcher",
+                slot_id="top_toolbar.left",
+                order=110.0,
+                when=VisibilityPredicate(has_source=True),
+                widget_factory=create_source_switcher_widget,
+            ),
+        )
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, service._on_theme_changed)
         ctx.subscribe(EVENT_DATA_SOURCE_LOADED, service._on_data_source_loaded)
         ctx.subscribe(EVENT_DATA_SOURCE_UNLOADED, service._on_data_source_unloaded)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, service._on_kernel_plugin_activated)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_DEACTIVATED, service._on_kernel_plugin_deactivated)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, service._on_kernel_plugin_reloaded)
+        ctx.subscribe(CANVAS_VIEW_RENDERED_TOPIC, service._on_canvas_view_rendered)
 
     def deactivate(self) -> None:
         service = self._service

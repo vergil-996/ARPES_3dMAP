@@ -42,7 +42,8 @@
       "canvas.context_menu",
       "anchor:ctx.enhancement",
       "builtin.local_enhancement:menu_copy_color_band",
-      "builtin.local_enhancement:menu_paste_color_band"
+      "builtin.local_enhancement:menu_paste_color_band",
+      "builtin.local_enhancement:menu_show_all_regions"
     ],
     "page_types": [],
     "canvas_tools": [

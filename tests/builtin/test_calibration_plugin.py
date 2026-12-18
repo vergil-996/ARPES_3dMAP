@@ -162,20 +162,8 @@ class CalibrationPluginTests(unittest.TestCase):
             for item in self.ctx.contributions(EXT_UI_SLOTS)
             if str(getattr(item, "item_id", "")).startswith("builtin.calibration:")
         }
-        self.assertEqual(
-            set(slots),
-            {
-                "builtin.calibration:momentum_calibration",
-                "builtin.calibration:energy_calibration",
-            },
-        )
-        for item in slots.values():
-            self.assertEqual(item.slot_id, "canvas.context_menu")
-            self.assertEqual(item.anchor.relative_to, "anchor:ctx.axis_title")
-            factory = item.action_factory
-            self.assertIsNotNone(factory)
-            self.assertIsNone(getattr(factory, "__self__", None))
-            self.assertIsNone(getattr(factory, "__closure__", None))
+        # 1.x 对齐：动量/能量定标入口在轴分配对话框、命令与 Agent 工具，不注入视图右键菜单。
+        self.assertEqual(slots, {})
         tools = {
             getattr(item, "tool_id", ""): item
             for item in self.ctx.contributions(EXT_AGENT_TOOLS)
@@ -248,11 +236,13 @@ class CalibrationPluginTests(unittest.TestCase):
         np.testing.assert_array_equal(result.volume.array, static["data"])
         self.assertEqual(result.volume.axes[0].unit, "Å⁻¹")
 
-    # ------------------------------------------------------------------ 动量定标
-    def test_momentum_and_zero_calibration_derive_new_source_and_keep_original(self):
+    # ------------------------------------------------------------------ 动量定标（默认原位）
+    def test_momentum_and_zero_calibration_apply_in_place(self):
         workspace, data, _canvas, _shell = self.boot()
         fixture, source_id = self.load_source(data)
         snapshot = self.source_snapshot(workspace, data, source_id)
+        page_ids_before = [page.page_id for page in workspace.list_pages(source_id)]
+        auto_before = data.auto_assignment(source_id)
         point_a = (0.0, 0.0)
         point_b = (1.0, 2.0)
         target = 3.5
@@ -266,9 +256,16 @@ class CalibrationPluginTests(unittest.TestCase):
             snapshot=snapshot,
         )
         self.assertTrue(outcome.get("ok"), outcome)
-        new_source_id = outcome["source_id"]
-        self.assertNotEqual(new_source_id, source_id)
+        self.assertEqual(outcome.get("mode"), "in_place")
+        self.assertEqual(outcome["source_id"], source_id)
+        self.assertEqual(outcome["source_id"], outcome.get("calibrated_source_id"))
         self.assertEqual(outcome["calibration"]["kind"], "momentum")
+        # 默认路径：源与页面树保持不变
+        self.assertEqual(len(list(data.list_sources())), 1)
+        self.assertEqual(len(list(workspace.list_sources())), 1)
+        self.assertEqual(
+            [page.page_id for page in workspace.list_pages(source_id)], page_ids_before
+        )
         expected = calibrate_momentum_axes(
             fixture["kx"],
             fixture["ky"],
@@ -278,43 +275,174 @@ class CalibrationPluginTests(unittest.TestCase):
             unit="Å⁻¹",
             zero_point=zero_point,
         )
-        new_axes = self.axes_by_role(data, new_source_id)
-        np.testing.assert_allclose(new_axes["X"].values, expected.x)
-        np.testing.assert_allclose(new_axes["Y"].values, expected.y)
-        self.assertEqual(new_axes["X"].unit, "Å⁻¹")
-        self.assertEqual(new_axes["Y"].unit, "Å⁻¹")
-        np.testing.assert_allclose(new_axes["E"].values, fixture["E"])
-        self.assertEqual(new_axes["E"].unit, "eV")
-        # 数据体保持不变
+        axes = self.axes_by_role(data, source_id)
+        np.testing.assert_allclose(axes["X"].values, expected.x)
+        np.testing.assert_allclose(axes["Y"].values, expected.y)
+        self.assertEqual(axes["X"].unit, "Å⁻¹")
+        self.assertEqual(axes["Y"].unit, "Å⁻¹")
+        np.testing.assert_allclose(axes["E"].values, fixture["E"])
+        self.assertEqual(axes["E"].unit, "eV")
+        # 原始强度不变
+        raw_snapshot = data.capture_view_data(scope="source_raw", include_source_transforms=False)
+        np.testing.assert_array_equal(raw_snapshot.array, fixture["data"])
         derived_snapshot = self.plugin.runtime.last_snapshot
         self.assertIsNotNone(derived_snapshot)
-        self.assertEqual(derived_snapshot.source_id, new_source_id)
+        self.assertEqual(derived_snapshot.source_id, source_id)
         np.testing.assert_array_equal(derived_snapshot.array, fixture["data"])
         self.assertEqual(derived_snapshot.scan is not None, True)
         self.assertEqual(derived_snapshot.scan.frame_count, fixture["data"].shape[3])
-        # 原数据源保持不变
-        original_axes = self.axes_by_role(data, source_id)
-        np.testing.assert_allclose(original_axes["X"].values, fixture["kx"])
-        np.testing.assert_allclose(original_axes["Y"].values, fixture["ky"])
-        self.assertEqual(original_axes["X"].unit, "Å⁻¹")
-        # 仅应用零点：基于派生后的快照继续平移，保留比例与单位
+        # 原始文件候选保留（供「恢复自动分配」清回定标前坐标）
+        originals = data.original_coordinate_candidates(source_id)
+        np.testing.assert_allclose(originals["kx"], fixture["kx"])
+        np.testing.assert_allclose(originals["ky"], fixture["ky"])
+        np.testing.assert_allclose(data.coordinate_candidates(source_id)["kx"], expected.x)
+        # 仅应用零点：基于当前定标快照继续平移，保留比例与单位，仍原位
         zero_outcome = self.plugin.runtime.apply_momentum_zero(
             (1.0, 1.0), snapshot=derived_snapshot
         )
         self.assertTrue(zero_outcome.get("ok"), zero_outcome)
-        second_axes = self.axes_by_role(data, zero_outcome["source_id"])
+        self.assertEqual(zero_outcome["source_id"], source_id)
+        self.assertEqual(len(list(data.list_sources())), 1)
+        axes = self.axes_by_role(data, source_id)
         expected_zero = set_momentum_zero(expected.x, expected.y, (1.0, 1.0))
-        np.testing.assert_allclose(second_axes["X"].values, expected_zero[0])
-        np.testing.assert_allclose(second_axes["Y"].values, expected_zero[1])
-        self.assertEqual(second_axes["X"].unit, "Å⁻¹")
-        self.assertEqual(second_axes["Y"].unit, "Å⁻¹")
+        np.testing.assert_allclose(axes["X"].values, expected_zero[0])
+        np.testing.assert_allclose(axes["Y"].values, expected_zero[1])
+        self.assertEqual(axes["X"].unit, "Å⁻¹")
+        self.assertEqual(axes["Y"].unit, "Å⁻¹")
+        self.assertEqual(data.auto_assignment(source_id).axis_roles, auto_before.axis_roles)
+        # 「恢复自动分配」清回定标前坐标
+        restore = data.reset_axes(source_id)
+        self.assertTrue(restore.ok, restore.message)
+        restored_axes = self.axes_by_role(data, source_id)
+        np.testing.assert_allclose(restored_axes["X"].values, fixture["kx"])
+        np.testing.assert_allclose(restored_axes["Y"].values, fixture["ky"])
+        self.assertEqual(restored_axes["X"].unit, "Å⁻¹")
+        self.assertEqual(len(list(data.list_sources())), 1)
         # 非法参数
         bad = self.plugin.runtime.apply_momentum(point_a, point_a, 1.0, snapshot=snapshot)
         self.assertFalse(bad.get("ok"))
         self.assertEqual(bad.get("code"), ErrorCode.INVALID_PARAMS.value)
 
-    # ------------------------------------------------------------------ 能量定标
-    def test_energy_and_zero_calibration_derive_new_source(self):
+    def test_momentum_calibration_as_new_source_explicit(self):
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        old_page_ids = [page.page_id for page in workspace.list_pages(source_id)]
+        point_a = (0.0, 0.0)
+        point_b = (1.0, 2.0)
+        target = 3.5
+        outcome = self.plugin.runtime.apply_momentum(
+            point_a,
+            point_b,
+            target,
+            "Å⁻¹",
+            snapshot=snapshot,
+            as_new_source=True,
+        )
+        self.assertTrue(outcome.get("ok"), outcome)
+        self.assertEqual(outcome.get("mode"), "derived")
+        new_source_id = outcome["source_id"]
+        self.assertNotEqual(new_source_id, source_id)
+        self.assertEqual(outcome.get("calibrated_source_id"), new_source_id)
+        # 显式派生：新源登记工作区、激活并建立主页，旧源与旧页面保留
+        self.assertEqual(len(list(data.list_sources())), 2)
+        source_records = {str(record.source_id): record for record in workspace.list_sources()}
+        self.assertIn(new_source_id, source_records)
+        self.assertEqual(str(workspace.active_source_id()), new_source_id)
+        self.assertEqual(
+            [page.page_id for page in workspace.list_pages(source_id)], old_page_ids
+        )
+        new_pages = list(workspace.list_pages(new_source_id))
+        self.assertEqual(
+            len([page for page in new_pages if page.page_kind == "builtin:home"]), 1
+        )
+        active_page = workspace.active_page()
+        self.assertIsNotNone(active_page)
+        self.assertEqual(str(active_page.source_id), new_source_id)
+        record = active_page.provenance["params"].get("calibration_applied")
+        self.assertIsInstance(record, dict)
+        self.assertEqual(record.get("kind"), "momentum")
+        self.assertEqual(record.get("origin_source_id"), source_id)
+        self.assertEqual(record.get("calibrated_source_id"), new_source_id)
+        expected = calibrate_momentum_axes(
+            fixture["kx"],
+            fixture["ky"],
+            point_a,
+            point_b,
+            target,
+            unit="Å⁻¹",
+        )
+        new_axes = self.axes_by_role(data, new_source_id)
+        np.testing.assert_allclose(new_axes["X"].values, expected.x)
+        np.testing.assert_allclose(new_axes["Y"].values, expected.y)
+        np.testing.assert_allclose(new_axes["E"].values, fixture["E"])
+        original_axes = self.axes_by_role(data, source_id)
+        np.testing.assert_allclose(original_axes["X"].values, fixture["kx"])
+        np.testing.assert_allclose(original_axes["Y"].values, fixture["ky"])
+        np.testing.assert_array_equal(self.plugin.runtime.last_snapshot.array, fixture["data"])
+        self.assertEqual(self.plugin.runtime.last_snapshot.source_id, new_source_id)
+        # 派生源是独立文件：不承诺「恢复自动分配」回定标前坐标
+        derived_original = data.original_coordinate_candidates(new_source_id)
+        np.testing.assert_allclose(derived_original["kx"], expected.x)
+
+    # ------------------------------------------------------------------ 能量定标（默认原位）
+    def test_energy_and_zero_calibration_apply_in_place(self):
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data)
+        snapshot = self.source_snapshot(workspace, data, source_id)
+        page_ids_before = [page.page_id for page in workspace.list_pages(source_id)]
+        reference, second, spacing, zero = 1.0, 3.0, 0.4, 2.0
+        outcome = self.plugin.runtime.apply_energy(
+            reference,
+            second,
+            spacing,
+            "eV",
+            zero_index=zero,
+            snapshot=snapshot,
+        )
+        self.assertTrue(outcome.get("ok"), outcome)
+        self.assertEqual(outcome.get("mode"), "in_place")
+        self.assertEqual(outcome["source_id"], source_id)
+        self.assertEqual(len(list(data.list_sources())), 1)
+        self.assertEqual(
+            [page.page_id for page in workspace.list_pages(source_id)], page_ids_before
+        )
+        expected = calibrate_energy_axis(
+            fixture["E"],
+            reference,
+            second,
+            spacing,
+            unit="eV",
+            zero_index=zero,
+        )
+        axes = self.axes_by_role(data, source_id)
+        np.testing.assert_allclose(axes["E"].values, expected.energy)
+        self.assertEqual(axes["E"].unit, "eV")
+        np.testing.assert_allclose(axes["X"].values, fixture["kx"])
+        np.testing.assert_allclose(axes["Y"].values, fixture["ky"])
+        np.testing.assert_array_equal(
+            self.plugin.runtime.last_snapshot.array, fixture["data"]
+        )
+        self.assertEqual(len(list(workspace.list_sources())), 1)
+        # 仅应用零点：仍原位
+        zero_outcome = self.plugin.runtime.apply_energy_zero(
+            1.0, snapshot=self.plugin.runtime.last_snapshot
+        )
+        self.assertTrue(zero_outcome.get("ok"), zero_outcome)
+        self.assertEqual(zero_outcome["source_id"], source_id)
+        self.assertEqual(len(list(data.list_sources())), 1)
+        axes = self.axes_by_role(data, source_id)
+        np.testing.assert_allclose(
+            axes["E"].values, set_energy_zero(expected.energy, 1.0)
+        )
+        self.assertEqual(axes["E"].unit, "eV")
+        # 非法参数
+        for args in ((1.0, 1.0, 0.5), (0.0, 2.0, -1.0)):
+            bad = self.plugin.runtime.apply_energy(*args, snapshot=snapshot)
+            self.assertFalse(bad.get("ok"))
+            self.assertEqual(bad.get("code"), ErrorCode.INVALID_PARAMS.value)
+
+    def test_energy_calibration_as_new_source_explicit(self):
         workspace, data, _canvas, _shell = self.boot()
         fixture, source_id = self.load_source(data)
         snapshot = self.source_snapshot(workspace, data, source_id)
@@ -326,40 +454,35 @@ class CalibrationPluginTests(unittest.TestCase):
             "eV",
             zero_index=zero,
             snapshot=snapshot,
+            as_new_source=True,
         )
         self.assertTrue(outcome.get("ok"), outcome)
+        self.assertEqual(outcome.get("mode"), "derived")
         new_source_id = outcome["source_id"]
+        self.assertNotEqual(new_source_id, source_id)
+        self.assertEqual(len(list(data.list_sources())), 2)
+        self.assertEqual(str(workspace.active_source_id()), new_source_id)
+        new_pages = list(workspace.list_pages(new_source_id))
+        self.assertEqual(
+            len([page for page in new_pages if page.page_kind == "builtin:home"]), 1
+        )
         expected = calibrate_energy_axis(
-            fixture["E"],
-            reference,
-            second,
-            spacing,
-            unit="eV",
-            zero_index=zero,
+            fixture["E"], reference, second, spacing, unit="eV", zero_index=zero
         )
         new_axes = self.axes_by_role(data, new_source_id)
         np.testing.assert_allclose(new_axes["E"].values, expected.energy)
-        self.assertEqual(new_axes["E"].unit, "eV")
         np.testing.assert_allclose(new_axes["X"].values, fixture["kx"])
         np.testing.assert_allclose(new_axes["Y"].values, fixture["ky"])
+        original_axes = self.axes_by_role(data, source_id)
+        np.testing.assert_allclose(original_axes["E"].values, fixture["E"])
         np.testing.assert_array_equal(
             self.plugin.runtime.last_snapshot.array, fixture["data"]
         )
-        # 仅应用零点
-        zero_outcome = self.plugin.runtime.apply_energy_zero(
-            1.0, snapshot=self.plugin.runtime.last_snapshot
-        )
-        self.assertTrue(zero_outcome.get("ok"), zero_outcome)
-        second_axes = self.axes_by_role(data, zero_outcome["source_id"])
-        np.testing.assert_allclose(
-            second_axes["E"].values, set_energy_zero(expected.energy, 1.0)
-        )
-        self.assertEqual(second_axes["E"].unit, "eV")
-        # 非法参数
-        for args in ((1.0, 1.0, 0.5), (0.0, 2.0, -1.0)):
-            bad = self.plugin.runtime.apply_energy(*args, snapshot=snapshot)
-            self.assertFalse(bad.get("ok"))
-            self.assertEqual(bad.get("code"), ErrorCode.INVALID_PARAMS.value)
+        active_page = workspace.active_page()
+        self.assertEqual(str(active_page.source_id), new_source_id)
+        record = active_page.provenance["params"].get("calibration_applied")
+        self.assertEqual(record.get("origin_source_id"), source_id)
+        self.assertEqual(record.get("calibrated_source_id"), new_source_id)
 
     # ------------------------------------------------------------------ 载荷与导出
     def test_calibrated_payload_fields_and_npz_mat_roundtrip(self):
@@ -455,9 +578,12 @@ class CalibrationPluginTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(dialog._applied)
         self.assertTrue(dialog.save_button.isEnabled())
+        # 第 4 阶段裁定：定标默认原位应用——数据源数量不变，坐标在原源上更新；
+        # 显式派生新源（as_new_source=True）由 test_calibration_phase4 的用例覆盖。
         sources = list(workspace.list_sources())
-        self.assertEqual(len(sources), 2)
-        new_source = sources[-1]
+        self.assertEqual(len(sources), 1)
+        new_source = sources[0]
+        self.assertEqual(new_source.source_id, source_id)
         expected = calibrate_momentum_axes(
             fixture["kx"],
             fixture["ky"],
@@ -483,9 +609,10 @@ class CalibrationPluginTests(unittest.TestCase):
         np.testing.assert_allclose(dialog.zero_point, (1.0, 1.0), atol=1e-2)
         dialog.apply_zero_button.click()
         self.app.processEvents()
+        # 原位定标：再次应用零点仍不新增数据源。
         sources = list(workspace.list_sources())
-        self.assertEqual(len(sources), 3)
-        second_axes = self.axes_by_role(data, sources[-1].source_id)
+        self.assertEqual(len(sources), 1)
+        second_axes = self.axes_by_role(data, sources[0].source_id)
         expected_zero = set_momentum_zero(expected.x, expected.y, dialog.zero_point)
         np.testing.assert_allclose(second_axes["X"].values, expected_zero[0])
         np.testing.assert_allclose(second_axes["Y"].values, expected_zero[1])
@@ -523,23 +650,26 @@ class CalibrationPluginTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(dialog._applied)
         self.assertTrue(dialog.save_button.isEnabled())
+        # 第 4 阶段裁定：定标默认原位应用——数据源数量不变，坐标在原源上更新。
         sources = list(workspace.list_sources())
-        self.assertEqual(len(sources), 2)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0].source_id, source_id)
         expected = calibrate_energy_axis(
             fixture["E"], 1.0, 3.0, 0.5, unit="eV", zero_index=2.0
         )
-        new_axes = self.axes_by_role(data, sources[-1].source_id)
+        new_axes = self.axes_by_role(data, sources[0].source_id)
         np.testing.assert_allclose(new_axes["E"].values, expected.energy)
         self.assertEqual(new_axes["E"].unit, "eV")
-        self.assertEqual(dialog.snapshot.source_id, sources[-1].source_id)
+        self.assertEqual(dialog.snapshot.source_id, sources[0].source_id)
         np.testing.assert_allclose(dialog.energy, expected.energy)
         # 仅应用零点
         dialog.set_zero_index(1.0)
         dialog.apply_zero_button.click()
         self.app.processEvents()
+        # 原位定标：再次应用零点仍不新增数据源。
         sources = list(workspace.list_sources())
-        self.assertEqual(len(sources), 3)
-        second_axes = self.axes_by_role(data, sources[-1].source_id)
+        self.assertEqual(len(sources), 1)
+        second_axes = self.axes_by_role(data, sources[0].source_id)
         np.testing.assert_allclose(
             second_axes["E"].values, set_energy_zero(expected.energy, 1.0)
         )
@@ -574,8 +704,8 @@ class CalibrationPluginTests(unittest.TestCase):
             }
         )
         self.assertTrue(momentum.get("ok"), momentum)
-        self.assertNotEqual(momentum.get("source_id"), source_id)
-        # 当前运行时 last_snapshot 为新派生源快照
+        # 第 4 阶段裁定：默认原位定标，返回的仍是原数据源。
+        self.assertEqual(momentum.get("source_id"), source_id)
         energy = tools["builtin.calibration:energy_calibration"].handler(
             {
                 "reference_index": 1.0,
@@ -644,16 +774,27 @@ class CalibrationPluginTests(unittest.TestCase):
         self.assertTrue(home_receipt.ok, home_receipt.message)
         page = workspace.get_page(home_receipt.page_id)
         snapshot = data.capture_view_data(page_id=page.page_id, scope="source_raw")
+        page_ids_before = [item.page_id for item in workspace.list_pages(source_id)]
         outcome = self.plugin.runtime.apply_momentum(
             (0.0, 0.0), (1.0, 2.0), 2.0, "Å⁻¹", snapshot=snapshot
         )
         self.assertTrue(outcome.get("ok"), outcome)
-        # 应用定标经工作区契约 update_page_params 写回页面参数
+        # 默认原位定标：活动源、活动页与页面树保持不变
+        self.assertEqual(outcome.get("mode"), "in_place")
+        self.assertEqual(outcome.get("source_id"), source_id)
+        self.assertEqual(len(list(data.list_sources())), 1)
+        self.assertEqual(str(workspace.active_source_id()), source_id)
+        self.assertEqual(str(workspace.active_page().page_id), str(page.page_id))
+        self.assertEqual(
+            [item.page_id for item in workspace.list_pages(source_id)], page_ids_before
+        )
+        # 应用定标经工作区契约 update_page_params 写回当前（且仅当前）页面参数
         updated_page = workspace.get_page(page.page_id)
         record = updated_page.provenance["params"].get("calibration_applied")
         self.assertIsInstance(record, dict, updated_page.provenance["params"])
         self.assertEqual(record.get("kind"), "momentum")
         self.assertEqual(record.get("origin_source_id"), source_id)
+        self.assertEqual(record.get("calibrated_source_id"), source_id)
         self.assertEqual(record.get("calibrated_source_id"), outcome.get("source_id"))
         # 热重载后内核事件触发命令重注册
         reload_receipt = self.runtime.reload_plugin("builtin.calibration")

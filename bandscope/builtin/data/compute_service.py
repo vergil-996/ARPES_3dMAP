@@ -40,6 +40,9 @@ from bandscope.contracts.errors import (
 )
 from bandscope.processing.compute_backends import BackendManager, ComputeJob
 
+#: 计算后端切换事件（命名空间 data.* 归属 core.data，随附 data 插件可发布）。
+EVENT_COMPUTE_BACKEND_CHANGED = "data.compute_backend_changed"
+
 TERMINAL_STATES = (
     TaskState.SUCCEEDED,
     TaskState.FAILED,
@@ -448,6 +451,7 @@ class LocalComputeService:
         self._invalidated_generations: set = set()
         self._sealed_owners: set = set()
         self._generation_checker = generation_checker
+        self._backend_change_listener: Optional[Callable[[Mapping[str, Any]], None]] = None
         self._closed = False
         self._stop_event = threading.Event()
         self._watchdog = threading.Thread(
@@ -471,9 +475,69 @@ class LocalComputeService:
         with self._lock:
             self._generation_checker = checker
 
-    def set_backend_mode(self, mode: str) -> str:
+    def set_backend_change_listener(
+        self, listener: Optional[Callable[[Mapping[str, Any]], None]]
+    ) -> None:
         with self._lock:
-            return str(self._manager.set_mode(mode))
+            self._backend_change_listener = listener if callable(listener) else None
+
+    @staticmethod
+    def _clear_backend_dependent_caches(manager: Any) -> None:
+        try:
+            manager.clear_caches()
+        except Exception:
+            pass
+        try:
+            manager.last_fallback_error = None
+        except Exception:
+            pass
+        try:
+            from bandscope.processing.local_enhancement import clear_range_cache
+
+            clear_range_cache()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sync_gpu_display(active_backend: str) -> bool:
+        try:
+            from bandscope.processing import gpu_display
+
+            gpu_display.reset()
+            return bool(gpu_display.set_enabled(active_backend == "NVIDIA GPU"))
+        except Exception:
+            return False
+
+    def set_backend_mode(self, mode: str) -> str:
+        """切换计算后端；变化时清缓存、同步 GPU 显示并通知订阅方刷新。"""
+        with self._lock:
+            previous_mode = str(self._manager.mode)
+            previous_active = str(self._manager.selected_backend_name())
+            selected = str(self._manager.set_mode(mode))
+            active = str(self._manager.selected_backend_name())
+            changed = (selected != previous_mode) or (active != previous_active)
+            listener = self._backend_change_listener
+            info = None
+            if changed:
+                self._clear_backend_dependent_caches(self._manager)
+                gpu_enabled = self._sync_gpu_display(active)
+                info = {
+                    "mode": selected,
+                    "previous_mode": previous_mode,
+                    "active_backend": active,
+                    "previous_active_backend": previous_active,
+                    "gpu_display": bool(gpu_enabled),
+                    "status_text": f"后端计算：{active}",
+                }
+        if info is not None and listener is not None:
+            try:
+                listener(dict(info))
+            except Exception as exc:
+                try:
+                    self._logger.warning("计算后端切换通知失败：%s", exc)
+                except Exception:
+                    pass
+        return selected
 
     def backend_mode(self) -> str:
         with self._lock:

@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 import bandscope.ui.theme as theme
 from bandscope.builtin.denoise.pipeline_widget import DenoisePipelineWidget
+from bandscope.ui.control_page_base import CardGroup
 
 
 class _PipelineBridge(QObject):
@@ -16,7 +17,7 @@ class _PipelineBridge(QObject):
 
 
 class DenoiseCard(QFrame):
-    """去噪卡片：嵌入既有 ``DenoisePipelineWidget`` 并绑定共享源级管线。"""
+    """去噪卡片：以可折叠 ``CardGroup`` 嵌入既有 ``DenoisePipelineWidget``。"""
 
     def __init__(self, parent: Optional[QWidget] = None, *, pipeline: Any = None) -> None:
         super().__init__(parent)
@@ -26,13 +27,11 @@ class DenoiseCard(QFrame):
         self._syncing = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        title = QLabel("去噪", self)
-        title.setObjectName("denoise_card_title")
-        title.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(title)
-        self.pipeline_widget = DenoisePipelineWidget(self)
-        layout.addWidget(self.pipeline_widget)
+        layout.setSpacing(0)
+        self.card_group = CardGroup("去噪", self)
+        layout.addWidget(self.card_group)
+        self.pipeline_widget = DenoisePipelineWidget(self.card_group)
+        self.card_group.body.addWidget(self.pipeline_widget)
         self._bridge = _PipelineBridge(self)
         self._bridge.state_changed.connect(self._apply_state)
         self.pipeline_widget.pipeline_edited.connect(self._on_edited)

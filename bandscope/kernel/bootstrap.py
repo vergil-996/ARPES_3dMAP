@@ -195,6 +195,46 @@ def _print_smoke_summary(receipt: lifecycle_module.BootReceipt) -> None:
     print(json.dumps(payload, ensure_ascii=False))
 
 
+#: 外壳主窗口关闭事件主题（与 builtin.shell 约定，未修改冻结契约）。
+EVENT_SHELL_WINDOW_CLOSING = "shell.window_closing"
+
+
+def _bind_main_window_exit(app: Any, runtime: Any) -> Any:
+    """主窗口关闭时退出 Qt 事件循环并关闭残留顶层窗口，确保进入 ``runtime.shutdown()``。"""
+    from PyQt5 import QtCore
+
+    scheduled = False
+
+    def _finish_exit() -> None:
+        try:
+            app.closeAllWindows()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            app.quit()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_window_closing(_payload: Any = None) -> None:
+        nonlocal scheduled
+        if scheduled:
+            return
+        scheduled = True
+        try:
+            QtCore.QTimer.singleShot(0, _finish_exit)
+        except Exception:  # noqa: BLE001
+            _finish_exit()
+
+    try:
+        return runtime.events.subscribe(
+            EVENT_SHELL_WINDOW_CLOSING,
+            _on_window_closing,
+            owner_plugin_id="kernel",
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """微内核主入口（``python -m bandscope.kernel.bootstrap``）。"""
     raw_args = list(sys.argv[1:] if argv is None else argv)
@@ -305,9 +345,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         notifier(title, notice.message)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("展示恢复通知条失败")
+    close_subscription = _bind_main_window_exit(app, runtime)
     try:
         return int(app.exec_())
     finally:
+        if close_subscription is not None:
+            try:
+                close_subscription.release()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             runtime.shutdown()
         except Exception:  # noqa: BLE001

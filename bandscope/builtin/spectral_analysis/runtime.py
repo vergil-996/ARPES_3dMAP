@@ -35,6 +35,8 @@ from .common import (
     PAGE_KIND_CURVE_COMPARISON,
     PAGE_KIND_EDC,
     PAGE_KIND_ENERGY_DOS,
+    PAGE_KIND_GENERIC_CURVE,
+    PAGE_KIND_GENERIC_CURVES,
     PAGE_KIND_LOG_CURVE,
     PAGE_KIND_SECOND_DERIVATIVE,
     PAGE_KIND_SLICE_DOS,
@@ -62,6 +64,118 @@ def _fail(code: Any, message: str) -> WorkspaceReceipt:
     return WorkspaceReceipt(ok=False, code=value, message=str(message))
 
 
+def ask_second_derivative_axis(parent: Any = None) -> Optional[str]:
+    """1.x 方向选择框：返回 'X'/'Y'/'E'，取消返回 None（默认 E 轴）。"""
+    from PyQt5.QtWidgets import QInputDialog
+
+    items = ["X 轴（Kx）", "Y 轴（Ky）", "E 轴（能量）"]
+    keys = ["X", "Y", "E"]
+    dialog = QInputDialog(parent)
+    dialog.setWindowTitle("选择二阶导方向")
+    dialog.setLabelText("请选择 3D 数据的求导方向：")
+    dialog.setComboBoxItems(items)
+    dialog.setComboBoxEditable(False)
+    dialog.setTextValue(items[2])
+    try:
+        import bandscope.ui.theme as theme
+
+        dialog.setStyleSheet(
+            """
+            QInputDialog {
+                color: %(T1)s;
+                background-color: %(BG3)s;
+            }
+            QInputDialog QLabel {
+                color: %(T1)s;
+                background-color: transparent;
+            }
+            QInputDialog QComboBox {
+                color: palette(text);
+                background-color: %(BG2)s;
+                border: 1px solid %(BORD)s;
+                border-radius: 4px;
+                padding: 4px 8px;
+            }
+            QInputDialog QComboBox QAbstractItemView {
+                color: palette(text);
+                background-color: %(BG2)s;
+                selection-color: palette(text);
+                selection-background-color: %(BG4)s;
+            }
+            QInputDialog QPushButton {
+                color: %(T1)s;
+                background-color: %(BG4)s;
+                border: 1px solid %(BORD)s;
+                border-radius: 4px;
+                min-width: 64px;
+                padding: 4px 10px;
+            }
+            QInputDialog QPushButton:hover {
+                background-color: %(BG3)s;
+            }
+            """
+            % {
+                "T1": theme.TEXT_1,
+                "BG2": theme.BG_2,
+                "BG3": theme.BG_3,
+                "BG4": theme.BG_4,
+                "BORD": theme.BORDER_HEX,
+            }
+        )
+    except Exception:
+        pass
+    if dialog.exec_() != QInputDialog.Accepted:
+        return None
+    selected = dialog.textValue()
+    try:
+        return keys[items.index(selected)]
+    except ValueError:
+        return None
+
+
+def _derivative_snapshot_from_info(info: Mapping[str, Any], source_context: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    if str(info.get("view") or "") == "3d":
+        axes = info.get("coords") or {}
+        axis_meta = ((source_context or info.get("source_context") or {}) or {}).get("axis_meta") or {}
+
+        def _meta(role: str):
+            item = axis_meta.get(role) or {}
+            return str(item.get("label") or role), str(item.get("unit") or "")
+
+        x_label, x_unit = _meta("X")
+        y_label, y_unit = _meta("Y")
+        e_label, e_unit = _meta("E")
+        return {
+            "view": "3d",
+            "data": np.asarray(info["data"], dtype=np.float64).tolist(),
+            "x": np.asarray(axes["X"], dtype=np.float64).tolist(),
+            "y": np.asarray(axes["Y"], dtype=np.float64).tolist(),
+            "e": np.asarray(axes["E"], dtype=np.float64).tolist(),
+            "x_label": x_label,
+            "x_unit": x_unit,
+            "y_label": y_label,
+            "y_unit": y_unit,
+            "e_label": e_label,
+            "e_unit": e_unit,
+            "derivative_axis": str(info.get("derivative_axis") or "E"),
+        }
+    momentum_key = str((info.get("plot_axes") or {}).get("x_key") or "Y")
+    output_key = str((info.get("plot_axes") or {}).get("y_key") or "E")
+    axis_meta = (source_context or {}).get("axis_meta") or {}
+    x_meta = axis_meta.get(momentum_key) or {}
+    y_meta = axis_meta.get(output_key) or {}
+    return {
+        "data": np.asarray(info["data_xy"], dtype=np.float64).tolist(),
+        "x": np.asarray(info["x_values"], dtype=np.float64).tolist(),
+        "y": np.asarray(info["y_values"], dtype=np.float64).tolist(),
+        "plot_axes": {"x_key": momentum_key, "y_key": output_key},
+        "x_label": str(x_meta.get("label") or momentum_key),
+        "x_unit": str(x_meta.get("unit") or ""),
+        "y_label": str(y_meta.get("label") or output_key),
+        "y_unit": str(y_meta.get("unit") or ""),
+    }
+
+
 class SpectralRuntime:
     """插件级运行时：只经冻结契约方法访问工作区/数据/画布/外壳。"""
 
@@ -83,11 +197,28 @@ class SpectralRuntime:
         self._closed = False
         self.curve_clipboard: Optional[Dict[str, Any]] = None
         self.events: list = []
+        self._context_menu_payload: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------ 基础
+    def on_context_menu_requested(self, payload: Any = None) -> None:
+        """记录右键菜单上下文（由画布主题事件转发，用于按命中页创建动作）。"""
+        self._context_menu_payload = dict(payload) if isinstance(payload, Mapping) else None
+
+    def on_context_menu_closed(self, _payload: Any = None) -> None:
+        self._context_menu_payload = None
+
+    def context_menu_page_id(self) -> Optional[str]:
+        """右键菜单打开时命中页的 page_id；不在菜单上下文时返回 None。"""
+        payload = self._context_menu_payload
+        if not isinstance(payload, Mapping):
+            return None
+        page_id = payload.get("page_id")
+        return str(page_id) if page_id else None
+
     def deactivate(self) -> None:
         self._closed = True
         self.curve_clipboard = None
+        self._context_menu_payload = None
         self._ctx = None
         self._workspace = None
         self._data = None
@@ -104,6 +235,10 @@ class SpectralRuntime:
         except Exception:
             pass
 
+    def _ask_derivative_axis(self, parent: Any = None) -> Optional[str]:
+        """交互式 X/Y/E 方向选择（测试可替换实例方法，避免模态框阻塞）。"""
+        return ask_second_derivative_axis(parent)
+
     def _toast(self, level: str, message: str) -> None:
         shell = self._shell
         if shell is None:
@@ -112,6 +247,155 @@ class SpectralRuntime:
             shell.show_toast(level, message)
         except Exception:
             pass
+
+    def _source_scope_metadata_for(
+        self, source: Any, source_params: Any = None, snapshot: Any = None
+    ) -> Dict[str, Any]:
+        """冻结结果页的来源数据域元数据（1.x G5-027）：完整数据或裁剪 ROI。"""
+        params = source_params if isinstance(source_params, Mapping) else page_params(source)
+        existing = params.get("source_scope_metadata")
+        if isinstance(existing, Mapping) and existing:
+            return copy.deepcopy(dict(existing))
+        scope: Dict[str, Any] = {"data_scope_id": "full", "data_scope_label": "完整数据"}
+        page_id = str(getattr(source, "page_id", "") or "")
+        if self._data is None or not page_id:
+            return scope
+        try:
+            displayed = snapshot or self._data.capture_view_data(
+                page_id=page_id, scope="displayed_current"
+            )
+            meta = getattr(displayed, "metadata", None)
+            meta = dict(meta) if isinstance(meta, Mapping) else {}
+            crop = meta.get("crop_bounds")
+            if not isinstance(crop, (list, tuple, np.ndarray)) or len(crop) != 6:
+                return scope
+            crop_ints = [int(value) for value in crop]
+            scope = {
+                "data_scope_id": "roi_crop",
+                "data_scope_label": "裁剪区域",
+                "roi_index_bounds": crop_ints,
+            }
+            try:
+                raw = self._data.capture_view_data(page_id=page_id, scope="source_raw")
+                coords: Dict[str, np.ndarray] = {}
+                for axis in tuple(getattr(raw, "axes", ()) or ()):
+                    role = str(getattr(axis, "role", "") or "").strip().upper()
+                    if role in ("X", "Y", "E"):
+                        coords[role] = np.asarray(
+                            getattr(axis, "values", ()), dtype=np.float64
+                        ).reshape(-1)
+                physical = []
+                for index, role in enumerate(("X", "Y", "E")):
+                    values = coords.get(role)
+                    if values is None or values.size == 0:
+                        physical.extend([0.0, 0.0])
+                        continue
+                    low = max(0, min(int(values.size) - 1, min(crop_ints[2 * index], crop_ints[2 * index + 1])))
+                    high = max(0, min(int(values.size) - 1, max(crop_ints[2 * index], crop_ints[2 * index + 1])))
+                    physical.extend([float(values[low]), float(values[high])])
+                scope["roi_physical_bounds"] = np.asarray(physical, dtype=np.float32)
+            except Exception:
+                pass
+            return scope
+        except Exception:
+            return scope
+
+    def _freeze_recipe_provenance(self, snapshot: Dict[str, Any], page: Any) -> None:
+        """G5-018：经 core.persistence 冻结单页复现来源；失败时显式记录降级信息。"""
+        page_id = str(getattr(page, "page_id", "") or "")
+        ctx = self._ctx
+        persistence = None
+        if ctx is not None:
+            try:
+                persistence = ctx.get_service("core.persistence", required=False)
+            except Exception:
+                persistence = None
+        recipe = None
+        errors = []
+        if persistence is not None:
+            for name in (
+                "capture_view_recipe",
+                "freeze_view_recipe",
+                "capture_recipe_document",
+                "build_view_recipe",
+                "capture_page_recipe",
+                "freeze_page_recipe",
+                "page_recipe_document",
+                "create_view_recipe",
+            ):
+                getter = getattr(persistence, name, None)
+                if not callable(getter):
+                    continue
+                result = None
+                try:
+                    result = getter(page_id)
+                except TypeError:
+                    try:
+                        result = getter(page_id=page_id)
+                    except Exception as exc:
+                        errors.append(str(exc))
+                        continue
+                except Exception as exc:
+                    errors.append(str(exc))
+                    continue
+                if result is None:
+                    continue
+                doc = result
+                if isinstance(result, Mapping):
+                    if isinstance(result.get("document"), Mapping):
+                        doc = result["document"]
+                    elif "pages" not in result and isinstance(result.get("data"), Mapping):
+                        doc = result["data"]
+                if isinstance(doc, Mapping) and "pages" in doc and doc.get("schema_version"):
+                    recipe = dict(doc)
+                    break
+                code = getattr(result, "code", None)
+                ok = getattr(result, "ok", None)
+                message = getattr(result, "message", None)
+                if isinstance(result, Mapping):
+                    code = result.get("code", code)
+                    ok = result.get("ok", ok)
+                    message = result.get("message", message)
+                if ok is False or code:
+                    errors.append(str(message or code))
+                else:
+                    errors.append(str(result))
+        if recipe is not None:
+            try:
+                import hashlib
+                import json
+
+                from bandscope.core.view_recipe import plain
+
+                payload = json.dumps(
+                    plain(recipe),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+                snapshot["recipe_id"] = hashlib.sha256(payload).hexdigest()
+                return
+            except Exception as exc:
+                errors.append(f"复现摘要计算失败：{exc}")
+        elif persistence is None:
+            errors.append("持久化服务不可用。")
+        else:
+            errors.append("持久化服务未提供单页复现冻结接口。")
+        snapshot["provenance_error"] = "；".join(item for item in errors if item) or "无法冻结单页复现。"
+        path = ""
+        workspace = self._workspace
+        try:
+            if workspace is not None:
+                sid = str(getattr(page, "source_id", "") or "")
+                for src in tuple(workspace.list_sources() or ()):
+                    if str(getattr(src, "source_id", "") or "") == sid:
+                        path = str(getattr(src, "file_path", "") or "")
+                        break
+        except Exception:
+            path = ""
+        if path:
+            snapshot["source_path"] = path
 
     def _resolve_page(self, page_id: Any = None, page: Any = None) -> Any:
         if page is not None:
@@ -248,11 +532,18 @@ class SpectralRuntime:
         if listed_page and listed_page != page_id:
             return []
         entries = result.get("entries") or ()
-        return [
-            dict(entry)
-            for entry in entries
-            if isinstance(entry, Mapping) and entry.get("selection") is not None
-        ]
+        active_id = result.get("active_id")
+        listed = []
+        for entry in entries:
+            if not isinstance(entry, Mapping) or entry.get("selection") is None:
+                continue
+            item = dict(entry)
+            item["active"] = bool(
+                active_id is not None
+                and str(item.get("selection_id", "")) == str(active_id)
+            )
+            listed.append(item)
+        return listed
 
     @staticmethod
     def _coord_meta_from_snapshot(snapshot: Any) -> tuple:
@@ -458,6 +749,14 @@ class SpectralRuntime:
         }
         if "delay" in source_coords:
             coords["delay"] = np.asarray(source_coords["delay"], dtype=np.float64).reshape(-1).copy()
+        else:
+            # context_from_snapshot 的空间坐标只含 X/Y/E；4D 主页的扫描轴从快照 scan 补齐，
+            # build_time_metadata 才能产出 source_t_index / source_t_range。
+            snapshot_scan = getattr(snapshot, "scan", None)
+            if snapshot_scan is not None and getattr(snapshot_scan, "values", None) is not None:
+                coords["delay"] = np.asarray(
+                    snapshot_scan.values, dtype=np.float64
+                ).reshape(-1).copy()
         data, full_shape, data_bounds, valid_mask = spatial_source_from_context(
             context, coords, context.get("data")
         )
@@ -795,6 +1094,7 @@ class SpectralRuntime:
             "source_title": source_title,
             "source_params": source_params,
             "source_rotation_angle": source_rotation,
+            "source_scope_metadata": self._source_scope_metadata_for(source, source_params),
             "base_curve": base_curve,
             "curve_metadata": [{"curve_id": "main"}],
             "x_axis_key": "E",
@@ -825,11 +1125,60 @@ class SpectralRuntime:
         resolved_id = str(getattr(source, "page_id", "") or "")
         params = page_params(source)
         try:
-            display_context = self._display_context(source)
             raw_snapshot = self._data.capture_view_data(
                 page_id=resolved_id, scope="source_raw"
             )
+            raw_array = np.asarray(raw_snapshot.array)
+            if raw_array.ndim != 4:
+                raise ValueError("当前数据不包含扫描轴，无法计算切片内强度积分。")
+            frame_count = int(raw_array.shape[3])
+            if frame_count <= 1:
+                raise ValueError(
+                    f"切片内强度积分至少需要两个扫描帧，当前数据只有 {frame_count} 帧。"
+                )
+            display_context = self._display_context(source)
             selections = self._list_selections(source)
+            view = str(display_context.get("view") or "")
+            frozen_selections = []
+            if view == "2d":
+                plot_axes = dict(display_context.get("plot_axes") or {})
+                expected_axes = (
+                    str(plot_axes.get("x_key") or ""),
+                    str(plot_axes.get("y_key") or ""),
+                )
+                for entry in selections:
+                    if not entry.get("active"):
+                        continue
+                    selection = entry.get("selection")
+                    if not isinstance(selection, Mapping):
+                        continue
+                    if str(selection.get("view") or "") != "2d":
+                        continue
+                    if tuple(selection.get("axes") or ()) != expected_axes:
+                        continue
+                    frozen_selections.append(
+                        {
+                            "selection_id": str(entry.get("selection_id", "")),
+                            "selection": copy.deepcopy(dict(selection)),
+                            "active": True,
+                        }
+                    )
+                if not frozen_selections:
+                    raise ValueError(
+                        "请在当前二维切片页建立并激活有效框选范围（选区轴需与当前绘图轴一致）。"
+                    )
+            else:
+                for entry in selections:
+                    selection = entry.get("selection")
+                    if not isinstance(selection, Mapping):
+                        continue
+                    frozen_selections.append(
+                        {
+                            "selection_id": str(entry.get("selection_id", "")),
+                            "selection": copy.deepcopy(dict(selection)),
+                            "active": bool(entry.get("active", True)),
+                        }
+                    )
             scan, intensity, xlabel, _ylabel = contexts.compute_slice_dos_curve(
                 raw_snapshot, display_context, params, selections=selections
             )
@@ -843,11 +1192,53 @@ class SpectralRuntime:
             "y": np.asarray(intensity, dtype=np.float64).tolist(),
             "xlabel": xlabel,
         }
+        display_template = {
+            "view": view,
+            "plot_axes": copy.deepcopy(dict(display_context.get("plot_axes") or {})),
+            "slice_info": copy.deepcopy(dict(display_context.get("slice_info") or {})),
+        }
+        if display_context.get("_remaining_roles"):
+            display_template["_remaining_roles"] = list(
+                display_context.get("_remaining_roles") or ()
+            )
+        normal_range = {
+            "axis_index": params.get("axis_index"),
+            "low": params.get("low"),
+            "up": params.get("up"),
+            "mid": params.get("mid"),
+        }
+        slice_source = {
+            "source_page_id": resolved_id,
+            "source_page_kind": str(getattr(source, "page_kind", "") or ""),
+            "source_title": source_title,
+            "source_params": copy.deepcopy(dict(params)),
+            "display_template": display_template,
+            "normal_range": normal_range,
+            "crop_regions": copy.deepcopy(list(params.get("crop_regions") or [])),
+            "selections": frozen_selections,
+            "scan": {
+                "values": np.asarray(scan, dtype=np.float64).tolist(),
+                "label": xlabel,
+                "frame_count": frame_count,
+                "x_axis_key": "delay",
+            },
+            "rotation_deg": float(
+                display_context.get(
+                    "rotation_angle", params.get("rotation_deg", 0.0)
+                )
+                or 0.0
+            ),
+            "e_flipped": bool(
+                display_context.get("e_flip", params.get("e_flipped", False))
+            ),
+        }
         params_out = {
             "source_page_id": resolved_id,
             "source_page_kind": str(getattr(source, "page_kind", "") or ""),
             "source_title": source_title,
+            "source_scope_metadata": self._source_scope_metadata_for(source, params),
             "measured_scan": measured,
+            "slice_source": slice_source,
             "xlabel": xlabel,
             "x_axis_key": "delay",
             "curve_metadata": [{"curve_id": "main"}],
@@ -872,7 +1263,7 @@ class SpectralRuntime:
         self,
         page_id: Any = None,
         *,
-        derivative_axis: Any = "E",
+        derivative_axis: Any = None,
         threshold: float = 0.0,
         open_view: bool = True,
         activate: bool = True,
@@ -890,37 +1281,43 @@ class SpectralRuntime:
             source_rotation = float(
                 context.get("rotation_angle", params.get("rotation_deg", 0.0)) or 0.0
             )
-            if context.get("view") != "2d":
-                raise ValueError("二阶导结果页当前仅支持二维（动量-能量）图来源。")
-            info = contexts.compute_second_derivative_map(
-                context, threshold=float(threshold)
-            )
-            momentum_key = str((info.get("plot_axes") or {}).get("x_key") or "Y")
-            output_key = str((info.get("plot_axes") or {}).get("y_key") or "E")
-            axis_meta = context.get("axis_meta") or {}
-            x_meta = axis_meta.get(momentum_key) or {}
-            y_meta = axis_meta.get(output_key) or {}
-            derivative_snapshot = {
-                "data": np.asarray(info["data_xy"], dtype=np.float64).tolist(),
-                "x": np.asarray(info["x_values"], dtype=np.float64).tolist(),
-                "y": np.asarray(info["y_values"], dtype=np.float64).tolist(),
-                "x_label": str(x_meta.get("label") or momentum_key),
-                "x_unit": str(x_meta.get("unit") or ""),
-                "y_label": str(y_meta.get("label") or output_key),
-                "y_unit": str(y_meta.get("unit") or ""),
-            }
+            view = str(context.get("view") or "")
+            if view == "3d":
+                if derivative_axis is None:
+                    chosen = self._ask_derivative_axis()
+                    if chosen is None:
+                        return _fail(ErrorCode.CANCELLED, "已取消二阶导方向选择。")
+                    axis = contexts.normalize_derivative_axis(chosen, "E")
+                else:
+                    axis = contexts.normalize_derivative_axis(derivative_axis, "E")
+                info = contexts.compute_second_derivative_map(
+                    context,
+                    threshold=float(threshold),
+                    derivative_axis=axis,
+                )
+            else:
+                axis = "E"
+                info = contexts.compute_second_derivative_map(
+                    context, threshold=float(threshold)
+                )
+            derivative_snapshot = _derivative_snapshot_from_info(info, context)
         except Exception as exc:
             self._toast("warning", f"无法生成二阶导：{exc}")
             return _fail(ErrorCode.INVALID_PARAMS, f"无法生成二阶导：{exc}")
         source_title = str(getattr(source, "title", "") or "")
-        title = f"二阶导 - {source_title}" if source_title else "二阶导"
+        if view == "3d":
+            title = f"二阶导 [3D-{axis}方向]"
+        else:
+            title = f"二阶导 - {source_title}" if source_title else "二阶导"
         params_out = {
             "source_page_id": resolved_id,
             "source_page_kind": str(getattr(source, "page_kind", "") or ""),
             "source_title": source_title,
             "source_params": copy.deepcopy(params),
             "source_rotation_angle": source_rotation,
-            "derivative_axis": "E",
+            "source_scope_metadata": self._source_scope_metadata_for(source, params),
+            "source_view": view if view in ("2d", "3d") else "2d",
+            "derivative_axis": axis,
             "second_derivative_params": {"threshold": float(threshold)},
             "threshold": float(threshold),
             "derivative_snapshot": derivative_snapshot,
@@ -969,24 +1366,16 @@ class SpectralRuntime:
         source_params = source_params if isinstance(source_params, Mapping) else page_params(source_page)
         try:
             threshold_value = float(threshold)
+            derivative_axis = contexts.normalize_derivative_axis(
+                params.get("derivative_axis"), "E"
+            )
             source_context = self._display_context(source_page)
             info = contexts.compute_second_derivative_map(
-                source_context, threshold=threshold_value
+                source_context,
+                threshold=threshold_value,
+                derivative_axis=derivative_axis,
             )
-            momentum_key = str((info.get("plot_axes") or {}).get("x_key") or "Y")
-            output_key = str((info.get("plot_axes") or {}).get("y_key") or "E")
-            axis_meta = source_context.get("axis_meta") or {}
-            x_meta = axis_meta.get(momentum_key) or {}
-            y_meta = axis_meta.get(output_key) or {}
-            derivative_snapshot = {
-                "data": np.asarray(info["data_xy"], dtype=np.float64).tolist(),
-                "x": np.asarray(info["x_values"], dtype=np.float64).tolist(),
-                "y": np.asarray(info["y_values"], dtype=np.float64).tolist(),
-                "x_label": str(x_meta.get("label") or momentum_key),
-                "x_unit": str(x_meta.get("unit") or ""),
-                "y_label": str(y_meta.get("label") or output_key),
-                "y_unit": str(y_meta.get("unit") or ""),
-            }
+            derivative_snapshot = _derivative_snapshot_from_info(info, source_context)
             updates = {
                 "threshold": threshold_value,
                 "second_derivative_params": {"threshold": threshold_value},
@@ -1064,6 +1453,58 @@ class SpectralRuntime:
             return comparison_kind, base_curve, overlays
         raise ValueError("当前页不是可比较的 1D 曲线结果页。")
 
+    def can_copy_curve(self, page_id: Any = None) -> bool:
+        """1.x 复制可用性：当前页存在可提取的单条 1D 曲线。"""
+        page = self._resolve_page(page_id)
+        if page is None:
+            return False
+        try:
+            kind = canonical_kind(getattr(page, "page_kind", ""))
+            if kind not in COMPARABLE_PAGE_KINDS:
+                return False
+            context = self._single_curve_context(page)
+        except Exception:
+            return False
+        if not isinstance(context, Mapping):
+            return False
+        x_data = context.get("x_data")
+        y_data = context.get("y_data")
+        has_x = x_data is not None and np.asarray(x_data).size > 0
+        has_y = y_data is not None and np.asarray(y_data).size > 0
+        return bool(has_x or has_y)
+
+    def can_paste_curve(self, page_id: Any = None) -> bool:
+        """1.x 粘贴可用性：剪贴板有效、当前页可比较、类型一致且横轴匹配。"""
+        clipboard = normalize_curve_snapshot(self.curve_clipboard)
+        if clipboard is None:
+            return False
+        page = self._resolve_page(page_id)
+        if page is None:
+            return False
+        try:
+            target_kind, base_curve, _overlays = self._curve_group(page)
+        except ValueError:
+            return False
+        if canonical_kind(clipboard.get("curve_kind")) != target_kind:
+            return False
+        params = page_params(page)
+        policy = str(params.get("x_match_policy") or "shared")
+        if policy != "per_curve" and not curve_x_matches(base_curve, clipboard):
+            return False
+        return True
+
+    def can_log_curve(self, page_id: Any = None) -> bool:
+        """1.x 取对数可用性：当前页为可处理的 1D 曲线页（单曲线或比较页）。"""
+        page = self._resolve_page(page_id)
+        if page is None:
+            return False
+        kind = canonical_kind(getattr(page, "page_kind", ""))
+        return kind in COMPARABLE_PAGE_KINDS or kind in (
+            PAGE_KIND_CURVE_COMPARISON,
+            PAGE_KIND_GENERIC_CURVE,
+            PAGE_KIND_GENERIC_CURVES,
+        )
+
     def copy_curve(self, page_id: Any = None) -> Dict[str, Any]:
         page = self._resolve_page(page_id)
         if page is None:
@@ -1089,6 +1530,7 @@ class SpectralRuntime:
             if snapshot is None:
                 raise ValueError("当前页没有可复制的单条 1D 曲线。")
             snapshot["curve_kind"] = kind
+            self._freeze_recipe_provenance(snapshot, page)
             self.curve_clipboard = copy.deepcopy(snapshot)
             return {
                 "ok": True,
@@ -1172,19 +1614,30 @@ class SpectralRuntime:
                     context.get("comparison_kind") or params.get("comparison_kind")
                 )
                 curves_raw = list(context.get("curves") or ())
+            elif kind == PAGE_KIND_GENERIC_CURVE:
+                context = contexts.build_generic_curve_context(page, self._data)
+                source_kind = kind
+                curves_raw = [context]
+            elif kind == PAGE_KIND_GENERIC_CURVES:
+                context = contexts.build_generic_curves_context(page)
+                source_kind = canonical_kind(
+                    params.get("comparison_kind")
+                    or context.get("comparison_kind")
+                    or kind
+                )
+                curves_raw = list(context.get("curves") or ())
             else:
                 raise ValueError("当前页没有可用的 1D 曲线。")
             if not curves_raw:
                 raise ValueError("当前页没有可用的 1D 曲线。")
             log_curves = []
-            any_finite = False
             for curve in curves_raw:
                 normalized = normalize_curve_snapshot(curve)
                 if normalized is None:
                     continue
                 log_y = log10_curve_y(normalized["y_data"])
-                if np.any(np.isfinite(log_y)):
-                    any_finite = True
+                if not bool(np.any(np.isfinite(log_y))):
+                    raise ValueError("曲线没有正值数据，无法取对数。")
                 logged = copy.deepcopy(normalized)
                 logged["y_data"] = log_y.astype(float).tolist()
                 logged["curve_kind"] = source_kind
@@ -1194,8 +1647,8 @@ class SpectralRuntime:
                     elif source_kind == PAGE_KIND_SLICE_DOS:
                         logged["x_axis_key"] = "delay"
                 log_curves.append(logged)
-            if not log_curves or not any_finite:
-                raise ValueError("曲线没有正值数据，无法取对数。")
+            if not log_curves:
+                raise ValueError("当前页没有可用的 1D 曲线。")
             base_curve = log_curves[0]
             base_title = (
                 base_curve.get("source_title")
@@ -1221,6 +1674,8 @@ class SpectralRuntime:
             for key in EDC_SOURCE_PASSTHROUGH_KEYS:
                 if key in params:
                     new_params[key] = copy.deepcopy(params[key])
+            if isinstance(params.get("plugin_analysis"), Mapping):
+                new_params["plugin_analysis"] = copy.deepcopy(dict(params["plugin_analysis"]))
             receipt = self._create_page(
                 PAGE_KIND_LOG_CURVE,
                 source_id=str(getattr(page, "source_id", "") or "") or None,

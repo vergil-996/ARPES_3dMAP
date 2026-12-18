@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
     from bandscope.contracts.agent import AgentToolContribution, SelfTestReport
@@ -44,6 +44,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查
         PersistenceReceipt,
         RecipeSchema8,
     )
+    from bandscope.contracts.plugin import Disposable
 
 # --------------------------------------------------------------------------- 服务 ID
 
@@ -119,6 +120,7 @@ EVENT_WORKSPACE_FOCUS_CHANGED = "workspace.focus_changed"
 EVENT_CANVAS_VOLUME_LOADED = "canvas.volume_loaded"
 EVENT_CANVAS_VOLUME_TRANSITION = "canvas.volume_transition"
 EVENT_CANVAS_VOLUME_MIGRATION = "canvas.volume_migration"
+EVENT_CANVAS_TOOL_CHANGED = "canvas.tool_changed"
 
 #: 数据服务登记或卸载数据源。载荷为 SourceRecord 的字段字典（source_id、display_name、
 #: file_path、shape、dims、is_active、data_generation）；卸载时只带 source_id。
@@ -320,6 +322,18 @@ class IWorkspaceService(Protocol):
     def active_view(self) -> Optional[ViewRecord]:
         ...
 
+    def resolve_return_3d_page(self, page_id: str) -> Optional[str]:
+        """解析该页面可返回的 3D 来源页 ID（切片页「返回 3D」用）；无有效来源时返回 None。
+
+        仅返回有效的三维来源页（未切片的三维主页或三维渲染面页面）；
+        显式 ``3d_source_page_id`` / ``source_3d`` 优先于直接 ``source_page_id``。
+        """
+
+    def reorder_page(
+        self, dragged_page_id: str, reference_page_id: str, *, before: bool = True
+    ) -> WorkspaceReceipt:
+        """同父页面之间拖拽排序（仅供当前 ``core.shell`` 提供者经服务代理调用）。"""
+
     def active_page(self) -> Optional[PageRecord]:
         ...
 
@@ -348,6 +362,12 @@ class IWorkspaceService(Protocol):
 class IDataService(Protocol):
     """``core.data``：只读数据抓取与派生体登记。"""
 
+    def list_sources(self) -> Sequence[SourceRecord]:
+        """返回数据服务当前登记的只读数据源记录（仅供工作区提供者经服务代理调用）。"""
+
+    def unload_source(self, source_id: str) -> "SourceReceipt":
+        """卸载数据源并回收其会话状态（仅供工作区提供者经服务代理调用）。"""
+
     def capture_view_data(
         self,
         view_id: Optional[str] = None,
@@ -368,6 +388,16 @@ class IDataService(Protocol):
 
     def list_axes(self, source_id: str) -> Sequence["AxisSpec"]:
         ...
+
+    def drawing_ratio(self, source_id: Optional[str] = None) -> Any:
+        """该数据源当前的绘制比例（``bandscope.core.drawing_ratio.DrawingRatio``）。
+
+        显示控件与画布需要按绘制比例判断旋转是否允许、以及 3D 显示通道的 spacing；
+        该方法在第 4 阶段加入契约（此前跨插件调用会被内核服务代理拒绝）。
+        """
+
+    def default_drawing_ratio(self, source_id: Optional[str] = None) -> Any:
+        """按坐标与单位解析出的默认绘制比例（未设置时与 ``drawing_ratio`` 一致）。"""
 
     # 分块读取由快照自身提供：`DataSnapshot.blocks(axis, size=..., overlap=..., cancel=...)`，
     # 沿扫描轴 ``T`` 永不切分。
@@ -476,6 +506,33 @@ class ICanvasService(Protocol):
     def set_view_focused(self, view_id: str, focused: bool) -> None:
         ...
 
+    def request_refresh(
+        self,
+        view_id: str,
+        *,
+        cause: str,
+        quality: str = "exact",
+        page_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        display_only: bool = False,
+    ) -> None:
+        """请求刷新该视图（1.x 业务功能恢复任务第 2 阶段刷新契约）。
+
+        ``quality="preview"`` 合并同一视图的连续请求（只保留最新）并走低开销路径；
+        ``quality="exact"`` 作废该视图待处理的预览并按最终参数精确刷新一次；
+        ``display_only=True`` 时不得重新取数、不得重算数据；
+        过期结果（视图已关闭、页面或数据源已切换、已有更新代数）一律丢弃。
+        """
+
+    def reset_view_camera(self, view_id: str) -> None:
+        """把该视图相机重置为默认等轴视角并重新取景（1.x「重置视角」）。"""
+
+    def toggle_slice_locator(self, view_id: str) -> bool:
+        """切换该视图切片定位器的收起/展开状态，返回切换后的展开状态。"""
+
+    def slice_locator_toggle_hit(self, view_id: str, vx: float, vy: float) -> bool:
+        """命中测试定位器的收起/展开按钮；命中并已处理时返回 True。"""
+
     def attached_views(self) -> Sequence[str]:
         ...
 
@@ -492,6 +549,24 @@ class ICanvasService(Protocol):
         用于页面参数之外的显示状态变化（例如源级旋转、区间或相机）；
         页面参数本身的变化走 ``workspace.page_updated``，无需单独调用。
         """
+
+    def subscribe_refresh_status(
+        self,
+        view_id: str,
+        on_status: Callable[[str, str], None],
+        on_failed: Optional[Callable[[Any, str], None]] = None,
+    ) -> Optional["Disposable"]:
+        """订阅指定视图刷新协调器的状态阶段与失败信号，返回取消订阅句柄。
+
+        仅当前 ``core.shell`` 提供者可经服务代理调用；视图未挂载时返回 None。
+        回调签名：``on_status(phase, backend)``、``on_failed(request, message)``。
+        """
+
+    def set_volume_event_point_limit(self, plugin_id: str, count: Optional[int]) -> None:
+        """登记某插件请求的体数据事件抽样目标点数（仅可为调用方自身登记）。"""
+
+    def clear_volume_event_point_limit(self, plugin_id: str) -> None:
+        """清除某插件的体数据事件抽样点数请求（仅可清除调用方自身登记）。"""
 
     def health_check(self) -> bool:
         """启动健康自检。"""
@@ -514,6 +589,20 @@ class IPersistenceService(Protocol):
 
     def restore_page_state(self, envelope: "PageStateEnvelope") -> WorkspaceReceipt:
         ...
+
+    def build_view_recipe(
+        self, page_id: Optional[str] = None, *, publication: Optional[Mapping[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """为导出快照构建**同一时刻**的单图复现文档。
+
+        只包含目标页及其祖先链、当前相机 / 显示 / 区间 / 标题 / 处理链 / 结果与环境去噪，
+        并可附带出版草稿；不写入原始数据的本机路径。导出插件据此实现「图片与复现文件成对写出」。
+        """
+
+    def capture_view_recipe(
+        self, page_id: Optional[str] = None, *, publication: Optional[Mapping[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """``build_view_recipe`` 的别名（历史命名兼容）。"""
 
     def health_check(self) -> bool:
         """启动健康自检。"""

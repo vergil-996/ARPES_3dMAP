@@ -2,7 +2,7 @@
 """发布侧的签名材料处理（阶段 D）。
 
 私钥只存在于发布环境的 Secret 或维护者本地文件，**不进仓库、不进安装包**。
-公钥随宿主发布，写在 ``bandscope/extensions/trust.py`` 的 ``TRUSTED_PLUGIN_KEYS``
+公钥随宿主发布，写在 ``bandscope/kernel/trust.py`` 与 ``bandscope/builtin/updates/trust.py`` 的 ``TRUSTED_PLUGIN_KEYS``
 里；发布前必须确认“用来签名的私钥”与“仓库内置的公钥”是同一对，否则用户装到
 的包在客户端一定会被拒，而那时已经发出去了。
 
@@ -95,7 +95,7 @@ def check_trusted(
         raise SigningKeyError(
             "宿主还没有内置任何官方公钥，无法发布签名的官方插件。\n"
             "请先生成密钥（scripts/release/generate_plugin_key.py），把公钥填进\n"
-            "bandscope/extensions/trust.py 的 TRUSTED_PLUGIN_KEYS，再配置发布 Secret。"
+            "bandscope/kernel/trust.py 与 bandscope/builtin/updates/trust.py 的 TRUSTED_PLUGIN_KEYS，再配置发布 Secret。"
         )
     expected = keys.get(key_id)
     if not expected:

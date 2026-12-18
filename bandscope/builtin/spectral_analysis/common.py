@@ -74,6 +74,171 @@ COMPARABLE_PAGE_KINDS: Tuple[str, ...] = (
     PAGE_KIND_ENERGY_DOS,
 )
 
+#: 拥有 1D/1d_comparison 视图上下文的曲线页型（用于右键曲线操作显隐）。
+CURVE_PAGE_KINDS: Tuple[str, ...] = (
+    PAGE_KIND_EDC,
+    PAGE_KIND_SLICE_DOS,
+    PAGE_KIND_ENERGY_DOS,
+    PAGE_KIND_GENERIC_CURVE,
+    PAGE_KIND_CURVE_COMPARISON,
+    PAGE_KIND_LOG_CURVE,
+    PAGE_KIND_GENERIC_CURVES,
+)
+
+#: 主页与轴积分页型（同时接受旧版无前缀写法，便于纯谓词测试与兼容参数）。
+_HOME_PAGE_KINDS: Tuple[str, ...] = ("builtin:home", "home")
+_AXIS_INTEGRAL_KINDS: Tuple[str, ...] = (
+    "builtin:axis_integral",
+    "axis_integral",
+    "builtin:axis_integral_crop",
+    "axis_integral_crop",
+)
+
+
+def _parse_axis_index(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().upper()
+        if text in ("X", "Y", "E"):
+            return ("X", "Y", "E").index(text)
+        try:
+            value = int(text)
+        except ValueError:
+            return None
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return None
+    return index if index in (0, 1, 2) else None
+
+
+def axis_index_of(params: Any) -> Optional[int]:
+    """读取轴积分页的 axis_index（非法/缺失返回 None）。"""
+    if not isinstance(params, Mapping):
+        return None
+    return _parse_axis_index(params.get("axis_index"))
+
+
+def home_slice_axis(params: Any) -> Optional[int]:
+    """主页切片态的单层轴（X=0/Y=1/E=2）；未切片返回 None，非法返回 -1。"""
+    if not isinstance(params, Mapping):
+        return None
+    for key in ("slice_info", "home_slice_info"):
+        info = params.get(key)
+        if isinstance(info, Mapping) and info:
+            if "axis" in info:
+                axis = _parse_axis_index(info.get("axis"))
+                return axis if axis is not None else -1
+    if params.get("slice_axis") is not None:
+        axis = _parse_axis_index(params.get("slice_axis"))
+        return axis if axis is not None else -1
+    regions = params.get("crop_regions")
+    if isinstance(regions, (list, tuple)) and regions:
+        for region in regions:
+            if not isinstance(region, Mapping):
+                return -1
+            view = region.get("view")
+            if view == "3d":
+                bounds = region.get("bounds") or ()
+                if len(bounds) != 6:
+                    return -1
+                try:
+                    collapsed = [
+                        index
+                        for index in range(3)
+                        if float(bounds[2 * index]) == float(bounds[2 * index + 1])
+                    ]
+                except (TypeError, ValueError):
+                    return -1
+                if len(collapsed) == 1:
+                    return collapsed[0]
+                continue
+            if view == "2d":
+                axes = set(region.get("axes") or ())
+                remaining = [
+                    index for index, key in enumerate(("X", "Y", "E")) if key not in axes
+                ]
+                return remaining[0] if len(remaining) == 1 else -1
+            return -1
+    return None
+
+
+def can_create_edc_page(page_kind: Any, params: Any = None) -> bool:
+    """1.x：主页或任一带合法 axis_index 的轴积分页。"""
+    kind = str(page_kind or "")
+    if kind in _HOME_PAGE_KINDS:
+        return True
+    if kind in _AXIS_INTEGRAL_KINDS:
+        return axis_index_of(params) in (0, 1, 2)
+    return False
+
+
+def can_create_slice_dos_page(
+    page_kind: Any, params: Any = None, scan_frames: Any = 0
+) -> bool:
+    """1.x：至少两个扫描帧，且主页或带合法 axis_index 的轴积分页。"""
+    try:
+        if int(scan_frames or 0) < 2:
+            return False
+    except (TypeError, ValueError):
+        return False
+    kind = str(page_kind or "")
+    if kind in _HOME_PAGE_KINDS:
+        return True
+    if kind in _AXIS_INTEGRAL_KINDS:
+        return axis_index_of(params) is not None
+    return False
+
+
+def can_create_energy_dos_page(page_kind: Any, params: Any = None) -> bool:
+    """1.x：主页，或沿 X/Y 积分（axis_index∈(0,1)）的轴积分页。"""
+    kind = str(page_kind or "")
+    if kind in _HOME_PAGE_KINDS:
+        return True
+    if kind in _AXIS_INTEGRAL_KINDS:
+        return axis_index_of(params) in (0, 1)
+    return False
+
+
+def can_create_second_derivative_page(page_kind: Any, params: Any = None) -> bool:
+    """1.x：沿 X/Y 积分的轴积分页；或未切片/沿 X/Y 切片的主页。"""
+    kind = str(page_kind or "")
+    if kind in _AXIS_INTEGRAL_KINDS:
+        return axis_index_of(params) in (0, 1)
+    if kind in _HOME_PAGE_KINDS:
+        return home_slice_axis(params) in (None, 0, 1)
+    return False
+
+
+def curve_ops_view_available(view_kind: Any, page_kind: Any = "") -> bool:
+    """1.x：曲线操作只在 1d / 1d_comparison 视图出现。"""
+    kind = str(view_kind or "")
+    if kind in ("1d", "1d_comparison"):
+        return True
+    if kind == "custom":
+        return canonical_kind(page_kind) in CURVE_PAGE_KINDS
+    return False
+
+
+def copy_curve_page_available(view_kind: Any, page_kind: Any) -> bool:
+    if not curve_ops_view_available(view_kind, page_kind):
+        return False
+    return canonical_kind(page_kind) in COMPARABLE_PAGE_KINDS
+
+
+def paste_curve_page_available(view_kind: Any, page_kind: Any) -> bool:
+    if not curve_ops_view_available(view_kind, page_kind):
+        return False
+    kind = canonical_kind(page_kind)
+    return kind in COMPARABLE_PAGE_KINDS or kind == PAGE_KIND_CURVE_COMPARISON
+
+
+def log_curve_page_available(view_kind: Any, page_kind: Any) -> bool:
+    if not curve_ops_view_available(view_kind, page_kind):
+        return False
+    return canonical_kind(page_kind) in CURVE_PAGE_KINDS
+
 SPATIAL_KEYS: Tuple[str, ...] = ("X", "Y", "E")
 AXIS_INDEX_BY_KEY = {"X": 0, "Y": 1, "E": 2}
 DEFAULT_LABELS = {"X": "Kx", "Y": "Ky", "E": "E", "delay": "Delay"}
@@ -83,7 +248,7 @@ MAX_POINTS = 200_000
 MAX_CELLS = 4_000_000
 
 SUPPORTED_FORMATS_1D: Tuple[str, ...] = ("npz", "mat", "csv", "txt", "png", "pdf", "svg")
-SUPPORTED_FORMATS_2D: Tuple[str, ...] = ("npz", "mat", "csv", "png", "pdf", "svg")
+SUPPORTED_FORMATS_2D: Tuple[str, ...] = ("npz", "mat", "csv", "txt", "png", "pdf", "svg")
 
 
 def canonical_kind(kind: Any) -> str:
@@ -588,6 +753,7 @@ def build_map_snapshot(
 __all__ = [
     "AXIS_INDEX_BY_KEY",
     "COMPARABLE_PAGE_KINDS",
+    "CURVE_PAGE_KINDS",
     "DEFAULT_LABELS",
     "KIND_AXIS_KEYS",
     "LEGACY_KIND_TO_NEW",
@@ -611,12 +777,22 @@ __all__ = [
     "axis_label_text",
     "axis_role",
     "build_curve_snapshot",
+    "axis_index_of",
     "build_map_snapshot",
+    "can_create_edc_page",
+    "can_create_energy_dos_page",
+    "can_create_second_derivative_page",
+    "can_create_slice_dos_page",
     "canonical_kind",
     "compute_axis_second_derivative",
+    "copy_curve_page_available",
+    "curve_ops_view_available",
     "curve_x_matches",
     "curves_context",
     "export_key",
+    "home_slice_axis",
+    "log_curve_page_available",
+    "paste_curve_page_available",
     "log10_curve_y",
     "make_axis_spec",
     "map_context",

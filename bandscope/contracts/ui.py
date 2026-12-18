@@ -28,6 +28,7 @@ SLOT_IDS: Tuple[str, ...] = (
     "statusbar.left",
     "statusbar.right",
     "settings.categories",
+    "canvas.selection_toolbar",
 )
 
 #: 每个槽位必须暴露的标准锚点 ID。
@@ -58,6 +59,16 @@ ANCHOR_IDS: Mapping[str, Tuple[str, ...]] = {
         "anchor:tool.edc",
         "anchor:tool.slice_dos",
         "anchor:tool.export",
+        "anchor:tool.preset_3d",
+        "anchor:tool.reset",
+        "anchor:tool.axes",
+        "anchor:tool.flip",
+        "anchor:tool.focus",
+    ),
+    "canvas.selection_toolbar": (
+        "anchor:sel.edc",
+        "anchor:sel.slice_dos",
+        "anchor:sel.new_region",
     ),
     "canvas.bottom_bar": (
         "anchor:bottom.axis_interval",
@@ -93,6 +104,12 @@ ANCHOR_IDS: Mapping[str, Tuple[str, ...]] = {
 #: 去噪卡片锚点：外部探针插件向它挂载按钮的位置。
 DENOISE_CARD_ANCHOR = "anchor:card.denoise"
 
+#: 菜单锚点到子菜单标题的映射：宿主按锚点把动作收进同一个真实子菜单。
+#: 没有可贡献动作时，宿主不创建该子菜单（1.x「无可用动作时整块隐藏」的等价语义）。
+SUBMENU_TITLES: Mapping[str, str] = {
+    "anchor:ctx.analysis_submenu": "处理分析",
+}
+
 #: 相对锚点的位置。
 ANCHOR_POSITIONS: Tuple[str, ...] = ("before", "after", "inside_header", "inside_footer")
 
@@ -119,6 +136,16 @@ class WorkspaceContext:
     source_id: Optional[str] = None
     page_id: Optional[str] = None
     view_id: Optional[str] = None
+    #: 当前打开的视图数量（「专注画布」等工具要求至少两个视图）。
+    view_count: int = 0
+    #: 当前页面的参数快照（只读），供按页面参数的可见性判定使用。
+    page_params: Mapping[str, Any] = field(default_factory=dict)
+    #: 当前画布上处于激活状态的工具 ID。
+    active_tool_ids: Tuple[str, ...] = ()
+    #: 当前数据源扫描轴的帧数（静态数据为 0 或 1）。
+    scan_frames: int = 0
+    #: 可返回的 3D 来源页（切片页「返回 3D」用），无有效来源时为 None。
+    return_3d_page_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +155,12 @@ class VisibilityPredicate:
     view_kinds: Optional[Tuple[str, ...]] = None
     has_source: Optional[bool] = None
     page_kinds: Optional[Tuple[str, ...]] = None
+    #: 要求当前至少打开这么多个视图。
+    min_view_count: Optional[int] = None
+    #: 要求这些工具中至少有一个处于激活状态。
+    tool_ids: Optional[Tuple[str, ...]] = None
+    #: 要求扫描轴至少有这么多帧（切片内强度积分要求 >= 2）。
+    min_scan_frames: Optional[int] = None
     predicate: Optional[Callable[[WorkspaceContext], bool]] = None
 
     def matches(self, context: WorkspaceContext) -> bool:
@@ -136,6 +169,14 @@ class VisibilityPredicate:
         if self.has_source is not None and bool(context.has_source) is not self.has_source:
             return False
         if self.page_kinds is not None and context.page_kind not in self.page_kinds:
+            return False
+        if self.min_view_count is not None and int(context.view_count) < int(self.min_view_count):
+            return False
+        if self.tool_ids is not None:
+            active = set(context.active_tool_ids or ())
+            if not any(tool_id in active for tool_id in self.tool_ids):
+                return False
+        if self.min_scan_frames is not None and int(context.scan_frames) < int(self.min_scan_frames):
             return False
         if self.predicate is not None and not self.predicate(context):
             return False
@@ -162,6 +203,8 @@ class SlotContribution:
     anchor: Optional[AnchorSpec] = None
     order: float = 100.0
     when: Optional[VisibilityPredicate] = None
+    #: 与 ``when`` 同构的启用条件：不可见时隐藏，可见但不满足时保留并禁用。
+    enabled_when: Optional[VisibilityPredicate] = None
     widget_factory: Optional[WidgetFactory] = None
     action_factory: Optional[ActionFactory] = None
 
@@ -233,6 +276,12 @@ class IShellService(Protocol):
 
     def list_anchors(self, slot_id: Optional[str] = None) -> Sequence[str]:
         ...
+
+    def refresh_slots(self) -> None:
+        """刷新全部宿主槽位与窗口内容（仅当前 core.workspace 提供者可经服务代理调用）。"""
+
+    def build_context_menu(self, slot_id: str, parent: Any = None) -> Any:
+        """按槽位贡献构建右键菜单并返回宿主菜单对象（仅当前 core.workspace 提供者可经服务代理调用）。"""
 
     def register_command(
         self,

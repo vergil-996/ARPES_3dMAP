@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QLabel, QToolButton, QVBoxLayout, QWidget
+from PyQt5.QtCore import QPoint, QSignalBlocker, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 import bandscope.ui.theme as theme
 from bandscope.builtin.display_controls.state import (
@@ -17,10 +18,12 @@ from bandscope.builtin.display_controls.axis_interval_controller import AxisInte
 from bandscope.builtin.display_controls.camera_view_controls import CameraViewPanel
 from bandscope.builtin.display_controls.colormap_selector import OutputColormapSelector
 from bandscope.builtin.display_controls.levels_controls import ColormapRangeEditor, LevelsEditor
-from bandscope.builtin.display_controls.rotation_dial import RotationDial
+from bandscope.builtin.display_controls.rotation_dial import RotationDial, RotationDialPanel
 from bandscope.builtin.display_controls.timeline_bar import TimelineBar
+from bandscope.contracts.services import CORE_CANVAS, CORE_WORKSPACE
 from bandscope.core.camera_pose import CameraPose
 from bandscope.rendering.color_mapping import DEFAULT_COLORMAP
+from bandscope.ui.control_page_base import CardGroup
 from bandscope.ui.opacity_curve_editor import OpacityCurveEditor
 from bandscope.ui.ui_controls import ActionButton, RotationSpinBox
 
@@ -44,6 +47,88 @@ def _bind_listener(service: Any, callback: Callable[[str, Dict[str, Any]], None]
             pass
 
     return cleanup
+
+
+#: 比例守卫禁用旋转时的 1.x 提示（与数据插件公开同步的文案一致）。
+ROTATION_DISABLED_REASON = (
+    "X 与 Y 的单位不同，或两者被拉成不同绘制比例：旋转后的图形会变形，已禁用。"
+)
+
+
+def rotation_tooltip(angle: Any) -> str:
+    """1.x 旋转按钮/底栏输入框共用提示文案："Kx–Ky 平面旋转 X°"。"""
+
+    try:
+        value = float(angle)
+    except (TypeError, ValueError):
+        value = 0.0
+    text = f"{value:.2f}".rstrip("0").rstrip(".")
+    if text in ("", "-0"):
+        text = "0"
+    text = text.replace("-", "−")
+    return f"Kx–Ky 平面旋转 {text}°"
+
+
+def _resolve_ctx_service(ctx: Any, service_id: str) -> Any:
+    if ctx is None:
+        return None
+    try:
+        getter = getattr(ctx, "get_service", None)
+        if callable(getter):
+            return getter(service_id, required=False)
+    except Exception:
+        return None
+    return None
+
+
+def _active_view_id(ctx: Any, service: Any = None) -> str:
+    workspace = _resolve_ctx_service(ctx, CORE_WORKSPACE)
+    if workspace is not None:
+        try:
+            view = workspace.active_view()
+        except Exception:
+            view = None
+        view_id = str(getattr(view, "view_id", "") or "") if view is not None else ""
+        if view_id:
+            return view_id
+    if service is not None:
+        try:
+            return str(service.active_view_id or "")
+        except Exception:
+            return ""
+    return ""
+
+
+def _configure_toolbar_button(button: Any, name: str, icon: str) -> None:
+    """1.x 悬浮工具栏普通图标按钮：28×26、icon 16、quiet 样式。"""
+
+    button.setProperty("compactIconButton", True)
+    button.setText("")
+    button.setAccessibleName(name)
+    button.setToolTip(name)
+    if icon:
+        theme.set_button_icon(button, icon, 16)
+    button.setIconSize(QSize(16, 16))
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setFocusPolicy(Qt.StrongFocus)
+    theme.style_push_button(button, "quiet")
+
+
+#: 色阶/色带/不透明度控件相对卡片左右边界的缩进（对齐 1.x 约 229 px 滑块块宽，随右栏伸缩）。
+SLIDER_BLOCK_HORIZONTAL_INSET = 20
+
+
+def _add_inset_widget(
+    layout: QVBoxLayout,
+    widget: QWidget,
+    inset: int = SLIDER_BLOCK_HORIZONTAL_INSET,
+) -> None:
+    row = QHBoxLayout()
+    row.setContentsMargins(int(inset), 0, int(inset), 0)
+    row.setSpacing(0)
+    row.addWidget(widget)
+    layout.addLayout(row)
 
 
 def _make_card(parent: Optional[QWidget], object_name: str, title: str):
@@ -72,12 +157,11 @@ class CameraCard(QFrame):
         self._syncing = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        title = QLabel("视角", self)
-        title.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(title)
-        self.panel = CameraViewPanel(self)
-        layout.addWidget(self.panel)
+        layout.setSpacing(0)
+        self.card_group = CardGroup("视角", self)
+        layout.addWidget(self.card_group)
+        self.panel = CameraViewPanel(self.card_group)
+        self.card_group.body.addWidget(self.panel, 0, Qt.AlignHCenter)
         self.panel.pose_committed.connect(self._on_pose_committed)
         self._cleanup = _bind_listener(service, self._on_state)
         self.destroyed.connect(lambda *_args: self._cleanup())
@@ -160,22 +244,23 @@ class LevelsCard(QFrame):
         self._service = service
         self._page_id = ""
         self._syncing = False
+        self._dragging = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        title = QLabel("色阶", self)
-        title.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(title)
-        input_label = QLabel("输入色阶 · 累计直方图", self)
+        layout.setSpacing(0)
+        self.card_group = CardGroup("色阶", self)
+        layout.addWidget(self.card_group)
+        body = self.card_group.body
+        input_label = QLabel("输入色阶 · 累计直方图", self.card_group)
         input_label.setObjectName("display_levels_histogram_label")
         input_label.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(input_label)
-        self.levels_editor = LevelsEditor(self)
-        layout.addWidget(self.levels_editor)
-        self.colormap_selector = OutputColormapSelector(self)
-        layout.addWidget(self.colormap_selector)
-        self.colormap_range_editor = ColormapRangeEditor(self.get_selected_cmap(), self)
-        layout.addWidget(self.colormap_range_editor)
+        body.addWidget(input_label)
+        self.levels_editor = LevelsEditor(self.card_group)
+        _add_inset_widget(body, self.levels_editor)
+        self.colormap_selector = OutputColormapSelector(self.card_group)
+        _add_inset_widget(body, self.colormap_selector)
+        self.colormap_range_editor = ColormapRangeEditor(self.get_selected_cmap(), self.card_group)
+        _add_inset_widget(body, self.colormap_range_editor)
         self._levels_tooltip = self.levels_editor.toolTip()
         self._range_tooltip = self.colormap_range_editor.toolTip()
         for slider in (
@@ -184,9 +269,13 @@ class LevelsCard(QFrame):
             self.levels_editor.white,
         ):
             slider.valueChanged.connect(self._on_levels_changed)
+            slider.sliderPressed.connect(self._on_slider_pressed)
+            slider.sliderReleased.connect(self._on_slider_released)
         self.colormap_selector.colormap_changed.connect(self._on_colormap_selected)
         for slider in (self.colormap_range_editor.cmap_low, self.colormap_range_editor.cmap_high):
             slider.valueChanged.connect(self._on_range_changed)
+            slider.sliderPressed.connect(self._on_slider_pressed)
+            slider.sliderReleased.connect(self._on_slider_released)
         self._cleanup = _bind_listener(service, self._on_state)
         self.destroyed.connect(lambda *_args: self._cleanup())
         initial_page = ""
@@ -221,6 +310,12 @@ class LevelsCard(QFrame):
         except Exception:
             target = None
         self._apply_style(style, colormap, target)
+        try:
+            hist = self._service.histogram(self._page_id)
+        except Exception:
+            hist = None
+        if isinstance(hist, Mapping):
+            self.set_statistics(hist)
 
     def _apply_target_state(self, target: Any) -> None:
         if target is None:
@@ -280,8 +375,32 @@ class LevelsCard(QFrame):
             del blockers
             self._syncing = False
 
-    def _on_levels_changed(self, *_args: Any) -> None:
+    def _on_slider_pressed(self, *_args: Any) -> None:
+        if self._syncing:
+            return
+        self._dragging = True
+
+    def _on_slider_released(self, *_args: Any) -> None:
         if self._syncing or self._service is None:
+            return
+        self._dragging = False
+        sender = self.sender()
+        level_sliders = (
+            self.levels_editor.black,
+            self.levels_editor.gray,
+            self.levels_editor.white,
+        )
+        range_sliders = (
+            self.colormap_range_editor.cmap_low,
+            self.colormap_range_editor.cmap_high,
+        )
+        if sender in level_sliders or sender is None:
+            self._commit_levels()
+        if sender in range_sliders or sender is None:
+            self._commit_range()
+
+    def _commit_levels(self) -> None:
+        if self._service is None:
             return
         try:
             self._service.set_levels(
@@ -289,6 +408,42 @@ class LevelsCard(QFrame):
                 self.levels_editor.black.value(),
                 self.levels_editor.gray.value(),
                 self.levels_editor.white.value(),
+                quality="exact",
+                cause="levels_commit",
+                display_only=True,
+            )
+        except Exception:
+            pass
+
+    def _commit_range(self) -> None:
+        if self._service is None:
+            return
+        low, high = self.colormap_range_editor.get_range()
+        try:
+            self._service.set_colormap_range(
+                self._page_id,
+                low,
+                high,
+                quality="exact",
+                cause="colormap_range",
+                display_only=True,
+            )
+        except Exception:
+            pass
+
+    def _on_levels_changed(self, *_args: Any) -> None:
+        if self._syncing or self._service is None:
+            return
+        dragging = bool(self._dragging)
+        try:
+            self._service.set_levels(
+                self._page_id,
+                self.levels_editor.black.value(),
+                self.levels_editor.gray.value(),
+                self.levels_editor.white.value(),
+                quality="preview" if dragging else "exact",
+                cause="levels_drag" if dragging else "levels_commit",
+                display_only=True,
             )
         except Exception:
             return
@@ -300,7 +455,13 @@ class LevelsCard(QFrame):
         self.colormap_range_editor.set_colormap(name)
         if self._service is not None:
             try:
-                self._service.set_colormap(self._page_id, name)
+                self._service.set_colormap(
+                    self._page_id,
+                    name,
+                    quality="exact",
+                    cause="colormap",
+                    display_only=True,
+                )
             except Exception:
                 return
         self.style_changed.emit()
@@ -309,8 +470,16 @@ class LevelsCard(QFrame):
         if self._syncing or self._service is None:
             return
         low, high = self.colormap_range_editor.get_range()
+        dragging = bool(self._dragging)
         try:
-            self._service.set_colormap_range(self._page_id, low, high)
+            self._service.set_colormap_range(
+                self._page_id,
+                low,
+                high,
+                quality="preview" if dragging else "exact",
+                cause="colormap_range",
+                display_only=True,
+            )
         except Exception:
             return
         self.style_changed.emit()
@@ -337,6 +506,10 @@ class LevelsCard(QFrame):
             self.bind_page(str(payload.get("page_id") or ""))
         elif event == "style_changed" and str(payload.get("page_id") or "") == self._page_id:
             self.sync_from_state()
+        elif event == "histogram_changed" and str(payload.get("page_id") or "") == self._page_id:
+            hist = payload.get("histogram")
+            if isinstance(hist, Mapping):
+                self.set_statistics(hist)
 
 
 class OpacityCard(QFrame):
@@ -351,14 +524,15 @@ class OpacityCard(QFrame):
         self._service = service
         self._page_id = ""
         self._syncing = False
+        self._preview_pending = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        title = QLabel("不透明度", self)
-        title.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(title)
-        self.opacity_editor = OpacityCurveEditor(self)
-        layout.addWidget(self.opacity_editor)
+        layout.setSpacing(0)
+        self.card_group = CardGroup("不透明度", self)
+        layout.addWidget(self.card_group)
+        self.opacity_editor = OpacityCurveEditor(self.card_group, show_interpolation=False)
+        self.card_group.add_header_widget(self.opacity_editor.interpolation_selector)
+        _add_inset_widget(self.card_group.body, self.opacity_editor)
         self.opacity_editor.valueChanged.connect(self._on_value_changed)
         self.opacity_editor.valueCommitted.connect(self._on_value_committed)
         self._cleanup = _bind_listener(service, self._on_state)
@@ -373,6 +547,7 @@ class OpacityCard(QFrame):
 
     def bind_page(self, page_id: str) -> None:
         self._page_id = str(page_id or "")
+        self._preview_pending = False
         self.sync_from_state()
 
     def sync_from_state(self) -> None:
@@ -388,31 +563,59 @@ class OpacityCard(QFrame):
         finally:
             self._syncing = False
 
-    def _on_value_changed(self) -> None:
-        if self._syncing or self._service is None:
-            return
+    def _opacity_arguments(self):
         try:
             previous = self._service.display_style(self._page_id)["opacity"]
         except Exception:
-            return
+            return None
         interpolation = self.opacity_editor.interpolation()
         segments = None
         if str(interpolation) == str(previous.get("interpolation", "linear")):
             segments = self.opacity_editor.segments()
+        return self.opacity_editor.points(), interpolation, segments
+
+    def _on_value_changed(self) -> None:
+        if self._syncing or self._service is None:
+            return
+        arguments = self._opacity_arguments()
+        if arguments is None:
+            return
+        points, interpolation, segments = arguments
         try:
             self._service.set_opacity_points(
                 self._page_id,
-                self.opacity_editor.points(),
+                points,
                 interpolation=interpolation,
                 segments=segments,
+                quality="preview",
+                cause="opacity_drag",
+                display_only=True,
             )
         except Exception:
             return
+        self._preview_pending = True
         self.value_changed.emit()
 
     def _on_value_committed(self) -> None:
         if self._syncing:
             return
+        if self._service is not None and self._preview_pending:
+            self._preview_pending = False
+            arguments = self._opacity_arguments()
+            if arguments is not None:
+                points, interpolation, segments = arguments
+                try:
+                    self._service.set_opacity_points(
+                        self._page_id,
+                        points,
+                        interpolation=interpolation,
+                        segments=segments,
+                        quality="exact",
+                        cause="opacity_commit",
+                        display_only=True,
+                    )
+                except Exception:
+                    pass
         self.value_committed.emit()
 
     def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
@@ -477,6 +680,7 @@ class AxisIntervalBarWidget(QFrame):
         self.controller.bind(space, interval)
 
     def _remember(self) -> None:
+        # 页面参数写回的唯一通路是 IntervalBinder；控件这里只更新内存缓存用于回显。
         if self._service is None:
             return
         space = self.controller.space
@@ -484,7 +688,7 @@ class AxisIntervalBarWidget(QFrame):
         if space is None or interval is None:
             return
         try:
-            self._service.remember_interval(self._page_id, "axis", space, interval)
+            self._service.cache_interval(self._page_id, "axis", space, interval)
         except Exception:
             pass
 
@@ -532,6 +736,19 @@ class TimelineBarWidget(QFrame):
         self._page_id = ""
         self._space = None
         self._interval = None
+        self._flip_syncing = False
+        self._cleanup_listener = lambda: None
+        self.bar.switch_flip.setToolTip("图像翻转")
+        self.bar.edit_rotation.setToolTip(rotation_tooltip(0.0))
+        if service is not None:
+            self._cleanup_listener = _bind_listener(service, self._on_state)
+            self.bar.switch_flip.toggled.connect(self._on_flip_toggled)
+            self.bar.edit_rotation.textChanged.connect(self._on_rotation_text_changed)
+            self.bar.edit_rotation.editingFinished.connect(
+                self._on_rotation_editing_finished
+            )
+            self._sync_from_service()
+        self.destroyed.connect(lambda *_args: self._cleanup_listener())
         self.destroyed.connect(lambda *_args: self._dispose_popups())
 
     @property
@@ -573,10 +790,11 @@ class TimelineBarWidget(QFrame):
         self.time_controller.bind(space, interval)
 
     def _remember(self) -> None:
+        # 页面参数写回的唯一通路是 IntervalBinder；控件这里只更新内存缓存用于回显。
         if self._service is None or self._space is None or self._interval is None:
             return
         try:
-            self._service.remember_interval(self._page_id, "time", self._space, self._interval)
+            self._service.cache_interval(self._page_id, "time", self._space, self._interval)
         except Exception:
             pass
 
@@ -594,6 +812,157 @@ class TimelineBarWidget(QFrame):
         self.frame_changed.emit(int(value))
         self.interval_changed.emit()
 
+    # ------------------------------------------------------------------ 与悬浮工具栏共享状态（G1-032 / G3-008）
+    def _active_view_id(self) -> str:
+        return _active_view_id(None, self._service)
+
+    def _active_page_id(self) -> str:
+        if self._service is not None:
+            try:
+                page_id = self._service.active_page_id
+            except Exception:
+                page_id = None
+            if page_id:
+                return str(page_id)
+        return str(self._page_id or "")
+
+    def _present_flip(self, flipped: Any) -> None:
+        self._flip_syncing = True
+        try:
+            blocker = QSignalBlocker(self.bar.switch_flip)
+            self.bar.switch_flip.setChecked(bool(flipped))
+            del blocker
+        finally:
+            self._flip_syncing = False
+
+    def _present_rotation(self, angle: Any) -> None:
+        try:
+            value = float(angle)
+        except (TypeError, ValueError):
+            value = 0.0
+        value = max(-360.0, min(360.0, round(value, 2)))
+        blocker = QSignalBlocker(self.bar.edit_rotation)
+        try:
+            self.bar.edit_rotation.setValue(value)
+        finally:
+            del blocker
+        self.bar.edit_rotation.setToolTip(rotation_tooltip(value))
+
+    def _current_rotation_angle(self) -> float:
+        try:
+            angle = float(self.bar.edit_rotation.text().strip())
+        except (TypeError, ValueError):
+            angle = float(self.bar.edit_rotation.value())
+        return max(-360.0, min(360.0, angle))
+
+    def _sync_from_service(self) -> None:
+        service = self._service
+        if service is None:
+            return
+        view_id = self._active_view_id()
+        try:
+            flipped = service.e_flipped(view_id=view_id or None)
+        except Exception:
+            flipped = False
+        self._present_flip(flipped)
+        try:
+            angle = service.rotation(view_id).angle
+        except Exception:
+            angle = 0.0
+        self._present_rotation(angle)
+
+    def _on_flip_toggled(self, checked: bool) -> None:
+        if self._flip_syncing or self._service is None:
+            return
+        try:
+            self._service.set_e_flipped(
+                bool(checked),
+                page_id=self._active_page_id() or None,
+                view_id=self._active_view_id() or None,
+            )
+        except Exception:
+            pass
+
+    def _on_rotation_text_changed(self, text: str) -> None:
+        if self._service is None:
+            return
+        try:
+            angle = float(str(text).strip())
+        except (TypeError, ValueError):
+            return
+        if not -360.0 <= angle <= 360.0:
+            return
+        self.bar.edit_rotation.setToolTip(rotation_tooltip(angle))
+        try:
+            self._service.preview_rotation(self._active_view_id(), angle)
+        except Exception:
+            pass
+
+    def _on_rotation_editing_finished(self) -> None:
+        if self._service is None:
+            return
+        angle = self._current_rotation_angle()
+        self._present_rotation(angle)
+        try:
+            self._service.commit_rotation(self._active_view_id(), angle)
+        except Exception:
+            pass
+
+    def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
+        if self._service is None:
+            return
+        if event == "active_changed":
+            self._sync_from_service()
+            return
+        if event == "e_flipped_changed":
+            try:
+                flipped = self._service.e_flipped(view_id=self._active_view_id() or None)
+            except Exception:
+                flipped = bool(payload.get("flipped"))
+            self._present_flip(flipped)
+            return
+        if event == "rotation_changed":
+            payload = payload if isinstance(payload, Mapping) else {}
+            vid = str(payload.get("view_id") or "")
+            if vid and self._active_view_id() and vid != self._active_view_id():
+                return
+            rejected = bool(payload.get("rejected"))
+            if self.bar.edit_rotation.hasFocus() and not rejected:
+                return
+            angle = payload.get("angle")
+            if rejected:
+                angle = 0.0
+            if isinstance(angle, (int, float)):
+                self._present_rotation(float(angle))
+
+    def export_state(self) -> Dict[str, Any]:
+        """导出与悬浮工具栏共享的同一份视图状态（翻转/旋转/坐标开关）。"""
+
+        self._sync_from_service()
+        return self.bar.export_state()
+
+    def restore_state(self, state: Mapping[str, Any], *, block_signals: bool = True) -> None:
+        """恢复控件状态；同步共享服务但不触发预览/提交写回。"""
+
+        self.bar.restore_state(state, block_signals=block_signals)
+        service = self._service
+        if service is None:
+            return
+        page_id = self._active_page_id() or None
+        view_id = self._active_view_id() or None
+        try:
+            service.restore_e_flipped(
+                bool(self.bar.switch_flip.isChecked()),
+                page_id=page_id,
+                view_id=view_id,
+            )
+        except Exception:
+            pass
+        try:
+            service.restore_rotation(view_id, self._current_rotation_angle())
+        except Exception:
+            pass
+
     def _dispose_popups(self) -> None:
         try:
             control = self.bar.time_interval_control
@@ -603,8 +972,30 @@ class TimelineBarWidget(QFrame):
             pass
 
 
+class _RotationActionButton(ActionButton):
+    """1.x 风格的 Z 轴旋转图标按钮（右下角带 Z 角标）。"""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.TextAntialiasing)
+            painter.setPen(QColor(theme.ACCENT_ON if self.isChecked() else theme.TEXT_2))
+            font = painter.font()
+            font.setBold(True)
+            font.setPixelSize(9)
+            painter.setFont(font)
+            painter.drawText(
+                self.rect().adjusted(12, 10, -2, -1),
+                Qt.AlignRight | Qt.AlignBottom,
+                "Z",
+            )
+        finally:
+            painter.end()
+
+
 class RotationToolWidget(QFrame):
-    """``anchor:tool.rotation``：Kx-Ky 平面旋转旋钮、数值输入与归零。"""
+    """``anchor:tool.rotation``：紧凑 ``↻z`` 图标按钮 + 弹出式 ``RotationDialPanel``。"""
 
     rotation_preview = pyqtSignal(float)
     rotation_committed = pyqtSignal(float)
@@ -621,55 +1012,123 @@ class RotationToolWidget(QFrame):
         self.setObjectName("display_tool_rotation")
         self._service = service
         self._view_id = ""
+        self._page_id = ""
         self._editor_dirty = False
         self._suppress_commit = False
+        self._switching_view = False
+        self._panel_open_by_view: Dict[str, bool] = {}
         self._last_request = None
         self._fallback_controller = RotationController(str(view_id or ""))
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
-        title = QLabel("平面旋转 / °", self)
-        title.setObjectName("display_rotation_title")
-        title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(title)
-        self.dial = RotationDial(self)
-        self.dial.setFixedSize(120, 120)
-        self.edit_rotation = RotationSpinBox(self.dial)
-        self.edit_rotation.setAccessibleName("Z 轴旋转角度")
-        self.edit_rotation.setRange(-360.0, 360.0)
-        self.edit_rotation.setDecimals(2)
-        self.edit_rotation.setSingleStep(1.0)
-        self.edit_rotation.setButtonSymbols(RotationSpinBox.NoButtons)
-        self.edit_rotation.setAlignment(Qt.AlignCenter)
-        self.edit_rotation.setFixedSize(78, 26)
-        self.edit_rotation.setToolTip("输入 -360° 到 +360°；上下键每次调整 1°；回车提交")
-        self.edit_rotation.setValue(0.0)
-        self.dial.set_value_editor(self.edit_rotation)
-        layout.addWidget(self.dial, 0, Qt.AlignCenter)
-        self.zero_button = ActionButton(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.toggle_button = _RotationActionButton(self)
+        self.toggle_button.setObjectName("display_rotation_toggle")
+        self.toggle_button.setCheckable(True)
+        self.toggle_button.setProperty("workspaceChecked", True)
+        self.toggle_button.setFixedSize(28, 26)
+        self.toggle_button.setProperty("compactIconButton", True)
+        self.toggle_button.setAccessibleName("Z 轴旋转")
+        self.toggle_button.setToolTip(rotation_tooltip(0.0))
+        theme.style_push_button(self.toggle_button, "quiet")
+        theme.set_button_icon(self.toggle_button, "ic_fluent_arrow_rotate_clockwise_regular", 16)
+        self.toggle_button.setIconSize(QSize(16, 16))
+        self.toggle_button.clicked.connect(self.toggle_panel)
+        layout.addWidget(self.toggle_button, 0, Qt.AlignHCenter)
+
+        # 顶层透明弹出圆盘；同时保留 dial / edit_rotation / zero_button 直接属性兼容单测。
+        self.panel = RotationDialPanel(self)
+        self.panel.hide()
+        self.dial = self.panel.dial
+        self.edit_rotation = self.panel.edit_rotation
+        self.zero_button = self.panel.zero_button
         self.zero_button.setObjectName("display_rotation_zero")
-        self.zero_button.setText("归零")
-        self.zero_button.setAccessibleName("旋转角度归零")
-        self.zero_button.setFixedHeight(26)
-        self.zero_button.setToolTip("立即恢复 0°，保持相机位置和朝向")
-        theme.style_push_button(self.zero_button, "quiet")
-        layout.addWidget(self.zero_button)
+
         self.dial.angle_changed.connect(self._on_dial_angle)
         self.dial.drag_finished.connect(self._on_drag_finished)
         self.edit_rotation.textChanged.connect(self._on_editor_text_changed)
         self.edit_rotation.editingFinished.connect(self._on_editing_finished)
         self.zero_button.clicked.connect(self.zero_angle)
+        self.panel.closed.connect(self._on_panel_closed)
+        self.panel.reset_position_requested.connect(self._reset_panel_position)
+
         self._cleanup = _bind_listener(service, self._on_state)
         self.destroyed.connect(lambda *_args: self._cleanup())
         initial_view = str(view_id or "")
-        if not initial_view and service is not None:
+        initial_page = ""
+        if service is not None:
             try:
-                initial_view = service.active_view_id or ""
+                if not initial_view:
+                    initial_view = service.active_view_id or ""
+                initial_page = str(service.active_page_id or "")
             except Exception:
-                initial_view = ""
-        self.bind_view(initial_view)
-        self.adjustSize()
+                initial_page = ""
+        self.bind_view(initial_view, page_id=initial_page)
+        self.setFixedSize(28, 26)
+
+    def _sync_toggle_button(self) -> None:
+        """1.x 语义：置黑/置白严格对应旋转交互面板展开/收起。"""
+        blocker = QSignalBlocker(self.toggle_button)
+        self.toggle_button.setChecked(bool(self.panel.isVisible()))
+        del blocker
+
+    def _host_layer_blocked(self) -> bool:
+        try:
+            from bandscope.ui.floating_layer import layer_blocked
+
+            win = self.window()
+            owner = win.parentWidget() if win is not None else None
+            host = owner.window() if owner is not None else win
+            return bool(host is not None and layer_blocked(host))
+        except Exception:
+            return False
+
+    def _reset_panel_position(self) -> None:
+        self.panel.reset_position_near(self.toggle_button)
+
+    def open_panel(self) -> None:
+        if not self.isEnabled():
+            self._sync_toggle_button()
+            return
+        if self._view_id:
+            self._panel_open_by_view[self._view_id] = True
+        if self._host_layer_blocked():
+            self._sync_toggle_button()
+            return
+        self.panel.show_near(self.toggle_button, view_key=self._view_id or None)
+        self._sync_toggle_button()
+
+    def close_panel(self, *, commit: bool = True, remember: bool = True) -> None:
+        if remember and self._view_id:
+            self._panel_open_by_view[self._view_id] = False
+        if self.panel.isVisible():
+            if commit:
+                self.panel.finish_editing()
+                self.panel.hide()
+            else:
+                self._switching_view = not remember
+                try:
+                    self.panel.dismiss()
+                finally:
+                    self._switching_view = False
+        self._sync_toggle_button()
+
+    def toggle_panel(self) -> None:
+        if self.panel.isVisible():
+            self.close_panel(commit=True, remember=True)
+            return
+        self.open_panel()
+
+    def _on_panel_closed(self) -> None:
+        if (
+            not self._switching_view
+            and not self.panel.is_dismissing
+            and self._view_id
+        ):
+            self._panel_open_by_view[self._view_id] = False
+        self._sync_toggle_button()
 
     @property
     def controller(self) -> RotationController:
@@ -684,10 +1143,80 @@ class RotationToolWidget(QFrame):
     def last_request(self) -> Any:
         return self._last_request
 
-    def bind_view(self, view_id: str) -> None:
-        self._view_id = str(view_id or "")
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802 - Qt 接口
+        super().setEnabled(bool(enabled))
+        if not hasattr(self, "toggle_button"):
+            return
+        if not enabled:
+            self.toggle_button.setToolTip(ROTATION_DISABLED_REASON)
+            self.edit_rotation.setToolTip(ROTATION_DISABLED_REASON)
+            if self.panel.isVisible():
+                self.close_panel(commit=False, remember=False)
+        else:
+            tip = rotation_tooltip(self.current_angle())
+            self.toggle_button.setToolTip(tip)
+            self.edit_rotation.setToolTip(tip)
+        self._note_rotation_availability(bool(enabled))
+
+    def _note_rotation_availability(self, allowed: bool) -> None:
+        service = self._service
+        note = getattr(service, "note_rotation_availability", None) if service is not None else None
+        if callable(note):
+            try:
+                note(self._view_id, bool(allowed))
+            except Exception:
+                pass
+
+    def bind_view(self, view_id: str, *, page_id: Optional[str] = None) -> None:
+        new_view = str(view_id or "")
+        old_view = self._view_id
+        new_page = str(page_id or "") if page_id is not None else self._page_id
+        if old_view and old_view != new_view:
+            # 1.x 切焦记忆：记住旧视图旋转面板开合态，不提交未完成的输入并收起旧面板。
+            if self.panel.isVisible():
+                self._panel_open_by_view[old_view] = True
+            self._switching_view = True
+            try:
+                self.panel.dismiss()
+            finally:
+                self._switching_view = False
+        elif (
+            old_view
+            and old_view == new_view
+            and page_id is not None
+            and self._page_id
+            and new_page
+            and new_page != self._page_id
+        ):
+            # 同一视图切换页面：按 1.x on_result_page_activated 收起旋转面板。
+            self.close_panel(commit=True, remember=True)
+        self._view_id = new_view
+        self._page_id = new_page
+        self.panel.set_view_key(new_view or None)
         controller = self.controller
+        allowed = True
+        if self._service is not None:
+            try:
+                allowed = bool(self._service.rotation_allowed(self._view_id))
+            except Exception:
+                allowed = True
+        self.setEnabled(allowed)
         self._present_angle(controller.angle)
+        want_open = bool(
+            new_view
+            and self._panel_open_by_view.get(new_view, False)
+            and self.isEnabled()
+        )
+        if want_open:
+            self.open_panel()
+        else:
+            if self.panel.isVisible():
+                self._switching_view = True
+                try:
+                    self.panel.dismiss()
+                finally:
+                    self._switching_view = False
+            self._sync_toggle_button()
 
     def current_angle(self) -> float:
         try:
@@ -702,6 +1231,9 @@ class RotationToolWidget(QFrame):
         self.edit_rotation.setValue(value)
         del blocker
         self.dial.set_angle(value)
+        tip = rotation_tooltip(value) if self.isEnabled() else ROTATION_DISABLED_REASON
+        self.toggle_button.setToolTip(tip)
+        self.edit_rotation.setToolTip(tip)
         self._editor_dirty = False
         self.angle_presented.emit(value)
         return value
@@ -767,13 +1299,25 @@ class RotationToolWidget(QFrame):
 
     def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
         if event == "active_changed":
-            self.bind_view(str(payload.get("view_id") or ""))
+            self.bind_view(
+                str(payload.get("view_id") or ""),
+                page_id=str(payload.get("page_id") or ""),
+            )
+        elif event == "view_closed":
+            closed_view = str(payload.get("view_id") or "")
+            if closed_view:
+                self._panel_open_by_view.pop(closed_view, None)
+                self.panel.forget_view_position(closed_view)
         elif event == "rotation_changed" and str(payload.get("view_id") or "") == self._view_id:
-            # 数值框正在键入时不得用自身预览事件回写格式，避免吞掉小数点/负号输入。
-            if self._editor_dirty:
+            rejected = bool(payload.get("rejected"))
+            # 数值框正在键入时不得用自身预览事件回写格式，避免吞掉小数点/负号输入；
+            # 比例守卫拒绝时强制回显为 0。
+            if self._editor_dirty and not rejected:
                 return
             angle = payload.get("angle")
             if isinstance(angle, (int, float)):
+                if rejected:
+                    self._editor_dirty = False
                 self._present_angle(float(angle))
 
     def dispose(self) -> None:
@@ -782,11 +1326,204 @@ class RotationToolWidget(QFrame):
             self.dial.cancel_drag()
         except Exception:
             pass
+        try:
+            self.panel.hide()
+            self.panel.close()
+        except Exception:
+            pass
         self._cleanup()
+
+
+class ToolbarResetButton(ActionButton):
+    """``anchor:tool.reset``：1.x「重置视角」图标按钮（28×26）。"""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        ctx: Any = None,
+        service: Optional[Any] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("display_tool_reset")
+        self._ctx = ctx
+        self._service = service
+        _configure_toolbar_button(self, "重置视角", "ic_fluent_arrow_reset_regular")
+        self.clicked.connect(self._on_clicked)
+
+    def _on_clicked(self, *_args: Any) -> None:
+        canvas = _resolve_ctx_service(self._ctx, CORE_CANVAS)
+        view_id = _active_view_id(self._ctx, self._service)
+        if canvas is None or not view_id:
+            return
+        reset = getattr(canvas, "reset_view_camera", None)
+        if callable(reset):
+            try:
+                reset(view_id)
+            except Exception:
+                pass
+
+
+class ToolbarFlipButton(ActionButton):
+    """``anchor:tool.flip``：「图像翻转」，与底栏开关共享 e_flipped 状态。"""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        ctx: Any = None,
+        service: Optional[Any] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("display_tool_flip")
+        self._ctx = ctx
+        self._service = service
+        self._syncing = False
+        self.setCheckable(True)
+        self.setProperty("workspaceChecked", True)
+        _configure_toolbar_button(self, "图像翻转", "ic_fluent_flip_horizontal_regular")
+        self.toggled.connect(self._on_toggled)
+        self._cleanup = _bind_listener(service, self._on_state)
+        self.destroyed.connect(lambda *_args: self._cleanup())
+        self.sync_from_service()
+
+    def sync_from_service(self) -> None:
+        if self._service is None:
+            return
+        view_id = _active_view_id(self._ctx, self._service)
+        try:
+            value = bool(self._service.e_flipped(view_id=view_id or None))
+        except Exception:
+            value = False
+        self._present(value)
+
+    def _present(self, value: bool) -> None:
+        self._syncing = True
+        try:
+            blocker = QSignalBlocker(self)
+            self.setChecked(bool(value))
+            del blocker
+        finally:
+            self._syncing = False
+
+    def _on_toggled(self, checked: bool) -> None:
+        if self._syncing or self._service is None:
+            return
+        view_id = _active_view_id(self._ctx, self._service)
+        try:
+            self._service.set_e_flipped(
+                bool(checked), view_id=view_id or None
+            )
+        except Exception:
+            pass
+
+    def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
+        if event in ("active_changed", "e_flipped_changed"):
+            self.sync_from_service()
+
+
+class ToolbarFocusButton(ActionButton):
+    """``anchor:tool.focus``：「专注画布」，仅多视图显示并切换工作区放大态。"""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        ctx: Any = None,
+        service: Optional[Any] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("display_tool_focus")
+        self._ctx = ctx
+        self._service = service
+        self._syncing = False
+        self.setCheckable(True)
+        _configure_toolbar_button(self, "专注画布", "ic_fluent_full_screen_maximize_regular")
+        self.setProperty("workspaceChecked", True)
+        self.clicked.connect(self._on_clicked)
+        self._cleanup = _bind_listener(service, self._on_state)
+        self.destroyed.connect(lambda *_args: self._cleanup())
+        subscribe = getattr(ctx, "subscribe", None)
+        if callable(subscribe):
+            subscription = subscribe("workspace.view_zoom_changed", lambda *_: self.sync_from_workspace())
+            if hasattr(subscription, "dispose"):
+                self.destroyed.connect(lambda *_: subscription.dispose())
+        self.sync_from_workspace()
+
+    def _workspace(self) -> Any:
+        return _resolve_ctx_service(self._ctx, CORE_WORKSPACE)
+
+    @staticmethod
+    def _is_zoomed(workspace) -> bool:
+        # 放大属于整个网格。切换时焦点和放大目标可能分两次更新。
+        if workspace is None:
+            return False
+        views = getattr(workspace, "list_views", None)
+        records = views() if callable(views) else (workspace.active_view(),)
+        return any(getattr(view, "is_zoomed", False) for view in records)
+
+    def sync_from_workspace(self) -> None:
+        self._present(self._is_zoomed(self._workspace()))
+
+    def _present(self, zoomed: bool) -> None:
+        if getattr(self, "_presented_zoom", None) == zoomed and self.isChecked() == zoomed:
+            return
+        self._presented_zoom = zoomed
+        self._syncing = True
+        try:
+            blocker = QSignalBlocker(self)
+            self.setChecked(bool(zoomed))
+            del blocker
+            if zoomed:
+                theme.set_button_icon(
+                    self, "ic_fluent_full_screen_minimize_regular", 16
+                )
+                self.setToolTip("恢复多视图")
+            else:
+                theme.set_button_icon(
+                    self, "ic_fluent_full_screen_maximize_regular", 16
+                )
+                self.setToolTip("专注画布：放大当前视图为唯一视图")
+            self.setIconSize(QSize(16, 16))
+        finally:
+            self._syncing = False
+
+    def _on_clicked(self, *_args: Any) -> None:
+        workspace = self._workspace()
+        if workspace is None:
+            self.sync_from_workspace()
+            return
+        try:
+            view = workspace.active_view()
+        except Exception:
+            view = None
+        if view is None:
+            self.sync_from_workspace()
+            return
+        view_id = str(getattr(view, "view_id", "") or "")
+        if not view_id:
+            self.sync_from_workspace()
+            return
+        target = not self._is_zoomed(workspace)
+        try:
+            workspace.set_view_zoomed(view_id, target)
+        except Exception:
+            pass
+        self.sync_from_workspace()
+
+    def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
+        if event == "active_changed":
+            self.sync_from_workspace()
 
 
 __all__ = [
     "CameraCard",
+    "ToolbarFlipButton",
+    "ToolbarFocusButton",
+    "ToolbarResetButton",
+    "ROTATION_DISABLED_REASON",
+    "rotation_tooltip",
+
     "LevelsCard",
     "OpacityCard",
     "AxisIntervalBarWidget",

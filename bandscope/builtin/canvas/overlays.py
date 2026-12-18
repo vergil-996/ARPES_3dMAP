@@ -524,7 +524,8 @@ class OverlayEngine:
         for layer in reversed(layers):
             indexed = list(enumerate(layer._items))
             indexed.sort(key=lambda pair: (_priority_2d(pair[1]), -pair[0]))
-            for _index, item in indexed:
+            best_handle: Optional[Tuple[float, int, Handle2D]] = None
+            for index, item in indexed:
                 style = item.style
                 if not style.visible:
                     continue
@@ -533,8 +534,13 @@ class OverlayEngine:
                     if projected is not None:
                         distance = math.hypot(vp[0] - projected[0], vp[1] - projected[1])
                         if distance <= float(item.hit_radius_px) + float(slack_px):
-                            return item.hit_id, item.hit_id
-                elif isinstance(item, Point2D):
+                            candidate = (distance, -index, item)
+                            if best_handle is None or candidate[:2] < best_handle[:2]:
+                                best_handle = candidate
+                    continue
+                if best_handle is not None:
+                    return best_handle[2].hit_id, best_handle[2].hit_id
+                if isinstance(item, Point2D):
                     projected = data_to_viewport(*item.data_xy)
                     if projected is not None:
                         distance = math.hypot(vp[0] - projected[0], vp[1] - projected[1])
@@ -561,9 +567,9 @@ class OverlayEngine:
                             break
                         projected_points.append(projected)
                     if len(projected_points) >= 2:
-                        for index in range(len(projected_points) - 1):
+                        for idx in range(len(projected_points) - 1):
                             distance = self._distance_point_segment(
-                                vp, projected_points[index], projected_points[index + 1]
+                                vp, projected_points[idx], projected_points[idx + 1]
                             )
                             if distance <= 4.0 + float(slack_px):
                                 return item.id, None
@@ -603,6 +609,8 @@ class OverlayEngine:
                         and uy0 - tol_y <= float(pointer_data_xy[1]) <= uy1 + tol_y
                     ):
                         return item.id, None
+            if best_handle is not None:
+                return best_handle[2].hit_id, best_handle[2].hit_id
         return None, None
 
     @staticmethod
@@ -638,6 +646,8 @@ class OverlayEngine:
         data_to_world: Optional[Callable[[Tuple[float, float, float]], Optional[Tuple[float, float, float]]]] = None,
         world_to_display: Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]],
         data_to_display: Optional[Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]] = None,
+        handle_radius_px: Optional[Callable[[Handle3D], float]] = None,
+        point_depth: Optional[Callable[[Tuple[float, float, float]], Optional[float]]] = None,
         slack_px: float = 0.0,
         validate: bool = True,
     ) -> Tuple[Optional[str], Optional[str], Optional[Tuple[float, float, float]]]:
@@ -657,11 +667,66 @@ class OverlayEngine:
                 return None
             return world_to_display(world)
 
+        def effective_handle_radius(item: Handle3D) -> float:
+            base = float(item.radius_px)
+            if handle_radius_px is not None:
+                try:
+                    extra = float(handle_radius_px(item))
+                    if math.isfinite(extra) and extra > base:
+                        return extra
+                except Exception:
+                    pass
+            return base
+
+        def depth_for(data_xyz: Tuple[float, float, float]) -> float:
+            if point_depth is not None:
+                try:
+                    depth = point_depth(data_xyz)
+                    if depth is not None and math.isfinite(float(depth)):
+                        return float(depth)
+                except Exception:
+                    pass
+            return 0.0
+
+        def pick_best_handle(hits: List[Tuple[float, float, int, Handle3D]]) -> Handle3D:
+            # 1.x 口径：优先离鼠标最近的；重叠在 4px 内的多个手柄（如前后面对齐）取离相机更近的。
+            nearest = min(hit[0] for hit in hits)
+            tied = [hit for hit in hits if hit[0] <= nearest + 4.0]
+            return min(tied, key=lambda hit: (hit[1], hit[0], -hit[2]))[3]
+
+        def box_edge_distance(item: Box3D) -> Optional[float]:
+            bounds = item.bounds_data
+            xs = (float(bounds[0][0]), float(bounds[0][1]))
+            ys = (float(bounds[1][0]), float(bounds[1][1]))
+            es = (float(bounds[2][0]), float(bounds[2][1]))
+            projected_corners = []
+            for ix in (0, 1):
+                for iy in (0, 1):
+                    for ie in (0, 1):
+                        pt = project_point((xs[ix], ys[iy], es[ie]))
+                        if pt is None:
+                            return None
+                        projected_corners.append((ix, iy, ie, pt))
+            best_dist: Optional[float] = None
+            for i in range(len(projected_corners)):
+                a = projected_corners[i]
+                for j in range(i + 1, len(projected_corners)):
+                    b = projected_corners[j]
+                    if (a[0] != b[0]) + (a[1] != b[1]) + (a[2] != b[2]) != 1:
+                        continue
+                    dist = self._distance_point_segment(vp, a[3], b[3])
+                    if best_dist is None or dist < best_dist:
+                        best_dist = dist
+            return best_dist
+
         layers = self._ordered_layers(view_id)
         for layer in reversed(layers):
             indexed = list(enumerate(layer._items))
             indexed.sort(key=lambda pair: (_priority_3d(pair[1]), -pair[0]))
-            for _index, item in indexed:
+            handle_hits: List[Tuple[float, float, int, Handle3D]] = []
+            box_edge_hits: List[Tuple[float, float, int, Box3D, Optional[Tuple[float, float, float]]]] = []
+            box_body_hits: List[Tuple[float, float, int, Box3D, Tuple[float, float, float]]] = []
+            for index, item in indexed:
                 style = item.style
                 if not style.visible:
                     continue
@@ -669,10 +734,54 @@ class OverlayEngine:
                     projected = project_point(item.data_xyz)
                     if projected is not None:
                         distance = math.hypot(vp[0] - projected[0], vp[1] - projected[1])
-                        if distance <= float(item.radius_px) + float(slack_px):
-                            world = data_to_world(item.data_xyz) if data_to_world else None
-                            return item.hit_id, item.hit_id, world
-                elif isinstance(item, Point3D):
+                        if distance <= effective_handle_radius(item) + float(slack_px):
+                            handle_hits.append((distance, depth_for(item.data_xyz), index, item))
+                    continue
+                if handle_hits:
+                    chosen = pick_best_handle(handle_hits)
+                    world = data_to_world(chosen.data_xyz) if data_to_world else None
+                    return chosen.hit_id, chosen.hit_id, world
+                if isinstance(item, Box3D):
+                    if item.selectable_faces and data_to_world is not None:
+                        bounds = item.bounds_data
+                        corner_lo = data_to_world(
+                            (float(bounds[0][0]), float(bounds[1][0]), float(bounds[2][0]))
+                        )
+                        corner_hi = data_to_world(
+                            (float(bounds[0][1]), float(bounds[1][1]), float(bounds[2][1]))
+                        )
+                        if corner_lo is not None and corner_hi is not None:
+                            world_min = [min(corner_lo[i], corner_hi[i]) for i in range(3)]
+                            world_max = [max(corner_lo[i], corner_hi[i]) for i in range(3)]
+                            volume = max(
+                                0.0,
+                                (world_max[0] - world_min[0])
+                                * (world_max[1] - world_min[1])
+                                * (world_max[2] - world_min[2]),
+                            )
+                            hit = self._ray_box_hit(ray, world_min, world_max)
+                            edge_dist = box_edge_distance(item)
+                            if edge_dist is not None and edge_dist <= 10.0 + float(slack_px):
+                                center_world = tuple(
+                                    (world_min[i] + world_max[i]) * 0.5 for i in range(3)
+                                )
+                                box_edge_hits.append(
+                                    (edge_dist, volume, index, item, hit if hit is not None else center_world)
+                                )
+                            if hit is not None:
+                                origin = np.asarray(ray.origin_world, dtype=np.float64)
+                                entry_dist = float(np.linalg.norm(np.asarray(hit, dtype=np.float64) - origin))
+                                box_body_hits.append((volume, entry_dist, index, item, hit))
+                    continue
+                if box_edge_hits:
+                    nearest_edge = min(entry[0] for entry in box_edge_hits)
+                    tied_edges = [entry for entry in box_edge_hits if entry[0] <= nearest_edge + 4.0]
+                    best_edge = min(tied_edges, key=lambda entry: (entry[1], entry[0], -entry[2]))
+                    return best_edge[3].hit_id, best_edge[3].hit_id, best_edge[4]
+                if box_body_hits:
+                    best_body = min(box_body_hits, key=lambda entry: (entry[0], entry[1], -entry[2]))
+                    return best_body[3].hit_id, best_body[3].hit_id, best_body[4]
+                if isinstance(item, Point3D):
                     projected = project_point(item.data_xyz)
                     if projected is not None:
                         distance = math.hypot(vp[0] - projected[0], vp[1] - projected[1])
@@ -686,21 +795,6 @@ class OverlayEngine:
                         if distance <= 8.0 + float(slack_px):
                             world = data_to_world(item.data_xyz) if data_to_world else None
                             return item.id, None, world
-                elif isinstance(item, Box3D):
-                    if item.selectable_faces and data_to_world is not None:
-                        bounds = item.bounds_data
-                        corner_lo = data_to_world(
-                            (float(bounds[0][0]), float(bounds[1][0]), float(bounds[2][0]))
-                        )
-                        corner_hi = data_to_world(
-                            (float(bounds[0][1]), float(bounds[1][1]), float(bounds[2][1]))
-                        )
-                        if corner_lo is not None and corner_hi is not None:
-                            world_min = [min(corner_lo[i], corner_hi[i]) for i in range(3)]
-                            world_max = [max(corner_lo[i], corner_hi[i]) for i in range(3)]
-                            hit = self._ray_box_hit(ray, world_min, world_max)
-                            if hit is not None:
-                                return item.hit_id, item.hit_id, hit
                 elif isinstance(item, Polyline3D):
                     projected_points: List[Tuple[float, float]] = []
                     for point in item.points:
@@ -710,9 +804,9 @@ class OverlayEngine:
                             break
                         projected_points.append(projected)
                     if len(projected_points) >= 2:
-                        for index in range(len(projected_points) - 1):
+                        for idx in range(len(projected_points) - 1):
                             distance = self._distance_point_segment(
-                                vp, projected_points[index], projected_points[index + 1]
+                                vp, projected_points[idx], projected_points[idx + 1]
                             )
                             if distance <= 4.0 + float(slack_px):
                                 world = None
@@ -726,6 +820,18 @@ class OverlayEngine:
                                     )
                                     world = data_to_world(tuple(float(v) for v in nearest))
                                 return item.id, None, world
+            if handle_hits:
+                chosen = pick_best_handle(handle_hits)
+                world = data_to_world(chosen.data_xyz) if data_to_world else None
+                return chosen.hit_id, chosen.hit_id, world
+            if box_edge_hits:
+                nearest_edge = min(entry[0] for entry in box_edge_hits)
+                tied_edges = [entry for entry in box_edge_hits if entry[0] <= nearest_edge + 4.0]
+                best_edge = min(tied_edges, key=lambda entry: (entry[1], entry[0], -entry[2]))
+                return best_edge[3].hit_id, best_edge[3].hit_id, best_edge[4]
+            if box_body_hits:
+                best_body = min(box_body_hits, key=lambda entry: (entry[0], entry[1], -entry[2]))
+                return best_body[3].hit_id, best_body[3].hit_id, best_body[4]
         return None, None, None
 
     @staticmethod

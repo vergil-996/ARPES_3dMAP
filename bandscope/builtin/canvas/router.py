@@ -105,17 +105,24 @@ class InputRouter:
             return
         tool_id = str(getattr(tool, "tool_id", "") or "")
         group = str(getattr(tool, "exclusivity_group", "") or DEFAULT_EXCLUSIVITY_GROUP)
-        try:
-            tool.on_activate(self.view_id)
-        except Exception:
-            self._logger.exception("工具激活失败（tool_id=%s）", tool_id)
-            return
+        resolved_owner = str(owner_plugin_id or getattr(provider, "owner_plugin_id", "") or "")
+        # 先写入活动工具引用再回调 on_activate，保证工具在激活回调内查询 active_tool 与按钮状态一致。
         self._tool = tool
         self.tool_id = tool_id
         self.exclusivity_group = group
         self.provider = provider
-        self.owner_plugin_id = str(owner_plugin_id or getattr(provider, "owner_plugin_id", "") or "")
+        self.owner_plugin_id = resolved_owner
         self._set_camera_locked(False)
+        try:
+            tool.on_activate(self.view_id)
+        except Exception:
+            self._tool = None
+            self.tool_id = ""
+            self.exclusivity_group = ""
+            self.provider = None
+            self.owner_plugin_id = ""
+            self._logger.exception("工具激活失败（tool_id=%s）", tool_id)
+            return
 
     def deactivate(
         self,

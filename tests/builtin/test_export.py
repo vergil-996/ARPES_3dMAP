@@ -512,13 +512,17 @@ class ExportPluginRuntimeTests(unittest.TestCase):
         self.assertEqual(direct_rejected.error_code, "unsupported_format")
         self.assertFalse(no_fig.exists())
 
-        # 导出菜单与 list_formats 一致
+        # 顶栏「导出」按第 3 阶段契约打开出版图窗口，不再是格式菜单；
+        # 按页数据导出改由悬浮工具栏的「导出结果」承担，菜单与 list_formats 一致。
         self.assertTrue(workspace.activate_page(page_id3).ok)
-        from bandscope.builtin.export.ui import export_toolbar_widget
+        from bandscope.builtin.export.ui import export_toolbar_widget, tool_export_widget
         button = export_toolbar_widget(None, ctx)
-        menu_texts = [action.text() for action in button.menu().actions()]
-        self.assertEqual(menu_texts, ["导出为 NPZ…"])
+        self.assertIsNone(button.menu())
         button.deleteLater()
+        tool_button = tool_export_widget(None, ctx)
+        menu_texts = [action.text() for action in tool_button.menu().actions()]
+        self.assertEqual(menu_texts, ["导出为 NPZ…"])
+        tool_button.deleteLater()
 
     def test_provider_payload_exception_is_explicit_and_never_falls_back(self):
         runtime = self._boot()

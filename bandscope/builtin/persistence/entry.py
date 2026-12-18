@@ -2,21 +2,24 @@
 """builtin.persistence 插件入口：注册 core.persistence、右键配方菜单与命令。"""
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
 from bandscope.contracts.plugin import BandScopePlugin, PluginContext
 from bandscope.contracts.services import (
+    CORE_CANVAS,
     CORE_PERSISTENCE,
     CORE_SHELL,
+    CORE_WORKSPACE,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
     EXT_AGENT_TOOLS,
     EXT_UI_SLOTS,
+    EXT_VOLUME_DISPLAY_HOOKS,
     SERVICE_CONTRACT_VERSION,
 )
-from bandscope.contracts.ui import AnchorSpec, SlotContribution
+from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
 
 from .service import COMMAND_LOAD_RECIPE, COMMAND_SAVE_RECIPE, PersistenceService
 
@@ -25,6 +28,7 @@ PLUGIN_VERSION = "2.0.0"
 
 SLOT_SAVE_RECIPE = "builtin.persistence:menu_save_recipe"
 SLOT_LOAD_RECIPE = "builtin.persistence:menu_load_recipe"
+SLOT_RECOMPUTE_RESTORED_EFFECT = "builtin.persistence:menu_recompute_restored_effect"
 
 
 def _resolve_service(ctx: Any) -> Any:
@@ -41,60 +45,237 @@ def _resolve_shell(ctx: Any) -> Any:
         return None
 
 
-def _run_save_recipe(ctx: Any) -> None:
+def _show_feedback(
+    ctx: Any,
+    ok: bool,
+    message: str,
+    placeholder_page_ids: Sequence[str] = (),
+) -> None:
+    """向用户展示保存/载入结果：优先外壳 toast，缺外壳时回退消息框。"""
+    text = str(message or "").strip()
+    placeholders = tuple(str(item) for item in (placeholder_page_ids or ()))
+    if ok and placeholders:
+        suffix = f"（{len(placeholders)} 个缺失插件占位页，页面记录已无损保留）"
+        if suffix not in text:
+            text = (text or "视图配方已载入。") + suffix
+    level = "success"
+    if not ok:
+        level = "error"
+    elif placeholders:
+        level = "warning"
+    shell = _resolve_shell(ctx)
+    if shell is not None:
+        try:
+            shell.show_toast(level, text or ("操作成功。" if ok else "操作失败。"))
+            return
+        except Exception:
+            pass
     try:
-        from PyQt5.QtWidgets import QFileDialog
+        from PyQt5.QtWidgets import QApplication, QMessageBox
+
+        if QApplication.instance() is not None:
+            box = QMessageBox.information if ok else QMessageBox.warning
+            box(None, "视图复现", text or ("操作成功。" if ok else "操作失败。"))
     except Exception:
-        return
-    path, _selected = QFileDialog.getSaveFileName(
-        None,
+        pass
+
+
+def _choose_save_path(parent: Any = None) -> str:
+    try:
+        from bandscope.ui.file_dialogs import RememberingFileDialog
+    except Exception:
+        return ""
+    path, _selected = RememberingFileDialog.getSaveFileName(
+        parent,
         "保存视图配方",
         "",
         "BandScope 视图复现文件 (*.bsview.json);;JSON 文件 (*.json)",
     )
-    if not path:
-        return
-    shell = _resolve_shell(ctx)
-    if shell is not None:
-        try:
-            shell.execute_command(COMMAND_SAVE_RECIPE, target_path=str(path))
-            return
-        except Exception:
-            pass
-    service = _resolve_service(ctx)
-    if service is not None:
-        try:
-            service.save_recipe(str(path))
-        except Exception:
-            pass
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if not lowered.endswith(".bsview.json") and not lowered.endswith(".json"):
+        text += ".bsview.json"
+    return text
 
 
-def _run_load_recipe(ctx: Any) -> None:
+def _choose_load_path(parent: Any = None) -> str:
     try:
-        from PyQt5.QtWidgets import QFileDialog
+        from bandscope.ui.file_dialogs import RememberingFileDialog
     except Exception:
-        return
-    path, _selected = QFileDialog.getOpenFileName(
-        None,
+        return ""
+    path, _selected = RememberingFileDialog.getOpenFileName(
+        parent,
         "载入视图配方",
         "",
-        "BandScope 视图复现文件 (*.bsview.json *.json);;所有文件 (*)",
+        "BandScope 视图复现文件 (*.bsview.json);;JSON 文件 (*.json);;所有文件 (*)",
     )
+    return str(path or "").strip()
+
+
+def _prompt_relocate_source(info: Mapping[str, Any], parent: Any = None) -> Optional[str]:
+    """交互式重定位原始数据源；离屏自动化环境不弹模态框，直接返回 None。"""
+    try:
+        from PyQt5.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return None
+        if str(app.platformName() or "").lower() in ("offscreen", "minimal"):
+            return None
+        from bandscope.ui.file_dialogs import RememberingFileDialog
+
+        label = str(info.get("display_name") or info.get("file_name") or info.get("source_id") or "")
+        caption = "定位复用的原始数据"
+        if label:
+            caption = f"{caption}：{label}"
+        path, _selected = RememberingFileDialog.getOpenFileName(
+            parent,
+            caption,
+            "",
+            "数据文件 (*.npz *.mat);;NumPy 数据 (*.npz);;MATLAB 数据 (*.mat);;所有文件 (*)",
+        )
+        text = str(path or "").strip()
+        return text or None
+    except Exception:
+        return None
+
+
+def _receipt_fields(command_receipt: Any) -> Tuple[bool, str, str, Tuple[str, ...], Optional[str]]:
+    """从外壳 CommandReceipt/PersistenceReceipt 中提取统一结果字段。"""
+    if command_receipt is None:
+        return False, "command_failed", "命令未返回回执。", (), None
+    if not bool(getattr(command_receipt, "ok", False)):
+        code = str(getattr(command_receipt, "code", "") or "command_failed")
+        message = str(getattr(command_receipt, "message", "") or "").strip()
+        if code == "unknown_command":
+            message = "持久化命令不可用：持久化插件可能尚未激活。"
+        return False, code, message or "命令执行失败。", (), None
+    result = getattr(command_receipt, "result", None)
+    if result is None:
+        return False, "invalid_result", "命令未返回结果回执。", (), None
+    ok = bool(getattr(result, "ok", False))
+    code = str(getattr(result, "code", "") or ("ok" if ok else "failed"))
+    message = str(getattr(result, "message", "") or "").strip()
+    placeholders = tuple(
+        str(item) for item in (getattr(result, "placeholder_page_ids", ()) or ())
+    )
+    path = getattr(result, "path", None)
+    return ok, code, message, placeholders, path
+
+
+def _run_save_recipe(
+    ctx: Any,
+    *,
+    dialog: Optional[Any] = None,
+    feedback: Optional[Any] = None,
+) -> Optional[Tuple[bool, str]]:
+    path = ""
+    try:
+        path = str((dialog() if callable(dialog) else _choose_save_path()) or "").strip()
+    except Exception as exc:
+        message = f"无法打开保存对话框：{exc}"
+        (feedback or (lambda ok, text, ids=(): _show_feedback(ctx, ok, text, ids)))(False, message)
+        return False, message
     if not path:
-        return
+        return None
+    lowered = path.lower()
+    if not lowered.endswith(".bsview.json") and not lowered.endswith(".json"):
+        path += ".bsview.json"
+    notify = feedback or (lambda ok, text, ids=(): _show_feedback(ctx, ok, text, ids))
     shell = _resolve_shell(ctx)
     if shell is not None:
         try:
-            shell.execute_command(COMMAND_LOAD_RECIPE, source_path=str(path))
-            return
-        except Exception:
-            pass
-    service = _resolve_service(ctx)
-    if service is not None:
+            command_receipt = shell.execute_command(COMMAND_SAVE_RECIPE, target_path=str(path))
+        except Exception as exc:
+            message = f"保存视图配方失败：{exc}"
+            notify(False, message)
+            return False, message
+        ok, code, message, placeholders, _written = _receipt_fields(command_receipt)
+    else:
+        service = _resolve_service(ctx)
+        if service is None:
+            message = "保存视图配方失败：持久化服务不可用。"
+            notify(False, message)
+            return False, message
         try:
-            service.load_recipe(str(path))
-        except Exception:
-            pass
+            result = service.save_recipe(str(path))
+        except Exception as exc:
+            message = f"保存视图配方失败：{exc}"
+            notify(False, message)
+            return False, message
+        ok = bool(getattr(result, "ok", False))
+        code = str(getattr(result, "code", "") or ("ok" if ok else "failed"))
+        message = str(getattr(result, "message", "") or "").strip()
+        placeholders = tuple(getattr(result, "placeholder_page_ids", ()) or ())
+    if ok:
+        notify(True, message or "视图配方已保存。", placeholders)
+        return True, message
+    failure = message or f"保存视图配方失败（{code}）"
+    notify(False, failure)
+    return False, failure
+
+
+def _run_load_recipe(
+    ctx: Any,
+    *,
+    dialog: Optional[Any] = None,
+    feedback: Optional[Any] = None,
+    relocate_paths: Optional[Mapping[str, Any]] = None,
+) -> Optional[Tuple[bool, str]]:
+    path = ""
+    try:
+        path = str((dialog() if callable(dialog) else _choose_load_path()) or "").strip()
+    except Exception as exc:
+        message = f"无法打开载入对话框：{exc}"
+        (feedback or (lambda ok, text, ids=(): _show_feedback(ctx, ok, text, ids)))(False, message)
+        return False, message
+    if not path:
+        return None
+    notify = feedback or (lambda ok, text, ids=(): _show_feedback(ctx, ok, text, ids))
+    shell = _resolve_shell(ctx)
+    if shell is not None:
+        try:
+            kwargs: Dict[str, Any] = {"source_path": str(path)}
+            if relocate_paths is not None:
+                kwargs["relocate_paths"] = dict(relocate_paths)
+            command_receipt = shell.execute_command(COMMAND_LOAD_RECIPE, **kwargs)
+        except Exception as exc:
+            message = f"载入视图配方失败：{exc}"
+            notify(False, message)
+            return False, message
+        ok, code, message, placeholders, _loaded = _receipt_fields(command_receipt)
+    else:
+        service = _resolve_service(ctx)
+        if service is None:
+            message = "载入视图配方失败：持久化服务不可用。"
+            notify(False, message)
+            return False, message
+        try:
+            result = service.load_recipe(
+                str(path),
+                relocate=lambda info: (
+                    str(relocate_paths.get(str(info.get("source_id")) or ""))
+                    if isinstance(relocate_paths, Mapping)
+                    and relocate_paths.get(str(info.get("source_id")) or "")
+                    else _prompt_relocate_source(info)
+                ),
+            )
+        except Exception as exc:
+            message = f"载入视图配方失败：{exc}"
+            notify(False, message)
+            return False, message
+        ok = bool(getattr(result, "ok", False))
+        code = str(getattr(result, "code", "") or ("ok" if ok else "failed"))
+        message = str(getattr(result, "message", "") or "").strip()
+        placeholders = tuple(getattr(result, "placeholder_page_ids", ()) or ())
+    if ok:
+        notify(True, message or "视图配方已载入。", placeholders)
+        return True, message
+    failure = message or f"载入视图配方失败（{code}）"
+    notify(False, failure)
+    return False, failure
 
 
 def save_recipe_menu_action(ctx: PluginContext):
@@ -117,6 +298,66 @@ def load_recipe_menu_action(ctx: PluginContext):
     return action
 
 
+def _has_restored_effect(context: Any) -> bool:
+    params = getattr(context, "page_params", None)
+    return bool(isinstance(params, Mapping) and params.get("_restored_effect"))
+
+
+_CONTEXT_MENU_PAGE_BY_PLUGIN: Dict[int, str] = {}
+
+
+def recompute_restored_effect_menu_action(ctx: PluginContext):
+    """1.x `_append_recipe_actions`：仅 3D 复现冻结效果页显示「使用当前插件重新计算效果」。"""
+    from PyQt5.QtWidgets import QAction
+
+    workspace = None
+    try:
+        workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+    except Exception:
+        pass
+    page = None
+    menu_page_id = _CONTEXT_MENU_PAGE_BY_PLUGIN.get(id(ctx), "")
+    if menu_page_id and workspace is not None:
+        try:
+            page = workspace.get_page(menu_page_id)
+        except Exception:
+            page = None
+    if page is None and workspace is not None:
+        try:
+            page = workspace.active_page()
+        except Exception:
+            page = None
+    provenance = getattr(page, "provenance", None) if page is not None else None
+    params = provenance.get("params") if isinstance(provenance, Mapping) else None
+    if not (isinstance(params, Mapping) and params.get("_restored_effect")):
+        return None
+    has_hooks = False
+    try:
+        has_hooks = bool(tuple(ctx.contributions(EXT_VOLUME_DISPLAY_HOOKS) or ()))
+    except Exception:
+        has_hooks = False
+    action = QAction("使用当前插件重新计算效果")
+    action.setObjectName(SLOT_RECOMPUTE_RESTORED_EFFECT)
+    action.setEnabled(has_hooks)
+    page_id = str(getattr(page, "page_id", "") or "")
+
+    def _release(_checked: bool = False, _ctx: Any = ctx, _page_id: str = page_id) -> None:
+        ws = None
+        try:
+            ws = _ctx.get_service(CORE_WORKSPACE, required=False)
+        except Exception:
+            ws = None
+        if ws is None or not _page_id:
+            return
+        try:
+            ws.update_page_params(_page_id, {"_restored_effect": None}, recompute=True)
+        except Exception:
+            pass
+
+    action.triggered.connect(_release)
+    return action
+
+
 class PersistencePlugin(BandScopePlugin):
     """随附配方持久化插件。"""
 
@@ -134,24 +375,16 @@ class PersistencePlugin(BandScopePlugin):
         service = PersistenceService(ctx)
         self._service = service
         ctx.register_service(CORE_PERSISTENCE, service, version=SERVICE_CONTRACT_VERSION)
+        # 1.x：视图右键菜单不常驻保存/载入配方；仅在 3D 复现冻结效果页显示重算入口。
         ctx.contribute(
             EXT_UI_SLOTS,
             SlotContribution(
-                item_id=SLOT_SAVE_RECIPE,
+                item_id=SLOT_RECOMPUTE_RESTORED_EFFECT,
                 slot_id="canvas.context_menu",
                 anchor=AnchorSpec(relative_to="anchor:ctx.recipe", position="after"),
                 order=10.0,
-                action_factory=save_recipe_menu_action,
-            ),
-        )
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_LOAD_RECIPE,
-                slot_id="canvas.context_menu",
-                anchor=AnchorSpec(relative_to="anchor:ctx.recipe", position="after"),
-                order=20.0,
-                action_factory=load_recipe_menu_action,
+                when=VisibilityPredicate(view_kinds=("3d",), predicate=_has_restored_effect),
+                action_factory=recompute_restored_effect_menu_action,
             ),
         )
         ctx.contribute(
@@ -192,8 +425,24 @@ class PersistencePlugin(BandScopePlugin):
         ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_DEACTIVATED, self._on_plugin_deactivated)
+        ctx.subscribe("builtin.canvas.context_menu_requested", self._on_context_menu_requested)
+        ctx.subscribe("builtin.canvas.context_menu_closed", self._on_context_menu_closed)
         # 自身激活/热重载时扫描工作区已有页面，重建缺失插件占位页型与视图挂载。
         service.on_plugin_activated({"plugin_id": PLUGIN_ID})
+
+    def _on_context_menu_requested(self, payload: Any = None) -> None:
+        ctx = self._ctx
+        if ctx is None:
+            return
+        if isinstance(payload, Mapping) and payload.get("page_id"):
+            _CONTEXT_MENU_PAGE_BY_PLUGIN[id(ctx)] = str(payload.get("page_id") or "")
+        else:
+            _CONTEXT_MENU_PAGE_BY_PLUGIN.pop(id(ctx), None)
+
+    def _on_context_menu_closed(self, payload: Any = None) -> None:
+        ctx = self._ctx
+        if ctx is not None:
+            _CONTEXT_MENU_PAGE_BY_PLUGIN.pop(id(ctx), None)
 
     def _on_kernel_event(self, payload: Any = None) -> None:
         self._ensure_commands()
@@ -218,10 +467,16 @@ class PersistencePlugin(BandScopePlugin):
         if shell is None:
             return
 
-        def _save_recipe(target_path=None, **_kwargs):
-            return service.save_recipe(target_path)
+        def _save_recipe(target_path=None, page_id=None, publication=None, **_kwargs):
+            return service.save_recipe(
+                target_path,
+                **{
+                    "page_id": page_id,
+                    "publication": publication,
+                },
+            )
 
-        def _load_recipe(source_path=None, **_kwargs):
+        def _load_recipe(source_path=None, relocate_paths=None, **_kwargs):
             if source_path is None or not str(source_path).strip():
                 from bandscope.contracts.persistence import PersistenceReceipt
                 from bandscope.contracts.errors import ErrorCode
@@ -231,7 +486,22 @@ class PersistencePlugin(BandScopePlugin):
                     code=ErrorCode.INVALID_PARAMS.value,
                     message="load_recipe 需要 source_path 参数。",
                 )
-            return service.load_recipe(str(source_path))
+
+            def _relocate(info):
+                if isinstance(relocate_paths, Mapping):
+                    for key in (
+                        info.get("source_id"),
+                        info.get("content_id"),
+                        info.get("file_name"),
+                    ):
+                        if not key:
+                            continue
+                        value = relocate_paths.get(str(key))
+                        if isinstance(value, str) and value.strip():
+                            return value.strip()
+                return _prompt_relocate_source(info)
+
+            return service.load_recipe(str(source_path), relocate=_relocate)
 
         for command_id, title, handler in (
             (COMMAND_SAVE_RECIPE, "保存视图配方", _save_recipe),
@@ -262,6 +532,8 @@ class PersistencePlugin(BandScopePlugin):
         self._command_disposables.clear()
         service = self._service
         self._service = None
+        if self._ctx is not None:
+            _CONTEXT_MENU_PAGE_BY_PLUGIN.pop(id(self._ctx), None)
         self._ctx = None
         if service is not None:
             service.dispose()
@@ -280,7 +552,9 @@ __all__ = [
     "PLUGIN_VERSION",
     "PersistencePlugin",
     "SLOT_LOAD_RECIPE",
+    "SLOT_RECOMPUTE_RESTORED_EFFECT",
     "SLOT_SAVE_RECIPE",
     "load_recipe_menu_action",
+    "recompute_restored_effect_menu_action",
     "save_recipe_menu_action",
 ]

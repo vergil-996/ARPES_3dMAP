@@ -10,16 +10,16 @@ python -m compileall -q bandscope plugins scripts tests start.py
 python -m unittest tests.kernel.test_packaging_trust tests.kernel.test_plugin_manager tests.kernel.test_plugin_store tests.kernel.test_projects_trial tests.kernel.test_selftest_runner -v
 python -m unittest tests.builtin.test_updates_catalog tests.builtin.test_updates_official_download tests.builtin.test_updates_service tests.release.test_publish_matelab -v
 python scripts/release/sign_plugin.py --check-only
-python scripts/release/build_plugin.py flat_band_opacity --output-dir release
+python scripts/validation/verify_v2_plugin_release.py
 ```
 
-签名密钥核对见下文「插件签名密钥」第 4 步。`scripts/validation/verify_plugin_release_flow.py` 依赖已删除的 1.x 扩展模块，属于 1.x 历史遗留、已失效（未删除，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)），不再作为发布前检查。
+新版预检在临时目录用测试密钥打包并验签全部四个官方插件，检查跨版本目录、MatElab 文件集、客户端模拟下载、插件双自测、生命周期与核心服务回退。预检不联网，不写正式产物。正式签名密钥核对见下文「插件签名密钥」第 4 步。`scripts/validation/verify_plugin_release_flow.py` 依赖已删除的 1.x 扩展模块，属于 1.x 历史遗留、已失效（未删除，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)），不再作为发布前检查。
 
 版本引用点（改版本号时逐一核对）：`bandscope/app_metadata.py` 的 `APP_VERSION` 是主版本号，标签校验与构建脚本都以它为准；`bandscope/kernel/compat.py` 的 `KERNEL_APP_VERSION` 是插件清单与打包默认核对的主程序版本；`bandscope/builtin/product_manifest.json` 的 `target_app_version` 与 `contracts_version` 声明 2.0 目标版本与契约版本；`packaging/windows/BandScope.iss` 的默认 `AppVersion` 同步到当前版本；`README.md` 顶部“当前源码版本”与更新段落同步更新。`bandscope/contracts/__init__.py` 的 `CONTRACTS_VERSION`（当前 `2.0-rc1`）只在契约发版时变更。`.github/workflows/release.yml` 动态读取 `APP_VERSION` 校验标签并传给安装器，不写死版本。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
 
 **发布准备阶段不在本机跑全量回归，完整回归由 CI 在标签上执行**（2026-12-14 约定）。发布准备只改版本号、README、发布说明与安装器脚本默认值，与标签提交几乎相同；本机依赖比 CI 旧，“本机全绿”证明力弱；历史上卡住发布的失败（v1.22.2 插件目录内容冲突、v1.23.0 依赖版本断言、v1.24.0 像素容差、v1.27.0 首次标签的 `test_stdio`）都是 CI 才发现的。开发完成后的全量回归仍然要跑，见[测试指南](testing.md)；测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
 
-插件目录的内容冲突（同一 id/version 换了内容）只能在 CI 发现：本机重打包的摘要与线上目录不同（见下文「本机与线上的摘要口径」），在本机做 `--merge` 试聚合会把未改动的插件误判成内容被替换。插件源码改了就提升插件版本。
+插件目录的内容冲突（同一 id/version 换了内容）只能在 CI 发现：本机重打包的摘要与线上目录不同（见下文「本机与线上的摘要口径」），在本机做 `--merge` 比对会把未改动的插件误判成内容被替换。插件源码改了就提升插件版本。
 
 开发阶段的本机全量回归不能替代 CI：本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（现行对话框交互测试见 `tests/builtin/test_calibration_plugin.py`，旧 `tests/ui/test_momentum_calibration_dialog.py` 已随 Wave 5 删除，不再作为入口），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
 
@@ -73,9 +73,9 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 
   未带代理时实测报 `Failed to connect to github.com port 443`。
 - **MatElab（代理关闭）**：`eln.iphy.ac.cn:61262` 是所内直连，代理开启时连不上。
-  GitHub Release 与安装包校验完成后必须停下，**等待维护者关闭代理**，再执行发布脚本；
+  GitHub Release 与安装包校验完成后必须停下，**等待维护者关闭代理**，再执行在线发布；
   不能在代理仍开启时反复重试，也不要自行切换维护者的代理。
-- **收尾提交（代理再次开启）**：MatElab 校验完成后通常还有计划/交接文档要提交；
+- **收尾提交（代理再次开启）**：MatElab 发布完成后通常还有计划/交接文档要提交；
   推送需要维护者重新开启代理。代理仍关闭时保留本地提交并明确告知「待补推」，
   不得写成已推送——v1.14.4 发布时就是这种状态。
 - **状态检查**：`gh` CLI 在本机未安装；CI 进度与 Release 资产可用网页
@@ -94,16 +94,24 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 
 - 普通提交和 PR 运行共享测试工作流；版本标签 `vX.Y.Z` 触发发布工作流。
 - 测试任务失败时不会创建 Release，可以修正后把标签改指新提交再推：`git tag -f vX.Y.Z <commit>` 加 `git push --force origin vX.Y.Z`。一旦 Release 已经创建就不要再移动标签，改发补丁版本（v1.22.2 的插件目录冲突、v1.23.0 的依赖版本断言都是先在 tag 上失败，再移动标签重跑）。
-- 普通提交与 PR 的测试工作流先编译（`compileall -q bandscope plugins scripts tests start.py`），再以 `BANDSCOPE_INVARIANTS_STRICT=1` 运行架构不变量守护 `tests.architecture.test_pluginization_invariants`，最后按 `tests/` 子目录逐个 `python -m unittest discover -s "tests/$d" -t .` 分段回归（跳过 `support` 与 `__pycache__`）。单进程连续跑大量 Qt/VTK 测试可能被原生崩溃静默打断，分段多进程是刻意安排。
+- 标签、普通提交与 PR 共用 `.github/workflows/tests.yml`。标签额外运行 `check_release_version.py`，核对宿主、内核、产品清单、契约、随附插件目录、两处信任公钥、安装器和 README。然后编译（`compileall -q bandscope plugins scripts tests start.py`），再以 `BANDSCOPE_INVARIANTS_STRICT=1` 运行架构不变量守护 `tests.architecture.test_pluginization_invariants`，最后按 `tests/` 子目录逐个 `python -m unittest discover -s "tests/$d" -t .` 分段回归（跳过 `support` 与 `__pycache__`）。单进程连续跑大量 Qt/VTK 测试可能被原生崩溃静默打断，分段多进程是刻意安排。
 - 发布先检查标签与源码版本一致，再运行完整测试，构建 CPU / NVIDIA 安装包和独立插件包。
-- 插件任务按顺序执行：用 `scripts/release/build_plugin.py`（→ `bandscope.kernel.packaging`）打包 4 个官方插件（`flat_band_opacity`、`edc_waterfall`、`integral_demo`、`voxel_swarm_intro`）→ 校验签名密钥与内置公钥匹配（`scripts/release/sign_plugin.py --check-only`，使用 `bandscope.kernel.trust`）→ 签名插件包 → 用 `scripts/release/build_plugin_catalog.py` 聚合上一版目录并生成 `plugins-index.json`（→ `bandscope.builtin.updates.catalog`、`bandscope.kernel.packaging.inspect_package`、`bandscope.kernel.trust`）→ 签名目录。任一环节失败都不发布。构建脚本会打印本次针对的宿主版本与支持接口集合（`SUPPORTED_API_VERSIONS=("2.0",)`）；旧 1.x 包不再构建、不再进入目录。
+- 插件任务按顺序执行：用 `scripts/release/build_plugin.py`（→ `bandscope.kernel.packaging`）打包 4 个官方插件（`flat_band_opacity`、`edc_waterfall`、`integral_demo`、`voxel_swarm_intro`）→ 校验签名密钥与内置公钥匹配（`scripts/release/sign_plugin.py --check-only`，使用 `bandscope.kernel.trust`）→ 签名插件包 → 用 `scripts/release/build_plugin_catalog.py` 验签上一版目录并生成 `plugins-index.json`（→ `bandscope.builtin.updates.catalog`、`bandscope.kernel.packaging.inspect_package`、`bandscope.kernel.trust`）→ 签名目录 → 用 `publish_matelab.py --plugins-only --dry-run` 离线核对文件集、签名、大小与摘要。任一环节失败都不发布。构建脚本会打印本次针对的宿主版本与支持接口集合（`SUPPORTED_API_VERSIONS=("2.0",)`）；旧 1.x 包不再构建、不再进入目录。
 - 打包**必须可复现**：`.bsplugin` 的 zip 条目使用固定时间戳，摘要只由文件内容决定。历史版本沿用源文件 mtime，CI 的 checkout 又把它设成运行时刻，同一份源码每次发布会得到不同摘要，聚合上一版目录时会被「同 id/version 内容必须一致」判成内容被替换而失败——发生在标签推上去之后，只能再发一个补丁版本。插件源码没变时不要顺手改包内文件的编码或行尾，行尾差异同样会改变摘要。
 - **本机与线上的摘要口径**（v1.13.0 实测）：`.bsplugin` 的压缩字节取决于打包环境的 zlib/Python 版本。同一份源码，CI（Python 3.12，CRLF checkout）与本机（Python 3.14）打出的包**逐条目内容一致**（CRC、解压尺寸、行尾、条目顺序相同），但压缩后字节不同，sha256 因此不同。跨版本聚合依赖的是 CI 每次重建摘要稳定（例如 `flat_band_opacity 1.2.2` 在 v1.12.5 与 v1.13.0 两次 CI 打包中摘要相同，聚合通过）；本机重建的摘要**不能**与线上目录逐字比对，只能用来核对内容（条目 CRC/大小）与本地回归。
 - Windows 构建由 `packaging/pyinstaller/ARPES_3dMAP.spec`（CPU）与 `packaging/pyinstaller/ARPES_3dMAP_gpu.spec`（NVIDIA）收集 `bandscope.builtin` / `bandscope.contracts` / `bandscope.kernel` 子模块与随附插件数据文件，并验证基础包不含外部 `plugins/` 源码；`packaging/windows/BandScope.iss` 默认 `AppVersion` 为 2.0.0。
 - Windows 安装器签名脚本位于 `scripts/release/sign_windows.ps1`；所需 Secrets 沿用 `WINDOWS_SIGNING_PFX_BASE64`、`WINDOWS_SIGNING_PFX_PASSWORD`，时间戳变量为 `WINDOWS_TIMESTAMP_URL`。
 - GitHub Release 包含两个安装器、4 个官方插件包及对应 `.sha256`、`.bsplugin.sig`，以及目录 `plugins-index.json` 与 `.sig`。发布动作仍由维护者推送标签触发，文档整理不创建或推送标签。
-- 历史目录用 `--merge` 带进来：同一 id/version 一旦发布就不能换成不同内容，脚本会直接拒绝；有签名 sidecar 的上一版目录会先验签再聚合。
+- 标签 CI 必须下载上一版稳定 Release 的 `plugins-index.json` 和 `.sig`。保留 `--merge` 参数名，用已验签目录核对同一插件不能降级、同版不能换内容，默认修订号为上一版加一。缺文件、验签失败或修订号未递增均阻断发布。新目录只列本次四个包，每个 ID 一个版本，1.x 和旧版 2.x 资产仍在原 Release。这样两个源都能只用本次文件完成发布。不要绕过目录检查重试。
+- 两种构型在 Inno Setup 前分别执行 `scripts/validation/qa_wave6/qa6/frozen_static_check.py`，检查 15 个随附插件、清单、资源、外部插件泄漏及 CUDA 运行库。CI 对冻结程序临时阻断出站连接，在空目录执行 `--smoke --data-root`，超时或非零退出均失败。离屏首启不能证明真实显示器上的渲染效果或 CUDA 计算正确。
 - **Wave 5 收口未执行项**：NVIDIA 构建、冻结包与断网首启、真实 `deepseek-flash` 模型联调、真实 Blender `.blend` 导出回读、真实 Illustrator `.ai` 转换由 R0 在 Merge Gate 5 验收，本文档不记为已通过。
+
+## GitHub 发布后与 2.0 首发验收
+
+1. 从同一 Release 下载 CPU、NVIDIA 安装器、四个插件包、对应 SHA-256、插件签名和签名目录。按边车逐个核对摘要，使用下方完整 MatElab 命令加 `--dry-run` 检查文件集。只做离线检查时无需切换代理。
+2. 用上一正式版客户端检查更新，核对版本、资产名称、大小和 SHA-256，下载并验证安装器签名。在隔离配置中使用新客户端从 GitHub 获取目录并验签，下载、安装、启用至少一个官方插件，重启后复核。
+3. 2.0 首发额外使用装有 1.x 插件的 v1.28.0 测试环境实际升级。确认旧插件没有执行，能看到不兼容提示，主程序和核心服务正常启动，能从目录安装 2.0 兼容版并完成启停、卸载。另在干净环境断网启动两种安装版并检查基础功能。记录实测环境和结果，未完成项保留在交接中。
+4. GitHub 核对完成后显式等待维护者关闭代理，再进行 MatElab 在线操作。沿用首次插件链路验签例外和常规免回传约定。
 
 ## MatElab 更新源发布
 
@@ -121,13 +129,13 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 python scripts/release/publish_matelab.py --version 2.0.0 `
     --installer CPU=release/BandScope-2.0.0-Windows-x64-CPU-Setup.exe `
     --installer NVIDIA=release/BandScope-2.0.0-Windows-x64-NVIDIA-Setup.exe `
-    --notes release-notes.txt `
+    --notes release/release-notes-2.0.0.txt `
     --catalog release/plugins-index.json
 ```
 
 凭证取 `--username/--password`、`MATELAB_USER`/`MATELAB_PASSWORD` 环境变量或交互输入。安装包按官方分片接口上传（单片 8 MiB，带整包 SHA-256），随后以 `#file{name}` 引用创建发布记录；同一版本重复发布会因记录 uid 冲突被拒绝，需先在网页端删除旧记录。
 
-官方插件目录与插件包（`--catalog`，默认从目录所在目录取包，可用 `--plugin-dir` 指定）放在同一记录的「插件」模块里。脚本上传前会校验目录与各包签名、核对目录声明的宿主版本与 `--version` 一致，并逐个比对服务器回传摘要；`--dry-run` 只做本地校验并打印清单；`--attach-plugins` 给既有记录追加「插件」模块（不重传安装包，记录已有该模块时拒绝）；`--plugins-only` 用于不带安装包的测试记录。目录字节与 GitHub Release 上的完全相同，客户端按文件名在记录里解析。
+官方插件目录与插件包（`--catalog`，默认从目录所在目录取包，可用 `--plugin-dir` 指定）放在同一记录的「插件」模块里。脚本上传前会校验目录与各包签名、核对每个包与签名文件的大小及 SHA-256、目录声明的宿主版本与 `--version` 一致，并逐个比对服务器回传摘要；`--dry-run` 只做本地校验并打印清单；`--attach-plugins` 给既有记录追加「插件」模块（不重传安装包，记录已有该模块时拒绝）；`--plugins-only` 用于不带安装包的测试记录。目录字节与 GitHub Release 上的完全相同，客户端按文件名在记录里解析。
 
 实测注意（2026-10-16 首次实发）：
 

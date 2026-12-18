@@ -1,11 +1,12 @@
 from copy import deepcopy
 import math
 import uuid
-import weakref
 from collections.abc import Mapping
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QMimeData, QPoint, QRect, QRectF, QSize, Qt, QTimer, QSignalBlocker, pyqtSignal
+from PyQt5.QtCore import (
+    QEvent, QMimeData, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QSignalBlocker, pyqtSignal, pyqtSlot,
+)
 from PyQt5.QtGui import QColor, QDrag, QFontMetrics, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractSpinBox,
@@ -1014,6 +1015,20 @@ class _ParameterDialog(QDialog):
         super().closeEvent(event)
 
 
+class _PipelineThemeListener(QObject):
+    """让 Qt 在父窗口析构时断开连接，避免延迟销毁时回调已释放的 Python 闭包。"""
+
+    def apply(self, name):
+        if not sip.isdeleted(self):
+            widget = self.parent()
+            if widget is not None and not sip.isdeleted(widget):
+                widget.apply_theme(name)
+
+    @pyqtSlot()
+    def disconnect_theme(self):
+        theme.changed.disconnect(self.apply)
+
+
 class DenoisePipelineWidget(QWidget):
     pipeline_edited = pyqtSignal()
     pipeline_committed = pyqtSignal()
@@ -1090,22 +1105,10 @@ class DenoisePipelineWidget(QWidget):
 
         self.method_popup = _MethodPopup(self)
         self.method_popup.method_selected.connect(self._add_node)
-        reference = weakref.ref(self)
-
-        def on_theme_changed(name):
-            widget = reference()
-            if widget is not None and not sip.isdeleted(widget):
-                widget.apply_theme(name)
-
-        self._theme_listener = on_theme_changed
+        listener = _PipelineThemeListener(self)
+        self._theme_listener = listener.apply
         theme.changed.connect(self._theme_listener)
-
-        def on_destroyed():
-            theme.changed.disconnect(on_theme_changed)
-
-        on_theme_changed._destroy_listener = on_destroyed
-        self._theme_destroy_listener = on_destroyed
-        self.destroyed.connect(self._theme_destroy_listener)
+        self.destroyed.connect(listener.disconnect_theme)
         self._rebuild()
         self.apply_theme()
 

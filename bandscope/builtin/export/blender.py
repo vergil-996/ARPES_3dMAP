@@ -8,11 +8,9 @@
 from __future__ import annotations
 
 import copy
-import datetime
 import json
 import os
 import tempfile
-import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -151,16 +149,33 @@ def _page_record(ctx: Any, page_id: str) -> Any:
     return page
 
 
-def _default_camera() -> Dict[str, Any]:
-    return {
-        "position": (-260.0, -350.0, 280.0),
-        "focal_point": (100.0, 100.0, 100.0),
-        "view_up": (0.0, 0.0, -1.0),
-        "parallel_projection": False,
-        "parallel_scale": 120.0,
-        "view_angle": 35.0,
-        "clipping_range": (1.0, 2000.0),
-    }
+def _require_3d_snapshot(snapshot: Any) -> Any:
+    from bandscope.contracts.errors import ContractError, ErrorCode
+
+    view = str(getattr(snapshot, "view", "") or "")
+    family = str(getattr(snapshot, "view_family", "") or "")
+    if (view, family) != ("3d", "3d"):
+        raise ContractError(
+            ErrorCode.UNSUPPORTED_FORMAT,
+            "Blender 工程导出需要三维体数据页面。",
+        )
+    return snapshot
+
+
+def _capture_page_recipe(ctx: Any, page: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+    """同一时刻的 Schema 8 复现配方：经导出服务的公开冻结方法获取（1.x 每次冻结都带配方）。"""
+    from bandscope.contracts.services import CORE_EXPORT
+
+    page_id = str(getattr(page, "page_id", "") or "")
+    if not page_id:
+        return None, "missing scientific state"
+    capture = getattr(_services(ctx, CORE_EXPORT), "capture_view_recipe", None)
+    if not callable(capture):
+        return None, "missing scientific state"
+    try:
+        return copy.deepcopy(dict(capture(page_id))), ""
+    except Exception as exc:
+        return None, str(exc) or "missing scientific state"
 
 
 def publication_snapshot_from_data(
@@ -170,101 +185,50 @@ def publication_snapshot_from_data(
     view_recipe: Optional[Mapping[str, Any]] = None,
     source_session_id: Optional[str] = None,
     camera: Optional[Mapping[str, Any]] = None,
+    ctx: Any = None,
 ) -> Any:
-    """把只读 DataSnapshot 适配为旧 Blender 任务使用的 PublicationSnapshot。"""
-    from bandscope.contracts.data import DataSnapshot
+    """把只读 DataSnapshot 冻结为旧 Blender 任务使用的 PublicationSnapshot。
+
+    与出版图共用同一份完整冻结（1.x 的 Blender 工程直接使用 ``capture_snapshot`` 的
+    结果）：绝对裁剪边界、完整域形状与坐标、实时/页面相机、显示样式、增强、轴标题、
+    渲染质量与复现配方。裁剪页因此保持体数据在完整域里的真实位置，而不是被摆到原点。
+    """
+    from bandscope.contracts.data import DataKind, DataSnapshot
     from bandscope.contracts.errors import ContractError, ErrorCode
-    from bandscope.core.drawing_ratio import legacy_full_spacing
-    from bandscope.core.display_style import legacy_render_quality
-    from bandscope.exporting.publication_models import PublicationSnapshot
-    from bandscope.exporting.publication_renderers import compute_level_info
+    from bandscope.contracts.services import CORE_DATA, CORE_WORKSPACE
+    from .publication_state import publication_snapshot_from_data as _freeze
 
     if not isinstance(data, DataSnapshot):
         raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "Blender 工程导出需要只读 DataSnapshot。")
-    volume = np.asarray(data.array, dtype=np.float32)
+    volume = np.asarray(data.array)
     if volume.ndim != 3 or volume.size == 0:
         raise ContractError(
             ErrorCode.UNSUPPORTED_FORMAT,
             "Blender 工程导出需要非空三维体数据页面。",
         )
-    axes = tuple(getattr(data, "axes", ()) or ())
-    full_shape = tuple(int(value) for value in volume.shape)
-    coords: Dict[str, np.ndarray] = {}
-    coord_sources: Dict[str, str] = {}
-    coord_units: Dict[str, Optional[str]] = {}
-    axis_titles: List[str] = []
-    for index, key in enumerate(("X", "Y", "E")):
-        axis = axes[index] if len(axes) > index else None
-        values = getattr(axis, "values", None)
-        if values is None:
-            values_array = np.arange(full_shape[index], dtype=np.float64)
-            source = "index"
-        else:
-            values_array = np.asarray(values, dtype=np.float64).reshape(-1)
-            if values_array.size != full_shape[index]:
-                values_array = np.arange(full_shape[index], dtype=np.float64)
-                source = "index"
-            else:
-                source = "file"
-        coords[key] = values_array
-        coord_sources[key] = source
-        unit = getattr(axis, "unit", None)
-        coord_units[key] = str(unit) if isinstance(unit, str) and unit else None
-        label = str(getattr(axis, "label", "") or key)
-        axis_titles.append(f"{label} ({unit})" if coord_units[key] else label)
-    coords["delay"] = np.asarray([], dtype=np.float64)
-    data_bounds = (0, full_shape[0] - 1, 0, full_shape[1] - 1, 0, full_shape[2] - 1)
-    spacing = tuple(float(value) for value in legacy_full_spacing(full_shape))
-    levels = (10.0, 50.0, 90.0)
-    level_info = compute_level_info(volume, levels, include_zero=False)
-    page_id = str(getattr(page, "page_id", "") or "") or str(getattr(data, "page_id", "") or "")
-    title = str(getattr(page, "title", "") or "")
-    payload = {
-        "volume": volume,
-        "data_bounds": data_bounds,
-        "full_shape": full_shape,
-        "spacing": spacing,
-        "clip_render_bounds": None,
-        "include_zero": False,
-        "opacity_mode": "linear",
-        "opacity_multiplier": None,
-        "show_axes": True,
-        "viewport_aspect": 1.0,
-        "level_info": level_info,
-        "intensity_label": "Intensity (a.u.)",
-        "axis_titles": axis_titles or ["X", "Y", "E"],
-        "enhancement": None,
-        "display": {
-            "background_style": None,
-            "resolved_range": None,
-            "state": None,
-            "resolved": False,
-        },
-        "render_quality": legacy_render_quality(),
-    }
-    snapshot = PublicationSnapshot(
-        snapshot_id=uuid.uuid4().hex,
-        source_page_id=page_id,
-        source_page_title=title,
-        page_kind=str(getattr(page, "page_kind", "") or ""),
-        view="3d",
-        view_family="3d",
-        captured_at=datetime.datetime.now().isoformat(timespec="seconds"),
-        cmap_name="magma",
-        levels_params=levels,
-        locked_range=None,
-        coords=coords,
-        coord_sources=coord_sources,
-        coord_units=coord_units,
-        camera=dict(camera) if camera is not None else _default_camera(),
-        payload=payload,
-        source_desc=title,
-        home_frame_index=None,
-        source_revision=(page_id, str(getattr(data, "data_generation", 0) or 0)),
-        source_session_id=source_session_id or str(getattr(data, "source_id", "") or "") or None,
-        view_recipe=copy.deepcopy(dict(view_recipe)) if isinstance(view_recipe, Mapping) else None,
-        recipe_error="" if isinstance(view_recipe, Mapping) else "missing scientific state",
+    if getattr(data, "kind", None) is not DataKind.VOLUME_3D:
+        raise ContractError(
+            ErrorCode.UNSUPPORTED_FORMAT,
+            "Blender 工程导出需要三维体数据页面（DataKind.VOLUME_3D）。",
+        )
+    snapshot = _freeze(
+        page,
+        data,
+        source_session_id=source_session_id,
+        data_service=_services(ctx, CORE_DATA),
+        ctx=ctx,
+        workspace=_services(ctx, CORE_WORKSPACE),
     )
+    _require_3d_snapshot(snapshot)
+    if camera is not None:
+        snapshot.camera = dict(camera)
+    if isinstance(view_recipe, Mapping):
+        snapshot.view_recipe = copy.deepcopy(dict(view_recipe))
+        snapshot.recipe_error = ""
+    else:
+        recipe, error = _capture_page_recipe(ctx, page)
+        snapshot.view_recipe = recipe
+        snapshot.recipe_error = error
     return snapshot
 
 
@@ -275,15 +239,29 @@ def publication_snapshot_for_page(
     view_recipe: Optional[Mapping[str, Any]] = None,
     camera: Optional[Mapping[str, Any]] = None,
 ) -> Any:
+    """按页面冻结 Blender 快照：优先用导出服务的完整出版快照（含页型专用快照契约）。"""
+    from bandscope.contracts.services import CORE_EXPORT
+
     page = _page_record(ctx, page_id)
-    data = _capture_page_snapshot(ctx, page_id)
-    return publication_snapshot_from_data(
-        page,
-        data,
-        view_recipe=view_recipe,
-        camera=camera,
-        source_session_id=str(getattr(page, "source_id", "") or "") or None,
-    )
+    capture = getattr(_services(ctx, CORE_EXPORT), "capture_publication_snapshot", None)
+    if callable(capture):
+        snapshot = _require_3d_snapshot(capture(str(page_id)))
+    else:
+        data = _capture_page_snapshot(ctx, page_id)
+        snapshot = publication_snapshot_from_data(
+            page,
+            data,
+            view_recipe=view_recipe,
+            camera=camera,
+            source_session_id=str(getattr(page, "source_id", "") or "") or None,
+            ctx=ctx,
+        )
+    if camera is not None:
+        snapshot.camera = dict(camera)
+    if isinstance(view_recipe, Mapping):
+        snapshot.view_recipe = copy.deepcopy(dict(view_recipe))
+        snapshot.recipe_error = ""
+    return snapshot
 
 
 # ---------------------------------------------------------------------------

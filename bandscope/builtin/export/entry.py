@@ -38,6 +38,7 @@ from .ui import (
     export_menu_action_factory,
     export_toolbar_widget,
     load_blender_recipe_menu_action,
+    open_publication_dialog,
     tool_export_widget,
 )
 
@@ -47,6 +48,7 @@ PLUGIN_VERSION = "2.0.0"
 COMMAND_EXPORT_PAGE = "builtin.export:export_page"
 COMMAND_LIST_FORMATS = "builtin.export:list_formats"
 COMMAND_EXPORT_BLENDER_RECIPE = "builtin.export:export_blender_recipe"
+COMMAND_OPEN_PUBLICATION_DIALOG = "builtin.export:open_publication_dialog"
 
 
 class ExportPlugin(BandScopePlugin):
@@ -68,7 +70,7 @@ class ExportPlugin(BandScopePlugin):
         ctx.register_service(CORE_EXPORT, service, version=SERVICE_CONTRACT_VERSION)
         for exporter in (
             TabularExporter(),
-            PublicationExporter(),
+            PublicationExporter(ctx),
             CalibratedSourceExporter(),
             BlenderProjectExporter(ctx),
         ):
@@ -103,26 +105,7 @@ class ExportPlugin(BandScopePlugin):
                 widget_factory=tool_export_widget,
             ),
         )
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_MENU_EXPORT,
-                slot_id="canvas.context_menu",
-                anchor=AnchorSpec(relative_to="anchor:ctx.recipe", position="after"),
-                order=30.0,
-                action_factory=export_menu_action_factory,
-            ),
-        )
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_LOAD_BLENDER_RECIPE,
-                slot_id="canvas.context_menu",
-                anchor=AnchorSpec(relative_to="anchor:ctx.recipe", position="after"),
-                order=40.0,
-                action_factory=load_blender_recipe_menu_action,
-            ),
-        )
+        # 1.x：导出与载入复现配置不在视图右键菜单中（导出在顶栏与悬浮工具条，复现配置在打开/导出入口）。
         ctx.contribute(
             EXT_AGENT_TOOLS,
             AgentToolContribution(
@@ -228,10 +211,14 @@ class ExportPlugin(BandScopePlugin):
                 str(page_id), "blender_project", str(target_path), overwrite=bool(overwrite)
             )
 
+        def _open_publication(**_kwargs):
+            return open_publication_dialog(ctx)
+
         for command_id, title, handler in (
             (COMMAND_EXPORT_PAGE, "导出页面", _export_page),
             (COMMAND_LIST_FORMATS, "列出页面导出格式", _list_formats),
             (COMMAND_EXPORT_BLENDER_RECIPE, "导出 Blender 工程伴随配置", _export_blender_recipe),
+            (COMMAND_OPEN_PUBLICATION_DIALOG, "打开发布图导出", _open_publication),
         ):
             existing = self._command_disposables.pop(command_id, None)
             if existing is not None:
@@ -273,6 +260,7 @@ __all__ = [
     "COMMAND_EXPORT_BLENDER_RECIPE",
     "COMMAND_EXPORT_PAGE",
     "COMMAND_LIST_FORMATS",
+    "COMMAND_OPEN_PUBLICATION_DIALOG",
     "ExportPlugin",
     "PLUGIN_ID",
     "PLUGIN_VERSION",

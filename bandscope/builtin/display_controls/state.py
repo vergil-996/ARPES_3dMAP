@@ -16,9 +16,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 
 from bandscope.contracts.errors import StalePluginInstanceError
-from bandscope.contracts.services import CORE_CANVAS, CORE_WORKSPACE, EXT_PAGE_TYPES
+from bandscope.contracts.services import CORE_CANVAS, CORE_DATA, CORE_WORKSPACE, EXT_PAGE_TYPES
 from bandscope.core.axis_interval import AxisInterval, AxisSpace, nearest_index
 from bandscope.core.display_target import DisplayTarget
+from bandscope.core.drawing_ratio import DrawingRatio, rotation_allowed
 from bandscope.core.camera_pose import (
     DEFAULT_AZIMUTH,
     DEFAULT_ELEVATION,
@@ -44,6 +45,42 @@ from bandscope.processing.local_enhancement import cumulative_histogram
 #: 默认输出色带名称（与 ``bandscope.rendering.color_mapping`` 保持一致）。
 DEFAULT_COLORMAP = "magma"
 
+#: 旋转盘连续拖动的预览合并间隔（与 1.x RefreshCoordinator 预览间隔一致）。
+ROTATION_PREVIEW_INTERVAL_MS = 16
+
+#: 只影响显示映射、不改变直方图数据的页面参数键。
+_DISPLAY_ONLY_PARAMS = frozenset(
+    {
+        "display_style",
+        "colormap",
+        "colormap_range",
+        "camera_pose",
+        "camera",
+        "local_enhancement",
+        "show_3d_axes",
+        "render_quality",
+    }
+)
+
+#: 决定直方图数据内容的快照元数据键（不含 display_style / colormap 等显示映射）。
+_HISTOGRAM_METADATA_KEYS: Tuple[str, ...] = (
+    "aggregation",
+    "frame_index",
+    "time_range",
+    "time_interval",
+    "slice",
+    "crop_bounds",
+    "axes_roles",
+    "source_shape",
+    "e_flipped",
+    "z_rotated",
+    "rotation_deg",
+    "denoise",
+    "applied_ops",
+    "applied_transforms",
+    "axis_interval",
+)
+
 #: 局部增强选区变化时广播当前调整对象的显示样式（契约外插件间事件协作）。
 EXTERNAL_STYLE_SYNC_TOPIC = "builtin.local_enhancement.display_style_sync"
 
@@ -62,6 +99,14 @@ DEFAULT_CAMERA_DISTANCE = 300.0
 
 MIN_CAMERA_DISTANCE = MIN_DISTANCE
 MAX_CAMERA_DISTANCE = MAX_DISTANCE
+
+#: 1.x 相机视角预设角度（方位角、仰角、滚转）；XY 取 89.999° 避开极点退化。
+CAMERA_PRESET_ANGLES: Dict[str, Tuple[float, float, float]] = {
+    "3d": (DEFAULT_AZIMUTH, DEFAULT_ELEVATION, DEFAULT_ROLL),
+    "xy": (0.0, 89.999, 0.0),
+    "xz": (0.0, 0.0, 0.0),
+    "yz": (90.0, 0.0, 0.0),
+}
 
 _CAMERA_FIELDS: Tuple[str, ...] = ("azimuth", "elevation", "roll", "distance")
 
@@ -268,14 +313,33 @@ class DisplayControlsService:
         self._listeners: List[Listener] = []
         self._styles: Dict[str, Dict[str, Any]] = {}
         self._colormaps: Dict[str, str] = {}
+        self._histograms: Dict[str, Dict[str, Any]] = {}
+        self._histogram_signatures: Dict[str, Any] = {}
+        self._histogram_pending_signature: Dict[str, Any] = {}
+        self._histogram_tokens: Dict[str, int] = {}
+        self._histogram_compute_count = 0
+        self._histogram_cache_hit_count = 0
+        self._histogram_stale_ignored = 0
         self._camera_poses: Dict[str, Dict[str, float]] = {}
+        self._flipped: Dict[str, bool] = {}
         self._rotations: Dict[str, RotationController] = {}
+        # 旋转可用性缓存：数据服务代理未授权 drawing_ratio 时，由旋转控件按数据插件
+        # 公开同步的启用状态回填，保证 rotation_allowed 与 UI 禁用状态一致。
+        self._rotation_availability: Dict[str, bool] = {}
         self._intervals: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._bars: Dict[str, List[Any]] = {}
         self._interval_binder: Any = None
         self._param_write_depth = 0
         self._active_view_id: Optional[str] = None
         self._active_page_id: Optional[str] = None
+        self._preview_scheduler: Any = None
+        self._preview_delay_ms = int(ROTATION_PREVIEW_INTERVAL_MS)
+        self._pending_rotation_previews: Dict[str, float] = {}
+        self._preview_scheduled = False
+        self._rotation_preview_dispatches = 0
+        self._rotation_preview_coalesced = 0
+        self._rotation_preview_cancelled = 0
+        self._rotation_rejected = 0
         self._external_targets: Dict[str, ExternalDisplayTarget] = {}
         self._external_subscription: Any = None
         if ctx is not None:
@@ -301,8 +365,14 @@ class DisplayControlsService:
             self._listeners.clear()
             self._styles.clear()
             self._colormaps.clear()
+            self._histograms.clear()
+            self._histogram_signatures.clear()
+            self._histogram_pending_signature.clear()
+            self._histogram_tokens.clear()
             self._camera_poses.clear()
+            self._flipped.clear()
             self._rotations.clear()
+            self._rotation_availability.clear()
             self._intervals.clear()
             self._bars.clear()
             self._external_targets.clear()
@@ -310,6 +380,9 @@ class DisplayControlsService:
             self._param_write_depth = 0
             self._active_view_id = None
             self._active_page_id = None
+            self._preview_scheduler = None
+            self._pending_rotation_previews.clear()
+            self._preview_scheduled = False
             subscription = self._external_subscription
             self._external_subscription = None
         disposer = getattr(subscription, "dispose", None)
@@ -461,12 +534,68 @@ class DisplayControlsService:
                 pass
         return result
 
+    def _source_id_for_page(self, page_id: Optional[str]) -> Optional[str]:
+        key = self._page_key(page_id)
+        page = self._workspace_page(key) if key else None
+        source_id = getattr(page, "source_id", None) if page is not None else None
+        text = str(source_id) if source_id is not None else ""
+        return text or None
+
+    def _dispatch_view_refresh(
+        self,
+        page_id: str,
+        views: List[str],
+        *,
+        quality: str = "exact",
+        cause: str = "display_style",
+        display_only: bool = False,
+    ) -> None:
+        """优先走画布 ``request_refresh``（预览/精确分层与过期门控）；旧画布回退 ``refresh_view``。"""
+
+        canvas = self._service(CORE_CANVAS)
+        if canvas is None:
+            return
+        source_id = self._source_id_for_page(page_id)
+        requester = getattr(canvas, "request_refresh", None)
+        if callable(requester) and views:
+            normalized = "preview" if str(quality) == "preview" else "exact"
+            dispatched = True
+            for index, vid in enumerate(views):
+                try:
+                    result = requester(
+                        str(vid),
+                        cause=str(cause or "display_style"),
+                        quality=normalized,
+                        page_id=str(page_id),
+                        source_id=source_id,
+                        display_only=bool(display_only),
+                    )
+                except Exception:
+                    result = None
+                if index == 0 and isinstance(result, Mapping) and result.get("ok") is False:
+                    # 服务代理默认拒绝未列入 ICanvasService 契约的方法（KernelServiceDenial）。
+                    dispatched = False
+                    break
+            if dispatched:
+                return
+        refresher = getattr(canvas, "refresh_view", None)
+        if callable(refresher):
+            for vid in views:
+                try:
+                    refresher(str(vid))
+                except Exception:
+                    pass
+
     def _write_page_params(
         self,
         page_id: Optional[str],
         params: Mapping[str, Any],
         *,
         view_id: Optional[str] = None,
+        refresh: bool = True,
+        quality: str = "exact",
+        cause: str = "display_style",
+        display_only: bool = False,
     ) -> Any:
         if self._closed:
             return None
@@ -482,20 +611,20 @@ class DisplayControlsService:
                 )
             except Exception:
                 receipt = None
-            views = []
-            if view_id:
-                views.append(str(view_id))
-            for vid in self._view_ids_for_page(resolved_page):
-                if vid not in views:
-                    views.append(vid)
-            canvas = self._service(CORE_CANVAS)
-            refresher = getattr(canvas, "refresh_view", None) if canvas is not None else None
-            if callable(refresher):
-                for vid in views:
-                    try:
-                        refresher(vid)
-                    except Exception:
-                        pass
+            if refresh:
+                views = []
+                if view_id:
+                    views.append(str(view_id))
+                for vid in self._view_ids_for_page(resolved_page):
+                    if vid not in views:
+                        views.append(vid)
+                self._dispatch_view_refresh(
+                    resolved_page,
+                    views,
+                    quality=quality,
+                    cause=cause,
+                    display_only=display_only,
+                )
             return receipt
         finally:
             self.end_param_write()
@@ -536,24 +665,63 @@ class DisplayControlsService:
                         "space_key": str(params.get("axis_key") or ""),
                         "state": copy.deepcopy(dict(raw_interval)),
                     }
+            raw_time = params.get("time_interval")
+            if isinstance(raw_time, Mapping):
+                time_state = copy.deepcopy(dict(raw_time))
+                if str(time_state.get("axis_key") or "").strip() in ("", "delay"):
+                    time_state["axis_key"] = "delay"
+                    with self._lock:
+                        self._intervals[(key, "time")] = {
+                            "space_key": "delay",
+                            "state": time_state,
+                        }
         pose = params.get("camera_pose", params.get("camera"))
         if isinstance(pose, Mapping):
             vkey = str(view_id or "")
             with self._lock:
                 base = self._camera_poses.get(vkey, default_camera_pose())
                 self._camera_poses[vkey] = normalize_camera_pose(pose, base=base)
-        if "rotation_deg" in params and params.get("rotation_deg") is not None:
-            vkey = str(view_id or "")
+        if "e_flipped" in params:
+            flipped_value = bool(params.get("e_flipped"))
+            with self._lock:
+                changed = bool(self._flipped.get(key, False)) != flipped_value
+                self._flipped[key] = flipped_value
+            if changed:
+                self._notify(
+                    "e_flipped_changed",
+                    {
+                        "page_id": key,
+                        "view_id": str(view_id or ""),
+                        "flipped": flipped_value,
+                        "echo": True,
+                    },
+                )
+        vkey = str(view_id or "")
+        raw_rotation = params.get("rotation_deg")
+        if raw_rotation is not None or (view_id is not None and vkey):
             try:
-                value = float(params.get("rotation_deg"))
+                value = float(raw_rotation) if raw_rotation is not None else 0.0
             except (TypeError, ValueError):
-                return
+                value = 0.0
             with self._lock:
                 controller = self._rotations.get(vkey)
                 if controller is None:
                     controller = RotationController(vkey)
                     self._rotations[vkey] = controller
+            changed = abs(controller.angle - value) > 1e-9 or controller.previewing
+            if changed:
                 controller.commit(value)
+                if vkey:
+                    self._notify(
+                        "rotation_changed",
+                        {
+                            "view_id": vkey,
+                            "angle": controller.angle,
+                            "previewing": False,
+                            "epoch": controller.epoch,
+                            "echo": True,
+                        },
+                    )
 
     # ------------------------------------------------------------------ 当前聚焦
     @property
@@ -805,6 +973,10 @@ class DisplayControlsService:
         page_id: str,
         target: DisplayTarget,
         updates: Mapping[str, Any],
+        *,
+        quality: str = "exact",
+        cause: str = "display_style",
+        display_only: bool = False,
     ) -> Dict[str, Any]:
         key = self._page_key(page_id)
         if not target.editable:
@@ -821,7 +993,13 @@ class DisplayControlsService:
         except Exception:
             params = None
         if isinstance(params, Mapping) and params:
-            self._write_page_params(key, dict(params))
+            self._write_page_params(
+                key,
+                dict(params),
+                quality=quality,
+                cause=cause,
+                display_only=display_only,
+            )
         style = self.display_style(key)
         self._notify("style_changed", {"page_id": key, "style": copy.deepcopy(style), "target": True})
         return style
@@ -862,7 +1040,15 @@ class DisplayControlsService:
             self._merge_target_style(result, target)
         return result
 
-    def set_display_style(self, page_id: Optional[str], style: Any) -> Dict[str, Any]:
+    def set_display_style(
+        self,
+        page_id: Optional[str],
+        style: Any,
+        *,
+        quality: str = "exact",
+        cause: str = "display_style",
+        display_only: bool = False,
+    ) -> Dict[str, Any]:
         self._guard()
         key = self._page_key(page_id)
         if not isinstance(style, Mapping):
@@ -887,7 +1073,14 @@ class DisplayControlsService:
             if style.get("colormap") is not None:
                 updates["colormap"] = style.get("colormap")
             if updates:
-                return self._target_write(key, target, updates)
+                return self._target_write(
+                    key,
+                    target,
+                    updates,
+                    quality=quality,
+                    cause=cause,
+                    display_only=display_only,
+                )
             return self.display_style(key)
         if not style.get("display_mode") == INDEPENDENT_MODE:
             canonical = with_display_mode(dict(style), INDEPENDENT_MODE)
@@ -896,7 +1089,13 @@ class DisplayControlsService:
         canonical = resolved_display_style(canonical)
         with self._lock:
             self._styles[key] = copy.deepcopy(canonical)
-        self._write_page_params(key, {"display_style": copy.deepcopy(canonical)})
+        self._write_page_params(
+            key,
+            {"display_style": copy.deepcopy(canonical)},
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
+        )
         self._notify("style_changed", {"page_id": key, "style": copy.deepcopy(canonical)})
         return copy.deepcopy(canonical)
 
@@ -910,6 +1109,9 @@ class DisplayControlsService:
         opacity_interpolation: Optional[str] = None,
         opacity_segments: Optional[Any] = None,
         opacity_mode: Optional[str] = None,
+        quality: str = "exact",
+        cause: str = "display_style",
+        display_only: bool = False,
     ) -> Dict[str, Any]:
         self._guard()
         key = self._page_key(page_id)
@@ -962,7 +1164,14 @@ class DisplayControlsService:
             if opacity_mode is not None:
                 updates["intensity_map"] = str(opacity_mode)
             if updates:
-                return self._target_write(key, target, updates)
+                return self._target_write(
+                    key,
+                    target,
+                    updates,
+                    quality=quality,
+                    cause=cause,
+                    display_only=display_only,
+                )
             return self.display_style(key)
         current = self.display_style(page_id)
         points_changed = opacity_points is not None
@@ -991,18 +1200,49 @@ class DisplayControlsService:
             opacity_interpolation=interpolation,
             opacity_segments=segments,
         )
-        return self.set_display_style(page_id, style)
+        return self.set_display_style(
+            page_id,
+            style,
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
+        )
 
-    def set_levels(self, page_id: Optional[str], low: Any, gray: Any, high: Any) -> Dict[str, Any]:
+    def set_levels(
+        self,
+        page_id: Optional[str],
+        low: Any,
+        gray: Any,
+        high: Any,
+        *,
+        quality: str = "exact",
+        cause: str = "levels",
+        display_only: bool = False,
+    ) -> Dict[str, Any]:
         return self.update_display_style(
             page_id,
             levels=(float(low), float(gray), float(high)),
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
         )
 
-    def set_colormap_range(self, page_id: Optional[str], low: Any, high: Any) -> Dict[str, Any]:
+    def set_colormap_range(
+        self,
+        page_id: Optional[str],
+        low: Any,
+        high: Any,
+        *,
+        quality: str = "exact",
+        cause: str = "colormap_range",
+        display_only: bool = False,
+    ) -> Dict[str, Any]:
         return self.update_display_style(
             page_id,
             colormap_range=(float(low), float(high)),
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
         )
 
     def set_opacity_points(
@@ -1012,16 +1252,36 @@ class DisplayControlsService:
         *,
         interpolation: Optional[str] = None,
         segments: Optional[Any] = None,
+        quality: str = "exact",
+        cause: str = "opacity",
+        display_only: bool = False,
     ) -> Dict[str, Any]:
         return self.update_display_style(
             page_id,
             opacity_points=points,
             opacity_interpolation=interpolation,
             opacity_segments=segments,
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
         )
 
-    def set_opacity_interpolation(self, page_id: Optional[str], interpolation: Any) -> Dict[str, Any]:
-        return self.update_display_style(page_id, opacity_interpolation=str(interpolation))
+    def set_opacity_interpolation(
+        self,
+        page_id: Optional[str],
+        interpolation: Any,
+        *,
+        quality: str = "exact",
+        cause: str = "opacity",
+        display_only: bool = False,
+    ) -> Dict[str, Any]:
+        return self.update_display_style(
+            page_id,
+            opacity_interpolation=str(interpolation),
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
+        )
 
     # ------------------------------------------------------------------ 色带
     def colormap(self, page_id: Optional[str] = None) -> str:
@@ -1038,7 +1298,15 @@ class DisplayControlsService:
         with self._lock:
             return str(self._colormaps.get(key, DEFAULT_COLORMAP) or DEFAULT_COLORMAP)
 
-    def set_colormap(self, page_id: Optional[str], name: Any) -> str:
+    def set_colormap(
+        self,
+        page_id: Optional[str],
+        name: Any,
+        *,
+        quality: str = "exact",
+        cause: str = "colormap",
+        display_only: bool = False,
+    ) -> str:
         self._guard()
         key = self._page_key(page_id)
         value = str(name or "").strip() or DEFAULT_COLORMAP
@@ -1055,7 +1323,13 @@ class DisplayControlsService:
                         colormap=value,
                         editable=current.editable,
                     )
-            self._write_page_params(key, {"colormap": value})
+            self._write_page_params(
+                key,
+                {"colormap": value},
+                quality=quality,
+                cause=cause,
+                display_only=display_only,
+            )
             self._notify(
                 "style_changed",
                 {"page_id": key, "colormap": value, "echo": True},
@@ -1065,15 +1339,116 @@ class DisplayControlsService:
         if target is not None and target.editable and target.supports("colormap"):
             with self._lock:
                 self._colormaps[key] = value
-            self._target_write(key, target, {"colormap": value})
+            self._target_write(
+                key,
+                target,
+                {"colormap": value},
+                quality=quality,
+                cause=cause,
+                display_only=display_only,
+            )
             return value
         with self._lock:
             self._colormaps[key] = value
-        self._write_page_params(key, {"colormap": value})
+        self._write_page_params(
+            key,
+            {"colormap": value},
+            quality=quality,
+            cause=cause,
+            display_only=display_only,
+        )
         self._notify("style_changed", {"page_id": key, "colormap": value})
         return value
 
     # ------------------------------------------------------------------ 累计直方图
+    @staticmethod
+    def _param_digest(value: Any, *, depth: int = 0) -> Any:
+        """把页面参数/元数据归一成可比较的稳定签名片段（不含显示映射键）。"""
+
+        if depth > 8:
+            return ("depth", type(value).__name__)
+        if value is None or isinstance(value, (bool, int, str)):
+            return value
+        if isinstance(value, float):
+            return round(value, 9) if math.isfinite(value) else str(value)
+        if isinstance(value, np.generic):
+            return DisplayControlsService._param_digest(value.item(), depth=depth)
+        if isinstance(value, np.ndarray):
+            return (
+                "ndarray",
+                tuple(int(size) for size in value.shape),
+                str(value.dtype),
+                int(id(value)),
+            )
+        if isinstance(value, Mapping):
+            return (
+                "map",
+                tuple(
+                    sorted(
+                        (
+                            str(name),
+                            DisplayControlsService._param_digest(item, depth=depth + 1),
+                        )
+                        for name, item in value.items()
+                        if str(name) not in _DISPLAY_ONLY_PARAMS
+                    )
+                ),
+            )
+        if isinstance(value, (list, tuple)):
+            if len(value) > 64:
+                return ("seq", type(value).__name__, len(value), int(id(value)))
+            return (
+                "seq",
+                tuple(
+                    DisplayControlsService._param_digest(item, depth=depth + 1)
+                    for item in value
+                ),
+            )
+        return (type(value).__name__, repr(value))
+
+    def histogram_signature(self, page_id: Optional[str], snapshot: Any) -> Tuple[Any, ...]:
+        """按「页 + 数据/冻结范围」生成直方图签名；颜色/色带/相机等显示映射不参与。"""
+
+        self._guard()
+        key = self._page_key(page_id)
+        meta = getattr(snapshot, "metadata", None)
+        if not isinstance(meta, Mapping):
+            meta = {}
+        array = np.asarray(getattr(snapshot, "array", snapshot))
+        digest = self._param_digest
+        parts: List[Any] = [
+            key,
+            str(getattr(snapshot, "source_id", "") or ""),
+            str(getattr(snapshot, "kind", "") or ""),
+            str(getattr(snapshot, "scope", "") or ""),
+            int(getattr(snapshot, "data_generation", 0) or 0),
+            tuple(int(size) for size in array.shape),
+            str(array.dtype),
+        ]
+        for name in _HISTOGRAM_METADATA_KEYS:
+            parts.append((name, digest(meta.get(name))))
+        try:
+            rotation_attr = round(float(getattr(snapshot, "rotation_deg", 0.0) or 0.0), 6)
+        except (TypeError, ValueError):
+            rotation_attr = 0.0
+        parts.append(
+            (
+                "attrs",
+                digest(getattr(snapshot, "frame_index", None)),
+                digest(getattr(snapshot, "time_interval", None)),
+                rotation_attr,
+                bool(getattr(snapshot, "e_flipped", False)),
+                bool(getattr(snapshot, "z_rotated", False)),
+            )
+        )
+        if key:
+            page = self._workspace_page(key)
+            provenance = getattr(page, "provenance", None)
+            params = provenance.get("params") if isinstance(provenance, Mapping) else None
+            if isinstance(params, Mapping):
+                parts.append(("params", digest(params)))
+        return tuple(parts)
+
     def histogram_for_array(self, array: Any) -> Dict[str, Any]:
         self._guard()
         if array is None:
@@ -1086,6 +1461,158 @@ class DisplayControlsService:
         if snapshot is None:
             return cumulative_histogram(np.asarray([], dtype=np.float64))
         return cumulative_histogram(np.asarray(getattr(snapshot, "array", snapshot)))
+
+    def compute_histogram_array(self, array: Any) -> Dict[str, Any]:
+        """后台线程调用的纯计算入口（无 Qt；关闭后拒绝）。"""
+
+        self._guard()
+        if array is None:
+            array = np.asarray([], dtype=np.float64)
+        return cumulative_histogram(np.asarray(array))
+
+    def histogram(self, page_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        self._guard()
+        key = self._page_key(page_id)
+        with self._lock:
+            cached = self._histograms.get(key)
+            return copy.deepcopy(cached) if isinstance(cached, Mapping) else None
+
+    def histogram_stats(self) -> Dict[str, int]:
+        """直方图刷新计数插桩：完成次数 / 缓存命中 / 过期丢弃。"""
+
+        with self._lock:
+            return {
+                "computes": int(self._histogram_compute_count),
+                "cache_hits": int(self._histogram_cache_hit_count),
+                "stale_discarded": int(self._histogram_stale_ignored),
+            }
+
+    def plan_histogram_update(
+        self, page_id: Optional[str], snapshot: Any
+    ) -> Optional[Dict[str, Any]]:
+        """按签名判断是否需要重算；需要时返回后台任务描述，缓存命中/在算返回 None。"""
+
+        self._guard()
+        key = self._page_key(page_id)
+        if not key or snapshot is None:
+            return None
+        signature = self.histogram_signature(key, snapshot)
+        with self._lock:
+            if key in self._histograms and self._histogram_signatures.get(key) == signature:
+                self._histogram_cache_hit_count += 1
+                return None
+            if self._histogram_pending_signature.get(key) == signature:
+                self._histogram_cache_hit_count += 1
+                return None
+            token = int(self._histogram_tokens.get(key, 0)) + 1
+            self._histogram_tokens[key] = token
+            self._histogram_pending_signature[key] = signature
+        return {
+            "page_id": key,
+            "token": token,
+            "signature": signature,
+            "array": np.asarray(getattr(snapshot, "array", snapshot)),
+        }
+
+    def histogram_job_current(self, job: Any) -> bool:
+        if self._closed or not isinstance(job, Mapping):
+            return False
+        key = self._page_key(job.get("page_id"))
+        with self._lock:
+            return (
+                self._histogram_tokens.get(key) == job.get("token")
+                and self._histogram_pending_signature.get(key) == job.get("signature")
+            )
+
+    def apply_histogram_result(
+        self,
+        page_id: Optional[str],
+        token: int,
+        signature: Any,
+        histogram: Any,
+    ) -> bool:
+        """应用后台结果：仅当页/代次/签名仍是最新时落地并广播，否则丢弃。"""
+
+        with self._lock:
+            if self._closed:
+                return False
+            key = self._page_key(page_id)
+            if (
+                self._histogram_tokens.get(key) != token
+                or self._histogram_pending_signature.get(key) != signature
+                or not isinstance(histogram, Mapping)
+            ):
+                self._histogram_stale_ignored += 1
+                return False
+            self._histogram_pending_signature.pop(key, None)
+            self._histograms[key] = histogram
+            self._histogram_signatures[key] = signature
+            self._histogram_compute_count += 1
+        self._notify("histogram_changed", {"page_id": key, "histogram": histogram})
+        return True
+
+    def update_histogram_for_snapshot(
+        self, page_id: Optional[str], snapshot: Any
+    ) -> Optional[Dict[str, Any]]:
+        self._guard()
+        key = self._page_key(page_id)
+        if not key or snapshot is None:
+            return None
+        signature = self.histogram_signature(key, snapshot)
+        hist = self.histogram_for_snapshot(snapshot)
+        with self._lock:
+            self._histograms[key] = hist
+            self._histogram_signatures[key] = signature
+            self._histogram_pending_signature.pop(key, None)
+        self._notify("histogram_changed", {"page_id": key, "histogram": hist})
+        return hist
+
+    def forget_page(self, page_id: Optional[str]) -> None:
+        """页面删除后清理该页的直方图/区间缓存，使在途结果自然过期。"""
+
+        if self._closed:
+            return
+        key = self._page_key(page_id)
+        if not key:
+            return
+        with self._lock:
+            self._histograms.pop(key, None)
+            self._histogram_signatures.pop(key, None)
+            self._histogram_pending_signature.pop(key, None)
+            self._histogram_tokens.pop(key, None)
+            self._flipped.pop(key, None)
+            for record_key in [item for item in self._intervals if item[0] == key]:
+                self._intervals.pop(record_key, None)
+
+    def forget_view(self, view_id: Optional[str]) -> None:
+        """视图关闭后清理该视图的相机、旋转与弹出状态记忆。"""
+
+        if self._closed:
+            return
+        key = str(view_id or "")
+        if not key:
+            return
+        with self._lock:
+            self._camera_poses.pop(key, None)
+            self._rotations.pop(key, None)
+            self._rotation_availability.pop(key, None)
+            self._pending_rotation_previews.pop(key, None)
+        self._notify("view_closed", {"view_id": key})
+
+    def sync_camera_pose_from_canvas(
+        self, view_id: Optional[str], pose: Mapping[str, Any]
+    ) -> Optional[Dict[str, float]]:
+        """画布端相机变化（首次复位或鼠标交互）回写内存态与卡片，不回写页面参数。"""
+        self._guard()
+        key = str(view_id or "")
+        if not key or not isinstance(pose, Mapping):
+            return None
+        with self._lock:
+            base = self._camera_poses.get(key, default_camera_pose())
+            merged = normalize_camera_pose(pose, base=base)
+            self._camera_poses[key] = merged
+        self._notify("camera_changed", {"view_id": key, "pose": dict(merged), "echo": True})
+        return dict(merged)
 
     # ------------------------------------------------------------------ 相机姿态
     def camera_pose(self, view_id: Optional[str] = None) -> Dict[str, float]:
@@ -1118,7 +1645,123 @@ class DisplayControlsService:
         self._notify("camera_changed", {"view_id": key, "pose": dict(merged), "field": field})
         return dict(merged)
 
-    # ------------------------------------------------------------------ 旋转守卫
+    def apply_camera_preset(
+        self, view_id: Optional[str], preset: Any
+    ) -> Optional[Dict[str, float]]:
+        """应用 1.x 相机视角预设（3d / xy / xz / yz），保留当前距离。"""
+        self._guard()
+        angles = CAMERA_PRESET_ANGLES.get(str(preset or "").strip().lower())
+        if angles is None:
+            return None
+        azimuth, elevation, roll = angles
+        key = str(view_id or "")
+        if not key:
+            key = str(self._active_view_id or "")
+        return self.set_camera_pose(
+            key,
+            {"azimuth": azimuth, "elevation": elevation, "roll": roll},
+        )
+
+    # ------------------------------------------------------------------ 图像翻转（e_flipped）
+    def _resolve_flip_page_key(
+        self, page_id: Optional[str] = None, view_id: Optional[str] = None
+    ) -> str:
+        key = self._page_key(page_id)
+        if not key and view_id:
+            key = self._page_key(self._page_id_for_view(str(view_id)))
+        if not key:
+            key = self._page_key(self._active_page_id)
+        return key
+
+    def _e_flipped_from_page(self, key: str) -> Optional[bool]:
+        if not key:
+            return None
+        page = self._workspace_page(key)
+        provenance = getattr(page, "provenance", None) if page is not None else None
+        params = provenance.get("params") if isinstance(provenance, Mapping) else None
+        if isinstance(params, Mapping) and "e_flipped" in params:
+            return bool(params.get("e_flipped"))
+        return None
+
+    def e_flipped(
+        self, page_id: Optional[str] = None, *, view_id: Optional[str] = None
+    ) -> bool:
+        """当前（或指定）页面的图像翻转状态；页面参数为回读来源。"""
+        self._guard()
+        key = self._resolve_flip_page_key(page_id, view_id)
+        with self._lock:
+            cached = self._flipped.get(key)
+        if cached is not None:
+            return bool(cached)
+        from_page = self._e_flipped_from_page(key)
+        if from_page is not None:
+            with self._lock:
+                self._flipped[key] = from_page
+            return bool(from_page)
+        return False
+
+    def set_e_flipped(
+        self,
+        flipped: Any,
+        page_id: Optional[str] = None,
+        *,
+        view_id: Optional[str] = None,
+        persist: bool = True,
+    ) -> bool:
+        """写入页面参数 ``e_flipped``（仅显示方向，不重算原始数据）。"""
+        self._guard()
+        value = bool(flipped)
+        key = self._resolve_flip_page_key(page_id, view_id)
+        with self._lock:
+            changed = bool(self._flipped.get(key, False)) != value
+            if key:
+                self._flipped[key] = value
+        resolved_view = str(view_id or "")
+        if persist and key:
+            self._write_page_params(
+                key,
+                {"e_flipped": value},
+                view_id=resolved_view or None,
+                cause="e_flipped",
+                display_only=False,
+            )
+        self._notify(
+            "e_flipped_changed",
+            {
+                "page_id": key,
+                "view_id": resolved_view,
+                "flipped": value,
+                "changed": changed,
+                "echo": not persist,
+            },
+        )
+        return value
+
+    def restore_e_flipped(
+        self, flipped: Any, page_id: Optional[str] = None, *, view_id: Optional[str] = None
+    ) -> bool:
+        """静默恢复控件状态（不发页面写回）。"""
+        return self.set_e_flipped(flipped, page_id=page_id, view_id=view_id, persist=False)
+
+    def restore_rotation(self, view_id: Optional[str], angle: Any) -> float:
+        """静默恢复旋转控件角度（不发页面写回与预览请求）。"""
+        self._guard()
+        controller = self.rotation(view_id)
+        value = controller.commit(angle)
+        self._cancel_rotation_preview(controller.view_id)
+        self._notify(
+            "rotation_changed",
+            {
+                "view_id": controller.view_id,
+                "angle": value,
+                "previewing": False,
+                "epoch": controller.epoch,
+                "echo": True,
+            },
+        )
+        return value
+
+    # ------------------------------------------------------------------ 旋转守卫与预览合并
     def rotation(self, view_id: Optional[str] = None) -> RotationController:
         self._guard()
         key = str(view_id or "")
@@ -1129,28 +1772,229 @@ class DisplayControlsService:
                 self._rotations[key] = controller
             return controller
 
+    @staticmethod
+    def _coerce_drawing_ratio(raw: Any) -> Optional[DrawingRatio]:
+        """只接受真正的绘制比例；服务代理拒绝回执不算比例。"""
+        if isinstance(raw, DrawingRatio):
+            return raw
+        if isinstance(raw, Mapping):
+            if raw.get("ok") is False or "code" in raw and "x" not in raw:
+                return None
+            if any(key in raw for key in ("x", "y", "e")):
+                try:
+                    return DrawingRatio.from_mapping(raw)
+                except Exception:
+                    return None
+        return None
+
+    def note_rotation_availability(
+        self,
+        view_id: Optional[str],
+        allowed: bool,
+        *,
+        source_id: Optional[str] = None,
+    ) -> None:
+        """记录旋转控件当前可用状态；用于冻结契约未授权比例读取时的同源回退。"""
+        value = bool(allowed)
+        with self._lock:
+            vid = str(view_id or "")
+            if vid:
+                self._rotation_availability["view:" + vid] = value
+            page_id = str(self._page_id_for_view(view_id) or "")
+            if page_id:
+                self._rotation_availability["page:" + page_id] = value
+            sid = str(source_id or "")
+            if not sid and page_id:
+                page = self._workspace_page(page_id)
+                sid = str(getattr(page, "source_id", None) or "") if page is not None else ""
+            if sid:
+                self._rotation_availability["source:" + sid] = value
+
+    def rotation_availability(self, view_id: Optional[str] = None) -> Optional[bool]:
+        """最近一次已知的旋转可用性（无记录返回 None）。"""
+        with self._lock:
+            keys = []
+            vid = str(view_id or "")
+            if vid:
+                keys.append("view:" + vid)
+            page_id = str(self._page_id_for_view(view_id) or "")
+            if page_id:
+                keys.append("page:" + page_id)
+                page = self._workspace_page(page_id)
+                sid = str(getattr(page, "source_id", None) or "") if page is not None else ""
+                if sid:
+                    keys.append("source:" + sid)
+            for key in keys:
+                if key in self._rotation_availability:
+                    return bool(self._rotation_availability[key])
+        return None
+
+    def rotation_allowed(self, view_id: Optional[str] = None) -> bool:
+        """1.x 比例守卫：X/Y 单位不同或绘制比例不等时拒绝旋转。
+
+        数据服务契约（``IDataService``）一旦声明 drawing_ratio，服务代理会放行
+        并始终按真实比例判定；在此之前代理回执被识别为非比例，改用数据插件公开
+        同步到旋转控件的可用性缓存，确保与 UI 禁用状态一致。
+        """
+
+        self._guard()
+        page_id = self._page_id_for_view(view_id)
+        page = self._workspace_page(page_id) if page_id else None
+        source_id = getattr(page, "source_id", None) if page is not None else None
+        if not source_id:
+            return True
+        data = self._service(CORE_DATA)
+        units: Dict[str, str] = {}
+        if data is not None:
+            try:
+                axes = tuple(data.list_axes(str(source_id)) or ())
+                units = {
+                    str(getattr(axis, "role", "") or "").strip().upper(): str(
+                        getattr(axis, "unit", "") or ""
+                    )
+                    for axis in axes
+                }
+            except Exception:
+                units = {}
+        ratio = None
+        if data is not None:
+            getter = getattr(data, "drawing_ratio", None)
+            if callable(getter):
+                try:
+                    ratio = self._coerce_drawing_ratio(getter(str(source_id)))
+                except Exception:
+                    ratio = None
+        if ratio is None:
+            cached = self.rotation_availability(view_id)
+            if cached is not None:
+                return cached
+            # 比例读不到时仍按单位守卫（默认比例不限制同单位轴）。
+            ratio = DrawingRatio()
+        allowed = bool(rotation_allowed(units, ratio))
+        self.note_rotation_availability(view_id, allowed, source_id=source_id)
+        return allowed
+
+    def set_preview_scheduler(
+        self,
+        scheduler: Optional[Callable[[int, Callable[[], None]], Any]],
+        *,
+        delay_ms: Optional[int] = None,
+    ) -> None:
+        """注入预览派发器（Qt 定时器或测试用的手动时钟）；None 立即派发。"""
+
+        with self._lock:
+            self._preview_scheduler = scheduler if callable(scheduler) else None
+            if delay_ms is not None:
+                self._preview_delay_ms = max(1, int(delay_ms))
+
+    def rotation_preview_stats(self) -> Dict[str, int]:
+        """旋转预览合并计数插桩：派发 / 合并 / 取消 / 拒绝。"""
+
+        with self._lock:
+            return {
+                "dispatched": int(self._rotation_preview_dispatches),
+                "coalesced": int(self._rotation_preview_coalesced),
+                "cancelled": int(self._rotation_preview_cancelled),
+                "rejected": int(self._rotation_rejected),
+            }
+
+    def _cancel_rotation_preview(self, view_id: str) -> None:
+        with self._lock:
+            if self._pending_rotation_previews.pop(view_id, None) is not None:
+                self._rotation_preview_cancelled += 1
+
+    def _reject_rotation(self, controller: RotationController) -> None:
+        controller.commit(0.0)
+        self._cancel_rotation_preview(controller.view_id)
+        with self._lock:
+            self._rotation_rejected += 1
+        self._notify("rotation_rejected", {"view_id": controller.view_id, "angle": 0.0})
+        self._notify(
+            "rotation_changed",
+            {
+                "view_id": controller.view_id,
+                "angle": 0.0,
+                "previewing": False,
+                "epoch": controller.epoch,
+                "rejected": True,
+            },
+        )
+
+    def _schedule_rotation_preview(self, view_id: str, angle: float) -> None:
+        if self._closed:
+            return
+        with self._lock:
+            if view_id in self._pending_rotation_previews:
+                self._rotation_preview_coalesced += 1
+            self._pending_rotation_previews[view_id] = float(angle)
+            if self._preview_scheduled:
+                return
+            self._preview_scheduled = True
+            scheduler = self._preview_scheduler
+            delay_ms = int(self._preview_delay_ms)
+        if scheduler is None:
+            self._flush_rotation_previews()
+            return
+        try:
+            scheduler(delay_ms, self._flush_rotation_previews)
+        except Exception:
+            with self._lock:
+                self._preview_scheduled = False
+            self._flush_rotation_previews()
+
+    def _flush_rotation_previews(self) -> None:
+        with self._lock:
+            self._preview_scheduled = False
+            if self._closed:
+                self._pending_rotation_previews.clear()
+                return
+            pending = dict(self._pending_rotation_previews)
+            self._pending_rotation_previews.clear()
+            self._rotation_preview_dispatches += len(pending)
+        for view_id, angle in pending.items():
+            if self._closed:
+                return
+            page_id = self._page_id_for_view(view_id)
+            self._write_page_params(
+                page_id,
+                {"rotation_deg": float(angle)},
+                view_id=view_id or None,
+                quality="preview",
+                cause="rotation_drag",
+                display_only=False,
+            )
+
     def preview_rotation(self, view_id: Optional[str], angle: Any) -> float:
         self._guard()
         controller = self.rotation(view_id)
+        if not self.rotation_allowed(controller.view_id):
+            self._reject_rotation(controller)
+            return 0.0
         value = controller.preview(angle)
-        page_id = self._page_id_for_view(controller.view_id)
-        self._write_page_params(
-            page_id, {"rotation_deg": float(value)}, view_id=controller.view_id or None
-        )
         self._notify(
             "rotation_changed",
             {"view_id": controller.view_id, "angle": value, "previewing": True, "epoch": controller.epoch},
         )
+        self._schedule_rotation_preview(controller.view_id, value)
         return value
 
-    def commit_rotation(self, view_id: Optional[str], angle: Any) -> RotationRequest:
+    def commit_rotation(self, view_id: Optional[str], angle: Any) -> Optional[RotationRequest]:
         self._guard()
         controller = self.rotation(view_id)
+        if not self.rotation_allowed(controller.view_id):
+            self._reject_rotation(controller)
+            return None
         value = controller.commit(angle)
         request = controller.issue_request()
+        self._cancel_rotation_preview(controller.view_id)
         page_id = self._page_id_for_view(controller.view_id)
         self._write_page_params(
-            page_id, {"rotation_deg": float(value)}, view_id=controller.view_id or None
+            page_id,
+            {"rotation_deg": float(value)},
+            view_id=controller.view_id or None,
+            quality="exact",
+            cause="rotation_commit",
+            display_only=False,
         )
         self._notify(
             "rotation_changed",
@@ -1176,6 +2020,9 @@ class DisplayControlsService:
                 page_id,
                 {"rotation_deg": float(controller.applied_angle)},
                 view_id=controller.view_id or None,
+                quality="exact",
+                cause="rotation_commit",
+                display_only=False,
             )
         self._notify(
             "rotation_applied" if accepted else "rotation_stale_ignored",
@@ -1199,18 +2046,32 @@ class DisplayControlsService:
             source=str(source),
         )
 
-    def remember_interval(self, page_id: Optional[str], kind: str, space: AxisSpace, interval: AxisInterval) -> None:
+    def cache_interval(self, page_id: Optional[str], kind: str, space: AxisSpace, interval: AxisInterval) -> None:
+        """只缓存底栏区间用于回显/切页恢复，不写页面参数、不触发刷新。"""
+
         self._guard()
         key = (self._page_key(page_id), str(kind or "axis"))
+        record = {
+            "space_key": str(getattr(space, "key", "")),
+            "state": copy.deepcopy(interval.as_dict()),
+        }
         with self._lock:
-            self._intervals[key] = {
-                "space_key": str(getattr(space, "key", "")),
-                "state": copy.deepcopy(interval.as_dict()),
-            }
+            self._intervals[key] = record
         self._notify(
             "interval_changed",
-            {"page_id": key[0], "kind": key[1], "state": copy.deepcopy(self._intervals[key])},
+            {"page_id": key[0], "kind": key[1], "state": copy.deepcopy(record)},
         )
+
+    def remember_interval(self, page_id: Optional[str], kind: str, space: AxisSpace, interval: AxisInterval) -> None:
+        """兼容入口：缓存并直接写回页面参数（time_interval 统一为映射 schema）。
+
+        底栏控件的写回由 IntervalBinder 单一负责（控件只调 cache_interval）；本方法
+        保留给直接 API 调用方，且只写一种 time_interval 格式（interval.as_dict()）。
+        """
+
+        self._guard()
+        self.cache_interval(page_id, kind, space, interval)
+        key = (self._page_key(page_id), str(kind or "axis"))
         updates: Dict[str, Any] = {}
         try:
             coords = np.asarray(getattr(space, "coords", ()), dtype=np.float64).reshape(-1)
@@ -1220,7 +2081,7 @@ class DisplayControlsService:
             mid_index = int(np.clip(nearest_index(coords, interval.center), min(low_index, up_index), max(low_index, up_index))) if coords.size else 0
             if key[1] == "time":
                 updates = {
-                    "time_interval": [float(interval.low), float(interval.up)],
+                    "time_interval": copy.deepcopy(interval.as_dict()),
                     "time_range": [int(min(low_index, up_index)), int(max(low_index, up_index))],
                     "frame_index": None,
                 }
@@ -1236,7 +2097,13 @@ class DisplayControlsService:
         except Exception:
             updates = {}
         if updates:
-            self._write_page_params(key[0], updates)
+            self._write_page_params(
+                key[0],
+                updates,
+                quality="exact",
+                cause="timeline_commit" if key[1] == "time" else "axis_interval",
+                display_only=False,
+            )
 
     def restore_interval(self, page_id: Optional[str], kind: str, space: AxisSpace) -> Optional[AxisInterval]:
         self._guard()

@@ -63,7 +63,11 @@ def _load_source(runtime):
     path = os.path.join(tmp, "synthetic_4d.npz")
     _make_synthetic_4d(path)
     shell = runtime.services.lookup("core.shell")
-    receipt = shell.execute_command("builtin.data.load_source", path=path, display_name="selftest-4d")
+    # 本自测自己建两个主页视图并逐条断言入场运行数，因此关闭「加载后自动建主页」
+    # （1.x 行为恢复后 shell 命令默认 auto_open=True，会多出一个主页视图与一次 intro）。
+    receipt = shell.execute_command(
+        "builtin.data.load_source", path=path, display_name="selftest-4d", auto_open=False
+    )
     result = getattr(receipt, "result", None)
     source_id = getattr(result, "source_id", None)
     assert getattr(receipt, "ok", False) and getattr(result, "ok", False) and source_id, (
@@ -173,12 +177,20 @@ def run(driver):
     rt.step_animations(duration + 0.1)
     assert rt.active_runs == () and _layer_items(enter_layer) == []
 
-    # 4) 多视图定向迁移：把页面迁移到新视图，真实画布自动发成对 migrate_out / migrate_in
-    empty = workspace.open_empty_view(activate=False)
-    assert empty.ok and empty.view_id, empty
-    target_view = str(empty.view_id)
-    attached = workspace.attach_page_to_view(target_view, page_ids[0], activate=True)
-    assert attached.ok, attached
+    # 4) 多视图定向迁移：派生裁剪子页在新视图首帧，真实画布自动发成对 migrate_out / migrate_in。
+    #    同一页面已不能同时绑定两个视图（G1-029 恢复的 1.x 不变量），迁移改由派生页触发。
+    child = workspace.create_page(
+        "builtin:home",
+        source_id=source_id,
+        parent_page_id=page_ids[0],
+        params={"crop_regions": [dict(CROP_REGION)]},
+        title="迁移子页",
+        open_view=True,
+        activate=True,
+    )
+    assert child.ok and child.view_id, child
+    target_view = str(child.view_id)
+    assert target_view != view1, (target_view, view1)
     migration_runs = list(rt.active_runs)
     assert len(migration_runs) == 2, rt.run_summaries()
     migration_by_kind = {run.kind: run for run in migration_runs}

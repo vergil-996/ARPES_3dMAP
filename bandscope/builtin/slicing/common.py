@@ -28,6 +28,23 @@ SLOT_SLICE_XZ = "builtin.slicing:slice_xz"
 SLOT_SLICE_YZ = "builtin.slicing:slice_yz"
 SLOT_PATH_SLICE = "builtin.slicing:path_slice"
 SLOT_PATH_STRIP = "builtin.slicing:path_strip"
+
+#: 1.x 预设按钮完整提示（G4-024）。
+SLICE_TOOLTIPS = {
+    "xy": "新建 XY 切片（沿 E 轴积分）",
+    "xz": "新建 XZ 切片（沿 Y 轴积分）",
+    "yz": "新建 YZ 切片（沿 X 轴积分）",
+}
+PATH_TOOLTIP = "折线路径切片：左键加点，双击节点改名，右键生成"
+PATH_BUTTON_NAME = "折线路径切片"
+
+_HOME_PAGE_KINDS = ("builtin:home", "home")
+_AXIS_INTEGRAL_KINDS = (
+    "builtin:axis_integral",
+    "axis_integral",
+    "builtin:axis_integral_crop",
+    "axis_integral_crop",
+)
 COMMAND_SLICE_THREE = "builtin.slicing:slice_three_directions"
 COMMAND_GENERATE_PATH = "builtin.slicing:generate_path_slice"
 COMMAND_TOGGLE_PATH = "builtin.slicing:toggle_path_selection"
@@ -60,6 +77,91 @@ def page_params(page) -> Dict[str, Any]:
         except Exception:
             params = None
     return params if isinstance(params, dict) else {}
+
+
+def parse_axis_index(value: Any) -> Optional[int]:
+    """把 X/Y/E 或 0/1/2 解析为轴编号；非法返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().upper()
+        if text in ("X", "Y", "E"):
+            return ("X", "Y", "E").index(text)
+        try:
+            value = int(text)
+        except ValueError:
+            return None
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return None
+    return index if index in (0, 1, 2) else None
+
+
+def home_slice_axis(params: Any) -> Optional[int]:
+    """主页切片态的切片轴（X=0/Y=1/E=2）；未切片返回 None，非法返回 -1。"""
+    if not isinstance(params, Mapping):
+        return None
+    for key in ("slice_info", "home_slice_info"):
+        info = params.get(key)
+        if isinstance(info, Mapping) and info:
+            if "axis" in info:
+                axis = parse_axis_index(info.get("axis"))
+                return axis if axis is not None else -1
+    if params.get("slice_axis") is not None:
+        axis = parse_axis_index(params.get("slice_axis"))
+        return axis if axis is not None else -1
+    regions = params.get("crop_regions")
+    if isinstance(regions, (list, tuple)) and regions:
+        for region in regions:
+            if not isinstance(region, Mapping):
+                return -1
+            view = region.get("view")
+            if view == "3d":
+                bounds = region.get("bounds") or ()
+                if len(bounds) != 6:
+                    return -1
+                try:
+                    collapsed = [
+                        index
+                        for index in range(3)
+                        if float(bounds[2 * index]) == float(bounds[2 * index + 1])
+                    ]
+                except (TypeError, ValueError):
+                    return -1
+                if len(collapsed) == 1:
+                    return collapsed[0]
+                continue
+            if view == "2d":
+                axes = set(region.get("axes") or ())
+                remaining = [
+                    index for index, key in enumerate(("X", "Y", "E")) if key not in axes
+                ]
+                return remaining[0] if len(remaining) == 1 else -1
+            return -1
+    return None
+
+
+def is_3d_volume_state(page_kind: Any, params: Any = None) -> bool:
+    """1.x 三维体积态：3D 视图且主页不处于切片态。"""
+    kind = str(page_kind or "")
+    if kind in _HOME_PAGE_KINDS and home_slice_axis(params) is not None:
+        return False
+    return True
+
+
+def can_use_path_source(page_kind: Any, params: Any = None, has_source: bool = True) -> bool:
+    """1.x 折线路径来源：仅 XY 平面（axis_index==2 的轴积分页，或 slice_axis==2 的主页）。"""
+    if not has_source:
+        return False
+    kind = str(page_kind or "")
+    if kind == PAGE_KIND_PATH_SLICE:
+        return False
+    if kind in _AXIS_INTEGRAL_KINDS:
+        return parse_axis_index((params or {}).get("axis_index") if isinstance(params, Mapping) else None) == 2
+    if kind in _HOME_PAGE_KINDS:
+        return home_slice_axis(params) == 2
+    return False
 
 
 def source_settings(params: Mapping[str, Any]) -> Dict[str, Any]:
@@ -150,12 +252,33 @@ def crop_bounds_from_settings(settings: Mapping[str, Any], shape) -> Optional[Tu
     return tuple(pairs)
 
 
-def capture_source_volume(data, page, settings: Mapping[str, Any], *, source_page_id: Optional[str] = None):
-    """经 IDataService 抓取来源原始体，并按 frame_index / time_range / time_interval 聚合。"""
+def capture_source_volume(
+    data,
+    page,
+    settings: Mapping[str, Any],
+    *,
+    source_page_id: Optional[str] = None,
+    snapshot_resolver: Any = None,
+):
+    """抓取来源体，并按 frame_index / time_range / time_interval 聚合。
+
+    `snapshot_resolver(page_id)` 在来源页是派生结果页（如 3D 二阶导）时返回该页
+    当前显示的结果快照；返回 None 表示来源页的数据就是原始体，走 IDataService 的
+    source_raw 路径（保留源页的帧/时间聚合行为）。
+    """
     if data is None:
         raise ValueError("数据服务不可用，无法读取来源体数据。")
     target_page_id = source_page_id or str(getattr(page, "page_id", "") or "")
-    snapshot = data.capture_view_data(page_id=target_page_id, scope="source_raw")
+    snapshot = None
+    if callable(snapshot_resolver):
+        try:
+            candidate = snapshot_resolver(target_page_id)
+        except Exception:
+            candidate = None
+        if isinstance(candidate, DataSnapshot):
+            snapshot = candidate
+    if snapshot is None:
+        snapshot = data.capture_view_data(page_id=target_page_id, scope="source_raw")
     array = np.asarray(snapshot.array)
     axes = tuple(getattr(snapshot, "axes", ()) or ())
     if len(axes) < 3:

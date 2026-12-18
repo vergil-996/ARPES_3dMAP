@@ -11,7 +11,6 @@ from typing import Any, Dict, Optional, Tuple
 from bandscope.contracts.ui import AnchorSpec, SlotContribution
 
 SLOT_OPEN_DATA = "anchor:tb.open_data"
-SLOT_SOURCE_SWITCHER = "anchor:tb.source_switcher"
 SLOT_AXIS_ASSIGNMENT = "builtin.data:axis_assignment"
 SLOT_DRAWING_RATIO = "builtin.data:drawing_ratio"
 
@@ -51,12 +50,6 @@ def create_open_data_button(parent, ctx):
     return OpenDataButton(parent, controller_for(ctx))
 
 
-def create_source_switcher(parent, ctx):
-    from bandscope.builtin.data.widgets import SourceSwitcherWidget
-
-    return SourceSwitcherWidget(parent, controller_for(ctx))
-
-
 def create_axis_assignment_button(parent, ctx):
     from bandscope.builtin.data.widgets import AxisAssignmentButton
 
@@ -70,7 +63,7 @@ def create_drawing_ratio_button(parent, ctx):
 
 
 def build_slot_contributions() -> Tuple[SlotContribution, ...]:
-    """数据插件向顶栏左侧贡献的四个稳定项（工厂均为模块级函数）。"""
+    """数据插件只向顶栏左侧贡献「打开数据」；数据源切换器由 ``builtin.workspace`` 唯一提供。"""
 
     return (
         SlotContribution(
@@ -78,25 +71,5 @@ def build_slot_contributions() -> Tuple[SlotContribution, ...]:
             slot_id="top_toolbar.left",
             order=100.0,
             widget_factory=create_open_data_button,
-        ),
-        SlotContribution(
-            item_id=SLOT_SOURCE_SWITCHER,
-            slot_id="top_toolbar.left",
-            order=110.0,
-            widget_factory=create_source_switcher,
-        ),
-        SlotContribution(
-            item_id=SLOT_AXIS_ASSIGNMENT,
-            slot_id="top_toolbar.left",
-            anchor=AnchorSpec(relative_to=SLOT_SOURCE_SWITCHER, position="after"),
-            order=120.0,
-            widget_factory=create_axis_assignment_button,
-        ),
-        SlotContribution(
-            item_id=SLOT_DRAWING_RATIO,
-            slot_id="top_toolbar.left",
-            anchor=AnchorSpec(relative_to=SLOT_SOURCE_SWITCHER, position="after"),
-            order=130.0,
-            widget_factory=create_drawing_ratio_button,
         ),
     )

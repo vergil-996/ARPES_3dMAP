@@ -152,35 +152,20 @@ def _plugin_files(catalog_path: Path, plugin_dir: Path, version: str) -> list:
             f"插件目录声明的宿主版本是 {catalog.host_version}，与发布版本 {version} 不一致。"
         )
 
-    names: list = []
-
-    def _add(name):
-        text = str(name or "")
-        if text and text not in names:
-            names.append(text)
-
-    _add(CATALOG_FILENAME)
-    _add(f"{CATALOG_FILENAME}.sig")
+    if not catalog.entries:
+        raise SystemExit("插件目录为空。")
+    paths = [catalog_path, sidecar_path(catalog_path)]
     for entry in catalog.entries:
-        _add(entry.package.name)
-        if entry.signature is not None:
-            _add(entry.signature.name)
-
-    paths = []
-    for name in names:
-        if name == CATALOG_FILENAME:
-            # 目录与它的签名必须来自 --catalog 指定的位置，不能从插件目录取同名文件。
-            path = catalog_path
-        elif name == f"{CATALOG_FILENAME}.sig":
-            path = sidecar_path(catalog_path)
-        else:
-            path = plugin_dir / name
-        if not path.is_file():
-            raise SystemExit(f"找不到插件文件：{path}")
-        paths.append(path)
-    for path in paths:
-        if not path.name.endswith(".bsplugin") or not sidecar_path(path).is_file():
-            continue
+        path = plugin_dir / entry.package.name
+        if not entry.signature or entry.signature.name != sidecar_path(path).name:
+            raise SystemExit(f"{path.name} 缺少对应签名。")
+        for asset in (entry.package, entry.signature):
+            file = plugin_dir / asset.name
+            if not file.is_file():
+                raise SystemExit(f"找不到插件文件：{file}")
+            if file.stat().st_size != asset.size or _sha256(file) != asset.sha256:
+                raise SystemExit(f"{file.name} 与目录声明的大小或 SHA-256 不符。")
+            paths.append(file)
         try:
             verify_file(path, purpose=PURPOSE_PLUGIN)
         except (TrustError, OSError) as exc:

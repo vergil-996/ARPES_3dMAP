@@ -90,6 +90,27 @@ def state_digest(document):
     return digest(state)
 
 
+#: 进入 Schema 8 state_digest 的科学状态键（publication 有独立校验，不进入摘要；
+#: 这样出版图成对导出在快照上追加 publication 草稿不会使配方摘要失效）。
+SCHEMA8_STATE_DIGEST_KEYS = (
+    "pages",
+    "sources",
+    "views",
+    "recipes",
+    "scopes",
+    "results",
+    "environment",
+    "view_state",
+    "extra",
+)
+
+
+def schema8_state_digest(document):
+    """Schema 8 科学状态摘要：跨机器路径无关、键排序稳定。"""
+    state = {key: document.get(key) for key in SCHEMA8_STATE_DIGEST_KEYS}
+    return digest(state)
+
+
 def _legacy_page_params(params, page_kind):
     result = copy.deepcopy(params)
     if page_kind not in LEGACY_DISPLAY_PAGE_KINDS:
@@ -821,6 +842,10 @@ def validate_recipe_schema8(document):
         extra=extra,
     )
     plain(result)
+    expected_digest = result.get("state_digest")
+    if expected_digest is not None:
+        if not isinstance(expected_digest, str) or expected_digest != schema8_state_digest(result):
+            raise RecipeError("科学参数或结果已被编辑；请在软件内修改后重新导出。")
     return result
 
 
@@ -895,7 +920,9 @@ def _schema8_from_legacy(legacy, original_schema):
         "views": views,
         "extra": extra,
     }
-    return validate_recipe_schema8(document)
+    validated = validate_recipe_schema8(document)
+    validated["state_digest"] = schema8_state_digest(validated)
+    return validated
 
 
 def migrate_document_to_schema8(document):

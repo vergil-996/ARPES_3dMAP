@@ -36,6 +36,9 @@ from .common import (
     MAX_PATH_NODES,
     MIN_PATH_NODES,
     PAGE_KIND_PATH_SLICE,
+    PATH_BUTTON_NAME,
+    PATH_TOOLTIP,
+    SLICE_TOOLTIPS,
     SLOT_CTX_CLEAR_PATH,
     SLOT_CTX_EXIT_PATH_SELECTION,
     SLOT_CTX_GENERATE_PATH,
@@ -47,6 +50,8 @@ from .common import (
     SLOT_SLICE_XY,
     SLOT_SLICE_XZ,
     SLOT_SLICE_YZ,
+    can_use_path_source,
+    is_3d_volume_state,
 )
 from .path_tool import PathToolProvider
 from .registry import register_runtime, unregister_runtime, runtime_for_context
@@ -63,46 +68,88 @@ __all__ = [
 ]
 
 
-def _axis_action(ctx: Any, axis_index: int, text: str):
+def _compact_icon_button(parent, *, name: str, tooltip: str):
+    """1.x 28×26 图标按钮：空文本、quiet 样式、无障碍名与 16px 图标。"""
+    from PyQt5.QtCore import QSize, Qt
+    from bandscope.ui.ui_controls import ActionButton
+    import bandscope.ui.theme as theme
+
+    button = ActionButton(parent)
+    button.setProperty("compactIconButton", True)
+    button.setText("")
+    button.setAccessibleName(name)
+    button.setToolTip(tooltip)
+    button.setIconSize(QSize(16, 16))
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setFocusPolicy(Qt.StrongFocus)
+    theme.style_push_button(button, "quiet")
+    return button
+
+
+def _preset_button(parent, *, text: str, tooltip: str):
+    """XY、XZ、YZ 切片使用与普通工具相同的紧凑圆角按钮。"""
+    from PyQt5.QtCore import Qt
+    from bandscope.ui.ui_controls import ActionButton
+    import bandscope.ui.theme as theme
+
+    button = ActionButton(parent)
+    button.setText(text)
+    button.setAccessibleName(text)
+    button.setToolTip(tooltip)
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setFocusPolicy(Qt.StrongFocus)
+    button.setProperty("compactIconButton", True)
+    theme.style_push_button(button, "quiet")
+    return button
+
+
+def _axis_action(ctx: Any, axis_index: int, text: str, tooltip: str):
     runtime = runtime_for_context(ctx)
     if runtime is None:
         return None
-    action = QAction(text)
-    action.setProperty("slicing_role", "slice")
-    action.setToolTip(text)
-    action.triggered.connect(
+    button = _preset_button(None, text=text, tooltip=tooltip)
+    button.setProperty("slicing_role", "slice")
+    button.setObjectName(f"slicing_slice_{text.lower()}_button")
+    button.clicked.connect(
         lambda _checked=False, idx=int(axis_index), rt=runtime: rt.create_axis_slice_from_action(idx)
     )
-    return action
+    return button
 
 
 def create_slice_xy_action(ctx):
-    """canvas.floating_toolbar · anchor:tool.slice_xy 的模块级动作工厂。"""
-    return _axis_action(ctx, 2, "XY 切片")
+    """canvas.floating_toolbar · anchor:tool.slice_xy 的模块级按钮工厂（28×26 quiet）。"""
+    return _axis_action(ctx, 2, "XY", SLICE_TOOLTIPS["xy"])
 
 
 def create_slice_xz_action(ctx):
-    """canvas.floating_toolbar · anchor:tool.slice_xz 的模块级动作工厂。"""
-    return _axis_action(ctx, 1, "XZ 切片")
+    """canvas.floating_toolbar · anchor:tool.slice_xz 的模块级按钮工厂（28×26 quiet）。"""
+    return _axis_action(ctx, 1, "XZ", SLICE_TOOLTIPS["xz"])
 
 
 def create_slice_yz_action(ctx):
-    """canvas.floating_toolbar · anchor:tool.slice_yz 的模块级动作工厂。"""
-    return _axis_action(ctx, 0, "YZ 切片")
+    """canvas.floating_toolbar · anchor:tool.slice_yz 的模块级按钮工厂（28×26 quiet）。"""
+    return _axis_action(ctx, 0, "YZ", SLICE_TOOLTIPS["yz"])
+
 
 
 def create_path_slice_action(ctx):
-    """canvas.floating_toolbar · anchor:tool.path_slice 的模块级动作工厂。"""
+    """canvas.floating_toolbar · anchor:tool.path_slice 的模块级路径按钮工厂（1.x 折线图标）。"""
     runtime = runtime_for_context(ctx)
     if runtime is None:
         return None
-    action = QAction("路径")
-    action.setProperty("slicing_role", "path_toggle")
-    action.setCheckable(True)
-    action.setToolTip("折线路径选点：左键落点，双击节点改名，右键菜单生成切片")
-    action.triggered.connect(lambda _checked=False, rt=runtime: rt.toggle_path_tool())
-    runtime.register_action(action)
-    return action
+    import bandscope.ui.theme as theme
+
+    button = _compact_icon_button(None, name=PATH_BUTTON_NAME, tooltip=PATH_TOOLTIP)
+    button.setObjectName("slicing_path_button")
+    button.setProperty("slicing_role", "path_toggle")
+    button.setProperty("workspaceChecked", True)
+    button.setCheckable(True)
+    theme.set_button_icon(button, "ic_fluent_bezier_curve_square_regular", 16)
+    button.clicked.connect(lambda _checked=False, rt=runtime: rt.toggle_path_tool())
+    runtime.register_action(button)
+    return button
 
 
 # --------------------------------------------------------------------------- 画布右键菜单（canvas.context_menu）
@@ -118,11 +165,15 @@ def _valid_path_draft(nodes) -> bool:
 
 def _draft_menu_state(ctx):
     runtime = runtime_for_context(ctx)
-    if runtime is None or not runtime.path_tool_active():
+    if runtime is None:
         return None
-    view = runtime.active_view()
-    view_id = str(getattr(view, "view_id", "") or "") if view is not None else ""
-    page = runtime.page_for_reference(view_id=view_id) if view_id else runtime.active_page()
+    view_id = str(getattr(runtime, "context_menu_view_id", "") or "")
+    if not view_id:
+        view = runtime.active_view()
+        view_id = str(getattr(view, "view_id", "") or "") if view is not None else ""
+    if not view_id or not runtime.path_tool_active(view_id):
+        return None
+    page = runtime.page_for_reference(view_id=view_id)
     if page is None:
         return None
     if str(getattr(page, "page_kind", "") or "") == PAGE_KIND_PATH_SLICE:
@@ -134,7 +185,13 @@ def _path_page_menu_state(ctx):
     runtime = runtime_for_context(ctx)
     if runtime is None:
         return None
-    page = runtime.active_page()
+    page = None
+    pid = str(getattr(runtime, "context_menu_page_id", "") or "")
+    vid = str(getattr(runtime, "context_menu_view_id", "") or "")
+    if pid or vid:
+        page = runtime.page_for_reference(page_id=pid or None, view_id=vid or None)
+    if page is None:
+        page = runtime.active_page()
     if page is None or str(getattr(page, "page_kind", "") or "") != PAGE_KIND_PATH_SLICE:
         return None
     return runtime, page, PathSliceModel.from_params(runtime.params_for(page))
@@ -195,6 +252,7 @@ def create_ctx_exit_path_selection_action(ctx):
     action = QAction("退出选点")
     action.setObjectName(SLOT_CTX_EXIT_PATH_SELECTION)
     action.setProperty("slicing_role", "ctx_exit_path_selection")
+    action.setProperty("bandscopeSeparatorBefore", True)
     action.triggered.connect(lambda _checked=False, rt=runtime: rt.toggle_path_tool())
     return action
 
@@ -242,14 +300,18 @@ def create_ctx_path_show_labels_action(ctx):
 def build_path_context_menu_contributions():
     """路径选点草稿与路径页标注的右键菜单贡献（挂 anchor:ctx.selection）。"""
 
+    from .common import TOOL_PATH_SLICE
+
     anchor = AnchorSpec(relative_to="anchor:ctx.selection", position="after")
+    draft_when = VisibilityPredicate(has_source=True, tool_ids=(TOOL_PATH_SLICE,))
+    path_page_when = VisibilityPredicate(page_kinds=(PAGE_KIND_PATH_SLICE,))
     return (
         SlotContribution(
             item_id=SLOT_CTX_GENERATE_PATH,
             slot_id="canvas.context_menu",
             anchor=anchor,
             order=10.0,
-            when=VisibilityPredicate(has_source=True),
+            when=draft_when,
             action_factory=create_ctx_generate_path_action,
         ),
         SlotContribution(
@@ -257,7 +319,7 @@ def build_path_context_menu_contributions():
             slot_id="canvas.context_menu",
             anchor=anchor,
             order=20.0,
-            when=VisibilityPredicate(has_source=True),
+            when=draft_when,
             action_factory=create_ctx_undo_path_action,
         ),
         SlotContribution(
@@ -265,7 +327,7 @@ def build_path_context_menu_contributions():
             slot_id="canvas.context_menu",
             anchor=anchor,
             order=30.0,
-            when=VisibilityPredicate(has_source=True),
+            when=draft_when,
             action_factory=create_ctx_clear_path_action,
         ),
         SlotContribution(
@@ -273,7 +335,7 @@ def build_path_context_menu_contributions():
             slot_id="canvas.context_menu",
             anchor=anchor,
             order=40.0,
-            when=VisibilityPredicate(has_source=True),
+            when=draft_when,
             action_factory=create_ctx_exit_path_selection_action,
         ),
         SlotContribution(
@@ -281,7 +343,7 @@ def build_path_context_menu_contributions():
             slot_id="canvas.context_menu",
             anchor=anchor,
             order=50.0,
-            when=VisibilityPredicate(has_source=True),
+            when=path_page_when,
             action_factory=create_ctx_path_show_guides_action,
         ),
         SlotContribution(
@@ -289,9 +351,19 @@ def build_path_context_menu_contributions():
             slot_id="canvas.context_menu",
             anchor=anchor,
             order=60.0,
-            when=VisibilityPredicate(has_source=True),
+            when=path_page_when,
             action_factory=create_ctx_path_show_labels_action,
         ),
+    )
+
+
+def _not_home_sliced(context: Any) -> bool:
+    return is_3d_volume_state(context.page_kind, context.page_params)
+
+
+def _path_source_available(context: Any) -> bool:
+    return can_use_path_source(
+        context.page_kind, context.page_params, bool(context.has_source)
     )
 
 
@@ -342,36 +414,27 @@ class SlicingPlugin(BandScopePlugin):
         for provider in (runtime.axis_provider, runtime.axis_crop_provider, runtime.path_provider):
             ctx.contribute(EXT_PAGE_TYPES, provider)
         ctx.contribute(EXT_CANVAS_TOOLS, PathToolProvider(runtime))
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_SLICE_XY,
-                slot_id="canvas.floating_toolbar",
-                anchor=AnchorSpec(relative_to="anchor:tool.slice_xy", position="after"),
-                order=10.0,
-                action_factory=create_slice_xy_action,
-            ),
-        )
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_SLICE_XZ,
-                slot_id="canvas.floating_toolbar",
-                anchor=AnchorSpec(relative_to="anchor:tool.slice_xz", position="after"),
-                order=10.0,
-                action_factory=create_slice_xz_action,
-            ),
-        )
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_SLICE_YZ,
-                slot_id="canvas.floating_toolbar",
-                anchor=AnchorSpec(relative_to="anchor:tool.slice_yz", position="after"),
-                order=10.0,
-                action_factory=create_slice_yz_action,
-            ),
-        )
+        for item_id, anchor_id, factory in (
+            (SLOT_SLICE_XY, "anchor:tool.slice_xy", create_slice_xy_action),
+            (SLOT_SLICE_XZ, "anchor:tool.slice_xz", create_slice_xz_action),
+            (SLOT_SLICE_YZ, "anchor:tool.slice_yz", create_slice_yz_action),
+        ):
+            ctx.contribute(
+                EXT_UI_SLOTS,
+                SlotContribution(
+                    item_id=item_id,
+                    slot_id="canvas.floating_toolbar",
+                    anchor=AnchorSpec(relative_to=anchor_id, position="after"),
+                    order=10.0,
+                    when=VisibilityPredicate(
+                        view_kinds=("3d",), predicate=_not_home_sliced
+                    ),
+                    enabled_when=VisibilityPredicate(
+                        view_kinds=("3d",), predicate=_not_home_sliced
+                    ),
+                    action_factory=factory,
+                ),
+            )
         ctx.contribute(
             EXT_UI_SLOTS,
             SlotContribution(
@@ -379,7 +442,12 @@ class SlicingPlugin(BandScopePlugin):
                 slot_id="canvas.floating_toolbar",
                 anchor=AnchorSpec(relative_to="anchor:tool.path_slice", position="after"),
                 order=20.0,
-                when=VisibilityPredicate(view_kinds=("2d",)),
+                when=VisibilityPredicate(
+                    view_kinds=("2d", "3d"), predicate=_path_source_available
+                ),
+                enabled_when=VisibilityPredicate(
+                    view_kinds=("2d", "3d"), predicate=_path_source_available
+                ),
                 action_factory=create_path_slice_action,
             ),
         )
@@ -390,6 +458,7 @@ class SlicingPlugin(BandScopePlugin):
                 slot_id="canvas.bottom_bar",
                 anchor=AnchorSpec(relative_to="anchor:bottom.path_strip", position="after"),
                 order=10.0,
+                when=VisibilityPredicate(page_kinds=("builtin:path_slice",)),
                 widget_factory=create_path_strip,
             ),
         )
@@ -465,6 +534,8 @@ class SlicingPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, runtime._on_workspace_page_deleted)
         ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, runtime._on_workspace_view_closed)
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, runtime._on_theme_changed)
+        ctx.subscribe("builtin.canvas.context_menu_requested", runtime._on_context_menu_requested)
+        ctx.subscribe("builtin.canvas.context_menu_closed", runtime._on_context_menu_closed)
 
     def deactivate(self) -> None:
         runtime = self._runtime

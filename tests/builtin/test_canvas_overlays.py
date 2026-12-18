@@ -415,6 +415,85 @@ class Offscreen3DHitTests(unittest.TestCase):
         event = self.dispatch_at(surface, tool, center_vp)
         self.assertEqual(event.hit_overlay_id, "path")
 
+    def test_3d_handle_prefers_frontmost_and_supports_unbounded_picking(self):
+        from bandscope.builtin.canvas.overlays import OverlayEngine
+        from bandscope.builtin.canvas.surfaces import BuiltinSurface3D
+
+        surface, snapshot, center_data = self.make_surface()
+        xs, ys, es = (snapshot.axes[i].values for i in range(3))
+        engine = OverlayEngine()
+        layer = engine.acquire("ov3", "l1", z_order=60, owner_plugin_id="probe.3d")
+        # 两个重叠手柄：后方手柄先注册，前方手柄后注册；点深度更小的前方手柄应胜出。
+        back_data = (float(xs[4]), float(ys[4]), float(es[2]))
+        front_data = (float(xs[4]), float(ys[1]), float(es[2]))
+        back_vp = surface.geometry.map_data_to_display_unbounded(back_data)
+        front_vp = surface.geometry.map_data_to_display_unbounded(front_data)
+        self.assertIsNotNone(back_vp)
+        self.assertIsNotNone(front_vp)
+        # 构造共享同一屏幕位置的两个 Handle3D（分别传入不同深度）。
+        layer.set_items(
+            (
+                Handle3D("h_back", back_data, radius_px=12.0),
+                Handle3D("h_front", front_data, radius_px=12.0),
+            )
+        )
+        depths = {back_data: 5.0, front_data: 2.0}
+        hit_overlay, hit_handle, _world = engine.hit_test_3d(
+            "ov3",
+            front_vp,
+            ray=surface.pick_ray(front_vp),
+            data_to_world=surface.geometry.map_data_to_world_unbounded,
+            world_to_display=surface.geometry.map_world_to_display,
+            data_to_display=lambda _pt: front_vp,
+            point_depth=lambda pt: depths.get(tuple(pt)),
+        )
+        self.assertEqual(hit_overlay, "h_front")
+        self.assertEqual(hit_handle, "h_front")
+
+        # 域外 Box3D 与 Handle3D 通过无界映射仍可命中。
+        outside_x0, outside_x1 = float(xs[-1]) + 0.2, float(xs[-1]) + 0.6
+        outside_center = ((outside_x0 + outside_x1) / 2.0, float(ys[3]), float(es[2]))
+        outside_vp = surface.geometry.map_data_to_display_unbounded(outside_center)
+        self.assertIsNotNone(outside_vp)
+        layer.set_items(
+            (
+                Box3D(
+                    "box_out",
+                    ((outside_x0, outside_x1), (float(ys[2]), float(ys[4])), (float(es[1]), float(es[3]))),
+                ),
+                Handle3D("h_out", outside_center, radius_px=12.0),
+            )
+        )
+        hit_overlay, hit_handle, hit_world = engine.hit_test_3d(
+            "ov3",
+            outside_vp,
+            ray=surface.pick_ray(outside_vp),
+            data_to_world=surface.geometry.map_data_to_world_unbounded,
+            world_to_display=surface.geometry.map_world_to_display,
+            data_to_display=surface.geometry.map_data_to_display_unbounded,
+            point_depth=surface.geometry.data_depth_from_camera,
+        )
+        self.assertEqual(hit_overlay, "h_out")
+        self.assertEqual(hit_handle, "h_out")
+        self.assertIsNotNone(hit_world)
+
+        # 3D 手柄球半径随所属交互盒对角线成比例缩放（对齐 1.x vtkBoxWidget）。
+        dummy = BuiltinSurface3D.__new__(BuiltinSurface3D)
+        handle_item = Handle3D("handle3d:r1:x1", (0.0, 0.0, 0.0), radius_px=12.0)
+        big_diag = float(np.linalg.norm([100.0, 100.0, 100.0]))
+        small_diag = float(np.linalg.norm([20.0, 20.0, 20.0]))
+        big_r = dummy._handle_world_radius(
+            handle_item,
+            np.array([100.0, 50.0, 50.0]),
+            [("r1", np.array([0.0, 0.0, 0.0]), np.array([100.0, 100.0, 100.0]), big_diag)],
+        )
+        small_r = dummy._handle_world_radius(
+            handle_item,
+            np.array([20.0, 10.0, 10.0]),
+            [("r1", np.array([0.0, 0.0, 0.0]), np.array([20.0, 20.0, 20.0]), small_diag)],
+        )
+        self.assertAlmostEqual(big_r / small_r, 5.0, places=4)
+
     def test_3d_owner_isolation_and_clear(self):
         surface, _snapshot, center_data = self.make_surface()
         center_vp = surface.map_data_to_display(center_data)

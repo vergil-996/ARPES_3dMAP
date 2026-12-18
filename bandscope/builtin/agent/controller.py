@@ -25,6 +25,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from bandscope.contracts.plugin import PLUGIN_ID_PATTERN
+
 from . import intent as intent_module
 from . import prompts
 from .deepseek import MAX_CONTEXT, MIN_CONTEXT, Turn
@@ -79,7 +81,6 @@ _PROJECT_TOOLS = frozenset({
     "check_project", "test_project", "test_plugin_interaction", "load_project",
     "reload_project", "rollback_project",
 })
-_PROJECT_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
 _DEFERRED_TIMEOUTS = {
     "measure": 180.0,
     "export_1d": 60.0,
@@ -167,7 +168,10 @@ class ChatController:
         self.builtin: Optional[str] = None
         self.skills: List[str] = []
         self.oneshot = False
-        self.effort = "max"
+        try:
+            self.effort = str(getattr(self.config, "effort", "max") or "max")
+        except Exception:
+            self.effort = "max"
         self.paused = False
         self.last_error = ""
         self.plan: Optional[Dict[str, Any]] = None
@@ -212,6 +216,7 @@ class ChatController:
         self._goal_card_id = ""
         self._queued_appends: List[Dict[str, Any]] = []
         self._question_supplement: Dict[str, str] = {}
+        self._restore_project_cards(session)
         self._hydrate_session_task()
 
     # ------------------------------------------------------------------ 基础状态
@@ -278,6 +283,7 @@ class ChatController:
         self.transcript.append(data)
         self._save_session()
         self._emit("entry", {"entry": _safe_json(data)})
+        return data
 
     def _record_card(self, card: Dict[str, Any]) -> Dict[str, Any]:
         card = _safe_json(card)
@@ -377,14 +383,34 @@ class ChatController:
         }
 
     # ------------------------------------------------------------------ 设置入口
+    def work_mode_locked(self) -> bool:
+        """任务运行中锁定工作模式；暂停/完成/停止/空闲/错误态允许切换。"""
+        state = str(getattr(self, "state", "idle") or "idle")
+        if getattr(self, "paused", False) or state in ("idle", "paused", "error", "done", "stopped"):
+            return False
+        return True
+
     def set_work_mode(self, mode: str) -> Dict[str, Any]:
         if mode not in ("analysis", "authoring"):
             return failure("invalid_arguments", field="work_mode", message="未知工作模式。")
+        if self.work_mode_locked():
+            return failure("busy", field="work_mode",
+                           message="任务运行中，请先暂停或结束任务再切换工作模式。")
         session = self.session
         session.work_mode = mode
         self._save_session()
         self._emit("mode_changed", {"work_mode": mode})
         return {"ok": True, "work_mode": mode}
+
+    def set_project(self, project_id: Optional[str]) -> bool:
+        """只允许绑定当前制作目录中的工程，清空时同步解除本会话的绑定。"""
+        pid = project_id or ""
+        if pid and (not PLUGIN_ID_PATTERN.fullmatch(pid) or not self.runtime.projects.exists(pid)):
+            return False
+        self.session.project_id = pid
+        self._save_session()
+        self._emit("project_changed", {"project_id": pid})
+        return True
 
     def set_builtin(self, name: Optional[str]) -> Dict[str, Any]:
         if name not in (None, "plan", "goal"):
@@ -406,9 +432,17 @@ class ChatController:
         return {"ok": True, "oneshot": self.oneshot}
 
     def set_effort(self, effort: str) -> Dict[str, Any]:
-        if effort not in ("off", "low", "medium", "high", "max"):
+        if effort not in ("off", "low", "medium", "high", "xhigh", "max"):
             return failure("invalid_arguments", field="effort")
         self.effort = effort
+        try:
+            setter = getattr(self.config, "set_effort", None)
+            if callable(setter):
+                setter(effort)
+            else:
+                self.config.effort = effort
+        except Exception:
+            pass
         return {"ok": True, "effort": effort}
 
     def set_policy(self, level: Any) -> Dict[str, Any]:
@@ -459,7 +493,7 @@ class ChatController:
         """Current authoring project from this session only (bound card or tool history)."""
         def valid(value: Any) -> str:
             text = value.strip() if isinstance(value, str) else ""
-            return text if _PROJECT_ID.fullmatch(text) else ""
+            return text if PLUGIN_ID_PATTERN.fullmatch(text) else ""
 
         bound = valid(getattr(session, "project_id", ""))
         if bound:
@@ -486,18 +520,7 @@ class ChatController:
         project_id = str(session.project_id or "").strip()
         if not project_id:
             return None
-        summary: Dict[str, Any] = {"project_id": project_id}
-        try:
-            listing = self.runtime.projects.list_projects()
-            items = listing.get("projects") if isinstance(listing, Mapping) else listing
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, Mapping) and str(item.get("project_id") or item.get("id") or "") == project_id:
-                        summary.update(dict(item))
-                        break
-        except Exception:
-            pass
-        return summary
+        return self.runtime.projects.summary(project_id)
 
     def _target_binding(self, session: Session) -> Optional[Dict[str, Any]]:
         try:
@@ -582,8 +605,7 @@ class ChatController:
             entry["builtin"] = self.builtin
         if self.skills:
             entry["skills"] = list(self.skills)
-        self._record_entry(entry)
-        return entry
+        return self._record_entry(entry)
 
     def _track_blank_view_user(self, prompt: str) -> None:
         if intent_module.blank_view_request(prompt):
@@ -1079,6 +1101,18 @@ class ChatController:
         if self._restorable_pending:
             self._notice("上次任务尚未完成，请先选择「继续」或「结束任务」。", "restore_pending")
             return failure("restore_pending", message="上次任务尚未完成，请先选择「继续」或「结束任务」。")
+        if self.state == "waiting_plan" and self._held_call:
+            held = self._held_call
+            card_id = held.get("card_id")
+            card = self.cards.get(card_id, {})
+            if card.get("revise_requested"):
+                self._record_intent_user(prompt_text)
+                self._update_card(card_id, status="superseded", resolved=time.time())
+                self._set_state("running")
+                self._finish_call(held["call_id"], held["name"], held["args"],
+                                  {"ok": True, "decision": "revise", "instruction": prompt_text,
+                                   "message": "请按用户要求重新提交修改后的计划，等待批准。"})
+                return _BoolDict(ok=True, handled="plan_revise", state=self.state)
         if self.state not in ("idle", "error"):
             if self._supplement_open_question(prompt_text):
                 return _BoolDict(ok=True, handled="question_supplement", state=self.state,
@@ -1723,7 +1757,7 @@ class ChatController:
                         "load_project", "reload_project") and isinstance(args, Mapping):
                 project_id = str(args.get("project_id") or "")
                 if project_id:
-                    summary_info = self._project_summary_for(project_id)
+                    summary_info = self.runtime.projects.summary(project_id)
                     digest = str(summary_info.get("digest") or summary_info.get("content_sha256") or summary_info.get("content_digest") or "")
                     if digest:
                         facts["project_digest"] = digest
@@ -2044,7 +2078,8 @@ class ChatController:
                 "kind": "plan",
                 "card_id": _card_id("plan"),
                 "call_id": call_id,
-                "version": 1,
+                "version": 1 + max((int(c.get("version", 0)) for c in self.cards.values()
+                                    if c.get("kind") == "plan" and c.get("revise_requested")), default=0),
                 "plan": plan,
                 "status": "open",
             })
@@ -2160,7 +2195,7 @@ class ChatController:
             if isinstance(raw, (list, tuple)):
                 values = [str(item) for item in raw if str(item).strip()]
             elif isinstance(raw, Mapping):
-                values = [str(item) for item in (raw.get("values") or raw.get("selection") or []) if str(item).strip()]
+                values = [str(item) for item in (raw.get("values") or raw.get("selection") or raw.get("selected") or []) if str(item).strip()]
                 text = raw.get("text")
                 if isinstance(text, str) and text.strip():
                     values.append(text.strip())
@@ -2206,6 +2241,10 @@ class ChatController:
         if int(version) != int(card.get("version") or 1):
             return failure("stale_plan", message="计划版本已变化，请刷新后再操作。")
         normalized = str(action or "").strip().lower()
+        if normalized == "revise" and not edits:
+            card["revise_requested"] = True
+            self._notice("请直接在对话中说明需要修改的内容，计划会更新为新的版本。", "plan_revise")
+            return {"ok": True, "revise_requested": True}
         if normalized in ("edit", "revise"):
             if edits:
                 plan = dict(card.get("plan") or {})
@@ -2219,7 +2258,20 @@ class ChatController:
         held = self._held_call
         if held is None or held.get("card_id") != card_id:
             return failure("not_found", message="当前没有等待批准的计划。")
-        if normalized in ("approve", "accept", "execute", "confirm", "run"):
+        if normalized == "exit":
+            self.plan_pending = False
+            self.builtin = None
+            if self.task is not None:
+                self.task.builtin = None
+            self._update_card(card_id, status="done", resolved=time.time())
+            self.stop()
+            self._notice("已退出计划模式。", "plan_exit")
+            return {"ok": True, "decision": "exit"}
+        if normalized == "goal":
+            self.set_builtin("goal")
+            self.task.builtin = "goal"
+            self.task.goal = str((card.get("plan") or {}).get("goal") or self.task.goal)
+        if normalized in ("approve", "accept", "execute", "confirm", "run", "goal"):
             self.plan_pending = False
             receipt = {"ok": True, "approved": True, "plan": card.get("plan"),
                        "version": int(card.get("version") or 1), "message": "用户已批准计划。"}
@@ -2237,6 +2289,42 @@ class ChatController:
         return failure("invalid_arguments", field="action", message="未知计划动作。")
 
     # ------------------------------------------------------------------ 插件卡 / Skill 卡
+    def _restore_project_cards(self, session: Session) -> None:
+        # 历史工程可以重新打开。授权、提问等交互仍须由本轮任务重新发出。
+        for entry in session.entries:
+            if entry.get("kind") != "plugin":
+                continue
+            key = entry.get("card_id")
+            pid = entry.get("project_id")
+            if not isinstance(key, str) or not isinstance(pid, str) or not PLUGIN_ID_PATTERN.fullmatch(pid):
+                continue
+            if key not in self.cards:
+                self._card_order.append(key)
+            self.cards[key] = dict(entry)
+        if not self.cards:
+            return
+        versions = self.runtime.installed_project_versions(card["project_id"] for card in self.cards.values())
+        for card in self.cards.values():
+            pid = card["project_id"]
+            card["installed_version"] = versions.get(pid, "")
+            card["trial_loaded"] = self.runtime.auth.gate_for(pid).loaded
+            card["project"] = self.runtime.projects.summary(pid)
+            if card["project"].get("missing"):
+                card["status"] = "missing"
+                card["actions"] = []
+
+    def record_project_result(self, card_id: str, *, installed_version: str = "") -> None:
+        """界面完成安装或结束试用后更新卡片，不暴露安装工具。"""
+        card = self.cards.get(card_id)
+        if not card or card.get("kind") != "plugin":
+            return
+        pid = card["project_id"]
+        state = {"trial_loaded": self.runtime.auth.gate_for(pid).loaded}
+        if installed_version:
+            state["installed_version"] = installed_version
+            state["installed_digest"] = (card.get("project") or {}).get("digest")
+        self._update_card(card_id, **state)
+
     def _maybe_plugin_card(self, name: str, args: Mapping[str, Any], result: Mapping[str, Any]) -> None:
         if name not in ("write_project_file", "delete_project_file", "check_project",
                         "test_project", "test_plugin_interaction", "load_project",
@@ -2245,7 +2333,7 @@ class ChatController:
         project_id = str((args or {}).get("project_id") or "").strip()
         if not project_id or not result.get("ok"):
             return
-        summary = self._project_summary_for(project_id)
+        summary = self.runtime.projects.summary(project_id)
         existing = next((card for card in self.cards.values()
                          if card.get("kind") == "plugin" and card.get("project_id") == project_id), None)
         data = {
@@ -2253,6 +2341,7 @@ class ChatController:
             "card_id": existing["card_id"] if existing else _card_id("plugin"),
             "project_id": project_id,
             "project": summary,
+            "trial_loaded": self.runtime.auth.gate_for(project_id).loaded,
             "last_action": name,
             "last_receipt": {key: result.get(key) for key in ("ok", "code", "message", "passed", "content_sha256", "digest") if key in result},
             "status": "open" if result.get("ok") else "error",
@@ -2260,19 +2349,9 @@ class ChatController:
         if existing:
             self._update_card(existing["card_id"], **{k: v for k, v in data.items() if k != "card_id"})
         else:
+            versions = self.runtime.installed_project_versions([project_id])
+            data["installed_version"] = versions.get(project_id, "")
             self._record_card(data)
-
-    def _project_summary_for(self, project_id: str) -> Dict[str, Any]:
-        try:
-            listing = self.runtime.projects.list_projects()
-            items = listing.get("projects") if isinstance(listing, Mapping) else listing
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, Mapping) and str(item.get("project_id") or item.get("id") or "") == project_id:
-                        return dict(item)
-        except Exception:
-            pass
-        return {"project_id": project_id}
 
     def plugin_action(self, card_id: str, action: str) -> Dict[str, Any]:
         card = self.cards.get(card_id)
@@ -2332,10 +2411,14 @@ class ChatController:
             else:
                 saved = store.save(name, summary, body)
         except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "code", "") == "name_conflict":
+                conflict = exc.details.get("existing") or {}
+                self._update_card(card_id, conflict=conflict, skill_id=conflict.get("id"))
+                return {"ok": True, "saved": False, "conflict": conflict}
             return failure("action_failed", message=str(getattr(exc, "message", exc))[:300])
-        self._update_card(card_id, status="saved", skill_id=getattr(saved, "skill_id", None) or card.get("skill_id"),
-                          resolved=time.time())
-        return {"ok": True, "saved": True, "skill_id": getattr(saved, "skill_id", None)}
+        self._update_card(card_id, status="saved", name=name, summary=summary, body=body,
+                          skill_id=saved.id, resolved=time.time())
+        return {"ok": True, "saved": True, "skill_id": saved.id}
 
     # ------------------------------------------------------------------ 排队补充
     def _start_queued_turn(self) -> None:
@@ -2350,6 +2433,13 @@ class ChatController:
             text = str((item or {}).get("text") if isinstance(item, Mapping) else item or "").strip()
             if not text:
                 continue
+            if isinstance(item, Mapping):
+                entry_id = str(item.get("entry_id") or "")
+                if entry_id:
+                    for entry in self.session.entries:
+                        if isinstance(entry, dict) and str(entry.get("id") or "") == entry_id:
+                            entry.pop("pending", None)
+                    self._save_session()
             result = self.send(text)
             if result.get("ok"):
                 return
@@ -2463,7 +2553,7 @@ class ChatController:
         if project_id:
             summary: Dict[str, Any] = {}
             try:
-                summary = self._project_summary_for(project_id)
+                summary = self.runtime.projects.summary(project_id)
             except Exception:
                 summary = {}
             if not (summary.get("digest") or summary.get("content_sha256") or summary.get("content_digest")

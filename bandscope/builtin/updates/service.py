@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from bandscope.app_metadata import APP_NAME, APP_VERSION, current_build_flavor
 from bandscope.builtin.updates import net
 from bandscope.builtin.updates.catalog import (
+    CATALOG_FILENAME,
     MAX_PLUGIN_PACKAGE_BYTES,
     NET_SIGNATURE_LIMIT,
     STATUS_INCOMPATIBLE,
@@ -96,6 +97,11 @@ CODE_INSTALLER_DOWNLOAD_FAILED = "installer_download_failed"
 CODE_INSTALLER_INTEGRITY_FAILED = "installer_integrity_failed"
 CODE_INSTALLER_VERIFICATION_FAILED = "installer_verification_failed"
 CODE_INSTALLER_LAUNCH_FAILED = "installer_launch_failed"
+#: 更新检查 / 下载进行中修改更新源或账号时返回的稳定错误码（G6-046）。
+CODE_UPDATE_BUSY = "update_busy"
+#: 更新源切换后旧源在途目录请求被丢弃时的稳定错误码（G6-045）。
+CODE_CATALOG_SOURCE_CHANGED = "catalog_source_changed"
+BUSY_SETTINGS_MESSAGE = "正在检查或下载更新，请结束后再修改更新源或账号。"
 
 
 class _OfficialPackageError(Exception):
@@ -283,6 +289,8 @@ class UpdateService:
         self._last_catalog: Optional[Catalog] = None
         self._last_check_result: Optional[UpdateCheckResult] = None
         self._controller: Any = None
+        self._source_epoch = 0
+        self._in_flight = 0
 
     # -- 基本属性 ---------------------------------------------------------
 
@@ -318,18 +326,88 @@ class UpdateService:
         key = normalize_source(source if source is not None else self.current_source())
         return SOURCE_LABELS.get(key, key)
 
-    def set_source(self, source: str) -> str:
+    def is_busy(self) -> bool:
+        """是否有更新检查 / 下载 / 提示对话正在进行（G6-046 忙碌保护）。"""
+        if self._in_flight > 0:
+            return True
+        controller = self._controller
+        if controller is not None:
+            getter = getattr(controller, "is_busy", None)
+            if callable(getter):
+                try:
+                    if bool(getter()):
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _clear_catalog_cache(self) -> None:
+        """移除旧更新源验证通过的目录缓存文件（含签名边车与元数据）。"""
+        directory = self._cache_directory()
+        catalog_path = directory / CATALOG_FILENAME
+        targets = (
+            catalog_path,
+            sidecar_path(catalog_path),
+            directory / f"{CATALOG_FILENAME}.meta",
+        )
+        for target in targets:
+            try:
+                if target.is_file():
+                    target.unlink()
+            except OSError:
+                pass
+
+    def _apply_source_change(self, previous: str, normalized: str) -> None:
+        self._settings.setValue(SOURCE_SETTING, normalized)
+        self._source_epoch += 1
+        # 清理旧源的活动目录快照 / 缓存与控制器里的 release / 影响缓存。
+        self._last_catalog = None
+        self._last_check_result = None
+        self._clear_catalog_cache()
+        controller = self._controller
+        handler = getattr(controller, "on_source_changed", None)
+        if callable(handler):
+            try:
+                handler(normalized)
+            except Exception:
+                pass
+        self._publish("builtin.updates.source_changed", {"source": normalized})
+
+    def set_source_receipt(self, source: str) -> CommandReceipt:
+        """切换更新源并返回可提示回执；检查 / 下载进行中拒绝切换（G6-045/046）。"""
         normalized = normalize_source(source)
         previous = self.current_source()
-        if normalized != previous:
-            self._settings.setValue(SOURCE_SETTING, normalized)
-            self._publish("builtin.updates.source_changed", {"source": normalized})
-        return normalized
+        if normalized == previous:
+            return CommandReceipt(
+                True,
+                ErrorCode.OK.value,
+                "更新源未变化。",
+                result={"source": normalized},
+            )
+        if self.is_busy():
+            return CommandReceipt(False, CODE_UPDATE_BUSY, BUSY_SETTINGS_MESSAGE)
+        self._apply_source_change(previous, normalized)
+        return CommandReceipt(
+            True,
+            ErrorCode.OK.value,
+            "更新源已切换。",
+            result={"source": normalized},
+        )
+
+    def set_source(self, source: str) -> str:
+        receipt = self.set_source_receipt(source)
+        if not receipt.ok:
+            return self.current_source()
+        return normalize_source(source)
 
     def save_settings(self, source: str, credentials: Optional[MatelabCredentials] = None) -> CommandReceipt:
         """保存更新源与 MatElab 账号（`credentials=None` 表示清除本机账号）。"""
         normalized = normalize_source(source)
-        self.set_source(normalized)
+        if self.is_busy():
+            return CommandReceipt(False, CODE_UPDATE_BUSY, BUSY_SETTINGS_MESSAGE)
+        source_receipt = self.set_source_receipt(normalized)
+        if not source_receipt.ok:
+            return source_receipt
         if credentials is None:
             self.clear_matelab_credentials()
         else:
@@ -484,6 +562,13 @@ class UpdateService:
 
     def check_for_update(self) -> Mapping[str, Any]:
         """同步查询当前源的最新正式版并返回结构化映射；任何失败都以 `ok=False` 返回。"""
+        self._in_flight += 1
+        try:
+            return self._run_check_for_update()
+        finally:
+            self._in_flight = max(0, self._in_flight - 1)
+
+    def _run_check_for_update(self) -> Mapping[str, Any]:
         source = self.current_source()
         source_label = SOURCE_LABELS.get(source, source)
         try:
@@ -597,9 +682,12 @@ class UpdateService:
                 return cached, ""
             return None, "尚未获取官方插件目录。"
         error = ""
+        epoch = self._source_epoch
         try:
             client = self.create_catalog_client()
             fetched = client.fetch_catalog(destination_dir=None)
+            if epoch != self._source_epoch:
+                return None, "更新源已切换，已忽略旧源的插件目录结果。"
             self._last_catalog = fetched.catalog
             try:
                 store_cached_catalog(
@@ -615,6 +703,8 @@ class UpdateService:
             return fetched.catalog, ""
         except Exception as exc:  # noqa: BLE001 - 网络/验签失败回退缓存
             error = str(exc)
+        if epoch != self._source_epoch:
+            return None, "更新源已切换，已忽略旧源的插件目录结果。"
         cached = read_cached_catalog(self._cache_directory(), trusted_keys=self._trusted_keys)
         if cached is not None:
             reason = self._foreign_catalog_reason(cached, target_version)
@@ -727,6 +817,23 @@ class UpdateService:
         progress: Optional[Callable[[int, int], None]] = None,
     ) -> Dict[str, Any]:
         """后台下载新版安装包（带进度回调）；失败以 `ok=False` 回执返回。"""
+        self._in_flight += 1
+        try:
+            return self._run_download_installer(
+                installer,
+                destination_dir=destination_dir,
+                progress=progress,
+            )
+        finally:
+            self._in_flight = max(0, self._in_flight - 1)
+
+    def _run_download_installer(
+        self,
+        installer: Any,
+        *,
+        destination_dir: Optional[Path] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> Dict[str, Any]:
         asset = self._coerce_release_asset(installer)
         if asset is None:
             return {
@@ -933,11 +1040,28 @@ class UpdateService:
         """
         source = self.current_source()
         source_label = SOURCE_LABELS.get(source, source)
+        epoch = self._source_epoch
         error = ""
         if refresh:
             try:
                 client = self.create_catalog_client()
                 fetched = client.fetch_catalog(destination_dir=destination_dir)
+                if epoch != self._source_epoch or self.current_source() != source:
+                    # 旧源的在途目录结果在切源后必须丢弃，不写入新源缓存、不返回旧源条目。
+                    current_source = self.current_source()
+                    current_label = SOURCE_LABELS.get(current_source, current_source)
+                    return {
+                        "ok": False,
+                        "code": CODE_CATALOG_SOURCE_CHANGED,
+                        "message": "更新源已切换，已丢弃旧源的插件目录结果。",
+                        "source": current_source,
+                        "source_label": current_label,
+                        "origin": "",
+                        "verified_at": "",
+                        "host_version": "",
+                        "revision": 0,
+                        "entries": [],
+                    }
                 directory = self._cache_directory()
                 stored = store_cached_catalog(
                     fetched.catalog,
@@ -981,6 +1105,21 @@ class UpdateService:
                 )
             except Exception as exc:  # noqa: BLE001 - 网络/验签失败回退缓存
                 error = str(exc)
+        if epoch != self._source_epoch or self.current_source() != source:
+            current_source = self.current_source()
+            current_label = SOURCE_LABELS.get(current_source, current_source)
+            return {
+                "ok": False,
+                "code": CODE_CATALOG_SOURCE_CHANGED,
+                "message": "更新源已切换，已丢弃旧源的插件目录结果。",
+                "source": current_source,
+                "source_label": current_label,
+                "origin": "",
+                "verified_at": "",
+                "host_version": "",
+                "revision": 0,
+                "entries": [],
+            }
         directory = self._cache_directory()
         cached = read_cached_catalog(directory, trusted_keys=self._trusted_keys)
         if cached is not None:

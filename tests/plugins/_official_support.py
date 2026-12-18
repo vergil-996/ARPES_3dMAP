@@ -97,9 +97,25 @@ def boot_runtime(tmp_root: Path, *, external_roots: Iterable[str | os.PathLike] 
     return runtime, receipt
 
 
-def load_source_via_shell(runtime, npz_path: str | os.PathLike, *, display_name: str = "合成 4D") -> str:
+def load_source_via_shell(
+    runtime,
+    npz_path: str | os.PathLike,
+    *,
+    display_name: str = "合成 4D",
+    auto_open: bool = True,
+) -> str:
+    """经外壳命令加载数据源。
+
+    ``auto_open`` 默认保持 1.x 行为（加载后自动建主页）；需要自己建页并逐条断言的
+    用例请传 ``auto_open=False``，避免多出一个主页视图。
+    """
     shell = runtime.services.lookup("core.shell")
-    receipt = shell.execute_command("builtin.data.load_source", path=str(npz_path), display_name=display_name)
+    receipt = shell.execute_command(
+        "builtin.data.load_source",
+        path=str(npz_path),
+        display_name=display_name,
+        auto_open=auto_open,
+    )
     if not getattr(receipt, "ok", False):
         raise AssertionError(f"load_source command failed: {receipt}")
     result = getattr(receipt, "result", None)

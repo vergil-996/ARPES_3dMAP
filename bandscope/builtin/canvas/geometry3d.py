@@ -172,6 +172,10 @@ class VolumeGeometry:
         camera: Optional[Camera3D] = None,
     ) -> None:
         self.camera = camera or Camera3D()
+        # 插件 API 使用居中的单位立方体，VTK 相机则工作在有间距和偏移的网格中。
+        self.render_camera: Optional[Camera3D] = None
+        self.render_center = np.zeros(3)
+        self.render_span = np.ones(3)
         self._viewport_size = (800.0, 600.0)
         self.set_viewport_size(*viewport_size)
         self.volume: Optional[np.ndarray] = None
@@ -368,6 +372,21 @@ class VolumeGeometry:
             for axis in range(3)
         )  # type: ignore[return-value]
 
+    def map_world_to_data_unbounded(
+        self, world_xyz: Tuple[float, float, float]
+    ) -> Optional[Tuple[float, float, float]]:
+        """允许域外线性外推的世界坐标 → 物理数据坐标（用于无界 3D 交互盒）。"""
+        if self.axes_values is None:
+            return None
+        point = np.asarray(world_xyz, dtype=np.float64)
+        if point.shape != (3,) or not np.all(np.isfinite(point)):
+            return None
+        fractions = point - _WORLD_MIN
+        return tuple(
+            axis_value_from_fraction(self.axes_values[axis], float(fractions[axis]))
+            for axis in range(3)
+        )  # type: ignore[return-value]
+
     def map_data_to_world(
         self, data_xyz: Tuple[float, float, float]
     ) -> Optional[Tuple[float, float, float]]:
@@ -388,6 +407,23 @@ class VolumeGeometry:
             world.append(fraction - 0.5)
         return tuple(world)  # type: ignore[return-value]
 
+    def map_data_to_world_unbounded(
+        self, data_xyz: Tuple[float, float, float]
+    ) -> Optional[Tuple[float, float, float]]:
+        """允许域外线性外推的物理数据坐标 → 世界坐标（用于无界 3D 叠加层绘制与拾取）。"""
+        if self.axes_values is None:
+            return None
+        point = np.asarray(data_xyz, dtype=np.float64)
+        if point.shape != (3,) or not np.all(np.isfinite(point)):
+            return None
+        world = [
+            axis_fraction_from_value(self.axes_values[axis], float(point[axis])) - 0.5
+            for axis in range(3)
+        ]
+        if not all(math.isfinite(v) for v in world):
+            return None
+        return tuple(float(v) for v in world)  # type: ignore[return-value]
+
     def map_voxel_to_data(
         self, voxel_ijk: Tuple[float, float, float]
     ) -> Optional[Tuple[float, float, float]]:
@@ -399,11 +435,25 @@ class VolumeGeometry:
         world = self.map_data_to_world(data_xyz)
         return None if world is None else self.map_world_to_voxel(world)
 
+    def set_render_domain(self, bounds, spacing) -> None:
+        limits = np.asarray(bounds, dtype=np.float64).reshape(3, 2)
+        step = np.asarray(spacing, dtype=np.float64)
+        span = (limits[:, 1] - limits[:, 0]) * step
+        self.render_center = limits.mean(axis=1) * step
+        self.render_span = np.where(span > 0, span, step)
+
+    def _projection_frame(self):
+        if self.render_camera is not None:
+            return self.render_camera, self.render_center, self.render_span
+        # 离屏相机原点和距离沿用单位盒，仅按相同倍数缩小三个方向。
+        return self.camera, 0.0, self.render_span / self.render_span.max()
+
     def map_world_to_display(
         self, world_xyz: Tuple[float, float, float]
     ) -> Optional[Tuple[float, float]]:
         width, height = self._viewport_size
-        return self.camera.project(world_xyz, width, height)
+        camera, center, scale = self._projection_frame()
+        return camera.project(center + np.asarray(world_xyz) * scale, width, height)
 
     def map_data_to_display(
         self, data_xyz: Tuple[float, float, float]
@@ -412,6 +462,28 @@ class VolumeGeometry:
         if world is None:
             return None
         return self.map_world_to_display(world)
+
+    def map_data_to_display_unbounded(
+        self, data_xyz: Tuple[float, float, float]
+    ) -> Optional[Tuple[float, float]]:
+        world = self.map_data_to_world_unbounded(data_xyz)
+        if world is None:
+            return None
+        return self.map_world_to_display(world)
+
+    def data_depth_from_camera(self, data_xyz: Tuple[float, float, float]) -> Optional[float]:
+        """返回物理点沿相机前向轴的深度（越小离镜头越近，用于 3D 重叠手柄择优）。"""
+        world = self.map_data_to_world_unbounded(data_xyz)
+        if world is None:
+            return None
+        try:
+            camera, center, scale = self._projection_frame()
+            position, forward, _right, _up = camera.basis()
+            render_point = center + np.asarray(world, dtype=np.float64) * scale
+            depth = float(np.dot(render_point - position, forward))
+            return depth if math.isfinite(depth) else None
+        except Exception:
+            return None
 
     # ---- 射线与采样 ---------------------------------------------------
     def box_intersection(
@@ -452,7 +524,10 @@ class VolumeGeometry:
 
     def pick_ray(self, viewport_xy: Tuple[float, float]) -> RaySegment3D:
         width, height = self._viewport_size
-        origin, direction = self.camera.unproject_ray(viewport_xy, width, height)
+        camera, center, scale = self._projection_frame()
+        origin, direction = camera.unproject_ray(viewport_xy, width, height)
+        origin = tuple((np.asarray(origin) - center) / scale)
+        direction = tuple(_normalize(np.asarray(direction) / scale))
         if self.volume is None:
             return RaySegment3D(origin_world=origin, direction_world=direction)
         hit = self.box_intersection(origin, direction)

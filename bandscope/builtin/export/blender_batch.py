@@ -40,15 +40,29 @@ def _resolve_service(ctx, service_id):
         return None
 
 
-def _provider_declares_blender(provider) -> bool:
-    """页型提供者通过 surface_kind / export_formats 声明 Blender 可导出能力。"""
+def _provider_declares_blender(provider, page=None) -> bool:
+    """页型提供者通过 surface_kind / export_formats 声明 Blender 可导出能力。
+
+    实现了可选成员 ``surface_kind_for(page)`` 的页型按页面解析：停在二维切片态的页面
+    （如 ``builtin:home`` 的单层切片页）不是三维体数据，不列为候选。
+    """
     if provider is None:
         return False
     if bool(getattr(provider, "is_missing_plugin_placeholder", False)):
         return False
     formats = tuple(getattr(provider, "export_formats", ()) or ())
+    if "blender_project" in formats:
+        return True
     surface_kind = str(getattr(provider, "surface_kind", "") or "")
-    return "blender_project" in formats or surface_kind == "3d"
+    resolver = getattr(provider, "surface_kind_for", None)
+    if callable(resolver) and page is not None:
+        try:
+            resolved = resolver(page)
+        except Exception:
+            resolved = None
+        if isinstance(resolved, str) and resolved.strip():
+            surface_kind = resolved.strip()
+    return surface_kind == "3d"
 
 
 def _providers_by_kind(ctx):
@@ -96,7 +110,7 @@ def list_blender_pages(ctx):
         if not page_id:
             continue
         provider = providers.get(str(getattr(page, "page_kind", "") or ""))
-        if not _provider_declares_blender(provider):
+        if not _provider_declares_blender(provider, page):
             continue
         source_id = str(getattr(page, "source_id", "") or "")
         result.append(BlenderPageCandidate(

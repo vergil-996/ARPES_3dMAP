@@ -16,7 +16,6 @@ from bandscope.contracts.canvas import (
     Box3D,
     Handle2D,
     Handle3D,
-    Label3D,
     OverlayStyle,
     Rect2D,
     Text2D,
@@ -54,9 +53,52 @@ MAX_REGIONS = 32
 SPATIAL_KEYS = ("X", "Y", "E")
 
 
+def region_limit_reached(state) -> bool:
+    """当前页是否已到达局部增强区域数量上限。"""
+    return len(state.get("regions", [])) >= MAX_REGIONS if isinstance(state, dict) else False
+
+
+def locked_background_range(state):
+    """全局锁定时冻结的背景强度范围；无效或未锁定返回 None。"""
+    raw = state.get("background_locked_range") if isinstance(state, dict) else None
+    try:
+        low, high = float(raw[0]), float(raw[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (np.isfinite(low) and np.isfinite(high)) or high <= low:
+        return None
+    return (low, high)
+
+
 def _role_of(axis, fallback):
     role = str(getattr(axis, "role", "") or "").strip()
     return role or fallback
+
+
+def _axis_display_label(axis, fallback):
+    label = str(getattr(axis, "label", "") or "").strip()
+    unit = str(getattr(axis, "unit", "") or "").strip()
+    if label and unit:
+        return f"{label} ({unit})"
+    return label or unit or str(fallback)
+
+
+def axis_labels_for_context(context):
+    """返回当前上下文各轴的展示名称（2D 返回 2 项，3D 返回 3 项）。"""
+    if not isinstance(context, dict):
+        return ()
+    if context.get("view") == "2d":
+        plot_axes = context.get("plot_axes") or {}
+        return (
+            str(plot_axes.get("x_label") or plot_axes.get("x_key") or "X"),
+            str(plot_axes.get("y_label") or plot_axes.get("y_key") or "Y"),
+        )
+    if context.get("view") == "3d":
+        labels = context.get("axis_labels")
+        if isinstance(labels, (list, tuple)) and len(labels) >= 3:
+            return tuple(str(v) for v in labels[:3])
+        return ("Kx", "Ky", "E")
+    return ()
 
 
 def snapshot_context(snapshot):
@@ -81,14 +123,17 @@ def snapshot_context(snapshot):
         if len(axes) < 3:
             raise ValueError("三维快照需要 X/Y/E 三条轴。")
         coords = {}
+        axis_labels = []
         for index, fallback in enumerate(SPATIAL_KEYS):
             coords[fallback] = np.asarray(axes[index].values, dtype=np.float64).reshape(-1)
+            axis_labels.append(_axis_display_label(axes[index], fallback))
         full_shape = (int(array.shape[0]), int(array.shape[1]), int(array.shape[2]))
         context = dict(common)
         context.update(
             view="3d",
             data=array,
             coords=coords,
+            axis_labels=tuple(axis_labels),
             full_shape=full_shape,
             data_bounds=tuple(float(v) for size in full_shape for v in (0, size - 1)),
             spacing=None,
@@ -235,6 +280,7 @@ def add_region(state, context, style=None):
     ).to_dict()
     region["style"] = copy.deepcopy(style if style is not None else state.get("background") or new_display_style())
     region["label"] = f"R{number}"
+    region["default_name"] = f"R{number}"
     region["projection_visible"] = True
     if context["view"] == "3d":
         region["volume_bounds"] = tuple(bounds)
@@ -256,7 +302,9 @@ def delete_region(state, region_id):
             state["selected_id"] = regions[min(index, len(regions) - 1)].get("region_id")
         else:
             state["selected_id"] = None
-    # 删除区域会改变背景归属：解除区域锁定与全局锁定意图。
+    # 删除区域会改变背景归属：解除区域锁定与全局锁定意图（含背景冻结）。
+    state.pop("background_locked_range", None)
+    state.pop("background_lock_pending", None)
     state.pop("common_locked_range", None)
     state.pop("common_lock_pending", None)
     for region in regions:
@@ -289,11 +337,29 @@ def select_target(state, target_id):
     return True
 
 
-def set_regions_locked(state, locked, context=None, fields=None):
-    """全局锁定/解锁：每个区域各自锁定自己的实测强度范围。"""
+def _valid_range(value):
+    try:
+        low, high = float(value[0]), float(value[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (np.isfinite(low) and np.isfinite(high)) or high <= low:
+        return None
+    return (low, high)
+
+
+def set_regions_locked(state, locked, context=None, fields=None, *, lock_background=True):
+    """全局锁定/解锁：每个区域各自锁定自己的实测强度范围，并冻结背景范围。"""
+    if locked and fields is None and context is not None:
+        fields = resolve_display_fields(context, state, background_range=None)
     resolved = {}
-    if fields is not None:
+    if isinstance(fields, dict):
         resolved = {r["region_id"]: r for r in fields.get("regions", [])}
+    background = None
+    if locked and lock_background:
+        if isinstance(fields, dict):
+            background = _valid_range(fields.get("background_range"))
+        if background is None and context is not None:
+            background = _valid_range(background_range(context, state))
     for region in state.get("regions", []):
         if locked:
             region.pop("lock_pending", None)
@@ -305,14 +371,28 @@ def set_regions_locked(state, locked, context=None, fields=None):
                     source = np.asarray(context["data"])
                     style = state.get("common_style") if state.get("common") else region.get("style")
                     data_range = finite_range(source[slices], style)
-            region["locked_range"] = (
-                (float(data_range[0]), float(data_range[1]))
-                if data_range is not None and float(data_range[1]) > float(data_range[0])
-                else None
-            )
+            region["locked_range"] = _valid_range(data_range)
         else:
             region.pop("locked_range", None)
             region.pop("lock_pending", None)
+    if locked:
+        if lock_background:
+            state["background_locked_range"] = background
+            state.pop("background_lock_pending", None)
+            if state.get("common"):
+                shared = next(
+                    (r.get("data_range") for r in resolved.values() if r.get("data_range")),
+                    None,
+                )
+                if shared is None and state.get("regions"):
+                    shared = state["regions"][0].get("locked_range")
+                state["common_locked_range"] = _valid_range(shared)
+                state.pop("common_lock_pending", None)
+    else:
+        state.pop("background_locked_range", None)
+        state.pop("background_lock_pending", None)
+        state.pop("common_locked_range", None)
+        state.pop("common_lock_pending", None)
     state["revision"] = int(state.get("revision", 0)) + 1
     return True
 
@@ -363,6 +443,8 @@ def unlock_active(state):
 def any_locked(state):
     if not isinstance(state, dict):
         return False
+    if state.get("background_locked_range") is not None or state.get("background_lock_pending"):
+        return True
     if state.get("common_locked_range") or state.get("common_lock_pending"):
         return True
     return any(
@@ -412,32 +494,76 @@ def _point_in_physical_bounds(point, bounds, tolerance=(0.0, 0.0)):
     )
 
 
-def _overlay_style(selected, enabled, label=""):
+def _theme_accent_and_bg():
+    try:
+        import bandscope.ui.theme as theme
+
+        return str(getattr(theme, "ACCENT", ACCENT) or ACCENT), str(
+            getattr(theme, "BG_2", "") or ""
+        )
+    except Exception:
+        return ACCENT, ""
+
+
+def _handle_cursor_2d(name: str) -> str:
+    if name == "c":
+        return "size_all"
+    has_x0 = "x0" in name
+    has_x1 = "x1" in name
+    has_y0 = "y0" in name
+    has_y1 = "y1" in name
+    if (has_x0 or has_x1) and (has_y0 or has_y1):
+        return "size_fdiag" if (has_x0 == has_y0) else "size_bdiag"
+    if has_x0 or has_x1:
+        return "size_horizontal"
+    return "size_vertical"
+
+
+def _handle_cursor_3d(name: str) -> str:
+    if name == "c":
+        return "size_all"
+    if name.startswith("x"):
+        return "size_horizontal"
+    return "size_vertical"
+
+
+def _overlay_style(selected, enabled, label="", *, outline_color=""):
+    accent, _bg = _theme_accent_and_bg()
     return OverlayStyle(
-        color=ACCENT if selected else DIM_ACCENT,
+        color=accent if selected else DIM_ACCENT,
         alpha=1.0 if enabled else 0.45,
         line_width=2.0 if selected else 1.2,
         fill=False,
         z_order=80 if selected else 70,
         visible=True,
         label=str(label or ""),
+        outline_color=outline_color,
+        dim_volume=False,
     )
 
 
 def build_overlay_items(context, state, *, editing=False):
-    """生成 2D Rect2D/Handle2D 或 3D Box3D/Handle3D 叠加层原语。"""
+    """生成 2D Rect2D/Handle2D 或 3D Box3D/Handle3D 叠加层原语（对齐 1.x 交互盒）。
+
+    - 轮廓可见性与 1.x `_enhancement_outline_regions` 一致：
+      * 「全部显示」：展示全部匹配区域轮廓与标号（无手柄）；
+      * 单选某区域：只展示该选中区域的轮廓、标号与交互手柄（2D 九手柄 / 3D 七手柄）；
+      * 选中「背景」：不绘制区域轮廓与手柄。
+    """
     items = []
     if context is None or not isinstance(state, dict):
         return items
     view = context["view"]
-    selected_id = None if state.get("show_all_regions") else state.get("selected_id")
+    show_all = bool(state.get("show_all_regions"))
+    selected_id = None if show_all else state.get("selected_id")
     regions = regions_for(context, state)
-    if not state.get("show_all_regions") and selected_id is not None:
-        ordered = [r for r in regions if r.get("region_id") == selected_id] + [
-            r for r in regions if r.get("region_id") != selected_id
-        ]
-    else:
+    if show_all:
         ordered = list(regions)
+    elif selected_id is not None:
+        ordered = [r for r in regions if r.get("region_id") == selected_id]
+    else:
+        ordered = []
+    accent, bg_outline = _theme_accent_and_bg()
     for region in ordered:
         if not region.get("projection_visible", True):
             continue
@@ -447,38 +573,61 @@ def build_overlay_items(context, state, *, editing=False):
         selected = rid == selected_id
         enabled = bool(region.get("enabled", True))
         label = str(region.get("label", region.get("name", rid)))
-        style = _overlay_style(selected, enabled, label)
         bounds = _region_physical_bounds(context, region)
         if view == "2d":
             x0, x1, y0, y1 = bounds[0], bounds[1], bounds[2], bounds[3]
+            xm, ym = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            style = _overlay_style(selected, enabled, label, outline_color=bg_outline if selected else "")
             items.append(Rect2D(id=f"region:{rid}", x0=x0, y0=y0, x1=x1, y1=y1, style=style))
             items.append(
                 Text2D(
                     id=f"label:{rid}",
                     data_xy=(x0, y1),
                     text=label,
-                    style=OverlayStyle(color=style.color, alpha=style.alpha, line_width=1.0, z_order=85, label=label),
+                    style=OverlayStyle(
+                        color=style.color,
+                        alpha=style.alpha,
+                        line_width=1.0,
+                        z_order=85,
+                        label=label,
+                        outline_color=bg_outline,
+                    ),
                 )
             )
             if selected and editing:
-                corners = (
+                handles_2d = (
                     ("x0y0", (x0, y0)),
                     ("x1y0", (x1, y0)),
-                    ("x0y1", (x0, y1)),
                     ("x1y1", (x1, y1)),
+                    ("x0y1", (x0, y1)),
+                    ("x0", (x0, ym)),
+                    ("x1", (x1, ym)),
+                    ("y0", (xm, y0)),
+                    ("y1", (xm, y1)),
+                    ("c", (xm, ym)),
                 )
-                for corner, point in corners:
+                for name, point in handles_2d:
                     items.append(
                         Handle2D(
-                            hit_id=f"handle:{rid}:{corner}",
+                            hit_id=f"handle:{rid}:{name}",
                             data_xy=point,
-                            hit_radius_px=8.0,
-                            cursor="size_all",
-                            style=OverlayStyle(color=style.color, alpha=1.0, line_width=1.4, z_order=90),
+                            hit_radius_px=10.0,
+                            cursor=_handle_cursor_2d(name),
+                            style=OverlayStyle(
+                                color=accent,
+                                alpha=1.0,
+                                line_width=1.0,
+                                fill=True,
+                                z_order=90,
+                                outline_color=bg_outline,
+                                square_handle=len(name) <= 2,
+                            ),
                         )
                     )
         else:
             x0, x1, y0, y1, e0, e1 = bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]
+            xm, ym, em = (x0 + x1) / 2.0, (y0 + y1) / 2.0, (e0 + e1) / 2.0
+            style = _overlay_style(selected, enabled, label)
             items.append(
                 Box3D(
                     hit_id=f"region:{rid}",
@@ -487,30 +636,35 @@ def build_overlay_items(context, state, *, editing=False):
                     style=style,
                 )
             )
-            items.append(
-                Label3D(
-                    id=f"label:{rid}",
-                    data_xyz=((x0 + x1) / 2.0, (y0 + y1) / 2.0, e1),
-                    text=label,
-                    style=OverlayStyle(color=style.color, alpha=style.alpha, line_width=1.0, z_order=85, label=label),
-                )
-            )
+            # 3D 视图不绘制区域标记（R1 等）：盒框只保留线框与手柄，标号仍在浮窗与列表里。
             if selected and editing:
-                xs = (x0, x1)
-                ys = (y0, y1)
-                es = (e0, e1)
-                for ix in (0, 1):
-                    for iy in (0, 1):
-                        for ie in (0, 1):
-                            items.append(
-                                Handle3D(
-                                    hit_id=f"handle3d:{rid}:{ix}{iy}{ie}",
-                                    data_xyz=(xs[ix], ys[iy], es[ie]),
-                                    radius_px=8.0,
-                                    cursor="size_all",
-                                    style=OverlayStyle(color=style.color, alpha=1.0, line_width=1.4, z_order=90),
-                                )
-                            )
+                # 1.x vtkBoxWidget 七手柄：六面中心 + 盒中心。
+                handles_3d = (
+                    ("x0", (x0, ym, em)),
+                    ("x1", (x1, ym, em)),
+                    ("y0", (xm, y0, em)),
+                    ("y1", (xm, y1, em)),
+                    ("e0", (xm, ym, e0)),
+                    ("e1", (xm, ym, e1)),
+                    ("c", (xm, ym, em)),
+                )
+                for name, point in handles_3d:
+                    items.append(
+                        Handle3D(
+                            hit_id=f"handle3d:{rid}:{name}",
+                            data_xyz=point,
+                            radius_px=12.0,
+                            cursor=_handle_cursor_3d(name),
+                            style=OverlayStyle(
+                                color=accent,
+                                alpha=1.0,
+                                line_width=1.0,
+                                fill=True,
+                                z_order=90,
+                                outline_color=bg_outline,
+                            ),
+                        )
+                    )
     return items
 
 
@@ -534,6 +688,8 @@ def resolve_display_fields(context, state, *, background_range=None, update=("co
     """解析区域与背景的独立颜色/透明度通道（背景排除区域样本）。"""
     if context is None or not isinstance(state, dict):
         return None
+    if background_range is None:
+        background_range = locked_background_range(state)
     return resolve_display(
         context,
         state,
@@ -548,7 +704,11 @@ def describe_enhancement(context, state, *, background_locked_range=None):
         return None
     source, owned, outside = enhancement_arrays(context, state)
     background_style = state.get("background")
-    background = background_locked_range or finite_range(outside, background_style)
+    background = (
+        background_locked_range
+        or locked_background_range(state)
+        or finite_range(outside, background_style)
+    )
     records = []
     for region in regions_for(context, state):
         slices = region_slices(context, region)

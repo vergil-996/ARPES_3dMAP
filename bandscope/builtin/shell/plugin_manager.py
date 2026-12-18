@@ -37,12 +37,16 @@ from PyQt5.QtWidgets import (
 )
 
 import bandscope.ui.theme as theme
+from bandscope.builtin.shell.topics import EVENT_UPDATES_SOURCE_CHANGED
 from bandscope.contracts.errors import ErrorCode
 from bandscope.contracts.services import CORE_UPDATES
 from bandscope.contracts.ui import CommandReceipt
 
 #: 内核可选的插件管理服务 ID（R1 内核就绪后注册即可被自动发现）。
 KERNEL_PLUGIN_ADMIN_SERVICE = "kernel.plugin_admin"
+
+#: 更新服务切换官方目录来源时发布的事件主题（由 builtin.updates 发布）。
+UPDATE_SOURCE_CHANGED_TOPIC = EVENT_UPDATES_SOURCE_CHANGED
 
 #: 插件的条目级设置页匹配约定：`page_id` 以 `<plugin_id>:` 或 `<plugin_id>.` 开头。
 CATALOG_COLUMNS = ("名称", "版本", "状态", "来源")
@@ -209,7 +213,7 @@ class PluginAdminBackend:
     def catalog_snapshot(self, *, refresh: bool = False) -> CatalogSnapshot:
         return CatalogSnapshot(ok=False, message="官方目录不可用：更新服务未启用。")
 
-    def install_package(self, path: str) -> CommandReceipt:
+    def install_package(self, path: str, *, replace: bool = False) -> CommandReceipt:
         return self._unsupported("安装插件包")
 
     def set_enabled(self, plugin_id: str, enabled: bool) -> CommandReceipt:
@@ -263,6 +267,7 @@ def _coerce_receipt(result: Any, *, fallback_code: str = "") -> CommandReceipt:
 
 #: 后端到外壳上下文操作的弱引用映射（后端对象不持有可直接取回的外壳服务/上下文）。
 _BACKEND_OPS: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+_BACKEND_CONTEXTS: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
 
 
 def catalog_entry_mapping(entry: Any) -> Dict[str, Any]:
@@ -329,6 +334,22 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
                 return ""
 
         _BACKEND_OPS[self] = (get_service, data_dir)
+        if ctx is not None:
+            _BACKEND_CONTEXTS[self] = ctx
+
+    def event_context(self) -> Any:
+        return _BACKEND_CONTEXTS.get(self)
+
+    def subscribe_event(self, topic: str, handler: Callable[..., Any]) -> Any:
+        """经外壳插件上下文的事件总线订阅主题；无上下文时返回 None。"""
+        ctx = _BACKEND_CONTEXTS.get(self)
+        subscribe = getattr(ctx, "subscribe", None)
+        if not callable(subscribe):
+            return None
+        try:
+            return subscribe(str(topic), handler)
+        except Exception:
+            return None
 
     def _service(self, service_id: str) -> Any:
         if str(service_id) not in (CORE_UPDATES, KERNEL_PLUGIN_ADMIN_SERVICE):
@@ -506,8 +527,13 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
 
     # -- 动作 -------------------------------------------------------------
 
-    def install_package(self, path: str) -> CommandReceipt:
-        result = self._delegate(("install_package", "install"), str(path))
+    def install_package(self, path: str, *, replace: bool = False) -> CommandReceipt:
+        if replace:
+            handled, result = self._install_package_via(self._kernel_admin(), str(path), replace=True)
+            if not handled:
+                return self._unsupported("更新安装插件包")
+        else:
+            result = self._delegate(("install_package", "install"), str(path))
         if result is None:
             return self._unsupported("安装插件包")
         return _coerce_receipt(result)
@@ -648,9 +674,11 @@ class PluginManagerPage(QWidget):
         parent: Optional[QWidget] = None,
         *,
         backend: Optional[PluginAdminBackend] = None,
+        ctx: Any = None,
     ) -> None:
         super().__init__(parent)
         self._shell = shell_service
+        self._ctx = ctx
         self._backend = backend if backend is not None else shell_service.plugin_admin()
         self._confirm_handler: Optional[Callable[[str, str], bool]] = None
         self._installed: List[InstalledPluginInfo] = []
@@ -659,11 +687,106 @@ class PluginManagerPage(QWidget):
         self.catalog_snapshot = CatalogSnapshot()
         self._settings_buttons: Dict[str, QPushButton] = {}
         self._catalog_install_handler: Optional[Callable[[CatalogEntryView], CommandReceipt]] = None
+        self._subscriptions: List[Any] = []
+        self._catalog_request_token = 0
+        self._catalog_source = ""
         self.setObjectName("PluginManagerPage")
         self.setProperty("noOuterScroll", True)
         self._build_ui()
+        self._subscribe_catalog_source_changes()
         self._refresh()
         self._refresh_catalog(force=False)
+
+    # -- 更新源事件订阅 ---------------------------------------------------
+    def _catalog_source_subscribers(self) -> List[Callable[..., Any]]:
+        handlers: List[Callable[..., Any]] = []
+        ctx = self._ctx
+        if ctx is not None:
+            subscribe = getattr(ctx, "subscribe", None)
+            if callable(subscribe):
+                handlers.append(subscribe)
+        shell = self._shell
+        if shell is not None:
+            subscribe = getattr(shell, "subscribe", None)
+            if callable(subscribe):
+                handlers.append(subscribe)
+            shell_ctx = getattr(shell, "_ctx", None)
+            if shell_ctx is not None:
+                subscribe = getattr(shell_ctx, "subscribe", None)
+                if callable(subscribe):
+                    handlers.append(subscribe)
+        backend = self._backend
+        if backend is not None:
+            subscribe_event = getattr(backend, "subscribe_event", None)
+            if callable(subscribe_event):
+                handlers.append(subscribe_event)
+            context_getter = getattr(backend, "event_context", None)
+            if callable(context_getter):
+                try:
+                    backend_ctx = context_getter()
+                except Exception:
+                    backend_ctx = None
+                if backend_ctx is not None:
+                    subscribe = getattr(backend_ctx, "subscribe", None)
+                    if callable(subscribe):
+                        handlers.append(subscribe)
+        return handlers
+
+    def _subscribe_catalog_source_changes(self) -> None:
+        if self._subscriptions:
+            return
+        handler = self._on_update_source_changed
+        for subscribe in self._catalog_source_subscribers():
+            try:
+                disposable = subscribe(UPDATE_SOURCE_CHANGED_TOPIC, handler)
+            except Exception:
+                continue
+            if disposable is not None:
+                self._subscriptions.append(disposable)
+                return
+
+    def _release_catalog_source_subscription(self) -> None:
+        for disposable in list(self._subscriptions):
+            try:
+                release = getattr(disposable, "release", None)
+                if callable(release):
+                    release()
+                else:
+                    unsubscribe = getattr(disposable, "dispose", None)
+                    if callable(unsubscribe):
+                        unsubscribe()
+            except Exception:
+                pass
+        self._subscriptions.clear()
+
+    def _clear_catalog_table(self) -> None:
+        self.catalog_table.blockSignals(True)
+        self.catalog_table.setRowCount(0)
+        self.catalog_table.blockSignals(False)
+
+    def _on_update_source_changed(self, payload: Any = None) -> None:
+        """更新源切换：丢弃旧缓存 / 在途结果并立即从新源重取目录。"""
+        source = ""
+        if isinstance(payload, Mapping):
+            source = str(payload.get("source") or "")
+        elif payload is not None:
+            source = str(payload)
+        self._catalog_source = source
+        self._catalog_request_token += 1
+        self.catalog_snapshot = CatalogSnapshot(
+            ok=False,
+            source=source,
+            message="更新源已切换，正在从新更新源获取官方目录…",
+        )
+        self._catalog_rows = []
+        self._clear_catalog_table()
+        self._update_catalog_status()
+        self._update_catalog_details()
+        self._refresh_catalog(force=True, expected_source=source)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._subscribe_catalog_source_changes()
 
     # -- 构建 -------------------------------------------------------------
 
@@ -1018,13 +1141,28 @@ class PluginManagerPage(QWidget):
             self.projects_table.setItem(row, 1, QTableWidgetItem(project.path or "—"))
             self.projects_table.setItem(row, 2, QTableWidgetItem(project.status or "—"))
 
-    def _refresh_catalog(self, *, force: bool = False) -> None:
+    def _refresh_catalog(
+        self, *, force: bool = False, expected_source: Optional[str] = None
+    ) -> None:
+        self._catalog_request_token += 1
+        token = self._catalog_request_token
+        source_token = str(expected_source or self._catalog_source or "")
         try:
             snapshot = self._backend.catalog_snapshot(refresh=bool(force))
             if not isinstance(snapshot, CatalogSnapshot):
                 snapshot = catalog_snapshot_from_mapping(snapshot)
         except Exception as exc:  # noqa: BLE001
             snapshot = CatalogSnapshot(ok=False, message=str(exc))
+        # 更新源切换后到达的旧请求结果一律丢弃，避免旧源条目回写界面。
+        if token != self._catalog_request_token:
+            return
+        if source_token and snapshot.source and str(snapshot.source) != source_token:
+            snapshot = CatalogSnapshot(
+                ok=False,
+                source=source_token,
+                source_label=snapshot.source_label,
+                message="更新源已切换，已丢弃旧更新源的目录结果。",
+            )
         self.catalog_snapshot = snapshot
         self._catalog_rows = list(snapshot.entries)
         previous = self._selected_catalog_plugin_id()
@@ -1293,5 +1431,7 @@ class PluginManagerPage(QWidget):
         self._refresh_catalog(force=False)
 
     def shutdown(self) -> None:
-        """页面隐藏/关闭钩子：当前实现没有后台线程，保留刷新状态。"""
+        """页面隐藏/关闭钩子：释放更新源事件订阅并作废在途目录请求。"""
+        self._catalog_request_token += 1
+        self._release_catalog_source_subscription()
         return None

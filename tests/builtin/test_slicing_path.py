@@ -282,9 +282,11 @@ class SlicingPathTests(unittest.TestCase):
         last_request = self.plugin.runtime.rename_requests[-1]
         self.assertEqual(last_request["index"], 0)
         self.assertEqual(last_request["label"], "P1")
-        # 点击首节点闭合路径：追加回到起点的节点。
+        # 单击首节点延迟闭合路径（等待双击间隔到期后追加回到起点的节点，对齐 1.x）。
         close_event = self._press_event(view_id, page.page_id, (-1.6, 0.0))
         self.assertIs(self.plugin.tool.on_pointer_event(close_event), EventAction.CONSUME)
+        self.assertEqual(len(draft_nodes(workspace.get_page(page.page_id).provenance["params"])), 2)
+        self.plugin.tool._commit_pending_single()
         closed_nodes = draft_nodes(workspace.get_page(page.page_id).provenance["params"])
         self.assertEqual(len(closed_nodes), 3)
         self.assertAlmostEqual(closed_nodes[-1].x, closed_nodes[0].x, places=5)
@@ -1004,23 +1006,8 @@ class SlicingPathTests(unittest.TestCase):
         self.assertIsNone(
             self.plugin.path_provider.interval_binding(latest, axes, kind="axis")
         )
-        scene = self.plugin.path_provider.slice_locator_scene(latest, data)
-        self.assertIsInstance(scene, SliceLocatorScene)
-        self.assertEqual(scene.page_id, path_page.page_id)
-        self.assertEqual(scene.axis, 2)
-        self.assertEqual(scene.space.key, "E")
-        self.assertEqual(
-            tuple(np.asarray(scene.volume).shape),
-            (int(fixture["kx"].size), int(fixture["ky"].size), int(fixture["E"].size)),
-        )
-        self.assertEqual(len(scene.display), 3)
-        self.assertEqual(scene.display[1], "magma")
-        self.assertFalse(scene.include_zero)
-        self.assertTrue(scene.exact)
-        np.testing.assert_allclose(scene.volume, expected, atol=1e-5)
-        self.assertAlmostEqual(scene.interval.low, float(np.min(fixture["E"])))
-        self.assertAlmostEqual(scene.interval.up, float(np.max(fixture["E"])))
-        hash(scene.data_key)
+        # 1.x 对齐：路径切片页不显示三维切片定位缩略图。
+        self.assertIsNone(self.plugin.path_provider.slice_locator_scene(latest, data))
         self.assertIsNone(self.plugin.path_provider.slice_locator_scene(latest, None))
 
 

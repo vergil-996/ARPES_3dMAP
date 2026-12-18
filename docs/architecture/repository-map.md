@@ -109,7 +109,7 @@ flowchart LR
 | 位置 | 职责 |
 |---|---|
 | `scripts/release/` | 2.0 发布与插件工具链：`build_plugin.py`、`build_plugin_catalog.py`、`sign_plugin.py`、`generate_plugin_key.py`、`plugin_signing.py`、`publish_matelab.py`、`publish_matelab_driver.py`、`check_release_version.py`、`sign_windows.ps1`。 |
-| `scripts/validation/` | 验证脚本目录。当前 2.0 仍在使用的入口是 `v2_numeric_baseline.py`（科学分析合成数值基线）与 `verify_matelab_release.py`（MatElab 发布只读核对）；其余多数脚本依赖已删除的 1.x 模块，属于 1.x 历史遗留、已失效，去留待维护者确认，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)。 |
+| `scripts/validation/` | 验证脚本目录。发布预检用 `verify_v2_plugin_release.py`，冻结包静态检查用 `qa_wave6/qa6/frozen_static_check.py`。其他 2.0 入口包括 `v2_numeric_baseline.py`（科学分析合成数值基线）与 `verify_matelab_release.py`（MatElab 发布只读核对）；其余多数脚本依赖已删除的 1.x 模块，属于 1.x 历史遗留、已失效，去留待维护者确认，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)。 |
 | `scripts/diagnostics/` | 排查工具目录；`agent_session_report.py` 等不依赖已删除模块的工具保留，其余 1.x 遗留脚本同上（未删除、已失效）。 |
 | `tests/` | 自动化测试统一放此处并按目录分段：`architecture/`（架构不变量守护）、`kernel/`、`builtin/`、`core/`、`processing/`、`rendering/`、`exporting/`、`ui/`、`integration/`、`plugins/`、`release/`、`support/`（合成数据与隔离辅助）。 |
 | `packaging/` | `pyinstaller/ARPES_3dMAP.spec`、`ARPES_3dMAP_gpu.spec`（收集 `bandscope.builtin` / `bandscope.contracts` / `bandscope.kernel` 子模块与随附插件数据，排除外部 `plugins/` 源码）；`windows/BandScope.iss`（默认版本 2.0.0）。 |

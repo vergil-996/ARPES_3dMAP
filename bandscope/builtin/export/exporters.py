@@ -187,6 +187,9 @@ class PublicationExporter:
     display_name = "出版图导出"
     supported_formats: Tuple[str, ...] = ("png", "pdf", "svg")
 
+    def __init__(self, ctx: Any = None) -> None:
+        self._ctx = ctx
+
     def export(self, page: Any, format_id: str, data: Any, target_path: str, *, overwrite: bool = False) -> ExportReceipt:
         fmt = str(format_id or "").strip().lower()
         if fmt not in self.supported_formats:
@@ -268,41 +271,11 @@ class PublicationExporter:
         return snapshot
 
     def _snapshot_2d(self, page: Any, data: Any) -> Any:
-        from bandscope.exporting.publication_renderers import compute_level_info
+        from bandscope.contracts.services import CORE_DATA
+        from .publication_state import publication_snapshot_from_data
 
-        snapshot = self._base_snapshot(page, data, "2d", "2d")
-        image = np.asarray(data.array, dtype=np.float64)
-        if image.ndim != 2:
-            raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "二维出版导出需要二维数组。")
-        axes = tuple(getattr(data, "axes", ()) or ())
-        x_axis = axes[0] if len(axes) >= 1 else None
-        y_axis = axes[1] if len(axes) >= 2 else None
-        nx = int(image.shape[1])
-        ny = int(image.shape[0])
-        x_values = np.asarray(x_axis.values, dtype=np.float64) if x_axis is not None else np.arange(nx, dtype=np.float64)
-        y_values = np.asarray(y_axis.values, dtype=np.float64) if y_axis is not None else np.arange(ny, dtype=np.float64)
-        if x_values.size != nx:
-            x_values = np.arange(nx, dtype=np.float64)
-        if y_values.size != ny:
-            y_values = np.arange(ny, dtype=np.float64)
-        xmin, xmax = (float(np.min(x_values)), float(np.max(x_values))) if x_values.size else (0.0, float(max(nx - 1, 1)))
-        ymin, ymax = (float(np.min(y_values)), float(np.max(y_values))) if y_values.size else (0.0, float(max(ny - 1, 1)))
-        if xmax <= xmin:
-            xmax = xmin + 1.0
-        if ymax <= ymin:
-            ymax = ymin + 1.0
-        title = str(getattr(page, "title", "") or "")
-        snapshot.payload = {
-            "image": image,
-            "extent": (xmin, xmax, ymin, ymax),
-            "aspect": None,
-            "title": title,
-            "xlabel": _axis_label_text(x_axis, ""),
-            "ylabel": _axis_label_text(y_axis, ""),
-            "level_info": compute_level_info(image, (10.0, 50.0, 90.0)),
-            "intensity_label": "Intensity (a.u.)",
-        }
-        return snapshot
+        data_service = self._ctx.get_service(CORE_DATA, required=False) if self._ctx is not None else None
+        return publication_snapshot_from_data(page, data, data_service=data_service, ctx=self._ctx)
 
 
 class CalibratedSourceExporter:
@@ -384,6 +357,7 @@ class BlenderProjectExporter:
                 page,
                 data,
                 source_session_id=str(getattr(data, "source_id", "") or "") or None,
+                ctx=self._ctx,
             )
             result = blender_support.export_blender_project_from_snapshots(
                 self._ctx,

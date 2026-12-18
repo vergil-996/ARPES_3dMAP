@@ -393,7 +393,7 @@ def apply_app_font():
         app.setFont(font)
 
 
-def action_button_qss(kind="primary"):
+def action_button_qss(kind="primary", widget="QPushButton"):
     palette = {
         "primary": ("ACCENT", "ACCENT_ON", "ACCENT_HOVER", "ACCENT"),
         "secondary": ("BG_3", "TEXT_1", "BG_4", "BORDER_HEX"),
@@ -406,22 +406,23 @@ def action_button_qss(kind="primary"):
     )
     hover_text = _qss_color("TEXT_1" if kind != "primary" else "ACCENT_ON")
     hover_border = _qss_color("BORDER_HEX" if kind != "primary" else "ACCENT_HOVER")
+    selector = str(widget or "QPushButton")
     return (
-        f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border};"
+        f"{selector} {{ background: {bg}; color: {fg}; border: 1px solid {border};"
         f" border-radius: {R_S}px; padding: 0 11px; font-size: 12px; font-weight: 500;"
         " min-height: 26px; min-width: 28px; }"
-        f"QPushButton:hover {{ background: {hover}; color: {hover_text};"
+        f"{selector}:hover {{ background: {hover}; color: {hover_text};"
         f" border-color: {hover_border}; }}"
-        f"QPushButton:pressed {{ background: {_qss_color('BG_4')}; color: {_qss_color('TEXT_1')}; }}"
-        f"QPushButton:checked {{ background: {_qss_color('ACCENT')}; color: {_qss_color('ACCENT_ON')};"
+        f"{selector}:pressed {{ background: {_qss_color('BG_4')}; color: {_qss_color('TEXT_1')}; }}"
+        f"{selector}:checked {{ background: {_qss_color('ACCENT')}; color: {_qss_color('ACCENT_ON')};"
         f" border-color: {_qss_color('ACCENT')}; }}"
-        f"QPushButton:focus {{ border: 1px solid {_qss_color('TEXT_2')}; }}"
-        f"QPushButton:disabled {{ background: {_qss_color('BG_3')}; color: {_qss_color('TEXT_3')};"
+        f"{selector}:focus {{ border: 1px solid {_qss_color('TEXT_2')}; }}"
+        f"{selector}:disabled {{ background: {_qss_color('BG_3')}; color: {_qss_color('TEXT_3')};"
         f" border: 1px solid {BORDER}; }}"
     )
 
 
-def raised_action_button_qss(kind="secondary"):
+def raised_action_button_qss(kind="secondary", selector='QPushButton[raisedButton="true"]'):
     accent = QColor(ACCENT)
     accent_top = accent.lighter(118).name()
     accent_middle = accent.name()
@@ -439,7 +440,7 @@ def raised_action_button_qss(kind="secondary"):
         bottom = _qss_color("BG_0" if dark else "BG_4")
         edge = _qss_color("BORDER_HEX")
         foreground = _qss_color("TEXT_1")
-    selector = 'QPushButton[raisedButton="true"]'
+    selector = str(selector or 'QPushButton[raisedButton="true"]')
     return (
         f"{selector} {{"
         f"background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {top}, stop:0.5 {middle}, stop:1 {bottom});"
@@ -459,6 +460,39 @@ def raised_action_button_qss(kind="secondary"):
         f"background: {_qss_color('BG_3')}; color: {_qss_color('TEXT_3')};"
         f"border: 1px solid {_qss_color('BORDER_HEX')}; }}"
     )
+
+
+def tool_button_qss(kind="quiet", *, raised=False):
+    """QToolButton 版本的按钮样式；紧凑图标按钮支持 raised 浮雕，不写 min-size。"""
+    palette = {
+        "primary": ("ACCENT", "ACCENT_ON", "ACCENT_HOVER", "ACCENT"),
+        "secondary": ("BG_3", "TEXT_1", "BG_4", "BORDER_HEX"),
+        "quiet": ("transparent", "TEXT_2", "BG_4", "transparent"),
+        "danger": ("DANGER_SOFT", "DANGER", "BG_4", "DANGER_BORDER"),
+    }
+    bg, fg, hover, border = (
+        value if value == "transparent" else _qss_color(value)
+        for value in palette[kind]
+    )
+    hover_text = _qss_color("TEXT_1" if kind != "primary" else "ACCENT_ON")
+    hover_border = _qss_color("BORDER_HEX" if kind != "primary" else "ACCENT_HOVER")
+    selector = "QToolButton"
+    qss = (
+        f"{selector} {{ background: {bg}; color: {fg}; border: 1px solid {border};"
+        f" border-radius: {R_S}px; padding: 0; font-size: 12px; font-weight: 500; }}"
+        f"{selector}:hover {{ background: {hover}; color: {hover_text};"
+        f" border-color: {hover_border}; }}"
+        f"{selector}:pressed {{ background: {_qss_color('BG_4')}; color: {_qss_color('TEXT_1')}; }}"
+        f"{selector}:checked {{ background: {_qss_color('ACCENT')}; color: {_qss_color('ACCENT_ON')};"
+        f" border-color: {_qss_color('ACCENT')}; }}"
+        f"{selector}:focus {{ border: 1px solid {_qss_color('TEXT_2')}; }}"
+        f"{selector}:disabled {{ background: {_qss_color('BG_3')}; color: {_qss_color('TEXT_3')};"
+        f" border: 1px solid {BORDER}; }}"
+    )
+    qss += 'QToolButton[hideMenuIndicator="true"]::menu-indicator { image: none; width: 0px; height: 0px; }'
+    if raised:
+        qss += raised_action_button_qss(kind, 'QToolButton[raisedButton="true"]')
+    return qss
 
 
 def style_push_button(btn, kind="primary"):
@@ -888,7 +922,7 @@ def _retranslate_style(style):
 
 
 def apply_widget_theme(root):
-    from PyQt5.QtWidgets import QPushButton, QWidget
+    from PyQt5.QtWidgets import QPushButton, QToolButton, QWidget
 
     # 父控件换肤可能重建子控件，快照中的旧 Qt 对象此时已被销毁。
     widgets = [root, *root.findChildren(QWidget)]
@@ -906,6 +940,13 @@ def apply_widget_theme(root):
             widget.setStyleSheet(translated)
         if isinstance(widget, QPushButton) and widget.property("buttonKind"):
             style_push_button(widget, widget.property("buttonKind"))
+        if isinstance(widget, QToolButton) and widget.property("buttonKind"):
+            tool_style = tool_button_qss(
+                str(widget.property("buttonKind")),
+                raised=bool(widget.property("raisedButton")),
+            )
+            if widget.styleSheet() != tool_style:
+                widget.setStyleSheet(tool_style)
         if widget.property("neutralSlider") and hasattr(widget, "style_data"):
             style_accent_slider(widget)
         if widget.property("neutralCombo"):

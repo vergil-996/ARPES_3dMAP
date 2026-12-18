@@ -947,6 +947,34 @@ class AuthorizationAndToolTests(_RuntimeCase):
 
 
 class OffscreenHostTests(_RuntimeCase):
+    def test_agent_toolbar_follows_day_night_switch(self):
+        from bandscope.ui import theme
+        from bandscope.ui.day_night_switch import DayNightSwitch
+
+        shell = self.runtime.services.lookup(CORE_SHELL)
+        window = shell._ensure_window_raw()
+        window.show()
+        self.app.processEvents()
+        button = window.findChild(QtWidgets.QPushButton, "bandscope_agent_toolbar_button")
+        switch = window.findChild(DayNightSwitch)
+        self.assertIsNotNone(button)
+        self.assertIsNotNone(switch)
+        self.assertEqual((button.width(), button.height()), (74, 32))
+        self.assertEqual(button.property("buttonKind"), "quiet")
+        initial = theme.current_theme()
+        try:
+            for _ in range(2):
+                previous = button.styleSheet()
+                switch.click()
+                self.app.processEvents()
+                self.assertNotEqual(button.styleSheet(), previous)
+                self.assertEqual((button.width(), button.height()), (74, 32))
+                self.assertEqual(button.styleSheet(), theme.action_button_qss("quiet"))
+                self.assertIn("border: 1px solid transparent", button.styleSheet())
+            self.assertEqual(theme.current_theme(), initial)
+        finally:
+            shell.set_theme(initial)
+
     def test_offscreen_selftest_host_button_2d_drag_3d_ray_overlay_and_hot_reload(self):
         self.agent_runtime.set_authorization_level("auto")
         project = write_probe_project(self.agent_runtime, project_id="probe.host", include_selftest=True)

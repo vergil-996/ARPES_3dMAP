@@ -5,14 +5,16 @@ from __future__ import annotations
 from PyQt5.QtCore import QSignalBlocker, Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+import bandscope.ui.theme as theme
 from bandscope.builtin.local_enhancement.enhancement_controls import RegionComboBox, SHOW_ALL_REGIONS_ID
+from bandscope.ui.ui_controls import AnimatedLockButton
 
 from .registry import runtime_for_context
 from .state import DISPLAY_TARGET_ITEM_ID
 
 
 class DisplayTargetCard(QFrame):
-    """局部增强的「显示对象」卡片；由模块级工厂创建并绑定到插件运行时。"""
+    """局部增强的「显示对象」卡片；还原 1.x 下拉框 + AnimatedLockButton 紧凑排版。"""
 
     def __init__(self, runtime, parent=None):
         super().__init__(parent)
@@ -20,36 +22,43 @@ class DisplayTargetCard(QFrame):
         self.setObjectName("enhancement_display_target_card")
         self.setFrameShape(QFrame.NoFrame)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 4, 0, 8)
         layout.setSpacing(6)
-        self.title_label = QLabel("局部增强", self)
+
+        # 1.x 形态：仅标题行 +「下拉框 + 锁定」一行；区域的增删由右键菜单与画布交互完成。
+        self.title_label = QLabel("显示对象", self)
         self.title_label.setObjectName("enhancement_card_title")
+        self.title_label.setStyleSheet(theme.field_label_qss())
+        self.title_label.setFixedHeight(22)
         layout.addWidget(self.title_label)
+
+        target_row = QHBoxLayout()
+        target_row.setContentsMargins(0, 0, 0, 0)
+        target_row.setSpacing(8)
         self.combo = RegionComboBox(self)
         self.combo.setObjectName("enhancement_region_combo")
         self.combo.target_changed.connect(self._on_target_changed)
         self.combo.rename_committed.connect(self._on_rename_committed)
-        layout.addWidget(self.combo)
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setSpacing(6)
-        self.add_button = QPushButton("新建区域", self)
-        self.add_button.setObjectName("enhancement_add_button")
-        self.add_button.clicked.connect(self._on_add)
-        buttons.addWidget(self.add_button)
-        self.delete_button = QPushButton("删除区域", self)
-        self.delete_button.setObjectName("enhancement_delete_button")
-        self.delete_button.clicked.connect(self._on_delete)
-        buttons.addWidget(self.delete_button)
-        self.lock_button = QPushButton("锁定范围", self)
+        target_row.addWidget(self.combo, 1)
+
+        self.lock_button = AnimatedLockButton(self)
         self.lock_button.setObjectName("enhancement_lock_button")
-        self.lock_button.setCheckable(True)
+        self.lock_button.setAccessibleName("锁定全部强度范围")
+        self.lock_button.setToolTip(
+            "锁定全部强度范围：开启后，背景与所有增强区域分别按\n"
+            "各自当前强度范围固定归一化，颜色与不透明度共用该范围。\n"
+            "拖动时间轴或生成新结果页时仍按锁定范围映射，便于逐帧对比；\n"
+            "再次点击恢复按每帧数据自动分配。锁定不会禁止编辑色阶或曲线。"
+        )
+        theme.style_push_button(self.lock_button, "secondary")
         self.lock_button.toggled.connect(self._on_lock_toggled)
-        buttons.addWidget(self.lock_button)
-        layout.addLayout(buttons)
+        target_row.addWidget(self.lock_button)
+        layout.addLayout(target_row)
+
         self.status_label = QLabel("", self)
         self.status_label.setObjectName("enhancement_status_label")
         self.status_label.setWordWrap(True)
+        self.status_label.hide()
         layout.addWidget(self.status_label)
         self.setSizePolicy(self.sizePolicy().horizontalPolicy(), self.sizePolicy().verticalPolicy())
         self.sync_from_runtime()
@@ -72,31 +81,26 @@ class DisplayTargetCard(QFrame):
                 self.combo.sync([], None, show_all=False)
             finally:
                 self.combo.blockSignals(False)
-            self.add_button.setEnabled(bool(state and state.get("available")))
-            self.delete_button.setEnabled(False)
             self.lock_button.setEnabled(False)
             with QSignalBlocker(self.lock_button):
                 self.lock_button.setChecked(False)
+            theme.style_push_button(self.lock_button, "secondary")
             self.status_label.setText(str(state.get("status", "")) if state else "")
             return
         regions = list(state.get("regions") or ())
         selected_id = state.get("selected_id")
         show_all = bool(state.get("show_all"))
-        self.add_button.setEnabled(True)
         self.combo.blockSignals(True)
         try:
             self.combo.sync(regions, selected_id, show_all=show_all)
         finally:
             self.combo.blockSignals(False)
-        selected_region = None
-        if not show_all and selected_id is not None:
-            selected_region = next(
-                (r for r in regions if str(r.get("region_id")) == str(selected_id)), None
-            )
-        self.delete_button.setEnabled(selected_region is not None)
-        self.lock_button.setEnabled(selected_region is not None)
+        locked = bool(state.get("locked"))
+        # 1.x 全局锁定：背景与全部区域一起冻结；无区域或「全部显示」下同样可用。
+        self.lock_button.setEnabled(True)
         with QSignalBlocker(self.lock_button):
-            self.lock_button.setChecked(bool(state.get("locked")))
+            self.lock_button.setChecked(locked)
+        theme.style_push_button(self.lock_button, "primary" if locked else "secondary")
         self.status_label.setText(str(state.get("status", "")))
 
     # ------------------------------------------------------------------ 动作
@@ -115,19 +119,6 @@ class DisplayTargetCard(QFrame):
         else:
             runtime.sync_cards()
 
-    def _on_add(self) -> None:
-        if self._runtime is not None:
-            self._runtime.add_region()
-
-    def _on_delete(self) -> None:
-        runtime = self._runtime
-        if runtime is None:
-            return
-        state = runtime.card_state() or {}
-        selected_id = state.get("selected_id")
-        if selected_id and not state.get("show_all"):
-            runtime.delete_region(str(selected_id))
-
     def _on_lock_toggled(self, checked) -> None:
         if self._runtime is not None:
             self._runtime.toggle_lock(bool(checked))
@@ -143,19 +134,40 @@ def create_display_target_card(parent, ctx):
     return card
 
 
+def _card_state_for(runtime):
+    if runtime is None:
+        return None
+    try:
+        resolver = getattr(runtime, "menu_card_state", None)
+        if callable(resolver):
+            return resolver()
+        return runtime.card_state()
+    except Exception:
+        return None
+
+
 def add_region_action_factory(ctx):
-    """模块级工厂：右键增强菜单「新建区域」。"""
+    """模块级工厂：右键增强菜单「添加局部增强区域」（到上限时禁用）。"""
     from PyQt5.QtWidgets import QAction
 
-    action = QAction("新建增强区域")
+    runtime = runtime_for_context(ctx)
+    action = QAction("添加局部增强区域")
     action.setObjectName("enhancement_menu_add_region")
-    action.triggered.connect(
-        lambda _checked=False, _ctx=ctx: (
-            runtime_for_context(_ctx).add_region()
-            if runtime_for_context(_ctx) is not None
-            else None
+    state = _card_state_for(runtime)
+    available = bool(state is None or state.get("available", True))
+    at_limit = bool(state and state.get("at_limit"))
+    action.setEnabled(available and not at_limit)
+    if runtime is not None:
+        page_id = None
+        getter = getattr(runtime, "context_menu_page_id", None)
+        if callable(getter):
+            try:
+                page_id = getter()
+            except Exception:
+                page_id = None
+        action.triggered.connect(
+            lambda _checked=False, rt=runtime, pid=page_id: rt.add_region(page_id=pid)
         )
-    )
     return action
 
 
@@ -206,40 +218,126 @@ def _menu_band_target(runtime):
     return None
 
 
-def copy_color_band_action_factory(ctx):
-    """模块级工厂：右键增强菜单「复制色带」。"""
+def _make_copy_band_action(runtime, band_target):
     from PyQt5.QtWidgets import QAction
 
-    runtime = runtime_for_context(ctx)
     action = QAction("复制色带")
     action.setObjectName("enhancement_menu_copy_color_band")
-    target = _menu_band_target(runtime)
-    if runtime is not None and target is not None:
-        action.triggered.connect(
-            lambda _checked=False, rt=runtime, band_target=target: rt.copy_color_band(band_target)
-        )
-    else:
-        action.setEnabled(False)
+    action.triggered.connect(
+        lambda _checked=False, rt=runtime, target=band_target: rt.copy_color_band(target)
+    )
     return action
 
 
-def paste_color_band_action_factory(ctx):
-    """模块级工厂：右键增强菜单「粘贴色带」。"""
+def _make_paste_band_action(runtime, band_target):
     from PyQt5.QtWidgets import QAction
 
-    runtime = runtime_for_context(ctx)
     action = QAction("粘贴色带")
     action.setObjectName("enhancement_menu_paste_color_band")
-    target = _menu_band_target(runtime)
-    can_paste = bool(
-        runtime is not None
-        and target is not None
-        and getattr(runtime, "color_band_clipboard", None)
-    )
+    can_paste = bool(getattr(runtime, "color_band_clipboard", None))
     action.setEnabled(can_paste)
     if can_paste:
         action.triggered.connect(
-            lambda _checked=False, rt=runtime, band_target=target: rt.paste_color_band(band_target)
+            lambda _checked=False, rt=runtime, target=band_target: rt.paste_color_band(target)
+        )
+    return action
+
+
+def copy_color_band_action_factory(ctx):
+    """模块级工厂：右键命中色带时返回「复制色带」，未命中返回 None 不显示。"""
+    runtime = runtime_for_context(ctx)
+    target = _menu_band_target(runtime)
+    if runtime is None or target is None:
+        return None
+    return _make_copy_band_action(runtime, target)
+
+
+def paste_color_band_action_factory(ctx):
+    """模块级工厂：右键命中色带时返回「粘贴色带」，未命中返回 None 不显示。"""
+    runtime = runtime_for_context(ctx)
+    target = _menu_band_target(runtime)
+    if runtime is None or target is None:
+        return None
+    return _make_paste_band_action(runtime, target)
+
+
+def copy_color_band_menu_factory(parent, ctx):
+    """色带复制菜单项：命中色带时置顶插入主菜单，未命中不创建。"""
+    from PyQt5.QtWidgets import QMenu
+
+    menu = parent if isinstance(parent, QMenu) else None
+    runtime = runtime_for_context(ctx)
+    target = _menu_band_target(runtime)
+    if menu is None or runtime is None or target is None:
+        return None
+    action = _make_copy_band_action(runtime, target)
+    action.setParent(menu)
+    actions = list(menu.actions())
+    if actions:
+        menu.insertAction(actions[0], action)
+    else:
+        menu.addAction(action)
+    return None
+
+
+def paste_color_band_menu_factory(parent, ctx):
+    """色带粘贴菜单项：紧随「复制色带」之后置顶插入，未命中不创建。"""
+    from PyQt5.QtWidgets import QMenu
+
+    menu = parent if isinstance(parent, QMenu) else None
+    runtime = runtime_for_context(ctx)
+    target = _menu_band_target(runtime)
+    if menu is None or runtime is None or target is None:
+        return None
+    action = _make_paste_band_action(runtime, target)
+    action.setParent(menu)
+    actions = list(menu.actions())
+    copy_action = next(
+        (item for item in actions if item.objectName() == "enhancement_menu_copy_color_band"),
+        None,
+    )
+    if copy_action is not None:
+        index = actions.index(copy_action)
+        following = actions[index + 1] if index + 1 < len(actions) else None
+    else:
+        following = actions[0] if actions else None
+    if following is not None:
+        menu.insertAction(following, action)
+    else:
+        menu.addAction(action)
+    actions = list(menu.actions())
+    index = actions.index(action)
+    following = actions[index + 1] if index + 1 < len(actions) else None
+    if following is not None:
+        menu.insertSeparator(following)
+    else:
+        menu.addSeparator()
+    return None
+
+
+def show_all_regions_action_factory(ctx):
+    """模块级工厂：右键菜单「显示全部增强区域」可勾选项（1.x 语义）。"""
+    from PyQt5.QtWidgets import QAction
+
+    runtime = runtime_for_context(ctx)
+    action = QAction("显示全部增强区域")
+    action.setObjectName("enhancement_menu_show_all_regions")
+    action.setCheckable(True)
+    state = _card_state_for(runtime)
+    action.setChecked(bool(state and state.get("show_all")))
+    action.setEnabled(bool(state and state.get("available") and state.get("regions")))
+    if runtime is not None:
+        page_id = None
+        getter = getattr(runtime, "context_menu_page_id", None)
+        if callable(getter):
+            try:
+                page_id = getter()
+            except Exception:
+                page_id = None
+        action.toggled.connect(
+            lambda checked=False, rt=runtime, pid=page_id: rt.set_show_all(
+                bool(checked), page_id=pid
+            )
         )
     return action
 
@@ -255,28 +353,14 @@ def _delete_selected(ctx):
     return None
 
 
-def toggle_lock_action_factory(ctx):
-    """模块级工厂：右键增强菜单「锁定/解锁区域范围」。"""
-    from PyQt5.QtWidgets import QAction
-
-    action = QAction("锁定/解锁增强范围")
-    action.setObjectName("enhancement_menu_toggle_lock")
-    action.triggered.connect(
-        lambda _checked=False, _ctx=ctx: (
-            runtime_for_context(_ctx).toggle_lock()
-            if runtime_for_context(_ctx) is not None
-            else None
-        )
-    )
-    return action
-
-
 __all__ = [
     "DisplayTargetCard",
     "create_display_target_card",
     "add_region_action_factory",
     "copy_color_band_action_factory",
+    "copy_color_band_menu_factory",
     "delete_region_action_factory",
     "paste_color_band_action_factory",
-    "toggle_lock_action_factory",
+    "paste_color_band_menu_factory",
+    "show_all_regions_action_factory",
 ]

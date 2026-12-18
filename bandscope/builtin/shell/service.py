@@ -14,14 +14,30 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence
-from PyQt5.QtWidgets import QApplication, QMenu, QShortcut, QToolButton, QWidget
+from PyQt5.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QMenu,
+    QShortcut,
+    QToolButton,
+    QWidget,
+)
 
 import bandscope.ui.theme as theme
+from bandscope.builtin.shell.topics import (
+    EVENT_DATA_COMPUTE_BACKEND_CHANGED,
+    EVENT_SHELL_WINDOW_CLOSING,
+    EVENT_WORKSPACE_VIEW_GEOMETRY_CHANGED,
+    EVENT_WORKSPACE_VIEW_ZOOM_CHANGED,
+)
 from bandscope.contracts.errors import ErrorCode, NotAuthorizedError, StalePluginInstanceError
 from bandscope.contracts.plugin import Disposable
 from bandscope.contracts.services import (
+    CORE_CANVAS,
+    CORE_COMPUTE,
     CORE_SHELL,
     CORE_WORKSPACE,
+    EVENT_CANVAS_TOOL_CHANGED,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
@@ -72,6 +88,30 @@ def _is_plugin_context(candidate: Any) -> bool:
     except Exception:
         return False
 
+
+def _page_declares_3d_view(page: Any) -> bool:
+    """页面参数是否显式声明三维显示来源（与画布页型解析的回退逻辑一致）。
+
+    仅作为可选提供者成员 ``surface_kind_for(page)`` 的兼容回退：页面参数记录
+    ``source_view == "3d"`` 或冻结快照 ``view == "3d"`` 时，静态 ``"2d"``
+    页型也按 3D 视图分类。
+    """
+    provenance = getattr(page, "provenance", None)
+    params = provenance.get("params") if isinstance(provenance, Mapping) else None
+    if not isinstance(params, Mapping):
+        return False
+    source_view = params.get("source_view")
+    if isinstance(source_view, str) and source_view.strip().lower() == "3d":
+        return True
+    frozen = params.get("derivative_snapshot")
+    if isinstance(frozen, Mapping):
+        frozen_view = frozen.get("view")
+        if isinstance(frozen_view, str) and frozen_view.strip().lower() == "3d":
+            return True
+    return False
+
+
+#: 触发外壳槽位刷新的工作区事件主题（含仅缩放目标/几何变化，上下文可能未变）。
 WORKSPACE_EVENT_TOPICS: Tuple[str, ...] = (
     EVENT_WORKSPACE_SOURCE_CHANGED,
     EVENT_WORKSPACE_FOCUS_CHANGED,
@@ -80,7 +120,18 @@ WORKSPACE_EVENT_TOPICS: Tuple[str, ...] = (
     EVENT_WORKSPACE_PAGE_DELETED,
     EVENT_WORKSPACE_VIEW_OPENED,
     EVENT_WORKSPACE_VIEW_CLOSED,
+    EVENT_CANVAS_TOOL_CHANGED,
+    EVENT_WORKSPACE_VIEW_ZOOM_CHANGED,
+    EVENT_WORKSPACE_VIEW_GEOMETRY_CHANGED,
 )
+
+#: 影响状态栏「数据源 · 形状 · 后端计算」显示的状态类事件主题。
+STATUS_EVENT_TOPICS: Tuple[str, ...] = (
+    EVENT_DATA_COMPUTE_BACKEND_CHANGED,
+)
+
+#: 页面顺序持久化设置键（对齐 1.x QSettings 键名）。
+PAGE_ORDER_SETTINGS_KEY = "result_workspace/tab_order"
 
 #: 内核只读核心提供者状态服务 ID。
 KERNEL_PROVIDER_STATUS_SERVICE = "kernel.provider_status"
@@ -131,9 +182,18 @@ class ShellService:
         self._subscriptions: List[Disposable] = []
         self._region_entries: Dict[str, Dict[int, Tuple[RegionContribution, QWidget]]] = {}
         self._theme_connected = False
+        self._render_status_phase = "complete"
+        self._render_status_backend = ""
+        self._status_subscriptions: Dict[str, Any] = {}
+        self._page_order_restore_signatures: set = set()
+        self._restoring_page_order = False
+        self._closing_main_window = False
         self._connect_theme()
         self._subscribe_workspace_events()
+        self._subscribe_status_events()
         self._subscribe_kernel_events()
+        self._register_builtin_commands()
+        self._install_numeric_wheel_filter()
 
     # -- 基础访问 ---------------------------------------------------------
 
@@ -183,9 +243,36 @@ class ShellService:
             except Exception:
                 continue
 
+    def _subscribe_status_events(self) -> None:
+        subscribe = getattr(self._ctx, "subscribe", None)
+        if not callable(subscribe):
+            return
+        for topic in STATUS_EVENT_TOPICS:
+            try:
+                disposable = subscribe(topic, self._on_status_event)
+                if isinstance(disposable, Disposable):
+                    self._subscriptions.append(disposable)
+            except Exception:
+                continue
+
+    def _on_status_event(self, _payload: Any = None) -> None:
+        self._refresh_status_window()
+
+    def _install_numeric_wheel_filter(self) -> Any:
+        app = QApplication.instance()
+        if app is None:
+            return None
+        try:
+            from bandscope.ui.numeric_wheel import install_numeric_wheel_filter
+
+            return install_numeric_wheel_filter(app)
+        except Exception:
+            return None
+
     def _on_workspace_event(self, _payload: Any = None) -> None:
         if self._context_override is not None:
             return
+        self._sync_page_order()
         self.refresh_slots()
 
     def _subscribe_kernel_events(self) -> None:
@@ -212,22 +299,29 @@ class ShellService:
         if name not in VALID_THEMES:
             raise ValueError(f"未知主题：{name!r}（只支持 'light' / 'dark'）")
         current = self._safe_theme_name()
-        if name != current:
-            theme.set_theme(name)
+        if name == current:
+            # 模块主题已一致：仅当外壳尚未同步时补一次刷新；已同步时不再重复整窗遍历。
+            if self._theme != name:
+                self._on_theme_module_changed(name, widgets_refreshed=False)
+            return
+        # theme.set_theme 会完成唯一一次整窗 apply_widget_theme 遍历，并同步触发
+        # _on_theme_module_changed（默认 widgets_refreshed=True）；不得在此再刷一遍。
+        theme.set_theme(name)
         if self._theme != name:
-            self._on_theme_module_changed(name)
-        else:
-            self._sync_theme_widgets()
+            # changed 回调被断开等异常路径：控件已由 theme.set_theme 刷新，只补状态同步。
+            self._on_theme_module_changed(name, widgets_refreshed=True)
 
-    def _on_theme_module_changed(self, name: str) -> None:
+    def _on_theme_module_changed(self, name: str, widgets_refreshed: bool = True) -> None:
         if name not in VALID_THEMES:
             return
         changed = name != self._theme
         self._theme = name
-        self._sync_theme_widgets()
+        self._sync_theme_widgets(widgets_refreshed=widgets_refreshed)
         if changed:
             self._persist_theme(name)
-            self._publish(EVENT_SHELL_THEME_CHANGED, {"theme": name})
+            # 此时窗口控件树已刷新（theme.set_theme 遍历或 _sync_theme_widgets 补刷），
+            # 工作区等订阅方据此跳过一次重复的 apply_theme。
+            self._publish(EVENT_SHELL_THEME_CHANGED, {"theme": name, "widgets_refreshed": True})
 
     def _persist_theme(self, name: str) -> None:
         store = None
@@ -242,11 +336,36 @@ class ShellService:
         except Exception:
             pass
 
-    def _sync_theme_widgets(self) -> None:
+    def _sync_theme_widgets(self, *, widgets_refreshed: bool = False) -> None:
+        try:
+            from bandscope.builtin.shell.feedback_style import apply_app_feedback_style
+
+            apply_app_feedback_style()
+        except Exception:
+            pass
+        if not widgets_refreshed:
+            # theme.set_theme 已调用 apply_siui_palette；仅在补刷路径（模块主题已切换
+            # 但未经 theme.set_theme）才需要重新套用 SiUI 调色板。
+            try:
+                theme.apply_siui_palette()
+            except Exception:
+                pass
+        try:
+            from siui.core import SiGlobal
+
+            tooltip_window = SiGlobal.siui.windows.get("TOOL_TIP")
+            if tooltip_window is not None:
+                tooltip_window.bg_label.setColor(theme.BG_2)
+                tooltip_window.text_label.setStyleSheet(
+                    f"color: {theme.TEXT_1}; padding: 8px;"
+                )
+        except Exception:
+            pass
         alive = []
         for switch in self._theme_switches:
             try:
-                switch.set_theme(self._theme, animate=False)
+                # 点击已启动滑动，同值回写保留当前进度。
+                switch.set_theme(self._theme)
                 alive.append(switch)
             except (RuntimeError, TypeError):
                 continue
@@ -260,11 +379,11 @@ class ShellService:
             except Exception:
                 pass
         window = self._window
-        if window is not None:
+        if window is not None and not widgets_refreshed:
+            # 只有未经 theme.set_theme 整窗遍历的补刷路径才在这里刷新窗口；
+            # 正常切换已由 theme.set_theme 调用 window.apply_theme 与全部子控件。
             try:
-                banner = getattr(window, "recovery_banner", None)
-                if banner is not None:
-                    banner.apply_theme()
+                theme.apply_widget_theme(window)
             except RuntimeError:
                 pass
         if self._toast_manager is not None:
@@ -285,12 +404,25 @@ class ShellService:
         return switch
 
     def make_settings_button(self, parent: Optional[QWidget], _ctx: Any) -> QWidget:
+        from PyQt5.QtCore import QSize
+
         button = QToolButton(parent)
         button.setObjectName("ShellSettingsButton")
-        button.setText("设置")
-        button.setToolTip("打开设置")
+        button.setProperty("compactIconButton", True)
+        button.setProperty("raisedButton", True)
+        button.setProperty("buttonKind", "quiet")
+        button.setFixedSize(28, 26)
+        button.setAccessibleName("设置")
+        button.setToolTip("设置")
         button.setAutoRaise(True)
+        button.setFocusPolicy(Qt.StrongFocus)
         button.setCursor(Qt.PointingHandCursor)
+        theme.set_button_icon(button, "ic_fluent_settings_regular", 18)
+        button.setIconSize(QSize(18, 18))
+        try:
+            button.setStyleSheet(theme.tool_button_qss("quiet", raised=True))
+        except Exception:
+            pass
         button.clicked.connect(lambda _checked=False: self._open_settings_dialog())
         return button
 
@@ -462,7 +594,21 @@ class ShellService:
         if not entry.shortcut or self._window is None:
             return
         try:
-            shortcut = QShortcut(QKeySequence(entry.shortcut), self._window)
+            sequence = QKeySequence(entry.shortcut)
+            normalized = sequence.toString()
+            for command_id, existing in self._shortcuts.items():
+                if command_id == entry.command_id:
+                    continue
+                try:
+                    if existing.key().toString() == normalized:
+                        self._log_warning(
+                            f"快捷键 {normalized} 已被命令 {command_id} 占用，跳过 {entry.command_id} 的重复绑定。"
+                        )
+                        return
+                except Exception:
+                    continue
+            shortcut = QShortcut(sequence, self._window)
+            shortcut.setContext(Qt.WindowShortcut)
             shortcut.activated.connect(
                 lambda cid=entry.command_id: self._activate_shortcut(cid)
             )
@@ -584,6 +730,16 @@ class ShellService:
 
             def resolve_settings_context(self, spec: Any) -> Any:
                 return service._resolve_contribution_context(EXT_SETTINGS_PAGES, spec)
+
+            def make_category_host(self, parent: Any = None) -> Any:
+                from bandscope.builtin.shell.slots import SlotHost
+
+                host = SlotHost(
+                    service,
+                    "settings.categories",
+                    parent if isinstance(parent, QWidget) else None,
+                )
+                return host
 
             @property
             def logger(self) -> Any:
@@ -774,6 +930,39 @@ class ShellService:
             self._plugin_admin = DefaultPluginAdminBackend(self)
         return self._plugin_admin
 
+    # -- 设置存储安全访问 ------------------------------------------------
+
+    def _settings_get(self, key: str, default: Any = None) -> Any:
+        store = None
+        try:
+            store = self._ctx.settings_store()
+        except Exception:
+            store = None
+        if store is None:
+            return default
+        try:
+            try:
+                value = store.get(key, default)
+            except TypeError:
+                value = store.get(key)
+        except Exception:
+            return default
+        return default if value is None else value
+
+    def _settings_set(self, key: str, value: Any) -> bool:
+        store = None
+        try:
+            store = self._ctx.settings_store()
+        except Exception:
+            store = None
+        if store is None:
+            return False
+        try:
+            store.set(key, value)
+            return True
+        except Exception:
+            return False
+
     # -- 工作区上下文与可见性 ---------------------------------------------
 
     def workspace_context(self) -> WorkspaceContext:
@@ -789,28 +978,193 @@ class ShellService:
             view_id = getattr(view, "view_id", None)
             view_state = getattr(view, "view_state", None)
             state_text = getattr(view_state, "value", view_state)
+            view_count = self._view_count(workspace, view)
             if state_text == "empty":
-                return WorkspaceContext(view_kind="empty", has_source=False, view_id=view_id)
+                return WorkspaceContext(
+                    view_kind="empty",
+                    has_source=False,
+                    view_id=view_id,
+                    view_count=view_count,
+                )
             page_id = getattr(view, "page_id", None)
             page = workspace.get_page(page_id) if page_id else None
             page_kind = str(getattr(page, "page_kind", "") or "") if page is not None else ""
             source_id = (
                 getattr(page, "source_id", None) if page is not None else None
             ) or getattr(view, "source_id", None)
+            params: Dict[str, Any] = {}
+            if page is not None:
+                provenance = getattr(page, "provenance", None)
+                if isinstance(provenance, Mapping):
+                    raw_params = provenance.get("params")
+                    if isinstance(raw_params, Mapping):
+                        params = dict(raw_params)
+            active_tool_ids = self._active_tool_ids(view_id)
+            scan_frames = self._scan_frames(source_id)
+            return_3d_page_id = self._return_3d_page_id(workspace, page, params)
             return WorkspaceContext(
-                view_kind=self._view_kind_for(page_kind),
+                view_kind=self._view_kind_for(page),
                 page_kind=page_kind,
                 has_source=bool(source_id),
                 source_id=source_id,
                 page_id=getattr(page, "page_id", page_id) if page is not None else page_id,
                 view_id=view_id,
+                view_count=view_count,
+                page_params=params,
+                active_tool_ids=active_tool_ids,
+                scan_frames=scan_frames,
+                return_3d_page_id=return_3d_page_id,
             )
         except StalePluginInstanceError:
             return WorkspaceContext()
         except Exception:
             return WorkspaceContext()
 
-    def _view_kind_for(self, page_kind: str) -> str:
+    def _view_count(self, workspace: Any, active_view: Any = None) -> int:
+        lister = getattr(workspace, "list_views", None)
+        if callable(lister):
+            try:
+                return len(list(lister() or ()))
+            except Exception:
+                pass
+        return 1 if active_view is not None else 0
+
+    def _active_tool_ids(self, view_id: Any) -> Tuple[str, ...]:
+        if not view_id:
+            return ()
+        canvas = self._get_service(CORE_CANVAS)
+        if canvas is None:
+            return ()
+        getter = getattr(canvas, "active_tool", None)
+        if not callable(getter):
+            return ()
+        try:
+            tool = getter(str(view_id))
+        except Exception:
+            return ()
+        if tool is None:
+            return ()
+        tool_id = str(
+            getattr(tool, "tool_id", "")
+            or getattr(tool, "id", "")
+            or ""
+        )
+        return (tool_id,) if tool_id else ()
+
+    def _scan_frames(self, source_id: Any) -> int:
+        if not source_id:
+            return 0
+        workspace = self._get_service(CORE_WORKSPACE)
+        records: Sequence[Any] = ()
+        lister = getattr(workspace, "list_sources", None) if workspace is not None else None
+        if callable(lister):
+            try:
+                records = tuple(lister() or ())
+            except Exception:
+                records = ()
+        for record in records:
+            if str(getattr(record, "source_id", "") or "") != str(source_id):
+                continue
+            try:
+                shape = tuple(int(size) for size in (getattr(record, "shape", ()) or ()))
+            except Exception:
+                shape = ()
+            try:
+                dims = tuple(getattr(record, "dims", ()) or ())
+            except Exception:
+                dims = ()
+            if not shape:
+                return 0
+            scan_index = None
+            for index, dim in enumerate(dims):
+                label = str(dim or "").strip().lower()
+                if label in ("t", "time", "scan", "frame", "frames", "delay") or (
+                    "scan" in label or "frame" in label or "time" in label
+                ):
+                    if index < len(shape):
+                        scan_index = index
+                        break
+            if scan_index is None and len(shape) >= 4:
+                scan_index = 3
+            if scan_index is None:
+                return 1
+            return int(shape[scan_index])
+        return 0
+
+    def _return_3d_page_id(
+        self, workspace: Any, page: Any, params: Mapping[str, Any]
+    ) -> Optional[str]:
+        page_id = str(getattr(page, "page_id", "") or "") if page is not None else ""
+        if not page_id:
+            return None
+        resolver = getattr(workspace, "resolve_return_3d_page", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(page_id)
+            except Exception:
+                resolved = None
+            if resolved:
+                resolved_id = str(resolved)
+                if resolved_id and resolved_id != page_id:
+                    try:
+                        target = workspace.get_page(resolved_id)
+                    except Exception:
+                        target = None
+                    if target is not None and self._view_kind_for(target) == "3d":
+                        return resolved_id
+        source_page_id = ""
+        for key in ("source_page_id", "source_3d_page_id", "return_3d_page_id"):
+            value = params.get(key) if isinstance(params, Mapping) else None
+            if value:
+                source_page_id = str(value)
+                break
+        if not source_page_id or source_page_id == page_id:
+            return None
+        try:
+            source_page = workspace.get_page(source_page_id)
+        except Exception:
+            source_page = None
+        if source_page is None:
+            return None
+        source_kind = self._view_kind_for(source_page)
+        return source_page_id if source_kind == "3d" else None
+
+    def _resolve_surface_kind(self, provider: Any, page: Any) -> str:
+        """按页面解析渲染面类型，与画布 ``_resolve_surface_kind`` 保持同一逻辑。
+
+        可选提供者成员 ``surface_kind_for(page)`` 优先；未实现、返回空值或抛错时
+        回退到静态 ``surface_kind``。静态类型为 ``"2d"`` 且页面参数显式声明三维
+        显示来源时提升为 ``"3d"``。
+        """
+        resolver = getattr(provider, "surface_kind_for", None)
+        if callable(resolver) and page is not None:
+            try:
+                resolved = resolver(page)
+            except Exception:
+                logger = getattr(self, "logger", None)
+                if logger is not None:
+                    logger.exception(
+                        "页型提供者 surface_kind_for 调用失败（page_kind=%s），回退 surface_kind",
+                        getattr(page, "page_kind", ""),
+                    )
+                resolved = None
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
+        surface_kind = str(getattr(provider, "surface_kind", "") or "").strip()
+        if page is not None and surface_kind == "2d" and _page_declares_3d_view(page):
+            return "3d"
+        return surface_kind
+
+    def _view_kind_for(self, page: Any) -> str:
+        """把页面记录（或兼容的 page_kind 字符串）解析为 WorkspaceContext.view_kind。"""
+        if page is None:
+            return ""
+        if isinstance(page, str):
+            page_kind = page
+            page_record = None
+        else:
+            page_record = page
+            page_kind = str(getattr(page, "page_kind", "") or "")
         if not page_kind:
             return ""
         try:
@@ -820,11 +1174,619 @@ class ShellService:
         for provider in providers or ():
             if str(getattr(provider, "page_kind", "") or "") != page_kind:
                 continue
-            surface = str(getattr(provider, "surface_kind", "") or "")
+            surface = self._resolve_surface_kind(provider, page_record)
             if surface == "custom_widget":
                 return "custom"
             return surface
         return ""
+
+    # -- 状态栏快照与渲染阶段（G1-011） -----------------------------------
+
+    def set_render_status(self, phase: str, backend: str = "") -> None:
+        normalized = str(phase or "").strip().lower()
+        if normalized == "ready":
+            normalized = "complete"
+        self._render_status_phase = normalized or "complete"
+        if backend:
+            self._render_status_backend = str(backend)
+        self._refresh_status_window()
+
+    def _on_coordinator_status_changed(self, phase: str, backend: str = "") -> None:
+        self.set_render_status(str(phase or ""), str(backend or ""))
+
+    def _on_coordinator_failed(self, _request: Any = None, _message: str = "") -> None:
+        self.set_render_status("failed")
+
+    def _ensure_status_monitor(self, ctx: WorkspaceContext) -> None:
+        canvas = self._get_service(CORE_CANVAS)
+        view_id = str(getattr(ctx, "view_id", "") or "")
+        if canvas is None or not view_id:
+            return
+        subscriber = getattr(canvas, "subscribe_refresh_status", None)
+        if not callable(subscriber):
+            return
+        if view_id in self._status_subscriptions:
+            return
+        try:
+            disposable = subscriber(
+                view_id,
+                self._on_coordinator_status_changed,
+                self._on_coordinator_failed,
+            )
+        except Exception:
+            return
+        if disposable is None:
+            return
+        self._status_subscriptions[view_id] = disposable
+
+    def _refresh_status_window(self) -> None:
+        window = self._window
+        if window is None:
+            return
+        try:
+            from PyQt5 import sip
+
+            if sip.isdeleted(window):
+                self._window = None
+                self._window_facade = None
+                return
+        except Exception:
+            pass
+        try:
+            window.refresh_status()
+        except Exception:
+            pass
+
+    def _active_source_record(self, ctx: WorkspaceContext) -> Any:
+        workspace = self._get_service(CORE_WORKSPACE)
+        lister = getattr(workspace, "list_sources", None) if workspace is not None else None
+        if not callable(lister):
+            return None
+        try:
+            records = tuple(lister() or ())
+        except Exception:
+            return None
+        source_id = str(ctx.source_id or "")
+        for record in records:
+            if source_id and str(getattr(record, "source_id", "") or "") == source_id:
+                return record
+        for record in records:
+            if bool(getattr(record, "is_active", False)):
+                return record
+        return None
+
+    def _current_compute_backend(self) -> str:
+        compute = self._get_service(CORE_COMPUTE)
+        if compute is not None:
+            getter = getattr(compute, "active_backend", None)
+            if callable(getter):
+                try:
+                    value = getter()
+                    if value:
+                        return str(value)
+                except Exception:
+                    pass
+        return str(self._render_status_backend or "")
+
+    @staticmethod
+    def _interval_locked(ctx: WorkspaceContext) -> bool:
+        params = ctx.page_params if isinstance(ctx.page_params, Mapping) else {}
+        for key in ("axis_interval", "time_interval"):
+            record = params.get(key)
+            if isinstance(record, Mapping) and bool(record.get("locked")):
+                return True
+        return bool(params.get("locked"))
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        ctx = self.workspace_context()
+        self._ensure_status_monitor(ctx)
+        page_title = "未加载数据"
+        workspace = self._get_service(CORE_WORKSPACE)
+        page = None
+        page_id = str(ctx.page_id or "")
+        if workspace is not None and page_id:
+            getter = getattr(workspace, "get_page", None)
+            if callable(getter):
+                try:
+                    page = getter(page_id)
+                except Exception:
+                    page = None
+            if page is not None:
+                title = str(getattr(page, "title", "") or "").strip()
+                if title:
+                    page_title = title
+        parts: List[str] = []
+        source = self._active_source_record(ctx)
+        alias = str(getattr(source, "display_name", "") or "").strip() if source is not None else ""
+        if alias:
+            parts.append(f"数据源: {alias}")
+        try:
+            shape = tuple(int(size) for size in (getattr(source, "shape", ()) or ())) if source is not None else ()
+        except Exception:
+            shape = ()
+        if shape:
+            parts.append("×".join(str(size) for size in shape))
+        backend = self._current_compute_backend()
+        if backend and (parts or ctx.has_source):
+            parts.append(f"{backend}计算")
+        return {
+            "view_kind": ctx.view_kind,
+            "page_title": page_title,
+            "info": " · ".join(parts),
+            "locked": self._interval_locked(ctx),
+            "state_phase": self._render_status_phase,
+            "state_backend": self._render_status_backend,
+            "source_id": ctx.source_id,
+        }
+
+    # -- 页面顺序持久化（G1-012） -----------------------------------------
+
+    def _sync_page_order(self) -> None:
+        if self._restoring_page_order:
+            return
+        workspace = self._get_service(CORE_WORKSPACE)
+        if workspace is None:
+            return
+        list_pages = getattr(workspace, "list_pages", None)
+        if not callable(list_pages):
+            return
+        try:
+            pages = list(list_pages() or ())
+        except Exception:
+            return
+        ids = [
+            str(getattr(page, "page_id", "") or "")
+            for page in pages
+            if str(getattr(page, "page_id", "") or "")
+        ]
+        if not ids:
+            return
+        stored = self._settings_get(PAGE_ORDER_SETTINGS_KEY, None)
+        stored_ids: List[str] = []
+        if isinstance(stored, (list, tuple)):
+            stored_ids = [str(pid) for pid in stored if isinstance(pid, str) and pid]
+        signature = tuple(sorted(ids))
+        if stored_ids and signature not in self._page_order_restore_signatures:
+            self._page_order_restore_signatures.add(signature)
+            present = set(ids)
+            target = [pid for pid in stored_ids if pid in present] + [
+                pid for pid in ids if pid not in set(stored_ids)
+            ]
+            if target != ids:
+                self._apply_page_order(workspace, target)
+                try:
+                    pages = list(list_pages() or ())
+                except Exception:
+                    pages = []
+                ids = [
+                    str(getattr(page, "page_id", "") or "")
+                    for page in pages
+                    if str(getattr(page, "page_id", "") or "")
+                ]
+        if ids and ids != stored_ids:
+            self._settings_set(PAGE_ORDER_SETTINGS_KEY, list(ids))
+
+    def _apply_page_order(self, workspace: Any, target: Sequence[str]) -> None:
+        reorder = getattr(workspace, "reorder_page", None)
+        list_pages = getattr(workspace, "list_pages", None)
+        if not callable(reorder) or not callable(list_pages):
+            return
+        self._restoring_page_order = True
+        try:
+            limit = max(1, len(target) * len(target))
+            for _ in range(limit):
+                try:
+                    current = [
+                        str(getattr(page, "page_id", "") or "")
+                        for page in (list_pages() or ())
+                    ]
+                except Exception:
+                    break
+                changed = False
+                for index, page_id in enumerate(target):
+                    if page_id not in current:
+                        continue
+                    current_index = current.index(page_id)
+                    if current_index == index:
+                        continue
+                    if index < len(current) and current[index] != page_id:
+                        reference = current[index]
+                        try:
+                            receipt = reorder(page_id, reference, before=True)
+                        except Exception:
+                            return
+                        if receipt is not None and not bool(getattr(receipt, "ok", True)):
+                            return
+                        changed = True
+                        break
+                if not changed:
+                    break
+        finally:
+            self._restoring_page_order = False
+
+    # -- 全局快捷键命令（G1-009） -----------------------------------------
+
+    def _register_builtin_commands(self) -> None:
+        definitions = (
+            ("builtin.shell:open_data", "打开数据", self._command_open_data, "Ctrl+O"),
+            (
+                "builtin.shell:open_publication",
+                "打开出版图导出",
+                self._command_open_publication,
+                "Ctrl+S",
+            ),
+            (
+                "builtin.shell:show_control_panel",
+                "显示控制面板",
+                self._command_show_control_panel,
+                "Ctrl+1",
+            ),
+            (
+                "builtin.shell:close_current_view",
+                "关闭当前视图",
+                self._command_close_current_view,
+                "Ctrl+W",
+            ),
+            (
+                "builtin.shell:activate_page",
+                "按编号激活页面",
+                self._command_activate_page,
+                "",
+            ),
+            ("builtin.shell:step_frame", "逐帧移动", self._command_step_frame, ""),
+            ("builtin.shell:open_plugin_panel", "打开插件面板", self._command_open_plugin_panel, ""),
+            ("builtin.shell:project_versions", "查询作品安装版本", self._command_project_versions, ""),
+            ("builtin.shell:review_project_install", "确认安装制作工程", self._command_review_project_install, ""),
+            ("builtin.shell:curve_copy", "复制当前曲线", self._command_curve_copy, ""),
+            ("builtin.shell:curve_paste", "粘贴曲线", self._command_curve_paste, ""),
+        )
+        for command_id, title, handler, shortcut in definitions:
+            if command_id in self._commands:
+                continue
+            try:
+                self.register_command(command_id, title, handler, shortcut=shortcut)
+            except Exception:
+                continue
+
+    def _iter_window_widgets(self, root: Any) -> List[QWidget]:
+        if root is None:
+            return []
+        widgets: List[QWidget] = []
+        if isinstance(root, QWidget):
+            widgets.append(root)
+        finder = getattr(root, "findChildren", None)
+        if callable(finder):
+            try:
+                widgets.extend(finder(QWidget))
+            except Exception:
+                pass
+        return widgets
+
+    def _find_toolbar_button(
+        self,
+        slot_id: str,
+        object_names: Sequence[str] = (),
+        texts: Sequence[str] = (),
+    ) -> Optional[QAbstractButton]:
+        window = self._window
+        if window is None:
+            return None
+        try:
+            host = window.slot_host(slot_id)
+        except Exception:
+            host = None
+        if host is None:
+            return None
+        names = {str(name) for name in object_names}
+        wanted_texts = {str(text) for text in texts}
+        fallback: Optional[QAbstractButton] = None
+        for widget in self._iter_window_widgets(host):
+            if not isinstance(widget, QAbstractButton):
+                continue
+            try:
+                name = str(widget.objectName() or "")
+                accessible = str(widget.accessibleName() or "")
+                text = str(widget.text() or "") if hasattr(widget, "text") else ""
+                tooltip = str(widget.toolTip() or "")
+            except RuntimeError:
+                continue
+            matched = (
+                (names and name in names)
+                or (wanted_texts and (text in wanted_texts or accessible in wanted_texts))
+                or (wanted_texts and any(token in tooltip for token in wanted_texts))
+            )
+            if not matched:
+                continue
+            try:
+                if widget.isVisible() and widget.isEnabled():
+                    return widget
+            except RuntimeError:
+                continue
+            if fallback is None:
+                fallback = widget
+        return fallback
+
+    def _command_open_data(self, **_kwargs: Any) -> bool:
+        window = self._window
+        if window is None:
+            window = self._ensure_window_raw()
+        button = self._find_toolbar_button(
+            "top_toolbar.left",
+            object_names=("data_open_button",),
+            texts=("打开数据",),
+        )
+        if button is None:
+            return False
+        try:
+            button.click()
+            return True
+        except RuntimeError:
+            return False
+
+    def _command_open_publication(self, **_kwargs: Any) -> Any:
+        candidates = (
+            "builtin.export:open_publication_dialog",
+            "builtin.export:publication_dialog",
+            "builtin.export:open_publication",
+        )
+        for command_id in candidates:
+            if command_id in self._commands:
+                return self.execute_command(command_id)
+        for command_id in list(self._commands):
+            if command_id in ("builtin.shell:open_publication",):
+                continue
+            if command_id.startswith("builtin.export") and "publication" in command_id:
+                return self.execute_command(command_id)
+        button = self._find_toolbar_button(
+            "top_toolbar.right",
+            object_names=("export_toolbar_button",),
+            texts=("导出",),
+        )
+        if button is None:
+            return False
+        try:
+            button.click()
+            return True
+        except RuntimeError:
+            return False
+
+    def _command_open_plugin_panel(self, plugin_id: str) -> bool:
+        """按贡献所有者定位面板，不猜测或执行插件的业务命令。"""
+        window = self._window
+        if not plugin_id or window is None:
+            return False
+        slot_id = "sidebar.right.cards"
+        host = window.slot_host(slot_id)
+        if host is None:
+            return False
+        with caller_scope("builtin.shell", context=self._ctx):
+            items = self.slot_contributions(slot_id)
+            owned = [item.item_id for item in items
+                     if getattr(self._resolve_contribution_context(EXT_UI_SLOTS, item),
+                                "plugin_id", None) == plugin_id]
+        for item_id in owned:
+            if not host.entry_visible(item_id):
+                continue
+            for panel in host.widgets_for_item(item_id):
+                if not panel.isHidden():
+                    window.focus_control_panel()
+                    window.right_scroll.ensureWidgetVisible(panel)
+                    window.raise_()
+                    window.activateWindow()
+                    return True
+        return False
+
+    def _command_project_versions(self, project_ids: Sequence[str]) -> dict:
+        if current_caller_plugin_id() != "builtin.agent":
+            raise NotAuthorizedError("仅供 Agent 显示作品的安装状态。")
+        wanted = set(project_ids)
+        with caller_scope("builtin.shell", context=self._ctx):
+            return {item.plugin_id: item.version for item in self.plugin_admin().list_installed()
+                    if item.plugin_id in wanted}
+
+    def _command_review_project_install(self, project_id: str) -> dict:
+        """只接受 Agent 自己的工程 ID。包和确认文案由外壳生成，模型无法传入确认结果。"""
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from PyQt5.QtWidgets import QMessageBox
+        from bandscope.contracts.plugin import PLUGIN_ID_PATTERN
+        from bandscope.kernel.packaging import build_package
+
+        caller = current_caller_context()
+        if (current_caller_plugin_id() != "builtin.agent" or caller is None
+                or not PLUGIN_ID_PATTERN.fullmatch(project_id)):
+            raise NotAuthorizedError("只有 Agent 制作工程能请求确认安装。")
+        root = (Path(caller.data_dir) / "projects").resolve()
+        folder = (root / project_id).resolve()
+        if folder.parent != root or folder.name != project_id or not folder.is_dir():
+            return {"ok": False, "message": "找不到指定的制作工程。"}
+        with TemporaryDirectory(prefix="bandscope-install-") as tmp:
+            built = build_package(folder, Path(tmp) / "project.bsplugin")
+            if built.plugin_id != project_id:
+                return {"ok": False, "message": "工程与清单中的插件 ID 不一致。"}
+            with caller_scope("builtin.shell", context=self._ctx):
+                backend = self.plugin_admin()
+                previous = next((item for item in backend.list_installed() if item.plugin_id == project_id), None)
+            title = "更新安装" if previous else "安装插件"
+            replace = f"将替换已安装的 v{previous.version}。\n" if previous else ""
+            reply = QMessageBox.question(
+                self._window, title,
+                f"确定安装「{project_id}」v{built.version}？\n{replace}"
+                "这是本地制作的未验证插件。启用后会在主程序中运行其代码，请确认信任该工程。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return {"ok": False, "error_code": "declined"}
+            with caller_scope("builtin.shell", context=self._ctx):
+                if previous:
+                    receipt = backend.install_package(str(built.path), replace=True)
+                else:
+                    receipt = backend.install_package(str(built.path))
+            return {"ok": receipt.ok, "message": receipt.message, "version": built.version}
+
+    def _command_show_control_panel(self, **_kwargs: Any) -> bool:
+        window = self._window
+        if window is None:
+            window = self._ensure_window_raw()
+        focus = getattr(window, "focus_control_panel", None)
+        if not callable(focus):
+            return False
+        return bool(focus())
+
+    def _command_close_current_view(self, **_kwargs: Any) -> Any:
+        workspace = self._get_service(CORE_WORKSPACE)
+        if workspace is None:
+            return False
+        active_view = getattr(workspace, "active_view", None)
+        if not callable(active_view):
+            return False
+        try:
+            view = active_view()
+        except Exception:
+            return False
+        view_id = str(getattr(view, "view_id", "") or "") if view is not None else ""
+        if not view_id:
+            return False
+        close_view = getattr(workspace, "close_view", None)
+        if not callable(close_view):
+            return False
+        with caller_scope("builtin.shell", context=self._ctx):
+            try:
+                return close_view(view_id)
+            except Exception:
+                return False
+
+    def _command_activate_page(self, page_id: Any = None, **_kwargs: Any) -> Any:
+        workspace = self._get_service(CORE_WORKSPACE)
+        target = str(page_id or "")
+        if workspace is None or not target:
+            return False
+        activate = getattr(workspace, "activate_page", None)
+        if not callable(activate):
+            return False
+        with caller_scope("builtin.shell", context=self._ctx):
+            try:
+                return activate(target)
+            except Exception:
+                return False
+
+    def _command_step_frame(self, delta: Any = 1, **_kwargs: Any) -> bool:
+        try:
+            step = int(delta)
+        except (TypeError, ValueError):
+            step = 1
+        return self.step_frame_slider(step)
+
+    def _command_curve_copy(self, **_kwargs: Any) -> Any:
+        command_id = "builtin.spectral_analysis:copy_curve"
+        if command_id not in self._commands:
+            return False
+        receipt = self.execute_command(command_id)
+        return bool(getattr(receipt, "ok", False)) and receipt.result
+
+    def _command_curve_paste(self, **_kwargs: Any) -> Any:
+        command_id = "builtin.spectral_analysis:paste_curve"
+        if command_id not in self._commands:
+            return False
+        receipt = self.execute_command(command_id)
+        return bool(getattr(receipt, "ok", False)) and receipt.result
+
+    def visible_page_ids(self) -> List[str]:
+        """页面树当前可见行顺序（数字切页与键盘导航共用）。"""
+        window = self._window
+        left = getattr(window, "left_container", None) if window is not None else None
+        if left is not None:
+            for widget in self._iter_window_widgets(left):
+                getter = getattr(widget, "visible_page_ids", None)
+                if not callable(getter):
+                    continue
+                try:
+                    result = getter()
+                except Exception:
+                    continue
+                if result is not None:
+                    return [str(page_id) for page_id in result if page_id]
+        workspace = self._get_service(CORE_WORKSPACE)
+        lister = getattr(workspace, "list_pages", None) if workspace is not None else None
+        if callable(lister):
+            try:
+                return [
+                    str(getattr(page, "page_id", "") or "")
+                    for page in (lister() or ())
+                    if str(getattr(page, "page_id", "") or "")
+                ]
+            except Exception:
+                return []
+        return []
+
+    def timeline_slider(self) -> Any:
+        """定位画布底条帧滑块适配器（1.x ``timeline_bar.slider_time`` 等价物）。"""
+        window = self._window
+        if window is None:
+            return None
+        try:
+            host = window.slot_host("canvas.bottom_bar")
+        except Exception:
+            host = None
+        if host is None:
+            return None
+        for widget in self._iter_window_widgets(host):
+            try:
+                candidate = getattr(widget, "slider_time", None)
+            except Exception:
+                candidate = None
+            if candidate is None:
+                continue
+            if all(
+                callable(getattr(candidate, name, None))
+                for name in ("minimum", "maximum", "value", "setValue")
+            ):
+                return candidate
+        return None
+
+    def step_frame_slider(self, delta: int) -> bool:
+        slider = self.timeline_slider()
+        if slider is None:
+            return False
+        try:
+            is_enabled = getattr(slider, "isEnabled", None)
+            if callable(is_enabled) and not bool(is_enabled()):
+                return False
+            minimum = int(slider.minimum())
+            maximum = int(slider.maximum())
+            value = int(slider.value())
+        except Exception:
+            return False
+        if maximum <= minimum:
+            return False
+        target = max(minimum, min(maximum, value + int(delta)))
+        if target != value:
+            try:
+                slider.setValue(target)
+            except Exception:
+                return False
+        return True
+
+    def map_cursor_to_data(
+        self, view_id: Any, vx: float, vy: float
+    ) -> Optional[Tuple[float, float]]:
+        canvas = self._get_service(CORE_CANVAS)
+        if canvas is None or not view_id:
+            return None
+        mapper = getattr(canvas, "map_2d_viewport_to_data", None)
+        if not callable(mapper):
+            return None
+        try:
+            result = mapper(str(view_id), float(vx), float(vy))
+        except Exception:
+            return None
+        if result is None:
+            return None
+        try:
+            return (float(result[0]), float(result[1]))
+        except Exception:
+            return None
 
     def set_workspace_context(self, context: Optional[WorkspaceContext]) -> None:
         """显式固定/清除当前 WorkspaceContext（测试与宿主上下文注入用）。"""
@@ -853,7 +1815,31 @@ class ShellService:
         from bandscope.builtin.shell.feedback_style import apply_app_feedback_style
         from bandscope.builtin.shell.window import ShellWindow
 
-        # 1.x 由 startup 在建窗前套用应用级反馈样式；2.0 由外壳承担。
+        # 恢复 1.x 启动视觉初始化顺序：主题 → 字体 → SiUI 调色板 → 反馈样式 → ToolTipWindow。
+        try:
+            stored_theme = None
+            try:
+                stored_theme = self._ctx.settings_store().get("theme")
+            except Exception:
+                stored_theme = None
+            desired_theme = stored_theme if stored_theme in VALID_THEMES else self._theme
+            theme.initialize_theme(desired_theme)
+            self._theme = desired_theme
+            theme.apply_app_font()
+            theme.apply_siui_palette()
+        except Exception:
+            pass
+        try:
+            from siui.components.tooltip import ToolTipWindow
+            from siui.core import SiGlobal
+
+            if "TOOL_TIP" not in SiGlobal.siui.windows:
+                tip = ToolTipWindow()
+                tip.bg_label.setColor(theme.BG_2)
+                tip.text_label.setStyleSheet(f"color: {theme.TEXT_1}; padding: 8px;")
+                SiGlobal.siui.windows["TOOL_TIP"] = tip
+        except Exception:
+            pass
         apply_app_feedback_style()
         window = ShellWindow(self)
         self._window = window
@@ -864,7 +1850,16 @@ class ShellService:
             self._toast_manager = ToastManager(window)
         except Exception:
             self._toast_manager = None
+        self._install_numeric_wheel_filter()
+        try:
+            from bandscope.builtin.shell.shortcuts import ShellShortcutController
+
+            window.shortcut_controller = ShellShortcutController(window, self)
+        except Exception:
+            pass
         self._rebuild_shortcuts()
+        self._sync_page_order()
+        self._refresh_status_window()
         return window
 
     def _window_facade_or_none(self) -> Any:
@@ -1073,6 +2068,30 @@ class ShellService:
         except Exception:
             return False
 
+    def _on_main_window_closing(self, window: Any) -> None:
+        """主窗口关闭时清理外壳附属窗并广播 `shell.window_closing`。"""
+        if not self._healthy or self._closing_main_window or self._window is not window:
+            return
+        self._closing_main_window = True
+        try:
+            dialog = self._settings_dialog
+            if dialog is not None:
+                try:
+                    from PyQt5 import sip
+
+                    if not sip.isdeleted(dialog):
+                        dialog.close()
+                except Exception:
+                    pass
+            if self._toast_manager is not None:
+                try:
+                    self._toast_manager.clear()
+                except Exception:
+                    pass
+            self._publish(EVENT_SHELL_WINDOW_CLOSING, {"reason": "main_window_closed"})
+        finally:
+            self._closing_main_window = False
+
     def shutdown(self) -> None:
         """释放外壳全部资源；幂等，可重复调用。"""
         if not self._healthy:
@@ -1090,6 +2109,14 @@ class ShellService:
             except Exception:
                 pass
         self._subscriptions.clear()
+        for disposable in list(self._status_subscriptions.values()):
+            release = getattr(disposable, "release", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception:
+                    pass
+        self._status_subscriptions.clear()
         self._remove_all_shortcuts()
         self._commands.clear()
         if self._settings_dialog is not None:
@@ -1109,6 +2136,9 @@ class ShellService:
         self._window_facade = None
         if window is not None:
             try:
+                dispose_overlays = getattr(window, "dispose_overlays", None)
+                if callable(dispose_overlays):
+                    dispose_overlays()
                 window.close()
                 window.setParent(None)
                 window.deleteLater()

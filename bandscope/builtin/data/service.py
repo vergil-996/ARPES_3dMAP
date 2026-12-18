@@ -16,6 +16,7 @@ an injected provider returning an ``IWorkspaceService`` implementation.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import shutil
@@ -28,6 +29,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from bandscope.builtin.data import page_geometry
 from bandscope.builtin.data.blocks import ArrayBlockSource
 from bandscope.builtin.data.loader import load_mat_core, load_npz_core
 from bandscope.builtin.data.model import (
@@ -66,6 +68,7 @@ from bandscope.contracts.services import (
     SourceRecord,
 )
 from bandscope.core.axis_assignment import AxisAssignment
+from bandscope.core.axis_interval import FourthAxisDragSettings
 from bandscope.core.drawing_ratio import DrawingRatio, resolve_default
 
 _KNOWN_DISPLAY_KEYS = frozenset(
@@ -101,6 +104,48 @@ def _cleanup_temp(path: Path) -> None:
             path.unlink()
     except OSError:
         pass
+
+
+@dataclass
+class PreparedSource:
+    """已读盘并解析完成、尚未登记的数据源（可在工作线程生成，界面线程登记）。"""
+
+    target: Path
+    core: SourceCore
+    temp_paths: List[Path] = field(default_factory=list)
+
+
+def prepare_source_file(path) -> Tuple[Optional[PreparedSource], Optional[SourceReceipt]]:
+    """读取并解析 NPZ / MAT 文件（纯文件与数值推理，不触碰服务状态，可移出界面线程）。"""
+    target = Path(str(path))
+    suffix = target.suffix.lower()
+    temp_paths: List[Path] = []
+    try:
+        if suffix == ".npz":
+            core = load_npz_core(target)
+        elif suffix == ".mat":
+            core, converted = load_mat_core(target)
+            temp_paths = [converted, converted.parent]
+        else:
+            return None, SourceReceipt(
+                False, "input_unavailable", f"不支持的数据文件类型：{target.suffix or '（无后缀）'}"
+            )
+    except DataError as exc:
+        for temp in temp_paths:
+            _cleanup_temp(temp)
+        return None, SourceReceipt(False, exc.code, exc.message)
+    except Exception as exc:
+        for temp in temp_paths:
+            _cleanup_temp(temp)
+        return None, SourceReceipt(False, "input_unavailable", f"加载数据文件失败：{exc}")
+    return PreparedSource(target=target, core=core, temp_paths=temp_paths), None
+
+
+def cleanup_prepared_source(prepared: Optional[PreparedSource]) -> None:
+    if prepared is None:
+        return
+    for temp in prepared.temp_paths:
+        _cleanup_temp(temp)
 
 
 @dataclass
@@ -147,6 +192,7 @@ class DataService:
         workspace_provider: Optional[Callable[[], Any]] = None,
         event_publisher: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
         transforms_provider: Optional[Callable[[], Sequence[Any]]] = None,
+        command_executor: Optional[Callable[..., Any]] = None,
     ) -> None:
         self._compute = compute
         self._logger = logger or logging.getLogger("bandscope.builtin.data")
@@ -154,6 +200,7 @@ class DataService:
         self._workspace_provider = workspace_provider
         self._event_publisher = event_publisher
         self._transforms_provider = transforms_provider
+        self._command_executor = command_executor
         self._lock = threading.RLock()
         self._sources: Dict[str, _SourceEntry] = {}
         self._order: List[str] = []
@@ -165,6 +212,7 @@ class DataService:
         self._active_view_id: Optional[str] = None
         self._active_page_id: Optional[str] = None
         self._drawing_ratios: Dict[str, DrawingRatio] = {}
+        self._fourth_axis_drag: Dict[str, FourthAxisDragSettings] = {}
         self._closed = False
 
     # -- lifecycle --------------------------------------------------------
@@ -204,6 +252,7 @@ class DataService:
             self._active_view_id = None
             self._active_page_id = None
             self._drawing_ratios.clear()
+            self._fourth_axis_drag.clear()
             compute = self._compute
         for generation in generations:
             self._notify_invalidated(generation, compute)
@@ -325,35 +374,136 @@ class DataService:
             self._active_source_id = entry.source_id
             return SourceReceipt(True, "ok", f"已切换到数据源：{entry.display_name}", source_id=entry.source_id)
 
+    # -- source summary (G2-008 数据侧字段) ------------------------------
+
+    def _active_backend_name(self) -> str:
+        compute = self._compute
+        if compute is None:
+            return ""
+        try:
+            return str(compute.active_backend() or "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _shape_and_dims(core: SourceCore) -> Tuple[Tuple[int, ...], Tuple[str, ...]]:
+        if core.has_scan_axis:
+            return tuple(int(size) for size in core.raw_data.shape), ("X", "Y", "E", "T")
+        return tuple(int(size) for size in core.raw_data.shape[:3]), ("X", "Y", "E")
+
+    def _summary_fields(self, entry: _SourceEntry) -> Dict[str, Any]:
+        """摘要卡所需字段：轴分配摘要、待确认标记、告警与当前活动计算后端。"""
+        core = entry.core
+        assignment = getattr(core, "axis_assignment", None)
+        summary = ""
+        needs_confirmation = False
+        warnings: Tuple[str, ...] = ()
+        if assignment is not None:
+            try:
+                summary = str(assignment.summary() or "")
+            except Exception:
+                summary = ""
+            try:
+                needs_confirmation = bool(assignment.needs_confirmation)
+            except Exception:
+                needs_confirmation = False
+            try:
+                warnings = tuple(
+                    str(item) for item in (getattr(assignment, "warnings", ()) or ()) if str(item)
+                )
+            except Exception:
+                warnings = ()
+        return {
+            "backend": self._active_backend_name(),
+            "assignment_summary": summary,
+            "needs_confirmation": needs_confirmation,
+            "warnings": warnings,
+        }
+
+    def source_summary(self, source_id: Optional[str] = None) -> Dict[str, Any]:
+        """返回数据源摘要卡内容（1.x ``set_source_summary`` 的同源字段）。
+
+        字段：``source_id`` / ``display_name`` / ``file_path`` / ``file_name`` /
+        ``shape`` / ``dims`` / ``data_generation`` / ``backend`` /
+        ``assignment_summary`` / ``needs_confirmation`` / ``warnings``。
+        每次调用从当前核心状态即时计算，原地改轴后立即可见新摘要。
+        """
+        with self._lock:
+            entry = self._entry_or_raise(source_id)
+            core = entry.core
+            shape, dims = self._shape_and_dims(core)
+            if entry.file_path:
+                file_name = os.path.basename(entry.file_path)
+            else:
+                file_name = entry.display_name
+            payload: Dict[str, Any] = {
+                "source_id": entry.source_id,
+                "display_name": entry.display_name,
+                "file_path": entry.file_path,
+                "file_name": file_name,
+                "shape": shape,
+                "dims": dims,
+                "data_generation": int(entry.generation),
+            }
+            payload.update(self._summary_fields(entry))
+            return payload
+
+    def _workspace_display_name(self, source_id: str) -> Optional[str]:
+        workspace = self._workspace()
+        if workspace is None:
+            return None
+        try:
+            records = workspace.list_sources() or ()
+        except Exception:
+            return None
+        for record in records:
+            if str(getattr(record, "source_id", "")) == str(source_id):
+                name = str(getattr(record, "display_name", "") or "").strip()
+                return name or None
+        return None
+
+    def prepare_source(self, path) -> Tuple[Optional[PreparedSource], Optional[SourceReceipt]]:
+        """工作线程入口：只做读盘与解析，不修改服务状态；停用后立即返回。"""
+        with self._lock:
+            if self._closed:
+                return None, SourceReceipt(False, "stale_instance", "数据服务已停用。")
+        return prepare_source_file(path)
+
+    def discard_prepared_source(self, prepared: Optional[PreparedSource]) -> None:
+        cleanup_prepared_source(prepared)
+
     def load_source(
         self,
         path,
         *,
         display_name: Optional[str] = None,
         activate: bool = True,
+        auto_open: bool = False,
     ) -> SourceReceipt:
-        target = Path(str(path))
-        with self._lock:
-            if self._closed:
-                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
-        suffix = target.suffix.lower()
-        temp_paths: List[Path] = []
-        try:
-            if suffix == ".npz":
-                core = load_npz_core(target)
-            elif suffix == ".mat":
-                core, converted = load_mat_core(target)
-                temp_paths = [converted, converted.parent]
-            else:
-                return SourceReceipt(False, "input_unavailable", f"不支持的数据文件类型：{target.suffix or '（无后缀）'}")
-        except DataError as exc:
-            for temp in temp_paths:
-                _cleanup_temp(temp)
-            return SourceReceipt(False, exc.code, exc.message)
-        except Exception as exc:
-            for temp in temp_paths:
-                _cleanup_temp(temp)
-            return SourceReceipt(False, "input_unavailable", f"加载数据文件失败：{exc}")
+        prepared, error = self.prepare_source(path)
+        if error is not None:
+            return error
+        return self.commit_prepared_source(
+            prepared,
+            display_name=display_name,
+            activate=activate,
+            auto_open=auto_open,
+        )
+
+    def commit_prepared_source(
+        self,
+        prepared: Optional[PreparedSource],
+        *,
+        display_name: Optional[str] = None,
+        activate: bool = True,
+        auto_open: bool = False,
+    ) -> SourceReceipt:
+        """在界面线程登记已解析数据源，并同步发布 ``data.source_loaded``。"""
+        if not isinstance(prepared, PreparedSource):
+            return SourceReceipt(False, "invalid_params", "尚未准备好待登记的数据源。")
+        target = prepared.target
+        core = prepared.core
+        temp_paths = list(prepared.temp_paths)
         label = str(display_name).strip() if display_name is not None else target.stem
         if not label:
             label = target.stem or target.name
@@ -377,12 +527,8 @@ class DataService:
             if activate:
                 self._active_source_id = source_id
             is_active = self._active_source_id == source_id
-            if core.has_scan_axis:
-                shape = tuple(int(size) for size in core.raw_data.shape)
-                dims = ("X", "Y", "E", "T")
-            else:
-                shape = tuple(int(size) for size in core.raw_data.shape[:3])
-                dims = ("X", "Y", "E")
+            shape, dims = self._shape_and_dims(core)
+            summary_fields = self._summary_fields(entry)
         record = SourceRecord(
             source_id=source_id,
             display_name=label,
@@ -392,18 +538,20 @@ class DataService:
             is_active=bool(is_active),
             data_generation=int(generation),
         )
-        self._publish_event(
-            EVENT_DATA_SOURCE_LOADED,
-            {
-                "source_id": record.source_id,
-                "display_name": record.display_name,
-                "file_path": record.file_path,
-                "shape": tuple(record.shape),
-                "dims": tuple(record.dims),
-                "is_active": bool(record.is_active),
-                "data_generation": int(record.data_generation),
-            },
-        )
+        payload = {
+            "source_id": record.source_id,
+            "display_name": record.display_name,
+            "file_path": record.file_path,
+            "shape": tuple(record.shape),
+            "dims": tuple(record.dims),
+            "is_active": bool(record.is_active),
+            "data_generation": int(record.data_generation),
+            "has_scan_axis": bool(core.has_scan_axis),
+            "auto_open": bool(auto_open),
+            "updated": False,
+        }
+        payload.update(summary_fields)
+        self._publish_event(EVENT_DATA_SOURCE_LOADED, payload)
         return SourceReceipt(
             True,
             "ok",
@@ -433,6 +581,7 @@ class DataService:
                 if self._page_bindings[page_id].source_id == entry.source_id:
                     del self._page_bindings[page_id]
             self._drawing_ratios.pop(entry.source_id, None)
+            self._fourth_axis_drag.pop(entry.source_id, None)
         if generation is not None:
             self._notify_invalidated(generation)
         for path in temp_paths:
@@ -476,6 +625,334 @@ class DataService:
     def coordinate_candidates(self, source_id: Optional[str] = None) -> Dict[str, np.ndarray]:
         entry = self._entry_or_raise(source_id)
         return dict(entry.core.coordinate_candidates)
+
+    def coordinate_candidate_units(
+        self, source_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Optional[str]]]:
+        entry = self._entry_or_raise(source_id)
+        return {
+            str(role): dict(values)
+            for role, values in entry.core.coordinate_candidate_units.items()
+        }
+
+    def original_coordinate_candidates(self, source_id: Optional[str] = None) -> Dict[str, np.ndarray]:
+        entry = self._entry_or_raise(source_id)
+        return dict(entry.core.original_coordinate_candidates)
+
+    def original_coordinate_candidate_units(
+        self, source_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Optional[str]]]:
+        entry = self._entry_or_raise(source_id)
+        return {
+            str(role): dict(values)
+            for role, values in entry.core.original_coordinate_candidate_units.items()
+        }
+
+    # -- in-place calibration / page geometry transaction -----------------
+
+    @staticmethod
+    def _core_coords_map(core: SourceCore) -> Dict[str, np.ndarray]:
+        return {
+            "X": np.asarray(core.coords["X"], dtype=np.float64).reshape(-1),
+            "Y": np.asarray(core.coords["Y"], dtype=np.float64).reshape(-1),
+            "E": np.asarray(core.coords["E"], dtype=np.float64).reshape(-1),
+            "delay": np.asarray(core.coords.get("delay", np.array([0.0])), dtype=np.float64).reshape(-1),
+        }
+
+    @staticmethod
+    def _page_params(page: Any) -> Dict[str, Any]:
+        provenance = getattr(page, "provenance", None)
+        if isinstance(provenance, Mapping):
+            params = provenance.get("params")
+            if isinstance(params, Mapping):
+                return dict(params)
+        return {}
+
+    def _plan_page_geometry_updates(
+        self,
+        source_id: str,
+        old_core: SourceCore,
+        new_core: SourceCore,
+        *,
+        allow_clear: bool,
+    ) -> Tuple[List[Tuple[str, Dict[str, Any], Dict[str, Any]]], int, int, List[str]]:
+        """计算该源所有页面的参数换算（纯计算，不修改工作区）。"""
+        workspace = self._workspace()
+        if workspace is None:
+            return [], 0, 0, []
+        try:
+            pages = list(workspace.list_pages(source_id) or ())
+        except Exception:
+            return [], 0, 0, []
+        old_coords = self._core_coords_map(old_core)
+        new_coords = self._core_coords_map(new_core)
+        mapping_changed = page_geometry.axis_mapping_changed(old_core, new_core)
+        scan_changed = bool(
+            mapping_changed
+            and (
+                old_core.has_scan_axis != new_core.has_scan_axis
+                or int(old_core.raw_data.shape[3]) != int(new_core.raw_data.shape[3])
+            )
+        )
+        planned: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+        page_ids: List[str] = []
+        remapped_pages = 0
+        cleared_pages = 0
+        for page in pages:
+            page_id = str(getattr(page, "page_id", "") or "")
+            if not page_id:
+                continue
+            page_ids.append(page_id)
+            params = self._page_params(page)
+            if not params:
+                continue
+            page_kind = str(getattr(page, "page_kind", "") or "")
+            cleared = False
+            if mapping_changed:
+                updates = page_geometry.clear_geometry_params(params, clear_scan=scan_changed)
+                cleared = bool(updates)
+            else:
+                try:
+                    updates = page_geometry.remap_geometry_params(
+                        params, page_kind, old_coords, new_coords
+                    )
+                except Exception:
+                    if not allow_clear:
+                        raise
+                    updates = page_geometry.clear_geometry_params(params)
+                    cleared = bool(updates)
+            if not updates:
+                continue
+            old_values = {key: copy.deepcopy(params.get(key)) for key in updates}
+            planned.append((page_id, old_values, updates))
+            if cleared:
+                cleared_pages += 1
+            else:
+                remapped_pages += 1
+        return planned, remapped_pages, cleared_pages, page_ids
+
+    def _commit_page_geometry_updates(
+        self,
+        workspace: Any,
+        planned: Sequence[Tuple[str, Dict[str, Any], Dict[str, Any]]],
+        applied: List[Tuple[str, Dict[str, Any]]],
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        for page_id, old_values, updates in planned:
+            receipt = workspace.update_page_params(str(page_id), updates, recompute=False)
+            if not bool(getattr(receipt, "ok", False)):
+                raise RuntimeError(
+                    str(getattr(receipt, "message", "") or f"更新页面参数失败：{page_id}")
+                )
+            applied.append((str(page_id), old_values))
+        return applied
+
+    def _rollback_page_geometry_updates(
+        self,
+        workspace: Any,
+        applied: Sequence[Tuple[str, Dict[str, Any]]],
+    ) -> None:
+        for page_id, old_values in reversed(list(applied)):
+            try:
+                workspace.update_page_params(str(page_id), old_values, recompute=False)
+            except Exception as exc:  # noqa: BLE001 - 回滚失败记录日志，不掩盖原始错误
+                try:
+                    self._logger.warning("回滚页面参数失败 %s: %s", page_id, exc)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _source_page_ids(workspace: Any, source_id: str) -> List[str]:
+        if workspace is None:
+            return []
+        try:
+            pages = list(workspace.list_pages(source_id) or ())
+        except Exception:
+            return []
+        return [
+            str(getattr(page, "page_id", "") or "")
+            for page in pages
+            if str(getattr(page, "page_id", "") or "")
+        ]
+
+    @staticmethod
+    def _coords_payload(coords: Mapping[str, np.ndarray]) -> Dict[str, List[float]]:
+        return {
+            str(role): np.asarray(values, dtype=np.float64).reshape(-1).tolist()
+            for role, values in coords.items()
+        }
+
+    def _selection_command(self, command_id: str, **kwargs: Any) -> Any:
+        executor = self._command_executor
+        if executor is None:
+            return None
+        receipt = executor(str(command_id), **kwargs)
+        if receipt is None:
+            return None
+        if not bool(getattr(receipt, "ok", False)):
+            code = str(getattr(receipt, "code", "") or "")
+            if code in ("unknown_command", "command_unavailable"):
+                return None
+            raise RuntimeError(
+                str(getattr(receipt, "message", "") or f"命令执行失败：{command_id}")
+            )
+        return getattr(receipt, "result", None)
+
+    def _remap_live_selections(
+        self,
+        page_ids: Sequence[str],
+        old_core: SourceCore,
+        new_core: SourceCore,
+        *,
+        clear: bool,
+        on_error_clear: bool,
+    ) -> Any:
+        ids = [str(page_id) for page_id in page_ids if page_id]
+        if not ids or self._command_executor is None:
+            return None
+        result = self._selection_command(
+            "builtin.crop_selection:remap_selections",
+            page_ids=ids,
+            old_coords=self._coords_payload(self._core_coords_map(old_core)),
+            new_coords=self._coords_payload(self._core_coords_map(new_core)),
+            clear=bool(clear),
+            on_error_clear=bool(on_error_clear),
+        )
+        if isinstance(result, Mapping) and not bool(result.get("ok", False)):
+            raise RuntimeError(str(result.get("message") or "更新框选几何失败"))
+        if isinstance(result, Mapping):
+            return result.get("snapshot")
+        return None
+
+    def _restore_live_selections(self, snapshot: Any) -> None:
+        if snapshot is None or self._command_executor is None:
+            return
+        try:
+            result = self._selection_command(
+                "builtin.crop_selection:restore_selections",
+                snapshot=snapshot,
+            )
+            if isinstance(result, Mapping) and not bool(result.get("ok", True)):
+                raise RuntimeError(str(result.get("message") or "恢复框选几何失败"))
+        except Exception as exc:  # noqa: BLE001 - 回滚失败记录日志，不掩盖原始错误
+            try:
+                self._logger.warning("回滚框选几何失败：%s", exc)
+            except Exception:
+                pass
+
+    def apply_calibration(
+        self,
+        source_id: Optional[str] = None,
+        *,
+        kind: str = "momentum",
+        x: Any = None,
+        y: Any = None,
+        e: Any = None,
+        units: Optional[Mapping[str, Optional[str]]] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> SourceReceipt:
+        """原位定标事务：保留源 id/原始强度/页面树，重映射受影响页面的几何参数。
+
+        失败（坐标非法、页面参数换算或写入失败）整体回滚到定标前状态。
+        """
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            try:
+                entry = self._entry_or_raise(source_id)
+            except ContractError as exc:
+                return SourceReceipt(False, exc.code.value, str(exc))
+            sid = entry.source_id
+            old_core = entry.core
+            old_generation = int(entry.generation)
+        try:
+            new_core = old_core.copy_with_calibrated_coordinates(x=x, y=y, e=e, units=units)
+        except Exception as exc:
+            return SourceReceipt(False, "invalid_params", f"无法应用定标：{exc}", source_id=sid)
+        workspace = self._workspace()
+        try:
+            planned, remapped_pages, cleared_pages, page_ids = self._plan_page_geometry_updates(
+                sid, old_core, new_core, allow_clear=False
+            )
+        except Exception as exc:
+            return SourceReceipt(
+                False, "invalid_params", f"无法换算页面范围：{exc}", source_id=sid
+            )
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            current = self._sources.get(sid)
+            if current is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{sid}")
+            if current.core is not old_core or int(current.generation) != old_generation:
+                return SourceReceipt(
+                    False, "invalid_params", "数据源已变化，请重新打开定标。", source_id=sid
+                )
+            new_generation = self._next_generation_locked()
+            current.core = new_core
+            current.generation = new_generation
+        applied: List[Tuple[str, Dict[str, Any]]] = []
+        selection_snapshot: Any = None
+        try:
+            if workspace is not None and planned:
+                self._commit_page_geometry_updates(workspace, planned, applied)
+            if workspace is not None and page_ids:
+                selection_snapshot = self._remap_live_selections(
+                    page_ids,
+                    old_core,
+                    new_core,
+                    clear=page_geometry.axis_mapping_changed(old_core, new_core),
+                    on_error_clear=False,
+                )
+        except Exception as exc:
+            if workspace is not None:
+                self._rollback_page_geometry_updates(workspace, applied)
+            self._restore_live_selections(selection_snapshot)
+            with self._lock:
+                current = self._sources.get(sid)
+                if current is not None and current.core is new_core:
+                    current.core = old_core
+                    current.generation = old_generation
+                self._valid_generations.discard(new_generation)
+            return SourceReceipt(
+                False, "invalid_params", f"无法更新页面参数：{exc}", source_id=sid
+            )
+        with self._lock:
+            self._valid_generations.discard(old_generation)
+            if current is not None and current.core is new_core:
+                updated_payload = {
+                    "source_id": current.source_id,
+                    "display_name": current.display_name,
+                    "file_path": current.file_path,
+                    "shape": self._shape_and_dims(new_core)[0],
+                    "dims": self._shape_and_dims(new_core)[1],
+                    "is_active": self._active_source_id == current.source_id,
+                    "data_generation": int(new_generation),
+                    "has_scan_axis": bool(new_core.has_scan_axis),
+                    "auto_open": False,
+                    "updated": True,
+                }
+                updated_payload.update(self._summary_fields(current))
+            else:
+                updated_payload = None
+        self._notify_invalidated(old_generation)
+        if updated_payload is not None:
+            workspace_name = self._workspace_display_name(sid)
+            if workspace_name:
+                updated_payload["display_name"] = workspace_name
+            self._publish_event(EVENT_DATA_SOURCE_LOADED, updated_payload)
+        label = {
+            "momentum": "动量",
+            "momentum_zero": "动量零点",
+            "energy": "能量",
+            "energy_zero": "能量零点",
+        }.get(str(kind), "坐标")
+        message = f"已原位应用{label}定标"
+        if remapped_pages:
+            message += f"；已换算 {remapped_pages} 个页面的坐标范围"
+        if cleared_pages:
+            message += f"；已清理 {cleared_pages} 个无法换算的页面参数"
+        message += "。"
+        return SourceReceipt(True, "ok", message, source_id=sid)
 
     @staticmethod
     def _coerce_assignment(core: SourceCore, value: Any) -> AxisAssignment:
@@ -523,13 +1000,13 @@ class DataService:
         except Exception as exc:
             # Transaction boundary: the existing source stays untouched on any failure.
             return SourceReceipt(False, "invalid_params", f"轴分配无效：{exc}")
-        with self._lock:
-            if self._closed:
-                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
-            current = self._sources.get(str(source_id))
-            if current is None:
-                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
-            if as_new_source:
+        if as_new_source:
+            with self._lock:
+                if self._closed:
+                    return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+                current = self._sources.get(str(source_id))
+                if current is None:
+                    return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
                 new_id = self._next_source_id()
                 generation = self._next_generation_locked()
                 label = current.display_name + "（重分配）"
@@ -542,14 +1019,98 @@ class DataService:
                 )
                 self._sources[new_id] = created
                 self._order.append(new_id)
-                return SourceReceipt(True, "ok", f"已按新轴分配建立数据源：{label}", source_id=new_id)
+                shape, dims = self._shape_and_dims(new_core)
+                payload = {
+                    "source_id": new_id,
+                    "display_name": label,
+                    "file_path": None,
+                    "shape": shape,
+                    "dims": dims,
+                    "is_active": True,
+                    "data_generation": int(generation),
+                    "has_scan_axis": bool(new_core.has_scan_axis),
+                    "auto_open": True,
+                    "updated": False,
+                }
+                payload.update(self._summary_fields(created))
+            # 作为新数据源打开：发布 loaded 事件 → 工作区登记/激活并自动建立主页。
+            self._publish_event(EVENT_DATA_SOURCE_LOADED, payload)
+            return SourceReceipt(
+                True, "ok", f"已按新轴分配建立数据源：{label}", source_id=new_id
+            )
+        workspace = self._workspace()
+        try:
+            planned, remapped_pages, cleared_pages, page_ids = self._plan_page_geometry_updates(
+                str(source_id), old_core, new_core, allow_clear=True
+            )
+        except Exception:
+            planned, remapped_pages, cleared_pages = [], 0, 0
+            page_ids = self._source_page_ids(workspace, str(source_id))
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            current = self._sources.get(str(source_id))
+            if current is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
             old_generation = current.generation
             new_generation = self._next_generation_locked()
-            self._valid_generations.discard(old_generation)
             current.core = new_core
             current.generation = new_generation
+        applied: List[Tuple[str, Dict[str, Any]]] = []
+        selection_snapshot: Any = None
+        try:
+            if workspace is not None and planned:
+                self._commit_page_geometry_updates(workspace, planned, applied)
+            if workspace is not None and page_ids:
+                selection_snapshot = self._remap_live_selections(
+                    page_ids,
+                    old_core,
+                    new_core,
+                    clear=page_geometry.axis_mapping_changed(old_core, new_core),
+                    on_error_clear=True,
+                )
+        except Exception as exc:
+            if workspace is not None:
+                self._rollback_page_geometry_updates(workspace, applied)
+            self._restore_live_selections(selection_snapshot)
+            with self._lock:
+                current = self._sources.get(str(source_id))
+                if current is not None and current.core is new_core:
+                    current.core = old_core
+                    current.generation = old_generation
+                self._valid_generations.discard(new_generation)
+            return SourceReceipt(False, "invalid_params", f"无法更新页面参数：{exc}", source_id=source_id)
+        with self._lock:
+            self._valid_generations.discard(old_generation)
+            updated_payload = {
+                "source_id": current.source_id,
+                "display_name": current.display_name,
+                "file_path": current.file_path,
+                "shape": self._shape_and_dims(new_core)[0],
+                "dims": self._shape_and_dims(new_core)[1],
+                "is_active": self._active_source_id == current.source_id,
+                "data_generation": int(new_generation),
+                "has_scan_axis": bool(new_core.has_scan_axis),
+                "auto_open": False,
+                "updated": True,
+            }
+            updated_payload.update(self._summary_fields(current))
         self._notify_invalidated(old_generation)
-        return SourceReceipt(True, "ok", "轴分配已更新。", source_id=current.source_id)
+        workspace_name = self._workspace_display_name(current.source_id)
+        if workspace_name:
+            updated_payload["display_name"] = workspace_name
+        # 原地改轴后重发 data.source_loaded（updated=True），供工作区刷新源记录与摘要卡。
+        self._publish_event(EVENT_DATA_SOURCE_LOADED, updated_payload)
+        if cleared_pages:
+            message = (
+                f"轴分配已更新；已换算 {remapped_pages} 个页面参数，"
+                f"无法换算的 {cleared_pages} 个页面参数已清除，请重新设置区间与选区。"
+            )
+        elif remapped_pages:
+            message = f"轴分配已更新；已换算 {remapped_pages} 个页面的坐标范围。"
+        else:
+            message = "轴分配已更新。"
+        return SourceReceipt(True, "ok", message, source_id=current.source_id)
 
     def reset_axes(self, source_id: str, *, as_new_source: bool = False) -> SourceReceipt:
         entry = self._entry_or_raise(source_id)
@@ -559,6 +1120,74 @@ class DataService:
             as_new_source=as_new_source,
             restore_original_coordinates=True,
         )
+
+    # -- fourth axis drag settings (G2-011：归属到数据源) ------------------
+
+    def fourth_axis_drag(self, source_id: Optional[str] = None) -> FourthAxisDragSettings:
+        entry = self._entry_or_raise(source_id)
+        with self._lock:
+            return self._fourth_axis_drag.get(entry.source_id, FourthAxisDragSettings())
+
+    def set_fourth_axis_drag(self, source_id: str, settings: Any) -> SourceReceipt:
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            entry = self._sources.get(str(source_id))
+            if entry is None:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+        try:
+            if isinstance(settings, FourthAxisDragSettings):
+                value = settings
+            elif isinstance(settings, Mapping):
+                value = FourthAxisDragSettings(
+                    str(settings.get("docking") or "auto"),
+                    str(settings.get("continuous_pan") or "physical"),
+                )
+            elif isinstance(settings, (list, tuple)) and len(settings) == 2:
+                value = FourthAxisDragSettings(str(settings[0]), str(settings[1]))
+            else:
+                raise ValueError("扫描轴滑块设置必须是 FourthAxisDragSettings 或映射。")
+        except (TypeError, ValueError) as exc:
+            return SourceReceipt(False, "invalid_params", f"扫描轴滑块设置无效：{exc}", source_id=source_id)
+        with self._lock:
+            if self._closed:
+                return SourceReceipt(False, "stale_instance", "数据服务已停用。")
+            if entry.source_id not in self._sources:
+                return SourceReceipt(False, "source_not_found", f"数据源不存在：{source_id}")
+            self._fourth_axis_drag[entry.source_id] = value
+        return SourceReceipt(
+            True, "ok", "扫描轴滑块停靠设置已更新。", source_id=entry.source_id
+        )
+
+    def restore_fourth_axis_drag(self, mapping: Any) -> None:
+        """从持久化设置恢复按源保存的扫描轴滑块设置（插件重载后回显）。"""
+        if not isinstance(mapping, Mapping):
+            return
+        restored: Dict[str, FourthAxisDragSettings] = {}
+        for source_id, raw in mapping.items():
+            sid = str(source_id or "").strip()
+            if not sid:
+                continue
+            try:
+                if isinstance(raw, Mapping):
+                    restored[sid] = FourthAxisDragSettings(
+                        str(raw.get("docking") or "auto"),
+                        str(raw.get("continuous_pan") or "physical"),
+                    )
+            except (TypeError, ValueError):
+                continue
+        with self._lock:
+            self._fourth_axis_drag.update(restored)
+
+    def fourth_axis_drag_snapshot(self) -> Dict[str, Dict[str, str]]:
+        with self._lock:
+            return {
+                str(source_id): {
+                    "docking": settings.docking,
+                    "continuous_pan": settings.continuous_pan,
+                }
+                for source_id, settings in self._fourth_axis_drag.items()
+            }
 
     # -- drawing ratio ----------------------------------------------------
 
@@ -1383,7 +2012,13 @@ class DataService:
 
     # -- derived volumes --------------------------------------------------
 
-    def register_derived_volume(self, result: NumericVolumeResult, *, activate: bool = False) -> SourceReceipt:
+    def register_derived_volume(
+        self,
+        result: NumericVolumeResult,
+        *,
+        activate: bool = False,
+        auto_open: bool = False,
+    ) -> SourceReceipt:
         with self._lock:
             if self._closed:
                 return SourceReceipt(False, "stale_instance", "数据服务已停用。")
@@ -1421,12 +2056,8 @@ class DataService:
             if activate:
                 self._active_source_id = source_id
             is_active = self._active_source_id == source_id
-            if core.has_scan_axis:
-                shape = tuple(int(size) for size in core.raw_data.shape)
-                dims = ("X", "Y", "E", "T")
-            else:
-                shape = tuple(int(size) for size in core.raw_data.shape[:3])
-                dims = ("X", "Y", "E")
+            shape, dims = self._shape_and_dims(core)
+            summary_fields = self._summary_fields(entry)
             record = SourceRecord(
                 source_id=source_id,
                 display_name=label,
@@ -1436,18 +2067,20 @@ class DataService:
                 is_active=bool(is_active),
                 data_generation=int(generation),
             )
-        self._publish_event(
-            EVENT_DATA_SOURCE_LOADED,
-            {
-                "source_id": record.source_id,
-                "display_name": record.display_name,
-                "file_path": record.file_path,
-                "shape": tuple(record.shape),
-                "dims": tuple(record.dims),
-                "is_active": bool(record.is_active),
-                "data_generation": int(record.data_generation),
-            },
-        )
+        payload = {
+            "source_id": record.source_id,
+            "display_name": record.display_name,
+            "file_path": record.file_path,
+            "shape": tuple(record.shape),
+            "dims": tuple(record.dims),
+            "is_active": bool(record.is_active),
+            "data_generation": int(record.data_generation),
+            "has_scan_axis": bool(core.has_scan_axis),
+            "auto_open": bool(auto_open),
+            "updated": False,
+        }
+        payload.update(summary_fields)
+        self._publish_event(EVENT_DATA_SOURCE_LOADED, payload)
         return SourceReceipt(
             True,
             "ok",

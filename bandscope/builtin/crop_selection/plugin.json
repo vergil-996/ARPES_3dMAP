@@ -34,7 +34,8 @@
   "contributes": {
     "ui_slots": [
       "canvas.floating_toolbar",
-      "canvas.context_menu"
+      "canvas.selection_toolbar",
+      "anchor:sel.new_region"
     ],
     "page_types": [],
     "canvas_tools": [

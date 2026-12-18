@@ -19,8 +19,9 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSignalBlocker, QSize, Qt
 from PyQt5.QtWidgets import (
+    QAbstractButton,
     QAction,
     QBoxLayout,
     QFrame,
@@ -35,6 +36,7 @@ from PyQt5.QtWidgets import (
     QWidgetAction,
 )
 
+import bandscope.ui.theme as theme
 from bandscope.contracts.services import EXT_UI_SLOTS
 from bandscope.contracts.ui import (
     ANCHOR_IDS,
@@ -94,6 +96,38 @@ def _make_host_bridge(service: Any) -> Any:
             if callable(populate):
                 populate(window)
 
+        def status_snapshot(self) -> Dict[str, Any]:
+            getter = getattr(service, "status_snapshot", None)
+            if not callable(getter):
+                return {}
+            try:
+                return dict(getter() or {})
+            except Exception:
+                return {}
+
+        def settings_get(self, key: str, default: Any = None) -> Any:
+            getter = getattr(service, "_settings_get", None)
+            if not callable(getter):
+                return default
+            try:
+                return getter(key, default)
+            except Exception:
+                return default
+
+        def settings_set(self, key: str, value: Any) -> bool:
+            getter = getattr(service, "_settings_set", None)
+            if not callable(getter):
+                return False
+            try:
+                return bool(getter(key, value))
+            except Exception:
+                return False
+
+        def notify_window_closing(self, window: Any) -> None:
+            handler = getattr(service, "_on_main_window_closing", None)
+            if callable(handler):
+                handler(window)
+
     return _HostBridge()
 
 
@@ -124,14 +158,59 @@ SLOT_KINDS: Mapping[str, str] = {
     "top_toolbar.left": "horizontal",
     "top_toolbar.right": "horizontal",
     "sidebar.right.cards": "vertical",
-    "canvas.floating_toolbar": "horizontal",
-    "canvas.bottom_bar": "horizontal",
+    "canvas.floating_toolbar": "vertical",
+    "canvas.selection_toolbar": "vertical",
+    "canvas.bottom_bar": "vertical",
     "canvas.context_menu": "menu",
     "page_tree.context_menu": "menu",
     "statusbar.left": "horizontal",
     "statusbar.right": "horizontal",
     "settings.categories": "vertical",
 }
+
+#: 视图内悬浮工具栏的 1.x 视觉分组排布顺序（不改变冻结契约 ANCHOR_IDS）。
+#: 对齐 v1.28.0 canvas_overlay.py 构造顺序：预设(3D/XY/XZ/YZ) → 重置 → 视图控件组
+#: （显示坐标/图像翻转/Z 轴旋转）→ 路径 → 框选 → 裁剪 → 导出 → 专注画布。
+_FLOATING_TOOLBAR_VISUAL_ORDER: Tuple[str, ...] = (
+    "anchor:tool.preset_3d",
+    "anchor:tool.slice_xy",
+    "anchor:tool.slice_xz",
+    "anchor:tool.slice_yz",
+    "anchor:tool.reset",
+    "anchor:tool.axes",
+    "anchor:tool.flip",
+    "anchor:tool.rotation",
+    "anchor:tool.path_slice",
+    "anchor:tool.selection",
+    "anchor:tool.crop",
+    "anchor:tool.edc",
+    "anchor:tool.slice_dos",
+    "anchor:tool.export",
+    "anchor:tool.focus",
+)
+
+#: 悬浮工具栏视觉分组：相邻非空分组之间插入 18×1 分隔线（1.x 分组）。
+_FLOATING_TOOLBAR_GROUPS: Mapping[str, str] = {
+    "anchor:tool.preset_3d": "top",
+    "anchor:tool.slice_xy": "top",
+    "anchor:tool.slice_xz": "top",
+    "anchor:tool.slice_yz": "top",
+    "anchor:tool.reset": "top",
+    "anchor:tool.axes": "view",
+    "anchor:tool.flip": "view",
+    "anchor:tool.rotation": "view",
+    "anchor:tool.path_slice": "actions",
+    "anchor:tool.selection": "actions",
+    "anchor:tool.crop": "actions",
+    "anchor:tool.edc": "actions",
+    "anchor:tool.slice_dos": "actions",
+    "anchor:tool.export": "actions",
+    "anchor:tool.focus": "focus",
+}
+
+_FLOATING_TOOLBAR_PRESET_LABELS: Tuple[str, ...] = ("3D", "XY", "XZ", "YZ")
+_FLOATING_TOOLBAR_TOOL_SIZE: Tuple[int, int] = (28, 26)
+_FLOATING_TOOLBAR_PRESET_SIZE: Tuple[int, int] = (34, 26)
 
 MENU_SLOT_IDS: Tuple[str, ...] = tuple(
     slot_id for slot_id, kind in SLOT_KINDS.items() if kind == "menu"
@@ -232,6 +311,100 @@ def iter_planned(plan: SlotPlan) -> Iterable[Tuple[Optional[str], str, SlotContr
 # --------------------------------------------------------------------------- 控件构造
 
 
+def _same_window_buttons(widget: QWidget) -> List[QAbstractButton]:
+    """贡献控件自身窗口内的按钮（排除弹出面板等独立顶层窗口里的按钮）。"""
+    buttons: List[QAbstractButton] = []
+    if isinstance(widget, QAbstractButton):
+        buttons.append(widget)
+    try:
+        host_window = widget.window()
+        for child in widget.findChildren(QAbstractButton):
+            try:
+                if child.window() is not host_window:
+                    continue
+            except Exception:
+                continue
+            if child not in buttons:
+                buttons.append(child)
+    except RuntimeError:
+        pass
+    return buttons
+
+
+def _configure_floating_toolbar_button(button: QAbstractButton) -> None:
+    """把悬浮工具栏按钮归一到 1.x 几何：普通工具与切片 28×26、3D 预设 34×26 nav_tab。"""
+    if button is None:
+        return
+    label = str(button.text() or "").strip()
+    try:
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFocusPolicy(Qt.StrongFocus)
+    except Exception:
+        pass
+    if label in _FLOATING_TOOLBAR_PRESET_LABELS:
+        button.setProperty("bandscopeToolbarRole", "preset")
+        button.setProperty("compactIconButton", True)
+        size = _FLOATING_TOOLBAR_PRESET_SIZE if label == "3D" else _FLOATING_TOOLBAR_TOOL_SIZE
+        button.setFixedSize(*size)
+        try:
+            if not str(button.styleSheet() or "").strip():
+                button.setStyleSheet(theme.nav_tab_qss())
+            if hasattr(button, "setIconSize"):
+                button.setIconSize(QSize(16, 16))
+        except Exception:
+            pass
+        if label == "3D" and isinstance(button, QToolButton):
+            try:
+                if not button.isCheckable():
+                    button.setCheckable(True)
+                if not button.isChecked():
+                    button.setChecked(True)
+            except Exception:
+                pass
+        return
+    button.setProperty("bandscopeToolbarRole", "tool")
+    button.setProperty("compactIconButton", True)
+    button.setFixedSize(*_FLOATING_TOOLBAR_TOOL_SIZE)
+    if hasattr(button, "setIconSize"):
+        try:
+            button.setIconSize(QSize(16, 16))
+        except Exception:
+            pass
+    if isinstance(button, QToolButton):
+        try:
+            button.setAutoRaise(True)
+            icon = button.icon()
+            if button.text() and icon is not None and not icon.isNull():
+                button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+                if not button.accessibleName():
+                    button.setAccessibleName(label)
+                if not button.toolTip():
+                    button.setToolTip(label)
+            elif not button.text() and icon is not None and not icon.isNull():
+                button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        except Exception:
+            pass
+
+
+def _normalize_floating_toolbar_widget(widget: QWidget, contribution: SlotContribution) -> QWidget:
+    """对悬浮工具栏贡献控件应用 1.x 按钮几何与容器尺寸。"""
+    if contribution.slot_id != "canvas.floating_toolbar" or not isinstance(widget, QWidget):
+        return widget
+    try:
+        buttons = _same_window_buttons(widget)
+        for button in buttons:
+            _configure_floating_toolbar_button(button)
+        if not isinstance(widget, QAbstractButton) and len(buttons) == 1:
+            # 单按钮包装容器（如旋转工具）与按钮同尺寸，避免外层 34×30 撑开。
+            target = buttons[0]
+            widget.setFixedSize(target.width(), target.height())
+        elif isinstance(widget, QAbstractButton):
+            _configure_floating_toolbar_button(widget)
+    except RuntimeError:
+        pass
+    return widget
+
+
 def _widget_from_action(result: Any, contribution: SlotContribution) -> Optional[QWidget]:
     """把 `action_factory` 的返回物转成可放进槽位的控件。"""
     if isinstance(result, QWidget):
@@ -240,10 +413,13 @@ def _widget_from_action(result: Any, contribution: SlotContribution) -> Optional
         button = QToolButton()
         button.setAutoRaise(True)
         button.setDefaultAction(result)
+        button.setCursor(Qt.PointingHandCursor)
         if result.icon().isNull():
             button.setToolButtonStyle(Qt.ToolButtonTextOnly)
         else:
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        if contribution.slot_id == "canvas.floating_toolbar":
+            _configure_floating_toolbar_button(button)
         return button
     if isinstance(result, QMenu):
         button = QToolButton()
@@ -289,9 +465,12 @@ def create_contribution_widget(
                     )
                 if parent is not None and widget.parentWidget() is None:
                     widget.setParent(parent)
-                return widget
+                return _normalize_floating_toolbar_widget(widget, contribution)
             result = contribution.action_factory(ctx)
-            return _widget_from_action(result, contribution)
+            widget = _widget_from_action(result, contribution)
+            if widget is not None:
+                widget = _normalize_floating_toolbar_widget(widget, contribution)
+            return widget
     except Exception as exc:  # noqa: BLE001 - 单个插件控件失败不能拖垮整个外壳
         if logger is not None:
             logger.warning("槽位贡献 %s 创建失败：%s", contribution.item_id, exc)
@@ -373,13 +552,23 @@ def populate_menu(
                 )
             continue
         action, submenu = _action_for_menu(menu, item, ctx, logger=logger)
+        predicate_enabled = True
+        if item.enabled_when is not None:
+            try:
+                predicate_enabled = bool(item.enabled_when.matches(context))
+            except Exception:
+                predicate_enabled = False
         if submenu is not None:
             if submenu.parentWidget() is None:
                 submenu.setParent(menu)
             menu.addMenu(submenu)
+            if not predicate_enabled:
+                submenu.setEnabled(False)
             actions.append(submenu.menuAction())
         elif action is not None:
             menu.addAction(action)
+            if not predicate_enabled:
+                action.setEnabled(False)
             actions.append(action)
     return actions
 
@@ -452,6 +641,8 @@ class _Entry:
     widget: Optional[QWidget]
     cell: Optional[AnchorCell] = None
     visible: bool = True
+    enabled: bool = True
+    predicate_enabled: bool = True
 
     @property
     def zone(self) -> Optional[str]:
@@ -478,13 +669,41 @@ class SlotHost(QWidget):
             QVBoxLayout(self) if kind == "vertical" else QHBoxLayout(self)
         )
         self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(6)
+        self._layout.setSpacing(3 if slot_id == "canvas.floating_toolbar" else 6)
         self._leading_stretch = slot_id in ("top_toolbar.right", "statusbar.right")
-        self._trailing_stretch = not self._leading_stretch
-        if slot_id in ("top_toolbar.left", "statusbar.left"):
+        self._trailing_stretch = (
+            not self._leading_stretch
+            and slot_id not in ("canvas.bottom_bar", "canvas.floating_toolbar")
+        )
+        if slot_id in ("top_toolbar.left", "statusbar.left", "canvas.bottom_bar"):
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self._cells: Dict[str, AnchorCell] = {}
         self._entries: Dict[int, _Entry] = {}
+        self._toolbar_separators: List[QFrame] = []
+        self._bottom_slider_row: Optional[QWidget] = None
+        self._bottom_slider_layout: Optional[QHBoxLayout] = None
+        if slot_id == "canvas.bottom_bar":
+            # 1.x 底栏纵向叠放：路径分段栏（anchor:bottom.path_strip）独占上方全宽，
+            # 区间/时间滑条横向排在其下方（path_slice_integration.py:65）。
+            row = QWidget(self)
+            row.setObjectName("slotHost::canvas.bottom_bar::sliders")
+            row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            self._bottom_slider_row = row
+            self._bottom_slider_layout = row_layout
+        if slot_id == "canvas.floating_toolbar":
+            for _ in range(4):
+                separator = QFrame(self)
+                separator.setObjectName("floating_toolbar_separator")
+                separator.setProperty("bandscopeToolbarSeparator", True)
+                separator.setFixedSize(18, 1)
+                separator.setStyleSheet(
+                    f"background-color: {theme.BORDER_HEX}; border: none;"
+                )
+                separator.hide()
+                self._toolbar_separators.append(separator)
         for anchor_id in ANCHOR_IDS.get(slot_id, ()):
             self._cell_for(anchor_id)
 
@@ -511,12 +730,116 @@ class SlotHost(QWidget):
             if entry.contribution.item_id == item_id
         )
 
+    def entry_enabled(self, item_id: str) -> bool:
+        """按 enabled_when 与控件自身启用状态回答该贡献项当前是否可用。"""
+        for entry in self._entries.values():
+            if entry.contribution.item_id != item_id:
+                continue
+            if entry.widget is not None:
+                return bool(entry.widget.isEnabled())
+            return bool(entry.enabled)
+        return False
+
     def ordered_items(self) -> List[Tuple[str, Optional[str], str]]:
         """当前实际排布顺序：`[(item_id, anchor_id, position), ...]`。"""
         return [
             (entry.contribution.item_id, entry.anchor_id, entry.position)
             for entry in sorted(self._entries.values(), key=lambda e: e.order_index)
         ]
+
+    def _entry_widgets(self) -> List[Tuple[_Entry, QWidget]]:
+        result: List[Tuple[_Entry, QWidget]] = []
+        for entry in sorted(
+            self._entries.values(), key=lambda e: getattr(e, "order_index", 0)
+        ):
+            if entry.widget is not None:
+                result.append((entry, entry.widget))
+        return result
+
+    @staticmethod
+    def _control_key(control: QWidget, index: int) -> str:
+        try:
+            name = str(control.objectName() or control.accessibleName() or "").strip()
+        except Exception:
+            name = ""
+        return f"{name or type(control).__name__}:{index}"
+
+    def capture_control_states(self) -> Dict[str, Any]:
+        """按贡献项捕获各控件（含可勾选子控件）的勾选与可用状态，供每视图状态记忆。"""
+        states: Dict[str, Any] = {}
+        for entry, widget in self._entry_widgets():
+            item_id = str(entry.contribution.item_id)
+            key = item_id
+            suffix = 1
+            while key in states:
+                suffix += 1
+                key = f"{item_id}#{suffix}"
+            controls: Dict[str, Any] = {}
+            for index, control in enumerate(_same_window_buttons(widget)):
+                if not callable(getattr(control, "isChecked", None)):
+                    continue
+                if not callable(getattr(control, "setChecked", None)):
+                    continue
+                record: Dict[str, Any] = {
+                    "checked": bool(control.isChecked()),
+                    "enabled": bool(control.isEnabled()),
+                }
+                is_checkable = getattr(control, "isCheckable", None)
+                if callable(is_checkable):
+                    record["checkable"] = bool(is_checkable())
+                controls[self._control_key(control, index)] = record
+            states[key] = {
+                "enabled": bool(widget.isEnabled()),
+                "controls": controls,
+            }
+        return states
+
+    def restore_control_states(self, states: Any) -> None:
+        """把 capture_control_states 的快照按贡献项写回；全程屏蔽信号。"""
+        if not isinstance(states, Mapping):
+            return
+        blockers: List[Any] = []
+        try:
+            for entry, widget in self._entry_widgets():
+                record = states.get(entry.contribution.item_id)
+                if not isinstance(record, Mapping):
+                    continue
+                has_enabled_predicate = entry.contribution.enabled_when is not None
+                if not has_enabled_predicate and "enabled" in record:
+                    try:
+                        widget.setEnabled(bool(record["enabled"]))
+                    except RuntimeError:
+                        continue
+                saved_controls = record.get("controls")
+                if not isinstance(saved_controls, Mapping):
+                    continue
+                for index, control in enumerate(_same_window_buttons(widget)):
+                    ctrl_state = saved_controls.get(self._control_key(control, index))
+                    if not isinstance(ctrl_state, Mapping):
+                        continue
+                    try:
+                        blockers.append(QSignalBlocker(control))
+                    except Exception:
+                        pass
+                    if ctrl_state.get("checkable"):
+                        is_checkable = getattr(control, "isCheckable", None)
+                        if callable(is_checkable) and not is_checkable():
+                            try:
+                                control.setCheckable(True)
+                            except Exception:
+                                pass
+                    if "checked" in ctrl_state and not control.property("workspaceChecked"):
+                        try:
+                            control.setChecked(bool(ctrl_state["checked"]))
+                        except Exception:
+                            pass
+                    if "enabled" in ctrl_state and not has_enabled_predicate:
+                        try:
+                            control.setEnabled(bool(ctrl_state["enabled"]))
+                        except Exception:
+                            pass
+        finally:
+            del blockers
 
     # -- 构建 -------------------------------------------------------------
 
@@ -584,6 +907,8 @@ class SlotHost(QWidget):
             if cell is not None and zone is not None:
                 cell.zone_layout(zone).removeWidget(widget)
             else:
+                if self._bottom_slider_layout is not None:
+                    self._bottom_slider_layout.removeWidget(widget)
                 self._layout.removeWidget(widget)
             widget.hide()
             widget.setParent(None)
@@ -636,8 +961,18 @@ class SlotHost(QWidget):
                     cell=cell,
                 )
             entry.visible = bool(item.when is None or item.when.matches(context))
+            predicate_enabled = bool(
+                item.enabled_when is None or item.enabled_when.matches(context)
+            )
+            was_predicate_enabled = bool(entry.predicate_enabled)
+            entry.predicate_enabled = predicate_enabled
+            entry.enabled = predicate_enabled
             if entry.widget is not None:
                 entry.widget.setVisible(entry.visible)
+                if not predicate_enabled:
+                    entry.widget.setEnabled(False)
+                elif not was_predicate_enabled:
+                    entry.widget.setEnabled(True)
             entry.order_index = order_index  # type: ignore[attr-defined]
             order_index += 1
             new_entries[key] = entry
@@ -647,6 +982,15 @@ class SlotHost(QWidget):
             if key not in new_entries:
                 self._dispose_entry(entry)
         self._entries = new_entries
+
+        if self.slot_id == "canvas.floating_toolbar":
+            signature = (tuple(plan.anchor_order), tuple(
+                (key, entry.anchor_id, entry.position, entry.visible)
+                for key, entry in new_entries.items()
+            ))
+            if signature == getattr(self, "_toolbar_layout_signature", None):
+                return
+            self._toolbar_layout_signature = signature
 
         # 1) 重排锚点单元内的页眉 / 主体 / 页脚区。
         zone_entries: Dict[Tuple[str, str], List[_Entry]] = {}
@@ -682,7 +1026,126 @@ class SlotHost(QWidget):
                 before_after.setdefault(key, []).append(entry)
         if self._leading_stretch:
             self._layout.addStretch(1)
-        for anchor_id in plan.anchor_order:
+        layout_anchors = list(plan.anchor_order)
+        if self.slot_id == "canvas.floating_toolbar":
+            rank = {aid: idx for idx, aid in enumerate(_FLOATING_TOOLBAR_VISUAL_ORDER)}
+            layout_anchors.sort(
+                key=lambda aid: (rank.get(aid, len(_FLOATING_TOOLBAR_VISUAL_ORDER)), plan.anchor_order.index(aid))
+            )
+            self._layout_floating_toolbar(layout_anchors, before_after)
+        elif self.slot_id == "canvas.bottom_bar" and self._bottom_slider_row is not None and self._bottom_slider_layout is not None:
+            self._layout_bottom_bar(layout_anchors, before_after)
+        else:
+            for anchor_id in layout_anchors:
+                for position in ("before", "after"):
+                    entries = sorted(
+                        before_after.get((0 if position == "before" else 1, anchor_id, position), []),
+                        key=lambda e: _sort_key(e.contribution),
+                    )
+                    for entry in entries:
+                        if entry.widget is not None:
+                            self._layout.addWidget(entry.widget)
+                    if position == "before":
+                        cell = self._cells.get(anchor_id)
+                        if cell is not None:
+                            self._layout.addWidget(cell)
+            for entry in sorted(
+                before_after.get((1, None, "end"), []),
+                key=lambda e: _sort_key(e.contribution),
+            ):
+                if entry.widget is not None:
+                    self._layout.addWidget(entry.widget)
+        if self._trailing_stretch:
+            self._layout.addStretch(1)
+
+    def _layout_floating_toolbar(
+        self,
+        layout_anchors: Sequence[str],
+        before_after: Dict[Tuple[int, Optional[str], str], List[_Entry]],
+    ) -> None:
+        """按 1.x 视觉分组排布悬浮工具栏，并在相邻非空分组之间插入分隔线。"""
+        separators = list(self._toolbar_separators)
+        for separator in separators:
+            try:
+                separator.hide()
+            except RuntimeError:
+                pass
+        next_separator = 0
+        last_group: Optional[str] = None
+
+        def place_separator() -> None:
+            nonlocal next_separator
+            if next_separator < len(separators):
+                separator = separators[next_separator]
+            else:
+                separator = QFrame(self)
+                separator.setObjectName("floating_toolbar_separator")
+                separator.setProperty("bandscopeToolbarSeparator", True)
+                separator.setFixedSize(18, 1)
+                separator.setStyleSheet(
+                    f"background-color: {theme.BORDER_HEX}; border: none;"
+                )
+                self._toolbar_separators.append(separator)
+                separators.append(separator)
+            next_separator += 1
+            separator.setVisible(True)
+            self._layout.addWidget(separator, 0, Qt.AlignHCenter)
+
+        for anchor_id in layout_anchors:
+            before_entries = sorted(
+                before_after.get((0, anchor_id, "before"), []),
+                key=lambda e: _sort_key(e.contribution),
+            )
+            after_entries = sorted(
+                before_after.get((1, anchor_id, "after"), []),
+                key=lambda e: _sort_key(e.contribution),
+            )
+            cell = self._cells.get(anchor_id)
+            visible_before = [
+                entry for entry in before_entries
+                if entry.widget is not None and entry.visible
+            ]
+            visible_after = [
+                entry for entry in after_entries
+                if entry.widget is not None and entry.visible
+            ]
+            cell_visible = bool(cell is not None and not cell.isHidden())
+            if visible_before or cell_visible or visible_after:
+                group = _FLOATING_TOOLBAR_GROUPS.get(anchor_id)
+                if group is not None:
+                    if last_group is not None and group != last_group:
+                        place_separator()
+                    last_group = group
+            for entry in before_entries:
+                if entry.widget is not None:
+                    self._layout.addWidget(entry.widget, 0, Qt.AlignHCenter)
+            if cell is not None:
+                self._layout.addWidget(cell, 0, Qt.AlignHCenter)
+            for entry in after_entries:
+                if entry.widget is not None:
+                    self._layout.addWidget(entry.widget, 0, Qt.AlignHCenter)
+        for entry in sorted(
+            before_after.get((1, None, "end"), []),
+            key=lambda e: _sort_key(e.contribution),
+        ):
+            if entry.widget is not None:
+                self._layout.addWidget(entry.widget, 0, Qt.AlignHCenter)
+
+    def _layout_bottom_bar(
+        self,
+        layout_anchors: Sequence[str],
+        before_after: Dict[Tuple[int, Optional[str], str], List[_Entry]],
+    ) -> None:
+        """1.x 底栏布局：路径分段栏位于底部滑条上方（全宽），区间/时间滑条在下方横向排布。"""
+        row = self._bottom_slider_row
+        row_layout = self._bottom_slider_layout
+        if row is None or row_layout is None:
+            return
+        self._clear_layout(row_layout)
+        top_anchors = ("anchor:bottom.path_strip",)
+
+        def _add_anchor_to(target_layout: QBoxLayout, anchor_id: str) -> bool:
+            has_visible = False
             for position in ("before", "after"):
                 entries = sorted(
                     before_after.get((0 if position == "before" else 1, anchor_id, position), []),
@@ -690,19 +1153,39 @@ class SlotHost(QWidget):
                 )
                 for entry in entries:
                     if entry.widget is not None:
-                        self._layout.addWidget(entry.widget)
+                        target_layout.addWidget(entry.widget)
+                        if entry.visible:
+                            has_visible = True
                 if position == "before":
                     cell = self._cells.get(anchor_id)
                     if cell is not None:
-                        self._layout.addWidget(cell)
+                        target_layout.addWidget(cell)
+                        if not cell.isHidden():
+                            has_visible = True
+            return has_visible
+
+        # 1) 上行：路径分段选择栏（全宽置于底部滑条上方）
+        for anchor_id in layout_anchors:
+            if anchor_id in top_anchors:
+                _add_anchor_to(self._layout, anchor_id)
+
+        # 2) 下行：轴区间与时间滑条横向并排
+        row_visible = False
+        for anchor_id in layout_anchors:
+            if anchor_id in top_anchors:
+                continue
+            if _add_anchor_to(row_layout, anchor_id):
+                row_visible = True
         for entry in sorted(
             before_after.get((1, None, "end"), []),
             key=lambda e: _sort_key(e.contribution),
         ):
             if entry.widget is not None:
-                self._layout.addWidget(entry.widget)
-        if self._trailing_stretch:
-            self._layout.addStretch(1)
+                row_layout.addWidget(entry.widget)
+                if entry.visible:
+                    row_visible = True
+        row.setVisible(row_visible)
+        self._layout.addWidget(row)
 
 
 class MenuSlotHost:

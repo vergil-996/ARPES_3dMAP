@@ -32,10 +32,7 @@
     }
   ],
   "contributes": {
-    "ui_slots": [
-      "canvas.context_menu",
-      "anchor:ctx.axis_title"
-    ],
+    "ui_slots": [],
     "page_types": [],
     "canvas_tools": [],
     "exporters": [],

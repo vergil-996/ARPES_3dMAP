@@ -1,10 +1,12 @@
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PyQt5.QtCore import QSettings
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
 
 from bandscope.builtin.export.publication_dialog import PublicationExportDialog
 from bandscope.exporting.publication_models import OutputOptions, resolve_style
@@ -75,3 +77,153 @@ class RecipeExportUiTests(unittest.TestCase):
         render.assert_called_once()
         pair.assert_not_called()
         dialog.show_message.assert_not_called()
+
+    @staticmethod
+    def _schema8_recipe():
+        from bandscope.core.view_recipe import FORMAT
+
+        return {
+            "format": FORMAT,
+            "schema_version": 8,
+            "app_version": "2.0.0",
+            "pages": [{
+                "page_id": "p1", "parent_page_id": None,
+                "page_kind": "builtin:generic_map2d",
+                "owner_plugin_id": "builtin.spectral_analysis",
+                "plugin_version": "2.0.0", "plugin_schema_version": 1,
+                "title": "X轴积分", "display_state": {},
+                "payload": {"map": {}}, "provenance": {"source_id": "src"},
+            }],
+            "sources": [{"source_id": "src", "sha256": "0" * 64, "size": 1, "layout": {}}],
+            "views": [],
+            "extra": {"target_page_id": "p1"},
+        }
+
+    def _prepare_checked_dialog(self, recipe=True):
+        from tests.support.publication import _make_2d_snapshot
+
+        dialog = self.dialog
+        snapshot = _make_2d_snapshot()
+        snapshot.view_recipe = self._schema8_recipe() if recipe else None
+        dialog.snapshot = snapshot
+        dialog._draft_style_id = "2d_boxed"
+        dialog._draft_overrides = {}
+        dialog._committed_overrides = {"2d_boxed": {}}
+        dialog._big_ready = dialog._editor_valid = True
+        dialog.cards = {"2d_boxed": Mock()}
+        dialog._load_output_options_ui()
+        dialog.chk_view_recipe.setChecked(True)
+        dialog.sanitize_save_path = lambda path, _: path
+        dialog.update_screenshot_tooltip = Mock()
+        dialog.show_message = Mock()
+        dialog.toast_success = Mock()
+        return dialog
+
+    @staticmethod
+    def _fake_render(_snapshot, _style, _overrides, _options, path, **kwargs):
+        Path(path).write_bytes(b"NEW-PNG")
+
+    def test_default_checked_exports_picture_and_recipe_as_a_pair(self):
+        dialog = self._prepare_checked_dialog()
+        output = Path(self.temp.name) / "pair.png"
+        with patch(
+            "bandscope.builtin.export.publication_dialog.QFileDialog.getSaveFileName",
+            return_value=(str(output), "PNG (*.png)"),
+        ), patch(
+            "bandscope.builtin.export.publication_dialog.render_and_save",
+            side_effect=self._fake_render,
+        ):
+            dialog._on_export()
+        from bandscope.core.view_recipe import sidecar_path
+
+        self.assertEqual(output.read_bytes(), b"NEW-PNG")
+        sidecar = Path(sidecar_path(str(output)))
+        self.assertTrue(sidecar.is_file())
+        from bandscope.core.view_recipe import ViewRecipeDocument
+
+        reopened = ViewRecipeDocument.load(str(sidecar))
+        document = reopened.data
+        self.assertEqual(document["schema_version"], 8)
+        self.assertEqual(document["image_filename"], "pair.png")
+        self.assertEqual(document["publication"]["style_id"], "2d_boxed")
+        self.assertEqual(document["pages"][0]["page_id"], "p1")
+        self.assertEqual(document["extra"]["target_page_id"], "p1")
+        dialog.show_message.assert_not_called()
+        dialog.toast_success.assert_called_once()
+
+    def test_default_checked_render_failure_keeps_old_files_and_writes_nothing(self):
+        dialog = self._prepare_checked_dialog()
+        from bandscope.core.view_recipe import sidecar_path
+
+        output = Path(self.temp.name) / "fail.png"
+        sidecar = Path(sidecar_path(str(output)))
+        with patch(
+            "bandscope.builtin.export.publication_dialog.QFileDialog.getSaveFileName",
+            return_value=(str(output), "PNG (*.png)"),
+        ), patch(
+            "bandscope.builtin.export.publication_dialog.render_and_save",
+            side_effect=ValueError("render boom"),
+        ):
+            dialog._on_export()
+        self.assertFalse(output.exists())
+        self.assertFalse(sidecar.exists())
+        self.assertEqual(dialog._committed_overrides["2d_boxed"], {})
+        dialog.show_message.assert_called_once()
+        dialog.toast_success.assert_not_called()
+
+        # 已存在旧图与旧复现文件：失败时都保持原样
+        output.write_bytes(b"OLD-PNG")
+        sidecar.write_bytes(b"OLD-JSON")
+        with patch(
+            "bandscope.builtin.export.publication_dialog.QFileDialog.getSaveFileName",
+            return_value=(str(output), "PNG (*.png)"),
+        ), patch(
+            "bandscope.builtin.export.publication_dialog.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ), patch(
+            "bandscope.builtin.export.publication_dialog.render_and_save",
+            side_effect=ValueError("render boom"),
+        ):
+            dialog._on_export()
+        self.assertEqual(output.read_bytes(), b"OLD-PNG")
+        self.assertEqual(sidecar.read_bytes(), b"OLD-JSON")
+
+    def test_default_checked_second_replace_failure_rolls_back_both_old_files(self):
+        from bandscope.core.view_recipe import sidecar_path
+
+        dialog = self._prepare_checked_dialog()
+        output = Path(self.temp.name) / "rollback.png"
+        sidecar = Path(sidecar_path(str(output)))
+        output.write_bytes(b"OLD-PNG")
+        sidecar.write_bytes(b"OLD-JSON")
+        replace = os.replace
+
+        def fail_sidecar_replace(src, dst):
+            if (
+                Path(dst).resolve() == sidecar.resolve()
+                and Path(src).name.startswith(".bandscope-")
+                and not Path(src).name.startswith(".bandscope-backup-")
+            ):
+                raise PermissionError("locked sidecar")
+            return replace(src, dst)
+
+        with patch(
+            "bandscope.builtin.export.publication_dialog.QFileDialog.getSaveFileName",
+            return_value=(str(output), "PNG (*.png)"),
+        ), patch(
+            "bandscope.builtin.export.publication_dialog.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ), patch(
+            "bandscope.builtin.export.publication_dialog.render_and_save",
+            side_effect=self._fake_render,
+        ), patch(
+            "bandscope.exporting.recipe_export.os.replace",
+            side_effect=fail_sidecar_replace,
+        ):
+            dialog._on_export()
+        self.assertEqual(output.read_bytes(), b"OLD-PNG")
+        self.assertEqual(sidecar.read_bytes(), b"OLD-JSON")
+        self.assertEqual(dialog._committed_overrides["2d_boxed"], {})
+        dialog.show_message.assert_called_once()
+        dialog.toast_success.assert_not_called()
+

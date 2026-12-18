@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import datetime
 import io
+import os
 import re
+import tempfile
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -27,12 +29,13 @@ from bandscope.core.result_1d import (
     should_flip_1d_x,
 )
 
-from . import common
+from . import common, intervals
 from .common import (
     KIND_AXIS_KEYS,
     NEW_KIND_TO_LEGACY,
     PAGE_KIND_CURVE_COMPARISON,
     PAGE_KIND_EDC,
+    PAGE_KIND_ENERGY_DOS,
     PAGE_KIND_GENERIC_CURVES,
     PAGE_KIND_LOG_CURVE,
     canonical_kind,
@@ -46,17 +49,192 @@ _FIGURE_MIME: Dict[str, str] = {
     "svg": "image/svg+xml",
 }
 
+#: 1.x 对话框标题与固定默认文件名（标题型默认名由页面标题生成，见 _dialog_title_and_name）。
 DEFAULT_TITLES: Dict[str, Tuple[str, str]] = {
     "builtin:edc_curve": ("Save EDC curve result", "edc_curve.mat"),
-    "builtin:curve_comparison_1d": ("Save EDC comparison result", "curve_comparison_1d.mat"),
-    "builtin:log_curve": ("Save EDC log curve result", "log_curve.mat"),
+    "builtin:curve_comparison_1d": ("Save EDC comparison result", ""),
+    "builtin:log_curve": ("Save EDC log curve result", ""),
     "builtin:energy_dos": ("Save Energy-DOS result", "energy_dos.mat"),
     "builtin:slice_dos": ("Save slice-integrated intensity", "slice_dos.mat"),
-    "builtin:generic_curve": ("导出分析结果", "generic_curve.mat"),
-    "builtin:generic_curves": ("导出曲线组结果", "generic_curves.mat"),
+    "builtin:generic_curve": ("导出分析结果", ""),
+    "builtin:generic_curves": ("导出曲线组结果", ""),
     "builtin:second_derivative": ("Save second-derivative result", "second_derivative.mat"),
-    "builtin:generic_map2d": ("导出二维结果", "generic_map2d.mat"),
+    "builtin:generic_map2d": ("导出二维结果", ""),
 }
+
+
+def _dialog_title_and_name(page: Any, kind: str, legacy_kind: str) -> Tuple[str, str]:
+    entry = DEFAULT_TITLES.get(kind)
+    title = entry[0] if entry else "导出 1D 曲线结果"
+    if entry and entry[1]:
+        return title, entry[1]
+    fallback = legacy_kind or "result"
+    return title, safe_filename(getattr(page, "title", "") or fallback, fallback) + ".mat"
+
+
+def _raw_source_snapshot(data: Any, page: Any) -> Any:
+    if data is None:
+        return None
+    try:
+        return data.capture_view_data(
+            page_id=str(getattr(page, "page_id", "") or ""), scope="source_raw"
+        )
+    except Exception:
+        return None
+
+
+def _source_time_info(data: Any, page: Any) -> Dict[str, Any]:
+    snapshot = _raw_source_snapshot(data, page)
+    delay = None
+    scan_type = None
+    scan_name = None
+    scan_unit = None
+    if snapshot is not None:
+        scan = getattr(snapshot, "scan", None)
+        if scan is not None:
+            try:
+                values = np.asarray(getattr(scan, "values", ()), dtype=np.float64).reshape(-1)
+                if values.size:
+                    delay = values
+            except Exception:
+                delay = None
+            scan_type = str(getattr(scan, "scan_type", "") or "") or None
+            scan_name = str(getattr(scan, "label", "") or "") or None
+            scan_unit = str(getattr(scan, "unit", "") or "") or None
+        metadata = getattr(snapshot, "metadata", None)
+        if isinstance(metadata, Mapping):
+            scan_type = scan_type or (str(metadata.get("scan_type") or "") or None)
+            scan_name = scan_name or (str(metadata.get("scan_name") or "") or None)
+        if delay is None:
+            for axis in tuple(getattr(snapshot, "axes", ()) or ()):
+                if str(getattr(axis, "role", "") or "").strip().upper() == "T":
+                    delay = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+                    break
+    return {
+        "delay": delay,
+        "scan_type": scan_type,
+        "scan_name": scan_name,
+        "scan_unit": scan_unit,
+    }
+
+
+def _fallback_time_params(params: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    source_params = params.get("source_params")
+    if isinstance(source_params, Mapping):
+        return source_params
+    source = params.get("edc_source")
+    if isinstance(source, Mapping) and isinstance(source.get("params"), Mapping):
+        return source["params"]
+    slice_source = params.get("slice_source")
+    if isinstance(slice_source, Mapping) and isinstance(slice_source.get("source_params"), Mapping):
+        return slice_source["source_params"]
+    return None
+
+
+def _time_indices_for_params(params: Mapping[str, Any], delay: np.ndarray) -> Tuple[int, int]:
+    from bandscope.core.axis_interval import AxisSpace
+
+    coords = np.asarray(delay, dtype=np.float64).reshape(-1)
+    if coords.size == 0:
+        return 0, 0
+    space = AxisSpace("delay", coords, label="时间", unit="fs", source="file")
+    fallback = _fallback_time_params(params)
+    try:
+        interval = intervals.read_time_interval(params, space, fallback_params=fallback)
+        low, up = interval.to_indices(coords)
+    except Exception:
+        low, up = 0, 0
+    low_i = max(0, min(int(coords.size) - 1, min(int(low), int(up))))
+    up_i = max(low_i, min(int(coords.size) - 1, max(int(low), int(up))))
+    return low_i, up_i
+
+
+def time_metadata_for_page(
+    page: Any, context: Optional[Mapping[str, Any]] = None, data: Any = None
+) -> Dict[str, Any]:
+    """按 1.x 口径生成 1D/2D 结果页的时间/扫描导出元数据。"""
+    params = page_params(page)
+    info = _source_time_info(data, page)
+    delay = info["delay"]
+    if delay is None or np.asarray(delay).size == 0:
+        return {}
+    delay = np.asarray(delay, dtype=np.float64).reshape(-1)
+    low, up = _time_indices_for_params(params, delay)
+    kind = canonical_kind(getattr(page, "page_kind", ""))
+    scan_type = info["scan_type"]
+    if scan_type and str(scan_type).strip().lower() != "time":
+        return {
+            "scan_coordinates": delay.copy(),
+            "scan_type": np.asarray([str(scan_type)]),
+            "scan_name": np.asarray([str(info["scan_name"] or scan_type)]),
+            "scan_unit": np.asarray([str(info["scan_unit"] or "")]),
+            "scan_range": np.asarray(
+                sorted((float(delay[low]), float(delay[up]))), dtype=np.float64
+            ),
+            "scan_indices": np.asarray([low, up], dtype=np.int32),
+        }
+    x_axis_key = str((context or {}).get("x_axis_key") or "") or _axis_key_for_context(
+        kind, context or {}
+    )
+    if x_axis_key == "delay":
+        return {}
+    if kind == PAGE_KIND_ENERGY_DOS:
+        if up > low:
+            return {
+                "time_range": np.asarray(
+                    [float(delay[low]), float(delay[up])], dtype=np.float64
+                )
+            }
+        return {"time": np.asarray([float(delay[low])], dtype=np.float64)}
+    if up > low:
+        return {
+            "source_t_indices": np.asarray([low, up], dtype=np.int32),
+            "source_t_range": np.asarray(
+                [float(delay[low]), float(delay[up])], dtype=np.float64
+            ),
+        }
+    return {
+        "source_t_index": np.asarray([low], dtype=np.int32),
+        "time": np.asarray([float(delay[low])], dtype=np.float64),
+    }
+
+
+def _normalize_scope_value(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value
+    if isinstance(value, Mapping):
+        return np.asarray([str(value)])
+    if isinstance(value, (list, tuple)):
+        try:
+            arr = np.asarray(value)
+            if arr.dtype.kind in "biufSU":
+                return arr
+        except Exception:
+            pass
+        return np.asarray([str(item) for item in value])
+    if isinstance(value, (str, bytes)):
+        text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+        return np.asarray([text])
+    if isinstance(value, (int, float, np.integer, np.floating, bool, np.bool_)):
+        return np.asarray([value])
+    return np.asarray([str(value)])
+
+
+def scope_metadata_for_page(page: Any) -> Dict[str, Any]:
+    params = page_params(page)
+    scope = params.get("source_scope_metadata")
+    if isinstance(scope, Mapping) and scope:
+        result = {
+            str(key): _normalize_scope_value(value)
+            for key, value in scope.items()
+            if value is not None
+        }
+        if result:
+            return result
+    return {
+        "data_scope_id": np.asarray(["full"]),
+        "data_scope_label": np.asarray(["完整数据"]),
+    }
 
 
 def safe_filename(title: Any, fallback: str = "result") -> str:
@@ -93,7 +271,9 @@ def _metadata_for_curve(
     return metadata
 
 
-def build_1d_model(page: Any, context: Mapping[str, Any]) -> Result1DModel:
+def build_1d_model(
+    page: Any, context: Mapping[str, Any], data: Any = None
+) -> Result1DModel:
     params = page_params(page)
     kind = canonical_kind(getattr(page, "page_kind", ""))
     legacy_kind = NEW_KIND_TO_LEGACY.get(kind, kind)
@@ -162,9 +342,7 @@ def build_1d_model(page: Any, context: Mapping[str, Any]) -> Result1DModel:
     else:
         layout = LAYOUT_SINGLE if view == "1d" else LAYOUT_UNSUPPORTED
 
-    dialog_title, default_name = DEFAULT_TITLES.get(
-        kind, ("导出 1D 曲线结果", f"{legacy_kind or 'result_1d'}.mat")
-    )
+    dialog_title, default_name = _dialog_title_and_name(page, kind, legacy_kind)
     flip_x = should_flip_1d_x(
         x_axis_key, display_e_flip=bool(params.get("e_flipped", False))
     )
@@ -178,11 +356,20 @@ def build_1d_model(page: Any, context: Mapping[str, Any]) -> Result1DModel:
     for key, context_key in (("crop_range", "crop_bounds"), ("erase_range", "erase_bounds")):
         if context.get(context_key) is not None:
             extra[key] = np.asarray(context[context_key], dtype=np.float64).reshape(-1)
-    scope = params.get("source_scope_metadata")
-    if scope:
-        extra["source_scope_metadata"] = copy.deepcopy(dict(scope))
-    if params.get("curve_metadata"):
-        pass
+    extra["source_scope_metadata"] = scope_metadata_for_page(page)
+    time_metadata = time_metadata_for_page(page, context, data)
+    if time_metadata:
+        extra["time_metadata"] = time_metadata
+    analysis = params.get("plugin_analysis")
+    if isinstance(analysis, Mapping):
+        export_extras: Dict[str, Any] = {
+            "x_label": np.asarray([str(context.get("xlabel") or "")]),
+            "source_title": np.asarray([str(context.get("source_title") or context.get("title") or "")]),
+        }
+        for key in ("plugin_id", "plugin_version", "snapshot_id", "data_generation", "scope_id"):
+            if key in analysis and analysis.get(key) is not None:
+                export_extras[key] = np.asarray([str(analysis.get(key))])
+        extra["export_extras"] = export_extras
     return Result1DModel(
         page_id=str(getattr(page, "page_id", "") or ""),
         page_kind=kind,
@@ -221,8 +408,10 @@ def _export_key(x_axis_key: str, xlabel: Any) -> str:
     return token
 
 
-def build_1d_export_data(page: Any, context: Mapping[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
-    model = build_1d_model(page, context)
+def build_1d_export_data(
+    page: Any, context: Mapping[str, Any], data: Any = None
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    model = build_1d_model(page, context, data)
     if not model.exportable_data or model.export_layout == LAYOUT_UNSUPPORTED:
         raise ContractError(
             ErrorCode.UNSUPPORTED_FORMAT,
@@ -473,6 +662,144 @@ def render_map_figure_bytes(
 # ---------------------------------------------------------------------------
 
 
+def export_suggested_filename(default_name: Any, fmt: str) -> str:
+    """把模型默认名（.mat）按目标格式换扩展名，保留 1.x 默认文件名语义。"""
+    text = str(default_name or "result.mat")
+    stem, ext = os.path.splitext(text)
+    if not ext:
+        return f"{text}.{fmt}"
+    return f"{stem}.{fmt}"
+
+
+def _exact_number_cell(value: Any) -> str:
+    return repr(float(value))
+
+
+def _exact_columns_text(
+    x_values: Any,
+    columns: Any,
+    *,
+    delimiter: str,
+    first_header: str,
+) -> str:
+    """共享横轴曲线组的逐点精确列写出（NaN 仍写 nan，不当作 0）。"""
+    x = np.asarray(x_values, dtype=np.float64).ravel()
+    rows = [(str(label), np.asarray(values, dtype=np.float64).ravel()) for label, values in columns]
+    for _label, values in rows:
+        if values.size != x.size:
+            raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "曲线组的坐标与数值点数不一致。")
+    header = [str(first_header or "x")] + [
+        label or f"Curve {index + 1}" for index, (label, _values) in enumerate(rows)
+    ]
+    lines = [delimiter.join(header)]
+    for index in range(x.size):
+        lines.append(
+            delimiter.join(
+                [_exact_number_cell(x[index])]
+                + [_exact_number_cell(values[index]) for _label, values in rows]
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _curves_table_text(data: Mapping[str, Any], *, delimiter: str) -> str:
+    curves = np.asarray(data.get("curves"), dtype=np.float64)
+    if curves.ndim != 2:
+        raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "曲线组数据必须是二维数组。")
+    x_key = "x"
+    for key, value in data.items():
+        if key in ("curves", "curve_labels"):
+            continue
+        try:
+            arr = np.asarray(value)
+        except Exception:
+            continue
+        if arr.ndim == 1 and arr.size == curves.shape[1]:
+            x_key = str(key)
+            break
+    x_values = np.asarray(data.get(x_key), dtype=np.float64).ravel()
+    labels = np.asarray(data.get("curve_labels", [])).reshape(-1)
+    columns = [
+        (
+            str(labels[index]) if index < labels.size else f"curve_{index + 1}",
+            curves[index],
+        )
+        for index in range(curves.shape[0])
+    ]
+    return _exact_columns_text(
+        x_values, columns, delimiter=delimiter, first_header=x_key
+    )
+
+
+def tabular_export_text(data: Mapping[str, Any], *, format_id: str) -> str:
+    """TXT/CSV 统一经 bandscope.exporting.tabular_export 生成（网格/注释/NaN/8g）。"""
+    from bandscope.exporting import tabular_export
+
+    fmt = str(format_id or "").strip().lower()
+    delimiter = "," if fmt == "csv" else "\t"
+    if "curves" in data and np.asarray(data.get("curves")).ndim == 2:
+        return _curves_table_text(data, delimiter=delimiter)
+    with tempfile.TemporaryDirectory(prefix="bandscope-tabular-") as folder:
+        path = os.path.join(folder, "table." + fmt)
+        tabular_export.save_dict_to_path(path, data)
+        with open(path, encoding="utf-8", newline="") as handle:
+            return handle.read()
+
+
+def build_second_derivative_export_data(
+    page: Any, info: Mapping[str, Any], data: Any = None
+) -> Tuple[str, str, Dict[str, Any]]:
+    """二阶导数据导出载荷：恢复 1.x 键名 / 轴序 / 阈值与时间元数据。"""
+    threshold = float(info.get("threshold") or 0.0)
+    if str(info.get("view") or "") == "3d":
+        coords = info.get("coords") or {}
+        derivative_axis = str(info.get("derivative_axis") or "E")
+        x_values = np.asarray(info.get("x_values", coords.get("X")), dtype=np.float32)
+        y_values = np.asarray(info.get("y_values", coords.get("Y")), dtype=np.float32)
+        e_values = np.asarray(info.get("e_values", coords.get("E")), dtype=np.float32)
+        payload: Dict[str, Any] = {
+            "sample": np.asarray(info.get("data"), dtype=np.float32),
+            "kx": x_values,
+            "ky": y_values,
+            "E": e_values,
+            "derivative_axis": np.asarray([derivative_axis]),
+            "threshold": np.asarray(threshold, dtype=np.float64),
+            # 2.x 兼容别名
+            "x": x_values,
+            "y": y_values,
+            "z": e_values,
+        }
+        title = "Save 3D second-derivative result"
+        default_name = f"second_derivative_3d_{derivative_axis}.mat"
+        context: Mapping[str, Any] = {}
+    else:
+        plot_axes = dict(info.get("plot_axes") or {})
+        x_key = str(plot_axes.get("x_key") or "")
+        y_key = str(plot_axes.get("y_key") or "")
+        if y_key == "E":
+            momentum_role = x_key or "Y"
+        elif x_key == "E":
+            momentum_role = y_key or "X"
+        else:
+            momentum_role = x_key or "Y"
+        momentum_key = {"X": "kx", "Y": "ky"}.get(momentum_role, "k")
+        x_values = np.asarray(info.get("x_values"), dtype=np.float32)
+        y_values = np.asarray(info.get("y_values"), dtype=np.float32)
+        payload = {
+            "sample": np.asarray(info.get("data_xy"), dtype=np.float32),
+            "E": y_values,
+            momentum_key: x_values,
+            "derivative_axis": np.asarray(["E"]),
+            "threshold": np.asarray(threshold, dtype=np.float64),
+        }
+        title = "Save second-derivative result"
+        default_name = "second_derivative.mat"
+        context = {"x_axis_key": ""}
+    payload.update(scope_metadata_for_page(page))
+    payload.update(time_metadata_for_page(page, context, data))
+    return title, default_name, payload
+
+
 def encode_export_payload(
     data: Mapping[str, Any],
     *,
@@ -507,7 +834,7 @@ def encode_export_payload(
                 f"MAT 导出失败：{exc}",
             ) from exc
     if fmt in ("csv", "txt"):
-        text = tabular_text(data, delimiter="," if fmt == "csv" else "\t")
+        text = tabular_export_text(data, format_id=fmt)
         return ExportPayload(
             format_id=fmt,
             suggested_filename=suggested_filename,
@@ -616,9 +943,316 @@ def tabular_text(data: Mapping[str, Any], *, delimiter: str = ",") -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# 出版图快照显式契约（G5-029：页型提供者提供，不从 DataSnapshot 推断）
+# ---------------------------------------------------------------------------
+
+
+def _publication_style_state(page: Any):
+    from bandscope.core.display_style import (
+        legacy_render_quality,
+        new_display_style,
+        resolved_display_style,
+    )
+
+    params = page_params(page)
+    raw = params.get("display_style")
+    try:
+        style = resolved_display_style(dict(raw)) if isinstance(raw, Mapping) else new_display_style()
+    except Exception:
+        style = new_display_style()
+    colormap = str(params.get("colormap") or "magma")
+    levels = tuple(float(value) for value in style.get("levels", (10.0, 50.0, 90.0)))
+    if len(levels) != 3:
+        levels = (10.0, 50.0, 90.0)
+    quality = params.get("render_quality")
+    if isinstance(quality, Mapping) and quality:
+        quality = copy.deepcopy(dict(quality))
+    else:
+        quality = legacy_render_quality()
+    return style, colormap, levels, quality
+
+
+def _publication_coords_for_page(page: Any, data: Any) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, Any]]:
+    coords: Dict[str, Any] = {}
+    sources: Dict[str, str] = {}
+    units: Dict[str, Any] = {}
+    raw = _raw_source_snapshot(data, page)
+    if raw is not None:
+        for index, axis in enumerate(tuple(getattr(raw, "axes", ()) or ())[:3]):
+            role = str(getattr(axis, "role", "") or "").strip().upper()
+            if role not in ("X", "Y", "E"):
+                role = ("X", "Y", "E")[index % 3]
+            try:
+                values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+            except Exception:
+                continue
+            if values.size == 0:
+                continue
+            coords[role] = values.copy()
+            sources[role] = "index" if (
+                np.allclose(values, np.arange(values.size))
+                or np.allclose(values, np.arange(values.size)[::-1])
+            ) else "file"
+            unit = getattr(axis, "unit", None)
+            units[role] = str(unit) if isinstance(unit, str) and unit else None
+    delay_info = _source_time_info(data, page)
+    delay = delay_info.get("delay")
+    if delay is not None and np.asarray(delay).size:
+        coords["delay"] = np.asarray(delay, dtype=np.float64).reshape(-1).copy()
+        sources["delay"] = "file"
+        units["delay"] = delay_info.get("scan_unit") or None
+    for role in ("X", "Y", "E"):
+        if role not in coords:
+            coords[role] = np.arange(1, dtype=np.float64)
+            sources[role] = "index"
+            units[role] = None
+    if "delay" not in coords:
+        coords["delay"] = np.asarray([], dtype=np.float64)
+        sources["delay"] = "index"
+        units["delay"] = None
+    return coords, sources, units
+
+
+def _publication_metadata_blob(model: Result1DModel) -> Dict[str, Any]:
+    metadata: Dict[str, Any] = {}
+    for key, value in (model.extra_metadata or {}).items():
+        if key == "source_scope_metadata" and isinstance(value, Mapping):
+            for scope_key, scope_value in value.items():
+                try:
+                    metadata[str(scope_key)] = np.asarray(scope_value)
+                except Exception:
+                    metadata[str(scope_key)] = scope_value
+        elif key == "time_metadata" and isinstance(value, Mapping):
+            for time_key, time_value in value.items():
+                metadata[str(time_key)] = time_value
+        elif key == "crop_range" and value is not None:
+            metadata["crop_range"] = np.asarray(value, dtype=np.float64).reshape(-1)
+        elif key == "erase_range" and value is not None:
+            metadata["erase_range"] = np.asarray(value, dtype=np.float64).reshape(-1)
+    return metadata
+
+
+def build_1d_publication_snapshot(
+    page: Any,
+    context: Mapping[str, Any],
+    data: Any = None,
+    model: Optional[Result1DModel] = None,
+):
+    from bandscope.exporting.publication_models import PublicationSnapshot
+
+    if model is None:
+        model = build_1d_model(page, context, data)
+    payload = dict(build_1d_publication_payload(model))
+    try:
+        metadata_blob = _publication_metadata_blob(model)
+        if metadata_blob:
+            payload["metadata"] = metadata_blob
+    except Exception:
+        pass
+    style, colormap, levels, quality = _publication_style_state(page)
+    coords, sources, units = _publication_coords_for_page(page, data)
+    title = str(model.title or getattr(page, "title", "") or "")
+    view = model.view if model.view in ("1d", "1d_comparison") else "1d"
+    payload["render_quality"] = quality
+    payload["display"] = {
+        "state": None,
+        "background_style": copy.deepcopy(style),
+        "background_level_info": None,
+        "resolved_range": None,
+        "resolved": False,
+    }
+    snapshot = PublicationSnapshot(
+        snapshot_id=uuid.uuid4().hex,
+        source_page_id=str(getattr(page, "page_id", "") or ""),
+        source_page_title=title,
+        page_kind=canonical_kind(getattr(page, "page_kind", "")),
+        view=view,
+        view_family="1d",
+        captured_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        cmap_name=colormap,
+        levels_params=levels,
+        locked_range=None,
+        coords=coords,
+        coord_sources=sources,
+        coord_units=units,
+        source_desc=title,
+        source_revision=(str(getattr(page, "page_id", "") or ""), 0),
+        source_session_id=str(getattr(page, "source_id", "") or "") or None,
+    )
+    snapshot.payload = payload
+    return snapshot
+
+
+def _freeze_publication_2d_enhancement(
+    enhancement: Any, image: np.ndarray, metadata: Mapping[str, Any]
+) -> Any:
+    if not isinstance(enhancement, Mapping):
+        return None
+    frozen = copy.deepcopy(dict(enhancement))
+    if not frozen.get("active") or frozen.get("layers") is not None:
+        return frozen
+    try:
+        from bandscope.rendering.local_enhancement import region_layers_2d
+
+        geometry = frozen.get("geometry_context")
+        geometry = dict(geometry) if isinstance(geometry, Mapping) else {}
+        coords = geometry.get("coords")
+        if not isinstance(coords, Mapping):
+            frozen["layers"] = []
+            return frozen
+        slice_info = dict(geometry.get("slice_info") or {})
+        if bool(metadata.get("e_flipped", False)):
+            slice_info.setdefault("display_e_flip", True)
+        raw_data = np.asarray(image, dtype=np.float64).T
+        frozen["layers"] = copy.deepcopy(region_layers_2d(frozen, raw_data, slice_info, coords))
+    except Exception:
+        frozen["layers"] = []
+    return frozen
+
+
+def build_2d_publication_snapshot(page: Any, snapshot: Any, data: Any = None):
+    """由页型提供者的 MAP_2D 只读快照冻结完整 2D 出版快照（G5-028/029）。"""
+    from bandscope.contracts.data import DataKind
+    from bandscope.exporting.publication_models import PublicationSnapshot
+    from bandscope.exporting.publication_renderers import compute_level_info
+
+    if snapshot is None or getattr(snapshot, "kind", None) is not DataKind.MAP_2D:
+        return None
+    metadata = dict(getattr(snapshot, "metadata", None) or {})
+    params = page_params(page)
+    style, colormap, levels, quality = _publication_style_state(page)
+    meta_style = metadata.get("display_style")
+    if isinstance(meta_style, Mapping):
+        try:
+            from bandscope.core.display_style import resolved_display_style
+
+            style = resolved_display_style(dict(meta_style))
+        except Exception:
+            pass
+    colormap = str(metadata.get("colormap") or colormap)
+    coords, sources, units = _publication_coords_for_page(page, data)
+    image = np.asarray(snapshot.array, dtype=np.float64)
+    axes = tuple(getattr(snapshot, "axes", ()) or ())
+    x_axis = axes[0] if len(axes) >= 1 else None
+    y_axis = axes[1] if len(axes) >= 2 else None
+    nx, ny = int(image.shape[1]), int(image.shape[0])
+    x_values = np.asarray(getattr(x_axis, "values", np.arange(nx)), dtype=np.float64).reshape(-1)
+    y_values = np.asarray(getattr(y_axis, "values", np.arange(ny)), dtype=np.float64).reshape(-1)
+    if x_values.size != nx:
+        x_values = np.arange(nx, dtype=np.float64)
+    if y_values.size != ny:
+        y_values = np.arange(ny, dtype=np.float64)
+    xmin, xmax = (float(np.min(x_values)), float(np.max(x_values))) if x_values.size else (0.0, float(max(nx - 1, 1)))
+    ymin, ymax = (float(np.min(y_values)), float(np.max(y_values))) if y_values.size else (0.0, float(max(ny - 1, 1)))
+    if xmax <= xmin:
+        xmax = xmin + 1.0
+    if ymax <= ymin:
+        ymax = ymin + 1.0
+    extent = [xmin, xmax, ymin, ymax]
+    x_role = str(getattr(x_axis, "role", "") or "X").upper()
+    y_role = str(getattr(y_axis, "role", "") or "Y").upper()
+    e_flipped = bool(metadata.get("e_flipped", getattr(snapshot, "e_flipped", False)))
+    if e_flipped and y_role == "E":
+        image = np.flip(image, axis=0).copy()
+        extent[2], extent[3] = extent[3], extent[2]
+    elif e_flipped and x_role == "E":
+        image = np.flip(image, axis=1).copy()
+        extent[0], extent[1] = extent[1], extent[0]
+    enhancement = metadata.get("enhancement")
+    if not isinstance(enhancement, Mapping):
+        enhancement = metadata.get("local_enhancement")
+    enhancement = _freeze_publication_2d_enhancement(enhancement, image, metadata)
+    background_style = None
+    if enhancement is not None and isinstance(enhancement.get("background_style"), Mapping):
+        background_style = copy.deepcopy(dict(enhancement["background_style"]))
+    elif isinstance(params.get("local_enhancement"), Mapping):
+        background_style = copy.deepcopy(dict(params["local_enhancement"].get("background") or {}))
+    if background_style is None:
+        background_style = copy.deepcopy(style)
+    background_info = enhancement.get("background_level_info") if enhancement is not None else None
+    from bandscope.core.display_style import is_independent
+
+    if isinstance(background_info, Mapping) and not is_independent(background_style):
+        level_info = copy.deepcopy(dict(background_info))
+    else:
+        resolved_range = None
+        if enhancement is not None and enhancement.get("background_range") is not None:
+            try:
+                resolved_range = tuple(float(value) for value in enhancement["background_range"])
+            except Exception:
+                resolved_range = None
+        try:
+            level_info = compute_level_info(
+                image, levels, locked_range=None, style=background_style, resolved_range=resolved_range
+            )
+        except Exception:
+            level_info = compute_level_info(image, levels)
+    title = str(metadata.get("title") or getattr(page, "title", "") or "")
+    xlabel = str(metadata.get("xlabel") or axis_label_text(type("_A", (), {"label": str(getattr(x_axis, "label", "") or ""), "unit": str(getattr(x_axis, "unit", "") or "")})()))
+    ylabel = str(metadata.get("ylabel") or axis_label_text(type("_A", (), {"label": str(getattr(y_axis, "label", "") or ""), "unit": str(getattr(y_axis, "unit", "") or "")})()))
+    x_unit_text = str(metadata.get("x_unit") or getattr(x_axis, "unit", "") or "")
+    y_unit_text = str(metadata.get("y_unit") or getattr(y_axis, "unit", "") or "")
+    if x_unit_text and "(" not in xlabel:
+        xlabel = f"{xlabel} ({x_unit_text})"
+    if y_unit_text and "(" not in ylabel:
+        ylabel = f"{ylabel} ({y_unit_text})"
+    value_label = str(metadata.get("value_label") or "").strip()
+    value_unit = str(metadata.get("value_unit") or "").strip()
+    intensity_label = (
+        f"{value_label} ({value_unit})" if value_label and value_unit
+        else value_label or "Intensity (a.u.)"
+    )
+    if enhancement is not None and enhancement.get("active"):
+        if isinstance(background_info, Mapping):
+            intensity_label = "Background intensity (a.u.)"
+    payload = {
+        "image": image,
+        "extent": tuple(extent),
+        "aspect": None,
+        "title": title,
+        "xlabel": xlabel,
+        "ylabel": ylabel,
+        "level_info": level_info,
+        "intensity_label": intensity_label,
+        "display": {
+            "state": copy.deepcopy(params.get("local_enhancement")),
+            "background_style": background_style,
+            "background_level_info": copy.deepcopy(background_info) if isinstance(background_info, Mapping) else None,
+            "resolved_range": None,
+            "resolved": enhancement is not None,
+        },
+        "render_quality": quality,
+    }
+    if enhancement is not None:
+        payload["enhancement"] = enhancement
+    snapshot_out = PublicationSnapshot(
+        snapshot_id=uuid.uuid4().hex,
+        source_page_id=str(getattr(page, "page_id", "") or ""),
+        source_page_title=title or str(getattr(page, "title", "") or ""),
+        page_kind=canonical_kind(getattr(page, "page_kind", "")),
+        view="2d",
+        view_family="2d",
+        captured_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        cmap_name=colormap,
+        levels_params=levels,
+        locked_range=None,
+        coords=coords,
+        coord_sources=sources,
+        coord_units=units,
+        source_desc=title,
+        source_revision=(str(getattr(page, "page_id", "") or ""), int(getattr(snapshot, "data_generation", 0) or 0)),
+        source_session_id=str(getattr(snapshot, "source_id", "") or "") or None,
+    )
+    snapshot_out.payload = payload
+    return snapshot_out
+
+
 __all__ = [
     "build_1d_export_data",
     "build_1d_model",
+    "build_1d_publication_snapshot",
+    "build_2d_publication_snapshot",
     "FIGURE_FORMATS",
     "build_map_export_data",
     "encode_export_payload",

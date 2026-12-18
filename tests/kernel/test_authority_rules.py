@@ -5,12 +5,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from bandscope.contracts.errors import NotAuthorizedError, StalePluginInstanceError
 from bandscope.contracts.plugin import BandScopePlugin
 from bandscope.contracts.services import (
     CORE_CANVAS,
     CORE_DATA,
+    CORE_SHELL,
     CORE_WORKSPACE,
 )
 from bandscope.kernel.caller import caller_scope
@@ -278,6 +280,267 @@ class DynamicOwnershipTests(unittest.TestCase):
                 # 画布提供者自身经服务代理调用 attach_view 也必须让位于工作区提供者。
                 denied_canvas_self = canvas_plugin.proxy.attach_view("v-self", {}, None)
                 self.assertEqual(denied_canvas_self.code, "not_authorized")
+            finally:
+                kernel.shutdown()
+
+
+class _CrossDataService:
+    """真实内核授权回归用 core.data 提供者替身。"""
+
+    def __init__(self) -> None:
+        self.sources = [{"source_id": "src-1"}]
+        self.unloaded = []
+
+    def health_check(self) -> bool:
+        return True
+
+    def list_sources(self):
+        return tuple(dict(item) for item in self.sources)
+
+    def unload_source(self, source_id):
+        self.unloaded.append(str(source_id))
+        self.sources = [item for item in self.sources if item["source_id"] != str(source_id)]
+        return SimpleNamespace(ok=True, code="ok", message="", source_id=str(source_id))
+
+
+class _CrossCanvasService:
+    def __init__(self) -> None:
+        self.attached = []
+        self.subscriptions = []
+        self.point_limits = {}
+
+    def health_check(self) -> bool:
+        return True
+
+    def attach_view(self, view_id, page, parent_widget=None):
+        self.attached.append(str(view_id))
+        return {"view_id": str(view_id)}
+
+    def detach_view(self, view_id, *, reason=""):
+        if view_id in self.attached:
+            self.attached.remove(view_id)
+
+    def subscribe_refresh_status(self, view_id, on_status, on_failed=None):
+        record = {
+            "view_id": str(view_id),
+            "on_status": on_status,
+            "on_failed": on_failed,
+            "released": False,
+        }
+        self.subscriptions.append(record)
+        return SimpleNamespace(release=lambda: record.__setitem__("released", True))
+
+    def set_volume_event_point_limit(self, plugin_id, count):
+        self.point_limits[str(plugin_id)] = None if count is None else int(count)
+
+    def clear_volume_event_point_limit(self, plugin_id):
+        self.point_limits.pop(str(plugin_id), None)
+
+
+class _CrossWorkspaceService:
+    def __init__(self) -> None:
+        self.reorder_calls = []
+
+    def health_check(self) -> bool:
+        return True
+
+    def reorder_page(self, dragged_page_id, reference_page_id, *, before=True):
+        self.reorder_calls.append((str(dragged_page_id), str(reference_page_id), bool(before)))
+        return SimpleNamespace(ok=True, code="ok", message="reordered")
+
+
+class _CrossShellService:
+    def __init__(self) -> None:
+        self.refresh_calls = 0
+        self.menu_calls = []
+
+    def health_check(self) -> bool:
+        return True
+
+    def refresh_slots(self) -> None:
+        self.refresh_calls += 1
+
+    def build_context_menu(self, slot_id, parent=None):
+        self.menu_calls.append((str(slot_id), parent))
+        return {"slot_id": str(slot_id)}
+
+    def show_toast(self, level, message, **_kwargs) -> None:
+        pass
+
+    def execute_command(self, command_id, **kwargs):
+        return SimpleNamespace(ok=True, code="ok", message="", result=None)
+
+
+class _RolePlugin(BandScopePlugin):
+    """可注册指定核心服务并经真实服务代理调用其他服务的插件。"""
+
+    def __init__(self) -> None:
+        self.ctx = None
+
+    def activate(self, ctx) -> None:
+        self.ctx = ctx
+
+    def provide(self, service_id, impl) -> None:
+        self.ctx.register_service(service_id, impl, version="2.0")
+
+    def call(self, service_id, method, *args, **kwargs):
+        proxy = self.ctx.get_service(service_id, required=False)
+        return getattr(proxy, method)(*args, **kwargs)
+
+
+class CrossPluginContractAuthorizationTests(unittest.TestCase):
+    """使用真实 KernelRuntime 授权器验证跨插件调用放行与特权方法拒绝。"""
+
+    def test_cross_plugin_contract_calls_succeed_and_privileged_members_are_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel = KernelRuntime(data_root=Path(tmp) / "data")
+            try:
+                kernel._register_kernel_services()
+                data_impl = _CrossDataService()
+                canvas_impl = _CrossCanvasService()
+                workspace_impl = _CrossWorkspaceService()
+                shell_impl = _CrossShellService()
+
+                workspace_plugin = _RolePlugin()
+                kernel.activate_plugin_object(workspace_plugin, plugin_id="probe.workspace")
+                shell_plugin = _RolePlugin()
+                kernel.activate_plugin_object(shell_plugin, plugin_id="probe.shell")
+                plugin_voxel = _RolePlugin()
+                kernel.activate_plugin_object(plugin_voxel, plugin_id="probe.voxel")
+                unrelated = _RolePlugin()
+                kernel.activate_plugin_object(unrelated, plugin_id="probe.unrelated")
+                data_plugin = _RolePlugin()
+                kernel.activate_plugin_object(data_plugin, plugin_id="probe.data")
+                canvas_plugin = _RolePlugin()
+                kernel.activate_plugin_object(canvas_plugin, plugin_id="probe.canvas")
+
+                data_plugin.provide(CORE_DATA, data_impl)
+                canvas_plugin.provide(CORE_CANVAS, canvas_impl)
+                shell_plugin.provide(CORE_SHELL, shell_impl)
+                workspace_plugin.provide(CORE_WORKSPACE, workspace_impl)
+
+                # workspace -> data：list_sources / unload_source（工作区关闭根页路径）。
+                self.assertEqual(
+                    tuple(workspace_plugin.call(CORE_DATA, "list_sources")),
+                    ({"source_id": "src-1"},),
+                )
+                unloaded = workspace_plugin.call(CORE_DATA, "unload_source", "src-1")
+                self.assertTrue(unloaded.ok, getattr(unloaded, "message", unloaded))
+                self.assertEqual(data_impl.unloaded, ["src-1"])
+
+                # shell -> workspace：reorder_page（页序持久化恢复路径）。
+                reordered = shell_plugin.call(
+                    CORE_WORKSPACE, "reorder_page", "p1", "p2", before=True
+                )
+                self.assertTrue(reordered.ok, getattr(reordered, "message", reordered))
+                self.assertEqual(workspace_impl.reorder_calls, [("p1", "p2", True)])
+
+                # shell -> canvas：订阅刷新状态（状态栏阶段监视路径）。
+                statuses = []
+                failures = []
+                handle = shell_plugin.call(
+                    CORE_CANVAS,
+                    "subscribe_refresh_status",
+                    "v1",
+                    lambda phase, backend: statuses.append((phase, backend)),
+                    lambda request, message: failures.append((request, message)),
+                )
+                self.assertIsNotNone(handle)
+                self.assertEqual(len(canvas_impl.subscriptions), 1)
+                subscription = canvas_impl.subscriptions[0]
+                self.assertEqual(subscription["view_id"], "v1")
+                subscription["on_status"]("complete", "CPU")
+                self.assertEqual(statuses, [("complete", "CPU")])
+                handle.release()
+                self.assertTrue(subscription["released"])
+
+                # workspace -> shell：refresh_slots / build_context_menu。
+                self.assertIsNone(workspace_plugin.call(CORE_SHELL, "refresh_slots"))
+                self.assertEqual(shell_impl.refresh_calls, 1)
+                menu = workspace_plugin.call(
+                    CORE_SHELL, "build_context_menu", "page_tree.context_menu", None
+                )
+                self.assertEqual(menu, {"slot_id": "page_tree.context_menu"})
+                self.assertEqual(shell_impl.menu_calls, [("page_tree.context_menu", None)])
+
+                # 画布体事件抽样点数：插件仅可为自身登记，冒用他人 plugin_id 被拒。
+                plugin_voxel.call(
+                    CORE_CANVAS, "set_volume_event_point_limit", "probe.voxel", 12000
+                )
+                self.assertEqual(canvas_impl.point_limits, {"probe.voxel": 12000})
+                spoof = unrelated.call(
+                    CORE_CANVAS, "set_volume_event_point_limit", "probe.voxel", 999
+                )
+                self.assertFalse(bool(spoof))
+                self.assertEqual(getattr(spoof, "code", ""), "not_authorized")
+                self.assertEqual(canvas_impl.point_limits, {"probe.voxel": 12000})
+                plugin_voxel.call(
+                    CORE_CANVAS, "clear_volume_event_point_limit", "probe.voxel"
+                )
+                self.assertEqual(canvas_impl.point_limits, {})
+
+                # 无关插件仍被拒绝调用特权成员，且不改变任何宿主状态。
+                snapshot = (
+                    list(data_impl.sources),
+                    list(data_impl.unloaded),
+                    list(workspace_impl.reorder_calls),
+                    list(canvas_impl.attached),
+                    len(canvas_impl.subscriptions),
+                    shell_impl.refresh_calls,
+                    list(shell_impl.menu_calls),
+                    dict(canvas_impl.point_limits),
+                )
+                denied_calls = (
+                    ("core.data.list_sources", lambda: unrelated.call(CORE_DATA, "list_sources")),
+                    (
+                        "core.data.unload_source",
+                        lambda: unrelated.call(CORE_DATA, "unload_source", "src-1"),
+                    ),
+                    (
+                        "core.workspace.reorder_page",
+                        lambda: unrelated.call(CORE_WORKSPACE, "reorder_page", "p1", "p2"),
+                    ),
+                    (
+                        "core.canvas.subscribe_refresh_status",
+                        lambda: unrelated.call(
+                            CORE_CANVAS, "subscribe_refresh_status", "v1", lambda *_a: None
+                        ),
+                    ),
+                    (
+                        "core.canvas.attach_view",
+                        lambda: unrelated.call(CORE_CANVAS, "attach_view", "v-x", {}, None),
+                    ),
+                    (
+                        "core.shell.refresh_slots",
+                        lambda: unrelated.call(CORE_SHELL, "refresh_slots"),
+                    ),
+                    (
+                        "core.shell.build_context_menu",
+                        lambda: unrelated.call(
+                            CORE_SHELL, "build_context_menu", "page_tree.context_menu", None
+                        ),
+                    ),
+                )
+                for label, call in denied_calls:
+                    with self.subTest(label=label):
+                        denied = call()
+                        self.assertFalse(bool(denied), (label, denied))
+                        self.assertEqual(
+                            getattr(denied, "code", ""), "not_authorized", (label, denied)
+                        )
+                self.assertEqual(
+                    snapshot,
+                    (
+                        list(data_impl.sources),
+                        list(data_impl.unloaded),
+                        list(workspace_impl.reorder_calls),
+                        list(canvas_impl.attached),
+                        len(canvas_impl.subscriptions),
+                        shell_impl.refresh_calls,
+                        list(shell_impl.menu_calls),
+                        dict(canvas_impl.point_limits),
+                    ),
+                )
             finally:
                 kernel.shutdown()
 

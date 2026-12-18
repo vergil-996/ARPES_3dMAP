@@ -23,7 +23,6 @@ from bandscope.contracts.canvas import (
     EventAction,
     Handle2D,
     Handle3D,
-    Label3D,
     OverlayStyle,
     PointerEvent2D,
     PointerEvent3D,
@@ -31,6 +30,13 @@ from bandscope.contracts.canvas import (
     Text2D,
 )
 from bandscope.contracts.data import DataKind
+from bandscope.core.box_drag_3d import (
+    data_to_world_3d,
+    ray_axis_parameter,
+    ray_plane_intersection,
+    world_to_data_3d,
+)
+from bandscope.ui import theme
 from bandscope.contracts.errors import ErrorCode
 from bandscope.contracts.services import (
     CORE_CANVAS,
@@ -47,6 +53,7 @@ from bandscope.builtin.crop_selection.geometry import (
     move_bounds,
     resize_bounds,
 )
+from bandscope.builtin.crop_selection.selection_geometry import remap_selection
 from bandscope.builtin.crop_selection.model import (
     CROP_TOOL_ID,
     CropActionResult,
@@ -56,6 +63,7 @@ from bandscope.builtin.crop_selection.model import (
     EVENT_SELECTION_CHANGED,
     EVENT_TOOL_ACTIVATED,
     EVENT_TOOL_DEACTIVATED,
+    PATH_SLICE_PAGE_KIND,
     SELECTION_TOOL_ID,
     apply_selection,
     build_child_params,
@@ -74,16 +82,16 @@ _CROP_BOX_ID = f"{_BOX_PREFIX}:crop:box"
 _CROP_HANDLE_PREFIX = f"{_BOX_PREFIX}:crop:handle:"
 
 _ACTIVE_STYLE = OverlayStyle(
-    color="#ff8a00", alpha=1.0, line_width=2.0, fill=False, z_order=61, visible=True
+    color=theme.ACCENT, alpha=1.0, line_width=2.0, fill=False, z_order=61, visible=True
 )
 _INACTIVE_STYLE = OverlayStyle(
-    color="#5aa9ff", alpha=0.9, line_width=1.5, fill=False, z_order=60, visible=True
+    color=theme.ACCENT, alpha=1.0, line_width=2.0, fill=False, z_order=60, visible=True
 )
 _HANDLE_STYLE = OverlayStyle(
-    color="#ff8a00", alpha=1.0, line_width=1.0, fill=True, z_order=63, visible=True
+    color=theme.ACCENT, alpha=1.0, line_width=1.0, fill=True, z_order=63, visible=True
 )
 _LABEL_STYLE = OverlayStyle(
-    color="#ff8a00", alpha=1.0, line_width=1.0, fill=False, z_order=64, visible=True
+    color=theme.ACCENT, alpha=1.0, line_width=1.0, fill=False, z_order=64, visible=True
 )
 
 
@@ -98,6 +106,16 @@ class _ViewToolState:
 
 
 @dataclass
+class _RememberedViewTool:
+    """1.x 切焦记忆：视图失焦时记住其工具模式与浮窗状态，再聚焦回来时原样恢复。"""
+
+    tool_id: str
+    page_id: str = ""
+    popup_visible: bool = False
+    popup_position: Any = None
+
+
+@dataclass
 class _Gesture:
     tool_id: str
     selection_id: Optional[int]
@@ -109,6 +127,11 @@ class _Gesture:
     start_selection: Any
     last_selection: Any
     moved: bool = False
+    handle_world: Optional[Tuple[float, float, float]] = None
+    axis_press_s: Optional[float] = None
+    plane_point: Optional[Tuple[float, float, float]] = None
+    plane_normal: Optional[Tuple[float, float, float]] = None
+    plane_press_world: Optional[Tuple[float, float, float]] = None
 
 
 def _service_call(service: Any, name: str, *args: Any, **kwargs: Any) -> Any:
@@ -131,6 +154,7 @@ class CropSelectionManager:
         self._selection_controller = None
         self._controllers_ready = False
         self._views: Dict[str, _ViewToolState] = {}
+        self._remembered_views: Dict[str, _RememberedViewTool] = {}
         self._gestures: Dict[str, _Gesture] = {}
         self._buttons: Dict[str, List[Any]] = {}
         self._disposed = False
@@ -263,11 +287,18 @@ class CropSelectionManager:
             return None
 
     # ------------------------------------------------------------------ 工具栏按钮同步
+    def _is_tool_active_for_toolbar(self, tool_id: str) -> bool:
+        """工具栏置黑/置白只反映当前聚焦视图的活动工具，不串用后台视图状态。"""
+        active_view = self.active_view_id()
+        if active_view:
+            state = self._views.get(active_view)
+            return bool(state is not None and state.tool_id == str(tool_id))
+        return any(state.tool_id == str(tool_id) for state in self._views.values())
+
     def register_button(self, tool_id: str, button: Any) -> None:
         entries = self._buttons.setdefault(str(tool_id), [])
         entries.append(weakref.ref(button))
-        active = any(state.tool_id == str(tool_id) for state in self._views.values())
-        self._set_button_checked(button, active)
+        self._set_button_checked(button, self._is_tool_active_for_toolbar(str(tool_id)))
 
     @staticmethod
     def _set_button_checked(button: Any, checked: bool) -> None:
@@ -289,7 +320,7 @@ class CropSelectionManager:
         for tid in tool_ids:
             entries = self._buttons.get(tid, [])
             alive = []
-            active = any(state.tool_id == tid for state in self._views.values())
+            active = self._is_tool_active_for_toolbar(tid)
             for reference in entries:
                 button = reference() if callable(reference) else None
                 if button is None:
@@ -315,6 +346,8 @@ class CropSelectionManager:
         view_id = self.active_view_id()
         canvas = self._service(CORE_CANVAS)
         if not checked:
+            if view_id is not None:
+                self._remembered_views.pop(view_id, None)
             if view_id is not None and canvas is not None:
                 state = self._views.get(view_id)
                 if state is not None and state.tool_id == tool_id:
@@ -322,25 +355,41 @@ class CropSelectionManager:
                         canvas.deactivate_tool(view_id, reason="toolbar")
                     except Exception:
                         self.logger.debug("工具栏关闭工具失败", exc_info=True)
-            self._sync_buttons(tool_id)
+            self._sync_buttons()
             return False
         if view_id is None or canvas is None:
-            self._sync_buttons(tool_id)
+            self._sync_buttons()
             return False
+        page = self._page_for_view(view_id)
+        if not self._page_can_crop(page):
+            # G4-005：路径页/无数据页不可激活，保持按钮未勾选且不产生叠加层/草稿。
+            self._sync_buttons()
+            return False
+        self._remembered_views.pop(view_id, None)
         try:
             ok = bool(canvas.activate_tool(view_id, tool_id))
         except Exception:
             self.logger.exception("激活裁剪/框选工具失败")
             ok = False
         if not ok:
-            self._sync_buttons(tool_id)
+            self._sync_buttons()
             return False
         if str(kind) == "crop":
             self.show_popup_for_view(view_id, anchor=anchor_widget)
-        self._sync_buttons(tool_id)
+        self._sync_buttons()
         return True
 
     # ------------------------------------------------------------------ 工具生命周期
+    @staticmethod
+    def _page_can_crop(page: Any) -> bool:
+        """1.x 可用页：有数据源且不是路径切片页（1D/比较页由入口按钮禁用）。"""
+        if page is None:
+            return False
+        kind = str(getattr(page, "page_kind", "") or "")
+        if kind == PATH_SLICE_PAGE_KIND:
+            return False
+        return bool(getattr(page, "source_id", None))
+
     def tool_activated(self, tool_id: str, view_id: str) -> None:
         if self._disposed:
             return
@@ -349,6 +398,16 @@ class CropSelectionManager:
         if not view_id:
             return
         canvas = self._service(CORE_CANVAS)
+        page = self._page_for_view(view_id)
+        if not self._page_can_crop(page):
+            # 直接经画布激活也拒绝：立即退出工具，不登记状态、不建叠加层/草稿。
+            if canvas is not None:
+                try:
+                    canvas.deactivate_tool(view_id, reason="unsupported_page")
+                except Exception:
+                    self.logger.debug("拒绝不支持页面的工具激活失败", exc_info=True)
+            self._sync_buttons(tool_id)
+            return
         # 严格互斥：同一时刻全窗口只允许一个裁剪/框选模式；另一工具在别的视图上也退出。
         for other_view, state in list(self._views.items()):
             if other_view == view_id and state.tool_id == tool_id:
@@ -384,6 +443,7 @@ class CropSelectionManager:
             context=context,
             layer=layer,
         )
+        self._remembered_views.pop(view_id, None)
         self._views[view_id] = state
         self._gestures.pop(view_id, None)
         self._deactivate_other_controller(tool_id)
@@ -391,7 +451,7 @@ class CropSelectionManager:
             # 打开工具时保证当前页有且仅有一个默认草稿/首个框选。
             self._sync_controller_for_view(state, create_default=True)
         self.refresh_overlay(view_id)
-        self._sync_buttons(tool_id)
+        self._sync_buttons()
         self._publish(
             EVENT_TOOL_ACTIVATED,
             {
@@ -401,23 +461,59 @@ class CropSelectionManager:
             },
         )
 
+    def _capture_popup_memory(self, tool_id: str) -> Tuple[bool, Any]:
+        if not self._controllers_ready:
+            return False, None
+        controller = (
+            self._crop_controller
+            if tool_id == CROP_TOOL_ID
+            else self._selection_controller
+        )
+        popup = getattr(controller, "popup", None) if controller is not None else None
+        if popup is None:
+            return False, None
+        try:
+            visible = bool(
+                popup.isVisible() or getattr(popup, "_desired_visible", False)
+            )
+            if not visible:
+                return False, None
+            from PyQt5.QtCore import QPoint
+
+            return True, QPoint(popup.pos())
+        except Exception:
+            return False, None
+
     def tool_deactivated(self, tool_id: str, view_id: str, reason: str = "preempted") -> None:
         tool_id = str(tool_id)
         view_id = str(view_id)
+        reason_text = str(reason or "")
         state = self._views.get(view_id)
         if state is not None and state.tool_id == tool_id:
+            if reason_text == "view_unfocused":
+                popup_visible, popup_position = self._capture_popup_memory(tool_id)
+                self._remembered_views[view_id] = _RememberedViewTool(
+                    tool_id=tool_id,
+                    page_id=state.page_id,
+                    popup_visible=popup_visible,
+                    popup_position=popup_position,
+                )
+            else:
+                self._remembered_views.pop(view_id, None)
             self._views.pop(view_id, None)
             self._gestures.pop(view_id, None)
             self._release_layer(state.layer)
+        elif reason_text != "view_unfocused":
+            self._remembered_views.pop(view_id, None)
         remaining = [item for item in self._views.values() if item.tool_id == tool_id]
         if not remaining:
             self._deactivate_controller_for(tool_id)
         else:
             self._sync_controller_for_view(remaining[-1], create_default=False)
-        self._sync_buttons(tool_id)
+        self._sync_buttons()
         self._publish(
             EVENT_TOOL_DEACTIVATED,
-            {"view_id": view_id, "tool_id": tool_id, "reason": str(reason)},
+            {"view_id": view_id, "tool_id": tool_id, "reason": reason_text},
         )
 
     def _deactivate_controller_for(self, tool_id: str) -> None:
@@ -565,7 +661,11 @@ class CropSelectionManager:
                 x0, x1 = sorted((bounds[0], bounds[1]))
                 y0, y1 = sorted((bounds[2], bounds[3]))
                 e0, e1 = sorted((bounds[4], bounds[5]))
-                style = _ACTIVE_STYLE if active else _INACTIVE_STYLE
+                style = replace(
+                    _ACTIVE_STYLE if active else _INACTIVE_STYLE,
+                    color=theme.ACCENT,
+                    dim_volume=True,
+                )
                 box_id = self._box_id(selection_id)
                 items.append(
                     Box3D(
@@ -575,39 +675,31 @@ class CropSelectionManager:
                         style=style,
                     )
                 )
-                if label:
-                    items.append(
-                        Label3D(
-                            f"{_BOX_PREFIX}:selection:{selection_id}:label",
-                            label_position((x0, x1, y0, y1, e0, e1), "3d"),
-                            label,
-                            style=_LABEL_STYLE,
-                        )
-                    )
+                # 3D 视图不绘制区域标记（Z1 等）：盒框只保留线框与手柄，标号仍在浮窗标题里。
                 if active:
                     for name, xyz in handle_layout((x0, x1, y0, y1, e0, e1), "3d").items():
                         items.append(
                             Handle3D(
                                 self._handle_id(selection_id, name),
                                 xyz,
-                                radius_px=8.0,
+                                radius_px=12.0,
                                 cursor=handle_cursor(name),
-                                style=_HANDLE_STYLE,
+                                style=replace(_HANDLE_STYLE, color=theme.ACCENT, outline_color=theme.BG_2),
                             )
                         )
             else:
                 x0, x1 = sorted((bounds[0], bounds[1]))
                 y0, y1 = sorted((bounds[2], bounds[3]))
-                style = _ACTIVE_STYLE if active else _INACTIVE_STYLE
+                style = replace(_ACTIVE_STYLE if active else _INACTIVE_STYLE, color=theme.ACCENT)
                 box_id = self._box_id(selection_id)
-                items.append(Rect2D(box_id, x0, y0, x1, y1, style=style))
+                items.append(Rect2D(box_id, x0, y0, x1, y1, style=replace(style, outline_color=theme.BG_2)))
                 if label:
                     items.append(
                         Text2D(
                             f"{_BOX_PREFIX}:selection:{selection_id}:label",
                             label_position((x0, x1, y0, y1), "2d"),
                             label,
-                            style=_LABEL_STYLE,
+                            style=replace(_LABEL_STYLE, color=theme.ACCENT, outline_color=theme.BG_2),
                         )
                     )
                 if active:
@@ -616,9 +708,12 @@ class CropSelectionManager:
                             Handle2D(
                                 self._handle_id(selection_id, name),
                                 xy,
-                                hit_radius_px=8.0,
+                                hit_radius_px=10.0,
                                 cursor=handle_cursor(name),
-                                style=_HANDLE_STYLE,
+                                style=replace(
+                                    _HANDLE_STYLE, color=theme.ACCENT, outline_color=theme.BG_2,
+                                    square_handle=len(name) <= 2,
+                                ),
                             )
                         )
         return items
@@ -652,6 +747,9 @@ class CropSelectionManager:
                 self._selection_controller.remove_page(page_id)
             except Exception:
                 pass
+        for remembered_vid, entry in list(self._remembered_views.items()):
+            if entry.page_id == page_id:
+                self._remembered_views.pop(remembered_vid, None)
         for view_id, state in list(self._views.items()):
             if state.page_id == page_id:
                 canvas = self._service(CORE_CANVAS)
@@ -664,18 +762,62 @@ class CropSelectionManager:
                     self._views.pop(view_id, None)
                     self._gestures.pop(view_id, None)
                     self._release_layer(state.layer)
-                    self._sync_buttons(state.tool_id)
+                    self._sync_buttons()
 
-    def on_workspace_focus_changed(self, payload: Mapping[str, Any]) -> None:
-        """焦点切换：把控制器同步到仍持有活动工具的聚焦视图。"""
+    def on_workspace_view_closed(self, payload: Mapping[str, Any]) -> None:
+        """视图关闭：清理该视图的失焦工具记忆。"""
         if self._disposed or not isinstance(payload, Mapping):
             return
         view_id = str(payload.get("view_id") or "")
-        state = self._views.get(view_id)
-        if state is None or state.context is None:
+        if view_id:
+            self._remembered_views.pop(view_id, None)
+
+    def on_workspace_focus_changed(self, payload: Mapping[str, Any]) -> None:
+        """焦点切换：按 1.x 切焦记忆恢复该视图的工具模式、浮窗与工具栏按钮状态。"""
+        if self._disposed or not isinstance(payload, Mapping):
             return
-        self._sync_controller_for_view(state)
-        self.refresh_overlay(view_id)
+        view_id = str(payload.get("view_id") or "")
+        page_id = str(payload.get("page_id") or "")
+        state = self._views.get(view_id) if view_id else None
+        if state is not None:
+            if page_id and state.page_id and page_id != state.page_id:
+                canvas = self._service(CORE_CANVAS)
+                if canvas is not None:
+                    try:
+                        canvas.deactivate_tool(view_id, reason="page_switched")
+                    except Exception:
+                        pass
+            elif state.context is not None:
+                self._sync_controller_for_view(state)
+                self.refresh_overlay(view_id)
+            self._sync_buttons()
+            return
+        remembered = self._remembered_views.pop(view_id, None) if view_id else None
+        if remembered is not None:
+            page = self._page_for_view(view_id)
+            current_page_id = str(getattr(page, "page_id", "") or page_id or "")
+            if (
+                page is not None
+                and self._page_can_crop(page)
+                and (not remembered.page_id or current_page_id == remembered.page_id)
+            ):
+                canvas = self._service(CORE_CANVAS)
+                if canvas is not None:
+                    ok = False
+                    try:
+                        ok = bool(canvas.activate_tool(view_id, remembered.tool_id))
+                    except Exception:
+                        self.logger.debug("切焦恢复裁剪/框选工具失败", exc_info=True)
+                    if ok and remembered.popup_visible:
+                        if remembered.popup_position is not None:
+                            self.show_popup_for_view(
+                                view_id,
+                                global_pos=remembered.popup_position,
+                                clamp_to_view=False,
+                            )
+                        else:
+                            self.show_popup_for_view(view_id)
+        self._sync_buttons()
 
     # ------------------------------------------------------------------ 信号回调
     def _on_crop_selection_changed(self) -> None:
@@ -752,7 +894,31 @@ class CropSelectionManager:
         return active
 
     # ------------------------------------------------------------------ 弹窗
-    def show_popup_for_view(self, view_id: str, *, anchor: Any = None) -> bool:
+    def _show_popup_at_release(self, state: _ViewToolState, event: Any) -> bool:
+        """1.x 左键轻点：在抬起处呼出浮窗。
+
+        指针事件契约只带视口坐标，插件拿不到视图的全局矩形（画布服务的非契约方法会被
+        服务代理拒绝），所以用 Qt 的全局光标位置当作抬起处：真实鼠标输入时它就是抬起点。
+        落点只按屏幕夹紧，不再夹进视图（1.x 会夹进视图）。
+        """
+        global_pos = None
+        try:
+            from PyQt5.QtGui import QCursor
+
+            global_pos = QCursor.pos()
+        except Exception:
+            global_pos = None
+        return self.show_popup_for_view(state.view_id, global_pos=global_pos)
+
+    def show_popup_for_view(
+        self,
+        view_id: str,
+        *,
+        anchor: Any = None,
+        global_pos: Any = None,
+        clamp_to_view: bool = True,
+    ) -> bool:
+        """显示工具浮窗：给了 ``global_pos`` 就在该处呼出（1.x 左键轻点），否则贴工具按钮。"""
         state = self._views.get(str(view_id))
         if state is None or state.context is None:
             return False
@@ -763,15 +929,36 @@ class CropSelectionManager:
                 if crop.page_id != state.page_id or crop.selection_for_page(state.page_id) is None:
                     return False
                 crop._sync_popup()
-                widget = anchor if anchor is not None else self._first_button(CROP_TOOL_ID)
-                crop.popup.show_near(widget, view_key=state.view_id, view_rect=None)
-                return True
-            selection = self.selection_controller
-            if selection.page_id != state.page_id or selection.active_selection_id is None:
-                return False
-            selection._sync_popup()
-            widget = anchor if anchor is not None else self._first_button(SELECTION_TOOL_ID)
-            selection.popup.show_near(widget, view_key=state.view_id, view_rect=None)
+                popup = crop.popup
+                tool_id = CROP_TOOL_ID
+            else:
+                selection = self.selection_controller
+                if selection.page_id != state.page_id or selection.active_selection_id is None:
+                    return False
+                selection._sync_popup()
+                popup = selection.popup
+                tool_id = SELECTION_TOOL_ID
+            from PyQt5.QtCore import QRect
+            from PyQt5.QtWidgets import QWidget
+
+            widget = anchor if anchor is not None else self._first_button(tool_id)
+            view_rect = None
+            if isinstance(widget, QWidget):
+                toolbar = widget.window()
+                target = getattr(toolbar, "target_widget", None)
+                owner = toolbar.parentWidget() or toolbar
+                if popup.parentWidget() is not owner:
+                    popup.setParent(owner, popup.windowFlags())
+                if isinstance(target, QWidget):
+                    view_rect = QRect(target.mapToGlobal(target.rect().topLeft()), target.size())
+            if global_pos is not None:
+                popup.show_at(
+                    global_pos,
+                    view_key=state.view_id,
+                    view_rect=view_rect if clamp_to_view else None,
+                )
+            else:
+                popup.show_near(widget, view_key=state.view_id, view_rect=view_rect)
             return True
         except Exception:
             self.logger.debug("显示裁剪/框选浮窗失败", exc_info=True)
@@ -816,8 +1003,6 @@ class CropSelectionManager:
         if phase == "press":
             if str(event.button) != "left":
                 return EventAction.PASS_THROUGH
-            if getattr(event, "data_xy", None) is None:
-                return EventAction.PASS_THROUGH
             target = self._resolve_target_2d(state, event)
             if target is None:
                 return EventAction.PASS_THROUGH
@@ -825,8 +1010,15 @@ class CropSelectionManager:
             selection = self._selection_for_state(state, selection_id)
             if selection is None:
                 return EventAction.PASS_THROUGH
+            if getattr(event, "data_xy", None) is not None:
+                data = tuple(float(v) for v in event.data_xy)
+            else:
+                layout = handle_layout(selection.bounds, "2d")
+                fallback = layout.get(handle_name) or layout.get("c")
+                if fallback is None:
+                    return EventAction.PASS_THROUGH
+                data = tuple(float(v) for v in fallback)
             self._activate_selection_id(state, selection_id)
-            data = tuple(float(v) for v in event.data_xy)
             gesture = _Gesture(
                 tool_id=state.tool_id,
                 selection_id=selection_id,
@@ -860,7 +1052,7 @@ class CropSelectionManager:
             gesture.moved = gesture.moved or self._moved_beyond_slop(gesture, event)
             self._commit_gesture(state, gesture)
             if not gesture.moved:
-                self.show_popup_for_view(view_id)
+                self._show_popup_at_release(state, event)
             return EventAction.CONSUME
         return EventAction.PASS_THROUGH
 
@@ -897,6 +1089,12 @@ class CropSelectionManager:
         return None
 
     # ---- 3D 指针 ---------------------------------------------------------
+    @staticmethod
+    def _handle_axis_index(handle: str) -> Optional[int]:
+        if len(handle) >= 2 and handle[0] in ("x", "y", "e") and handle[1] in ("0", "1"):
+            return {"x": 0, "y": 1, "e": 2}[handle[0]]
+        return None
+
     def _handle_pointer_3d(self, state: _ViewToolState, event: PointerEvent3D) -> EventAction:
         view_id = state.view_id
         phase = str(event.phase)
@@ -911,13 +1109,52 @@ class CropSelectionManager:
             if selection is None:
                 return EventAction.PASS_THROUGH
             self._activate_selection_id(state, selection_id)
-            current = self._pointer_data_3d(state.view_id, event)
+            layout = handle_layout(selection.bounds, "3d")
+            handle_data = layout.get(handle_name) or layout.get("c")
+            coords = (state.context or {}).get("coords") or {}
+            axes = tuple(getattr(selection, "axes", ("X", "Y", "E")) or ("X", "Y", "E"))
+            ray = getattr(event, "ray", None)
+            single_point_ray = (
+                ray is not None
+                and ray.entry_data is not None
+                and ray.entry_data == ray.exit_data
+            )
+            current = self._pointer_data_3d(state.view_id, event) if single_point_ray else None
             if current is None:
-                layout = handle_layout(selection.bounds, "3d")
-                fallback = layout.get(handle_name) or layout.get("c")
-                if fallback is None:
-                    return EventAction.PASS_THROUGH
-                current = tuple(float(v) for v in fallback)
+                if handle_data is not None:
+                    current = tuple(float(v) for v in handle_data)
+                else:
+                    current = self._pointer_data_3d(state.view_id, event)
+            if current is None:
+                return EventAction.PASS_THROUGH
+
+            handle_world = None
+            axis_press_s = None
+            plane_point = None
+            plane_normal = None
+            plane_press_world = None
+            if handle_data is not None and coords:
+                handle_world = data_to_world_3d(coords, handle_data, axes)
+            if handle_world is not None and ray is not None:
+                axis_idx = self._handle_axis_index(handle_name)
+                if axis_idx is not None:
+                    axis_press_s = ray_axis_parameter(
+                        ray.origin_world, ray.direction_world, handle_world, axis_idx
+                    )
+                else:
+                    direction = np.asarray(ray.direction_world, dtype=np.float64)
+                    norm = float(np.linalg.norm(direction))
+                    if norm > 1e-15:
+                        plane_normal = tuple(float(v) for v in (direction / norm))
+                        plane_point = (
+                            tuple(float(v) for v in event.hit_world_xyz)
+                            if getattr(event, "hit_world_xyz", None) is not None
+                            else handle_world
+                        )
+                        plane_press_world = ray_plane_intersection(
+                            ray.origin_world, ray.direction_world, plane_point, plane_normal
+                        )
+
             gesture = _Gesture(
                 tool_id=state.tool_id,
                 selection_id=selection_id,
@@ -928,6 +1165,11 @@ class CropSelectionManager:
                 press_viewport=(float(event.viewport_xy[0]), float(event.viewport_xy[1])),
                 start_selection=selection,
                 last_selection=selection,
+                handle_world=handle_world,
+                axis_press_s=axis_press_s,
+                plane_point=plane_point,
+                plane_normal=plane_normal,
+                plane_press_world=plane_press_world,
             )
             self._gestures[view_id] = gesture
             return EventAction.CONSUME
@@ -935,7 +1177,7 @@ class CropSelectionManager:
             gesture = self._gestures.get(view_id)
             if gesture is None:
                 return EventAction.PASS_THROUGH
-            current = self._pointer_data_3d(view_id, event)
+            current = self._drag_data_3d(state, gesture, event)
             if current is not None:
                 gesture.last_data = current
             gesture.moved = gesture.moved or self._moved_beyond_slop(gesture, event)
@@ -945,16 +1187,89 @@ class CropSelectionManager:
             gesture = self._gestures.pop(view_id, None)
             if gesture is None:
                 return EventAction.PASS_THROUGH
-            current = self._pointer_data_3d(view_id, event)
+            current = self._drag_data_3d(state, gesture, event)
             if current is not None:
                 gesture.last_data = current
                 self._apply_gesture_update(state, gesture, current)
             gesture.moved = gesture.moved or self._moved_beyond_slop(gesture, event)
             self._commit_gesture(state, gesture)
             if not gesture.moved:
-                self.show_popup_for_view(view_id)
+                self._show_popup_at_release(state, event)
             return EventAction.CONSUME
         return EventAction.PASS_THROUGH
+
+    def _drag_data_3d(self, state, gesture, event):
+        # 单点合成射线（离屏测试）直接返回精确数据点；真实 3D 相机射线沿面法轴或视平面无界拖动。
+        ray = getattr(event, "ray", None)
+        if ray is not None and ray.entry_data is not None and ray.entry_data == ray.exit_data:
+            return self._pointer_data_3d(state.view_id, event)
+        coords = (state.context or {}).get("coords") or {}
+        axes = tuple(getattr(gesture.start_selection, "axes", ("X", "Y", "E")) or ("X", "Y", "E"))
+        axis_idx = self._handle_axis_index(gesture.handle)
+        if (
+            axis_idx is not None
+            and ray is not None
+            and coords
+            and gesture.handle_world is not None
+            and gesture.axis_press_s is not None
+        ):
+            s_cur = ray_axis_parameter(
+                ray.origin_world, ray.direction_world, gesture.handle_world, axis_idx
+            )
+            if s_cur is not None:
+                new_world = list(gesture.handle_world)
+                new_world[axis_idx] = float(new_world[axis_idx]) + (float(s_cur) - float(gesture.axis_press_s))
+                mapped = world_to_data_3d(coords, new_world, axes)
+                if mapped is not None:
+                    return mapped
+        if (
+            gesture.handle == "c"
+            and ray is not None
+            and coords
+            and gesture.handle_world is not None
+            and gesture.plane_point is not None
+            and gesture.plane_normal is not None
+            and gesture.plane_press_world is not None
+        ):
+            cur_world = ray_plane_intersection(
+                ray.origin_world, ray.direction_world, gesture.plane_point, gesture.plane_normal
+            )
+            if cur_world is not None:
+                shifted_world = tuple(
+                    float(gesture.handle_world[i])
+                    + (float(cur_world[i]) - float(gesture.plane_press_world[i]))
+                    for i in range(3)
+                )
+                mapped = world_to_data_3d(coords, shifted_world, axes)
+                if mapped is not None:
+                    return mapped
+        if gesture.handle == "c":
+            return self._pointer_data_3d(state.view_id, event)
+        bounds = gesture.start_selection.bounds
+        layout = handle_layout(bounds, "3d")
+        start = layout[gesture.handle]
+        opposite = layout[gesture.handle[0] + ("0" if gesture.handle[1] == "1" else "1")]
+        canvas = self._service(CORE_CANVAS)
+        endpoints = []
+        for point in (start, opposite):
+            world = canvas.map_3d_data_to_world(state.view_id, point) if canvas is not None else None
+            if world is None and coords:
+                world = data_to_world_3d(coords, point, axes)
+            display = (
+                canvas.map_3d_world_to_display(state.view_id, world)
+                if canvas is not None and world is not None
+                else None
+            )
+            if display is None:
+                return self._pointer_data_3d(state.view_id, event)
+            endpoints.append(np.asarray(display))
+        direction = endpoints[1] - endpoints[0]
+        length_squared = float(direction @ direction)
+        if length_squared < 1.0:
+            return start
+        motion = np.asarray(event.viewport_xy) - gesture.press_viewport
+        fraction = float(motion @ direction) / length_squared
+        return tuple(a + fraction * (b - a) for a, b in zip(start, opposite))
 
     def _resolve_target_3d(
         self, state: _ViewToolState, event: PointerEvent3D
@@ -964,17 +1279,22 @@ class CropSelectionManager:
         parsed = self._parse_hit_ids(hit_overlay, hit_handle)
         if parsed is not None:
             return parsed
-        # 未预填命中信息时按可视投影近似判断手柄/盒体。
+        # 未预填命中信息时按可视投影近似判断手柄/盒体（含无界外推与最近手柄择优）。
         canvas = self._service(CORE_CANVAS)
         viewport = getattr(event, "viewport_xy", None)
         candidates = self._selection_candidates(state)
+        coords = (state.context or {}).get("coords") or {}
         if canvas is not None and viewport is not None:
+            best_handle = None
             for selection_id, selection, active in reversed(candidates):
                 if not active:
                     continue
+                axes = tuple(getattr(selection, "axes", ("X", "Y", "E")) or ("X", "Y", "E"))
                 for name, xyz in handle_layout(selection.bounds, "3d").items():
                     try:
                         world = canvas.map_3d_data_to_world(state.view_id, xyz)
+                        if world is None and coords:
+                            world = data_to_world_3d(coords, xyz, axes)
                         display = (
                             canvas.map_3d_world_to_display(state.view_id, world)
                             if world is not None
@@ -984,8 +1304,11 @@ class CropSelectionManager:
                         display = None
                     if display is None:
                         continue
-                    if math.hypot(display[0] - viewport[0], display[1] - viewport[1]) <= 8.0:
-                        return selection_id, name
+                    dist = math.hypot(display[0] - viewport[0], display[1] - viewport[1])
+                    if dist <= 12.0 and (best_handle is None or dist < best_handle[0]):
+                        best_handle = (dist, selection_id, name)
+            if best_handle is not None:
+                return best_handle[1], best_handle[2]
         data_xyz = self._ray_entry_data(event)
         if data_xyz is not None:
             for selection_id, selection, _active in reversed(candidates):
@@ -1533,6 +1856,121 @@ class CropSelectionManager:
             "entries": entries,
         }
 
+    # ------------------------------------------------------------------ 几何换算（定标 / 改轴）
+    def _refresh_overlays_for_page_ids(self, page_ids: Sequence[Any]) -> None:
+        target = {str(page_id) for page_id in page_ids or ()}
+        for state in list(self._views.values()):
+            if str(getattr(state, "page_id", "") or "") in target:
+                self.refresh_overlay(state.view_id)
+
+    def remap_page_geometry(
+        self,
+        page_ids: Any,
+        old_coords: Any = None,
+        new_coords: Any = None,
+        *,
+        clear: bool = False,
+        on_error_clear: bool = False,
+    ) -> Dict[str, Any]:
+        """把指定页面的框选条目与裁剪草稿换算到新坐标；clear 清空。"""
+        if self._disposed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
+        pages = [page_id for page_id in (page_ids or ()) if page_id is not None]
+        if not pages:
+            return {"ok": True, "remapped": 0, "cleared": 0, "snapshot": None}
+        self._ensure_controllers()
+        crop = self._crop_controller
+        selection = self._selection_controller
+        old_map = dict(old_coords) if isinstance(old_coords, Mapping) else {}
+        new_map = dict(new_coords) if isinstance(new_coords, Mapping) else {}
+
+        def mapper(item: Any) -> Any:
+            return remap_selection(item, old_map, new_map)
+
+        draft_snapshot = crop.geometry_snapshot(pages)
+        selection_snapshot = selection.geometry_snapshot(pages)
+        snapshot = {"draft": draft_snapshot, "selection": selection_snapshot}
+        try:
+            draft_result = crop.remap_drafts(pages, mapper, clear=bool(clear))
+            selection_result = selection.remap_page_selections(
+                pages, mapper, clear=bool(clear)
+            )
+        except Exception as exc:
+            if on_error_clear:
+                try:
+                    crop.remap_drafts(pages, None, clear=True)
+                    selection.remap_page_selections(pages, None, clear=True)
+                except Exception:
+                    crop.restore_drafts(draft_snapshot)
+                    selection.restore_page_selections(selection_snapshot)
+                    return {
+                        "ok": False,
+                        "code": ErrorCode.INVALID_PARAMS.value,
+                        "message": f"无法换算框选范围：{exc}",
+                    }
+                cleared = sum(
+                    1 for value in draft_snapshot.values() if value is not None
+                ) + sum(
+                    len(state.get("entries") or ())
+                    for state in selection_snapshot.values()
+                    if isinstance(state, Mapping)
+                )
+                self._refresh_overlays_for_page_ids(pages)
+                return {
+                    "ok": True,
+                    "remapped": 0,
+                    "cleared": cleared,
+                    "snapshot": snapshot,
+                    "cleared_on_error": True,
+                }
+            crop.restore_drafts(draft_snapshot)
+            selection.restore_page_selections(selection_snapshot)
+            self._refresh_overlays_for_page_ids(pages)
+            return {
+                "ok": False,
+                "code": ErrorCode.INVALID_PARAMS.value,
+                "message": f"无法换算框选范围：{exc}",
+            }
+        self._refresh_overlays_for_page_ids(pages)
+        return {
+            "ok": True,
+            "remapped": int(draft_result.get("remapped", 0))
+            + int(selection_result.get("remapped", 0)),
+            "cleared": int(draft_result.get("cleared", 0))
+            + int(selection_result.get("cleared", 0)),
+            "snapshot": snapshot,
+        }
+
+    def restore_page_geometry(self, snapshot: Any) -> Dict[str, Any]:
+        if self._disposed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
+        if not isinstance(snapshot, Mapping):
+            return {"ok": True}
+        self._ensure_controllers()
+        draft_snapshot = snapshot.get("draft")
+        selection_snapshot = snapshot.get("selection")
+        draft_snapshot = dict(draft_snapshot) if isinstance(draft_snapshot, Mapping) else {}
+        selection_snapshot = (
+            dict(selection_snapshot) if isinstance(selection_snapshot, Mapping) else {}
+        )
+        self._crop_controller.restore_drafts(draft_snapshot)
+        self._selection_controller.restore_page_selections(selection_snapshot)
+        page_ids = list(dict.fromkeys(list(draft_snapshot) + list(selection_snapshot)))
+        self._refresh_overlays_for_page_ids(page_ids)
+        return {"ok": True}
+
+    def command_remap_selections(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.remap_page_geometry(
+            kwargs.get("page_ids") or (),
+            kwargs.get("old_coords") or {},
+            kwargs.get("new_coords") or {},
+            clear=bool(kwargs.get("clear")),
+            on_error_clear=bool(kwargs.get("on_error_clear")),
+        )
+
+    def command_restore_selections(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.restore_page_geometry(kwargs.get("snapshot"))
+
     def command_add_selection(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
         if not view_id:
@@ -1570,6 +2008,7 @@ class CropSelectionManager:
             self._release_layer(state.layer)
             state.layer = None
         self._views.clear()
+        self._remembered_views.clear()
         self._gestures.clear()
         self._buttons.clear()
         if self._controllers_ready:

@@ -123,6 +123,7 @@ class Parity2Case(unittest.TestCase):
         self.ar.export_dir = self.export_dir
         self.provider_store = FakeProviderStore()
         self.ar.set_provider_store(self.provider_store)
+        self.ar.config.model_fetcher = lambda key, endpoint: []
         self.ar.skill_store = SkillStore(root=self.tmp / "skills")
         self.ar.set_authorization_level("auto")
         self.ar.config.set_unsaved(
@@ -135,6 +136,7 @@ class Parity2Case(unittest.TestCase):
         except Exception:
             pass
         for _ in range(3):
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
             self.app.processEvents()
         self._tmp.cleanup()
 
@@ -861,8 +863,8 @@ class RichDialogAndHelpersTests(Parity2Case):
         fold_body = reasoning_folds[0].findChild(QtWidgets.QTextBrowser, "agent_message_reasoning_body")
         self.assertIsNotNone(fold_body)
         self.assertIn("先确认页面。", fold_body.toPlainText())
-        assistant_labels = dialog.feed.findChildren(QtWidgets.QLabel, "agent_message_assistant")
-        self.assertTrue(any("界面回合完成。" in label.text() for label in assistant_labels))
+        assistant_labels = dialog.feed.findChildren(QtWidgets.QTextBrowser, "agent_message_assistant")
+        self.assertTrue(any("界面回合完成。" in label.toPlainText() for label in assistant_labels))
 
         # 流式增量实时气泡。
         dialog._apply_delta({"kind": "reasoning_content", "text": "中间推理"})
@@ -892,14 +894,17 @@ class RichDialogAndHelpersTests(Parity2Case):
         dialog._update_suggest()
         self.assertTrue(dialog._choose_suggest(0))
         self.assertEqual(dialog.controller.builtin, "plan")
-        self.assertEqual(dialog.builtin_combo.currentData(), "plan")
 
         # 数据源气泡与目录选择。
         dialog._refresh_sources()
-        self.assertIn("1", dialog.source_bubble.text())
-        self.assertEqual(dialog.selected_sources(), [source_id])
+        self.assertEqual(dialog.source_bubble.text(), "数据源 · 0 ▾")
         menu = dialog._source_menu()
-        self.assertTrue(any(action.isCheckable() for action in menu.actions()))
+        source = next(action for action in menu.actions() if action.data() == source_id)
+        self.assertIn(self.ar.workspace.list_sources()[0].display_name, source.text())
+        self.assertFalse(source.isChecked())
+        source.trigger()
+        self.assertEqual(dialog.source_bubble.text(), "数据源 · 1 ▾")
+        self.assertEqual(dialog.selected_sources(), [source_id])
         dialog.toggle_source(source_id, False)
         self.assertEqual(dialog.selected_sources(), [])
         self.assertEqual(self.ar.selected_sources(dialog.controller.session_id), [])
@@ -951,8 +956,7 @@ class RichDialogAndHelpersTests(Parity2Case):
 
         with mock.patch.object(QtWidgets.QMenu, "exec_", fake_exec):
             dialog._session_menu(QtCore.QPoint(0, 0))
-        for expected in ("重命名…", "导出会话…", "删除会话", "标记未读", "标记已读"):
-            self.assertIn(expected, captured_menu)
+        self.assertEqual(captured_menu, ["重命名", "导出…", "删除"])
         self.ar.mark_unread(first_id)
         dialog.refresh_sessions()
         row_text = next(dialog.session_list.item(i).text() for i in range(dialog.session_list.count())
@@ -1007,16 +1011,18 @@ class RichDialogAndHelpersTests(Parity2Case):
         pet2.set_wanted(True)
         self.assertTrue(pet2.wanted())
 
-        # 滚轮锁：未获焦点时忽略事件。
+        # 获得焦点后滚动页面也不能更改模型、授权或数字设置。
         combo = WheelLockedComboBox()
         combo.addItems(["a", "b"])
         spin = WheelLockedSpinBox()
         spin.setRange(0, 10)
         ignored = []
         fake_event = type("FakeWheel", (), {"ignore": lambda self: ignored.append(True)})()
-        combo.wheelEvent(fake_event)
-        spin.wheelEvent(fake_event)
-        self.assertEqual(len(ignored), 2)
+        for focused in (False, True):
+            for control in (combo, spin):
+                with mock.patch.object(control, "hasFocus", return_value=focused):
+                    control.wheelEvent(fake_event)
+        self.assertEqual(len(ignored), 4)
 
         # 宽度辅助与流式布局。
         font = QtGui.QFont()

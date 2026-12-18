@@ -18,10 +18,10 @@ from pathlib import Path
 
 from .tools import LIBRARY_TOOLS, TOOLS
 from bandscope.app_metadata import APP_NAME
+from bandscope.contracts.plugin import PLUGIN_ID_PATTERN
 
 VERSION = 1
 _ID = re.compile(r"[0-9a-f]{32}")
-_PROJECT_ID = re.compile(r"[a-z][a-z0-9_-]{1,47}")
 _KINDS = ("user", "assistant", "reasoning", "tool", "notice", "approval",
           "question", "plan", "goal", "plugin", "skill", "choice", "permission")
 _CARD_KINDS = ("question", "plan", "goal", "plugin", "skill", "choice", "permission")
@@ -473,7 +473,7 @@ class Session:
         mode = data.get("work_mode")
         session.work_mode = mode if mode in ("analysis", "authoring") else "analysis"
         project = data.get("project_id")
-        session.project_id = project if isinstance(project, str) and _PROJECT_ID.fullmatch(project) else ""
+        session.project_id = project if isinstance(project, str) and PLUGIN_ID_PATTERN.fullmatch(project) else ""
         session.task = _task(data.get("task"))
         session.target = _target(data.get("target"))
         session.saved = True

@@ -114,6 +114,9 @@ class OffscreenCanvas2DTestSurface:
         effective_flip = bool(e_flipped or getattr(snapshot, "e_flipped", False))
         effective_z_rotated = bool(z_rotated or getattr(snapshot, "z_rotated", False))
         rotation_deg = float(getattr(snapshot, "rotation_deg", 0.0) or 0.0)
+        if (getattr(snapshot, "metadata", None) or {}).get("rotation_applied"):
+            rotation_deg = 0.0
+            effective_z_rotated = False
         if abs(rotation_deg) < 1e-12 and effective_z_rotated:
             rotation_deg = 90.0
         transform = Map2DTransform(

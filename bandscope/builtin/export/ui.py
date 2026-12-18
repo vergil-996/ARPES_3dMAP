@@ -42,6 +42,111 @@ def _formats_for(ctx: Any, page_id: str) -> List[str]:
         return []
 
 
+_DATA_FORMAT_ORDER = ("mat", "npz", "txt", "csv")
+_DATA_FILTER_LABELS = {
+    "mat": "MATLAB Files (*.mat)",
+    "npz": "NumPy Files (*.npz)",
+    "txt": "Text Files (*.txt)",
+    "csv": "CSV Files (*.csv)",
+}
+
+
+def _data_formats(formats: Any) -> List[str]:
+    result: List[str] = []
+    for item in formats or ():
+        text = str(item or "").strip().lower()
+        if text in _DATA_FORMAT_ORDER and text not in result:
+            result.append(text)
+    return result
+
+
+def _format_from_filter(text: Any, data_formats: List[str]) -> str:
+    lower = str(text or "").lower()
+    if not lower:
+        return ""
+    for fmt in data_formats:
+        if f"*.{fmt}" in lower:
+            return fmt
+    for fmt in _DATA_FORMAT_ORDER:
+        if f"*.{fmt}" in lower:
+            return fmt
+    stripped = lower.strip()
+    return stripped if stripped in _DATA_FORMAT_ORDER else ""
+
+
+def _resolve_export_target(
+    path: str, selected_filter: str, data_formats: List[str], requested: str = ""
+) -> tuple:
+    filter_fmt = _format_from_filter(selected_filter, data_formats)
+    extension = os.path.splitext(path)[1].lstrip(".").lower()
+    if filter_fmt and filter_fmt in data_formats:
+        fmt = filter_fmt
+    elif extension in data_formats:
+        fmt = extension
+    elif requested and requested in data_formats:
+        fmt = requested
+    else:
+        fmt = data_formats[0]
+    root, current = os.path.splitext(path)
+    if current.lstrip(".").lower() != fmt:
+        path = root + "." + fmt
+    return path, fmt
+
+
+def _dialog_spec(ctx: Any, page_id: str) -> Dict[str, Any]:
+    service = _resolve(ctx, CORE_EXPORT)
+    spec = None
+    getter = getattr(service, "dialog_spec", None) if service is not None else None
+    if callable(getter):
+        try:
+            candidate = getter(page_id)
+            if isinstance(candidate, Mapping):
+                spec = candidate
+        except Exception:
+            spec = None
+    formats = _formats_for(ctx, page_id)
+    if isinstance(spec, Mapping) and spec.get("ok", True):
+        data_formats = _data_formats(spec.get("data_formats") or formats)
+        return {
+            "ok": True,
+            "title": str(spec.get("title") or "导出数据"),
+            "default_name": str(spec.get("default_name") or ""),
+            "formats": tuple(spec.get("formats") or formats),
+            "data_formats": data_formats,
+        }
+    data_formats = _data_formats(formats)
+    title = "导出数据"
+    default_name = ""
+    workspace = _resolve(ctx, CORE_WORKSPACE)
+    page = None
+    if workspace is not None:
+        try:
+            page = workspace.get_page(page_id)
+        except Exception:
+            page = None
+        if page is None:
+            try:
+                active = workspace.active_page()
+                if str(getattr(active, "page_id", "")) == str(page_id):
+                    page = active
+            except Exception:
+                page = None
+    if page is not None:
+        raw_title = str(getattr(page, "title", "") or "")
+        title = f"导出{raw_title}结果" if raw_title else "导出数据"
+        raw_name = raw_title or "result"
+        cleaned = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in raw_name).strip("._") or "result"
+        preferred = "mat" if "mat" in data_formats else (data_formats[0] if data_formats else "mat")
+        default_name = f"{cleaned}.{preferred}"
+    return {
+        "ok": bool(data_formats) or bool(formats),
+        "title": title,
+        "default_name": default_name,
+        "formats": tuple(formats),
+        "data_formats": data_formats,
+    }
+
+
 def _run_export_dialog(ctx: Any, page_id: str = "", format_id: str = "") -> None:
     try:
         from PyQt5.QtWidgets import QFileDialog
@@ -51,25 +156,34 @@ def _run_export_dialog(ctx: Any, page_id: str = "", format_id: str = "") -> None
     if not page_id:
         _toast(ctx, "warning", "当前没有活动页面可导出。")
         return
-    formats = _formats_for(ctx, page_id)
-    if not formats:
-        _toast(ctx, "warning", "当前页面类型未声明导出格式。")
+    spec = _dialog_spec(ctx, page_id)
+    data_formats = list(spec.get("data_formats") or ())
+    if not data_formats:
+        _toast(ctx, "warning", "当前页面不支持数据导出。")
         return
-    fmt = format_id or formats[0]
-    if fmt not in formats:
-        _toast(ctx, "warning", f"当前页面不支持导出格式：{fmt}")
-        return
-    suffix = "." + fmt.lower()
-    path, _selected = QFileDialog.getSaveFileName(
+    requested = str(format_id or "").strip().lower()
+    if requested not in data_formats:
+        requested = ""
+    ordered = list(data_formats)
+    if requested:
+        ordered.remove(requested)
+        ordered.insert(0, requested)
+    filters = ";;".join(
+        _DATA_FILTER_LABELS.get(fmt, f"{fmt.upper()} Files (*.{fmt})") for fmt in ordered
+    )
+    path, selected = QFileDialog.getSaveFileName(
         None,
-        "导出当前页面",
-        "",
-        f"导出文件 (*{suffix});;所有文件 (*)",
+        str(spec.get("title") or "导出数据"),
+        str(spec.get("default_name") or ""),
+        filters,
     )
     if not path:
         return
-    if not os.path.splitext(path)[1]:
-        path = path + suffix
+    target, fmt = _resolve_export_target(str(path), str(selected or ""), data_formats, requested)
+    if fmt not in data_formats:
+        _toast(ctx, "warning", f"当前页面不支持导出格式：{fmt}")
+        return
+    overwrite = os.path.exists(target)
     shell = _resolve(ctx, CORE_SHELL)
     if shell is not None:
         try:
@@ -77,8 +191,8 @@ def _run_export_dialog(ctx: Any, page_id: str = "", format_id: str = "") -> None
                 "builtin.export:export_page",
                 page_id=page_id,
                 format_id=fmt,
-                target_path=str(path),
-                overwrite=False,
+                target_path=str(target),
+                overwrite=bool(overwrite),
             )
             receipt = getattr(command, "result", command)
             if command is not None and hasattr(command, "ok") and not bool(getattr(command, "ok", False)):
@@ -93,10 +207,10 @@ def _run_export_dialog(ctx: Any, page_id: str = "", format_id: str = "") -> None
     service = _resolve(ctx, CORE_EXPORT)
     if service is not None:
         try:
-            receipt = service.export_page(page_id, fmt, str(path))
+            receipt = service.export_page(page_id, fmt, str(target), overwrite=bool(overwrite))
             _toast(ctx, "info" if getattr(receipt, "ok", False) else "error", str(getattr(receipt, "message", "")))
-        except Exception:
-            pass
+        except Exception as exc:
+            _toast(ctx, "error", f"导出失败：{exc}")
 
 
 def _toast(ctx: Any, level: str, message: str) -> None:
@@ -108,47 +222,123 @@ def _toast(ctx: Any, level: str, message: str) -> None:
             pass
 
 
-def _populate_export_menu(button: Any, ctx: Any) -> Any:
-    from PyQt5.QtWidgets import QMenu
-
-    menu = QMenu(button)
+def _fill_export_menu(menu: Any, ctx: Any) -> None:
+    menu.clear()
     page_id = _active_page_id(ctx)
     formats = _formats_for(ctx, page_id)
-    if not formats:
-        action = menu.addAction("当前页面不支持导出")
+    data_formats = _data_formats(formats)
+    if not data_formats:
+        action = menu.addAction("当前页面不支持数据导出")
         action.setEnabled(False)
-        return menu
-    for fmt in formats:
+        return
+    for fmt in data_formats:
         action = menu.addAction(f"导出为 {fmt.upper()}…")
         action.triggered.connect(
             lambda _checked=False, _ctx=ctx, _pid=page_id, _fmt=fmt: _run_export_dialog(_ctx, _pid, _fmt)
         )
+
+
+def _populate_export_menu(button: Any, ctx: Any) -> Any:
+    from PyQt5.QtWidgets import QMenu
+
+    menu = QMenu(button)
+    _fill_export_menu(menu, ctx)
+    menu.aboutToShow.connect(lambda _m=menu, _c=ctx: _fill_export_menu(_m, _c))
     return menu
 
 
+def _open_publication_dialog(
+    ctx: Any, parent: Any = None, *, button: Any = None
+) -> Any:
+    """打开 1.x 出版图面板（冻结当前页快照）；按钮上复用单实例。"""
+    from PyQt5.QtWidgets import QWidget
+
+    from .publication_dialog import PublicationExportDialog
+
+    dialog_parent = parent if isinstance(parent, QWidget) else None
+    dialog = getattr(button, "_publication_dialog", None) if button is not None else None
+    if dialog is None:
+        try:
+            dialog = PublicationExportDialog(dialog_parent, ctx)
+        except Exception:
+            return None
+        if button is not None:
+            button._publication_dialog = dialog
+    opener = getattr(dialog, "open_for_current_view", None)
+    try:
+        if callable(opener):
+            opener()
+        else:
+            dialog.show()
+    except Exception:
+        pass
+    return dialog
+
+
+def open_publication_dialog(ctx: Any, parent: Any = None) -> Any:
+    """供外壳命令/快捷键调用的出版图入口。"""
+    return _open_publication_dialog(ctx, parent)
+
+
 def export_toolbar_widget(parent: Any, ctx: Any) -> Any:
-    """模块级工厂：顶栏 anchor:tb.export 导出按钮。"""
+    """模块级工厂：顶栏 anchor:tb.export 导出按钮（打开出版图面板，1.x 主色实心样式）。"""
+    from PyQt5.QtCore import QSize, Qt
     from PyQt5.QtWidgets import QToolButton, QWidget
+    import bandscope.ui.theme as theme
 
     parent_widget = parent if isinstance(parent, QWidget) else None
     button = QToolButton(parent_widget)
     button.setObjectName("export_toolbar_button")
     button.setText("导出")
-    button.setToolTip("导出当前页面（表格 / 出版图 / Blender）")
-    button.setPopupMode(QToolButton.InstantPopup)
-    button.setMenu(_populate_export_menu(button, ctx))
+    button.setAccessibleName("导出")
+    button.setToolTip("冻结当前视图，设置并导出版图")
+    button.setFixedHeight(32)
+    button.setMinimumWidth(74)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    theme.set_button_icon(button, "ic_fluent_arrow_export_regular", 15, on_accent=True)
+    button.setIconSize(QSize(15, 15))
+
+    def _apply_export_button_theme(_btn=button) -> None:
+        _btn.setStyleSheet(
+            f"QToolButton#export_toolbar_button {{"
+            f" background-color: {theme.ACCENT}; color: {theme.ACCENT_ON};"
+            f" border: none; border-radius: 6px; padding: 0 10px; font-weight: 600; }}"
+            f"QToolButton#export_toolbar_button:hover {{ background-color: {theme.ACCENT_HOVER}; }}"
+            f"QToolButton#export_toolbar_button::menu-indicator {{ image: none; width: 0px; }}"
+        )
+
+    button.apply_theme = _apply_export_button_theme  # type: ignore[attr-defined]
+    _apply_export_button_theme()
+
+    def _on_clicked(_checked=False, _ctx=ctx, _btn=button) -> None:
+        try:
+            window = _btn.window()
+        except Exception:
+            window = None
+        _open_publication_dialog(_ctx, window, button=_btn)
+
+    button.clicked.connect(_on_clicked)
     return button
 
 
 def blender_toolbar_widget(parent: Any, ctx: Any) -> Any:
-    """模块级工厂：顶栏 anchor:tb.blender Blender 入口按钮。"""
+    """模块级工厂：顶栏 anchor:tb.blender Blender 入口按钮（1.x quiet 图标按钮）。"""
+    from PyQt5.QtCore import QSize, Qt
     from PyQt5.QtWidgets import QToolButton, QWidget
+    import bandscope.ui.theme as theme
 
     parent_widget = parent if isinstance(parent, QWidget) else None
     button = QToolButton(parent_widget)
     button.setObjectName("blender_toolbar_button")
     button.setText("Blender")
     button.setToolTip("Blender 工程导出（Schema 7–13 兼容）")
+    button.setFixedHeight(32)
+    button.setAutoRaise(True)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    theme.set_button_icon(button, "ic_fluent_cube_regular", 15)
+    button.setIconSize(QSize(15, 15))
     button.clicked.connect(
         lambda _checked=False, _ctx=ctx, _button=button: _open_blender_dialog(_ctx, _button)
     )
@@ -193,16 +383,26 @@ def _run_blender_dialog(ctx: Any, parent: Any = None) -> Any:
 
 
 def tool_export_widget(parent: Any, ctx: Any) -> Any:
-    """模块级工厂：悬浮工具条 anchor:tool.export 导出按钮。"""
+    """模块级工厂：悬浮工具条 anchor:tool.export 导出按钮（1.x 34×30 图标按钮）。"""
+    from PyQt5.QtCore import QSize, Qt
     from PyQt5.QtWidgets import QToolButton, QWidget
+    import bandscope.ui.theme as theme
 
     parent_widget = parent if isinstance(parent, QWidget) else None
     button = QToolButton(parent_widget)
     button.setObjectName("tool_export_button")
-    button.setText("导出")
+    button.setAccessibleName("导出结果")
     button.setAutoRaise(True)
-    button.setToolTip("导出当前页面")
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+    button.setToolTip("导出结果")
     button.setPopupMode(QToolButton.InstantPopup)
+    theme.set_button_icon(button, "ic_fluent_arrow_export_regular", 16)
+    button.setIconSize(QSize(16, 16))
+    button.setProperty("buttonKind", "quiet")
+    button.setProperty("hideMenuIndicator", True)
+    button.setStyleSheet(theme.tool_button_qss("quiet"))
     button.setMenu(_populate_export_menu(button, ctx))
     return button
 
@@ -280,5 +480,6 @@ __all__ = [
     "export_menu_action_factory",
     "export_toolbar_widget",
     "load_blender_recipe_menu_action",
+    "open_publication_dialog",
     "tool_export_widget",
 ]

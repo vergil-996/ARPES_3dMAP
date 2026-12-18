@@ -150,8 +150,13 @@ class CanvasVolumeEventTests(unittest.TestCase):
         self.source_id = self._load_source(self.npz)
 
     def _load_source(self, path: Path) -> str:
+        # 本用例自己建页并逐条断言体积事件，因此显式关闭「加载后自动建主页」
+        # （第 3 阶段起 shell 命令默认 auto_open=True，会在用例体之前多发一次 intro 事件）。
         receipt = self.shell.execute_command(
-            "builtin.data.load_source", path=str(path), display_name="合成 4D"
+            "builtin.data.load_source",
+            path=str(path),
+            display_name="合成 4D",
+            auto_open=False,
         )
         self.assertTrue(receipt.ok, receipt)
         result = receipt.result
@@ -439,12 +444,16 @@ class CanvasVolumeEventTests(unittest.TestCase):
         self.assertEqual(tuple(attached.surface.geometry.shape), SHAPE)
         self.assertEqual(self.events, [])
 
-    def test_same_page_migrates_between_views_with_paired_payloads(self):
+    def test_page_already_open_focuses_existing_view_without_second_binding(self):
+        """G1-029：同一页面最多绑定一个视图；重复拖入只聚焦已有视图。
+
+        1.x 的 ``view_for_page`` / ``open_view_for_page`` 就是这个不变量，第 3 阶段已恢复。
+        因此「同一页面同时挂在两个视图上并触发 migrate_out / migrate_in」这条路径在宿主里
+        已不存在；体数据迁移仍由 ``test_crop_child_migration_uses_retained_mask_in_both_grids``
+        用派生裁剪子页覆盖。
+        """
         page = self._create_home(title="迁移页")
         self._event("canvas.volume_loaded", "intro", page.view_id)
-        data = np.asarray(
-            self.canvas._views[page.view_id].surface.geometry.snapshot.array
-        )
         self.events.clear()
         empty = self.workspace.open_empty_view(activate=False)
         self.assertTrue(empty.ok, empty.message)
@@ -452,25 +461,50 @@ class CanvasVolumeEventTests(unittest.TestCase):
             empty.view_id, page.page_id, activate=True
         )
         self.assertTrue(attached.ok, attached.message)
+        bound = [
+            view
+            for view in self.workspace.list_views()
+            if str(getattr(view, "page_id", "") or "") == str(page.page_id)
+        ]
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(str(bound[0].view_id), str(page.view_id))
+        self.assertIn(str(page.view_id), [str(v) for v in self.canvas.attached_views()])
+        self.assertNotIn(str(empty.view_id), [str(v) for v in self.canvas.attached_views()])
+        self.assertEqual(self.events, [])
+
+    def test_crop_child_migration_payloads_keep_distinct_tokens_and_flow_invariants(self):
+        """同一来源页派生的裁剪子页迁移：成对载荷仍满足 token / flow 不变量。
+
+        原同页双视图迁移用例在「一页一视图」不变量确立后改为聚焦断言；
+        这里在合法迁移路径（裁剪子页在第二个视图打开）上恢复被删掉的覆盖。
+        """
+        source_page = self._create_home(title="来源页")
+        self._event("canvas.volume_loaded", "intro", source_page.view_id)
+        self.events.clear()
+        child = self._create_home(
+            title="裁剪子页",
+            parent_page_id=source_page.page_id,
+            params=CROP_PARAMS,
+        )
         migration_events = [
             payload for topic, payload in self.events if topic == "canvas.volume_migration"
         ]
         self.assertEqual([p["kind"] for p in migration_events], ["migrate_out", "migrate_in"])
         self.assertNotIn("canvas.volume_loaded", [topic for topic, _ in self.events])
         out_payload, in_payload = migration_events
-        out_targets, out_weights = self._assert_common_payload(
+        self._assert_common_payload(
             out_payload,
-            view_id=page.view_id,
+            view_id=source_page.view_id,
             kind="migrate_out",
-            page_id=page.page_id,
-            title="迁移页",
+            page_id=source_page.page_id,
+            title="来源页",
         )
-        in_targets, in_weights = self._assert_common_payload(
+        self._assert_common_payload(
             in_payload,
-            view_id=empty.view_id,
+            view_id=child.view_id,
             kind="migrate_in",
-            page_id=page.page_id,
-            title="迁移页",
+            page_id=child.page_id,
+            title="裁剪子页",
         )
         self.assertNotEqual(out_payload["source_token"], in_payload["source_token"])
         self.assertEqual(out_payload["flow_phase"], [0.0, 0.55])
@@ -481,26 +515,6 @@ class CanvasVolumeEventTests(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(direction)))
             self.assertAlmostEqual(float(np.linalg.norm(direction)), 1.0, places=6)
             self.assertGreater(float(payload["flow_distance"]), 0.0)
-        mask = np.isfinite(data)
-        level_info = _v1_level_info(data)
-        expected_flat, expected_weights = sample_intro_targets(
-            data, level_info, count=SAMPLE_COUNT, seed=MIGRATION_SEED, restrict=mask
-        )
-        origin, spacing = _frame(data.shape)
-        expected_out_targets = intro_world_positions(
-            expected_flat, data.shape, origin=origin, spacing=spacing
-        )
-        expected_in_targets = intro_world_positions(
-            expected_flat, data.shape, origin=origin, spacing=spacing
-        )
-        expected_in_weights = np.asarray(
-            display_positions(data.reshape(-1)[expected_flat], level_info),
-            dtype=np.float32,
-        )
-        np.testing.assert_allclose(out_targets, expected_out_targets, rtol=0, atol=1e-5)
-        np.testing.assert_allclose(in_targets, expected_in_targets, rtol=0, atol=1e-5)
-        np.testing.assert_allclose(out_weights, expected_weights, rtol=0, atol=1e-6)
-        np.testing.assert_allclose(in_weights, expected_in_weights, rtol=0, atol=1e-6)
 
     def test_crop_child_migration_uses_retained_mask_in_both_grids(self):
         source_page = self._create_home(title="来源页")

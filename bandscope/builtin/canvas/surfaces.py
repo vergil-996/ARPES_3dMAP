@@ -18,7 +18,9 @@ import importlib.util
 import logging
 import math
 import os
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -27,6 +29,7 @@ from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
 from matplotlib import transforms as mtransforms
 from matplotlib.figure import Figure
+from matplotlib.ticker import AutoLocator
 
 import bandscope.ui.theme as theme
 from bandscope.builtin.canvas.axis_title_controller import (
@@ -36,9 +39,11 @@ from bandscope.builtin.canvas.axis_title_controller import (
     RESTORE_DEFAULT_TEXT,
     axis_title_key,
 )
-from bandscope.builtin.canvas.geometry2d import Canvas2DMapper, Map2DTransform
+from bandscope.builtin.canvas.geometry2d import (
+    Canvas2DMapper, Map2DTransform, axis_fraction_array, axis_value_from_fraction,
+)
 from bandscope.builtin.canvas.plot_coordinate_tooltip import PlotCoordinateTooltip
-from bandscope.builtin.canvas.geometry3d import VolumeGeometry
+from bandscope.builtin.canvas.geometry3d import Camera3D, VolumeGeometry
 from bandscope.contracts.canvas import (
     Box3D,
     CurveOverlay2D,
@@ -58,6 +63,17 @@ from bandscope.contracts.canvas import (
     Text2D,
 )
 from bandscope.contracts.data import Curve, DataKind, DataSnapshot, Map2D
+from bandscope.core.camera_pose import (
+    DEFAULT_AZIMUTH,
+    DEFAULT_ELEVATION,
+    DEFAULT_ROLL,
+    MAX_DISTANCE as CAMERA_MAX_DISTANCE,
+    MIN_DISTANCE as CAMERA_MIN_DISTANCE,
+    clamp_elevation as camera_clamp_elevation,
+    pose_from_vectors as camera_pose_from_vectors,
+    vectors_from_pose as camera_vectors_from_pose,
+    wrap_signed_degrees as camera_wrap_signed_degrees,
+)
 from bandscope.ui.mpl_canvas import BandScopeFigureCanvas
 from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
@@ -423,8 +439,29 @@ class _EventBridge(QObject):
 # --------------------------------------------------------------------------- 2D 绘制辅助
 
 
-def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma"):
-    """在单位正方形坐标轴上画 2D 图（含 E 翻转与 Z 旋转）。"""
+class _MapAxisLocator(AutoLocator):
+    """在物理轴上选刻度，再映射到与拾取、叠加层共用的归一化坐标。"""
+
+    def __init__(self, values):
+        super().__init__()
+        self.values = values
+
+    def __call__(self):
+        if self.values[0] == self.values[-1]:
+            return np.array([0.5])
+        lo, hi = sorted(axis_value_from_fraction(self.values, fraction)
+                        for fraction in self.axis.get_view_interval())
+        ticks = self.tick_values(lo, hi)
+        return axis_fraction_array(self.values, ticks[(ticks >= lo) & (ticks <= hi)])
+
+    def label(self, fraction, _position):
+        value = axis_value_from_fraction(self.values, fraction)
+        tolerance = abs(self.values[-1] - self.values[0]) * 1e-12
+        return "0" if abs(value) <= tolerance else f"{value:.6g}"
+
+
+def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma", aspect="auto"):
+    """在归一化坐标轴上按可见域的高宽比画 2D 图（含 E 翻转与 Z 旋转）。"""
     from matplotlib.transforms import Affine2D
 
     data = np.asarray(array, dtype=np.float64)
@@ -435,7 +472,7 @@ def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma")
         display_data,
         origin="lower",
         extent=(0.0, 1.0, 0.0, 1.0),
-        aspect="auto",
+        aspect=aspect,
         interpolation="nearest",
         resample=False,
         cmap=cmap,
@@ -447,11 +484,10 @@ def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma")
         )
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
-    ax.set_aspect("auto")
     return image
 
 
-def draw_map_rgba(ax, rgba, transform: Map2DTransform):
+def draw_map_rgba(ax, rgba, transform: Map2DTransform, *, aspect="auto"):
     """用预映射的 RGBA 图像绘制 2D 图（保留 E 翻转与旋转）。"""
     from matplotlib.transforms import Affine2D
 
@@ -464,7 +500,7 @@ def draw_map_rgba(ax, rgba, transform: Map2DTransform):
         display,
         origin="lower",
         extent=(0.0, 1.0, 0.0, 1.0),
-        aspect="auto",
+        aspect=aspect,
         interpolation="nearest",
         resample=False,
     )
@@ -475,7 +511,6 @@ def draw_map_rgba(ax, rgba, transform: Map2DTransform):
         )
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
-    ax.set_aspect("auto")
     return image
 
 
@@ -540,11 +575,17 @@ def draw_overlay_items_2d(ax, items: Sequence[Any], transform: Optional[Map2DTra
                 artist = ax.plot(
                     [ux],
                     [uy],
-                    marker="o",
-                    markersize=max(5.0, float(item.hit_radius_px) * 0.6),
-                    markerfacecolor="none",
-                    markeredgecolor=rgba,
-                    markeredgewidth=line_width,
+                    marker="s" if style.square_handle else "o",
+                    markersize=(
+                        (8 if style.square_handle else 6.5)
+                        if style.outline_color
+                        else max(5.0, float(item.hit_radius_px) * 0.6)
+                    ),
+                    markerfacecolor=rgba if fill else "none",
+                    markeredgecolor=style.outline_color or rgba,
+                    markeredgewidth=(
+                        1.2 if (style.outline_color and style.square_handle) else line_width
+                    ),
                     linestyle="None",
                     zorder=z_order,
                 )[0]
@@ -605,6 +646,12 @@ def draw_overlay_items_2d(ax, items: Sequence[Any], transform: Optional[Map2DTra
                 linestyle=line_style,
                 zorder=z_order,
             )
+            if style.outline_color:
+                from matplotlib import patheffects
+                patch.set_path_effects([
+                    patheffects.Stroke(linewidth=line_width + 2, foreground=style.outline_color),
+                    patheffects.Normal(),
+                ])
             ax.add_patch(patch)
             artists.append(patch)
         elif isinstance(item, Text2D):
@@ -614,9 +661,18 @@ def draw_overlay_items_2d(ax, items: Sequence[Any], transform: Optional[Map2DTra
                 uy,
                 str(item.text),
                 color=rgba,
-                fontsize=9,
+                fontsize=10 if style.outline_color else 9,
+                fontweight="normal" if style.outline_color else "bold",
+                fontfamily=theme.MPL_FONT_FAMILIES,
+                va="bottom",
                 zorder=max(z_order, 100.0),
             )
+            if style.outline_color:
+                from matplotlib import patheffects
+                artist.set_path_effects([
+                    patheffects.Stroke(linewidth=3, foreground=style.outline_color),
+                    patheffects.Normal(),
+                ])
             artists.append(artist)
         elif isinstance(item, CurveOverlay2D):
             if transform is not None:
@@ -643,7 +699,7 @@ def draw_overlay_items_2d(ax, items: Sequence[Any], transform: Optional[Map2DTra
                 np.asarray(item.array),
                 extent=(min(xs), max(xs), min(ys), max(ys)),
                 origin="lower",
-                aspect="auto",
+                aspect=ax.get_aspect(),
                 alpha=alpha,
                 interpolation="nearest",
                 zorder=z_order,
@@ -677,6 +733,7 @@ class BuiltinSurface2D:
         self._focus_known = False
         self._page_id = ""
         self._snapshot_page_id = ""
+        self.drawing_lengths = None
         self._axis_keys: Optional[Tuple[str, str]] = None
         self._axis_title_state = (
             axis_title_state if isinstance(axis_title_state, AxisTitleState) else AxisTitleState()
@@ -694,6 +751,8 @@ class BuiltinSurface2D:
         self._dispatch_sink: Any = None
         self._escape_sink: Any = None
         self._context_sink: Any = None
+        self._suppress_next_context_menu = False
+        self._tool_cursor: Any = None
         self._event_bridge: Any = None
 
         self.figure = Figure(figsize=(5.0, 4.0), dpi=100.0, facecolor=theme.CANVAS_BG)
@@ -856,16 +915,22 @@ class BuiltinSurface2D:
 
             if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
                 if callable(self._escape_sink):
-                    self._escape_sink()
-                return True
+                    return bool(self._escape_sink())
+                return False
             if _is_right_button_menu_event(event):
                 if callable(self._context_sink):
+                    if event.type() == QEvent.ContextMenu and self._suppress_next_context_menu:
+                        self._suppress_next_context_menu = False
+                        return True
+                    self._suppress_next_context_menu = event.type() == QEvent.MouseButtonPress
                     vx, vy = _event_position(event)
                     self._context_sink(
                         self.view_id, _global_position(watched, vx, vy), (vx, vy)
                     )
                     return True
                 return False
+            if event.type() == QEvent.MouseButtonPress:
+                self._suppress_next_context_menu = False
             phase = _phase_from_mouse_event(event)
             if phase is None or not callable(self._dispatch_sink):
                 return False
@@ -956,6 +1021,7 @@ class BuiltinSurface2D:
         if self._map_record is not None:
             return {
                 "view": "2d",
+                "data_from_display": self._transform.data_from_display_unit,
                 "plot_axes": {
                     "x_label": str(self._map_record.get("x_label") or ""),
                     "y_label": str(self._map_record.get("y_label") or ""),
@@ -1000,9 +1066,36 @@ class BuiltinSurface2D:
         finally:
             dialog.deleteLater()
 
+    def set_tool_cursor(self, cursor_shape: Any = None) -> None:
+        """按活动工具声明设置/恢复画布光标（如路径选点/裁剪的十字光标）。"""
+        mapping = {
+            "cross": Qt.CrossCursor,
+            "crosshair": Qt.CrossCursor,
+            "hand": Qt.OpenHandCursor,
+            "pointer": Qt.PointingHandCursor,
+            "move": Qt.SizeAllCursor,
+        }
+        if isinstance(cursor_shape, str):
+            qt_cursor = mapping.get(cursor_shape.strip().lower())
+        else:
+            qt_cursor = cursor_shape
+        self._tool_cursor = qt_cursor
+        try:
+            if qt_cursor is not None:
+                self.canvas.setCursor(qt_cursor)
+            else:
+                self.canvas.unsetCursor()
+        except Exception:
+            pass
+
     def _set_axis_title_cursor(self, cursor) -> None:
         try:
-            self.canvas.setCursor(cursor if cursor is not None else Qt.ArrowCursor)
+            if cursor is not None:
+                self.canvas.setCursor(cursor)
+            elif self._tool_cursor is not None:
+                self.canvas.setCursor(self._tool_cursor)
+            else:
+                self.canvas.unsetCursor()
         except Exception:
             pass
 
@@ -1081,7 +1174,10 @@ class BuiltinSurface2D:
             return f"{label} ({unit})"
         return label or unit
 
-    def render_map_snapshot(self, snapshot: DataSnapshot) -> None:
+    def render_map_snapshot(self, snapshot: DataSnapshot, *, rotation_preview=False) -> None:
+        from bandscope.rendering.drawing_geometry import display_map
+
+        snapshot = display_map(snapshot)
         array = np.asarray(snapshot.array)
         if array.ndim != 2:
             raise ValueError("MAP_2D 快照的 array 必须是二维")
@@ -1105,6 +1201,9 @@ class BuiltinSurface2D:
         )
         metadata = getattr(snapshot, "metadata", None)
         metadata = metadata if isinstance(metadata, Mapping) else {}
+        if metadata.get("rotation_applied"):
+            rotation_deg = 0.0
+            z_rotated = False
         self.render_metadata = dict(metadata)
         self.display_style = metadata.get("display_style")
         self.enhancement = metadata.get("enhancement") or metadata.get("local_enhancement")
@@ -1123,6 +1222,25 @@ class BuiltinSurface2D:
                         rgba = candidate
                 except Exception:
                     rgba = None
+        # A resampled slice keeps its axes. Reuse the image and mapper during
+        # drag, rebuilding ticks, labels and overlays normally on release.
+        record = self._map_record
+        if (rotation_preview and record is not None and len(self.ax.images) == 1
+                and not rotation_deg and not z_rotated and not self._rotation_deg
+                and self._e_flipped == e_flipped and record["cmap"] == cmap
+                and (record["rgba"] is None) == (rgba is None)
+                and np.array_equal(record["x_values"], x_values)
+                and np.array_equal(record["y_values"], y_values)):
+            image = self.ax.images[0]
+            pixels = array if rgba is None else rgba
+            image.set_data(np.flipud(pixels) if e_flipped else pixels)
+            if rgba is None:
+                image.autoscale()
+            record.update(array=array.copy(), rgba=rgba, metadata=self.render_metadata,
+                          display_style=self.display_style, enhancement=self.enhancement)
+            self._tooltip.clear(redraw=False)
+            self.canvas.draw_idle()
+            return
         self.render_map_arrays(
             array,
             x_values,
@@ -1201,12 +1319,70 @@ class BuiltinSurface2D:
         self._tooltip.clear(redraw=False)
         self.ax.clear()
         self.ax.set_facecolor(theme.CANVAS_BG)
+        from bandscope.rendering.drawing_geometry import unit_box_aspect
+
+        aspect = unit_box_aspect(metadata_map.get("drawing_aspect"), x_arr, y_arr)
         if rgba is not None:
-            draw_map_rgba(self.ax, rgba, transform)
+            draw_map_rgba(self.ax, rgba, transform, aspect=aspect)
         else:
-            draw_map_image(self.ax, data, transform, cmap=cmap)
+            draw_map_image(self.ax, data, transform, cmap=cmap, aspect=aspect)
+        if aspect != "auto":
+            # 图像翻转时刻度随像素一起反向。旋转不改变图框的两根基轴。
+            for axis, values in ((self.ax.xaxis, x_arr),
+                                 (self.ax.yaxis, y_arr[::-1] if e_flipped else y_arr)):
+                locator = _MapAxisLocator(values)
+                axis.set_major_locator(locator)
+                axis.set_major_formatter(locator.label)
+        x_viewport = metadata_map.get("x_viewport")
+        if (
+            isinstance(x_viewport, (list, tuple))
+            and len(x_viewport) == 2
+            and x_arr.size >= 2
+        ):
+            try:
+                y_mid = float(y_arr[0]) if y_arr.size else 0.0
+                u0, _ = transform.display_unit_from_data(float(x_viewport[0]), y_mid)
+                u1, _ = transform.display_unit_from_data(float(x_viewport[1]), y_mid)
+                lo_u, hi_u = sorted((float(u0), float(u1)))
+                if hi_u - lo_u > 1e-12:
+                    self.ax.set_xlim(lo_u, hi_u)
+            except Exception:
+                pass
+        if metadata_map.get("hide_x_ticks"):
+            self.ax.set_xticks([])
+        x_axis_labels = metadata_map.get("x_axis_labels")
+        if isinstance(x_axis_labels, (list, tuple)) and x_axis_labels:
+            y_mid = float(y_arr[0]) if y_arr.size else 0.0
+            x_trans = self.ax.get_xaxis_transform()
+            for entry in x_axis_labels:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    continue
+                try:
+                    ux, _ = transform.display_unit_from_data(float(entry[0]), y_mid)
+                    self.ax.text(
+                        float(ux),
+                        -0.035,
+                        str(entry[1]),
+                        transform=x_trans,
+                        ha="center",
+                        va="top",
+                        color=theme.TEXT_1,
+                        fontsize=9,
+                        fontfamily=theme.MPL_FONT_FAMILIES,
+                        clip_on=False,
+                        zorder=6,
+                    )
+                except Exception:
+                    continue
         if x_label:
-            self.ax.set_xlabel(x_label)
+            pad = metadata_map.get("x_label_pad")
+            if pad is not None:
+                try:
+                    self.ax.set_xlabel(x_label, labelpad=float(pad))
+                except Exception:
+                    self.ax.set_xlabel(x_label)
+            else:
+                self.ax.set_xlabel(x_label)
         if y_label:
             self.ax.set_ylabel(y_label)
         if name:
@@ -1282,8 +1458,11 @@ class BuiltinSurface2D:
     def _redraw_overlays(self) -> None:
         if self._closed:
             return
+        had_artists = bool(self._overlay_artists)
         self._clear_overlay_artists()
         if not self._overlay_items:
+            if had_artists:
+                self.canvas.draw_idle()
             return
         if self._map_record is None and self._curve_record is None:
             return
@@ -1305,6 +1484,11 @@ class BuiltinSurface2D:
         if self._mapper is None:
             return None
         return self._mapper.viewport_to_data(vx, vy, require_axes=True)
+
+    def map_viewport_to_data_unconstrained(self, vx: float, vy: float) -> Optional[Tuple[float, float]]:
+        if self._mapper is None:
+            return None
+        return self._mapper.viewport_to_data(vx, vy, require_axes=False)
 
     def map_data_to_viewport(self, x: float, y: float) -> Optional[Tuple[float, float]]:
         if self._mapper is None:
@@ -1444,6 +1628,80 @@ def _native_3d_allowed() -> bool:
         return False
 
 
+_CAMERA_POSE_FIELDS = ("azimuth", "elevation", "roll", "distance")
+_CAMERA_POSE_UNSET = object()
+_DEFAULT_CAMERA_POSE: Dict[str, float] = {
+    "azimuth": float(DEFAULT_AZIMUTH),
+    "elevation": float(DEFAULT_ELEVATION),
+    "roll": float(DEFAULT_ROLL),
+    "distance": 300.0,
+}
+
+
+def _finite_camera_value(value: Any) -> Optional[float]:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
+def _clamp_camera_distance(value: Any, fallback: float) -> float:
+    numeric = _finite_camera_value(value)
+    if numeric is None:
+        numeric = fallback
+    return max(float(CAMERA_MIN_DISTANCE), min(float(CAMERA_MAX_DISTANCE), numeric))
+
+
+def _normalized_camera_pose(pose: Any, *, base: Optional[Mapping[str, Any]] = None) -> Dict[str, float]:
+    """合并相机姿态字段并规范化（与显示控制插件同一坐标约定，G3-006 轻量路径）。"""
+    current = dict(_DEFAULT_CAMERA_POSE)
+    if isinstance(base, Mapping):
+        for key in _CAMERA_POSE_FIELDS:
+            if key not in base:
+                continue
+            numeric = _finite_camera_value(base.get(key))
+            if numeric is not None:
+                current[key] = numeric
+    if isinstance(pose, Mapping):
+        for key in _CAMERA_POSE_FIELDS:
+            if key not in pose:
+                continue
+            numeric = _finite_camera_value(pose.get(key))
+            if numeric is not None:
+                current[key] = numeric
+    return {
+        "azimuth": float(camera_wrap_signed_degrees(current.get("azimuth", DEFAULT_AZIMUTH))),
+        "elevation": float(camera_clamp_elevation(current.get("elevation", DEFAULT_ELEVATION))),
+        "roll": float(camera_wrap_signed_degrees(current.get("roll", DEFAULT_ROLL))),
+        "distance": _clamp_camera_distance(current.get("distance"), _DEFAULT_CAMERA_POSE["distance"]),
+    }
+
+
+def _camera_pose_signature(pose: Any) -> Any:
+    """快照元数据相机位姿的稳定比较键：用于区分页面参数是否真的更新。"""
+    if not isinstance(pose, Mapping):
+        return None
+    normalized = _normalized_camera_pose(pose)
+    return tuple(round(float(normalized[key]), 9) for key in _CAMERA_POSE_FIELDS)
+
+
+def _plain_vector3(value: Any) -> Optional[Tuple[float, float, float]]:
+    try:
+        values = value.to_list()
+    except AttributeError:
+        values = value
+    try:
+        result = tuple(float(component) for component in values)
+    except (TypeError, ValueError):
+        return None
+    if len(result) != 3 or not all(math.isfinite(component) for component in result):
+        return None
+    return result
+
+
 class BuiltinSurface3D:
     """内置 3D 渲染面。
 
@@ -1471,6 +1729,7 @@ class BuiltinSurface3D:
         self._dispatch_sink: Any = None
         self._escape_sink: Any = None
         self._context_sink: Any = None
+        self._suppress_next_context_menu = False
         self._event_bridge: Any = None
         self._quality_config: Any = None
         self._axis_title_state = (
@@ -1481,6 +1740,11 @@ class BuiltinSurface3D:
         self._render_context_provider: Any = None
         self.native_backend = False
         self.plotter: Any = None
+        self._box_renderer = None
+        self._box_props = {}
+        self._handle_sources = {}
+        self._hovered_handle_id: Optional[str] = None
+        self._dimmed_opacity = None
         self.volume_session: Any = None
         self.intro_overlay: Any = None
         self.camera_enabled = True
@@ -1488,8 +1752,24 @@ class BuiltinSurface3D:
         self.frame_index: Optional[int] = None
         self.time_interval: Optional[Tuple[float, float]] = None
         self.camera_pose: Optional[Dict[str, float]] = None
+        self._camera_initialized: bool = False
+        self._camera_domain: Any = None
+        self._last_drawing_lengths = None
+        self._camera_sink: Any = None
+        self._camera_observer_tag: Any = None
+        self._pending_inherited_camera: Optional[Dict[str, Any]] = None
+        self._e_flip_desired: bool = False
+        self._e_flip_applied: bool = False
+        self._stored_camera_pose_key: Any = _CAMERA_POSE_UNSET
         self.rotation_deg: float = 0.0
+        self._rotation_preview_actor = None
         self._display_token: int = 0
+        self._render_batch_depth: int = 0
+        self._render_batch_pending_volume: bool = False
+        self._render_batch_pending_overlays: bool = False
+        self._render_batch_quality: str = "exact"
+        self._volume_render_count: int = 0
+        self._plotter_render_count: int = 0
 
         self._widget = QWidget()
         self._widget.setObjectName("canvas_3d_view")
@@ -1514,6 +1794,7 @@ class BuiltinSurface3D:
         from bandscope.rendering.volume_intro import VolumeIntroOverlay
 
         plotter = QtInteractor(self._widget)
+        plotter.setMouseTracking(True)
         self.plotter = plotter
         self._layout.addWidget(plotter)
         self.volume_session = VolumeRenderSession(plotter)
@@ -1527,14 +1808,36 @@ class BuiltinSurface3D:
             plotter.set_background(theme.CANVAS_BG)
         except Exception:
             pass
+        try:
+            iren = getattr(plotter, "iren", None)
+            add_observer = getattr(iren, "add_observer", None) if iren is not None else None
+            if callable(add_observer):
+                self._camera_observer_tag = add_observer(
+                    "EndInteractionEvent", self._on_native_camera_interaction
+                )
+        except Exception:
+            self._camera_observer_tag = None
 
     def _teardown_native_backend(self) -> None:
+        self._clear_native_boxes()
         plotter = self.plotter
+        observer_tag = self._camera_observer_tag
+        self._camera_observer_tag = None
+        self._camera_initialized = False
+        self._e_flip_applied = False
         self.plotter = None
         self.volume_session = None
         self.intro_overlay = None
         if plotter is None:
             return
+        if observer_tag is not None:
+            try:
+                iren = getattr(plotter, "iren", None)
+                remover = getattr(iren, "remove_observer", None) if iren is not None else None
+                if callable(remover):
+                    remover(observer_tag)
+            except Exception:
+                pass
         try:
             plotter.close()
         except Exception:
@@ -1566,7 +1869,14 @@ class BuiltinSurface3D:
         if page_id == self._page_id:
             return
         self._page_id = page_id
-        self._sync_native_volume()
+        # 页面变化后需要重新取景（G3-003）：下一次渲染按新页参数或包围盒重置相机。
+        self._camera_initialized = False
+        self._camera_domain = None
+        self._pending_inherited_camera = None
+        # 新页首次出图从基础相机重新取景，翻转状态随新页快照重新判定（G3-008）。
+        self._e_flip_desired = False
+        self._e_flip_applied = False
+        self._stored_camera_pose_key = _CAMERA_POSE_UNSET
 
     def set_show_axes(self, show_axes: Any) -> None:
         """切换 3D 坐标轴显示；原生后端立即重绘（离屏数学后端只记录状态）。"""
@@ -1583,6 +1893,337 @@ class BuiltinSurface3D:
     def set_render_context_provider(self, provider: Any) -> None:
         """安装宿主提供的 3D 渲染上下文提供方（完整坐标 / 域 / 间距）。"""
         self._render_context_provider = provider if callable(provider) else None
+
+    def set_camera_sink(self, sink: Any) -> None:
+        """安装相机位姿变化回调 ``sink(view_id, pose_dict)``。"""
+        self._camera_sink = sink if callable(sink) else None
+
+    def _read_native_camera_pose(self) -> Optional[Dict[str, float]]:
+        plotter = self.plotter
+        camera = getattr(plotter, "camera", None) if plotter is not None else None
+        if camera is None:
+            return None
+        try:
+            from bandscope.core.camera_pose import pose_from_vectors
+
+            pose = pose_from_vectors(camera.position, camera.focal_point, camera.up)
+            return {
+                "azimuth": float(pose.azimuth),
+                "elevation": float(pose.elevation),
+                "roll": float(pose.roll),
+                "distance": float(pose.distance),
+            }
+        except Exception:
+            return None
+
+    def read_camera_pose(self) -> Optional[Dict[str, float]]:
+        """读取当前相机姿态（原生相机优先，否则返回最近应用的位姿）。"""
+        native = self._read_native_camera_pose()
+        if native is not None:
+            return dict(native)
+        if isinstance(self.camera_pose, Mapping):
+            return _normalized_camera_pose(self.camera_pose)
+        return None
+
+    def apply_camera_pose(
+        self, pose: Any, *, render: bool = True
+    ) -> Optional[Dict[str, float]]:
+        """轻量更新相机位姿：只改相机 + 裁剪范围 + 一次重绘 + 回读，不重算渲染模型。
+
+        G3-006：显示控制卡片的提交走这里，绝不触发数据抓取 / 渲染模型计算 / 体素重建。
+        """
+        if not isinstance(pose, Mapping):
+            return self.read_camera_pose()
+        base = self.read_camera_pose()
+        merged = _normalized_camera_pose(pose, base=base)
+        self.camera_pose = dict(merged)
+        plotter = self.plotter
+        camera = getattr(plotter, "camera", None) if plotter is not None else None
+        if not self.native_backend or plotter is None or camera is None:
+            return dict(merged)
+        self._apply_camera_pose()
+        self._camera_initialized = True
+        if render:
+            self._render_plotter()
+        readback = self._read_native_camera_pose()
+        if readback is None:
+            return dict(merged)
+        self.camera_pose = dict(readback)
+        return dict(readback)
+
+    def set_inherit_camera_snapshot(self, snapshot: Any) -> None:
+        """登记父视图相机快照，由新页首次出体积时消费一次（G4-008）。"""
+        self._pending_inherited_camera = dict(snapshot) if isinstance(snapshot, Mapping) else None
+
+    @staticmethod
+    def _read_camera_lens(
+        camera: Any,
+    ) -> Tuple[Optional[float], Optional[Tuple[float, float]]]:
+        """读取原生相机的镜头视角（度）与近远裁剪范围；不支持或数值无效时返回 None。"""
+        view_angle: Optional[float] = None
+        clipping_range: Optional[Tuple[float, float]] = None
+        try:
+            angle = float(camera.GetViewAngle())
+            if math.isfinite(angle) and angle > 0.0:
+                view_angle = angle
+        except Exception:
+            view_angle = None
+        try:
+            values = tuple(float(value) for value in camera.GetClippingRange())
+            if (
+                len(values) == 2
+                and all(math.isfinite(value) for value in values)
+                and values[1] > values[0] >= 0.0
+            ):
+                clipping_range = (values[0], values[1])
+        except Exception:
+            clipping_range = None
+        return view_angle, clipping_range
+
+    def camera_lens(self) -> Optional[Dict[str, Any]]:
+        """当前 3D 相机镜头视角与裁剪范围（只读，出版快照冻结用）。"""
+        plotter = self.plotter
+        camera = getattr(plotter, "camera", None) if plotter is not None else None
+        if camera is None:
+            return None
+        view_angle, clipping_range = self._read_camera_lens(camera)
+        lens: Dict[str, Any] = {}
+        if view_angle is not None:
+            lens["view_angle"] = view_angle
+        if clipping_range is not None:
+            lens["clipping_range"] = clipping_range
+        return lens or None
+
+    def camera_snapshot(self) -> Optional[Dict[str, Any]]:
+        """父视图相机快照（位姿/投影/镜头视角/裁剪范围/包围盒签名）。
+
+        供 3D 子页继承（G4-008）与出版快照冻结真实镜头（G5-028）；相机不支持
+        ``GetViewAngle`` / ``GetClippingRange`` 的测试替身仍保持既有键集合。
+        """
+        plotter = self.plotter
+        camera = getattr(plotter, "camera", None) if plotter is not None else None
+        if camera is None:
+            return None
+        try:
+            position = _plain_vector3(camera.position)
+            focal_point = _plain_vector3(camera.focal_point)
+            view_up = _plain_vector3(camera.up)
+            if position is None or focal_point is None or view_up is None:
+                return None
+            distance = float(np.linalg.norm(np.asarray(position) - np.asarray(focal_point)))
+            if not math.isfinite(distance) or distance <= 1e-9:
+                return None
+            try:
+                parallel_projection = bool(camera.GetParallelProjection())
+            except Exception:
+                parallel_projection = False
+            try:
+                parallel_scale = float(camera.GetParallelScale())
+            except Exception:
+                parallel_scale = 1.0
+            if not math.isfinite(parallel_scale) or parallel_scale <= 0.0:
+                parallel_scale = 1.0
+            view_angle, clipping_range = self._read_camera_lens(camera)
+            snapshot = {
+                "position": tuple(position),
+                "focal_point": tuple(focal_point),
+                "view_up": tuple(view_up),
+                "parallel_projection": parallel_projection,
+                "parallel_scale": parallel_scale,
+                "bounds": self._current_bounds_signature(),
+            }
+            if view_angle is not None:
+                snapshot["view_angle"] = view_angle
+            if clipping_range is not None:
+                snapshot["clipping_range"] = clipping_range
+            if self._e_flip_applied:
+                # 仅在翻转生效时附加：未翻转快照保持既有键集合。
+                snapshot["e_flip_applied"] = True
+            return snapshot
+        except Exception:
+            return None
+
+    def _notify_native_camera(self) -> None:
+        sink = self._camera_sink
+        if not callable(sink):
+            return
+        pose = self._read_native_camera_pose()
+        if pose is not None:
+            try:
+                sink(self.view_id, pose)
+            except Exception:
+                pass
+
+    def _on_native_camera_interaction(self, *_args: Any) -> None:
+        self._sync_projection_camera()
+        # 用户拖动后把相机位姿记到本面，后续显示刷新不会把视角拉回旧值（G3-004/G3-006）。
+        pose = self._read_native_camera_pose()
+        if pose is not None:
+            self.camera_pose = dict(pose)
+        self._notify_native_camera()
+
+    def _reset_camera_clipping_range(self) -> None:
+        """相机变化后重设近/远裁剪面，避免 stored pose 距离过大时裁掉体积。"""
+        plotter = self.plotter
+        if plotter is None:
+            return
+        resetter = None
+        renderer = getattr(plotter, "renderer", None)
+        if renderer is not None:
+            candidate = getattr(renderer, "ResetCameraClippingRange", None)
+            if callable(candidate):
+                resetter = candidate
+        if resetter is None:
+            candidate = getattr(plotter, "ResetCameraClippingRange", None)
+            if callable(candidate):
+                resetter = candidate
+        if resetter is None:
+            return
+        try:
+            resetter()
+        except Exception:
+            pass
+
+    def _reset_camera_fit(self) -> None:
+        """按当前包围盒重新取景（VTK reset_camera）；缺省测试替身可无此方法。"""
+        plotter = self.plotter
+        reset = getattr(plotter, "reset_camera", None) if plotter is not None else None
+        if not callable(reset):
+            return
+        try:
+            reset()
+        except Exception:
+            pass
+
+    def _apply_default_3d_camera_orientation(self) -> bool:
+        plotter = self.plotter
+        camera = getattr(plotter, "camera", None) if plotter is not None else None
+        if camera is None:
+            return False
+        try:
+            from bandscope.core.camera_pose import (
+                DEFAULT_AZIMUTH,
+                DEFAULT_ELEVATION,
+                DEFAULT_ROLL,
+                vectors_from_pose,
+            )
+
+            focal_point = tuple(float(value) for value in camera.focal_point)
+            distance = float(camera.distance)
+            if not np.isfinite(distance) or distance <= 0.0:
+                return False
+            position, view_up = vectors_from_pose(
+                DEFAULT_AZIMUTH,
+                DEFAULT_ELEVATION,
+                DEFAULT_ROLL,
+                distance,
+                focal_point,
+            )
+            camera.position = position
+            camera.up = view_up
+            orthogonalize = getattr(camera, "OrthogonalizeViewUp", None)
+            if callable(orthogonalize):
+                orthogonalize()
+            self._reset_camera_clipping_range()
+            return True
+        except Exception:
+            return False
+
+    def reset_camera_to_default(self, *, notify: bool = True) -> None:
+        """重置到默认等轴视角并重新取景。"""
+        if not self.native_backend or self.plotter is None:
+            self.camera_pose = None
+            self._e_flip_applied = False
+            return
+        try:
+            self._reset_camera_fit()
+            self._apply_default_3d_camera_orientation()
+            self._camera_initialized = True
+            self.camera_pose = None
+            # 刚设定的是未叠加翻转的默认姿态；与 1.x 一致再走一次翻转判定。
+            self._e_flip_applied = False
+            self._apply_pending_e_flip_camera()
+            self._render_plotter()
+            if notify:
+                self._notify_native_camera()
+        except Exception:
+            _LOGGER.debug("3D 显示面重置默认相机失败", exc_info=True)
+
+    @property
+    def volume_render_count(self) -> int:
+        """插桩：本面调用 `volume_session.render` 的次数（G3-017/G3-032 计数）。"""
+        return int(self._volume_render_count)
+
+    @property
+    def plotter_render_count(self) -> int:
+        """插桩：本面调用 `plotter.render()` 的次数。"""
+        return int(self._plotter_render_count)
+
+    def begin_render_batch(self, *, quality: Optional[str] = None) -> None:
+        """合并一轮内的体积 / 叠加层同步；退出最外层批次时只渲染一帧。"""
+        if self._render_batch_depth <= 0:
+            self._render_batch_quality = (
+                "preview" if str(quality or "").strip().lower() == "preview" else "exact"
+            )
+        self._render_batch_depth = int(self._render_batch_depth) + 1
+
+    def end_render_batch(self) -> None:
+        if self._render_batch_depth <= 0:
+            return
+        self._render_batch_depth = int(self._render_batch_depth) - 1
+        if self._render_batch_depth > 0:
+            return
+        pending_volume = bool(self._render_batch_pending_volume)
+        pending_overlays = bool(self._render_batch_pending_overlays)
+        quality = str(self._render_batch_quality or "exact")
+        self._render_batch_pending_volume = False
+        self._render_batch_pending_overlays = False
+        self._render_batch_quality = "exact"
+        if not self.native_backend or self.plotter is None:
+            return
+        if pending_volume:
+            self._apply_native_volume(render=False, quality=quality)
+        if pending_overlays:
+            self._apply_native_overlays(render=False)
+        if pending_volume or pending_overlays:
+            self._render_plotter()
+
+    @contextmanager
+    def render_batch(self, *, quality: Optional[str] = None):
+        """上下文形式的一次逻辑更新渲染批处理。"""
+        self.begin_render_batch(quality=quality)
+        try:
+            yield self
+        finally:
+            self.end_render_batch()
+
+    def _render_plotter(self) -> None:
+        plotter = self.plotter
+        renderer = getattr(plotter, "render", None) if plotter is not None else None
+        if not callable(renderer):
+            return
+        self._plotter_render_count += 1
+        self._sync_projection_camera()
+        renderer()
+
+    def _sync_projection_camera(self) -> None:
+        """让插件投影和拾取使用当前体渲染相机和 Qt 的逻辑像素尺寸。"""
+        camera = getattr(self.plotter, "camera", None)
+        if camera is None:
+            return
+        try:
+            parallel = bool(camera.GetParallelProjection())
+            self.geometry.render_camera = Camera3D(
+                position=tuple(camera.position),
+                focal_point=tuple(camera.focal_point),
+                up=tuple(camera.up),
+                fov_deg=float(camera.GetViewAngle()),
+                projection="orthographic" if parallel else "perspective",
+                ortho_scale=2.0 * float(camera.GetParallelScale()),
+            )
+            self.geometry.set_viewport_size(self._widget.width(), self._widget.height())
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            self.geometry.render_camera = None
 
     @property
     def volume_opacity_multiplier(self) -> Optional[np.ndarray]:
@@ -1628,7 +2269,7 @@ class BuiltinSurface3D:
 
         vx, vy = _event_position(event)
         try:
-            ray = self.geometry.pick_ray((vx, vy))
+            ray = self.pick_ray((vx, vy))
         except Exception:
             from bandscope.contracts.canvas import RaySegment3D
 
@@ -1670,16 +2311,22 @@ class BuiltinSurface3D:
 
             if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
                 if callable(self._escape_sink):
-                    self._escape_sink()
-                return True
+                    return bool(self._escape_sink())
+                return False
             if _is_right_button_menu_event(event):
                 if callable(self._context_sink):
+                    if event.type() == QEvent.ContextMenu and self._suppress_next_context_menu:
+                        self._suppress_next_context_menu = False
+                        return True
+                    self._suppress_next_context_menu = event.type() == QEvent.MouseButtonPress
                     vx, vy = _event_position(event)
                     self._context_sink(
                         self.view_id, _global_position(watched, vx, vy), (vx, vy)
                     )
                     return True
                 return False
+            if event.type() == QEvent.MouseButtonPress:
+                self._suppress_next_context_menu = False
             phase = _phase_from_mouse_event(event)
             if phase is None or not callable(self._dispatch_sink):
                 return False
@@ -1708,6 +2355,45 @@ class BuiltinSurface3D:
             self.set_snapshot(model)
             return
         raise ValueError(f"无法在 3D 渲染面上呈现的渲染模型：{type(model).__name__}")
+
+    def _camera_domain_signature(self, snapshot: Any) -> Any:
+        """相机取景域签名：页面 / 源 / 形状 / 裁剪包围盒变化时重新取景。"""
+        metadata = getattr(snapshot, "metadata", None)
+        meta = metadata if isinstance(metadata, Mapping) else {}
+        try:
+            array = np.asarray(getattr(snapshot, "array", ()))
+            shape = tuple(int(size) for size in array.shape)
+        except Exception:
+            shape = ()
+
+        def _int_tuple(raw: Any):
+            if raw is None or isinstance(raw, (str, bytes)):
+                return None
+            try:
+                return tuple(int(value) for value in raw)
+            except (TypeError, ValueError):
+                return None
+
+        axis_ranges: List[Any] = []
+        for axis in tuple(getattr(snapshot, "axes", ()) or ())[:3]:
+            try:
+                values = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
+                if values.size:
+                    axis_ranges.append(
+                        (int(values.size), round(float(values[0]), 9), round(float(values[-1]), 9))
+                    )
+                else:
+                    axis_ranges.append(None)
+            except Exception:
+                axis_ranges.append(None)
+        return (
+            str(self._page_id or ""),
+            str(getattr(snapshot, "source_id", "") or ""),
+            shape,
+            _int_tuple(meta.get("source_shape")),
+            _int_tuple(meta.get("crop_bounds")),
+            tuple(axis_ranges),
+        )
 
     def set_snapshot(self, snapshot: DataSnapshot) -> None:
         kind = getattr(snapshot, "kind", None)
@@ -1738,7 +2424,14 @@ class BuiltinSurface3D:
             or self.render_metadata.get("local_enhancement")
         )
         pose = self.render_metadata.get("camera_pose", self.render_metadata.get("camera"))
-        self.camera_pose = dict(pose) if isinstance(pose, Mapping) else None
+        meta_pose = dict(pose) if isinstance(pose, Mapping) else None
+        pose_key = _camera_pose_signature(meta_pose)
+        if pose_key != self._stored_camera_pose_key:
+            # 只有页面参数里的相机位姿真正变化时才接管保存位姿：翻转后保存的是
+            # 翻转后的姿态，同一页的普通刷新不得把它覆盖回旧值（G3-008）。
+            self._stored_camera_pose_key = pose_key
+            self.camera_pose = meta_pose
+        self._e_flip_desired = bool(getattr(snapshot, "e_flipped", False))
         try:
             rotation_value = self.render_metadata.get(
                 "rotation_deg", getattr(snapshot, "rotation_deg", 0.0)
@@ -1750,12 +2443,36 @@ class BuiltinSurface3D:
         self.display_scope = display_scope
         self.frame_index = self.geometry.frame_index
         self.time_interval = self.geometry.time_interval
-        self._sync_native_volume()
-        self._sync_native_overlays()
+        domain = self._camera_domain_signature(snapshot)
+        if domain != self._camera_domain:
+            self._camera_domain = domain
+            self._camera_initialized = False
+            self._last_drawing_lengths = None
+        if not self.native_backend and self.geometry.shape is not None:
+            context = self._render_context_for(self.geometry.shape)
+            self.geometry.set_render_domain(context["data_bounds"], context["spacing"])
+        # 一次快照应用只提交一次体积渲染与一次 plotter.render（G3-017）。
+        self.begin_render_batch()
+        try:
+            self._sync_native_volume()
+            self._sync_native_overlays()
+        finally:
+            self.end_render_batch()
+
+    @staticmethod
+    def _multipliers_equal(left: Any, right: Any) -> bool:
+        if left is None or right is None:
+            return left is None and right is None
+        try:
+            left_array = np.asarray(left, dtype=np.float64)
+            right_array = np.asarray(right, dtype=np.float64)
+        except Exception:
+            return False
+        return left_array.shape == right_array.shape and bool(np.array_equal(left_array, right_array))
 
     def set_opacity_multiplier(self, multiplier) -> None:
         if multiplier is None:
-            self._opacity_multiplier = None
+            new_multiplier = None
         else:
             array = np.asarray(multiplier, dtype=np.float64).reshape(-1)
             energy = self.geometry.energy_values
@@ -1765,9 +2482,13 @@ class BuiltinSurface3D:
                     array.size,
                     int(energy.size),
                 )
-                self._opacity_multiplier = None
+                new_multiplier = None
             else:
-                self._opacity_multiplier = np.ascontiguousarray(array, dtype=np.float64)
+                new_multiplier = np.ascontiguousarray(array, dtype=np.float64)
+        # 倍率未变化时直接返回，不再重渲染（G3-032）。
+        if self._multipliers_equal(self._opacity_multiplier, new_multiplier):
+            return
+        self._opacity_multiplier = new_multiplier
         if self.native_backend and self.volume_session is not None:
             self._sync_native_volume()
 
@@ -1775,8 +2496,7 @@ class BuiltinSurface3D:
         shape = self.geometry.shape
         if not shape:
             return 1.0
-        largest = max(int(size) for size in shape)
-        return 1.0 / float(max(largest, 1))
+        return float(np.min(self.geometry.render_span / np.maximum(np.asarray(shape) - 1, 1)))
 
     def _rotate_display_volume(self, volume: np.ndarray) -> np.ndarray:
         if abs(float(self.rotation_deg or 0.0)) < 1e-6:
@@ -1784,27 +2504,9 @@ class BuiltinSurface3D:
         metadata = self.render_metadata if isinstance(self.render_metadata, Mapping) else {}
         if metadata.get("rotation_applied"):
             return np.asarray(volume, dtype=np.float32)
-        try:
-            from scipy.ndimage import rotate as ndimage_rotate
+        from bandscope.processing.rotation import rotate_volume_xy
 
-            source = np.asarray(volume, dtype=np.float32)
-            if source.ndim != 3:
-                return source
-            return np.asfortranarray(
-                ndimage_rotate(
-                    source,
-                    float(self.rotation_deg),
-                    axes=(0, 1),
-                    reshape=False,
-                    order=1,
-                    mode="constant",
-                    cval=0.0,
-                    prefilter=True,
-                )
-            )
-        except Exception:
-            _LOGGER.debug("3D 显示面旋转来源体失败，保留原始体素", exc_info=True)
-            return np.asarray(volume, dtype=np.float32)
+        return rotate_volume_xy(volume, self.rotation_deg)
 
     def _enhancement_fields_for(self, volume: np.ndarray) -> Optional[Dict[str, Any]]:
         shape = tuple(int(size) for size in np.asarray(volume).shape)
@@ -1876,6 +2578,8 @@ class BuiltinSurface3D:
             orthogonalize = getattr(camera, "OrthogonalizeViewUp", None)
             if callable(orthogonalize):
                 orthogonalize()
+            # 应用已保存位姿后重设裁剪范围（G3-003）。
+            self._reset_camera_clipping_range()
         except Exception:
             _LOGGER.debug("3D 显示面应用相机位姿失败", exc_info=True)
 
@@ -2026,12 +2730,50 @@ class BuiltinSurface3D:
             "data_bounds": data_bounds,
             "full_shape": full_shape,
             "spacing": spacing,
+            "drawing_lengths": provided.get("drawing_lengths"),
             "axis_titles": self._three_d_axis_titles_for_render(),
         }
 
     def _sync_native_volume(self) -> None:
         if not self.native_backend or self.volume_session is None or self._snapshot is None:
             return
+        if self._render_batch_depth > 0:
+            self._render_batch_pending_volume = True
+            return
+        self._apply_native_volume(render=True, quality="exact")
+
+    def preview_volume_rotation(self, angle: float) -> bool:
+        """Keep the last sampled grid while the dial moves, as in 1.x."""
+        session = self.volume_session
+        if not self.native_backend or not getattr(session, "active", False):
+            return False
+        actor = session.volume
+        try:
+            from bandscope.rendering.render_core import configure_volume_quality
+
+            if self._rotation_preview_actor is None:
+                self._rotation_preview_actor = (actor, actor.GetOrigin(), actor.GetOrientation())
+            actor.SetOrigin(*session.grid.GetCenter())
+            actor.SetOrientation(0.0, 0.0, float(angle) - self.rotation_deg)
+            configure_volume_quality(actor, self.plotter, "preview", self._quality_config)
+            self._render_plotter()
+            return True
+        except Exception:
+            self._reset_rotation_preview()
+            _LOGGER.debug("Volume rotation preview unavailable", exc_info=True)
+            return False
+
+    def _reset_rotation_preview(self) -> None:
+        if self._rotation_preview_actor is not None:
+            actor, origin, orientation = self._rotation_preview_actor
+            self._rotation_preview_actor = None
+            actor.SetOrientation(*orientation)
+            actor.SetOrigin(*origin)
+
+    def _apply_native_volume(self, *, render: bool = True, quality: str = "exact") -> None:
+        if not self.native_backend or self.volume_session is None or self._snapshot is None:
+            return
+        self._reset_rotation_preview()
         volume = self.geometry.volume
         if volume is None:
             return
@@ -2054,7 +2796,7 @@ class BuiltinSurface3D:
                 "core_coords": render_context.get("core_coords"),
                 "axis_titles": render_context.get("axis_titles"),
                 "cmap": cmap,
-                "quality": "exact",
+                "quality": str(quality or "exact"),
                 "quality_config": self._quality_config,
                 "data_bounds": render_context.get("data_bounds"),
                 "full_shape": render_context.get("full_shape"),
@@ -2068,14 +2810,234 @@ class BuiltinSurface3D:
             if display_fields is not None:
                 kwargs["display_fields"] = display_fields
                 kwargs["display_token"] = int(getattr(self, "_display_token", 1) or 1)
+            self._volume_render_count += 1
+            self._restore_box_opacity()
             self.volume_session.render(volume_data, levels, opac_mode, **kwargs)
-            self._apply_camera_pose()
-            plotter = self.plotter
-            renderer = getattr(plotter, "render", None) if plotter is not None else None
-            if callable(renderer):
-                renderer()
+            self.geometry.set_render_domain(render_context["data_bounds"], render_context["spacing"])
+            if self._overlay_items:
+                self._sync_native_boxes()
+            lengths = render_context["drawing_lengths"]
+            previous, self._last_drawing_lengths = self._last_drawing_lengths, lengths
+            if self._rescale_camera_for_drawing_ratio(previous, lengths):
+                self._apply_pending_e_flip_camera()
+                self._notify_native_camera()
+            else:
+                self._apply_native_camera_framing()
+            if render:
+                self._render_plotter()
         except Exception:
             _LOGGER.exception("原生 3D 体渲染失败（保留几何状态）")
+
+    def _current_bounds_signature(self) -> Dict[str, Any]:
+        """当前数据体包围盒签名（与 1.x render_bounds_signature 同构）。"""
+        snapshot = self._snapshot
+        try:
+            shape = tuple(int(size) for size in np.asarray(getattr(snapshot, "array", ())).shape)
+        except Exception:
+            shape = ()
+        data_bounds: Tuple[int, ...] = ()
+        full_shape: Tuple[int, ...] = ()
+        try:
+            metadata = self.render_metadata if isinstance(self.render_metadata, Mapping) else {}
+            raw_source_shape = metadata.get("source_shape")
+            if isinstance(raw_source_shape, (list, tuple, np.ndarray)) and len(raw_source_shape) >= 3:
+                candidate_full = tuple(int(value) for value in raw_source_shape[:3])
+            elif len(shape) == 3:
+                candidate_full = shape
+            else:
+                candidate_full = ()
+            if candidate_full:
+                full_shape = candidate_full
+                context = self._render_context_for(shape)
+                data_bounds = tuple(int(value) for value in context.get("data_bounds", ()) or ())
+                full_shape = tuple(int(value) for value in context.get("full_shape", full_shape) or full_shape)
+        except Exception:
+            data_bounds = ()
+        return {"shape": shape, "data_bounds": data_bounds, "full_shape": full_shape}
+
+    @staticmethod
+    def _signature_tuple(raw: Any) -> Tuple[Any, ...]:
+        if not isinstance(raw, Mapping):
+            return ()
+        try:
+            shape = tuple(int(value) for value in raw.get("shape") or ())
+            bounds = tuple(int(value) for value in raw.get("data_bounds") or ())
+            full = tuple(int(value) for value in raw.get("full_shape") or ())
+            return (shape, bounds, full)
+        except (TypeError, ValueError):
+            return ()
+
+    def _apply_inherited_camera(self, inherited: Mapping[str, Any]) -> bool:
+        """继承父视图相机：同包围盒沿用位置/焦点/up；不同则保留方向重新取景。"""
+        plotter = self.plotter
+        camera = getattr(plotter, "camera", None) if plotter is not None else None
+        if camera is None or not isinstance(inherited, Mapping):
+            return False
+        try:
+            position = _plain_vector3(inherited.get("position"))
+            focal_point = _plain_vector3(inherited.get("focal_point"))
+            view_up = _plain_vector3(inherited.get("view_up"))
+            pose_only = position is None or focal_point is None or view_up is None
+            if pose_only:
+                # 兼容只携带姿态字段的快照：先由角度还原方向。
+                if not any(key in inherited for key in ("azimuth", "elevation", "roll")):
+                    return False
+                normalized = _normalized_camera_pose(inherited)
+                focal_point = tuple(float(value) for value in camera.focal_point)
+                position, view_up = camera_vectors_from_pose(
+                    normalized["azimuth"],
+                    normalized["elevation"],
+                    normalized["roll"],
+                    normalized["distance"],
+                    focal_point,
+                )
+                focal_point = tuple(float(value) for value in camera.focal_point)
+            else:
+                normalized = None
+            parent_signature = self._signature_tuple(inherited.get("bounds"))
+            current_signature = self._signature_tuple(self._current_bounds_signature())
+            same_bounds = bool(parent_signature) and parent_signature == current_signature
+            if same_bounds:
+                target_position = tuple(position)
+                target_focal = tuple(focal_point)
+                target_up = tuple(view_up)
+            else:
+                self._reset_camera_fit()
+                target_focal = tuple(float(value) for value in camera.focal_point)
+                distance = float(camera.distance)
+                direction = np.asarray(position, dtype=np.float64) - np.asarray(
+                    focal_point, dtype=np.float64
+                )
+                length = float(np.linalg.norm(direction))
+                if (
+                    not math.isfinite(length)
+                    or length <= 1e-12
+                    or not math.isfinite(distance)
+                    or distance <= 0.0
+                ):
+                    return False
+                if pose_only and normalized is not None:
+                    distance = float(normalized["distance"]) if distance <= 0.0 else distance
+                target_position = tuple(
+                    target_focal[index] + direction[index] / length * distance
+                    for index in range(3)
+                )
+                target_up = tuple(view_up)
+            camera.position = target_position
+            try:
+                camera.focal_point = target_focal
+            except Exception:
+                pass
+            camera.up = target_up
+            try:
+                camera.SetParallelProjection(bool(inherited.get("parallel_projection")))
+            except Exception:
+                pass
+            if same_bounds:
+                try:
+                    camera.SetParallelScale(float(inherited.get("parallel_scale", 1.0)))
+                except Exception:
+                    pass
+            orthogonalize = getattr(camera, "OrthogonalizeViewUp", None)
+            if callable(orthogonalize):
+                orthogonalize()
+            self._reset_camera_clipping_range()
+            # 与父视图一致：新页首帧已经带着父视图的翻转姿态，不能再翻一次。
+            self._e_flip_applied = bool(inherited.get("e_flip_applied"))
+            return True
+        except Exception:
+            _LOGGER.debug("3D 显示面应用继承相机快照失败", exc_info=True)
+            return False
+
+    def _apply_pending_e_flip_camera(self) -> bool:
+        """E 轴「图像翻转」：状态变化时只对相机施加一次 180° 仰角过渡（G3-008）。
+
+        与 1.x ``_apply_pending_e_flip_camera`` 同语义：期望值与已施加状态一致时
+        不重复翻转；过渡后把读回的相机姿态记为保存位姿（翻转两次回到用户原姿态）。
+        体素、原始坐标、轴数组与选区均不在这里改动。
+        """
+        desired = bool(getattr(self, "_e_flip_desired", False))
+        applied = bool(getattr(self, "_e_flip_applied", False))
+        if desired == applied:
+            return False
+        camera = getattr(self.plotter, "camera", None) if self.plotter is not None else None
+        elevate = getattr(camera, "Elevation", None) if camera is not None else None
+        if not callable(elevate):
+            return False
+        had_saved_pose = isinstance(self.camera_pose, Mapping)
+        try:
+            elevate(180.0)
+            orthogonalize = getattr(camera, "OrthogonalizeViewUp", None)
+            if callable(orthogonalize):
+                orthogonalize()
+            self._reset_camera_clipping_range()
+        except Exception:
+            _LOGGER.debug("3D 显示面应用 E 轴翻转相机过渡失败", exc_info=True)
+            return False
+        self._e_flip_applied = desired
+        if had_saved_pose:
+            # 已保存位姿（页面参数或相机卡片）：把过渡后的姿态写回保存位姿，
+            # 下一次刷新沿用翻转后的姿态，再次翻转时才能回到用户原姿态。
+            # 无保存位姿时原生相机本身跨刷新保留，无需额外接管。
+            saved = self._read_native_camera_pose()
+            if saved is not None:
+                self.camera_pose = dict(saved)
+        return True
+
+    def _rescale_camera_for_drawing_ratio(self, previous, lengths) -> bool:
+        """沿用 1.x 改比例时的镜头方向，距离和正交视野随完整包围盒对角线缩放。"""
+        if (not self._camera_initialized or self._pending_inherited_camera is not None
+                or previous is None or lengths is None or previous == lengths):
+            return False
+        camera = getattr(self.plotter, "camera", None)
+        if camera is None:
+            return False
+        try:
+            scale = float(np.linalg.norm(lengths) / np.linalg.norm(previous))
+            direction = np.asarray(camera.position) - np.asarray(camera.focal_point)
+            if not np.linalg.norm(direction) > 0 or not math.isfinite(scale):
+                return False
+            center = np.asarray(lengths) * 0.5
+            camera.focal_point = tuple(center)
+            camera.position = tuple(center + direction * scale)
+            if camera.GetParallelProjection():
+                camera.SetParallelScale(float(camera.GetParallelScale()) * scale)
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+        self._reset_camera_clipping_range()
+        if self.camera_pose is not None:
+            self.camera_pose = self._read_native_camera_pose()
+        return True
+
+    def _apply_native_camera_framing(self) -> None:
+        """首帧 / 页面 / 源 / 包围盒变化时重新取景；已初始化后保留用户相机。"""
+        plotter = self.plotter
+        if plotter is None:
+            return
+        inherited = self._pending_inherited_camera
+        if inherited is not None:
+            self._pending_inherited_camera = None
+            if self._apply_inherited_camera(inherited):
+                self._camera_initialized = True
+                self._apply_pending_e_flip_camera()
+                self._notify_native_camera()
+                return
+        if self.camera_pose is not None:
+            if not self._camera_initialized:
+                self._reset_camera_fit()
+                self._camera_initialized = True
+            self._apply_camera_pose()
+            self._apply_pending_e_flip_camera()
+            return
+        if not self._camera_initialized:
+            self._reset_camera_fit()
+            self._apply_default_3d_camera_orientation()
+            self._camera_initialized = True
+            self._e_flip_applied = False
+            self._apply_pending_e_flip_camera()
+            self._notify_native_camera()
+            return
+        self._apply_pending_e_flip_camera()
 
     def set_overlay_items(self, items: Sequence[Any]) -> None:
         self._overlay_items = tuple(items)
@@ -2084,21 +3046,311 @@ class BuiltinSurface3D:
     def _sync_native_overlays(self) -> None:
         if not self.native_backend or self.plotter is None:
             return
+        if self._render_batch_depth > 0:
+            self._render_batch_pending_overlays = True
+            return
+        self._apply_native_overlays(render=True)
+
+    def _restore_box_opacity(self) -> None:
+        if self._dimmed_opacity is not None:
+            prop, original, lowered = self._dimmed_opacity
+            if prop.GetScalarOpacity() is lowered:
+                prop.SetScalarOpacity(original)
+            self._dimmed_opacity = None
+
+    def _clear_native_boxes(self) -> None:
+        self._restore_box_opacity()
+        if self._box_renderer is not None:
+            self._box_renderer.RemoveAllViewProps()
+            self.plotter.ren_win.RemoveRenderer(self._box_renderer)
+            self._box_renderer = None
+        self._box_props.clear()
+        self._handle_sources.clear()
+        self._hovered_handle_id = None
+
+    def _render_point_for_data(self, point: Sequence[float]) -> Optional[np.ndarray]:
+        axes = self.geometry.axes_values
+        if axes is None:
+            return None
+        from bandscope.builtin.canvas.geometry2d import axis_fraction_from_value
+
+        world = np.array(
+            [axis_fraction_from_value(axis, float(value)) - 0.5 for axis, value in zip(axes, point)],
+            dtype=np.float64,
+        )
+        if not np.all(np.isfinite(world)):
+            return None
+        return self.geometry.render_center + world * self.geometry.render_span
+
+    @staticmethod
+    def _box_owner_prefix(hit_id: str) -> str:
+        text = str(hit_id or "")
+        if text.endswith(":box"):
+            return text[:-4]
+        if text.startswith("region:"):
+            return text[len("region:"):]
+        return text
+
+    @staticmethod
+    def _handle_owner_prefix(hit_id: str) -> str:
+        text = str(hit_id or "")
+        if ":handle:" in text:
+            return text.split(":handle:", 1)[0]
+        if text.startswith("handle3d:"):
+            parts = text.split(":", 2)
+            if len(parts) >= 2:
+                return parts[1]
+        return ""
+
+    def _handle_world_radius(
+        self,
+        item: Handle3D,
+        handle_pos: np.ndarray,
+        box_diags: List[Tuple[str, np.ndarray, np.ndarray, float]],
+    ) -> float:
+        """按所属交互盒的对角线长度缩放手柄半径（与 1.x vtkBoxWidget 比例一致）。"""
+        owner = self._handle_owner_prefix(item.hit_id)
+        if owner:
+            for prefix, _lo, _hi, diag in box_diags:
+                if prefix == owner and diag > 0.0:
+                    return max(diag * 0.015, 1e-4)
+        matching = []
+        for _prefix, lo, hi, diag in box_diags:
+            if diag <= 0.0:
+                continue
+            pad = diag * 0.05
+            if np.all(handle_pos >= lo - pad) and np.all(handle_pos <= hi + pad):
+                matching.append(diag)
+        if matching:
+            return max(min(matching) * 0.015, 1e-4)
+        span_diag = float(np.linalg.norm(self.geometry.render_span))
+        return max(span_diag * 0.015, 1e-4)
+
+    def handle_hit_radius_px(self, item: Handle3D) -> float:
+        """返回手柄在屏幕逻辑像素中的拾取半径：不小于渲染球体投影半径加 4px。"""
+        base = float(getattr(item, "radius_px", 8.0) or 8.0)
+        entry = self._handle_sources.get(item.hit_id)
+        if entry is None:
+            return base
+        _source, _actor, world_radius, center = entry
+        if world_radius <= 0.0:
+            return base
         try:
+            width, height = self.geometry.viewport_size
+            camera, _c, _s = self.geometry._projection_frame()
+            _pos, _fwd, right, _up = camera.basis()
+            p0 = camera.project(tuple(float(v) for v in center), width, height)
+            p1 = camera.project(
+                tuple(float(v) for v in (center + right * float(world_radius))),
+                width,
+                height,
+            )
+            if p0 is not None and p1 is not None:
+                projected_r = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                if math.isfinite(projected_r):
+                    return max(base, projected_r + 4.0)
+        except Exception:
+            pass
+        return base
+
+    def set_hovered_handle(self, handle_id: Optional[str]) -> None:
+        """悬停高亮当前 3D 手柄球体（与 1.x vtkBoxWidget 选中高亮一致）。"""
+        target = str(handle_id) if handle_id else None
+        if target == self._hovered_handle_id:
+            return
+        self._hovered_handle_id = target
+        if not self.native_backend or self.plotter is None or not self._handle_sources:
+            return
+        changed = False
+        for hid, (_source, actor, _radius, _center) in self._handle_sources.items():
+            try:
+                prop = actor.GetProperty()
+                if hid == target:
+                    prop.SetColor(0.0, 1.0, 0.0)
+                else:
+                    prop.SetColor(1.0, 1.0, 1.0)
+                changed = True
+            except Exception:
+                continue
+        if changed:
+            try:
+                self._render_plotter()
+            except Exception:
+                pass
+
+    def _sync_native_boxes(self) -> None:
+        # 复用 VTK 盒框线框与按盒框尺寸缩放的球体手柄；输入仍由画布统一分派。
+        items = [
+            item
+            for item in self._overlay_items
+            if isinstance(item, (Box3D, Handle3D, Label3D)) and item.style.visible
+        ]
+        if not items:
+            self._clear_native_boxes()
+            return
+        import vtk
+        from matplotlib.colors import to_rgb
+
+        main = self.plotter.renderer
+        window = self.plotter.ren_win
+        if self._box_renderer is None:
+            renderer = vtk.vtkRenderer()
+            renderer.SetLayer(main.GetLayer() + 1)
+            renderer.InteractiveOff()
+            window.SetNumberOfLayers(max(window.GetNumberOfLayers(), renderer.GetLayer() + 1))
+            window.AddRenderer(renderer)
+            self._box_renderer = renderer
+        renderer = self._box_renderer
+        renderer.SetActiveCamera(main.GetActiveCamera())
+        renderer.SetViewport(*main.GetViewport())
+
+        current: Dict[Any, Any] = {}
+        new_handle_sources: Dict[str, Any] = {}
+        box_diags: List[Tuple[str, np.ndarray, np.ndarray, float]] = []
+        dim_requested = False
+
+        for item in items:
+            if not isinstance(item, Box3D):
+                continue
+            color = to_rgb(item.style.color)
+            low = self._render_point_for_data(
+                (item.bounds_data[0][0], item.bounds_data[1][0], item.bounds_data[2][0])
+            )
+            high = self._render_point_for_data(
+                (item.bounds_data[0][1], item.bounds_data[1][1], item.bounds_data[2][1])
+            )
+            if low is None or high is None:
+                continue
+            lo_vec = np.minimum(low, high)
+            hi_vec = np.maximum(low, high)
+            diag = float(np.linalg.norm(hi_vec - lo_vec))
+            box_diags.append((self._box_owner_prefix(item.hit_id), lo_vec, hi_vec, diag))
+            if getattr(item.style, "dim_volume", False):
+                dim_requested = True
+            key = (Box3D, item.hit_id)
+            actor = self._box_props.get(key)
+            if actor is None:
+                actor = vtk.vtkBoxRepresentation()
+                actor.SetRenderer(renderer)
+                actor.SetPlaceFactor(1.0)
+                actor.SetPickingManaged(False)
+                # 关闭 vtkBoxRepresentation 固定像素大小的内置手柄；手柄由 Handle3D 球体按盒框比例绘制。
+                actor.HandlesOff()
+            actor.GetOutlineProperty().SetColor(*color)
+            actor.GetOutlineProperty().SetLineWidth(item.style.line_width)
+            actor.PlaceWidget(
+                [
+                    float(lo_vec[0]),
+                    float(hi_vec[0]),
+                    float(lo_vec[1]),
+                    float(hi_vec[1]),
+                    float(lo_vec[2]),
+                    float(hi_vec[2]),
+                ]
+            )
+            if key not in self._box_props:
+                renderer.AddViewProp(actor)
+            current[key] = actor
+
+        for item in items:
+            if isinstance(item, Handle3D):
+                point = self._render_point_for_data(item.data_xyz)
+                if point is None:
+                    continue
+                radius = self._handle_world_radius(item, point, box_diags)
+                key = (Handle3D, item.hit_id)
+                existing = self._handle_sources.get(item.hit_id)
+                if existing is not None and key in self._box_props:
+                    sphere, actor, _old_r, _old_c = existing
+                else:
+                    sphere = vtk.vtkSphereSource()
+                    sphere.SetThetaResolution(16)
+                    sphere.SetPhiResolution(16)
+                    mapper = vtk.vtkPolyDataMapper()
+                    mapper.SetInputConnection(sphere.GetOutputPort())
+                    actor = vtk.vtkActor()
+                    actor.SetMapper(mapper)
+                    prop = actor.GetProperty()
+                    prop.SetAmbient(0.35)
+                    prop.SetDiffuse(0.65)
+                    prop.SetSpecular(0.25)
+                sphere.SetCenter(float(point[0]), float(point[1]), float(point[2]))
+                sphere.SetRadius(float(radius))
+                sphere.Update()
+                if item.hit_id == self._hovered_handle_id:
+                    actor.GetProperty().SetColor(0.0, 1.0, 0.0)
+                else:
+                    actor.GetProperty().SetColor(1.0, 1.0, 1.0)
+                if key not in self._box_props:
+                    renderer.AddViewProp(actor)
+                current[key] = actor
+                new_handle_sources[item.hit_id] = (sphere, actor, radius, point)
+            elif isinstance(item, Label3D):
+                color = to_rgb(item.style.color)
+                point = self._render_point_for_data(item.data_xyz)
+                if point is None:
+                    continue
+                key = (Label3D, item.id)
+                actor = self._box_props.get(key)
+                if actor is None:
+                    actor = vtk.vtkBillboardTextActor3D()
+                    actor.GetTextProperty().SetFontSize(18)
+                    actor.GetTextProperty().BoldOn()
+                actor.GetTextProperty().SetColor(*color)
+                actor.SetInput(item.text)
+                actor.SetPosition(*point)
+                if key not in self._box_props:
+                    renderer.AddViewProp(actor)
+                current[key] = actor
+
+        for key in self._box_props.keys() - current.keys():
+            renderer.RemoveViewProp(self._box_props[key])
+        self._box_props = current
+        self._handle_sources = new_handle_sources
+        if self._hovered_handle_id not in self._handle_sources:
+            self._hovered_handle_id = None
+        volume = getattr(self.volume_session, "volume", None)
+        if not dim_requested:
+            self._restore_box_opacity()
+        elif volume is not None and self._dimmed_opacity is None:
+            prop = volume.GetProperty()
+            original = prop.GetScalarOpacity()
+            lowered = vtk.vtkPiecewiseFunction()
+            for index in range(original.GetSize()):
+                node = [0.0] * 4
+                original.GetNodeValue(index, node)
+                lowered.AddPoint(node[0], node[1] * 0.15, node[2], node[3])
+            prop.SetScalarOpacity(lowered)
+            self._dimmed_opacity = prop, original, lowered
+
+    def _apply_native_overlays(self, *, render: bool = True) -> None:
+        if not self.native_backend or self.plotter is None:
+            return
+        try:
+            self._sync_native_boxes()
             if self.intro_overlay is not None:
                 self.intro_overlay.base_size = self._voxel_edge()
                 self.intro_overlay.clear(render=False)
                 for item in self._overlay_items:
                     if isinstance(item, ParticleCloud3D):
-                        self.intro_overlay.show_particle_cloud(
-                            item, render=False, name=f"overlay:{item.id}"
+                        center = self.geometry.render_center.astype(np.float32)
+                        span = self.geometry.render_span.astype(np.float32)
+                        cloud = replace(
+                            item, positions=center + item.positions * span,
+                            landing=None if item.landing is None else center + item.landing * span,
                         )
-            self.plotter.render()
+                        self.intro_overlay.show_particle_cloud(
+                            cloud, render=False, name=f"overlay:{item.id}"
+                        )
+            if render:
+                self._render_plotter()
         except Exception:
             _LOGGER.exception("原生 3D 叠加层同步失败")
 
     # ---- 几何委托 -----------------------------------------------------
     def pick_ray(self, viewport_xy: Tuple[float, float]):
+        if self.native_backend:
+            self._sync_projection_camera()
         return self.geometry.pick_ray(viewport_xy)
 
     def sample_along_ray(self, ray, *, samples: int = 256):
@@ -2107,14 +3359,26 @@ class BuiltinSurface3D:
     def map_world_to_data(self, xyz):
         return self.geometry.map_world_to_data(xyz)
 
+    def map_world_to_data_unbounded(self, xyz):
+        return self.geometry.map_world_to_data_unbounded(xyz)
+
     def map_data_to_world(self, data_xyz):
         return self.geometry.map_data_to_world(data_xyz)
+
+    def map_data_to_world_unbounded(self, data_xyz):
+        return self.geometry.map_data_to_world_unbounded(data_xyz)
 
     def map_world_to_display(self, xyz):
         return self.geometry.map_world_to_display(xyz)
 
     def map_data_to_display(self, data_xyz):
         return self.geometry.map_data_to_display(data_xyz)
+
+    def map_data_to_display_unbounded(self, data_xyz):
+        return self.geometry.map_data_to_display_unbounded(data_xyz)
+
+    def data_depth_from_camera(self, data_xyz):
+        return self.geometry.data_depth_from_camera(data_xyz)
 
     # ---- 相机锁（原生输入仲裁） --------------------------------------
     def apply_camera_lock(self, locked: bool) -> None:

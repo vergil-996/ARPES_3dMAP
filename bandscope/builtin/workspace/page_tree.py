@@ -721,8 +721,8 @@ class PageTreePanel(QWidget):
         self._editing_page_id: Optional[str] = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(10, 6, 10, 6)
+        root.setSpacing(8)
 
         panel_header = QHBoxLayout()
         panel_header.setContentsMargins(2, 0, 2, 0)
@@ -1121,40 +1121,40 @@ class PageTreePanel(QWidget):
         }
 
     def restore_navigation_state(self, state) -> None:
-        """恢复另一份数据源的搜索、展开与滚动位置。"""
+        """恢复另一份数据源的搜索、展开、多选、分组展开与滚动位置。
+
+        传入空状态（新源尚无快照）时清空搜索、展开、选择与滚动，保证源间不泄漏。
+        """
         state = state or {}
         text = str(state.get("search") or "")
         self.blockSignals(True)
         try:
-            if text != self._search_text:
+            if text != self._search_text or self.search_edit.text() != text:
                 self.search_edit.setText(text)
                 self._search_text = text
             self._expanded_ids = {
                 str(page_id) for page_id in state.get("expanded") or () if page_id
             }
-            if "expanded_groups" in state:
-                self._expanded_group_ids = {
-                    str(group_id) for group_id in state.get("expanded_groups") or () if group_id
-                }
-                for group_id, header in self._group_headers.items():
-                    header.setExpanded(group_id in self._expanded_group_ids)
+            self._expanded_group_ids = {
+                str(group_id) for group_id in state.get("expanded_groups") or () if group_id
+            }
+            for group_id, header in self._group_headers.items():
+                header.setExpanded(group_id in self._expanded_group_ids)
             self._apply_expansion()
             self._apply_filter()
         finally:
             self.blockSignals(False)
 
         selected = [str(page_id) for page_id in state.get("selected") or ()]
-        if selected:
-            self.tree.clearSelection()
-            for page_id in selected:
-                item = self._items.get(page_id)
-                if item is not None and self.tree.item_is_displayed(item):
-                    item.setSelected(True)
+        self.tree.clearSelection()
+        for page_id in selected:
+            item = self._items.get(page_id)
+            if item is not None and self.tree.item_is_displayed(item):
+                item.setSelected(True)
 
         scroll = int(state.get("scroll") or 0)
-        if scroll > 0:
-            bar = self.tree.verticalScrollBar()
-            bar.setValue(min(scroll, bar.maximum()))
+        bar = self.tree.verticalScrollBar()
+        bar.setValue(max(0, min(scroll, bar.maximum())))
 
     def is_renaming(self, page_id: Optional[str] = None) -> bool:
         if self._editing_page_id is None:
@@ -1569,6 +1569,30 @@ class PageTreePanel(QWidget):
         self.group_copy_page_requested.emit(self._clipboard_page_id, str(group_id))
 
     # ------------------------------------------------------------ 右键菜单
+    def _append_contributed_actions(self, menu) -> None:
+        """把契约槽位 ``page_tree.context_menu`` 的贡献动作并入本菜单。
+
+        宿主自带的重命名 / 复制 / 删除保持在前，外部贡献追加在分隔线之后；
+        没有贡献时不加分隔线（1.x「无可用动作时不出现」的等价语义）。
+        """
+
+        factory = getattr(self, "extra_menu_factory", None)
+        if not callable(factory):
+            return
+        try:
+            contributed = factory(self)
+        except Exception:
+            return
+        try:
+            actions = list(contributed.actions()) if contributed is not None else []
+        except Exception:
+            actions = []
+        if not actions:
+            return
+        menu.addSeparator()
+        for action in actions:
+            menu.addAction(action)
+
     def _on_context_menu(self, pos):
         item = self.tree.row_at(pos)
         page_id = self.tree.item_page_id(item)
@@ -1604,6 +1628,7 @@ class PageTreePanel(QWidget):
         delete_action.setEnabled(bool(deletable_ids))
         delete_action.triggered.connect(self.tree.request_delete_selected)
 
+        self._append_contributed_actions(menu)
         menu.setStyleSheet(theme.context_menu_qss())
         menu.exec_(self.tree.viewport().mapToGlobal(pos))
 

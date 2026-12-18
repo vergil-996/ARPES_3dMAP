@@ -12,12 +12,13 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from .credentials import ProviderStore
-from .deepseek import DEFAULT_CONTEXT, MAX_CONTEXT, MIN_CONTEXT, Settings
+from .deepseek import DEFAULT_CONTEXT, MAX_CONTEXT, MIN_CONTEXT, Settings, list_models
 from .tools import Rejected
 
 MAX_STEPS = 500
 MAX_SESSION_TOKENS = 100_000_000
 GROUP = "agent"
+EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
@@ -68,11 +69,13 @@ class AgentConfig:
         self.store = store if store is not None else ProviderStore()
         self.sessions = sessions
         self.skill_store = skill_store
-        self.effort = "max"
+        stored_effort = _read_setting(settings, "effort", "max")
+        self.effort = stored_effort if stored_effort in EFFORT_LEVELS else "max"
         self.providers: List[Any] = []
         self.active_id: Optional[str] = None
         self.unavailable = False
         self.models: Dict[str, List[str]] = {}
+        self.model_fetcher = list_models
         self.temp_keys: Dict[str, str] = {}
         self.unsaved: Any = None
         self.directory: Optional[str] = None
@@ -90,8 +93,12 @@ class AgentConfig:
 
     # ------------------------------------------------------------------ 监听
     def add_listener(self, callback: Callable[[], None]) -> None:
-        if callable(callback):
+        if callable(callback) and callback not in self._listeners:
             self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[], None]) -> None:
+        if callback in self._listeners:
+            self._listeners.remove(callback)
 
     def _emit(self) -> None:
         for callback in list(self._listeners):
@@ -122,6 +129,20 @@ class AgentConfig:
 
     def current(self) -> Any:
         return self.active() or self.unsaved
+
+    def has_model_service(self) -> bool:
+        """仅检查已加载的配置。发送时才重新读取凭据，避免每次重绘都访问凭据库。"""
+        provider = self.current()
+        if provider is None:
+            return False
+        key = provider.key or self.temp_keys.get(provider.id, "")
+        try:
+            if not key and urlsplit(provider.endpoint).hostname not in _LOCAL_HOSTS:
+                return False
+            Settings(key, provider.endpoint, provider.model).url()
+        except (Rejected, ValueError):
+            return False
+        return True
 
     def settings(self) -> Settings:
         """Settings for the active provider, re-read so a rotated key takes effect."""
@@ -167,6 +188,9 @@ class AgentConfig:
 
     def set_model(self, model: str) -> None:
         provider = self.active()
+        if provider is None and self.unsaved is not None and model.strip() and model != self.unsaved.model:
+            self.set_unsaved(replace(self.unsaved, model=model))
+            return
         if provider is None or not str(model or "").strip() or model == provider.model:
             return
         try:
@@ -219,6 +243,17 @@ class AgentConfig:
             _write_setting(self._settings, name, value)
         self._emit()
 
+    def set_effort(self, effort: Any) -> str:
+        """Validate and persist the thinking effort; invalid values keep the current one."""
+        value = str(effort or "").strip()
+        if value not in EFFORT_LEVELS:
+            return self.effort
+        if value != self.effort:
+            self.effort = value
+            _write_setting(self._settings, "effort", value)
+            self._emit()
+        return self.effort
+
     def set_directory(self, path: Any) -> None:
         if path != self.directory:
             self.directory = path
@@ -237,4 +272,4 @@ class AgentConfig:
         return max(0, self.session_tokens - used) if self.session_tokens else 0
 
 
-__all__ = ["AgentConfig", "MAX_STEPS", "MAX_SESSION_TOKENS", "GROUP"]
+__all__ = ["AgentConfig", "MAX_STEPS", "MAX_SESSION_TOKENS", "GROUP", "EFFORT_LEVELS"]

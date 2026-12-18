@@ -114,6 +114,11 @@
           "service_id": "core.canvas",
           "version": "2.0",
           "role": "core_provider"
+        },
+        {
+          "service_id": "builtin.canvas.state",
+          "version": "2.0",
+          "role": "extension"
         }
       ]
     },

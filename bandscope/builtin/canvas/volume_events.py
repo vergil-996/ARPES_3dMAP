@@ -171,6 +171,18 @@ class VolumeEventPublisher:
         self._source_axes_cache: Dict[Tuple[str, str, int], Optional[Tuple[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]]] = {}
         self._closed = False
 
+    def _target_point_count(self) -> int:
+        """默认 60000；插件经画布注册了可选请求时按请求裁剪。"""
+        getter = getattr(self._service, "volume_event_point_limit", None)
+        if callable(getter):
+            try:
+                requested = getter()
+            except Exception:
+                requested = None
+            if requested is not None:
+                return _clamp_points(requested)
+        return _clamp_points(DEFAULT_VOLUME_EVENT_POINTS)
+
     # ---- 生命周期 -----------------------------------------------------
     def forget_view(self, view_id: Any) -> None:
         self._states.pop(str(view_id or ""), None)
@@ -706,7 +718,7 @@ class VolumeEventPublisher:
             flat, weights = sample_intro_targets(
                 state.data,
                 level_info,
-                count=_clamp_points(DEFAULT_VOLUME_EVENT_POINTS),
+                count=self._target_point_count(),
                 seed=INTRO_SAMPLE_SEED,
             )
         except Exception:
@@ -762,7 +774,7 @@ class VolumeEventPublisher:
         has_added = bool(diff.get("has_added"))
         if not has_removed and not has_added:
             return
-        count = _clamp_points(DEFAULT_VOLUME_EVENT_POINTS)
+        count = self._target_point_count()
         if has_removed:
             try:
                 mask = np.asarray(diff.get("removed_in_old"), dtype=bool)
@@ -1066,7 +1078,7 @@ class VolumeEventPublisher:
             return False
         if not bool(mask.any()):
             return False
-        count = _clamp_points(DEFAULT_VOLUME_EVENT_POINTS)
+        count = self._target_point_count()
         try:
             flat, weights_out = sample_intro_targets(
                 source_state.data,

@@ -12,7 +12,12 @@ from PyQt5.QtWidgets import QApplication
 from bandscope.builtin.export.publication_dialog import PublicationExportDialog
 from bandscope.builtin.export.service import ExportService
 from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
-from bandscope.contracts.services import CORE_DATA, CORE_WORKSPACE, EXT_PAGE_TYPES
+from bandscope.contracts.services import (
+    CORE_DATA,
+    CORE_PERSISTENCE,
+    CORE_WORKSPACE,
+    EXT_PAGE_TYPES,
+)
 
 
 def _axis(role, label, unit, values):
@@ -50,6 +55,24 @@ class _FakeProvider:
     def __init__(self, kind):
         self.kind = kind
 
+    @staticmethod
+    def _enhancement(shape):
+        style = {
+            "levels": (5.0, 40.0, 95.0),
+            "opacity_mode": "线性",
+            "colormap_range": (0.0, 1.0),
+        }
+        return {
+            "color": np.ones(shape, dtype=np.float32),
+            "alpha": np.ones(shape, dtype=np.float32),
+            "active": True,
+            "background_style": style,
+            "background_range": (1.0, 12.0),
+            "background_level_info": {"data_min": 1.0, "data_max": 12.0},
+            "regions": [],
+            "revision": 0,
+        }
+
     def compute_render_model(self, page, data, cancel):
         if self.kind == "1d":
             return DataSnapshot(
@@ -63,6 +86,7 @@ class _FakeProvider:
                 ),
                 data_generation=1,
                 page_id=str(getattr(page, "page_id", "") or ""),
+                metadata={"xlabel": "E (eV)", "ylabel": "Intensity (a.u.)"},
             )
         if self.kind == "3d":
             vol = np.arange(2 * 3 * 4, dtype=np.float64).reshape(2, 3, 4) + 1.0
@@ -78,6 +102,12 @@ class _FakeProvider:
                 ),
                 data_generation=1,
                 page_id=str(getattr(page, "page_id", "") or ""),
+                metadata={
+                    "time_range": [1, 2],
+                    "time_interval": [0.1, 0.2],
+                    "frame_index": 1,
+                    "enhancement": self._enhancement(vol.shape),
+                },
             )
         data_array = np.arange(12, dtype=np.float64).reshape(3, 4) * 0.5 + 1.0
         return DataSnapshot(
@@ -91,6 +121,13 @@ class _FakeProvider:
             ),
             data_generation=1,
             page_id=str(getattr(page, "page_id", "") or ""),
+            metadata={
+                "xlabel": "kx (Å⁻¹)",
+                "ylabel": "ky (Å⁻¹)",
+                "value_label": "探针强度",
+                "value_unit": "a.u.",
+                "enhancement": self._enhancement(data_array.shape),
+            },
         )
 
 
@@ -170,12 +207,55 @@ class PublicationDialogBridgeTests(unittest.TestCase):
         self.assertIs(captured["snapshot"], snapshot)
 
     def test_capture_publication_snapshot_builds_1d_2d_3d(self):
-        page = SimpleNamespace(page_id="p1", page_kind="probe_page", title="探针页")
+        from types import SimpleNamespace as _NS
+        from bandscope.core.display_style import new_display_style
+        from bandscope.core.view_recipe import FORMAT
+
+        style = new_display_style(levels=(5.0, 40.0, 95.0), opacity_points=[[0.0, 0.0], [1.0, 1.0]])
+        params = {
+            "display_style": style,
+            "colormap": "viridis",
+            "camera_pose": {"azimuth": 30.0, "elevation": 20.0, "roll": 10.0, "distance": 240.0},
+            "render_quality": {"mode": "explicit", "samples": 64},
+        }
+        page = SimpleNamespace(
+            page_id="p1", page_kind="probe_page", title="探针页",
+            provenance={"params": params},
+        )
+        recipe_document = {
+            "format": FORMAT,
+            "schema_version": 8,
+            "app_version": "2.0.0",
+            "pages": [{
+                "page_id": "p1", "parent_page_id": None, "page_kind": "probe_page",
+                "owner_plugin_id": "probe", "plugin_version": "2.0.0",
+                "plugin_schema_version": 1, "title": "探针页",
+                "display_state": {},
+                "payload": {"marker": 3}, "provenance": {},
+            }],
+            "sources": [{"source_id": "probe-source", "sha256": "0" * 64, "size": 1, "layout": {}}],
+            "views": [],
+            "extra": {"target_page_id": "p1"},
+        }
+
+        class _FakePersistence:
+            def __init__(self):
+                self.calls = []
+
+            def capture_view_recipe(self, page_id):
+                self.calls.append(page_id)
+                return recipe_document
+
         for kind, family in (("1d", "1d"), ("2d", "2d"), ("3d", "3d")):
             with self.subTest(kind=kind):
                 provider = _FakeProvider(kind)
+                persistence = _FakePersistence()
                 ctx = _FakeCtx(
-                    services={CORE_WORKSPACE: _FakeWorkspace(page), CORE_DATA: None},
+                    services={
+                        CORE_WORKSPACE: _FakeWorkspace(page),
+                        CORE_DATA: None,
+                        CORE_PERSISTENCE: persistence,
+                    },
                     provider=provider,
                 )
                 service = ExportService(ctx)
@@ -184,14 +264,33 @@ class PublicationDialogBridgeTests(unittest.TestCase):
                 self.assertEqual(snapshot.source_page_id, "p1")
                 self.assertEqual(snapshot.source_page_title, "探针页")
                 self.assertEqual(snapshot.source_session_id, "probe-source")
+                self.assertEqual(persistence.calls, ["p1"])
+                self.assertIsNotNone(snapshot.view_recipe)
+                self.assertEqual(snapshot.recipe_error, "")
+                self.assertEqual(snapshot.view_recipe["schema_version"], 8)
+                self.assertEqual(snapshot.view_recipe["extra"]["target_page_id"], "p1")
+                # 当前显示样式 / 色阶 / 渲染质量同时冻结
+                self.assertEqual(snapshot.cmap_name, "viridis")
+                self.assertEqual(tuple(snapshot.levels_params), (5.0, 40.0, 95.0))
+                self.assertEqual(snapshot.payload["render_quality"], params["render_quality"])
                 if kind == "1d":
                     self.assertEqual(snapshot.view, "1d")
                     self.assertEqual(len(snapshot.payload["curve"]["y"]), 4)
+                    self.assertEqual(snapshot.payload["xlabel"], "E (eV)")
+                    self.assertEqual(snapshot.payload["ylabel"], "Intensity (a.u.)")
                 elif kind == "2d":
                     self.assertEqual(snapshot.view, "2d")
                     self.assertEqual(snapshot.payload["image"].shape, (3, 4))
                     self.assertEqual(snapshot.payload["extent"][:2], (-1.5, 1.5))
                     self.assertEqual(snapshot.payload["title"], "探针页")
+                    self.assertEqual(snapshot.payload["xlabel"], "kx (Å⁻¹)")
+                    self.assertEqual(snapshot.payload["ylabel"], "ky (Å⁻¹)")
+                    self.assertEqual(snapshot.payload["intensity_label"], "Background intensity (a.u.)")
+                    self.assertTrue(snapshot.payload["enhancement"]["active"])
+                    self.assertEqual(
+                        snapshot.payload["display"]["background_style"]["levels"],
+                        (5.0, 40.0, 95.0),
+                    )
                 else:
                     self.assertEqual(snapshot.view, "3d")
                     self.assertEqual(snapshot.payload["full_shape"], (2, 3, 4))
@@ -200,6 +299,22 @@ class PublicationDialogBridgeTests(unittest.TestCase):
                         snapshot.payload["axis_titles"],
                         ["kx (Å⁻¹)", "ky (Å⁻¹)", "E (eV)"],
                     )
+                    # 真实相机位姿与向量一致
+                    from bandscope.core.camera_pose import vectors_from_pose
+
+                    self.assertEqual(snapshot.camera["pose"]["azimuth"], 30.0)
+                    self.assertEqual(snapshot.camera["pose"]["distance"], 240.0)
+                    position, view_up = vectors_from_pose(
+                        30.0, 20.0, 10.0, 240.0, (100.0, 100.0, 100.0)
+                    )
+                    np.testing.assert_allclose(snapshot.camera["position"], position, atol=1e-6)
+                    np.testing.assert_allclose(snapshot.camera["view_up"], view_up, atol=1e-6)
+                    # 时间区间 / 增强冻结
+                    self.assertEqual(snapshot.payload["time_range"], [1, 2])
+                    self.assertEqual(snapshot.payload["time_interval"], [0.1, 0.2])
+                    self.assertEqual(snapshot.home_frame_index, 1)
+                    self.assertTrue(snapshot.payload["enhancement"]["active"])
+                    self.assertEqual(tuple(snapshot.payload["enhancement"]["color"].shape), (2, 3, 4))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from bandscope.contracts.services import (
     CORE_DATA,
     CORE_SHELL,
     CORE_WORKSPACE,
+    EVENT_CANVAS_TOOL_CHANGED,
     EVENT_SHELL_THEME_CHANGED,
     EVENT_WORKSPACE_FOCUS_CHANGED,
     EVENT_WORKSPACE_PAGE_CREATED,
@@ -31,11 +32,11 @@ from .state import DISPLAY_TARGET_ITEM_ID
 from .tool import RegionToolProvider
 from .widgets import (
     add_region_action_factory,
-    copy_color_band_action_factory,
+    copy_color_band_menu_factory,
     create_display_target_card,
     delete_region_action_factory,
-    paste_color_band_action_factory,
-    toggle_lock_action_factory,
+    paste_color_band_menu_factory,
+    show_all_regions_action_factory,
 )
 
 __all__ = ["LocalEnhancementPlugin", "create_display_target_card", "make_agent_tools"]
@@ -52,6 +53,13 @@ def make_agent_tools(runtime: Any):
             return {"ok": False, "code": "stale_instance", "message": "局部增强服务已停用。"}
         region = runtime.add_region()
         if region is None:
+            state = runtime.card_state() or {}
+            if state.get("at_limit"):
+                return {
+                    "ok": False,
+                    "code": "limit_reached",
+                    "message": f"局部增强区域最多 {state.get('max_regions', 32)} 个，已达上限。",
+                }
             return {"ok": False, "code": "invalid_params", "message": "当前页面不支持新增增强区域。"}
         return {"ok": True, "code": "ok", "region": dict(region)}
 
@@ -79,6 +87,8 @@ def make_agent_tools(runtime: Any):
             "available": bool(state.get("available")),
             "regions": list(state.get("regions") or []),
             "selected_id": state.get("selected_id"),
+            "locked": bool(state.get("locked")),
+            "at_limit": bool(state.get("at_limit")),
         }
 
     def lock_handler(payload=None):
@@ -127,8 +137,8 @@ def make_agent_tools(runtime: Any):
         ),
         AgentToolContribution(
             tool_id="builtin.local_enhancement:toggle_lock",
-            title="锁定或解锁局部增强范围",
-            description_plain="锁定/解锁当前选中局部增强区域的实测范围。",
+            title="锁定或解锁全部强度范围",
+            description_plain="锁定/解锁全部强度范围：背景与全部增强区域各自按当前实测范围冻结。",
             handler=lock_handler,
             parameters_schema={
                 "type": "object",
@@ -182,18 +192,40 @@ class LocalEnhancementPlugin(BandScopePlugin):
             SlotContribution(
                 item_id=DISPLAY_TARGET_ITEM_ID,
                 slot_id="sidebar.right.cards",
-                order=15.0,
+                order=20.0,
                 when=VisibilityPredicate(view_kinds=("2d", "3d")),
                 widget_factory=create_display_target_card,
             ),
         )
+        # G4-017：色带操作在命中色带时置顶到菜单最前，未命中完全不出现。
         for item_id, order, factory in (
-            ("builtin.local_enhancement:menu_add_region", 10.0, add_region_action_factory),
-            ("builtin.local_enhancement:menu_delete_region", 20.0, delete_region_action_factory),
-            ("builtin.local_enhancement:menu_toggle_lock", 30.0, toggle_lock_action_factory),
-            ("builtin.local_enhancement:menu_copy_color_band", 40.0, copy_color_band_action_factory),
-            ("builtin.local_enhancement:menu_paste_color_band", 50.0, paste_color_band_action_factory),
+            ("builtin.local_enhancement:menu_copy_color_band", 10.0, copy_color_band_menu_factory),
+            ("builtin.local_enhancement:menu_paste_color_band", 20.0, paste_color_band_menu_factory),
         ):
+            ctx.contribute(
+                EXT_UI_SLOTS,
+                SlotContribution(
+                    item_id=item_id,
+                    slot_id="canvas.context_menu",
+                    anchor=AnchorSpec(relative_to="anchor:ctx.analysis_submenu", position="before"),
+                    order=order,
+                    when=VisibilityPredicate(view_kinds=("2d", "3d")),
+                    widget_factory=factory,
+                ),
+            )
+
+        def _delete_region_visible(_context, _runtime=runtime):
+            try:
+                return bool(_runtime.context_menu_hits_region())
+            except Exception:
+                return False
+
+        for item_id, order, factory, predicate in (
+            ("builtin.local_enhancement:menu_delete_region", 5.0, delete_region_action_factory, _delete_region_visible),
+            ("builtin.local_enhancement:menu_add_region", 10.0, add_region_action_factory, None),
+            ("builtin.local_enhancement:menu_show_all_regions", 30.0, show_all_regions_action_factory, None),
+        ):
+            when = VisibilityPredicate(view_kinds=("2d", "3d"), predicate=predicate) if predicate is not None else VisibilityPredicate(view_kinds=("2d", "3d"))
             ctx.contribute(
                 EXT_UI_SLOTS,
                 SlotContribution(
@@ -201,7 +233,7 @@ class LocalEnhancementPlugin(BandScopePlugin):
                     slot_id="canvas.context_menu",
                     anchor=AnchorSpec(relative_to="anchor:ctx.enhancement", position="after"),
                     order=order,
-                    when=VisibilityPredicate(view_kinds=("2d", "3d")),
+                    when=when,
                     action_factory=factory,
                 ),
             )
@@ -215,6 +247,7 @@ class LocalEnhancementPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, runtime._on_workspace_page_updated)
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, runtime._on_workspace_page_deleted)
         ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, runtime._on_workspace_view_closed)
+        ctx.subscribe(EVENT_CANVAS_TOOL_CHANGED, runtime._on_canvas_tool_changed)
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, runtime._on_theme_changed)
         # 契约外插件间事件协作（主题常量见 bandscope/builtin/canvas/service.py）。
         ctx.subscribe("builtin.canvas.context_menu_requested", runtime._on_context_menu_requested)

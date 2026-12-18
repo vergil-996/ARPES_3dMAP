@@ -205,6 +205,12 @@ class UpdateController(QObject):
     def is_busy(self) -> bool:
         return self._busy_state
 
+    def on_source_changed(self, source: str = "") -> None:
+        """更新源切换后清理旧源的活动 release / 检查结果，避免旧源状态串用（G6-045）。"""
+        self._active_release = None
+        self.last_check_payload = None
+        self._manual_check = False
+
     def _compute_busy(self) -> bool:
         return bool(
             self._check_thread is not None
@@ -260,6 +266,22 @@ class UpdateController(QObject):
         for page in self._attached_pages():
             try:
                 if page.is_busy():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _page_active(self) -> bool:
+        """设置页处于活动（可见/已激活）状态时暂停自动检查（G6-044）。"""
+        for page in self._attached_pages():
+            try:
+                getter = getattr(page, "is_active", None)
+                if callable(getter):
+                    if bool(getter()):
+                        return True
+                    continue
+                visible = getattr(page, "isVisible", None)
+                if callable(visible) and bool(visible()):
                     return True
             except Exception:
                 continue
@@ -327,6 +349,8 @@ class UpdateController(QObject):
             return False
         if QCoreApplication.instance() is None:
             return False
+        if self._page_active():
+            return False
         if self._page_busy():
             return False
         if self._check_thread is not None or self._download_thread is not None:
@@ -345,6 +369,9 @@ class UpdateController(QObject):
 
     def check_for_updates(self, manual: bool = True) -> bool:
         if self._closing:
+            return False
+        if not manual and self._page_active():
+            # 设置页活动时只暂停自动检查；手动检查不受影响。
             return False
         if self._check_thread is not None:
             if manual:
@@ -441,18 +468,55 @@ class UpdateController(QObject):
         self._active_release = data
         self._prompt_for_update(data)
 
+    def _source_failure_hint(self) -> str:
+        """按当前更新源给出失败后的操作提示（含代理 / VPN 与 MatElab 账号说明）。"""
+        try:
+            source = self._service.current_source()
+        except Exception:
+            source = ""
+        if source == SOURCE_MATELAB:
+            return (
+                "请确认 MatElab 账号可以正常登录，且当前网络能够访问所内服务器 "
+                "eln.iphy.ac.cn；如需修改账号或切换更新源，请在「更新设置」中修改。"
+            )
+        return (
+            "如果当前网络无法直接访问 GitHub，请先开启 VPN 或网络代理，"
+            "再打开「更新设置」点击「检查更新」。"
+        )
+
     def _on_check_failed(self, message: str) -> None:
+        message = str(message or "")
         if self._manual_check:
             self._show_message("检查更新失败", message, QMessageBox.Warning)
             self._emit_status("warning", f"检查更新失败：{message}")
             return
-        # 后台自动检查断网静默失败：不弹窗、不抛异常，不能影响首启。
-        logger = getattr(self._service, "logger", None)
-        if logger is not None:
+        try:
+            snoozed = bool(self._service.failure_snoozed())
+        except Exception:
+            snoozed = False
+        if snoozed:
+            # 三天失败免打扰期内保持静默，但 12 小时周期的检查仍照常发起。
+            logger = getattr(self._service, "logger", None)
+            if logger is not None:
+                try:
+                    logger.info("自动检查更新失败（免打扰期内静默）：%s", message)
+                except Exception:
+                    pass
+            return
+        clicked_snooze = self._show_message(
+            "自动检查更新失败",
+            f"{message}\n\n{self._source_failure_hint()}",
+            QMessageBox.Warning,
+            extra_button="三天内不再提示",
+        )
+        if clicked_snooze:
             try:
-                logger.info("自动检查更新失败（静默）：%s", message)
+                self._service.snooze_failure()
             except Exception:
                 pass
+            self._emit_status("info", "已设置三天内不再提示自动检查失败。")
+        else:
+            self._emit_status("warning", f"自动检查更新失败：{message}")
 
     def _on_check_thread_finished(self) -> None:
         thread = self.sender()

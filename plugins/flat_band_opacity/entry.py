@@ -13,7 +13,7 @@ import weakref
 from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 #: 共享「记忆上次目录」文件对话框（与 1.x 版一致；`bandscope/ui/file_dialogs.py` 是保留的共享 UI 控件库）。
@@ -52,6 +52,8 @@ COMMAND_CLEAR = "flat_band_opacity:clear"
 PRESET_FILTER = "平带增强预设 (*.json)"
 LEVEL_INFO = "info"
 LEVEL_WARNING = "warning"
+#: 连续参数变更（拖动背景 / 滚轮微调）合并到同一次刷新（G6-060）。
+REFRESH_COALESCE_MS = 30
 
 _RUNTIMES: Dict[str, "FlatBandRuntime"] = {}
 
@@ -84,11 +86,27 @@ class EnergyOpacityHook:
         self._runtime = runtime
         self.owner_plugin_id = str(owner_plugin_id)
 
-    def energy_opacity_multiplier(self, energy_values, display_range):
+    def energy_opacity_multiplier(self, energy_values, display_range, page_id=None, view_id=None):
         runtime = self._runtime
         if runtime is None:
             return None
-        return runtime.multiplier_for(energy_values, display_range)
+        return runtime.multiplier_for(
+            energy_values, display_range, page_id=page_id, view_id=view_id
+        )
+
+    def energy_opacity_multiplier_for(
+        self, energy_values, display_range, *, page_id="", view_id="", axis=None
+    ):
+        runtime = self._runtime
+        if runtime is None:
+            return None
+        return runtime.multiplier_for(
+            energy_values,
+            display_range,
+            page_id=page_id or None,
+            view_id=view_id or None,
+            axis=axis,
+        )
 
 
 class FlatBandRuntime:
@@ -109,13 +127,17 @@ class FlatBandRuntime:
         self.workspace = workspace
         self.canvas = canvas
         self.data = data
-        self.state = EffectState()
         self.axis: Optional[EnergyAxisView] = None
         self._energy_values: Optional[np.ndarray] = None
+        # 状态按页面隔离：page_id -> EffectState；None 用于无页面上下文的离屏场景。
+        self._states: Dict[Optional[str], EffectState] = {}
+        self._page_axes: Dict[str, np.ndarray] = {}
         self._cards: "weakref.WeakSet[FlatBandCard]" = weakref.WeakSet()
         self._writing_page = False
         self._closed = False
-        self._load_settings_defaults()
+        self._refresh_timer: Optional[QTimer] = None
+        self._pending_refresh_page: Optional[str] = None
+        self._axis_refreshing = False
         self.sync_from_active_page(refresh=False)
         self.refresh_axis_from_services()
 
@@ -123,6 +145,19 @@ class FlatBandRuntime:
     @property
     def cards(self):
         return tuple(self._cards)
+
+    @property
+    def state(self) -> EffectState:
+        """当前活动页面的平带状态；没有页面上下文时使用回退槽。"""
+        key = self._active_page_id()
+        state = self._states.get(key)
+        if state is None:
+            state = self._state_for_page_id(key)
+        return state
+
+    @state.setter
+    def state(self, value: EffectState) -> None:
+        self._states[self._active_page_id()] = value
 
     def register_card(self, card: "FlatBandCard") -> None:
         if self._closed:
@@ -132,23 +167,6 @@ class FlatBandRuntime:
     def unregister_card(self, card: "FlatBandCard") -> None:
         self._cards.discard(card)
 
-    def _load_settings_defaults(self) -> None:
-        try:
-            stored = self.ctx.settings_store().get("state")
-        except Exception:
-            stored = None
-        if isinstance(stored, Mapping):
-            try:
-                self.state = EffectState.from_state(stored)
-            except Exception:
-                pass
-
-    def _store_settings_state(self) -> None:
-        try:
-            self.ctx.settings_store().set("state", self.state.to_state())
-        except Exception:
-            pass
-
     def _active_page(self):
         workspace = self.workspace
         if workspace is None:
@@ -157,6 +175,38 @@ class FlatBandRuntime:
             return workspace.active_page()
         except Exception:
             return None
+
+    def _active_page_id(self) -> Optional[str]:
+        page = self._active_page()
+        text = str(getattr(page, "page_id", "") or "")
+        return text or None
+
+    def _page_from_workspace(self, page_id: str):
+        workspace = self.workspace
+        getter = getattr(workspace, "get_page", None) if workspace is not None else None
+        if not callable(getter):
+            return None
+        try:
+            return getter(str(page_id))
+        except Exception:
+            return None
+
+    def _state_for_page_id(self, page_id: Optional[str]) -> EffectState:
+        key = str(page_id) if page_id else None
+        state = self._states.get(key)
+        if state is not None:
+            return state
+        state = EffectState()
+        if key:
+            page = self._page_from_workspace(key)
+            payload = self._params_of(page).get(PAGE_PARAM_KEY) if page is not None else None
+            if isinstance(payload, Mapping):
+                try:
+                    state = EffectState.from_state(payload)
+                except Exception:
+                    state = EffectState()
+        self._states[key] = state
+        return state
 
     def _active_view_id(self) -> str:
         workspace = self.workspace
@@ -176,13 +226,19 @@ class FlatBandRuntime:
 
     def sync_from_active_page(self, *, refresh: bool = True) -> None:
         page = self._active_page()
+        key = str(getattr(page, "page_id", "") or "") or None
         params = self._params_of(page)
         payload = params.get(PAGE_PARAM_KEY)
+        parsed: Optional[EffectState] = None
         if isinstance(payload, Mapping):
             try:
-                self.state = EffectState.from_state(payload)
+                parsed = EffectState.from_state(payload)
             except Exception:
-                pass
+                parsed = None
+        # 活动页没有保存参数时必须回到该页默认（无增强），不能沿用上一页状态。
+        if parsed is None:
+            parsed = EffectState()
+        self._states[key] = parsed
         if refresh:
             self.refresh_cards()
         self.ctx_publish_state()
@@ -197,6 +253,34 @@ class FlatBandRuntime:
             pass
 
     # ------------------------------------------------------------------ 能量轴
+    @staticmethod
+    def _axis_signature(axis: Optional[EnergyAxisView]):
+        if axis is None:
+            return None
+        values = np.asarray(axis.values, dtype=np.float64).reshape(-1)
+        if values.size:
+            span = (float(np.min(values)), float(np.max(values)))
+        else:
+            span = (0.0, 0.0)
+        return (
+            values.shape,
+            str(axis.unit),
+            str(axis.label),
+            str(axis.source),
+            span,
+        )
+
+    @staticmethod
+    def _axis_matches(recorded: Optional[np.ndarray], values: np.ndarray) -> bool:
+        if recorded is None:
+            return False
+        try:
+            return recorded.shape == values.shape and bool(
+                np.allclose(recorded, values, rtol=0.0, atol=1e-12)
+            )
+        except Exception:
+            return False
+
     def refresh_axis_from_services(self) -> None:
         snapshot = None
         canvas = self.canvas
@@ -231,116 +315,388 @@ class FlatBandRuntime:
         if energy is None:
             return
         try:
-            values = np.asarray(getattr(energy, "values", ()), dtype=np.float64).reshape(-1)
-        except Exception:
-            return
-        unit = str(getattr(energy, "unit", "") or "")
-        label = str(getattr(energy, "label", "") or "E")
-        self._energy_values = values
-        self.axis = EnergyAxisView.from_values(values, unit=unit, label=label)
-
-    def _update_axis_from_hook(self, energy_values, display_range) -> None:
-        try:
-            values = np.asarray(energy_values, dtype=np.float64).reshape(-1)
+            values = np.ascontiguousarray(
+                np.asarray(getattr(energy, "values", ()), dtype=np.float64).reshape(-1)
+            )
         except Exception:
             return
         if values.size == 0:
             return
+        unit = str(getattr(energy, "unit", "") or "")
+        label = str(getattr(energy, "label", "") or "E")
+        previous = self._axis_signature(self.axis)
+        updated = EnergyAxisView.from_values(values, unit=unit, label=label)
+        self.axis = updated
         self._energy_values = values
-        if self.axis is not None and self.axis.values.shape == values.shape:
-            try:
-                if np.allclose(self.axis.values, values, rtol=0.0, atol=1e-12):
+        page_id = self._active_page_id()
+        if page_id:
+            self._page_axes[page_id] = values.copy()
+        if self._axis_signature(updated) != previous:
+            self.refresh_cards()
+
+    def _update_axis_from_hook(self, energy_values, display_range) -> None:
+        """显示钩子的能量轴刷新：不伪造缺单位的轴，长度/数值变化时刷新面板（G6-061）。"""
+        if self._axis_refreshing:
+            return
+        try:
+            values = np.ascontiguousarray(np.asarray(energy_values, dtype=np.float64).reshape(-1))
+        except Exception:
+            return
+        if values.size == 0:
+            return
+        active_id = self._active_page_id()
+        if active_id is not None:
+            if self._axis_matches(self._page_axes.get(active_id), values):
+                return
+            for pid, recorded in list(self._page_axes.items()):
+                if pid != active_id and self._axis_matches(recorded, values):
+                    # 其他页面的 3D 视图渲染：不动当前活动页面板。
                     return
-            except Exception:
-                pass
-        if self.axis is None:
+        axis = self.axis
+        if axis is None:
+            self.refresh_axis_from_services()
+            axis = self.axis
+            if axis is None:
+                # 服务快照尚未就绪时不构造 unit="" / source="index" 的假轴。
+                return
+        if self._axis_matches(axis.values, values):
+            return
+        self.refresh_axis_from_services()
+        axis = self.axis
+        if axis is None:
+            return
+        if self._axis_matches(axis.values, values):
+            return
+        self._axis_refreshing = True
+        try:
             self.axis = EnergyAxisView.from_values(
                 values,
-                unit="",
-                label="E",
-                source="index",
-                value_range=(display_range[0], display_range[1]),
+                unit=axis.unit,
+                label=axis.label,
+                source=axis.source,
+                value_range=(float(display_range[0]), float(display_range[1])),
             )
+            self._energy_values = values
+            if active_id is not None:
+                self._page_axes[active_id] = values.copy()
+        finally:
+            self._axis_refreshing = False
+        self.refresh_cards()
 
-    def multiplier_for(self, energy_values, display_range):
-        self._update_axis_from_hook(energy_values, display_range)
+    def _resolve_state_for_axis(self, energy: np.ndarray, page_id: Optional[str] = None) -> Optional[EffectState]:
+        if page_id:
+            key = str(page_id)
+            if key not in self._page_axes:
+                self._page_axes[key] = energy.copy()
+            return self._state_for_page_id(key)
+        active = self._active_page_id()
+        if active is not None:
+            if self._axis_matches(self._page_axes.get(active), energy):
+                return self._state_for_page_id(active)
+            for pid, recorded in list(self._page_axes.items()):
+                if pid is not None and self._axis_matches(recorded, energy):
+                    return self._state_for_page_id(pid)
+            if active not in self._page_axes:
+                # 活动页能量轴尚未从服务取得：按活动页归属记录，避免把该轴当成其他页。
+                self._page_axes[active] = energy.copy()
+                return self._state_for_page_id(active)
+            # 活动页已知轴但本次钩子轴不同：可能是该页能量轴长度/单位/范围变化，
+            # 先用服务快照刷新真实轴（G6-061）；仍不匹配则不把活动页状态套到未知轴。
+            self._update_axis_from_hook(energy, np.asarray([float(np.min(energy)), float(np.max(energy))], dtype=np.float64))
+            if self._axis_matches(self._page_axes.get(active), energy):
+                return self._state_for_page_id(active)
+            return None
+        # 无工作区上下文（离屏钩子单测 / 提供者未注入）：使用回退状态。
+        state = self._states.get(None)
+        if state is None:
+            state = EffectState()
+            self._states[None] = state
+        return state
+
+    @staticmethod
+    def _axis_from_metadata(
+        energy: np.ndarray,
+        display_range,
+        axis: Optional[Mapping[str, Any]],
+    ) -> Optional[EnergyAxisView]:
+        if not isinstance(axis, Mapping):
+            return None
+        unit = str(axis.get("unit") or "")
+        label = str(axis.get("label") or "E")
+        source = str(axis.get("source") or "") or ("file" if unit.strip() else "index")
+        raw_roi = axis.get("roi")
+        if not isinstance(raw_roi, (list, tuple)) or len(raw_roi) != 2:
+            raw_roi = axis.get("roi_range") or axis.get("value_range")
+        roi_range = None
+        try:
+            if isinstance(raw_roi, (list, tuple)) and len(raw_roi) == 2:
+                roi_range = (float(raw_roi[0]), float(raw_roi[1]))
+        except (TypeError, ValueError):
+            roi_range = None
+        try:
+            return EnergyAxisView.from_values(
+                energy,
+                unit=unit,
+                label=label,
+                source=source,
+                roi_range=roi_range,
+                value_range=(float(display_range[0]), float(display_range[1])),
+            )
+        except Exception:
+            return None
+
+    def _apply_axis_metadata(
+        self, view: EnergyAxisView, page_id: Optional[str]
+    ) -> None:
+        values = np.ascontiguousarray(np.asarray(view.values, dtype=np.float64).reshape(-1))
+        active = self._active_page_id()
+        active_key = str(active) if active else None
+        key = str(page_id) if page_id else active_key
+        if key is not None:
+            self._page_axes[key] = values.copy()
+        if active_key is not None and page_id is not None and str(page_id) != active_key:
+            return
+        previous = self._axis_signature(self.axis)
+        self.axis = view
+        self._energy_values = values.copy()
+        if self._axis_signature(view) != previous:
+            self.refresh_cards()
+
+    def multiplier_for(
+        self,
+        energy_values,
+        display_range,
+        page_id=None,
+        view_id=None,
+        *,
+        axis: Optional[Mapping[str, Any]] = None,
+    ):
         try:
             energy = np.asarray(energy_values, dtype=np.float64).reshape(-1)
         except Exception:
             return np.ones((0,), dtype=np.float64)
-        if not self.state.enabled:
+        if energy.size == 0:
+            return np.ones((0,), dtype=np.float64)
+        page_key = str(page_id) if page_id else None
+        axis_view = self._axis_from_metadata(energy, display_range, axis)
+        if page_key is not None and axis_view is not None:
+            self._page_axes[page_key] = energy.copy()
+        state = self._resolve_state_for_axis(energy, page_id=page_key)
+        if state is None:
+            return np.ones(energy.shape, dtype=np.float64)
+        active = self._active_page_id()
+        if axis_view is not None:
+            self._apply_axis_metadata(axis_view, page_key)
+        elif page_key is None or page_key == str(active or ""):
+            self._update_axis_from_hook(energy, display_range)
+        if not state.enabled:
             return np.ones(energy.shape, dtype=np.float64)
         try:
-            result = multiplier_for(self.state.bands, energy_values, self.state.background)
+            result = multiplier_for(state.bands, energy_values, state.background)
         except Exception:
             result = None
         if result is None:
             return np.ones(energy.shape, dtype=np.float64)
-        return result
+        try:
+            return np.asarray(result, dtype=np.float64).reshape(energy.shape)
+        except Exception:
+            return np.ones(energy.shape, dtype=np.float64)
 
     # ------------------------------------------------------------------ 状态变更
+    def _schedule_refresh(self, page_id: Optional[str]) -> None:
+        canvas = self.canvas
+        if canvas is None or self._closed:
+            return
+        self._pending_refresh_page = page_id
+        requester = getattr(canvas, "request_refresh", None)
+        if not callable(requester):
+            # 兼容仅有 refresh_view 的测试替身 / 旧宿主：保持旧的同步刷新路径。
+            self._refresh_views_now()
+            return
+        try:
+            timer = self._refresh_timer
+            if timer is None:
+                timer = QTimer()
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._flush_refresh)
+                self._refresh_timer = timer
+            timer.start(REFRESH_COALESCE_MS)
+        except Exception:
+            self._refresh_views_now()
+
+    def _flush_refresh(self) -> None:
+        self._pending_refresh_page = None
+        self._refresh_views_now()
+
+    def _target_refresh_views(self, page_id: str) -> tuple:
+        canvas = self.canvas
+        if canvas is None:
+            return ()
+        try:
+            attached = [str(v) for v in (canvas.attached_views() or ())]
+        except Exception:
+            attached = []
+        attached_set = set(attached)
+        bound = None
+        workspace = self.workspace
+        lister = getattr(workspace, "list_views", None) if workspace is not None else None
+        if callable(lister):
+            try:
+                records = list(lister() or ())
+                bound = [
+                    str(getattr(record, "view_id", "") or "")
+                    for record in records
+                    if str(getattr(record, "page_id", "") or "") == str(page_id)
+                ]
+            except Exception:
+                bound = None
+        if bound is None:
+            active_view_id = self._active_view_id()
+            if active_view_id and (not attached_set or active_view_id in attached_set):
+                bound = [active_view_id]
+            else:
+                bound = list(attached)
+        result = []
+        for view_id in bound:
+            if not view_id:
+                continue
+            if attached_set and view_id not in attached_set:
+                continue
+            result.append(view_id)
+        return tuple(dict.fromkeys(result))
+
+    def _is_3d_view(self, view_id: str) -> bool:
+        """粗判视图是否为 3D 体积视图：2D/1D 快照坐标轴更少，跳过其重算（G6-060）。"""
+        canvas = self.canvas
+        capture = getattr(canvas, "capture_view_snapshot", None)
+        if not callable(capture):
+            return True
+        try:
+            snapshot = capture(view_id)
+        except Exception:
+            return True
+        if snapshot is None:
+            return True
+        axes = tuple(getattr(snapshot, "axes", ()) or ())
+        if not axes:
+            return True
+        return len(axes) >= 3
+
+    def _refresh_views_now(self) -> None:
+        if self._closed or self.canvas is None:
+            return
+        page_id = self._pending_refresh_page or self._active_page_id()
+        if not page_id:
+            return
+        views = self._target_refresh_views(page_id)
+        canvas = self.canvas
+        requester = getattr(canvas, "request_refresh", None)
+        for view_id in views:
+            if not self._is_3d_view(view_id):
+                continue
+            if callable(requester):
+                try:
+                    requester(
+                        view_id,
+                        cause="flat_band_opacity",
+                        quality="preview",
+                        page_id=page_id,
+                        display_only=True,
+                    )
+                    continue
+                except TypeError:
+                    try:
+                        requester(view_id, cause="flat_band_opacity", quality="preview")
+                        continue
+                    except Exception:
+                        pass
+                except Exception:
+                    continue
+            try:
+                canvas.refresh_view(view_id)
+            except Exception:
+                pass
+
     def on_panel_changed(self) -> None:
         if self._closed:
             return
         self._persist_state(write_page=True, refresh=True)
 
-    def _persist_state(self, *, write_page: bool, refresh: bool) -> None:
-        self._store_settings_state()
-        page = self._active_page()
-        page_id = str(getattr(page, "page_id", "") or "")
-        if write_page and page_id and self.workspace is not None and not self._writing_page:
+    def _persist_state(
+        self, *, write_page: bool, refresh: bool, page_id: Optional[str] = None
+    ) -> None:
+        target_id = str(page_id) if page_id else self._active_page_id()
+        if target_id:
+            state = self._state_for_page_id(target_id)
+        else:
+            state = self.state
+        if write_page and target_id and self.workspace is not None and not self._writing_page:
             self._writing_page = True
             try:
                 self.workspace.update_page_params(
-                    page_id,
-                    {PAGE_PARAM_KEY: self.state.to_state()},
+                    target_id,
+                    {PAGE_PARAM_KEY: state.to_state()},
                     recompute=False,
                 )
             except Exception:
                 pass
             finally:
                 self._writing_page = False
-        if refresh and self.canvas is not None:
-            try:
-                views = tuple(self.canvas.attached_views() or ())
-            except Exception:
-                views = ()
-            for view_id in views:
-                try:
-                    self.canvas.refresh_view(str(view_id))
-                except Exception:
-                    pass
+            if target_id == self._active_page_id() and self._energy_values is not None:
+                self._page_axes[target_id] = np.asarray(
+                    self._energy_values, dtype=np.float64
+                ).copy()
+        if refresh:
+            self._schedule_refresh(target_id)
         self.ctx_publish_state()
 
     def apply_state_payload(self, payload: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         if self._closed:
             return {"ok": False, "code": "stale_instance", "message": "插件实例已停用。"}
+        target_page_id: Optional[str] = None
+        if isinstance(payload, Mapping) and payload.get("page_id"):
+            target_page_id = str(payload.get("page_id"))
+            if self._page_from_workspace(target_page_id) is None:
+                return {
+                    "ok": False,
+                    "code": "page_not_found",
+                    "message": f"页面不存在：{target_page_id}",
+                }
         try:
             if payload is None:
                 state = EffectState()
             elif isinstance(payload, Mapping):
-                state = EffectState.from_state(payload.get("state") if "state" in payload and isinstance(payload.get("state"), Mapping) else payload)
+                state = EffectState.from_state(
+                    payload.get("state")
+                    if "state" in payload and isinstance(payload.get("state"), Mapping)
+                    else payload
+                )
             else:
                 return {"ok": False, "code": "invalid_params", "message": "参数必须是对象。"}
         except Exception as exc:
             return {"ok": False, "code": "invalid_params", "message": str(exc)}
-        self.state = state
-        self._persist_state(write_page=True, refresh=True)
+        key = target_page_id if target_page_id else self._active_page_id()
+        self._states[key] = state
+        self._persist_state(write_page=True, refresh=True, page_id=target_page_id)
         self.refresh_cards()
-        return {"ok": True, "code": "ok", "state": self.state.to_state()}
+        return {"ok": True, "code": "ok", "state": state.to_state()}
 
     def clear_state(self) -> Dict[str, Any]:
         if self._closed:
             return {"ok": False, "code": "stale_instance", "message": "插件实例已停用。"}
-        self.state = EffectState(enabled=self.state.enabled)
+        key = self._active_page_id()
+        current = self._state_for_page_id(key)
+        self._states[key] = EffectState(enabled=current.enabled)
         self._persist_state(write_page=True, refresh=True)
         self.refresh_cards()
-        return {"ok": True, "code": "ok", "state": self.state.to_state()}
+        return {"ok": True, "code": "ok", "state": self._states[key].to_state()}
 
     def reset_for_new_data(self) -> None:
         if self._closed:
             return
-        self.state = EffectState(enabled=self.state.enabled)
+        key = self._active_page_id()
+        current = self._state_for_page_id(key)
+        self._states[key] = EffectState(enabled=current.enabled)
         self._persist_state(write_page=True, refresh=True)
         self.refresh_cards()
 
@@ -368,22 +724,31 @@ class FlatBandRuntime:
             # 非活动页的参数变化不影响当前卡片。
             return
         if reason == "params" and page is not None:
+            key = page_id or None
             params = self._params_of(page)
             payload_state = params.get(PAGE_PARAM_KEY)
             if isinstance(payload_state, Mapping):
                 try:
                     loaded = EffectState.from_state(payload_state)
-                    if loaded.to_state() != self.state.to_state():
-                        self.state = loaded
+                    current = self._states.get(key)
+                    if current is None or loaded.to_state() != current.to_state():
+                        self._states[key] = loaded
                         self.refresh_cards()
                 except Exception:
                     pass
+            else:
+                self._states[key] = EffectState()
+                self.refresh_cards()
             return
         self.sync_from_active_page(refresh=True)
         self.refresh_axis_from_services()
 
     def on_source_changed(self, _payload: Any = None) -> None:
-        self.reset_for_new_data()
+        if self._closed:
+            return
+        self._states.clear()
+        self._page_axes.clear()
+        self.sync_from_active_page(refresh=True)
         self.refresh_axis_from_services()
 
     # ------------------------------------------------------------------ 预设
@@ -422,9 +787,12 @@ class FlatBandRuntime:
         if not isinstance(payload, Mapping):
             self._notify("预设文件格式不正确。", LEVEL_WARNING)
             return False
+        restored = self._state_from_saved_payload(payload)
+        if restored is None:
+            return False
         try:
             warned = preset_unit_mismatch(payload, self.axis)
-            self.state = EffectState.from_state(payload)
+            self.state = restored
             self._persist_state(write_page=True, refresh=True)
             self.refresh_cards()
         except Exception as exc:
@@ -433,6 +801,26 @@ class FlatBandRuntime:
         summary = f"已导入 {len(self.state.bands)} 条平带。"
         self._notify(f"{summary} {warned}" if warned else summary, LEVEL_WARNING if warned else LEVEL_INFO)
         return True
+
+    def _state_from_saved_payload(self, raw: Any) -> Optional[EffectState]:
+        """解析页面/预设保存的状态：更高 schema 警告，解析失败保留当前设置（G6-062）。"""
+        schema_raw = raw.get("schema", SCHEMA_VERSION) if isinstance(raw, Mapping) else SCHEMA_VERSION
+        try:
+            schema = int(schema_raw)
+        except (TypeError, ValueError):
+            schema = SCHEMA_VERSION
+        if schema > SCHEMA_VERSION:
+            self._notify(
+                "页面保存的参数来自更新的插件版本，已按当前版本尽力恢复。",
+                LEVEL_WARNING,
+            )
+        try:
+            if not isinstance(raw, Mapping):
+                raise ValueError("状态参数必须是对象。")
+            return EffectState.from_state(raw)
+        except Exception as exc:
+            self._notify(f"参数恢复失败，已保留当前设置：{exc}", LEVEL_WARNING)
+            return None
 
     def _notify(self, message: str, level: str = LEVEL_INFO) -> None:
         shell = self.shell
@@ -455,11 +843,15 @@ class FlatBandRuntime:
     def restore_state_snapshot(self, snapshot: Mapping[str, Any]) -> None:
         if not isinstance(snapshot, Mapping):
             return
-        raw = snapshot.get("state") if isinstance(snapshot.get("state"), Mapping) else snapshot
-        try:
-            self.state = EffectState.from_state(raw)
-        except Exception:
+        if "state" in snapshot:
+            raw = snapshot.get("state")
+        else:
+            raw = snapshot
+        restored = self._state_from_saved_payload(raw)
+        if restored is None:
             return
+        target = str(snapshot.get("page_id") or "") or self._active_page_id()
+        self._states[target] = restored
         self.refresh_cards()
         self.refresh_axis_from_services()
 
@@ -467,7 +859,18 @@ class FlatBandRuntime:
         if self._closed:
             return
         self._closed = True
+        timer = self._refresh_timer
+        self._refresh_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+        self._pending_refresh_page = None
         self._cards.clear()
+        self._states.clear()
+        self._page_axes.clear()
         self.axis = None
         self._energy_values = None
 

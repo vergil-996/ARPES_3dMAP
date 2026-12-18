@@ -272,7 +272,44 @@ class AgentRuntime:
         if ctrl is None:
             ctrl = ChatController(self, session_id=session.id, skill_store=getattr(self, "skill_store", None))
             self._controllers[session.id] = ctrl
+        self.ensure_tick_scheduler()
         return ctrl
+
+    # ------------------------------------------------------------------ 后台推进调度（并行会话）
+    def ensure_tick_scheduler(self) -> Any:
+        """窗口无关的 tick 调度：所有未关闭会话都在后台继续推进。"""
+        timer = getattr(self, "_tick_timer", None)
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    return timer
+            except Exception:
+                self._tick_timer = None
+        try:
+            from PyQt5 import QtCore
+            if QtCore.QCoreApplication.instance() is None:
+                return None
+            timer = QtCore.QTimer()
+            timer.setInterval(40)
+            timer.timeout.connect(self.tick_controllers)
+            timer.start()
+            self._tick_timer = timer
+        except Exception:
+            self._tick_timer = None
+            timer = None
+        return timer
+
+    def tick_controllers(self) -> None:
+        """推进每一个未关闭的会话控制器；单个会话故障不影响其他会话。"""
+        if getattr(self, "_closed", False):
+            return
+        for session_id, ctrl in list(self._controllers.items()):
+            if ctrl is None or getattr(ctrl, "_closed", False):
+                continue
+            try:
+                ctrl.tick()
+            except Exception:
+                pass
 
     def take_image(self, image_id: str) -> Optional[bytes]:
         return self._images.pop(str(image_id or ""), None)
@@ -284,6 +321,13 @@ class AgentRuntime:
         if self._closed:
             return
         self._closed = True
+        timer = getattr(self, "_tick_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+            self._tick_timer = None
         try:
             self.jobs.close()
         except Exception:
@@ -305,12 +349,7 @@ class AgentRuntime:
                 pass
         self._controllers.clear()
         self._pet_labels.clear()
-        panel, self._panel = self._panel, None
-        if panel is not None:
-            try:
-                panel.close()
-            except Exception:
-                pass
+        self.close_panel()
         for session in list(self._sessions.values()):
             try:
                 self.conflicts.release_session(session.id)
@@ -367,6 +406,17 @@ class AgentRuntime:
         return {"ok": True, "session_id": session.id, "title": session.title}
 
     def close_session(self, session_id: str) -> Dict[str, Any]:
+        # 收尾该会话的控制器：先停止回合（写入停止回执）再关闭并移除监听，避免后台残留。
+        controller = self._controllers.pop(str(session_id or ""), None)
+        if controller is not None:
+            try:
+                controller.stop()
+            except Exception:
+                pass
+            try:
+                controller.close()
+            except Exception:
+                pass
         session = self._sessions.pop(session_id, None)
         self.conflicts.release_session(session_id)
         for job in self.jobs.cancel_session(session_id):
@@ -404,11 +454,14 @@ class AgentRuntime:
                 "active": item.id == self.active_session_id,
                 "target": item.target,
                 "updated": item.updated,
+                "tokens": int(item.tokens or 0),
+                "context_tokens": int(item.context_tokens or 0),
                 "unread": bool(self._summary(item.id).get("unread")),
-                "state": self._summary(item.id).get("state"),
+                "state": (self._summary(item.id).get("state")
+                          or (item.task.get("state") if isinstance(item.task, Mapping) else None)),
                 "has_task": bool(isinstance(item.task, Mapping) and item.task.get("state") not in ("done", "stopped", None)),
             }
-            for item in sessions[:64]
+            for item in sessions
         ]
 
     # ------------------------------------------------------------------ 会话宿主状态
@@ -534,14 +587,20 @@ class AgentRuntime:
         except Exception:
             return []
 
-    def selected_sources(self, session_id: Optional[str] = None) -> List[str]:
+    def selected_sources(self, session_id: Optional[str] = None, *,
+                         available: Optional[Sequence[str]] = None) -> List[str]:
         key = str(session_id or self.active_session_id or "")
-        available = self.available_source_ids()
+        if available is None:
+            available = self.available_source_ids()
         selected = self._session_sources.get(key)
         if selected is None:
-            selected = set(available)
+            # 旧版新对话没有预选来源。显式绑定过目标的会话只带入该目标的来源。
+            session = self.load_session(key)
+            target = getattr(session, "target", None) or {}
+            selected = {target.get("source_id")} if target.get("source_id") else set()
             self._session_sources[key] = selected
-        return sorted(item for item in selected if not available or item in available or item in selected)
+        selected.intersection_update(available)
+        return sorted(selected)
 
     def toggle_source(self, session_id: Optional[str], source_id: str, on: bool) -> List[str]:
         key = str(session_id or self.active_session_id or "")
@@ -636,8 +695,7 @@ class AgentRuntime:
             target = normalize_target({**display, "pinned_at": time.time()})
         if target is None:
             return failure("no_source_page", message=CURRENT_MISSING_MESSAGE)
-        session.target = target
-        return {"ok": True, "session_id": session.id, "target": target}
+        return self._bind_target(session, target)
 
     def set_session_target(self, session_id: Optional[str], source_id: str, page_id: str) -> Dict[str, Any]:
         session = self._session_or_active(session_id)
@@ -646,13 +704,58 @@ class AgentRuntime:
         target = make_target(self.workspace, source_id, page_id)
         if target is None:
             return failure("page_not_found", message="找不到目标页面。")
+        return self._bind_target(session, target)
+
+    def _bind_target(self, session: Session, target: Dict[str, Any]) -> Dict[str, Any]:
         session.target = target
+        # 显式指定页面时，会话可能已打开。只带入这一个来源，避免改动其他会话。
+        if session.id in self._session_sources and target.get("source_id"):
+            self._session_sources[session.id].add(target["source_id"])
         return {"ok": True, "session_id": session.id, "target": target}
 
     def session_binding(self, session: Optional[Session]) -> Optional[TaskBinding]:
         if session is None or not isinstance(session.target, Mapping):
             return None
+        if not self.source_selected(session, session.target.get("source_id")):
+            return None
         return build_binding(self.workspace, session.target)
+
+    def source_selected(self, session: Optional[Session], source_id: Optional[str]) -> bool:
+        """对话窗选择按会话隔离。没有对话窗的调用沿用调用方自身的授权。"""
+        selected = self._session_sources.get(session.id) if session is not None else None
+        return selected is None or not source_id or str(source_id).strip() in selected
+
+    def _check_tool_sources(self, session: Optional[Session], name: str, args: Mapping[str, Any]) -> None:
+        if not session or session.id not in self._session_sources or self.workspace is None:
+            return
+
+        def require(source_id: Any) -> None:
+            if not self.source_selected(session, source_id):
+                raise Rejected("not_authorized", message="请先在对话窗的「数据源」中勾选目标数据源。")
+
+        require(args.get("source_id"))
+        pages = {str(args[key]).strip() for key in ("page_id", "parent_page_id", "other_page_id") if args.get(key)}
+        if name in ("describe_page", "observe_plot", "measure", "preview", "commit_result",
+                    "inspect_controls", "operate_control", "run_selection_edc", "export_1d", "export_map",
+                    "oneshot_input"):
+            if name != "oneshot_input" or not args.get("source_id"):
+                pages.add(self.target_page_id(args, session))
+        if name == "manage_view":
+            action = args.get("action")
+            if action in ("duplicate", "new", "open", "bind", "activate_page", "delete_page", "rename"):
+                pages.add(self.target_page_id(args, session))
+            if action in ("close", "swap", "bind", "activate_view", "zoom", "unzoom", "refresh") and not args.get("view_id"):
+                require(getattr(self.workspace.active_view(), "source_id", None))
+        if name == "create_result" and not args.get("source_id") and not args.get("parent_page_id"):
+            require(getattr(self.workspace.active_page(), "source_id", None))
+        for page_id in pages:
+            if page_id:
+                require(getattr(self.workspace.get_page(str(page_id).strip()), "source_id", None))
+        views = {str(args[key]).strip() for key in ("view_id", "other_view_id", "target_view_id") if args.get(key)}
+        if views:
+            for view in self.workspace.list_views():
+                if view.view_id in views:
+                    require(view.source_id)
 
     def _session_or_active(self, session_id: Optional[str] = None) -> Optional[Session]:
         if session_id:
@@ -897,6 +1000,10 @@ class AgentRuntime:
         except Rejected as exc:
             return exc.receipt()
         session = self._session_or_active(session_id)
+        try:
+            self._check_tool_sources(session, name, args)
+        except Rejected as exc:
+            return exc.receipt()
         self._tool_calls += 1
         self._refresh_pet("working")
 
@@ -1258,18 +1365,21 @@ class AgentRuntime:
     def _tool_get_workspace(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         if self.workspace is None:
             return failure("input_unavailable", message="工作区服务不可用。")
-        sources = [_record(item) for item in (self.workspace.list_sources() or ())]
-        pages = [_record(item) for item in (self.workspace.list_pages() or ())]
-        views = [_record(item) for item in (self.workspace.list_views() or ())]
-        active_view = _record(self.workspace.active_view())
-        active_page = _record(self.workspace.active_page())
+        def selected(item):
+            return self.source_selected(session, getattr(item, "source_id", None))
+
+        sources = [_record(item) for item in (self.workspace.list_sources() or ()) if selected(item)]
+        pages = [_record(item) for item in (self.workspace.list_pages() or ()) if selected(item)]
+        views = [_record(item) for item in (self.workspace.list_views() or ()) if selected(item)]
+        active_view = self.workspace.active_view()
+        active_page = self.workspace.active_page()
         return {
             "ok": True,
             "sources": sources,
             "pages": pages,
             "views": views,
-            "active_view": active_view,
-            "active_page": active_page,
+            "active_view": _record(active_view) if selected(active_view) else None,
+            "active_page": _record(active_page) if selected(active_page) else None,
             "view_count": len(views),
             "empty_view_count": sum(1 for item in views if str(item.get("view_state")) in ("empty", "ViewState.EMPTY")),
         }
@@ -1605,6 +1715,19 @@ class AgentRuntime:
         text = contracts_introspection.inspect_plugin_contracts(topic.strip())
         return {"ok": True, "text": text}
 
+    def installed_project_versions(self, project_ids: Iterable[str]) -> Dict[str, str]:
+        """只在刷新作品列表、创建或恢复工程卡片时批量查询一次。"""
+        ids = tuple(dict.fromkeys(pid for pid in project_ids if pid))
+        if not ids or self.shell is None:
+            return {}
+        try:
+            reply = self.shell.execute_command("builtin.shell:project_versions", project_ids=ids)
+            if reply.ok and isinstance(reply.result, Mapping):
+                return dict(reply.result)
+        except (AttributeError, RuntimeError):
+            pass
+        return {}
+
     def test_plugin_interaction(self, project_id: str, *, timeout: float = 45.0) -> SelfTestReport:
         return self.projects.run_selftest(str(project_id), timeout=timeout)
 
@@ -1687,23 +1810,19 @@ class AgentRuntime:
             return failure("not_found", message="当前没有可回滚的试用插件。")
         return self.projects.rollback_project(target_id)
 
-    def _resolve_oneshot_input(self, spec: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _resolve_oneshot_input(self, spec: Mapping[str, Any], session: Optional[Session] = None) -> Mapping[str, Any]:
+        self._check_tool_sources(session, "oneshot_input", spec)
         one_kind = str(spec.get("kind") or "")
         page_id = spec.get("page_id")
         source_id = spec.get("source_id")
         snapshot: Any = None
         if not page_id and not source_id:
-            if self.workspace is not None:
-                try:
-                    page = self.workspace.active_page()
-                    page_id = getattr(page, "page_id", None)
-                except Exception:
-                    page_id = None
+            page_id = self.target_page_id(spec, session)
         if page_id:
             snapshot, _view_id = self._snapshot_for_page(str(page_id))
         elif source_id and self.workspace is not None:
             for view in self.workspace.list_views() or ():
-                if str(getattr(view, "source_id", "") or "") == str(source_id) or True:
+                if str(getattr(view, "source_id", "") or "") == str(source_id):
                     view_id = str(getattr(view, "view_id", "") or "")
                     if not view_id:
                         continue
@@ -1764,7 +1883,7 @@ class AgentRuntime:
     def _tool_run_oneshot_code(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return run_oneshot(
             dict(args),
-            resolve_inputs=self._resolve_oneshot_input,
+            resolve_inputs=lambda spec: self._resolve_oneshot_input(spec, session),
             runner_factory=self.oneshot_runner_factory,
             timeout=self.oneshot_timeout,
             export_dir=self.export_dir,
@@ -1803,6 +1922,14 @@ class AgentRuntime:
             except Exception:
                 pass
 
+    def close_panel(self) -> None:
+        panel, self._panel = self._panel, None
+        if panel is not None:
+            try:
+                panel.close()
+            except Exception:
+                pass
+
     def mcp_status(self) -> Dict[str, Any]:
         bridge = self.mcp_bridge
         target = str(getattr(bridge, "name", "") or "") if bridge is not None else ""
@@ -1827,6 +1954,25 @@ class AgentRuntime:
             "clients": clients,
             "config": config,
         }
+
+    def open_settings_page(self, page_id: str = "builtin.agent:settings") -> bool:
+        """从对话窗跳转到统一设置页（Agent 页）。"""
+        shell = self.shell
+        if shell is None or not callable(getattr(shell, "open_settings", None)):
+            shell = None
+            if self.ctx is not None:
+                try:
+                    shell = self.ctx.get_service(CORE_SHELL, required=False)
+                except Exception:
+                    shell = None
+        opener = getattr(shell, "open_settings", None)
+        if not callable(opener):
+            return False
+        try:
+            opener(page_id)
+            return True
+        except Exception:
+            return False
 
     def open_panel(self) -> Any:
         try:

@@ -10,13 +10,16 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
+import time
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QWidget
 
 from bandscope.kernel.caller import current_caller_plugin_id
@@ -28,6 +31,13 @@ from bandscope.builtin.canvas.axis_title_controller import (
     axis_title_key,
 )
 from bandscope.builtin.canvas.context_menu import ordered_menu_contributions
+from bandscope.builtin.canvas.topics import (
+    CANVAS_CAMERA_CHANGED_TOPIC,
+    CANVAS_CONTEXT_MENU_CLOSED_TOPIC,
+    CANVAS_CONTEXT_MENU_TOPIC,
+    CANVAS_SHOW_AXES_CHANGED_TOPIC,
+    CANVAS_VIEW_RENDERED_TOPIC,
+)
 from bandscope.builtin.canvas.overlays import OverlayEngine
 from bandscope.builtin.canvas.quality_settings import (
     SHOW_3D_AXES_SETTING_KEY,
@@ -52,11 +62,14 @@ from bandscope.contracts.canvas import (
     RayProfile3D,
     RaySegment3D,
 )
-from bandscope.contracts.data import DataScope, DataSnapshot
+from bandscope.contracts.data import DataKind, DataScope, DataSnapshot
 from bandscope.contracts.errors import ContractError, CoreServiceFatalError, ErrorCode, TaskCancelledError
+from bandscope.contracts.plugin import Disposable
 from bandscope.contracts.services import (
     CORE_DATA,
     CORE_SHELL,
+    CORE_WORKSPACE,
+    EVENT_CANVAS_TOOL_CHANGED,
     EXT_CANVAS_TOOLS,
     EXT_PAGE_TYPES,
     EXT_UI_SLOTS,
@@ -64,19 +77,47 @@ from bandscope.contracts.services import (
 )
 from bandscope.contracts.services import EVENT_SHELL_THEME_CHANGED  # noqa: F401
 from bandscope.core.display_style import resolved_render_quality
+from bandscope.core.drawing_ratio import world_spacing
 from bandscope.core.slice_locator_scene import SliceLocatorScene
+from bandscope.rendering.drawing_geometry import drawing_lengths, map_aspect
+from bandscope.rendering.refresh_pipeline import (
+    ComputeResult,
+    RefreshCause,
+    RefreshCoordinator,
+    RefreshRequest,
+    RenderQuality,
+)
 from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
 _LOGGER = logging.getLogger("bandscope.canvas.service")
 
-#: 画布右键菜单请求 / 关闭事件主题（契约外插件间事件协作，非冻结契约事件）。
-CANVAS_CONTEXT_MENU_TOPIC = "builtin.canvas.context_menu_requested"
-CANVAS_CONTEXT_MENU_CLOSED_TOPIC = "builtin.canvas.context_menu_closed"
-
+# 事件主题常量定义在 `bandscope.builtin.canvas.topics`，这里重导出保持既有导入路径。
 THREE_D_AXIS_KEYS = ("X", "Y", "E")
 _DEFAULT_THREE_D_AXIS_TITLES = ("Kx", "Ky", "E (eV)")
 
 _OWNER_CONTEXT: ContextVar[Optional[str]] = ContextVar("bandscope_canvas_owner", default=None)
+
+
+def _page_declares_3d_view(page: Any) -> bool:
+    """页面参数是否显式声明三维显示来源。
+
+    仅作为可选提供者成员 ``surface_kind_for(page)`` 的兼容回退：页面参数记录
+    ``source_view == "3d"`` 或冻结快照 ``view == "3d"`` 时，静态 ``"2d"``
+    页型也应按 3D 渲染面挂载。
+    """
+    provenance = getattr(page, "provenance", None)
+    params = provenance.get("params") if isinstance(provenance, Mapping) else None
+    if not isinstance(params, Mapping):
+        return False
+    source_view = params.get("source_view")
+    if isinstance(source_view, str) and source_view.strip().lower() == "3d":
+        return True
+    frozen = params.get("derivative_snapshot")
+    if isinstance(frozen, Mapping):
+        frozen_view = frozen.get("view")
+        if isinstance(frozen_view, str) and frozen_view.strip().lower() == "3d":
+            return True
+    return False
 
 
 class _OwnerScope:
@@ -127,6 +168,78 @@ class _AttachedView:
     focused: bool = False
     last_event: Any = None
     render_error: Optional[BaseException] = None
+    refresh_coordinator: Any = None
+    last_style_render_ms: float = 0.0
+    style_preview_stream: Optional[Tuple[str, int]] = None
+    event_refresh_page_token: Optional[int] = None
+    event_refresh_epoch: int = 0
+    inherit_camera_consumed: bool = False
+    surface_kind: str = ""
+
+
+@dataclass
+class _RefreshContext:
+    """一次画布刷新请求的上下文（视图代数 / 目标页源 / 质量 / 显示专用）。"""
+
+    view_id: str
+    attached: Any
+    surface: Any
+    page_id: str
+    source_id: Optional[str]
+    token: int
+    quality: str
+    cause: str
+    display_only: bool
+    request: Any = None
+    mark_event: bool = False
+    prepared_model: Any = None
+
+
+class _CanvasDataCaptureProxy:
+    """包装 `core.data`：全量刷新时记录抓取结果，显示刷新时回放缓存快照。
+
+    显示专用 / 预览路径用它回放最近一次 `DataSnapshot`，保证绝不调用真实
+    `data.capture_view_data`（G3-030）；其他数据服务方法透明委托。
+    """
+
+    def __init__(self, real: Any, *, on_capture: Any = None, replay: Any = None, replay_enabled: bool = False) -> None:
+        self._real = real
+        self._on_capture = on_capture
+        self._replay = replay
+        self._replay_enabled = bool(replay_enabled)
+        self._captured: List[Any] = []
+        self.by_request = {}
+
+    def capture_view_data(self, view_id=None, page_id=None, *, scope="displayed_current", include_source_transforms=True):
+        key = (view_id, page_id, scope, include_source_transforms)
+        if self._replay_enabled:
+            if key in self.by_request:
+                return self.by_request[key]
+            if self._replay is None:
+                raise RuntimeError("display-only refresh has no cached snapshot")
+            return self._replay
+        original = self._real.capture_view_data(
+            view_id=view_id,
+            page_id=page_id,
+            scope=scope,
+            include_source_transforms=include_source_transforms,
+        )
+        self.by_request[key] = original
+        self._captured.append(original)
+        callback = self._on_capture
+        if callable(callback):
+            try:
+                callback(original, page_id, scope)
+            except Exception:
+                pass
+        return original
+
+    @property
+    def captured(self) -> Tuple[Any, ...]:
+        return tuple(self._captured)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
 
 
 class CanvasService:
@@ -138,6 +251,7 @@ class CanvasService:
         self._views: Dict[str, _AttachedView] = {}
         self._overlays = OverlayEngine(on_changed=self._on_overlays_changed)
         self._closed = False
+        self._volume_event_point_limits: Dict[str, int] = {}
         self._volume_events = VolumeEventPublisher(self)
         self._axis_title_state = AxisTitleState()
         self._theme_name = "light"
@@ -146,6 +260,30 @@ class CanvasService:
         self._show_3d_axes: bool = initial_show_axes_from_store(self._read_settings_store())
         self._context_menu_view_id: Optional[str] = None
         self._context_menu_payload: Optional[Dict[str, Any]] = None
+        self._context_menu_hit: Optional[Dict[str, Any]] = None
+        self._persisting_camera: bool = False
+        # ---- 第 2 阶段刷新协调与插桩（G3-029 / G3-030 / G3-031）--------
+        self._view_request_tokens: Dict[str, int] = {}
+        self._view_request_token_seq: int = 0
+        self._pending_previews: Dict[str, Tuple[RefreshRequest, _RefreshContext]] = {}
+        self._refresh_contexts: Dict[Tuple[str, int], _RefreshContext] = {}
+        self._view_display_cache: Dict[str, Dict[str, Any]] = {}
+        self._refresh_counts: Dict[str, int] = {
+            "renders": 0,
+            "preview_renders": 0,
+            "exact_renders": 0,
+            "display_only_renders": 0,
+            "captures": 0,
+            "snapshot_replays": 0,
+            "coalesced_previews": 0,
+            "deduplicated": 0,
+            "dropped_stale": 0,
+            "dropped_closed": 0,
+            "dropped_no_cache": 0,
+            "dropped_superseded": 0,
+        }
+        self._in_sync_refresh: bool = False
+        self._deferred_fatal_refresh_error: Optional[Tuple[str, BaseException]] = None
         try:
             shell = ctx.get_service(CORE_SHELL, required=False)
             if shell is not None:
@@ -175,6 +313,146 @@ class CanvasService:
     def forget_axis_titles(self, page_id: str) -> None:
         """关页时丢掉该页的轴标题设置。"""
         self._axis_title_state.forget_page(page_id)
+
+    # ---- 复现视图状态（builtin.canvas.state 扩展服务） -------------------
+    def export_axis_title_state(
+        self, page_ids: Optional[Sequence[str]] = None
+    ) -> List[Dict[str, Any]]:
+        """导出轴标题覆盖记录（可按页过滤），供配方冻结与迁移。"""
+        ids = None if page_ids is None else {str(item) for item in page_ids}
+        try:
+            return [copy.deepcopy(record) for record in self._axis_title_state.export_records(ids)]
+        except Exception:
+            return []
+
+    def restore_axis_title_state(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        page_ids: Optional[Sequence[str]] = None,
+        replace: bool = False,
+    ) -> bool:
+        """恢复轴标题覆盖记录；默认合并，不清除既有工作区其它页面的设置。"""
+        items: List[Dict[str, Any]] = []
+        for record in records or ():
+            if not isinstance(record, Mapping):
+                continue
+            page_id = str(record.get("page_id") or "")
+            if not page_id:
+                continue
+            if page_ids is not None and not replace and page_id not in {str(item) for item in page_ids}:
+                continue
+            try:
+                axes = tuple(str(axis) for axis in (record.get("axes") or ()))
+                key = axis_title_key(page_id, str(record.get("view") or ""), axes)
+            except Exception:
+                continue
+            if replace:
+                items.append(copy.deepcopy(dict(record)))
+                continue
+            for axis, text in (record.get("texts") or {}).items():
+                try:
+                    self._axis_title_state.set_text(key, str(axis), text)
+                except Exception:
+                    pass
+            for axis, position in (record.get("positions") or {}).items():
+                try:
+                    self._axis_title_state.set_position(key, str(axis), position)
+                except Exception:
+                    try:
+                        self._axis_title_state.reset_position(key, str(axis))
+                    except Exception:
+                        pass
+        if replace:
+            try:
+                self._axis_title_state.restore_records(items)
+            except Exception:
+                return False
+        try:
+            for attached in list(self._views.values()):
+                page_id = str(getattr(getattr(attached, "page", None), "page_id", "") or "")
+                if page_ids is not None and page_id not in {str(item) for item in page_ids}:
+                    continue
+                surface = getattr(attached, "surface", None)
+                refresh = getattr(surface, "refresh_axis_titles", None)
+                if callable(refresh):
+                    try:
+                        refresh()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return True
+
+    def export_view_state(self, view_id: str) -> Optional[Dict[str, Any]]:
+        """导出视图控制器状态（渲染面 + 页控制器），供复现冻结。"""
+        attached = self._attached(view_id)
+        if attached is None or attached.controller is None:
+            return None
+        exporter = getattr(attached.controller, "export_view_state", None)
+        if not callable(exporter):
+            return None
+        try:
+            state = exporter()
+        except Exception:
+            return None
+        if not isinstance(state, Mapping):
+            return None
+        try:
+            return copy.deepcopy(dict(state))
+        except Exception:
+            return None
+
+    def restore_view_state(self, view_id: str, state: Mapping[str, Any]) -> bool:
+        """恢复视图控制器状态（用于配方重开/迁移）；失败返回 False。"""
+        attached = self._attached(view_id)
+        if attached is None or attached.controller is None or not isinstance(state, Mapping):
+            return False
+        restorer = getattr(attached.controller, "restore_view_state", None)
+        if not callable(restorer):
+            return False
+        try:
+            restorer(copy.deepcopy(dict(state)))
+        except Exception:
+            return False
+        return True
+
+    def export_view_limits(self, view_id: str) -> Optional[Dict[str, List[float]]]:
+        """导出 2D 视图当前坐标轴范围（xlim / ylim）。"""
+        attached = self._attached(view_id)
+        surface = getattr(attached, "surface", None) if attached is not None else None
+        ax = getattr(surface, "ax", None)
+        if ax is None:
+            return None
+        try:
+            return {
+                "xlim": [float(value) for value in ax.get_xlim()],
+                "ylim": [float(value) for value in ax.get_ylim()],
+            }
+        except Exception:
+            return None
+
+    def restore_view_limits(self, view_id: str, limits: Mapping[str, Any]) -> bool:
+        """恢复 2D 视图坐标轴范围；接口不适用或参数非法时返回 False。"""
+        attached = self._attached(view_id)
+        surface = getattr(attached, "surface", None) if attached is not None else None
+        ax = getattr(surface, "ax", None)
+        if ax is None or not isinstance(limits, Mapping):
+            return False
+        try:
+            xlim = [float(value) for value in (limits.get("xlim") or ())]
+            ylim = [float(value) for value in (limits.get("ylim") or ())]
+            if len(xlim) == 2:
+                ax.set_xlim(xlim[0], xlim[1])
+            if len(ylim) == 2:
+                ax.set_ylim(ylim[0], ylim[1])
+            canvas = getattr(surface, "canvas", None)
+            draw_idle = getattr(canvas, "draw_idle", None)
+            if callable(draw_idle):
+                draw_idle()
+            return True
+        except Exception:
+            return False
 
     # ---- 3D 渲染质量 ---------------------------------------------------
     def _read_settings_store(self) -> Any:
@@ -210,6 +488,7 @@ class CanvasService:
     def set_show_3d_axes(self, show: Any) -> bool:
         """更新 3D 坐标轴开关、持久化到设置存储并同步所有现有 3D 视图。"""
         value = bool(show)
+        changed = value != bool(self._show_3d_axes)
         self._show_3d_axes = value
         self._write_setting(SHOW_3D_AXES_SETTING_KEY, value)
         for attached in list(self._views.values()):
@@ -223,6 +502,8 @@ class CanvasService:
                 self._logger.exception(
                     "3D 坐标轴开关应用失败（view_id=%s）", attached.view_id
                 )
+        if changed:
+            self._publish_topic(CANVAS_SHOW_AXES_CHANGED_TOPIC, {"show": value})
         return value
 
     def set_render_quality_config(self, quality_config: Any) -> Optional[Dict[str, Any]]:
@@ -287,34 +568,6 @@ class CanvasService:
             return coords
         return {}
 
-    def _three_d_spacing(
-        self, data_service: Any, source_id: str, full_shape: Any
-    ) -> Optional[Tuple[float, float, float]]:
-        if data_service is None or not source_id or not full_shape:
-            return None
-        try:
-            from bandscope.core.drawing_ratio import world_lengths, world_spacing
-
-            default_getter = getattr(data_service, "default_drawing_ratio", None)
-            ratio_getter = getattr(data_service, "drawing_ratio", None)
-            if not callable(default_getter) or not callable(ratio_getter):
-                return None
-            default_ratio = default_getter(source_id)
-            lengths = getattr(default_ratio, "lengths", None)
-            if lengths is None:
-                return None
-            ratio = ratio_getter(source_id)
-            spacing = world_spacing(
-                tuple(int(size) for size in full_shape),
-                world_lengths(ratio, lengths),
-            )
-            values = tuple(float(value) for value in spacing)
-            if len(values) == 3 and all(np.isfinite(value) and value > 0.0 for value in values):
-                return values
-        except Exception:
-            return None
-        return None
-
     def _three_d_render_context_for(self, view_id: Any, snapshot: Any) -> Dict[str, Any]:
         """为 3D 渲染面提供 1.x 口径的完整坐标 / 域边界 / 绘制间距。"""
         if snapshot is None:
@@ -367,9 +620,10 @@ class CanvasService:
                     result["data_bounds"] = tuple(int(value) for value in raw_bounds)
                 except (TypeError, ValueError):
                     pass
-            spacing = self._three_d_spacing(data_service, source_id, full_shape)
-            if spacing is not None:
-                result["spacing"] = spacing
+            lengths = drawing_lengths(data_service, source_id)
+            if lengths is not None:
+                result["drawing_lengths"] = lengths
+                result["spacing"] = world_spacing(full_shape, lengths)
         return result
 
     def _page_for_view(self, view_id: Any = None) -> Any:
@@ -522,6 +776,8 @@ class CanvasService:
             "can_edit": False,
             "has_text_overrides": False,
             "has_position_overrides": False,
+            "hit_kind": "",
+            "hit_axis": None,
         }
         if attached is None:
             return state
@@ -529,6 +785,10 @@ class CanvasService:
         view_kind = self._context_view_kind(attached)
         state["view_kind"] = view_kind
         state["page_id"] = page_id
+        hit = self._context_menu_hit
+        if isinstance(hit, Mapping) and str(hit.get("view_id") or "") == str(attached.view_id):
+            state["hit_kind"] = str(hit.get("kind") or "")
+            state["hit_axis"] = hit.get("axis")
         if view_kind == "3d":
             key = self._three_d_axis_key(page_id=page_id)
             state["can_edit"] = key is not None
@@ -564,10 +824,21 @@ class CanvasService:
         payload = self._context_menu_payload
         return dict(payload) if isinstance(payload, Mapping) else {}
 
-    @staticmethod
-    def _context_view_kind(attached: _AttachedView) -> str:
+    def context_menu_hit(self) -> Dict[str, Any]:
+        """当前右键命中对象（轴标题 / 选区叠加层 / 绘图区 / 体积 / 空白）。"""
+        hit = self._context_menu_hit
+        return dict(hit) if isinstance(hit, Mapping) else {}
+
+    def _context_view_kind(self, attached: _AttachedView) -> str:
+        kind = str(getattr(attached, "surface_kind", "") or "")
+        if kind in ("1d", "2d", "3d"):
+            return kind
         provider = getattr(attached, "provider", None)
-        kind = str(getattr(provider, "surface_kind", "") or "")
+        page = getattr(attached, "page", None)
+        if provider is not None and page is not None:
+            kind = self._resolve_surface_kind(provider, page)
+        else:
+            kind = str(getattr(provider, "surface_kind", "") or "")
         if kind in ("1d", "2d", "3d"):
             return kind
         if isinstance(attached.surface, BuiltinSurface3D):
@@ -603,31 +874,343 @@ class CanvasService:
                     data_xy = mapper(xy[0], xy[1])
                 except Exception:
                     data_xy = None
+        hit = self._resolve_hit_object(attached, view_kind, xy, data_xy)
+        active_tool = getattr(attached.router, "active_tool", None)
+        suppress_band_and_delete = bool(
+            getattr(active_tool, "context_menu_suppress_band_and_delete", False)
+        )
         return {
             "view_id": attached.view_id,
             "view_kind": view_kind,
             "page_id": str(getattr(attached.page, "page_id", "") or ""),
             "viewport_xy": xy,
             "data_xy": data_xy,
+            "hit_object": hit,
+            "hit_kind": str(hit.get("kind") or ""),
+            "band_target": hit.get("band_target"),
+            "suppress_color_band": suppress_band_and_delete,
+            "suppress_region_delete": suppress_band_and_delete,
         }
+
+    @staticmethod
+    def _two_d_colorbar_target(surface: Any, xy: Any) -> Any:
+        """1.x `_two_d_band_target_at`：判定 2D 视口坐标是否命中色带坐标轴。"""
+        canvas = getattr(surface, "canvas", None)
+        figure = getattr(surface, "figure", None)
+        if canvas is None or figure is None or xy is None:
+            return None
+        try:
+            ratio_fn = getattr(canvas, "devicePixelRatioF", None)
+            ratio = float(ratio_fn()) if callable(ratio_fn) else 1.0
+            if ratio <= 0.0:
+                ratio = 1.0
+            x = float(xy[0]) * ratio
+            y = (float(canvas.height()) - float(xy[1])) * ratio
+        except Exception:
+            return None
+        candidates = []
+        seen = set()
+        for ax in getattr(figure, "axes", ()):
+            for candidate in (ax, *getattr(ax, "child_axes", ())):
+                if id(candidate) in seen:
+                    continue
+                seen.add(id(candidate))
+                target = getattr(candidate, "_arpes_band_target", None)
+                if target is None and getattr(candidate, "_arpes_colorbar_axis", False):
+                    target = ("background", None)
+                if target is not None:
+                    candidates.append((candidate, target))
+        if not candidates:
+            return None
+        for ax, target in candidates:
+            try:
+                if ax.get_visible() and ax.bbox.contains(x, y):
+                    return target
+            except Exception:
+                pass
+        try:
+            renderer = canvas.get_renderer()
+        except Exception:
+            renderer = None
+        if renderer is not None:
+            for ax, target in candidates:
+                try:
+                    bbox = ax.get_tightbbox(renderer)
+                except Exception:
+                    bbox = None
+                if bbox is not None and bbox.contains(x, y):
+                    return target
+        return None
+
+    @staticmethod
+    def _three_d_colorbar_target(surface: Any, xy: Any) -> Any:
+        """1.x `_three_d_band_target_at_display`：判定 3D 坐标是否命中标量色带。"""
+        plotter = getattr(surface, "plotter", None)
+        if plotter is None or xy is None:
+            return None
+        scalar_bars = getattr(plotter, "scalar_bars", None)
+        renderer = getattr(plotter, "renderer", None)
+        if scalar_bars is None or renderer is None:
+            return None
+        try:
+            width = float(plotter.width())
+            height = float(plotter.height())
+            if width <= 0.0 or height <= 0.0:
+                return None
+            nx = float(xy[0]) / width
+            ny = 1.0 - float(xy[1]) / height
+        except Exception:
+            return None
+        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            return None
+
+        def _contains(actor: Any) -> bool:
+            try:
+                if not actor.GetVisibility():
+                    return False
+                px, py = actor.GetPosition()
+                w = float(actor.GetWidth())
+                h = float(actor.GetHeight())
+                return px <= nx <= px + w and py <= ny <= py + h
+            except Exception:
+                return False
+
+        try:
+            bg_actor = scalar_bars["Intensity"]
+        except Exception:
+            bg_actor = None
+        if bg_actor is not None and _contains(bg_actor):
+            return ("background", None)
+        try:
+            items = list(scalar_bars.items()) if hasattr(scalar_bars, "items") else []
+        except Exception:
+            items = []
+        for title, actor in reversed(items):
+            if str(title) == "Intensity":
+                continue
+            if actor is not None and _contains(actor):
+                region_id = getattr(actor, "_arpes_region_id", None) or str(title)
+                return ("region", str(region_id))
+        return None
+
+    def _resolve_hit_object(
+        self, attached: _AttachedView, view_kind: str, xy: Any, data_xy: Any
+    ) -> Dict[str, Any]:
+        """在右键坐标处判定命中对象，结果随载荷传入菜单装配与各贡献方。"""
+        page = attached.page
+        hit: Dict[str, Any] = {
+            "kind": "blank",
+            "view_id": attached.view_id,
+            "page_id": str(getattr(page, "page_id", "") or ""),
+            "view_kind": view_kind,
+            "axis": None,
+            "hit_overlay_id": None,
+            "hit_handle_id": None,
+            "band_target": None,
+        }
+        if xy is None or attached.surface is None:
+            return hit
+        if view_kind == "2d":
+            band_target = self._two_d_colorbar_target(attached.surface, xy)
+            if band_target is not None:
+                hit["kind"] = "colorbar"
+                hit["band_target"] = band_target
+                return hit
+            controller = getattr(attached.surface, "axis_title_controller", None)
+            axis = None
+            hit_test = getattr(controller, "_hit_test", None)
+            if callable(hit_test):
+                try:
+                    from types import SimpleNamespace
+
+                    axis = hit_test(SimpleNamespace(x=float(xy[0]), y=float(xy[1])))
+                except Exception:
+                    axis = None
+            if axis:
+                hit["kind"] = "axis_title"
+                hit["axis"] = str(axis)
+                return hit
+            try:
+                mapper = getattr(attached.surface, "map_data_to_viewport", None)
+                tolerance = (0.0, 0.0)
+                tolerance_fn = getattr(attached.surface, "pixel_tolerance_data", None)
+                if callable(tolerance_fn):
+                    try:
+                        tolerance = tolerance_fn(xy[0], xy[1])
+                    except Exception:
+                        tolerance = (0.0, 0.0)
+                if callable(mapper):
+                    overlay_id, handle_id = self._overlays.hit_test_2d(
+                        attached.view_id,
+                        xy,
+                        data_to_viewport=mapper,
+                        pointer_data_xy=data_xy,
+                        tolerance_data=tolerance,
+                    )
+                    if overlay_id or handle_id:
+                        hit.update(
+                            kind="selection",
+                            hit_overlay_id=overlay_id,
+                            hit_handle_id=handle_id,
+                        )
+                        return hit
+            except Exception:
+                pass
+            if data_xy is not None:
+                hit["kind"] = "plot"
+                try:
+                    hit["data_xy"] = (float(data_xy[0]), float(data_xy[1]))
+                except Exception:
+                    pass
+            return hit
+        if view_kind == "3d":
+            band_target = self._three_d_colorbar_target(attached.surface, xy)
+            if band_target is not None:
+                hit["kind"] = "colorbar"
+                hit["band_target"] = band_target
+                return hit
+            try:
+                geometry = self._geometry_for(attached.view_id)
+                ray = None
+                if geometry is not None:
+                    pick = getattr(geometry, "pick_ray", None)
+                    if callable(pick):
+                        ray = pick(xy)
+                if geometry is not None and ray is not None:
+                    data_to_world = (
+                        getattr(geometry, "map_data_to_world_unbounded", None)
+                        or getattr(geometry, "map_data_to_world", None)
+                    )
+                    data_to_display = (
+                        getattr(attached.surface, "map_data_to_display_unbounded", None)
+                        or getattr(attached.surface, "map_data_to_display", None)
+                    )
+                    overlay_id, handle_id, hit_world = self._overlays.hit_test_3d(
+                        attached.view_id,
+                        xy,
+                        ray=ray,
+                        data_to_world=data_to_world,
+                        world_to_display=getattr(geometry, "map_world_to_display", None),
+                        data_to_display=data_to_display,
+                        handle_radius_px=getattr(attached.surface, "handle_hit_radius_px", None),
+                        point_depth=getattr(attached.surface, "data_depth_from_camera", None),
+                    )
+                    if overlay_id or handle_id:
+                        hit.update(
+                            kind="selection",
+                            hit_overlay_id=overlay_id,
+                            hit_handle_id=handle_id,
+                        )
+                        if hit_world is not None:
+                            hit["hit_world_xyz"] = [float(value) for value in hit_world]
+                        return hit
+                    if hit_world is not None:
+                        hit["kind"] = "volume"
+                        hit["hit_world_xyz"] = [float(value) for value in hit_world]
+                        return hit
+            except Exception:
+                pass
+        return hit
+
+    def _workspace_service(self) -> Any:
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        try:
+            return ctx.get_service(CORE_WORKSPACE, required=False)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _page_params_for(page: Any) -> Dict[str, Any]:
+        provenance = getattr(page, "provenance", None)
+        params = provenance.get("params") if isinstance(provenance, Mapping) else None
+        return dict(params) if isinstance(params, Mapping) else {}
+
+    def _scan_frames_for(self, source_id: Any) -> int:
+        source_key = str(source_id or "").strip()
+        ctx = self._ctx
+        if not source_key or ctx is None:
+            return 0
+        try:
+            data_service = ctx.get_service(CORE_DATA, required=False)
+        except Exception:
+            data_service = None
+        lister = getattr(data_service, "list_axes", None)
+        if not callable(lister):
+            return 0
+        try:
+            axes = tuple(lister(source_key) or ())
+        except Exception:
+            return 0
+        for axis in axes:
+            role = str(getattr(axis, "role", "") or "").strip().upper()
+            if role != "T":
+                continue
+            try:
+                values = getattr(axis, "values", None)
+                if values is None:
+                    return 0
+                return int(len(tuple(values)))
+            except Exception:
+                return 0
+        return 0
+
+    def _view_count(self) -> int:
+        workspace = self._workspace_service()
+        lister = getattr(workspace, "list_views", None) if workspace is not None else None
+        if callable(lister):
+            try:
+                views = lister()
+                if views is not None:
+                    return len(tuple(views))
+            except Exception:
+                pass
+        return len(self._views)
+
+    def _return_3d_page_id(self, page_id: Any) -> Optional[str]:
+        key = str(page_id or "").strip()
+        workspace = self._workspace_service()
+        resolver = getattr(workspace, "resolve_return_3d_page", None) if workspace is not None else None
+        if not key or not callable(resolver):
+            return None
+        try:
+            resolved = resolver(key)
+        except Exception:
+            return None
+        return str(resolved) if resolved else None
+
+    @staticmethod
+    def _active_tool_ids_for(attached: _AttachedView) -> Tuple[str, ...]:
+        router = getattr(attached, "router", None)
+        tool = getattr(router, "active_tool", None)
+        tool_id = str(getattr(tool, "tool_id", "") or "").strip()
+        return (tool_id,) if tool_id else ()
 
     def _workspace_context_for(self, attached: _AttachedView) -> Any:
         from bandscope.contracts.ui import WorkspaceContext
 
         page = attached.page
+        source_id = getattr(page, "source_id", None)
+        page_id = getattr(page, "page_id", None)
         return WorkspaceContext(
             view_kind=self._context_view_kind(attached),
             page_kind=str(getattr(page, "page_kind", "") or ""),
-            has_source=bool(getattr(page, "source_id", None)),
-            source_id=getattr(page, "source_id", None),
-            page_id=getattr(page, "page_id", None),
+            has_source=bool(source_id),
+            source_id=source_id,
+            page_id=page_id,
             view_id=attached.view_id,
+            view_count=self._view_count(),
+            page_params=self._page_params_for(page),
+            active_tool_ids=self._active_tool_ids_for(attached),
+            scan_frames=self._scan_frames_for(source_id),
+            return_3d_page_id=self._return_3d_page_id(page_id),
         )
 
     def build_canvas_context_menu(self, attached: _AttachedView) -> Any:
         """按 ``ext.ui.slots`` 贡献项构建 ``canvas.context_menu`` 菜单。"""
         from PyQt5.QtWidgets import QAction, QMenu, QWidgetAction
-        from bandscope.contracts.ui import ANCHOR_IDS
+        from bandscope.contracts.ui import ANCHOR_IDS, SUBMENU_TITLES
         from bandscope.kernel.caller import caller_scope
 
         parent = attached.host if isinstance(attached.host, QWidget) else None
@@ -647,14 +1230,131 @@ class CanvasService:
         except Exception:
             self._logger.exception("读取 ui.slot 贡献失败，画布右键菜单为空")
             return menu
+        active_tool = getattr(attached.router, "active_tool", None)
+        provider = getattr(attached, "provider", None)
+        allowed_anchors_raw = getattr(active_tool, "context_menu_anchors", None)
+        if not allowed_anchors_raw:
+            allowed_anchors_raw = getattr(provider, "context_menu_anchors", None)
+        allowed_anchors: Optional[Tuple[str, ...]] = None
+        if allowed_anchors_raw:
+            allowed_anchors = tuple(str(anchor) for anchor in allowed_anchors_raw if anchor)
+        standard_anchors = (
+            allowed_anchors
+            if allowed_anchors is not None
+            else ANCHOR_IDS.get("canvas.context_menu", ())
+        )
         ordered = ordered_menu_contributions(
             all_contributions,
             "canvas.context_menu",
-            ANCHOR_IDS.get("canvas.context_menu", ()),
+            standard_anchors,
         )
+        if allowed_anchors is not None:
+            allowed_set = set(allowed_anchors)
+
+            def _contribution_anchor_id(item: Any) -> str:
+                anchor = getattr(item, "anchor", None)
+                relative = str(getattr(anchor, "relative_to", "") or "") if anchor is not None else ""
+                if relative:
+                    return relative
+                item_id = str(getattr(item, "item_id", "") or "")
+                return item_id if item_id.startswith("anchor:") else ""
+
+            ordered = [item for item in ordered if _contribution_anchor_id(item) in allowed_set]
         if not ordered:
             return menu
         context = self._workspace_context_for(attached)
+        submenu_titles = dict(SUBMENU_TITLES or {})
+        submenus: Dict[str, Any] = {}
+
+        def _enabled(contribution: Any) -> bool:
+            checker = getattr(contribution, "enabled_when", None)
+            if checker is None:
+                return True
+            try:
+                return bool(checker.matches(context))
+            except Exception:
+                return False
+
+        def _section_for(contribution: Any) -> str:
+            anchor = getattr(contribution, "anchor", None)
+            relative = str(getattr(anchor, "relative_to", "") or "") if anchor is not None else ""
+            position = str(getattr(anchor, "position", "after") or "after") if anchor is not None else "end"
+            if relative:
+                if position == "before":
+                    return f"before:{relative}"
+                return relative
+            item_id = str(getattr(contribution, "item_id", "") or "")
+            return item_id if item_id.startswith("anchor:") else "end"
+
+        def _submenu_anchor_for(contribution: Any) -> Optional[str]:
+            item_id = str(getattr(contribution, "item_id", "") or "")
+            if item_id in submenu_titles:
+                return item_id
+            anchor = getattr(contribution, "anchor", None)
+            if anchor is None:
+                return None
+            if str(getattr(anchor, "position", "after") or "after") == "before":
+                return None
+            relative = str(getattr(anchor, "relative_to", "") or "")
+            if relative in submenu_titles:
+                return relative
+            return None
+
+        last_section: Optional[str] = None
+
+        def _maybe_section_separator(section: str) -> None:
+            nonlocal last_section
+            if section.startswith("before:"):
+                return
+            if last_section is not None and section != last_section:
+                existing = list(menu.actions())
+                if existing and not existing[-1].isSeparator():
+                    menu.addSeparator()
+            last_section = section
+
+        def _ensure_submenu(anchor_id: str, section: str) -> Any:
+            existing = submenus.get(anchor_id)
+            if existing is not None:
+                return existing
+            title = str(submenu_titles.get(anchor_id) or "").strip()
+            if not title:
+                return None
+            _maybe_section_separator(section)
+            submenu = QMenu(title, menu)
+            submenu.setObjectName("contextMenu::canvas.context_menu::" + anchor_id)
+            submenus[anchor_id] = submenu
+            menu.addMenu(submenu)
+            return submenu
+
+        def _append_simple(target: Any, contribution: Any, result: Any, enabled: bool) -> bool:
+            if isinstance(result, QAction):
+                if result.parent() is None:
+                    result.setParent(target)
+                if not enabled:
+                    result.setEnabled(False)
+                if bool(result.property("bandscopeSeparatorBefore")):
+                    existing = list(target.actions())
+                    if existing and not existing[-1].isSeparator():
+                        target.addSeparator()
+                target.addAction(result)
+                return True
+            if isinstance(result, QWidget):
+                wrapper = QWidgetAction(target)
+                wrapper.setDefaultWidget(result)
+                if not enabled:
+                    wrapper.setEnabled(False)
+                target.addAction(wrapper)
+                return True
+            if callable(result):
+                label = str(getattr(contribution, "item_id", "action")).rsplit(":", 1)[-1]
+                action = QAction(label, target)
+                action.triggered.connect(lambda _checked=False, fn=result: fn())
+                if not enabled:
+                    action.setEnabled(False)
+                target.addAction(action)
+                return True
+            return False
+
         for contribution in ordered:
             predicate = getattr(contribution, "when", None)
             if predicate is not None:
@@ -684,24 +1384,49 @@ class CanvasService:
                 continue
             if result is None:
                 continue
+            enabled = _enabled(contribution)
+            section = _section_for(contribution)
+            anchor_id = _submenu_anchor_for(contribution)
             try:
+                if anchor_id is not None:
+                    if isinstance(result, QMenu):
+                        actions = list(result.actions())
+                        if not actions:
+                            continue
+                        submenu = _ensure_submenu(anchor_id, section)
+                        if submenu is None:
+                            continue
+                        for action in actions:
+                            if not enabled:
+                                action.setEnabled(False)
+                            submenu.addAction(action)
+                        continue
+                    if not (isinstance(result, (QAction, QWidget)) or callable(result)):
+                        continue
+                    submenu = _ensure_submenu(anchor_id, section)
+                    if submenu is None:
+                        continue
+                    _append_simple(submenu, contribution, result, enabled)
+                    continue
                 if isinstance(result, QMenu):
+                    if bool(result.property("bandscopeFlattenMenu")):
+                        actions = list(result.actions())
+                        if not actions:
+                            continue
+                        _maybe_section_separator(section)
+                        for action in actions:
+                            action.setParent(menu)
+                            if not enabled:
+                                action.setEnabled(False)
+                            menu.addAction(action)
+                        continue
+                    _maybe_section_separator(section)
                     if result.parentWidget() is None:
                         result.setParent(menu)
                     menu.addMenu(result)
-                elif isinstance(result, QAction):
-                    if result.parent() is None:
-                        result.setParent(menu)
-                    menu.addAction(result)
-                elif isinstance(result, QWidget):
-                    wrapper = QWidgetAction(menu)
-                    wrapper.setDefaultWidget(result)
-                    menu.addAction(wrapper)
-                elif callable(result):
-                    label = str(getattr(contribution, "item_id", "action")).rsplit(":", 1)[-1]
-                    action = QAction(label, menu)
-                    action.triggered.connect(lambda _checked=False, fn=result: fn())
-                    menu.addAction(action)
+                else:
+                    _maybe_section_separator(section)
+                    _append_simple(menu, contribution, result, enabled)
             except Exception:
                 self._logger.exception(
                     "画布右键菜单贡献 %s 装配失败",
@@ -724,6 +1449,11 @@ class CanvasService:
         payload = self._context_payload(attached, viewport_xy)
         self._context_menu_view_id = attached.view_id
         self._context_menu_payload = payload
+        self._context_menu_hit = (
+            dict(payload.get("hit_object"))
+            if isinstance(payload.get("hit_object"), Mapping)
+            else None
+        )
         self._publish_topic(CANVAS_CONTEXT_MENU_TOPIC, payload)
         menu = None
         try:
@@ -749,6 +1479,7 @@ class CanvasService:
         view_id = self._context_menu_view_id or ""
         self._context_menu_view_id = None
         self._context_menu_payload = None
+        self._context_menu_hit = None
         if view_id:
             self._publish_topic(CANVAS_CONTEXT_MENU_CLOSED_TOPIC, {"view_id": view_id})
 
@@ -794,6 +1525,30 @@ class CanvasService:
         )
 
     # ---- 页面类型解析 -------------------------------------------------
+    def _resolve_surface_kind(self, provider: Any, page: Any) -> str:
+        """按页面解析渲染面类型。
+
+        可选提供者成员 ``surface_kind_for(page)`` 优先；未实现、返回空值或抛错时
+        回退到静态 ``surface_kind``。静态类型为 ``"2d"`` 且页面参数显式声明三维显示
+        来源时提升为 ``"3d"``，兼容尚未实现可选成员的既有页型。
+        """
+        resolver = getattr(provider, "surface_kind_for", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(page)
+            except Exception:
+                self._logger.exception(
+                    "页型提供者 surface_kind_for 调用失败（page_kind=%s），回退 surface_kind",
+                    getattr(page, "page_kind", ""),
+                )
+                resolved = None
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
+        surface_kind = str(getattr(provider, "surface_kind", "") or "").strip()
+        if surface_kind == "2d" and _page_declares_3d_view(page):
+            return "3d"
+        return surface_kind
+
     def _resolve_page_provider(self, page_kind: Any) -> Any:
         if not isinstance(page_kind, str) or not page_kind:
             return None
@@ -967,6 +1722,578 @@ class CanvasService:
             return None
 
     # ---- 视图挂载 -----------------------------------------------------
+    # ---- 刷新协调 / 显示缓存 / 插桩（第 2 阶段） --------------------
+    def refresh_metrics(self) -> Dict[str, int]:
+        """可计数插桩：渲染 / 取数 / 丢弃 / 合并 / 重放（供集成任务实测读取）。
+
+        读取方式：`service.refresh_metrics()`。键：
+        renders / preview_renders / exact_renders / display_only_renders、
+        captures（真实 capture_view_data 调用次数）、snapshot_replays、
+        coalesced_previews、deduplicated、dropped（= stale + closed + no_cache +
+        superseded）、plotter_renders、volume_renders。
+        """
+        counts = dict(self._refresh_counts)
+        counts["dropped"] = (
+            int(counts.get("dropped_stale", 0))
+            + int(counts.get("dropped_closed", 0))
+            + int(counts.get("dropped_no_cache", 0))
+            + int(counts.get("dropped_superseded", 0))
+        )
+        plotter_renders = 0
+        volume_renders = 0
+        for attached in self._views.values():
+            surface = attached.surface
+            if surface is None:
+                continue
+            plotter_renders += int(getattr(surface, "plotter_render_count", 0) or 0)
+            volume_renders += int(getattr(surface, "volume_render_count", 0) or 0)
+        counts["plotter_renders"] = plotter_renders
+        counts["volume_renders"] = volume_renders
+        return counts
+
+    def reset_refresh_metrics(self) -> None:
+        for key in list(self._refresh_counts.keys()):
+            self._refresh_counts[key] = 0
+        for attached in self._views.values():
+            surface = attached.surface
+            if surface is not None and hasattr(surface, "_plotter_render_count"):
+                surface._plotter_render_count = 0
+                surface._volume_render_count = 0
+
+    def refresh_coordinator(self, view_id: Any) -> Optional[RefreshCoordinator]:
+        """返回该视图的 RefreshCoordinator（测试/集成可读取预览间隔）。"""
+        attached = self._attached(view_id)
+        if attached is None:
+            return None
+        return getattr(attached, "refresh_coordinator", None)
+
+    def subscribe_refresh_status(
+        self,
+        view_id: str,
+        on_status: Callable[[str, str], None],
+        on_failed: Optional[Callable[[Any, str], None]] = None,
+    ) -> Optional[Disposable]:
+        """订阅该视图刷新协调器的状态阶段与失败信号；视图未挂载时返回 None。
+
+        回调签名：on_status(phase, backend)、on_failed(request, message)。
+        返回的 Disposable 释放时断开信号连接。
+        """
+        attached = self._attached(view_id)
+        if attached is None or not callable(on_status):
+            return None
+        try:
+            coordinator = self._ensure_refresh_coordinator(attached)
+        except Exception:
+            return None
+        try:
+            coordinator.status_changed.connect(on_status)
+        except Exception:
+            return None
+        failed_connected = False
+        if callable(on_failed):
+            try:
+                coordinator.failed.connect(on_failed)
+                failed_connected = True
+            except Exception:
+                try:
+                    coordinator.status_changed.disconnect(on_status)
+                except Exception:
+                    pass
+                return None
+
+        def _release() -> None:
+            try:
+                coordinator.status_changed.disconnect(on_status)
+            except Exception:
+                pass
+            if failed_connected:
+                try:
+                    coordinator.failed.disconnect(on_failed)
+                except Exception:
+                    pass
+
+        return Disposable(_release, label=f"canvas.refresh_status:{attached.view_id}")
+
+    def _bump_refresh_count(self, name: str, amount: int = 1) -> None:
+        self._refresh_counts[name] = int(self._refresh_counts.get(name, 0)) + int(amount)
+
+    @staticmethod
+    def _normalize_source_id(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        text = str(value)
+        return text if text else None
+
+    @classmethod
+    def _page_source_id(cls, page: Any) -> Optional[str]:
+        return cls._normalize_source_id(getattr(page, "source_id", None))
+
+    @staticmethod
+    def _page_data_signature(page: Any) -> Any:
+        provenance = getattr(page, "provenance", None)
+        params = provenance.get("params") if isinstance(provenance, Mapping) else None
+        if not isinstance(params, Mapping):
+            return ()
+        keys = (
+            "frame_index",
+            "time_interval",
+            "axis_interval",
+            "crop_regions",
+            "rotation_deg",
+            "inherit_camera_from",
+        )
+
+        def _freeze(value: Any) -> Any:
+            if isinstance(value, Mapping):
+                return tuple(sorted((str(key), _freeze(item)) for key, item in value.items()))
+            if isinstance(value, (list, tuple)):
+                return tuple(_freeze(item) for item in value)
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                return value
+            if isinstance(value, np.ndarray):
+                return ("ndarray", tuple(int(size) for size in value.shape), str(value.dtype))
+            return repr(value)
+
+        return tuple((key, _freeze(params.get(key))) for key in keys if key in params)
+
+    def _invalidate_view_display_cache(self, view_id: Any) -> None:
+        self._view_display_cache.pop(str(view_id), None)
+
+    def _cache_display_snapshot(
+        self, view_id: str, attached: _AttachedView, snapshot: Any, display_fields: Any
+    ) -> None:
+        if snapshot is None:
+            return
+        self._view_display_cache[str(view_id)] = {
+            "page_id": str(getattr(attached.page, "page_id", "") or ""),
+            "source_id": self._page_source_id(attached.page),
+            "snapshot": snapshot,
+            "display_fields": display_fields,
+            "data_signature": self._page_data_signature(attached.page),
+        }
+
+    def _display_cache_valid(self, entry: Any, attached: _AttachedView) -> bool:
+        if not isinstance(entry, Mapping) or entry.get("snapshot") is None:
+            return False
+        return (
+            entry.get("page_id") == str(getattr(attached.page, "page_id", "") or "")
+            and entry.get("source_id") == self._page_source_id(attached.page)
+        )
+
+    @staticmethod
+    def _refresh_cause(cause: Any) -> RefreshCause:
+        text = str(cause or "").strip().lower()
+        table = {
+            "legacy": RefreshCause.ANALYSIS,
+            "opacity_drag": RefreshCause.TRANSFER_FUNCTION,
+            "opacity_commit": RefreshCause.TRANSFER_FUNCTION,
+            "opacity": RefreshCause.TRANSFER_FUNCTION,
+            "levels_drag": RefreshCause.DISPLAY_MAPPING,
+            "levels_commit": RefreshCause.DISPLAY_MAPPING,
+            "levels": RefreshCause.DISPLAY_MAPPING,
+            "colormap": RefreshCause.DISPLAY_MAPPING,
+            "colormap_range": RefreshCause.DISPLAY_MAPPING,
+            "style": RefreshCause.DISPLAY_MAPPING,
+            "timeline_drag": RefreshCause.DATA_SCOPE,
+            "timeline_commit": RefreshCause.DATA_SCOPE,
+            "frame_drag": RefreshCause.DATA_SCOPE,
+            "frame": RefreshCause.DATA_SCOPE,
+            "axis_interval": RefreshCause.DATA_SCOPE,
+            "camera_commit": RefreshCause.GEOMETRY,
+            "camera": RefreshCause.GEOMETRY,
+            "page_updated": RefreshCause.PAGE_ACTIVATION,
+            "rotation": RefreshCause.ROTATION,
+            "rotation_drag": RefreshCause.ROTATION,
+            "rotation_commit": RefreshCause.ROTATION,
+            "data_source": RefreshCause.DATA_SOURCE,
+        }
+        if text in table:
+            return table[text]
+        try:
+            return RefreshCause[text.upper()]
+        except Exception:
+            return RefreshCause.ANALYSIS
+
+    def _ensure_refresh_coordinator(self, attached: _AttachedView) -> RefreshCoordinator:
+        coordinator = getattr(attached, "refresh_coordinator", None)
+        if coordinator is None:
+            coordinator = RefreshCoordinator(None)
+            view_id = attached.view_id
+            coordinator.dispatch_requested.connect(
+                lambda request, vid=view_id: self._handle_coordinator_dispatch(vid, request)
+            )
+            coordinator.result_ready.connect(self._present_volume_preview)
+            coordinator.failed.connect(
+                lambda request, error: self._logger.warning("画布计算失败 %s: %s", view_id, error)
+            )
+            attached.refresh_coordinator = coordinator
+        return coordinator
+
+    def _cleanup_refresh_context(self, view_id: str, request: RefreshRequest, ctx: _RefreshContext) -> None:
+        key = (str(view_id), int(getattr(request, "generation", -1)))
+        self._refresh_contexts.pop(key, None)
+
+    def _drop_refresh_contexts_for_view(self, view_id: str) -> None:
+        for key in [item for item in self._refresh_contexts if item[0] == str(view_id)]:
+            self._refresh_contexts.pop(key, None)
+
+    def _refresh_request_state(self, view_id: str, ctx: _RefreshContext) -> Tuple[bool, str]:
+        if self._closed or self._ctx is None:
+            return False, "closed"
+        attached = self._views.get(view_id)
+        if attached is None or attached is not ctx.attached or attached.surface is not ctx.surface:
+            return False, "closed"
+        if self._view_request_tokens.get(view_id) != ctx.token:
+            return False, "stale"
+        current_page_id = str(getattr(attached.page, "page_id", "") or "")
+        if current_page_id != ctx.page_id:
+            return False, "stale"
+        if self._page_source_id(attached.page) != ctx.source_id:
+            return False, "stale"
+        return True, "ok"
+
+    def _cancel_pending_view_refresh(self, view_id: str, *, reason: str = "stale") -> None:
+        view_id = str(view_id)
+        pending = self._pending_previews.pop(view_id, None)
+        if pending is None:
+            return
+        request, ctx = pending
+        self._cleanup_refresh_context(view_id, request, ctx)
+        attached = self._views.get(view_id)
+        coordinator = getattr(attached, "refresh_coordinator", None) if attached is not None else None
+        if coordinator is not None:
+            try:
+                coordinator.cancel_page(request.page_id)
+            except Exception:
+                pass
+        self._view_request_token_seq += 1
+        self._view_request_tokens[view_id] = self._view_request_token_seq
+        self._bump_refresh_count("dropped_stale" if reason == "stale" else "dropped_superseded")
+
+    @staticmethod
+    def _begin_surface_batch(surface: Any, *, quality: str = "exact") -> None:
+        starter = getattr(surface, "begin_render_batch", None)
+        if not callable(starter):
+            return
+        try:
+            starter(quality=quality)
+        except TypeError:
+            try:
+                starter()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _end_surface_batch(self, surface: Any) -> None:
+        ender = getattr(surface, "end_render_batch", None)
+        if not callable(ender):
+            return
+        try:
+            ender()
+        except Exception:
+            self._logger.exception("画布渲染批处理收尾失败")
+
+    def _mark_event_refresh(self, attached: _AttachedView) -> None:
+        attached.event_refresh_page_token = id(attached.page)
+        attached.event_refresh_epoch = int(getattr(attached, "event_refresh_epoch", 0) or 0) + 1
+        epoch = attached.event_refresh_epoch
+        view_id = attached.view_id
+
+        def _expire() -> None:
+            current = self._views.get(view_id)
+            if current is attached and int(getattr(current, "event_refresh_epoch", 0) or 0) == epoch:
+                current.event_refresh_page_token = None
+
+        try:
+            QTimer.singleShot(0, _expire)
+        except Exception:
+            pass
+
+    def request_refresh(
+        self,
+        view_id: str,
+        *,
+        cause: str,
+        quality: str = "exact",
+        page_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        display_only: bool = False,
+    ) -> None:
+        """第 2 阶段刷新入口（契约 §1）：预览合并 / 精确一次 / 显示专用不取数。
+
+        - `quality="preview"`：同一视图只保留最新请求，按 RefreshCoordinator
+          预览间隔派发；显示类预览回放缓存快照，只重算显示映射。
+        - `quality="exact"`：作废该视图待处理预览，按最终参数精确刷新一次。
+        - `display_only=True`：绝不调用 `data.capture_view_data` 或重算数据。
+        - 视图关闭 / 页面或源切换 / 更新代数到达时结果丢弃，不绘制不报错。
+        """
+        self._request_refresh_internal(
+            view_id,
+            cause=cause,
+            quality=quality,
+            page_id=page_id,
+            source_id=source_id,
+            display_only=display_only,
+            explicit=True,
+            mark_event=False,
+        )
+
+    def _request_refresh_internal(
+        self,
+        view_id: Any,
+        *,
+        cause: str,
+        quality: str = "exact",
+        page_id: Optional[str] = None,
+        source_id: Optional[str] = None,
+        display_only: bool = False,
+        explicit: bool = True,
+        mark_event: bool = False,
+    ) -> None:
+        normalized_quality = str(quality or "exact").strip().lower()
+        if normalized_quality not in ("preview", "exact"):
+            raise ContractError(
+                ErrorCode.INVALID_PARAMS,
+                f"未知刷新质量：{quality!r}（应为 preview / exact）",
+                details={"view_id": str(view_id or ""), "quality": quality},
+            )
+        if self._closed or self._ctx is None:
+            return
+        view_id = str(view_id or "")
+        attached = self._views.get(view_id)
+        if attached is None:
+            self._bump_refresh_count("dropped_closed")
+            return
+        current_page_id = str(getattr(attached.page, "page_id", "") or "")
+        current_source_id = self._page_source_id(attached.page)
+        if page_id is not None and str(page_id) != current_page_id:
+            self._bump_refresh_count("dropped_stale")
+            return
+        if source_id is not None and self._normalize_source_id(source_id) != current_source_id:
+            self._bump_refresh_count("dropped_stale")
+            return
+        # 唯一刷新责任方（G3-031）：页面更新事件已按最终参数出图后，紧随其后的
+        # 首次显式精确刷新同一逻辑更新不再重复计算。
+        if (
+            explicit
+            and normalized_quality == "exact"
+            and attached.event_refresh_page_token is not None
+            and attached.event_refresh_page_token == id(attached.page)
+        ):
+            attached.event_refresh_page_token = None
+            self._bump_refresh_count("deduplicated")
+            return
+        surface = attached.surface
+        if surface is None:
+            if normalized_quality == "exact":
+                try:
+                    attached.controller.on_page_updated(attached.page)
+                except Exception:
+                    self._logger.exception("视图刷新转发失败（view_id=%s）", attached.view_id)
+                    return
+                self._bump_refresh_count("renders")
+                self._bump_refresh_count("exact_renders")
+                if display_only:
+                    self._bump_refresh_count("display_only_renders")
+            return
+        coordinator = self._ensure_refresh_coordinator(attached)
+        page_key = current_page_id or str(page_id or view_id or "home")
+        cause_value = str(cause or "")
+        cause_enum = self._refresh_cause(cause_value)
+        pending = self._pending_previews.get(view_id)
+        if normalized_quality == "preview":
+            if pending is not None:
+                old_request, old_ctx = pending
+                self._pending_previews.pop(view_id, None)
+                self._cleanup_refresh_context(view_id, old_request, old_ctx)
+                self._bump_refresh_count("coalesced_previews")
+                if str(old_request.page_id) != page_key:
+                    try:
+                        coordinator.cancel_page(old_request.page_id)
+                    except Exception:
+                        pass
+            # 同一连续拖动共享有效期，帧序由协调器的 generation 控制。
+            # 否则每次鼠标移动都会作废在途计算，大体数据拖动期间始终没有画面。
+            progressive = (display_only and cause_value in ("levels_drag", "opacity_drag")
+                           and isinstance(attached.surface, BuiltinSurface3D))
+            token = self._view_request_tokens.get(view_id)
+            if not progressive or attached.style_preview_stream != (cause_value, token):
+                self._view_request_token_seq += 1
+                token = self._view_request_token_seq
+                self._view_request_tokens[view_id] = token
+            attached.style_preview_stream = (cause_value, token) if progressive else None
+            request = coordinator.make_request(
+                page_key,
+                cause_enum,
+                RenderQuality.PREVIEW,
+                snapshot={"progressive_preview": True} if progressive else None,
+                view_id=view_id,
+                source_id=current_source_id,
+            )
+            ctx = _RefreshContext(
+                view_id=view_id,
+                attached=attached,
+                surface=surface,
+                page_id=current_page_id,
+                source_id=current_source_id,
+                token=token,
+                quality="preview",
+                cause=cause_value,
+                display_only=bool(display_only),
+                request=request,
+                mark_event=False,
+            )
+            self._refresh_contexts[(view_id, request.generation)] = ctx
+            self._pending_previews[view_id] = (request, ctx)
+            if self._is_volume_style_preview(ctx):
+                interval = min(250, max(coordinator.preview_interval_ms, int(attached.last_style_render_ms)))
+                coordinator.schedule_preview(request, preview_interval_ms=interval)
+            else:
+                coordinator.schedule_preview(request)
+            return
+        # exact：作废该视图待处理预览，按最终参数精确刷新一次。
+        if pending is not None:
+            old_request, old_ctx = pending
+            self._pending_previews.pop(view_id, None)
+            self._cleanup_refresh_context(view_id, old_request, old_ctx)
+            self._bump_refresh_count("dropped_superseded")
+            if str(old_request.page_id) != page_key:
+                try:
+                    coordinator.cancel_page(old_request.page_id)
+                except Exception:
+                    pass
+        self._view_request_token_seq += 1
+        token = self._view_request_token_seq
+        self._view_request_tokens[view_id] = token
+        request = coordinator.make_request(
+            page_key,
+            cause_enum,
+            RenderQuality.EXACT,
+            view_id=view_id,
+            source_id=current_source_id,
+        )
+        ctx = _RefreshContext(
+            view_id=view_id,
+            attached=attached,
+            surface=surface,
+            page_id=current_page_id,
+            source_id=current_source_id,
+            token=token,
+            quality="exact",
+            cause=cause_value,
+            display_only=bool(display_only),
+            request=request,
+            mark_event=bool(mark_event),
+        )
+        self._refresh_contexts[(view_id, request.generation)] = ctx
+        self._in_sync_refresh = True
+        self._deferred_fatal_refresh_error = None
+        try:
+            coordinator.schedule_exact(request, immediate=True)
+        finally:
+            self._in_sync_refresh = False
+        deferred = self._deferred_fatal_refresh_error
+        self._deferred_fatal_refresh_error = None
+        if deferred is not None and deferred[0] == view_id:
+            raise deferred[1]
+
+    def _handle_coordinator_dispatch(self, view_id: str, request: Any) -> None:
+        try:
+            self._dispatch_refresh_request(view_id, request)
+        except CoreServiceFatalError as exc:
+            try:
+                self.detach_view(view_id, reason="render_failed")
+            except Exception:
+                self._logger.exception("刷新致命错误后卸载视图失败（view_id=%s）", view_id)
+            if self._in_sync_refresh:
+                self._deferred_fatal_refresh_error = (str(view_id), exc)
+            else:
+                self._logger.exception("视图刷新发生致命错误并已卸载（view_id=%s）", view_id)
+        except Exception:
+            self._logger.exception("刷新派发失败（view_id=%s）", view_id)
+
+    def _dispatch_refresh_request(self, view_id: str, request: Any) -> None:
+        view_id = str(view_id)
+        generation = int(getattr(request, "generation", -1))
+        ctx = self._refresh_contexts.pop((view_id, generation), None)
+        if ctx is None:
+            return
+        pending = self._pending_previews.get(view_id)
+        if pending is not None and pending[0] is request:
+            self._pending_previews.pop(view_id, None)
+        valid, reason = self._refresh_request_state(view_id, ctx)
+        if not valid:
+            self._bump_refresh_count("dropped_closed" if reason == "closed" else "dropped_stale")
+            return
+        if ctx.prepared_model is None and self._is_volume_style_preview(ctx) and ctx.display_only:
+            prepare = getattr(ctx.attached.provider, "prepare_volume_preview", None)
+            entry = self._view_display_cache.get(view_id)
+            if callable(prepare) and self._display_cache_valid(entry, ctx.attached):
+                work = prepare(
+                    ctx.attached.page, self._data_service(), entry["snapshot"],
+                    previous=entry.get("preview_fields"),
+                )
+                if work is not None:
+                    ctx.attached.refresh_coordinator.submit_compute(
+                        request, lambda: ComputeResult(value=work(), metadata={"context": ctx})
+                    )
+                    return
+        started = time.perf_counter()
+        try:
+            rendered = self._execute_refresh(ctx)
+        except CoreServiceFatalError:
+            raise
+        except Exception:
+            self._logger.exception("刷新执行失败（view_id=%s）", view_id)
+            return
+        if not rendered:
+            return
+        if self._is_volume_style_preview(ctx):
+            ctx.attached.refresh_coordinator.mark_presented(request)
+            ctx.attached.last_style_render_ms = (time.perf_counter() - started) * 1000
+        self._bump_refresh_count("renders")
+        if ctx.quality == "preview":
+            self._bump_refresh_count("preview_renders")
+        else:
+            self._bump_refresh_count("exact_renders")
+        if ctx.display_only:
+            self._bump_refresh_count("display_only_renders")
+        if ctx.mark_event:
+            attached = self._views.get(view_id)
+            if attached is not None and attached is ctx.attached:
+                self._mark_event_refresh(attached)
+
+    @staticmethod
+    def _is_volume_style_preview(ctx):
+        return (ctx.quality == "preview" and ctx.cause in ("levels_drag", "opacity_drag")
+                and isinstance(ctx.surface, BuiltinSurface3D))
+
+    def _present_volume_preview(self, request, result):
+        ctx = result.metadata.get("context")
+        if isinstance(ctx, _RefreshContext) and ctx.request is request:
+            # 重走同一派发入口，复用视图代次检查和致命错误处理。
+            ctx.prepared_model = result.value
+            self._refresh_contexts[(ctx.view_id, request.generation)] = ctx
+            self._handle_coordinator_dispatch(ctx.view_id, request)
+
+    def _execute_refresh(self, ctx: _RefreshContext) -> bool:
+        attached = ctx.attached
+        surface = ctx.surface
+        if surface is None:
+            try:
+                attached.controller.on_page_updated(attached.page)
+            except Exception:
+                self._logger.exception("视图刷新转发失败（view_id=%s）", attached.view_id)
+                return False
+            return True
+        if (ctx.quality == "preview" and ctx.cause == "rotation_drag"
+                and isinstance(surface, BuiltinSurface3D)):
+            angle = self._page_params_for(attached.page).get("rotation_deg")
+            if angle is not None and surface.preview_volume_rotation(angle):
+                return True
+        return bool(self._render_builtin_model(attached, refresh_ctx=ctx))
+
     def attach_view(self, view_id: str, page: Any, parent_widget: Any) -> Any:
         if self._closed:
             raise ContractError(ErrorCode.SURFACE_UNAVAILABLE, "画布服务已停用")
@@ -988,7 +2315,7 @@ class CanvasService:
 
         ensure_qt_application()
         parent = parent_widget if isinstance(parent_widget, QWidget) else None
-        surface_kind = str(getattr(provider, "surface_kind", "") or "")
+        surface_kind = self._resolve_surface_kind(provider, page)
         owner_plugin_id = str(getattr(page, "owner_plugin_id", "") or "")
         page_id = str(getattr(page, "page_id", "") or "")
         surface: Any = None
@@ -1035,6 +2362,11 @@ class CanvasService:
                     show_axes=self._show_3d_axes,
                 )
                 try:
+                    surface.set_camera_sink(
+                        lambda vid, pose, surf=surface: self._on_surface_camera_changed(
+                            vid, pose, source_surface=surf
+                        )
+                    )
                     surface.set_render_context_provider(
                         lambda snapshot, vid=view_id: self._three_d_render_context_for(vid, snapshot)
                     )
@@ -1049,7 +2381,10 @@ class CanvasService:
                     axis_title_state=self._axis_title_state,
                 )
                 try:
-                    surface.ensure_slice_locator_host(quality_config=self._quality_config)
+                    surface.ensure_slice_locator_host(
+                        quality_config=self._quality_config,
+                        drawing_lengths=lambda: surface.drawing_lengths,
+                    )
                 except Exception:
                     self._logger.debug("切片定位器宿主创建失败（view_id=%s）", view_id, exc_info=True)
             host.set_content(
@@ -1108,6 +2443,7 @@ class CanvasService:
             view_id=view_id,
             page=page,
             provider=provider,
+            surface_kind=surface_kind,
             controller=controller,
             host=host,
             surface=surface,
@@ -1115,6 +2451,11 @@ class CanvasService:
             parent_widget=parent_widget,
         )
         self._views[view_id] = attached
+        self._invalidate_view_display_cache(view_id)
+        self._view_request_tokens.pop(view_id, None)
+        self._view_request_token_seq += 1
+        self._view_request_tokens[view_id] = self._view_request_token_seq
+        self._ensure_refresh_coordinator(attached)
         if getattr(surface, "native_backend", False):
             host.attach_native_overlay_frame()
         if surface is not None:
@@ -1123,7 +2464,7 @@ class CanvasService:
                 try:
                     set_sink(
                         self._dispatch_for_view,
-                        lambda vid=view_id: self.deactivate_tool(vid, reason="esc"),
+                        lambda vid=view_id: self._handle_escape(vid),
                     )
                 except Exception:
                     self._logger.exception("渲染面输入桥接安装失败（view_id=%s）", view_id)
@@ -1150,41 +2491,94 @@ class CanvasService:
             except CoreServiceFatalError:
                 self.detach_view(view_id, reason="render_failed")
                 raise
+        else:
             self._sync_slice_locator(attached)
-        self._on_overlays_changed(view_id)
+            self._on_overlays_changed(view_id)
         return _PageViewControllerProjection(controller)
 
-    def _render_builtin_model(self, attached: _AttachedView) -> None:
+    def _render_builtin_model(
+        self, attached: _AttachedView, *, refresh_ctx: Optional[_RefreshContext] = None
+    ) -> bool:
         attached.render_error = None
         controller = attached.controller
         if controller is not None:
             controller.render_error = None
         surface = attached.surface
         if surface is None:
-            return
-        page_context = getattr(surface, "set_page_context", None)
-        if callable(page_context):
-            try:
-                page_context(getattr(attached.page, "page_id", ""))
-            except Exception:
-                self._logger.debug("渲染面页面上下文更新失败（view_id=%s）", attached.view_id, exc_info=True)
+            return False
         provider = attached.provider
         compute = getattr(provider, "compute_render_model", None)
         if not callable(compute):
-            return
+            return False
+        view_id = str(attached.view_id)
         data_service = None
         try:
             data_service = self._ctx.get_service(CORE_DATA, required=False)
         except Exception:
             data_service = None
+        quality = str(
+            (getattr(refresh_ctx, "quality", "exact") if refresh_ctx is not None else "exact")
+            or "exact"
+        )
+        display_only = (
+            bool(getattr(refresh_ctx, "display_only", False))
+            if refresh_ctx is not None
+            else False
+        )
+        use_replay = False
+        replay_snapshot = None
+        if refresh_ctx is not None and (display_only or quality == "preview"):
+            entry = self._view_display_cache.get(view_id)
+            valid_entry = self._display_cache_valid(entry, attached)
+            if display_only:
+                if valid_entry:
+                    use_replay = True
+                    replay_snapshot = entry.get("snapshot")
+                else:
+                    # display_only 严禁调用 capture_view_data：无缓存时丢弃本次刷新。
+                    self._bump_refresh_count("dropped_no_cache")
+                    return False
+            elif valid_entry and entry.get("data_signature") == self._page_data_signature(attached.page):
+                # 预览且数据相关参数未变：回放缓存快照，只重算显示映射（G3-030）。
+                use_replay = True
+                replay_snapshot = entry.get("snapshot")
+        captured: List[Any] = []
+        proxy: Any = None
+        if data_service is not None:
+            if use_replay:
+                proxy = _CanvasDataCaptureProxy(
+                    data_service, replay=replay_snapshot, replay_enabled=True
+                )
+                proxy.by_request = entry.get("by_request", {})
+                self._bump_refresh_count("snapshot_replays")
+            else:
+                def _record_capture(snapshot: Any, _page_id: Any = None, _scope: Any = None) -> None:
+                    captured.append(snapshot)
+                    self._bump_refresh_count("captures")
+
+                proxy = _CanvasDataCaptureProxy(data_service, on_capture=_record_capture)
+        data_arg = proxy if proxy is not None else data_service
         try:
-            model = compute(attached.page, data_service, _SimpleCancelToken())
+            prepared_model = refresh_ctx.prepared_model if refresh_ctx is not None else None
+            model = prepared_model if prepared_model is not None else compute(
+                attached.page, data_arg, _SimpleCancelToken()
+            )
         except CoreServiceFatalError as exc:
+            if refresh_ctx is not None:
+                valid, reason = self._refresh_request_state(view_id, refresh_ctx)
+                if not valid:
+                    self._bump_refresh_count("dropped_closed" if reason == "closed" else "dropped_stale")
+                    return False
             attached.render_error = exc
             if controller is not None:
                 controller.render_error = exc
             raise
         except Exception as exc:
+            if refresh_ctx is not None:
+                valid, reason = self._refresh_request_state(view_id, refresh_ctx)
+                if not valid:
+                    self._bump_refresh_count("dropped_closed" if reason == "closed" else "dropped_stale")
+                    return False
             attached.render_error = exc
             if controller is not None:
                 controller.render_error = exc
@@ -1193,27 +2587,293 @@ class CanvasService:
                 attached.view_id,
                 getattr(attached.page, "page_kind", ""),
             )
-            return
+            return False
         if model is None:
-            return
+            return False
+        if refresh_ctx is not None:
+            valid, reason = self._refresh_request_state(view_id, refresh_ctx)
+            if not valid:
+                # 过期门控（G3-029）：不绘制、不报错、不发布 view_rendered。
+                self._bump_refresh_count("dropped_closed" if reason == "closed" else "dropped_stale")
+                return False
+        if isinstance(surface, BuiltinSurface2D) and isinstance(model, DataSnapshot) and model.kind is DataKind.MAP_2D:
+            source_id = getattr(attached.page, "source_id", None) or model.source_id
+            data = self._data_service()
+            surface.drawing_lengths = drawing_lengths(data, source_id)
+            if surface.drawing_lengths is not None:
+                aspect = map_aspect(data, source_id, model.axes, lengths=surface.drawing_lengths)
+                if aspect is not None:
+                    model = replace(model, metadata={**(model.metadata or {}), "drawing_aspect": aspect})
+        if isinstance(surface, BuiltinSurface3D) and isinstance(model, DataSnapshot):
+            # 第 3 阶段 G3-008：页面参数 e_flipped 经既有页面参数 → 渲染模型 → 3D
+            # 渲染面路径送达；3D 只把它当作相机翻转期望状态，不改动体素与轴数组。
+            params = self._page_params_for(attached.page)
+            if "e_flipped" in params:
+                desired_flip = bool(params.get("e_flipped"))
+                if bool(getattr(model, "e_flipped", False)) != desired_flip:
+                    aligned_metadata = dict(model.metadata) if isinstance(model.metadata, Mapping) else {}
+                    aligned_metadata["e_flipped"] = desired_flip
+                    model = replace(
+                        model,
+                        e_flipped=desired_flip,
+                        metadata=aligned_metadata,
+                    )
+        metadata = getattr(model, "metadata", None)
+        display_fields = None
+        if isinstance(metadata, Mapping):
+            display_fields = metadata.get("enhancement") or metadata.get("local_enhancement")
+        if use_replay:
+            entry = self._view_display_cache.get(view_id)
+            if isinstance(entry, dict):
+                entry["display_fields"] = display_fields
+                # 只在同一缓存快照连续预览时复用通道。裁剪或旋转生成的新数组不共用。
+                entry["preview_fields"] = (
+                    display_fields if prepared_model is not None
+                    and model.array is entry["snapshot"].array else None
+                )
+        else:
+            raw_snapshot = captured[-1] if captured else model
+            self._cache_display_snapshot(view_id, attached, raw_snapshot, display_fields)
+            # A rotated single-plane model needs both displayed and source scopes.
+            if proxy is not None and len(proxy.by_request) > 1 and raw_snapshot is not None:
+                self._view_display_cache[view_id]["by_request"] = proxy.by_request
+        page_id = str(getattr(attached.page, "page_id", "") or "")
+        self._begin_surface_batch(surface, quality=quality)
         try:
-            surface.set_render_model(model)
-        except CoreServiceFatalError as exc:
-            attached.render_error = exc
-            if controller is not None:
-                controller.render_error = exc
-            raise
-        except Exception as exc:
-            attached.render_error = exc
-            if controller is not None:
-                controller.render_error = exc
-            self._logger.exception(
-                "页面渲染模型应用到渲染面失败（view_id=%s）", attached.view_id
+            page_context = getattr(surface, "set_page_context", None)
+            if callable(page_context):
+                try:
+                    page_context(page_id)
+                except Exception:
+                    self._logger.debug(
+                        "渲染面页面上下文更新失败（view_id=%s）", attached.view_id, exc_info=True
+                    )
+            if isinstance(surface, BuiltinSurface3D) and not bool(
+                getattr(attached, "inherit_camera_consumed", False)
+            ):
+                inherit_snapshot = self._page_params_for(attached.page).get("inherit_camera_from")
+                if not isinstance(inherit_snapshot, Mapping) and isinstance(metadata, Mapping):
+                    inherit_snapshot = metadata.get("inherit_camera_from")
+                if isinstance(inherit_snapshot, Mapping):
+                    setter = getattr(surface, "set_inherit_camera_snapshot", None)
+                    if callable(setter):
+                        setter(dict(inherit_snapshot))
+                    attached.inherit_camera_consumed = True
+            try:
+                rotation_preview = quality == "preview" and refresh_ctx.cause == "rotation_drag"
+                if (rotation_preview and isinstance(surface, BuiltinSurface2D)
+                        and isinstance(model, DataSnapshot) and model.kind is DataKind.MAP_2D):
+                    surface.render_map_snapshot(model, rotation_preview=True)
+                else:
+                    surface.set_render_model(model)
+            except CoreServiceFatalError as exc:
+                attached.render_error = exc
+                if controller is not None:
+                    controller.render_error = exc
+                raise
+            except Exception as exc:
+                attached.render_error = exc
+                if controller is not None:
+                    controller.render_error = exc
+                self._logger.exception(
+                    "页面渲染模型应用到渲染面失败（view_id=%s）", attached.view_id
+                )
+                return False
+            if isinstance(surface, BuiltinSurface3D):
+                self._apply_volume_multiplier(attached)
+                self._volume_events.after_render(attached)
+            # The locator rebuilds the complete volume. Sync it once on release.
+            if not rotation_preview:
+                self._sync_slice_locator(attached)
+            self._on_overlays_changed(attached.view_id)
+            self._publish_topic(
+                CANVAS_VIEW_RENDERED_TOPIC,
+                {
+                    "view_id": attached.view_id,
+                    "page_id": page_id,
+                    "view_kind": self._context_view_kind(attached),
+                },
             )
+        finally:
+            self._end_surface_batch(surface)
+        return True
+
+    def _publish_camera_changed(self, view_id: str, pose: Mapping[str, Any]) -> None:
+        if not isinstance(pose, Mapping):
             return
-        if isinstance(surface, BuiltinSurface3D):
-            self._apply_volume_multiplier(attached)
-            self._volume_events.after_render(attached)
+        self._publish_topic(
+            CANVAS_CAMERA_CHANGED_TOPIC,
+            {"view_id": str(view_id), "pose": dict(pose)},
+        )
+
+    def _on_surface_camera_changed(
+        self, view_id: str, pose: Mapping[str, Any], *, source_surface: Any = None
+    ) -> None:
+        """相机 sink（G3-004）：仅聚焦且页面与视图当前绑定一致时回读卡片。"""
+        if self._closed or not isinstance(pose, Mapping):
+            return
+        attached = self._views.get(str(view_id))
+        if attached is None or not bool(getattr(attached, "focused", False)):
+            return
+        surface = attached.surface
+        if source_surface is not None and surface is not source_surface:
+            return
+        attached_page_id = str(getattr(attached.page, "page_id", "") or "")
+        surface_page_id = str(getattr(surface, "_page_id", "") or "")
+        if not attached_page_id or surface_page_id != attached_page_id:
+            return
+        self._publish_camera_changed(str(view_id), pose)
+
+    def view_camera_pose(self, view_id: str) -> Optional[Dict[str, float]]:
+        """读取指定视图的当前相机位姿（只读查询辅助）。"""
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return None
+        reader = getattr(attached.surface, "read_camera_pose", None)
+        if not callable(reader):
+            return None
+        try:
+            pose = reader()
+        except Exception:
+            return None
+        return dict(pose) if isinstance(pose, Mapping) else None
+
+    def capture_camera_snapshot(self, view_id: str) -> Optional[Dict[str, Any]]:
+        """捕获 3D 视图的相机快照（位姿/投影，以及可用的镜头视角与裁剪范围）。
+
+        供 3D 裁剪子页继承（G4-008）与出版快照冻结真实相机（G5-028）。
+        """
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return None
+        capturer = getattr(attached.surface, "camera_snapshot", None)
+        if not callable(capturer):
+            return None
+        try:
+            snapshot = capturer()
+        except Exception:
+            return None
+        return dict(snapshot) if isinstance(snapshot, Mapping) else None
+
+    def view_camera_lens(self, view_id: str) -> Optional[Dict[str, Any]]:
+        """读取指定 3D 视图的实时镜头视角与裁剪范围（只读）。
+
+        返回 ``{"view_angle": float, "clipping_range": (near, far)}``（相机不支持或
+        无效的键会被省略）；非 3D 视图或未挂载时返回 None。
+        """
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return None
+        reader = getattr(attached.surface, "camera_lens", None)
+        if callable(reader):
+            try:
+                lens = reader()
+            except Exception:
+                lens = None
+            if isinstance(lens, Mapping) and lens:
+                result: Dict[str, Any] = {}
+                if lens.get("view_angle") is not None:
+                    try:
+                        result["view_angle"] = float(lens["view_angle"])
+                    except (TypeError, ValueError):
+                        pass
+                if lens.get("clipping_range") is not None:
+                    try:
+                        values = tuple(float(value) for value in lens["clipping_range"])
+                        if len(values) == 2:
+                            result["clipping_range"] = values
+                    except (TypeError, ValueError):
+                        pass
+                return result or None
+        snapshot = self.capture_camera_snapshot(view_id)
+        if not isinstance(snapshot, Mapping):
+            return None
+        result = {}
+        if snapshot.get("view_angle") is not None:
+            try:
+                result["view_angle"] = float(snapshot["view_angle"])
+            except (TypeError, ValueError):
+                pass
+        if snapshot.get("clipping_range") is not None:
+            try:
+                values = tuple(float(value) for value in snapshot["clipping_range"])
+                if len(values) == 2:
+                    result["clipping_range"] = values
+            except (TypeError, ValueError):
+                pass
+        return result or None
+
+    @staticmethod
+    def _camera_pose_values(pose: Any) -> Optional[Dict[str, float]]:
+        if not isinstance(pose, Mapping):
+            return None
+        try:
+            values = {
+                key: float(pose[key])
+                for key in ("azimuth", "elevation", "roll", "distance")
+                if pose.get(key) is not None
+            }
+        except (TypeError, ValueError):
+            return None
+        if len(values) != 4:
+            return None
+        return values
+
+    @classmethod
+    def _camera_poses_equal(cls, left: Any, right: Any) -> bool:
+        left_values = cls._camera_pose_values(left)
+        right_values = cls._camera_pose_values(right)
+        if left_values is None or right_values is None:
+            return False
+        return all(
+            abs(float(left_values[key]) - float(right_values[key])) <= 1e-6
+            for key in ("azimuth", "elevation", "roll", "distance")
+        )
+
+    def _persist_view_camera(self, attached: Any, page: Any = None) -> bool:
+        """把视图当前相机位姿写回页面参数（G3-005）：不做整页重算（recompute=False）。"""
+        if self._closed or self._persisting_camera:
+            return False
+        surface = getattr(attached, "surface", None)
+        reader = getattr(surface, "read_camera_pose", None)
+        if not callable(reader):
+            return False
+        try:
+            pose = reader()
+        except Exception:
+            return False
+        normalized = self._camera_pose_values(pose)
+        if normalized is None:
+            return False
+        target_page = page if page is not None else getattr(attached, "page", None)
+        page_id = str(getattr(target_page, "page_id", "") or "")
+        if not page_id:
+            return False
+        workspace = self._workspace_service()
+        latest_page = target_page
+        getter = getattr(workspace, "get_page", None) if workspace is not None else None
+        if callable(getter):
+            try:
+                fetched = getter(page_id)
+                if fetched is not None:
+                    latest_page = fetched
+            except Exception:
+                pass
+        existing = self._page_params_for(latest_page).get("camera_pose")
+        if self._camera_poses_equal(existing, normalized):
+            return False
+        updater = getattr(workspace, "update_page_params", None) if workspace is not None else None
+        if not callable(updater):
+            return False
+        self._persisting_camera = True
+        try:
+            updater(page_id, {"camera_pose": dict(normalized)}, recompute=False)
+            return True
+        except Exception:
+            self._logger.debug("相机位姿写回页面参数失败（page_id=%s）", page_id, exc_info=True)
+            return False
+        finally:
+            self._persisting_camera = False
 
     # ---- 叠加层 -------------------------------------------------------
     def _on_overlays_changed(self, view_id: str) -> None:
@@ -1236,7 +2896,13 @@ class CanvasService:
             return ()
 
     def _combined_opacity_multiplier(
-        self, energy_values: np.ndarray, display_range: Tuple[float, float]
+        self,
+        energy_values: np.ndarray,
+        display_range: Tuple[float, float],
+        *,
+        page_id: str = "",
+        view_id: str = "",
+        axis: Optional[Mapping[str, Any]] = None,
     ) -> Optional[np.ndarray]:
         hooks = self._volume_hooks()
         if not hooks:
@@ -1244,20 +2910,39 @@ class CanvasService:
         energy = np.asarray(energy_values, dtype=np.float64).reshape(-1)
         product = np.ones((int(energy.size),), dtype=np.float64)
         used = False
+        axis_metadata = dict(axis) if isinstance(axis, Mapping) else None
         for hook in hooks:
             if any(hook is suppressed for suppressed in self._suppressed_hooks):
                 continue
-            callback = getattr(hook, "energy_opacity_multiplier", None)
-            if not callable(callback):
-                continue
-            try:
-                result = callback(energy.copy(), display_range)
-            except Exception:
-                self._logger.exception(
-                    "体渲染显示钩子执行失败（hook_id=%s），本轮跳过",
-                    getattr(hook, "hook_id", "?"),
-                )
-                continue
+            result = None
+            rich_callback = getattr(hook, "energy_opacity_multiplier_for", None)
+            if callable(rich_callback):
+                try:
+                    result = rich_callback(
+                        energy.copy(),
+                        display_range,
+                        page_id=str(page_id or ""),
+                        view_id=str(view_id or ""),
+                        axis=dict(axis_metadata) if axis_metadata is not None else None,
+                    )
+                except Exception:
+                    self._logger.exception(
+                        "体渲染显示钩子富回调执行失败（hook_id=%s），回退到基础回调",
+                        getattr(hook, "hook_id", "?"),
+                    )
+                    result = None
+            if result is None:
+                callback = getattr(hook, "energy_opacity_multiplier", None)
+                if not callable(callback):
+                    continue
+                try:
+                    result = callback(energy.copy(), display_range)
+                except Exception:
+                    self._logger.exception(
+                        "体渲染显示钩子执行失败（hook_id=%s），本轮跳过",
+                        getattr(hook, "hook_id", "?"),
+                    )
+                    continue
             try:
                 multiplier = np.asarray(result, dtype=np.float64).reshape(-1)
             except Exception:
@@ -1282,6 +2967,45 @@ class CanvasService:
             return None
         return product
 
+    @staticmethod
+    def _energy_axis_source(values: Any) -> str:
+        try:
+            array = np.asarray(values, dtype=np.float64).reshape(-1)
+        except Exception:
+            return "index"
+        if array.size == 0:
+            return "index"
+        forward = np.arange(array.size, dtype=np.float64)
+        if bool(np.allclose(array, forward) or np.allclose(array, forward[::-1])):
+            return "index"
+        return "file"
+
+    def _volume_axis_metadata(
+        self, attached: _AttachedView, surface: Any, energy: np.ndarray
+    ) -> Dict[str, Any]:
+        snapshot = getattr(surface, "_snapshot", None)
+        axes = tuple(getattr(snapshot, "axes", ()) or ())
+        axis = None
+        for candidate in axes:
+            role = str(getattr(candidate, "role", "") or "").strip().upper()
+            if role == "E":
+                axis = candidate
+                break
+        if axis is None and len(axes) >= 3:
+            axis = axes[2]
+        unit = str(getattr(axis, "unit", "") or "") if axis is not None else ""
+        label = str(getattr(axis, "label", "") or "") if axis is not None else ""
+        values = getattr(axis, "values", None) if axis is not None else None
+        source_values = values if values is not None else energy
+        low = float(np.min(energy))
+        high = float(np.max(energy))
+        return {
+            "unit": unit,
+            "label": label,
+            "source": self._energy_axis_source(source_values),
+            "roi": (low, high),
+        }
+
     def _apply_volume_multiplier(self, attached: _AttachedView) -> None:
         surface = attached.surface
         if not isinstance(surface, BuiltinSurface3D):
@@ -1291,8 +3015,49 @@ class CanvasService:
             surface.set_opacity_multiplier(None)
             return
         display_range = (float(np.min(energy)), float(np.max(energy)))
-        multiplier = self._combined_opacity_multiplier(energy, display_range)
+        snapshot = getattr(surface, "_snapshot", None)
+        page = getattr(attached, "page", None)
+        page_id = str(
+            getattr(page, "page_id", "") or getattr(snapshot, "page_id", "") or ""
+        )
+        view_id = str(
+            getattr(attached, "view_id", "") or getattr(snapshot, "view_id", "") or ""
+        )
+        axis = self._volume_axis_metadata(attached, surface, energy)
+        multiplier = self._combined_opacity_multiplier(
+            energy,
+            display_range,
+            page_id=page_id,
+            view_id=view_id,
+            axis=axis,
+        )
         surface.set_opacity_multiplier(multiplier)
+
+    # ---- 体事件抽样点数（按插件可选请求，默认 60000） -----------------
+    def set_volume_event_point_limit(self, plugin_id: str, count: Optional[int]) -> None:
+        """可选扩展：插件请求体数据事件的抽样目标点数；不影响未请求的插件。"""
+        key = str(plugin_id or "").strip()
+        if not key:
+            return
+        if count is None:
+            self._volume_event_point_limits.pop(key, None)
+            return
+        try:
+            value = int(count)
+        except (TypeError, ValueError):
+            return
+        if value <= 0:
+            self._volume_event_point_limits.pop(key, None)
+            return
+        self._volume_event_point_limits[key] = value
+
+    def clear_volume_event_point_limit(self, plugin_id: str) -> None:
+        self._volume_event_point_limits.pop(str(plugin_id or "").strip(), None)
+
+    def volume_event_point_limit(self) -> Optional[int]:
+        if not self._volume_event_point_limits:
+            return None
+        return max(self._volume_event_point_limits.values())
 
     def refresh_volume_display(self) -> int:
         """按当前 `ext.volume_display_hooks` 重新计算所有 3D 视图的不透明度倍率。"""
@@ -1429,6 +3194,42 @@ class CanvasService:
                 return provider
         return None
 
+    @staticmethod
+    def _router_tool_id(attached: Any) -> str:
+        router = getattr(attached, "router", None)
+        tool = getattr(router, "active_tool", None)
+        return str(getattr(tool, "tool_id", "") or "")
+
+    def _publish_tool_changed(self, view_id: str, tool_id: str, active: bool) -> None:
+        self._publish_topic(
+            EVENT_CANVAS_TOOL_CHANGED,
+            {"view_id": str(view_id), "tool_id": str(tool_id or ""), "active": bool(active)},
+        )
+
+    @staticmethod
+    def _sync_tool_cursor(attached: Any) -> None:
+        surface = getattr(attached, "surface", None)
+        setter = getattr(surface, "set_tool_cursor", None) if surface is not None else None
+        if not callable(setter):
+            return
+        router = getattr(attached, "router", None)
+        tool = getattr(router, "active_tool", None) if router is not None else None
+        shape = getattr(tool, "cursor_shape", None) if tool is not None else None
+        try:
+            setter(shape)
+        except Exception:
+            pass
+
+    def _deactivate_router_tool(self, attached: Any, reason: str) -> None:
+        previous = self._router_tool_id(attached)
+        try:
+            attached.router.deactivate(str(reason or "preempted"))
+        except Exception:
+            self._logger.exception("视图工具取消失败（view_id=%s）", getattr(attached, "view_id", "?"))
+        self._sync_tool_cursor(attached)
+        if previous and not self._router_tool_id(attached):
+            self._publish_tool_changed(getattr(attached, "view_id", ""), previous, False)
+
     def activate_tool(self, view_id: str, tool_id: str) -> bool:
         attached = self._attached(view_id)
         if attached is None:
@@ -1439,20 +3240,102 @@ class CanvasService:
         tool = getattr(provider, "tool", None)
         if tool is None:
             return False
+        previous_id = self._router_tool_id(attached)
         owner = (
             str(getattr(provider, "owner_plugin_id", "") or "")
             or str(getattr(tool, "owner_plugin_id", "") or "")
             or current_caller_plugin_id()
             or attached.router.owner_plugin_id
         )
-        attached.router.set_tool(tool, provider=provider, owner_plugin_id=owner)
-        return attached.router.active_tool is tool
+        try:
+            attached.router.set_tool(tool, provider=provider, owner_plugin_id=owner)
+        except Exception:
+            self._logger.exception("激活工具失败（view_id=%s, tool_id=%s）", view_id, tool_id)
+            return False
+        self._sync_tool_cursor(attached)
+        active_tool = attached.router.active_tool
+        ok = active_tool is tool
+        active_id = str(getattr(active_tool, "tool_id", "") or "")
+        if previous_id and (not ok or active_id != previous_id):
+            self._publish_tool_changed(attached.view_id, previous_id, False)
+        if ok and active_id != previous_id:
+            self._publish_tool_changed(attached.view_id, active_id, True)
+        return ok
 
     def deactivate_tool(self, view_id: str, *, reason: str) -> None:
         attached = self._attached(view_id)
         if attached is None:
             return
-        attached.router.deactivate(str(reason or "preempted"))
+        self._deactivate_router_tool(attached, str(reason or "preempted"))
+
+    def _tool_escape_holders(self, attached: Any) -> List[Any]:
+        router = getattr(attached, "router", None)
+        tool = getattr(router, "active_tool", None)
+        provider = getattr(router, "provider", None)
+        holders: List[Any] = []
+        for candidate in (
+            tool,
+            provider,
+            getattr(provider, "manager", None),
+            getattr(tool, "manager", None),
+        ):
+            if candidate is not None and not any(candidate is item for item in holders):
+                holders.append(candidate)
+        for holder in list(holders):
+            try:
+                values = tuple(vars(holder).values())
+            except Exception:
+                values = ()
+            for value in values:
+                if value is None or any(value is item for item in holders):
+                    continue
+                try:
+                    if hasattr(value, "popup"):
+                        holders.append(value)
+                except Exception:
+                    continue
+        return holders
+
+    def _handle_escape(self, view_id: str) -> bool:
+        """Esc 两级退出（G4-004）：先关工具浮窗并保留工具，再停用工具；无工具不消费。"""
+        attached = self._attached(view_id)
+        if attached is None:
+            return False
+        router = getattr(attached, "router", None)
+        if getattr(router, "active_tool", None) is None:
+            return False
+        holders = self._tool_escape_holders(attached)
+        for holder in holders:
+            for name in ("handle_escape", "on_escape"):
+                handler = getattr(holder, name, None)
+                if not callable(handler):
+                    continue
+                try:
+                    try:
+                        outcome = handler(str(attached.view_id))
+                    except TypeError:
+                        outcome = handler()
+                except Exception:
+                    self._logger.debug("工具 Esc 处理器失败", exc_info=True)
+                    continue
+                if isinstance(outcome, Mapping):
+                    outcome = outcome.get("handled")
+                if outcome is not None and bool(outcome):
+                    return True
+        for holder in holders:
+            popup = getattr(holder, "popup", None)
+            if popup is None:
+                continue
+            try:
+                if popup.isVisible():
+                    popup.hide()
+                    return True
+            except Exception:
+                continue
+        if getattr(router, "active_tool", None) is None:
+            return True
+        self.deactivate_tool(attached.view_id, reason="esc")
+        return True
 
     def active_tool(self, view_id: str) -> Optional[CanvasTool]:
         attached = self._attached(view_id)
@@ -1498,6 +3381,22 @@ class CanvasService:
                         changes["hit_overlay_id"] = hit_overlay
                     if hit_handle is not None:
                         changes["hit_handle_id"] = hit_handle
+            if (
+                pointer_data is None
+                and attached.surface is not None
+                and (
+                    changes.get("hit_handle_id") is not None
+                    or event.hit_handle_id is not None
+                    or attached.router.camera_locked
+                )
+            ):
+                to_unconstrained = getattr(
+                    attached.surface, "map_viewport_to_data_unconstrained", None
+                )
+                if callable(to_unconstrained):
+                    unconstrained = to_unconstrained(*event.viewport_xy)
+                    if unconstrained is not None:
+                        changes["data_xy"] = unconstrained
             if changes:
                 event = _replace_event(event, changes)
         elif isinstance(event, PointerEvent3D):
@@ -1507,19 +3406,29 @@ class CanvasService:
             if not event.page_id and page_id:
                 changes["page_id"] = page_id
             geometry = self._geometry_for(attached.view_id)
+            surface = attached.surface
             if (
                 geometry is not None
                 and event.hit_overlay_id is None
                 and event.hit_handle_id is None
             ):
-                surface = attached.surface
+                data_to_world = (
+                    getattr(geometry, "map_data_to_world_unbounded", None)
+                    or getattr(geometry, "map_data_to_world", None)
+                )
+                data_to_display = (
+                    getattr(surface, "map_data_to_display_unbounded", None)
+                    or getattr(surface, "map_data_to_display", None)
+                )
                 hit_overlay, hit_handle, hit_world = self._overlays.hit_test_3d(
                     attached.view_id,
                     event.viewport_xy,
                     ray=event.ray,
-                    data_to_world=getattr(geometry, "map_data_to_world", None),
+                    data_to_world=data_to_world,
                     world_to_display=getattr(geometry, "map_world_to_display", None),
-                    data_to_display=getattr(surface, "map_data_to_display", None),
+                    data_to_display=data_to_display,
+                    handle_radius_px=getattr(surface, "handle_hit_radius_px", None),
+                    point_depth=getattr(surface, "data_depth_from_camera", None),
                 )
                 if hit_overlay is not None:
                     changes["hit_overlay_id"] = hit_overlay
@@ -1532,23 +3441,65 @@ class CanvasService:
                         changes["hit_world_xyz"] = event.ray.entry_world
             if changes:
                 event = _replace_event(event, changes)
+            hover_setter = getattr(surface, "set_hovered_handle", None) if surface is not None else None
+            if callable(hover_setter):
+                if event.phase == "move" and event.button == "none" and not attached.router.camera_locked:
+                    hover_setter(event.hit_handle_id)
+                elif event.phase == "press" and event.hit_handle_id:
+                    hover_setter(event.hit_handle_id)
+                elif event.phase in ("release", "cancel"):
+                    hover_setter(None)
         attached.last_event = event
-        return attached.router.dispatch(event)
+        before_tool_id = self._router_tool_id(attached)
+        action = attached.router.dispatch(event)
+        after_tool_id = self._router_tool_id(attached)
+        if before_tool_id != after_tool_id:
+            self._sync_tool_cursor(attached)
+            if before_tool_id:
+                self._publish_tool_changed(attached.view_id, before_tool_id, False)
+            if after_tool_id:
+                self._publish_tool_changed(attached.view_id, after_tool_id, True)
+        return action
 
     # ---- ICanvasService：视图生命周期 ---------------------------------
     def detach_view(self, view_id: str, *, reason: str = "") -> None:
         attached = self._views.pop(str(view_id), None)
         if attached is None:
             return
+        view_key = str(attached.view_id)
+        self._persist_view_camera(attached)
+        # 视图关闭：作废待处理预览 / 在途结果并释放该视图的协调器与显示缓存。
+        pending = self._pending_previews.pop(view_key, None)
+        if pending is not None:
+            request, ctx = pending
+            self._cleanup_refresh_context(view_key, request, ctx)
+            self._bump_refresh_count("dropped_closed")
+        self._drop_refresh_contexts_for_view(view_key)
+        coordinator = getattr(attached, "refresh_coordinator", None)
+        if coordinator is not None:
+            try:
+                coordinator.dispatch_requested.disconnect()
+            except Exception:
+                pass
+            try:
+                coordinator.shutdown()
+            except Exception:
+                pass
+            try:
+                coordinator.setParent(None)
+                coordinator.deleteLater()
+            except Exception:
+                pass
+            attached.refresh_coordinator = None
+        self._view_request_tokens.pop(view_key, None)
+        self._view_display_cache.pop(view_key, None)
+        attached.event_refresh_page_token = None
         try:
             self._volume_events.forget_view(attached.view_id)
         except Exception:
             self._logger.exception("视图卸载时清理体积事件状态失败（view_id=%s）", attached.view_id)
         cancel_reason = str(reason or "view_closed")
-        try:
-            attached.router.deactivate(cancel_reason)
-        except Exception:
-            self._logger.exception("视图卸载时取消工具失败（view_id=%s）", attached.view_id)
+        self._deactivate_router_tool(attached, cancel_reason)
         try:
             self._overlays.clear_view(attached.view_id)
         except Exception:
@@ -1569,12 +3520,12 @@ class CanvasService:
         if attached is None:
             return
         focused = bool(focused)
+        if not focused:
+            # 视图失焦前把当前相机位姿写回页面参数（G3-005，不触发整页重算）。
+            self._persist_view_camera(attached)
         attached.focused = focused
         if not focused:
-            try:
-                attached.router.deactivate("view_unfocused")
-            except Exception:
-                self._logger.exception("视图失焦时取消工具失败（view_id=%s）", attached.view_id)
+            self._deactivate_router_tool(attached, "view_unfocused")
         try:
             attached.controller.on_view_focus_changed(focused)
         except Exception:
@@ -1590,19 +3541,139 @@ class CanvasService:
         attached = self._attached(view_id)
         if attached is None:
             return
-        if attached.surface is None:
-            try:
-                attached.controller.on_page_updated(attached.page)
-            except Exception:
-                self._logger.exception("视图刷新转发失败（view_id=%s）", attached.view_id)
+        if self._closed or self._ctx is None:
             return
         try:
-            self._render_builtin_model(attached)
+            self.request_refresh(str(view_id), cause="legacy", quality="exact")
         except CoreServiceFatalError:
             self.detach_view(attached.view_id, reason="render_failed")
             raise
-        self._sync_slice_locator(attached)
-        self._on_overlays_changed(attached.view_id)
+
+    # ---- 相机：重置 / 轻量位姿 / 切片定位器（3.x 契约）----------------
+    def reset_view_camera(self, view_id: str) -> None:
+        """重置该视图相机为默认等轴视角并重新取景（含裁剪范围）。"""
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return
+        surface = attached.surface
+        reset = getattr(surface, "reset_camera_to_default", None)
+        if not callable(reset):
+            return
+        try:
+            try:
+                reset(notify=False)
+            except TypeError:
+                reset()
+        except Exception:
+            self._logger.debug("重置视图相机失败（view_id=%s）", view_id, exc_info=True)
+            return
+        pose = self.view_camera_pose(view_id)
+        if isinstance(pose, Mapping):
+            self._publish_camera_changed(str(view_id), pose)
+
+    def set_view_camera_pose(
+        self, view_id: str, pose: Mapping[str, Any]
+    ) -> Optional[Dict[str, float]]:
+        """轻量设置相机位姿：只改相机 + 裁剪范围 + 一次重绘 + 回读，不重算渲染模型。
+
+        G3-006：显示控制卡片的相机提交走此路径；不会调用 ``compute_render_model``、
+        不抓取数据、不重建体素。返回实际回读的相机位姿。
+        """
+        attached = self._attached(view_id)
+        if attached is None or attached.surface is None:
+            return None
+        if not isinstance(pose, Mapping):
+            return self.view_camera_pose(str(view_id))
+        apply = getattr(attached.surface, "apply_camera_pose", None)
+        if not callable(apply):
+            return None
+        try:
+            result = apply(dict(pose))
+        except Exception:
+            self._logger.exception("轻量更新相机位姿失败（view_id=%s）", view_id)
+            return None
+        readback = result if isinstance(result, Mapping) else self.view_camera_pose(str(view_id))
+        if not isinstance(readback, Mapping) or not readback:
+            return None
+        pose_dict = {str(key): float(value) for key, value in readback.items()}
+        self._publish_camera_changed(str(view_id), pose_dict)
+        return pose_dict
+
+    @staticmethod
+    def _slice_locator_widget(attached: _AttachedView) -> Any:
+        surface = attached.surface
+        if surface is None:
+            return None
+        host = getattr(surface, "_slice_locator_host", None)
+        if host is not None:
+            return getattr(host, "widget", None)
+        getter = getattr(surface, "slice_locator", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                return None
+        return None
+
+    def toggle_slice_locator(self, view_id: str) -> bool:
+        """切换该视图切片定位器的收起/展开状态，返回切换后的展开状态。"""
+        attached = self._attached(view_id)
+        if attached is None:
+            return False
+        widget = self._slice_locator_widget(attached)
+        if widget is None:
+            return False
+        setter = getattr(widget, "set_collapsed", None)
+        if not callable(setter):
+            return False
+        try:
+            was_collapsed = bool(getattr(widget, "collapsed", False))
+            setter(not was_collapsed)
+            return not bool(getattr(widget, "collapsed", not was_collapsed))
+        except Exception:
+            self._logger.debug("切换切片定位器失败（view_id=%s）", view_id, exc_info=True)
+            return False
+
+    def slice_locator_toggle_hit(self, view_id: str, vx: float, vy: float) -> bool:
+        """命中测试定位器的收起/展开按钮；命中并已处理时返回 True。"""
+        attached = self._attached(view_id)
+        if attached is None:
+            return False
+        widget = self._slice_locator_widget(attached)
+        if widget is None:
+            return False
+        try:
+            if not bool(widget.isVisible()):
+                return False
+        except Exception:
+            return False
+        from PyQt5.QtCore import QPoint
+        from PyQt5.QtWidgets import QWidget
+
+        try:
+            point = QPoint(int(round(float(vx))), int(round(float(vy))))
+        except (TypeError, ValueError):
+            return False
+        candidates: List[Any] = []
+        try:
+            candidates.append(widget.mapFromGlobal(point))
+        except Exception:
+            pass
+        parent = widget.parentWidget()
+        if isinstance(parent, QWidget):
+            try:
+                candidates.append(widget.mapFrom(parent, point))
+            except Exception:
+                pass
+        for local in candidates:
+            try:
+                if not widget.rect().contains(local):
+                    continue
+                if widget.toggle_button_at(local):
+                    return True
+            except Exception:
+                continue
+        return False
 
     def capture_view_snapshot(self, view_id: str) -> Optional[DataSnapshot]:
         """返回该视图当前正在呈现的只读快照；未挂载或未渲染时返回 None。"""
@@ -1633,16 +3704,39 @@ class CanvasService:
             current_page_id = str(getattr(attached.page, "page_id", "") or "")
             if current_page_id != page_id:
                 continue
+            old_source_id = self._page_source_id(attached.page)
+            new_source_id = self._page_source_id(page)
+            if new_source_id != old_source_id:
+                # 换源前把旧页相机位姿写回页面参数（G3-005，不触发整页重算）。
+                self._persist_view_camera(attached, page=attached.page)
             attached.page = page
             attached.router.set_page_id(page_id)
             try:
                 attached.controller.on_page_updated(page)
             except Exception:
                 self._logger.exception("页面更新转发失败（view_id=%s）", attached.view_id)
+            if new_source_id != old_source_id:
+                # 数据源切换：缓存作废、待处理刷新作废（G3-029）。
+                self._invalidate_view_display_cache(attached.view_id)
+                self._cancel_pending_view_refresh(attached.view_id, reason="stale")
+                attached.event_refresh_page_token = None
             if attached.surface is not None and recompute:
-                self._render_builtin_model(attached)
-                self._on_overlays_changed(attached.view_id)
-            if attached.surface is not None:
+                # 唯一刷新责任方（G3-031）：画布/协调器按最终页面参数统一出图。
+                try:
+                    self._request_refresh_internal(
+                        attached.view_id,
+                        cause="page_updated",
+                        quality="exact",
+                        page_id=page_id,
+                        display_only=False,
+                        explicit=False,
+                        mark_event=True,
+                    )
+                except CoreServiceFatalError:
+                    self.detach_view(attached.view_id, reason="render_failed")
+                    raise
+            elif attached.surface is not None:
+                attached.event_refresh_page_token = None
                 self._sync_slice_locator(attached)
             count += 1
         return count
@@ -1656,6 +3750,7 @@ class CanvasService:
         owner = str(owner_plugin_id or "")
         if not owner:
             return {"owner_plugin_id": owner, "affected_views": [], "views_detached": 0, "tools_cancelled": 0}
+        self._volume_event_point_limits.pop(owner, None)
         for hook in self._volume_hooks():
             if str(getattr(hook, "owner_plugin_id", "") or "") == owner:
                 if not any(hook is suppressed for suppressed in self._suppressed_hooks):
@@ -1673,7 +3768,7 @@ class CanvasService:
                 provider_owner = str(getattr(router.provider, "owner_plugin_id", "") or "")
                 tool_owner = str(getattr(tool, "owner_plugin_id", "") or "")
                 if owner in (router.owner_plugin_id, provider_owner, tool_owner):
-                    router.deactivate("plugin_unloaded")
+                    self._deactivate_router_tool(attached, "plugin_unloaded")
                     tools_cancelled += 1
             page_owner = str(getattr(attached.page, "owner_plugin_id", "") or "")
             if page_owner == owner and not preserve_views:

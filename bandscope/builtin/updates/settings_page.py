@@ -380,6 +380,16 @@ class UpdatesSettingsPage(QWidget):
         self._restore_saved()
         self._set_active(False)
 
+    # -- 活动态（G6-044）：页面可见时视为活动，自动检查据此暂停 ------------
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 事件名
+        self._set_active(True)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt 事件名
+        self._set_active(False)
+        super().hideEvent(event)
+
     # -- 内部 -------------------------------------------------------------
 
     def _set_status(self, text: str) -> None:
@@ -498,6 +508,7 @@ class UpdatesSettingsPage(QWidget):
 
     def shutdown(self) -> None:
         """设置页隐藏/关闭/外壳停用时的清理钩子：等待后台检查线程退出。"""
+        self._set_active(False)
         thread = self._check_thread
         self._check_thread = None
         if thread is not None:

@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 import time
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
@@ -33,8 +33,12 @@ from bandscope.contracts.services import (
     EVENT_CANVAS_VOLUME_LOADED,
     EVENT_CANVAS_VOLUME_MIGRATION,
     EVENT_CANVAS_VOLUME_TRANSITION,
+    EVENT_DATA_SOURCE_UNLOADED,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
+    EVENT_WORKSPACE_PAGE_DELETED,
+    EVENT_WORKSPACE_SOURCE_CHANGED,
+    EVENT_WORKSPACE_VIEW_CLOSED,
     EXT_AGENT_TOOLS,
     EXT_SETTINGS_PAGES,
 )
@@ -115,12 +119,36 @@ def _shape_tuple(value: Any, default: Tuple[int, int, int]) -> Tuple[int, int, i
         return default
 
 
+def _downsample_targets(
+    targets: np.ndarray,
+    weights: np.ndarray,
+    limit: Optional[int],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """按设置粒子数对载荷目标体素做确定性均匀下采样（保留原顺序与对应权重）。"""
+    count = int(targets.shape[0])
+    try:
+        limit_value = int(limit) if limit is not None else 0
+    except (TypeError, ValueError):
+        limit_value = 0
+    if limit_value <= 0 or count <= limit_value:
+        return targets, weights
+    indices = np.rint(
+        np.linspace(0, count - 1, num=limit_value, dtype=np.float64)
+    ).astype(np.int64)
+    indices = np.unique(np.clip(indices, 0, count - 1))
+    return (
+        np.ascontiguousarray(targets[indices]),
+        np.ascontiguousarray(weights[indices]),
+    )
+
+
 def build_source_from_payload(
     payload: Mapping[str, Any],
     *,
     kind: str,
     plugin_id: str,
     view_id: str = "",
+    point_limit: Optional[int] = None,
 ) -> Optional[SwarmSource]:
     """从事件载荷解析只读来源；缺少目标体素时返回 None（不抛异常）。"""
     body = payload if isinstance(payload, Mapping) else {}
@@ -147,6 +175,9 @@ def build_source_from_payload(
             return None
         if weights.size != count or not np.all(np.isfinite(weights)):
             return None
+    if point_limit is not None:
+        targets, weights = _downsample_targets(targets, weights, point_limit)
+        count = int(targets.shape[0])
     shape = _shape_tuple(payload_map.get("shape"), (32, 32, 32))
     full_shape = _shape_tuple(payload_map.get("full_shape"), shape)
     spacing = _at_least_tuple3(payload_map.get("spacing"), (1.0, 1.0, 1.0))
@@ -233,12 +264,14 @@ class _SwarmRun:
     layer: Any
     frame_func: Any
     landing: Optional[np.ndarray]
+    page_id: str = ""
+    source_id: str = ""
     progress: float = 0.0
     frame_count: int = 0
 
     @property
     def key(self) -> Tuple[str, str]:
-        return (self.view_id, self.layer_id)
+        return (self.view_id, self.kind)
 
 
 class VoxelSwarmRuntime:
@@ -258,6 +291,7 @@ class VoxelSwarmRuntime:
         self.workspace = workspace
         self.canvas = canvas
         self.params = SwarmParams()
+        self.saved_params = SwarmParams()
         self._settings_pages: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._runs: Dict[Tuple[str, str], _SwarmRun] = {}
         self._timer: Optional[QTimer] = None
@@ -265,6 +299,33 @@ class VoxelSwarmRuntime:
         self._closed = False
         self.last_warning = ""
         self._load_params()
+        self._sync_volume_event_point_limit()
+
+    def _sync_volume_event_point_limit(self) -> None:
+        """可选：请求画布按当前设置粒子数抽样（未实现的宿主自动跳过）。"""
+        canvas = self.canvas
+        if canvas is None:
+            return
+        try:
+            setter = getattr(canvas, "set_volume_event_point_limit", None)
+            if not callable(setter):
+                return
+            count = int(self.params.clamped().points)
+            setter(self.plugin_id, count)
+        except Exception:
+            pass
+
+    def _clear_volume_event_point_limit(self) -> None:
+        canvas = self.canvas
+        if canvas is None:
+            return
+        try:
+            clearer = getattr(canvas, "clear_volume_event_point_limit", None)
+            if not callable(clearer):
+                return
+            clearer(self.plugin_id)
+        except Exception:
+            pass
 
     def _load_params(self) -> None:
         try:
@@ -272,7 +333,9 @@ class VoxelSwarmRuntime:
         except Exception:
             stored = None
         if isinstance(stored, Mapping):
-            self.params = SwarmParams.from_state(stored)
+            loaded = SwarmParams.from_state(stored)
+            self.params = loaded
+            self.saved_params = SwarmParams.from_state(loaded.to_state())
 
     def register_settings_page(self, page: Any) -> None:
         if not self._closed:
@@ -308,7 +371,11 @@ class VoxelSwarmRuntime:
         previous = self.params.to_state()
         changed = candidate.to_state() != previous
         self.params = candidate
+        self._sync_volume_event_point_limit()
         if persist:
+            # 只有显式「保存为新建默认值」/ Agent 命令才落盘为插件级新建默认值。
+            # 保存基线必须是独立副本，面板继续编辑草稿时不能连带改写它。
+            self.saved_params = SwarmParams.from_state(candidate.to_state())
             try:
                 self.ctx.settings_store().set("params", candidate.to_state())
             except Exception:
@@ -321,6 +388,14 @@ class VoxelSwarmRuntime:
             except Exception:
                 pass
         return {"ok": True, "code": "ok", "params": candidate.to_state()}
+
+    def revert_to_saved(self) -> Dict[str, Any]:
+        """丢弃未保存的草稿，回到上次「保存为新建默认值」的参数（G6-085）。"""
+        if self._closed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
+        if self.params.to_state() == self.saved_params.to_state():
+            return {"ok": True, "code": "ok", "params": self.saved_params.to_state()}
+        return self.update_params(self.saved_params, persist=False)
 
     def set_params_from_payload(self, payload: Any) -> Dict[str, Any]:
         if isinstance(payload, Mapping) and isinstance(payload.get("params"), Mapping):
@@ -382,10 +457,26 @@ class VoxelSwarmRuntime:
             view_id = self._active_view_id()
         if not view_id:
             return None
-        source = build_source_from_payload(payload, kind=kind, plugin_id=self.plugin_id, view_id=view_id)
+        source = build_source_from_payload(
+            payload,
+            kind=kind,
+            plugin_id=self.plugin_id,
+            view_id=view_id,
+            point_limit=int(params.clamped().points),
+        )
         if source is None:
             self._warn("蜂群准备失败：事件载荷缺少可用的目标体素。")
             return None
+        inner_source = payload.get("source") if isinstance(payload.get("source"), Mapping) else {}
+        source_id = str(payload.get("source_id") or inner_source.get("source_id") or "")
+        page_id = str(source.page_id or payload.get("page_id") or "")
+        # 同一视图换数据源时立即停止旧源仍在播放的动画（G6-087）。
+        if source_id:
+            for other in list(self._runs.values()):
+                if other.view_id != view_id:
+                    continue
+                if other.source_id and other.source_id != source_id:
+                    self._finish_run(other, completed=False)
         try:
             if kind in ("intro", "enter"):
                 state = build_swarm(source, params)
@@ -409,8 +500,9 @@ class VoxelSwarmRuntime:
             self._warn(f"蜂群准备失败：{exc}")
             return None
         token = str(source.source_token)
-        layer_id = f"voxel_swarm_intro:{kind}:{_token_slug(token)}"
-        key = (view_id, layer_id)
+        # 同类效果以 (view_id, kind) 为单槽：新效果替换旧槽，不再按随机 token 叠加（G6-088）。
+        layer_id = f"voxel_swarm_intro:{kind}"
+        key = (view_id, kind)
         existing = self._runs.get(key)
         if existing is not None:
             self._finish_run(existing, completed=False)
@@ -431,6 +523,8 @@ class VoxelSwarmRuntime:
             layer=layer,
             frame_func=frame_func,
             landing=landing,
+            page_id=page_id,
+            source_id=source_id,
         )
         self._runs[key] = run
         self._submit_frame(run, 0.0)
@@ -440,6 +534,12 @@ class VoxelSwarmRuntime:
         return run
 
     def _frame_cloud(self, run: _SwarmRun, progress: float) -> Optional[ParticleCloud3D]:
+        if self._closed or run.layer is None or self._runs.get(run.key) is not run:
+            return None
+        state_token = str(getattr(run.state, "source_token", "") or "")
+        if state_token and run.token and state_token != run.token:
+            # 帧归属校验：拒绝来自其它 source_token 的帧（G6-088）。
+            return None
         points = run.frame_func(run.state, progress)
         positions = np.ascontiguousarray(np.asarray(points.positions, dtype=np.float32))
         if positions.ndim != 2 or positions.shape[1] != 3:
@@ -480,6 +580,8 @@ class VoxelSwarmRuntime:
     def _submit_frame(self, run: _SwarmRun, progress: float) -> bool:
         if self._closed:
             return False
+        if self._runs.get(run.key) is not run:
+            return False
         cloud = self._frame_cloud(run, progress)
         if cloud is None:
             self._finish_run(run, completed=False)
@@ -517,6 +619,70 @@ class VoxelSwarmRuntime:
         self._runs.clear()
         self._stop_timer()
         return len(runs)
+
+    # ------------------------------------------------------------------ 生命周期事件
+    def handle_source_changed(self, payload: Any = None) -> int:
+        """切换数据源：取消不属于新激活数据源的全部在播动画（G6-087）。
+
+        首次加载时画布先发布 volume_loaded 入场、随后工作区发布 source_changed；
+        绑定到新激活数据源的运行必须保留，只取消仍属于旧数据源的动画。
+        """
+        if self._closed:
+            return 0
+        body = payload if isinstance(payload, Mapping) else {}
+        new_source = str(body.get("source_id") or "")
+        if not new_source:
+            return self.clear_runs()
+        removed = 0
+        for run in list(self._runs.values()):
+            if run.source_id and run.source_id == new_source:
+                continue
+            self._finish_run(run, completed=False)
+            removed += 1
+        return removed
+
+    def handle_view_closed(self, payload: Any = None) -> int:
+        """视图关闭：只清理该视图的动画，不把清理寄托在下一帧异常上（G6-089）。"""
+        if self._closed:
+            return 0
+        body = payload if isinstance(payload, Mapping) else {}
+        view_id = str(body.get("view_id") or body.get("view") or "")
+        if not view_id:
+            return self.clear_runs()
+        removed = 0
+        for run in list(self._runs.values()):
+            if run.view_id == view_id:
+                self._finish_run(run, completed=False)
+                removed += 1
+        return removed
+
+    def handle_page_deleted(self, payload: Any = None) -> int:
+        if self._closed:
+            return 0
+        body = payload if isinstance(payload, Mapping) else {}
+        page_id = str(body.get("page_id") or "")
+        if not page_id:
+            return 0
+        removed = 0
+        for run in list(self._runs.values()):
+            if run.page_id and run.page_id == page_id:
+                self._finish_run(run, completed=False)
+                removed += 1
+        return removed
+
+    def handle_data_source_unloaded(self, payload: Any = None) -> int:
+        if self._closed:
+            return 0
+        body = payload if isinstance(payload, Mapping) else {}
+        source_id = str(body.get("source_id") or "")
+        if not source_id:
+            return 0
+        removed = 0
+        for run in list(self._runs.values()):
+            if run.source_id and run.source_id == source_id:
+                self._finish_run(run, completed=False)
+                removed += 1
+        return removed
 
     # ------------------------------------------------------------------ 时钟
     def _ensure_timer(self) -> None:
@@ -566,6 +732,8 @@ class VoxelSwarmRuntime:
                 self._finish_run(run, completed=True)
             else:
                 self._submit_frame(run, progress)
+        if not self._runs:
+            self._stop_timer()
         return len(self._runs)
 
     def _warn(self, message: str) -> None:
@@ -600,6 +768,7 @@ class VoxelSwarmRuntime:
         if self._closed:
             return
         self._closed = True
+        self._clear_volume_event_point_limit()
         self.clear_runs()
         timer = self._timer
         self._timer = None
@@ -681,6 +850,10 @@ class VoxelSwarmIntroPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_CANVAS_VOLUME_LOADED, runtime.handle_loaded)
         ctx.subscribe(EVENT_CANVAS_VOLUME_TRANSITION, runtime.handle_transition)
         ctx.subscribe(EVENT_CANVAS_VOLUME_MIGRATION, runtime.handle_migration)
+        ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, runtime.handle_source_changed)
+        ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, runtime.handle_view_closed)
+        ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, runtime.handle_page_deleted)
+        ctx.subscribe(EVENT_DATA_SOURCE_UNLOADED, runtime.handle_data_source_unloaded)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
         self._ensure_commands()

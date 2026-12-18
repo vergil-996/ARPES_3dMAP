@@ -15,31 +15,8 @@ from bandscope.core.crop_model import apply_crop_regions
 from bandscope.core.display_style import new_display_style, resolved_display_style
 from bandscope.core.local_enhancement import adapt_regions
 from bandscope.core.rotation_geometry import xy_canvas_mask
+from bandscope.processing.rotation import rotate_volume_xy
 from bandscope.processing.local_enhancement import resolve_display
-
-
-def rotate_volume_xy(volume: Any, angle: float) -> np.ndarray:
-    """按旧版一致的一阶插值旋转 XY 平面，保留 E 轴与形状。"""
-    source = np.asarray(volume, dtype=np.float32)
-    if source.ndim != 3 or abs(float(angle or 0.0)) < 1e-6:
-        return source
-    try:
-        from scipy.ndimage import rotate as ndimage_rotate
-
-        return np.asfortranarray(
-            ndimage_rotate(
-                source,
-                float(angle),
-                axes=(0, 1),
-                reshape=False,
-                order=1,
-                mode="constant",
-                cval=0.0,
-                prefilter=True,
-            )
-        )
-    except Exception:
-        return source
 
 
 def rotation_valid_mask(shape: Sequence[int], angle: float) -> np.ndarray:
@@ -95,6 +72,16 @@ def replay_crop_regions(
     )
 
 
+def _range_pair(value: Any):
+    try:
+        low, high = float(value[0]), float(value[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (np.isfinite(low) and np.isfinite(high)) or high <= low:
+        return None
+    return (low, high)
+
+
 def enhancement_fields(
     context: Optional[Mapping[str, Any]],
     params: Mapping[str, Any],
@@ -126,7 +113,8 @@ def enhancement_fields(
     except Exception:
         pass
     try:
-        return resolve_display(ctx, state)
+        locked_background = _range_pair(state.get("background_locked_range"))
+        return resolve_display(ctx, state, background_locked_range=locked_background)
     except Exception:
         return None
 

@@ -57,7 +57,7 @@ python -m unittest tests.kernel.test_packaging_trust tests.kernel.test_plugin_ma
 - 内核与插件化：`tests/kernel/test_compat_manifest.py`、`test_packaging_trust.py`、`test_plugin_store.py`、`test_plugin_manager.py`、`test_policy.py`、`test_registry_lifecycle.py`、`test_provider_recovery.py`、`test_projects_trial.py`、`test_selftest_runner.py`、`test_trial_host_injection.py`、`test_bootstrap.py`、`test_context_conformance.py`、`test_authority_rules.py`。
 - 随附插件：`tests/builtin/` 按职责分为 `test_shell_*`、`test_workspace_*`、`test_canvas_*`、`test_data_*`、`test_display_controls_*`、`test_denoise_*`、`test_crop_selection_*`、`test_local_enhancement*`、`test_slicing_*`、`test_spectral_analysis_*`、`test_calibration_*`、`test_persistence*`、`test_export*`、`test_updates_*`、`test_agent_*`。
 - 官方外部插件：`tests/plugins/`（含 `test_official_plugin_selftests.py`、`test_official_plugins_integration.py`、`test_command_reregistration.py` 及 `flat_band_opacity/`、`integral_demo/`、`edc_waterfall/`、`voxel_swarm_intro/` 的业务测试）。
-- 发布链路：`tests/release/test_publish_matelab.py`；`scripts/release/*` 与目录/签名逻辑由 `tests/kernel/test_packaging_trust.py`、`tests/builtin/test_updates_catalog.py`、`tests/builtin/test_updates_official_download.py`、`tests/release/test_publish_matelab.py` 覆盖。
+- 发布链路：`python scripts/validation/verify_v2_plugin_release.py` 分进程运行插件发布预检，包含 `tests/release/test_plugin_release.py`（临时密钥、真实官方插件包、跨版本签名目录与防回退）、`tests/release/test_publish_matelab.py`；`scripts/release/*` 与目录/签名逻辑由 `tests/kernel/test_packaging_trust.py`、`tests/builtin/test_updates_catalog.py`、`tests/builtin/test_updates_official_download.py`、`tests/release/test_publish_matelab.py` 覆盖。
 
 ## 离屏规则
 

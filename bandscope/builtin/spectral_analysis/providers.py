@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
-from bandscope.contracts.data import DataSnapshot
+from bandscope.contracts.data import DataKind, DataScope, DataSnapshot
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload
 from bandscope.contracts.services import CORE_DATA
@@ -169,27 +169,62 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return copy.deepcopy(dict(payload or {})) if isinstance(payload, Mapping) else {}
 
+    def export_formats_for(self, page: Any) -> Tuple[str, ...]:
+        try:
+            context = self._build_context(page, None, None)
+            model = exporting.build_1d_model(page, context, None)
+            allow = bool(model.allow_tabular)
+        except Exception:
+            allow = True
+        if allow:
+            return tuple(self.export_formats)
+        return tuple(fmt for fmt in self.export_formats if fmt not in ("csv", "txt"))
+
+    def export_dialog_info(self, page: Any, data: Any = None) -> Dict[str, Any]:
+        try:
+            context = self._build_context(page, data, None)
+            model = exporting.build_1d_model(page, context, data)
+            return {
+                "title": model.export_dialog_title,
+                "default_name": model.default_export_name,
+                "allow_tabular": bool(model.allow_tabular),
+            }
+        except Exception:
+            kind = common.canonical_kind(getattr(page, "page_kind", ""))
+            title, name = exporting.DEFAULT_TITLES.get(
+                kind, ("导出 1D 曲线结果", f"{kind or 'result_1d'}.mat")
+            )
+            if not name:
+                name = exporting.safe_filename(
+                    getattr(page, "title", "") or "result", "result"
+                ) + ".mat"
+            return {"title": title, "default_name": name, "allow_tabular": True}
+
+    def publication_snapshot(self, page: Any, data: Any = None):
+        context = self._build_context(page, data, None)
+        return exporting.build_1d_publication_snapshot(page, context, data)
+
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         fmt = str(format_id or "").strip().lower()
-        if fmt not in self.export_formats:
+        context = self._build_context(page, data, None)
+        model = exporting.build_1d_model(page, context, data)
+        if fmt not in self.export_formats_for(page):
             raise ContractError(
                 ErrorCode.UNSUPPORTED_FORMAT,
                 f"{self.page_kind} 不支持导出格式：{format_id!r}",
             )
-        context = self._build_context(page, data, None)
         if fmt in exporting.FIGURE_FORMATS:
             data_bytes = exporting.render_1d_figure_bytes(page, context, fmt)
             return exporting.figure_export_payload(
                 data_bytes, page, fmt, fallback="curve"
             )
-        export_data, _primary = exporting.build_1d_export_data(page, context)
-        title = exporting.safe_filename(
-            getattr(page, "title", "") or self.display_name, "result"
-        )
+        export_data, _primary = exporting.build_1d_export_data(page, context, data)
         return exporting.encode_export_payload(
             export_data,
             format_id=fmt,
-            suggested_filename=f"{title}.{fmt}",
+            suggested_filename=exporting.export_suggested_filename(
+                model.default_export_name, fmt
+            ),
         )
 
 
@@ -435,27 +470,62 @@ class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return copy.deepcopy(dict(payload or {})) if isinstance(payload, Mapping) else {}
 
+    def export_formats_for(self, page: Any) -> Tuple[str, ...]:
+        try:
+            context = self.compute_context(page, None, None)
+            model = exporting.build_1d_model(page, context, None)
+            allow = bool(model.allow_tabular)
+        except Exception:
+            allow = True
+        if allow:
+            return tuple(self.export_formats)
+        return tuple(fmt for fmt in self.export_formats if fmt not in ("csv", "txt"))
+
+    def export_dialog_info(self, page: Any, data: Any = None) -> Dict[str, Any]:
+        try:
+            context = self.compute_context(page, data, None)
+            model = exporting.build_1d_model(page, context, data)
+            return {
+                "title": model.export_dialog_title,
+                "default_name": model.default_export_name,
+                "allow_tabular": bool(model.allow_tabular),
+            }
+        except Exception:
+            kind = common.canonical_kind(getattr(page, "page_kind", ""))
+            title, name = exporting.DEFAULT_TITLES.get(
+                kind, ("导出曲线结果", f"{kind or 'curves'}.mat")
+            )
+            if not name:
+                name = exporting.safe_filename(
+                    getattr(page, "title", "") or "curves", "curves"
+                ) + ".mat"
+            return {"title": title, "default_name": name, "allow_tabular": True}
+
+    def publication_snapshot(self, page: Any, data: Any = None):
+        context = self.compute_context(page, data, None)
+        return exporting.build_1d_publication_snapshot(page, context, data)
+
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         fmt = str(format_id or "").strip().lower()
-        if fmt not in self.export_formats:
+        context = self.compute_context(page, data, None)
+        model = exporting.build_1d_model(page, context, data)
+        if fmt not in self.export_formats_for(page):
             raise ContractError(
                 ErrorCode.UNSUPPORTED_FORMAT,
                 f"{self.page_kind} 不支持导出格式：{format_id!r}",
             )
-        context = self.compute_context(page, data, None)
         if fmt in exporting.FIGURE_FORMATS:
             data_bytes = exporting.render_1d_figure_bytes(page, context, fmt)
             return exporting.figure_export_payload(
                 data_bytes, page, fmt, fallback="curves"
             )
-        export_data, _primary = exporting.build_1d_export_data(page, context)
-        title = exporting.safe_filename(
-            getattr(page, "title", "") or self.display_name, "curves"
-        )
+        export_data, _primary = exporting.build_1d_export_data(page, context, data)
         return exporting.encode_export_payload(
             export_data,
             format_id=fmt,
-            suggested_filename=f"{title}.{fmt}",
+            suggested_filename=exporting.export_suggested_filename(
+                model.default_export_name, fmt
+            ),
         )
 
 
@@ -477,6 +547,7 @@ class CurveComparisonProvider(_CurveCollectionProviderBase):
 class LogCurveProvider(_CurveCollectionProviderBase):
     page_kind = PAGE_KIND_LOG_CURVE
     display_name = "对数曲线"
+    requires_source = False
     supports_time_binding = True
 
     def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
@@ -525,6 +596,19 @@ class SecondDerivativeProvider:
     requires_source = True
     can_duplicate = True
     surface_kind = "2d"
+
+    def surface_kind_for(self, page):
+        """由 3D 来源创建的二阶导页是 3D 面；2D 切片来源保持 2D 面。"""
+
+        params = getattr(page, "provenance", {}) or {}
+        page_params = params.get("params") if isinstance(params, Mapping) else None
+        page_params = page_params if isinstance(page_params, Mapping) else {}
+        if str(page_params.get("source_view") or "") == "3d":
+            return "3d"
+        snapshot = page_params.get("derivative_snapshot")
+        if isinstance(snapshot, Mapping) and str(snapshot.get("view") or "") == "3d":
+            return "3d"
+        return "2d"
     export_formats = SUPPORTED_FORMATS_2D
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -550,6 +634,34 @@ class SecondDerivativeProvider:
         except (TypeError, ValueError):
             return 0.0
 
+    @staticmethod
+    def _frozen_3d_context(frozen: Mapping[str, Any], params: Mapping[str, Any], threshold: float) -> Dict[str, Any]:
+        data3d = np.asarray(frozen.get("data"), dtype=np.float64)
+        x_values = np.asarray(frozen.get("x"), dtype=np.float64).reshape(-1)
+        y_values = np.asarray(frozen.get("y"), dtype=np.float64).reshape(-1)
+        e_values = np.asarray(frozen.get("e"), dtype=np.float64).reshape(-1)
+        expected_shape = (x_values.size, y_values.size, e_values.size)
+        if data3d.ndim != 3 or data3d.shape != expected_shape:
+            raise ValueError("冻结三维二阶导数据形状与坐标不一致。")
+        return {
+            "view": "3d",
+            "data": data3d,
+            "coords": {"X": x_values, "Y": y_values, "E": e_values},
+            "x_values": x_values,
+            "y_values": y_values,
+            "e_values": e_values,
+            "x_label": str(frozen.get("x_label") or "Kx"),
+            "x_unit": str(frozen.get("x_unit") or ""),
+            "y_label": str(frozen.get("y_label") or "Ky"),
+            "y_unit": str(frozen.get("y_unit") or ""),
+            "e_label": str(frozen.get("e_label") or "E"),
+            "e_unit": str(frozen.get("e_unit") or ""),
+            "derivative_axis": str(
+                frozen.get("derivative_axis") or params.get("derivative_axis") or "E"
+            ),
+            "threshold": threshold,
+        }
+
     def derivative_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
         params = page_params(page)
         if data is not None:
@@ -566,6 +678,8 @@ class SecondDerivativeProvider:
         threshold = self._threshold(params)
         frozen = params.get("derivative_snapshot")
         if isinstance(frozen, Mapping) and frozen.get("data") is not None:
+            if str(frozen.get("view") or "") == "3d":
+                return self._frozen_3d_context(frozen, params, threshold)
             data_xy = np.asarray(frozen.get("data"), dtype=np.float64)
             x_values = np.asarray(frozen.get("x"), dtype=np.float64).reshape(-1)
             y_values = np.asarray(frozen.get("y"), dtype=np.float64).reshape(-1)
@@ -579,6 +693,7 @@ class SecondDerivativeProvider:
                 "x_unit": str(frozen.get("x_unit") or ""),
                 "y_label": str(frozen.get("y_label") or "E"),
                 "y_unit": str(frozen.get("y_unit") or ""),
+                "plot_axes": dict(frozen.get("plot_axes") or {}),
                 "threshold": threshold,
             }
         if data is None:
@@ -598,6 +713,30 @@ class SecondDerivativeProvider:
         source_context = contexts.context_from_snapshot(
             snapshot, source_params, apply_page_crop=True
         )
+        if str(source_context.get("view") or "") == "3d":
+            axis = contexts.normalize_derivative_axis(
+                params.get("derivative_axis"), "E"
+            )
+            info = contexts.compute_second_derivative_map(
+                source_context, threshold=threshold, derivative_axis=axis
+            )
+            axis_meta = source_context.get("axis_meta") or {}
+            return {
+                "view": "3d",
+                "data": info["data"],
+                "coords": info["coords"],
+                "x_values": info["x_values"],
+                "y_values": info["y_values"],
+                "e_values": info["e_values"],
+                "x_label": str((axis_meta.get("X") or {}).get("label") or "Kx"),
+                "x_unit": str((axis_meta.get("X") or {}).get("unit") or ""),
+                "y_label": str((axis_meta.get("Y") or {}).get("label") or "Ky"),
+                "y_unit": str((axis_meta.get("Y") or {}).get("unit") or ""),
+                "e_label": str((axis_meta.get("E") or {}).get("label") or "E"),
+                "e_unit": str((axis_meta.get("E") or {}).get("unit") or ""),
+                "derivative_axis": axis,
+                "threshold": threshold,
+            }
         info = contexts.compute_second_derivative_map(source_context, threshold=threshold)
         axes = snapshot_axes_by_role(snapshot)
         momentum_key = str(info["plot_axes"].get("x_key") or "Y")
@@ -612,6 +751,8 @@ class SecondDerivativeProvider:
             "data_xy": info["data_xy"],
             "x_values": info["x_values"],
             "y_values": info["y_values"],
+            "plot_axes": dict(info.get("plot_axes") or {}),
+            "slice_info": dict(source_context.get("slice_info") or {}),
             "x_label": x_label,
             "x_unit": x_unit,
             "y_label": y_label,
@@ -791,8 +932,46 @@ class SecondDerivativeProvider:
             if callable(checker):
                 checker()
         info = self.derivative_context(page, data, cancel)
+        derivative_axis = str(info.get("derivative_axis") or "E")
+        if str(info.get("view") or "") == "3d":
+            params = page_params(page)
+
+            def _axis_label(label: Any, unit: Any) -> str:
+                return axis_label_text(type("_A", (), {"label": label, "unit": unit})())
+
+            base_meta = {
+                "derivative_axis": derivative_axis,
+                "threshold": float(info["threshold"]),
+                "xlabel": _axis_label(info["x_label"], info["x_unit"]),
+                "ylabel": _axis_label(info["y_label"], info["y_unit"]),
+                "zlabel": _axis_label(info["e_label"], info["e_unit"]),
+                "x_unit": info["x_unit"],
+                "y_unit": info["y_unit"],
+                "e_unit": info["e_unit"],
+            }
+            metadata = build_display_metadata(params, base=base_meta)
+            x_axis = common.make_axis_spec(
+                "X", info["coords"]["X"], label=info["x_label"], unit=info["x_unit"]
+            )
+            y_axis = common.make_axis_spec(
+                "Y", info["coords"]["Y"], label=info["y_label"], unit=info["y_unit"]
+            )
+            e_axis = common.make_axis_spec(
+                "E", info["coords"]["E"], label=info["e_label"], unit=info["e_unit"]
+            )
+            return DataSnapshot(
+                scope=DataScope.DISPLAYED_CURRENT,
+                kind=DataKind.VOLUME_3D,
+                source_id=str(getattr(page, "source_id", "") or ""),
+                array=np.ascontiguousarray(np.asarray(info["data"], dtype=np.float64)),
+                axes=(x_axis, y_axis, e_axis),
+                data_generation=0,
+                page_id=str(getattr(page, "page_id", "") or "") or None,
+                rotation_deg=float(params.get("source_rotation_angle", 0.0) or 0.0),
+                metadata=metadata,
+            )
         base_meta = {
-            "derivative_axis": "E",
+            "derivative_axis": derivative_axis,
             "threshold": float(info["threshold"]),
             "xlabel": axis_label_text(
                 type("_A", (), {"label": info["x_label"], "unit": info["x_unit"]})()
@@ -802,6 +981,8 @@ class SecondDerivativeProvider:
             ),
             "x_unit": info["x_unit"],
             "y_unit": info["y_unit"],
+            "value_label": "Second derivative",
+            "value_unit": "",
         }
         return contexts.render_map_from_context(
             page,
@@ -834,6 +1015,30 @@ class SecondDerivativeProvider:
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return copy.deepcopy(dict(payload or {})) if isinstance(payload, Mapping) else {}
 
+    def export_formats_for(self, page: Any) -> Tuple[str, ...]:
+        return tuple(self.export_formats)
+
+    def export_dialog_info(self, page: Any, data: Any = None) -> Dict[str, Any]:
+        params = page_params(page)
+        source_view = str(params.get("source_view") or "")
+        frozen = params.get("derivative_snapshot")
+        if source_view == "3d" or (isinstance(frozen, Mapping) and str(frozen.get("view") or "") == "3d"):
+            axis = str(params.get("derivative_axis") or "E")
+            return {
+                "title": "Save 3D second-derivative result",
+                "default_name": f"second_derivative_3d_{axis}.mat",
+                "allow_tabular": False,
+            }
+        return {
+            "title": "Save second-derivative result",
+            "default_name": "second_derivative.mat",
+            "allow_tabular": True,
+        }
+
+    def publication_snapshot(self, page: Any, data: Any = None):
+        snapshot = self.compute_render_model(page, data, None)
+        return exporting.build_2d_publication_snapshot(page, snapshot, data)
+
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         fmt = str(format_id or "").strip().lower()
         if fmt not in self.export_formats:
@@ -842,6 +1047,12 @@ class SecondDerivativeProvider:
                 f"{self.page_kind} 不支持导出格式：{format_id!r}",
             )
         info = self.derivative_context(page, data, None)
+        is_3d = str(info.get("view") or "") == "3d"
+        if is_3d and fmt in exporting.FIGURE_FORMATS:
+            raise ContractError(
+                ErrorCode.UNSUPPORTED_FORMAT,
+                "三维二阶导结果暂不支持图片导出。",
+            )
         if fmt in exporting.FIGURE_FORMATS:
             x_label = str(info["x_label"] or "")
             if info["x_unit"]:
@@ -862,24 +1073,44 @@ class SecondDerivativeProvider:
             return exporting.figure_export_payload(
                 data_bytes, page, fmt, fallback="second_derivative"
             )
-        payload = {
-            "sample": np.asarray(info["data_xy"], dtype=np.float64),
-            "x": np.asarray(info["x_values"], dtype=np.float64),
-            "y": np.asarray(info["y_values"], dtype=np.float64),
-            "xlabel": f"{info['x_label']} ({info['x_unit']})" if info["x_unit"] else info["x_label"],
-            "ylabel": f"{info['y_label']} ({info['y_unit']})" if info["y_unit"] else info["y_label"],
-            "x_unit": info["x_unit"],
-            "y_unit": info["y_unit"],
-            "value_label": "Second derivative",
-            "value_unit": "",
-            "derivative_axis": "E",
-            "threshold": float(info["threshold"]),
-        }
-        title = exporting.safe_filename(
-            getattr(page, "title", "") or self.display_name, "second_derivative"
+        if not is_3d:
+            plot_axes = dict(info.get("plot_axes") or {})
+            if not plot_axes:
+                label = str(info.get("x_label") or "").lower()
+                role = "X" if "kx" in label else "Y"
+                plot_axes = {"x_key": role, "y_key": "E"}
+            info = dict(info, plot_axes=plot_axes)
+        _title, default_name, payload = exporting.build_second_derivative_export_data(
+            page, info, data
         )
+        if is_3d:
+            payload.update(
+                {
+                    "xlabel": f"{info['x_label']} ({info['x_unit']})" if info["x_unit"] else info["x_label"],
+                    "ylabel": f"{info['y_label']} ({info['y_unit']})" if info["y_unit"] else info["y_label"],
+                    "zlabel": f"{info['e_label']} ({info['e_unit']})" if info["e_unit"] else info["e_label"],
+                    "x_unit": info["x_unit"],
+                    "y_unit": info["y_unit"],
+                    "e_unit": info["e_unit"],
+                    "value_label": "Second derivative",
+                    "value_unit": "",
+                }
+            )
+        else:
+            payload.update(
+                {
+                    "xlabel": f"{info['x_label']} ({info['x_unit']})" if info["x_unit"] else info["x_label"],
+                    "ylabel": f"{info['y_label']} ({info['y_unit']})" if info["y_unit"] else info["y_label"],
+                    "x_unit": info["x_unit"],
+                    "y_unit": info["y_unit"],
+                    "value_label": "Second derivative",
+                    "value_unit": "",
+                }
+            )
         return exporting.encode_export_payload(
-            payload, format_id=fmt, suggested_filename=f"{title}.{fmt}"
+            payload,
+            format_id=fmt,
+            suggested_filename=exporting.export_suggested_filename(default_name, fmt),
         )
 
 
@@ -962,6 +1193,22 @@ class GenericMap2DProvider:
     def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
         return copy.deepcopy(dict(payload or {})) if isinstance(payload, Mapping) else {}
 
+    def export_formats_for(self, page: Any) -> Tuple[str, ...]:
+        return tuple(self.export_formats)
+
+    def export_dialog_info(self, page: Any, data: Any = None) -> Dict[str, Any]:
+        return {
+            "title": "导出二维结果",
+            "default_name": exporting.safe_filename(
+                getattr(page, "title", "") or "generic_map2d", "generic_map2d"
+            ) + ".mat",
+            "allow_tabular": True,
+        }
+
+    def publication_snapshot(self, page: Any, data: Any = None):
+        snapshot = self.compute_render_model(page, data, None)
+        return exporting.build_2d_publication_snapshot(page, snapshot, data)
+
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         fmt = str(format_id or "").strip().lower()
         if fmt not in self.export_formats:
@@ -976,11 +1223,14 @@ class GenericMap2DProvider:
                 data_bytes, page, fmt, fallback="generic_map2d"
             )
         payload, _ = exporting.map_data_payload_from_snapshot(context)
-        title = exporting.safe_filename(
-            getattr(page, "title", "") or self.display_name, "generic_map2d"
-        )
+        payload.update(exporting.scope_metadata_for_page(page))
+        default_name = exporting.safe_filename(
+            getattr(page, "title", "") or "generic_map2d", "generic_map2d"
+        ) + ".mat"
         return exporting.encode_export_payload(
-            payload, format_id=fmt, suggested_filename=f"{title}.{fmt}"
+            payload,
+            format_id=fmt,
+            suggested_filename=exporting.export_suggested_filename(default_name, fmt),
         )
 
 

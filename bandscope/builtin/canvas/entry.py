@@ -23,20 +23,37 @@ from bandscope.contracts.ui import (
     VisibilityPredicate,
 )
 from bandscope.builtin.canvas.context_menu import (
+    create_axes_toggle_widget,
     create_axes_visibility_action,
     create_axis_title_menu,
+    show_axes_visible,
 )
 from bandscope.builtin.canvas.quality_settings import (
     SETTINGS_PAGE_ID as RENDER_QUALITY_PAGE_ID,
     create_render_quality_settings_page,
 )
 from bandscope.builtin.canvas.service import CanvasService
+from bandscope.builtin.canvas.state_facade import (
+    CANVAS_STATE_SERVICE,
+    CanvasStateFacade,
+)
 from bandscope.builtin.canvas.test_surfaces import (
     Offscreen2DTestSurfaceProvider,
     Offscreen3DTestSurfaceProvider,
 )
 
 __all__ = ["CanvasPlugin"]
+
+
+def _has_page_view(context) -> bool:
+    """1.x 字面条件：只要有页面视图（2D/3D/1D/自定义）就显示该工具按钮。
+
+    v1.28.0 的「显示坐标」开关常驻悬浮工具栏（``canvas_overlay.py:253-256,266-267``），
+    没有按视图类型或主页切片态隐藏；只有 2.0 新增的空视图槽不显示。
+    """
+
+    kind = str(getattr(context, "view_kind", "") or "")
+    return bool(kind) and kind != "empty"
 
 
 class CanvasPlugin(BandScopePlugin):
@@ -51,6 +68,11 @@ class CanvasPlugin(BandScopePlugin):
         service = CanvasService(ctx)
         self._service = service
         ctx.register_service(CORE_CANVAS, service, version="2.0")
+        # 扩展服务 `builtin.canvas.state`：窄门面只暴露已批准的视图/轴/相机状态
+        # 只读与恢复方法（持久化复现与出版快照冻结用），不转发 attach_view /
+        # detach_view / set_view_focused / shutdown 等特权方法，也不扩大 core.canvas
+        # 冻结契约面。服务 ID 与方法签名见 state_facade.py。
+        ctx.register_service(CANVAS_STATE_SERVICE, CanvasStateFacade(service), version="2.0")
         ctx.contribute(EXT_CANVAS_TEST_SURFACES, Offscreen2DTestSurfaceProvider())
         ctx.contribute(EXT_CANVAS_TEST_SURFACES, Offscreen3DTestSurfaceProvider())
         ctx.contribute(
@@ -64,15 +86,15 @@ class CanvasPlugin(BandScopePlugin):
                 action_factory=create_axis_title_menu,
             ),
         )
+        # 1.x：「显示坐标」仅位于悬浮工具栏，不在视图右键菜单中出现。
         ctx.contribute(
             EXT_UI_SLOTS,
             SlotContribution(
-                item_id="builtin.canvas:menu_axes_visibility",
-                slot_id="canvas.context_menu",
-                anchor=AnchorSpec(relative_to="anchor:ctx.axis_title", position="after"),
-                order=20.0,
-                when=VisibilityPredicate(view_kinds=("3d",)),
-                action_factory=create_axes_visibility_action,
+                item_id="anchor:tool.axes",
+                slot_id="canvas.floating_toolbar",
+                order=100.0,
+                when=VisibilityPredicate(predicate=_has_page_view),
+                widget_factory=create_axes_toggle_widget,
             ),
         )
         ctx.contribute(

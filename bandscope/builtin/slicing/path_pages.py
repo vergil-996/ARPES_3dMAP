@@ -244,7 +244,9 @@ def _path_locator_volume(page: Any, data: Any, params: Mapping[str, Any]):
         role: np.array(info["coords"][role], dtype=np.float64, copy=True)
         for role in ("X", "Y", "E")
     }
-    angle_raw = source_map.get("rotation_deg", source_map.get("rotation_angle"))
+    angle_raw = params.get("rotation_deg")
+    if angle_raw is None:
+        angle_raw = source_map.get("rotation_deg", source_map.get("rotation_angle"))
     if angle_raw is None:
         angle_raw = frozen_3d.get("rotation_deg", frozen_3d.get("rotation_angle", 0.0))
     try:
@@ -351,7 +353,9 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
     volume = np.asarray(info["volume"], dtype=np.float64)
     coords = {role: np.asarray(info["coords"][role], dtype=np.float64) for role in ("X", "Y", "E")}
     axis_specs = info["axis_specs"]
-    angle_raw = source_map.get("rotation_deg", source_map.get("rotation_angle"))
+    angle_raw = params.get("rotation_deg")
+    if angle_raw is None:
+        angle_raw = source_map.get("rotation_deg", source_map.get("rotation_angle"))
     if angle_raw is None:
         angle_raw = frozen_3d.get("rotation_deg", frozen_3d.get("rotation_angle", 0.0))
     try:
@@ -616,6 +620,19 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
         "path_viewport": list(viewport) if viewport is not None else None,
         "path_calibrated": bool(calibration.calibrated),
         "path_k_unit": str(calibration.unit),
+        # 1.x 路径切片通用 2D 显示提示（无数值横轴刻度、横轴下方点名、视口窗口）。
+        "hide_x_ticks": True,
+        "x_label_pad": 22 if model.show_labels else 8,
+        "x_axis_labels": (
+            [(float(pos), str(node.label)) for pos, node in zip(sample.node_k, model.nodes)]
+            if model.show_labels
+            else []
+        ),
+        "x_viewport": (
+            [float(viewport[0]), float(viewport[1])]
+            if viewport is not None and len(viewport) == 2
+            else None
+        ),
         "aggregation": info["aggregation"],
         "frame_index": info["frame_index"],
         "time_range": list(info["time_range"]) if info["time_range"] is not None else None,
@@ -624,6 +641,7 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
     metadata = integrate_metadata(params, array.shape, context=context_2d, base=base_metadata)
     _apply_segment_display_fields(metadata, model, sample, tuple(array.shape), k_trim, e_trim)
     metadata.setdefault("rotation_deg", float(rotation_deg))
+    metadata["rotation_applied"] = bool(source_rotation)
     snapshot = DataSnapshot(
         scope=DataScope.DISPLAYED_CURRENT,
         kind=DataKind.MAP_2D,
@@ -693,6 +711,8 @@ class PathPageController(_SurfaceCompanionController):
         layer = self._layer_handle()
         if layer is None:
             return
+        import bandscope.ui.theme as theme
+
         energy = np.asarray(sample.energy, dtype=np.float64)
         if energy.size == 0:
             return
@@ -700,9 +720,8 @@ class PathPageController(_SurfaceCompanionController):
         e_high = float(np.max(energy))
         items = []
         line_style = OverlayStyle(
-            color="#9aa4b2", alpha=0.72, line_width=0.8, line_style="dashed", z_order=72,
+            color=str(theme.TEXT_2), alpha=0.72, line_width=0.8, line_style="dashed", z_order=72,
         )
-        text_style = OverlayStyle(color="#e6e6e6", alpha=0.95, line_width=1.0, z_order=86)
         positions = np.asarray(sample.node_k, dtype=np.float64)
         if model.show_guides:
             for index, position in enumerate(positions):
@@ -712,16 +731,6 @@ class PathPageController(_SurfaceCompanionController):
                         start=(float(position), e_low),
                         end=(float(position), e_high),
                         style=line_style,
-                    )
-                )
-        if model.show_labels:
-            for index, (position, node) in enumerate(zip(positions, model.nodes)):
-                items.append(
-                    Text2D(
-                        id=f"path-label:{index}",
-                        data_xy=(float(position), e_low),
-                        text=str(node.label),
-                        style=text_style,
                     )
                 )
         try:
@@ -761,6 +770,7 @@ class PathSliceProvider:
     surface_kind = "2d"
     export_formats = ("npz",)
     owner_plugin_id = "builtin.slicing"
+    context_menu_anchors = ("anchor:ctx.selection",)
 
     def __init__(self) -> None:
         self.sampler = PathSliceSampler()
@@ -827,68 +837,9 @@ class PathSliceProvider:
         return None
 
     def slice_locator_scene(self, page: Any, data: Any) -> Optional[SliceLocatorScene]:
-        """可选协议：路径页来源三维体的定位器场景（切片面沿完整 E 轴展开）。"""
+        """可选协议：路径切片页与 1.x 一致，不显示三维缩略定位器。"""
 
-        if data is None:
-            return None
-        params = page_params(page)
-        try:
-            prepared = _path_locator_volume(page, data, params)
-        except Exception:
-            prepared = None
-        if prepared is None:
-            return None
-        volume, coords, info, settings, source_rotation = prepared
-        data_axes = None
-        source_id = getattr(page, "source_id", None)
-        if source_id:
-            try:
-                data_axes = data.list_axes(str(source_id))
-            except Exception:
-                data_axes = None
-        base_spec = find_axis_spec(data_axes, "E") if data_axes else None
-        e_values = np.asarray(coords.get("E", ()), dtype=np.float64).reshape(-1)
-        if e_values.size == 0:
-            return None
-        source = params.get(PATH_SOURCE_KEY)
-        source_map = source if isinstance(source, Mapping) else {}
-        flip_desired = bool(params.get("e_flipped", False) or source_map.get("display_e_flip", False))
-        spec = make_axis_spec(
-            "E",
-            e_values,
-            label=getattr(base_spec, "label", None) or "E",
-            unit=getattr(base_spec, "unit", "") or "",
-            flipped=flip_desired,
-        )
-        space = axis_space_from_spec(spec, key="E")
-        interval = space.as_interval()
-        frozen_3d = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
-        data_key = (
-            str(getattr(page, "page_id", "") or ""),
-            str(getattr(page, "source_id", "") or ""),
-            int(info.get("data_generation", 0) or 0),
-            str(info.get("aggregation") or ""),
-            info.get("frame_index"),
-            tuple(info["time_range"]) if info.get("time_range") is not None else None,
-            repr(settings.get("crop_bounds")),
-            repr(settings.get("clip_ranges")),
-            repr(params.get("crop_regions") or ()),
-            repr(frozen_3d.get("crop_regions") or ()),
-            tuple(int(size) for size in np.asarray(volume).shape),
-            round(float(source_rotation), 6),
-        )
-        return SliceLocatorScene(
-            page_id=str(getattr(page, "page_id", "") or ""),
-            axis=2,
-            space=space,
-            interval=interval,
-            volume=volume,
-            display=locator_display(params),
-            include_zero=False,
-            flip_desired=flip_desired,
-            exact=True,
-            data_key=data_key,
-        )
+        return None
 
     def serialize_page(self, page: Any) -> Dict[str, Any]:
         return copy.deepcopy(page_params(page))

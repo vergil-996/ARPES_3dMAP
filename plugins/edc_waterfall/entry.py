@@ -56,8 +56,89 @@ ACTION_ORDER = 20.0
 SLOT_CREATE_ACTION = "edc_waterfall:create_action"
 COMMAND_CREATE = "edc_waterfall:create"
 DEFAULT_SETTINGS = {"k_step_mode": MODE_AUTO, "k_step": 0.01}
+#: 允许生成 EDC 瀑布图的来源页型（X / Y 轴积分结果页，含矩形裁剪积分页）。
+WATERFALL_SOURCE_PAGE_KINDS = (
+    "builtin:axis_integral",
+    "builtin:axis_integral_crop",
+    "axis_integral",
+    "axis_integral_crop",
+)
 
 _RUNTIMES: Dict[str, "EdcWaterfallRuntime"] = {}
+
+
+def _params_axis_index(params: Any) -> Optional[int]:
+    """解析轴积分页的 axis_index；缺失、非法或超出 (0,1) 返回 None。"""
+    if not isinstance(params, Mapping):
+        return None
+    raw = params.get("axis_index")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip().upper()
+        if text in ("X", "Y"):
+            return ("X", "Y").index(text)
+        try:
+            raw = int(text)
+        except ValueError:
+            return None
+    try:
+        index = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return index if index in (0, 1) else None
+
+
+def _regions_have_erase(regions: Any) -> bool:
+    for region in regions or ():
+        if isinstance(region, Mapping):
+            if str(region.get("operation") or "crop").strip().lower() == "erase":
+                return True
+        elif str(getattr(region, "operation", "crop") or "crop").strip().lower() == "erase":
+            return True
+    return False
+
+
+def _source_params_have_erase(params: Any) -> bool:
+    if not isinstance(params, Mapping):
+        return False
+    if _regions_have_erase(params.get("crop_regions")):
+        return True
+    source_3d = params.get("source_3d")
+    if isinstance(source_3d, Mapping) and _regions_have_erase(source_3d.get("crop_regions")):
+        return True
+    return False
+
+
+def waterfall_source_page_allowed(page_kind: Any, params: Any) -> bool:
+    """仅合法的 X / Y 积分页（含裁剪积分页）、显式 axis_index 且无擦除区域可生成瀑布图。"""
+    kind = str(page_kind or "")
+    if kind not in WATERFALL_SOURCE_PAGE_KINDS:
+        return False
+    if _params_axis_index(params) not in (0, 1):
+        return False
+    if _source_params_have_erase(params):
+        return False
+    return True
+
+
+def _validate_source_page(page: Any) -> None:
+    kind = str(getattr(page, "page_kind", "") or "")
+    if kind not in WATERFALL_SOURCE_PAGE_KINDS:
+        raise ValueError("EDC 瀑布图需要 X / Y 积分结果页（builtin:axis_integral / builtin:axis_integral_crop）。")
+    params = _page_params(page)
+    if _source_params_have_erase(params):
+        raise ValueError("当前积分结果页包含擦除区域，不能生成 EDC 瀑布图。")
+    if _params_axis_index(params) is None:
+        raise ValueError("EDC 瀑布图需要 X / Y 积分结果页（缺少有效的 axis_index）。")
+
+
+def edc_waterfall_menu_visible(context: Any) -> bool:
+    """右键菜单可见性：与输入校验共用同一判定（G6-073/076）。"""
+    return waterfall_source_page_allowed(
+        getattr(context, "page_kind", ""),
+        getattr(context, "page_params", {}) or {},
+    )
 
 
 def _runtime_for(ctx: Any) -> Optional["EdcWaterfallRuntime"]:
@@ -153,6 +234,7 @@ def build_waterfall_input(
         raise ValueError("当前没有可读取的二维结果快照。")
     if getattr(snapshot, "kind", None) is not DataKind.MAP_2D:
         raise ValueError("EDC 瀑布图需要二维结果页（MAP_2D 快照）。")
+    _validate_source_page(page)
     array = np.asarray(getattr(snapshot, "array", ()), dtype=np.float64)
     axes = tuple(getattr(snapshot, "axes", ()) or ())
     if array.ndim != 2 or len(axes) < 2:
@@ -186,13 +268,12 @@ def build_waterfall_input(
         )
     metadata = dict(getattr(snapshot, "metadata", {}) or {})
     params = _page_params(page)
-    axis_index_raw = metadata.get("axis_index", params.get("axis_index"))
-    try:
-        axis_index = int(axis_index_raw)
-    except (TypeError, ValueError):
-        axis_index = 0
-    if axis_index not in (0, 1):
-        raise ValueError("EDC 瀑布图需要 X / Y 积分结果页（二维结果必须包含能量轴）。")
+    axis_index_raw = metadata.get("axis_index")
+    if axis_index_raw is None:
+        axis_index_raw = params.get("axis_index")
+    axis_index = _params_axis_index({"axis_index": axis_index_raw})
+    if axis_index is None:
+        raise ValueError("EDC 瀑布图需要 X / Y 积分结果页（缺少有效的 axis_index）。")
     integrated_role = "X" if axis_index == 0 else "Y"
     low_raw = metadata.get("low", params.get("low"))
     up_raw = metadata.get("up", params.get("up"))
@@ -333,6 +414,7 @@ class EdcWaterfallRuntime:
         self.data = data
         self.canvas = canvas
         self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self.saved_settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
         self._settings_pages: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._closed = False
         self._load_settings()
@@ -343,7 +425,9 @@ class EdcWaterfallRuntime:
         except Exception:
             stored = None
         if isinstance(stored, Mapping):
-            self.settings = self._normalize_settings(stored)
+            normalized = self._normalize_settings(stored)
+            self.settings = normalized
+            self.saved_settings = dict(normalized)
 
     @staticmethod
     def _normalize_settings(state: Any) -> Dict[str, Any]:
@@ -358,14 +442,23 @@ class EdcWaterfallRuntime:
         step = min(max(step, float(edc.MIN_STEP)), float(edc.MAX_STEP))
         return {"k_step_mode": mode, "k_step": step}
 
-    def update_settings(self, state: Mapping[str, Any]) -> Dict[str, Any]:
+    def update_settings(self, state: Mapping[str, Any], *, persist: bool = True) -> Dict[str, Any]:
+        """更新 k 步长设置；`persist=False` 仅更新当前草稿，不写入「新建默认值」（G6-077）。"""
+        if self._closed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
         normalized = self._normalize_settings(state)
         self.settings = normalized
-        try:
-            self.ctx.settings_store().set("settings", dict(normalized))
-        except Exception:
-            pass
+        if persist:
+            self.saved_settings = dict(normalized)
+            try:
+                self.ctx.settings_store().set("settings", dict(normalized))
+            except Exception:
+                pass
         return dict(normalized)
+
+    def revert_settings(self) -> Dict[str, Any]:
+        """丢弃未保存的设置草稿，回到上次保存为新建默认值的设置。"""
+        return self.update_settings(dict(self.saved_settings), persist=False)
 
     def register_settings_page(self, page: Any) -> None:
         if not self._closed:
@@ -437,6 +530,101 @@ class EdcWaterfallRuntime:
                 return text
         return None
 
+    def _capture_source_snapshot(self, source_page_id: str) -> Any:
+        if self.data is None or not source_page_id:
+            return None
+        for scope in ("displayed_current", "page_raw"):
+            try:
+                snapshot = self.data.capture_view_data(page_id=str(source_page_id), scope=scope)
+            except Exception:
+                snapshot = None
+            if (
+                snapshot is not None
+                and getattr(snapshot, "kind", None) is DataKind.MAP_2D
+                and np.asarray(getattr(snapshot, "array", ())).ndim == 2
+            ):
+                return snapshot
+        return None
+
+    def apply_settings_to_current_page(self, state: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """按给定设置重算当前打开的 EDC 瀑布图页面并写回页面参数（G6-077）。"""
+        if self._closed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
+        settings = self._normalize_settings(state if isinstance(state, Mapping) else self.settings)
+        page = self._active_page()
+        if page is None or str(getattr(page, "page_kind", "") or "") != PAGE_KIND:
+            message = "当前没有打开的 EDC 瀑布图页面。"
+            self._notify(message, "warning")
+            return {"ok": False, "code": "no_waterfall_page", "message": message}
+        page_id = str(getattr(page, "page_id", "") or "")
+        old_params = _page_params(page)
+        source_info = old_params.get("source")
+        source_page_id = (
+            str(source_info.get("source_page_id") or "")
+            if isinstance(source_info, Mapping)
+            else ""
+        )
+        if not source_page_id or self.workspace is None:
+            message = "瀑布图缺少二维积分来源页，无法按新步长重算。"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": message}
+        source_page = None
+        getter = getattr(self.workspace, "get_page", None)
+        if callable(getter):
+            try:
+                source_page = getter(source_page_id)
+            except Exception:
+                source_page = None
+        if source_page is None:
+            message = "二维积分来源页已不存在，无法按新步长重算；已保留原瀑布图。"
+            self._notify(message, "warning")
+            return {"ok": False, "code": "source_page_missing", "message": message}
+        snapshot = self._capture_source_snapshot(source_page_id)
+        if snapshot is None:
+            message = "无法读取二维积分来源页快照；已保留原瀑布图。"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": message}
+        try:
+            input2d = build_waterfall_input(snapshot, source_page, self.data, settings)
+            result = compute_waterfall(input2d)
+            new_params = result_to_page_params(result, input2d)
+        except ValueError as exc:
+            message = f"无法按新设置重算 EDC 瀑布图：{exc}"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": message}
+        except Exception as exc:
+            message = f"无法按新设置重算 EDC 瀑布图：{exc}"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": message}
+        try:
+            previous_offset = float(old_params.get("offset_step") or 0.0)
+            if previous_offset > 0.0:
+                new_params["offset_step"] = previous_offset
+        except (TypeError, ValueError):
+            pass
+        try:
+            receipt = self.workspace.update_page_params(page_id, new_params, recompute=True)
+        except BandScopeError as exc:
+            message = f"更新 EDC 瀑布图页面失败：{exc.message}"
+            self._notify(message, "warning")
+            return {"ok": False, "code": exc.code.value, "message": message}
+        except Exception as exc:
+            message = f"更新 EDC 瀑布图页面失败：{exc}"
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.ACTIVATION_FAILED.value, "message": message}
+        if not bool(getattr(receipt, "ok", False)):
+            message = str(getattr(receipt, "message", "") or "更新 EDC 瀑布图页面参数失败。")
+            self._notify(message, "warning")
+            return {"ok": False, "code": str(getattr(receipt, "code", "update_failed") or "update_failed"), "message": message}
+        return {
+            "ok": True,
+            "code": "ok",
+            "page_id": page_id,
+            "settings": dict(settings),
+            "sample_count": int(len(new_params.get("k") or [])),
+            "message": "已按新设置重算当前 EDC 瀑布图。",
+        }
+
     def create_waterfall(self) -> Dict[str, Any]:
         if self._closed:
             return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
@@ -445,6 +633,12 @@ class EdcWaterfallRuntime:
             message = "请先打开一张二维积分结果页，再生成 EDC 瀑布图。"
             self._notify(message, "warning")
             return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": message}
+        try:
+            _validate_source_page(page)
+        except ValueError as exc:
+            message = str(exc)
+            self._notify(message, "warning")
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": message}
         snapshot = self.capture_snapshot(page)
         if snapshot is None:
             message = "当前页面没有可读取的二维结果快照。"
@@ -508,7 +702,11 @@ class EdcWaterfallRuntime:
         self.settings = self._normalize_settings(raw)
         for page in list(self._settings_pages):
             try:
-                page.panel.restore(self.settings)
+                sync = getattr(page, "sync_from_runtime", None)
+                if callable(sync):
+                    sync(self.settings)
+                else:
+                    page.panel.restore(self.settings)
             except Exception:
                 pass
 
@@ -571,7 +769,11 @@ class EdcWaterfallPlugin(BandScopePlugin):
                 slot_id="canvas.context_menu",
                 anchor=AnchorSpec(relative_to="anchor:ctx.analysis_submenu", position="after"),
                 order=ACTION_ORDER,
-                when=VisibilityPredicate(has_source=True),
+                when=VisibilityPredicate(
+                    has_source=True,
+                    page_kinds=WATERFALL_SOURCE_PAGE_KINDS,
+                    predicate=edc_waterfall_menu_visible,
+                ),
                 action_factory=edc_waterfall_action_factory,
             ),
         )
@@ -663,9 +865,12 @@ __all__ = [
     "EdcWaterfallRuntime",
     "PAGE_KIND",
     "SLOT_CREATE_ACTION",
+    "WATERFALL_SOURCE_PAGE_KINDS",
     "WaterfallPageProvider",
     "build_waterfall_input",
     "create_edc_waterfall_settings_page",
     "edc_waterfall_action_factory",
+    "edc_waterfall_menu_visible",
     "make_agent_tools",
+    "waterfall_source_page_allowed",
 ];

@@ -16,39 +16,11 @@ env:
 
 jobs:
   test:
-    name: Test and validate version
-    runs-on: windows-latest
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Validate tag against app version
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $version = (python -c "from bandscope.app_metadata import APP_VERSION; print(APP_VERSION)").Trim()
-          if ($tag -ne "v$version") {
-            throw "Release tag '$tag' does not match APP_VERSION '$version'."
-          }
-
-      - name: Compile application sources
-        shell: pwsh
-        run: python -m compileall -q bandscope plugins scripts tests start.py
-
-      - name: Install test dependencies
-        shell: pwsh
-        run: python -m pip install --disable-pip-version-check -r requirements.txt
-
-      - name: Run complete regression suite
-        shell: pwsh
-        run: python -m unittest discover -s tests -t . -p "test_*.py" -v
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+    with:
+      release_tag: ${{ github.ref_name }}
 
   plugin:
     name: Build extension package
@@ -67,15 +39,6 @@ jobs:
       - name: Install packaging dependency
         shell: pwsh
         run: python -m pip install --disable-pip-version-check numpy packaging cryptography
-
-      - name: Validate tag against app version
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $version = (python -c "from bandscope.app_metadata import APP_VERSION; print(APP_VERSION)").Trim()
-          if ($tag -ne "v$version") {
-            throw "Release tag '$tag' does not match APP_VERSION '$version'."
-          }
 
       # 同一仓库、同一个应用 Release，插件只打一次包，CPU 与 NVIDIA 安装版共用。
       # 脚本会重新打开产物核对清单与依赖，打包错误在这里就会失败。
@@ -118,27 +81,22 @@ jobs:
           if ($packages.Count -eq 0) { throw "release/ 里没有可签名的扩展包。" }
           python scripts/release/sign_plugin.py @packages
 
-      # 目录保留仍受支持宿主的历史包：把上一版目录一并聚合进来。
+      # 必须取得上一版目录和签名。历史包留在原 Release。
       - name: Fetch the previous extension catalog
         shell: pwsh
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path previous | Out-Null
-          gh release download --repo "${{ github.repository }}" --pattern plugins-index.json --dir previous --clobber
+          gh release download --repo "${{ github.repository }}" --pattern plugins-index.json --pattern plugins-index.json.sig --dir previous --clobber
 
       - name: Build the extension catalog
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $args = @("scripts/release/build_plugin_catalog.py", "--tag", $tag,
-                    "--output", "release/plugins-index.json")
-          if (Test-Path -LiteralPath "previous/plugins-index.json") {
-            $args += @("--merge", "previous/plugins-index.json")
-          }
-          $args += (Get-ChildItem -Path release -Filter *.bsplugin | ForEach-Object { $_.FullName })
-          python @args
+          $packages = @(Get-ChildItem -Path release -Filter *.bsplugin | ForEach-Object { $_.FullName })
+          if ($packages.Count -ne 4) { throw "Expected four official plugins" }
+          python scripts/release/build_plugin_catalog.py --tag $tag --output release/plugins-index.json --merge previous/plugins-index.json @packages
 
       - name: Sign the extension catalog
         shell: pwsh
@@ -146,6 +104,12 @@ jobs:
           BANDSCOPE_PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
           BANDSCOPE_PLUGIN_SIGNING_KEY_ID: ${{ secrets.PLUGIN_SIGNING_KEY_ID }}
         run: python scripts/release/sign_plugin.py release/plugins-index.json --purpose catalog
+
+      - name: Verify signed catalog and MatElab files offline
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".Substring(1)
+          python scripts/release/publish_matelab.py --version $version --catalog release/plugins-index.json --plugins-only --dry-run
 
       - name: Upload extension artifact
         uses: actions/upload-artifact@v4
@@ -188,15 +152,6 @@ jobs:
             requirements.txt
             requirements-gpu-cu13.txt
 
-      - name: Validate tag against app version
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $version = (python -c "from bandscope.app_metadata import APP_VERSION; print(APP_VERSION)").Trim()
-          if ($tag -ne "v$version") {
-            throw "Release tag '$tag' does not match APP_VERSION '$version'."
-          }
-
       - name: Install build dependencies
         shell: pwsh
         run: |
@@ -206,6 +161,24 @@ jobs:
       - name: Build PyInstaller bundle
         shell: pwsh
         run: pyinstaller --noconfirm --clean "${{ matrix.spec }}"
+
+      - name: Audit frozen bundle and test offline first boot
+        shell: pwsh
+        run: |
+          $flavor = "${{ matrix.flavor }}".ToLowerInvariant()
+          $name = if ($flavor -eq "cpu") { "BandScope" } else { "BandScope_NVIDIA" }
+          python scripts/validation/qa_wave6/qa6/frozen_static_check.py --dist-dir "dist/$name" --flavor $flavor
+          if ($LASTEXITCODE -ne 0) { throw "Frozen bundle audit failed" }
+          $exe = (Resolve-Path "dist/$name/$name.exe").Path
+          $root = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))
+          $env:BANDSCOPE_EXTENSION_ROOT = $root.FullName
+          $rule = New-NetFirewallRule -DisplayName "BandScope offline smoke" -Program $exe -Direction Outbound -Action Block
+          try {
+            python -c "import subprocess, sys; subprocess.run([sys.argv[1], '--smoke', '--data-root', sys.argv[2]], cwd=sys.argv[2], timeout=120, check=True)" $exe $root.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Frozen first boot failed" }
+          } finally {
+            $rule | Remove-NetFirewallRule
+          }
 
       - name: Install Inno Setup
         shell: pwsh

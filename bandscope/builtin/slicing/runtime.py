@@ -11,7 +11,7 @@ import numpy as np
 
 from bandscope.contracts.canvas import Handle2D, OverlayStyle, Polyline2D, Text2D
 from bandscope.contracts.data import DataKind, DataSnapshot
-from bandscope.contracts.services import CORE_CANVAS, CORE_SHELL, CORE_WORKSPACE
+from bandscope.contracts.services import CORE_CANVAS, CORE_SHELL, CORE_WORKSPACE, EXT_PAGE_TYPES
 from bandscope.core.path_slice import (
     PATH_DRAFT_KEY,
     PATH_SOURCE_KEY,
@@ -38,6 +38,7 @@ from .common import (
     SOURCE_SETTING_KEYS,
     TOOL_PATH_SLICE,
     axis_interval_params,
+    home_slice_axis,
     index_to_physical,
     source_settings,
 )
@@ -70,18 +71,28 @@ class SlicingRuntime:
         self._canvas = canvas
         self._shell = shell
         self._compute = compute
-        self.axis_provider = AxisIntegralProvider(workspace=lambda: self._workspace)
-        self.axis_crop_provider = AxisIntegralCropProvider(workspace=lambda: self._workspace)
+        self.axis_provider = AxisIntegralProvider(
+            workspace=lambda: self._workspace,
+            snapshot_resolver=self._source_result_snapshot,
+        )
+        self.axis_crop_provider = AxisIntegralCropProvider(
+            workspace=lambda: self._workspace,
+            snapshot_resolver=self._source_result_snapshot,
+        )
         self.path_provider = PathSliceProvider()
         self.providers = [self.axis_provider, self.axis_crop_provider, self.path_provider]
         self.tool = PathSliceTool(self)
         self._preview_layers: Dict[str, Any] = {}
+        self._remembered_path_views: Dict[str, str] = {}
+        self._restoring_path_tool = False
         self._strip = None
         self._actions: List[Any] = []
         self._rename_requests: List[Dict[str, Any]] = []
         self._rename_dialog: Any = None
         self._published: List[tuple] = []
         self._context_cache: Dict[str, tuple] = {}
+        self._context_menu: Optional[Dict[str, Any]] = None
+        self._resolving_source_pages: set = set()
         self._closed = False
 
     # ------------------------------------------------------------------ 基础
@@ -240,6 +251,95 @@ class SlicingRuntime:
                     return snapshot
         return None
 
+    def _page_provider(self, page_kind: Any) -> Any:
+        """按页型解析 ext.page_types 提供者（用于求派生结果页的显示快照）。"""
+        kind = str(page_kind or "")
+        if not kind:
+            return None
+        getter = getattr(self._ctx, "contributions", None)
+        providers = ()
+        if callable(getter):
+            try:
+                providers = getter(EXT_PAGE_TYPES) or ()
+            except Exception:
+                providers = ()
+        for provider in providers:
+            if str(getattr(provider, "page_kind", "") or "") == kind:
+                return provider
+        return None
+
+    def _page_by_id_exact(self, page_id: Any):
+        if self._workspace is None or not page_id:
+            return None
+        try:
+            return self._workspace.get_page(str(page_id))
+        except Exception:
+            return None
+
+    def _source_result_snapshot(self, page_id: Any):
+        """派生结果页的当前显示结果；源页（主页）返回 None 走原始体抓取。
+
+        优先使用画布当前呈现的只读快照（与用户看到的结果一致），无视图时由该页
+        页型提供者按页面参数计算；2D/1D 结果页或无法解析时返回 None。
+        """
+        page = self._page_by_id_exact(page_id)
+        if page is None:
+            return None
+        kind = str(getattr(page, "page_kind", "") or "")
+        if kind in (
+            "builtin:home",
+            "home",
+            PAGE_KIND_AXIS_INTEGRAL,
+            PAGE_KIND_AXIS_INTEGRAL_CROP,
+            PAGE_KIND_PATH_SLICE,
+            "axis_integral",
+            "axis_integral_crop",
+        ):
+            return None
+        key = str(page_id)
+        if key in self._resolving_source_pages:
+            return None
+        self._resolving_source_pages.add(key)
+        try:
+            snapshot = self._rendered_snapshot(page)
+            if not (isinstance(snapshot, DataSnapshot) and snapshot.kind is DataKind.VOLUME_3D):
+                snapshot = None
+                provider = self._page_provider(kind)
+                compute = getattr(provider, "compute_render_model", None)
+                if callable(compute):
+                    try:
+                        snapshot = compute(page, self._data, None)
+                    except Exception:
+                        snapshot = None
+            if not (isinstance(snapshot, DataSnapshot) and snapshot.kind is DataKind.VOLUME_3D):
+                return None
+            if self._same_as_displayed_source(page_id, snapshot):
+                # 显示数据与来源原始体一致（如自定义来源页）：保留原始抓取 + 时间/帧聚合路径。
+                return None
+            return snapshot
+        finally:
+            self._resolving_source_pages.discard(key)
+
+    def _same_as_displayed_source(self, page_id: Any, snapshot: DataSnapshot) -> bool:
+        if self._data is None:
+            return False
+        try:
+            displayed = self._data.capture_view_data(
+                page_id=str(page_id), scope="displayed_current"
+            )
+        except Exception:
+            return False
+        if not isinstance(displayed, DataSnapshot) or displayed.kind is not DataKind.VOLUME_3D:
+            return False
+        left = np.asarray(displayed.array)
+        right = np.asarray(snapshot.array)
+        if left.shape != right.shape:
+            return False
+        try:
+            return bool(np.array_equal(left, right, equal_nan=True))
+        except TypeError:
+            return bool(np.array_equal(left, right))
+
     def source_map_context(self, page, view_id: Optional[str] = None):
         """返回可作为折线路径来源的 2D XY 页面上下文；不兼容返回 None。"""
         if page is None:
@@ -326,6 +426,8 @@ class SlicingRuntime:
         return layer
 
     def preview_items_for(self, context):
+        import bandscope.ui.theme as theme
+
         params = context["params"]
         nodes = draft_nodes(params)
         if not nodes:
@@ -336,6 +438,8 @@ class SlicingRuntime:
             (index_to_physical(x_values, node.x), index_to_physical(y_values, node.y))
             for node in nodes
         ]
+        accent = str(theme.ACCENT)
+        bg_fill = str(theme.BG_2)
         items = []
         if len(points) >= 2:
             items.append(
@@ -343,7 +447,7 @@ class SlicingRuntime:
                     id="path-draft-line",
                     points=tuple(points),
                     closed=False,
-                    style=OverlayStyle(color="#ff8a00", alpha=0.92, line_width=1.7, z_order=76),
+                    style=OverlayStyle(color=accent, alpha=0.92, line_width=1.7, z_order=76),
                 )
             )
         for index, (point, node) in enumerate(zip(points, nodes)):
@@ -351,9 +455,16 @@ class SlicingRuntime:
                 Handle2D(
                     hit_id=f"path-node-{index}",
                     data_xy=point,
-                    hit_radius_px=10.0,
+                    hit_radius_px=12.0,
                     cursor="cross",
-                    style=OverlayStyle(color="#ff8a00", alpha=1.0, line_width=1.5, z_order=78),
+                    style=OverlayStyle(
+                        color=bg_fill,
+                        outline_color=accent,
+                        fill=True,
+                        alpha=1.0,
+                        line_width=1.6,
+                        z_order=78,
+                    ),
                 )
             )
             items.append(
@@ -361,7 +472,7 @@ class SlicingRuntime:
                     id=f"path-draft-label:{index}",
                     data_xy=point,
                     text=f"  {node.label}",
-                    style=OverlayStyle(color="#ff8a00", alpha=1.0, line_width=1.0, z_order=79),
+                    style=OverlayStyle(color=accent, alpha=1.0, line_width=1.0, z_order=79),
                 )
             )
         return items
@@ -636,20 +747,33 @@ class SlicingRuntime:
     # ------------------------------------------------------------------ 路径工具
     def on_path_tool_activated(self, view_id: str) -> None:
         vid = str(view_id or "")
+        if vid:
+            self._remembered_path_views.pop(vid, None)
         self._publish("builtin.slicing.path_selection_started", {"view_id": vid})
         page = self.page_for_reference(view_id=vid)
         if page is not None and str(getattr(page, "page_kind", "")) != PAGE_KIND_PATH_SLICE:
-            context = self.source_map_context(page)
+            context = self.source_map_context(page, view_id=vid)
             if context is not None:
                 self.show_preview(vid, page, context)
+        if not self._restoring_path_tool:
+            self._toast("info", "左键落点，双击节点改名；右键生成、撤销或清除。")
         self.sync_actions()
 
     def on_path_tool_deactivated(self, view_id: str, reason: str = "preempted") -> None:
         vid = str(view_id or "")
+        reason_text = str(reason or "")
+        if vid:
+            if reason_text == "view_unfocused":
+                page = self.page_for_reference(view_id=vid)
+                pid = str(getattr(page, "page_id", "") or "") if page is not None else ""
+                if pid:
+                    self._remembered_path_views[vid] = pid
+            else:
+                self._remembered_path_views.pop(vid, None)
         self.clear_preview(vid)
         self._publish(
             "builtin.slicing.path_selection_stopped",
-            {"view_id": vid, "reason": str(reason or "")},
+            {"view_id": vid, "reason": reason_text},
         )
         self.sync_actions()
 
@@ -697,14 +821,32 @@ class SlicingRuntime:
 
     # ------------------------------------------------------------------ 轴切片
     def _freeze_3d_source(self, source):
+        page_id = str(getattr(source, "page_id", "") or "")
+        kind = str(getattr(source, "page_kind", "") or "")
         snapshot = None
-        if self._data is not None:
-            try:
-                snapshot = self._data.capture_view_data(
-                    page_id=str(getattr(source, "page_id", "")), scope="displayed_current"
-                )
-            except Exception:
-                snapshot = None
+        if kind in ("builtin:home", "home"):
+            # 源页的显示数据就是来源数据（4D 帧/时间聚合由数据服务按页面参数给出）。
+            if self._data is not None:
+                try:
+                    snapshot = self._data.capture_view_data(
+                        page_id=page_id, scope="displayed_current"
+                    )
+                except Exception:
+                    snapshot = None
+        else:
+            # 派生结果页（如 3D 二阶导）：切片必须消费该页当前呈现的结果，而不是底层原始体。
+            snapshot = self._source_result_snapshot(page_id)
+            if snapshot is None:
+                if self._surface_kind_for_page(source) != "3d":
+                    return None, None
+                # 自定义 / 外部 3D 来源页：显示数据即来源数据，沿用 displayed_current 抓取。
+                if self._data is not None:
+                    try:
+                        snapshot = self._data.capture_view_data(
+                            page_id=page_id, scope="displayed_current"
+                        )
+                    except Exception:
+                        snapshot = None
         if snapshot is None or snapshot.kind is not DataKind.VOLUME_3D:
             return None, None
         axes = tuple(getattr(snapshot, "axes", ()) or ())
@@ -822,6 +964,46 @@ class SlicingRuntime:
     def slice_three_directions(self):
         return self.create_axis_slice((2, 1, 0))
 
+    def _surface_kind_for_page(self, page: Any) -> str:
+        """解析页面有效渲染面类型：surface_kind_for(page) 优先，回退静态 surface_kind。"""
+        if page is None:
+            return ""
+        kind = str(getattr(page, "page_kind", "") or "")
+        if not kind:
+            return ""
+        getter = getattr(self._ctx, "contributions", None)
+        providers = ()
+        if callable(getter):
+            try:
+                providers = getter(EXT_PAGE_TYPES) or ()
+            except Exception:
+                providers = ()
+        for provider in providers:
+            if str(getattr(provider, "page_kind", "") or "") != kind:
+                continue
+            resolver = getattr(provider, "surface_kind_for", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(page)
+                except Exception:
+                    resolved = None
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            surface = str(getattr(provider, "surface_kind", "") or "").strip()
+            if surface == "2d":
+                params = self.params_for(page)
+                source_view = params.get("source_view")
+                if isinstance(source_view, str) and source_view.strip().lower() == "3d":
+                    return "3d"
+                frozen = params.get("derivative_snapshot")
+                if (
+                    isinstance(frozen, Mapping)
+                    and str(frozen.get("view") or "").strip().lower() == "3d"
+                ):
+                    return "3d"
+            return surface
+        return ""
+
     # ------------------------------------------------------------------ 路径页生成与底条
     def generate_path_slice(self):
         if self._workspace is None:
@@ -846,9 +1028,36 @@ class SlicingRuntime:
             if math.hypot(end.x - start.x, end.y - start.y) <= 1e-12:
                 self._toast("warning", "无法生成路径切片：至少需要两个位置不同的相邻节点。")
                 return None
+        style_map = params.get("display_style") if isinstance(params.get("display_style"), Mapping) else {}
+        raw_levels = style_map.get("levels")
+        if isinstance(raw_levels, (list, tuple)) and len(raw_levels) == 3:
+            try:
+                levels = tuple(float(v) for v in raw_levels)
+            except (TypeError, ValueError):
+                levels = (0.0, 50.0, 100.0)
+        else:
+            levels = (0.0, 50.0, 100.0)
+        raw_cmap_range = style_map.get("colormap_range")
+        if isinstance(raw_cmap_range, (list, tuple)) and len(raw_cmap_range) == 2:
+            try:
+                cmap_range = (float(raw_cmap_range[0]), float(raw_cmap_range[1]))
+            except (TypeError, ValueError):
+                cmap_range = (0.0, 1.0)
+        else:
+            cmap_range = (0.0, 1.0)
         model = PathSliceModel(
             nodes=[PathNode(node.x, node.y, node.label) for node in nodes],
-            segments=[PathSegmentStyle() for _ in range(len(nodes) - 1)],
+            segments=[
+                PathSegmentStyle(
+                    thickness=0.0,
+                    black=levels[0],
+                    gray=levels[1],
+                    white=levels[2],
+                    colormap_start=cmap_range[0],
+                    colormap_end=cmap_range[1],
+                )
+                for _ in range(len(nodes) - 1)
+            ],
             show_guides=True,
             show_labels=True,
             selected=[0],
@@ -885,11 +1094,18 @@ class SlicingRuntime:
         if frozen_regions:
             path_source["crop_regions"] = frozen_regions
         new_params[PATH_SOURCE_KEY] = path_source
-        # 生成后清除选点草稿与临时预览（底条/页面内容已固定）。
-        self.write_path_draft(page, [])
-        for view_id in self.view_ids_for_page(str(getattr(page, "page_id", "") or "")):
+        # 生成后退出选点工具并清除选点草稿与临时预览（底条/页面内容已固定）。
+        source_page_id = str(getattr(page, "page_id", "") or "")
+        source_views = self.view_ids_for_page(source_page_id)
+        for view_id in source_views:
+            if self._canvas is not None and self.path_tool_active(view_id):
+                try:
+                    self._canvas.deactivate_tool(view_id, reason="generated")
+                except Exception:
+                    pass
             self.clear_preview(view_id)
-        self._context_cache.pop(str(getattr(page, "page_id", "") or ""), None)
+        self.write_path_draft(page, [])
+        self._context_cache.pop(source_page_id, None)
         try:
             receipt = self._workspace.create_page(
                 PAGE_KIND_PATH_SLICE,
@@ -1102,6 +1318,8 @@ class SlicingRuntime:
         self.sync_actions()
 
     def sync_actions(self) -> None:
+        import bandscope.ui.theme as theme
+
         active = self.path_tool_active()
         for action in list(self._actions):
             try:
@@ -1109,10 +1327,65 @@ class SlicingRuntime:
                     blocker = action.blockSignals(True)
                     action.setChecked(bool(active))
                     action.blockSignals(blocker)
+                    theme.set_button_icon(
+                        action,
+                        "ic_fluent_bezier_curve_square_regular",
+                        16,
+                        on_accent=bool(active),
+                    )
             except Exception:
                 pass
 
+    def _on_context_menu_requested(self, payload=None) -> None:
+        self._context_menu = dict(payload) if isinstance(payload, Mapping) else None
+
+    def _on_context_menu_closed(self, payload=None) -> None:
+        self._context_menu = None
+
+    @property
+    def context_menu_view_id(self) -> str:
+        payload = self._context_menu
+        if isinstance(payload, Mapping):
+            return str(payload.get("view_id") or "")
+        return ""
+
+    @property
+    def context_menu_page_id(self) -> str:
+        payload = self._context_menu
+        if isinstance(payload, Mapping):
+            return str(payload.get("page_id") or "")
+        return ""
+
     def _on_workspace_focus(self, payload=None) -> None:
+        view_id = ""
+        page_id = ""
+        if isinstance(payload, Mapping):
+            view_id = str(payload.get("view_id") or "")
+            page_id = str(payload.get("page_id") or "")
+        if not view_id:
+            view = self.active_view()
+            view_id = str(getattr(view, "view_id", "") or "") if view is not None else ""
+        if (
+            view_id
+            and not self.path_tool_active(view_id)
+            and view_id in self._remembered_path_views
+            and self._canvas is not None
+        ):
+            remembered_page_id = self._remembered_path_views.pop(view_id, "")
+            page = self.page_for_reference(page_id=page_id or None, view_id=view_id)
+            current_page_id = str(getattr(page, "page_id", "") or page_id or "")
+            if (
+                page is not None
+                and (not remembered_page_id or current_page_id == remembered_page_id)
+                and self.source_map_context(page, view_id=view_id) is not None
+            ):
+                self._restoring_path_tool = True
+                try:
+                    self._canvas.activate_tool(view_id, TOOL_PATH_SLICE)
+                except Exception:
+                    pass
+                finally:
+                    self._restoring_path_tool = False
         self.sync_strip()
         self.sync_actions()
 
@@ -1143,6 +1416,9 @@ class SlicingRuntime:
         if page_id:
             self.path_provider._samples.pop(page_id, None)
             self._context_cache.pop(page_id, None)
+            for remembered_vid, pid in list(self._remembered_path_views.items()):
+                if pid == page_id:
+                    self._remembered_path_views.pop(remembered_vid, None)
             self._publish("builtin.slicing.page_released", {"page_id": page_id})
         self.sync_strip()
 
@@ -1152,6 +1428,7 @@ class SlicingRuntime:
             view_id = str(payload.get("view_id") or "")
         if view_id:
             self._preview_layers.pop(view_id, None)
+            self._remembered_path_views.pop(view_id, None)
         self.sync_strip()
 
     def _on_theme_changed(self, payload=None) -> None:
@@ -1161,17 +1438,34 @@ class SlicingRuntime:
                 bar.update_theme()
             except Exception:
                 pass
+        for view_id in list(self._preview_layers):
+            if self.path_tool_active(view_id):
+                try:
+                    self.show_preview(view_id)
+                except Exception:
+                    pass
+        for controller in list(self.path_provider._controllers.values()):
+            try:
+                controller.sync_overlay()
+            except Exception:
+                pass
+        self.sync_actions()
 
     def deactivate(self) -> None:
         if self._closed:
             return
         self._closed = True
+        try:
+            self.tool.cancel_pending()
+        except Exception:
+            pass
         for layer in list(self._preview_layers.values()):
             try:
                 layer.release()
             except Exception:
                 pass
         self._preview_layers.clear()
+        self._remembered_path_views.clear()
         for provider in self.providers:
             try:
                 provider.clear()

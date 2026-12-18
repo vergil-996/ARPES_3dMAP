@@ -340,9 +340,11 @@ class PlotCoordinateTooltip:
         annotation = self._ensure_annotation()
         x_label, y_label = self._axis_labels(context)
         annotation.xy = (float(event.xdata), float(event.ydata))
+        converter = context.get("data_from_display")
+        x, y = converter(*annotation.xy) if callable(converter) else annotation.xy
         annotation.set_text(
-            f"{x_label}: {self._format_value(event.xdata)}\n"
-            f"{y_label}: {self._format_value(event.ydata)}"
+            f"{x_label}: {self._format_value(x)}\n"
+            f"{y_label}: {self._format_value(y)}"
         )
         self._position_annotation(annotation, event)
         annotation.set_visible(True)

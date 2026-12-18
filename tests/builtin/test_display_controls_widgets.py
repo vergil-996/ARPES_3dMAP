@@ -197,10 +197,23 @@ class OpacityCardTests(_WidgetCase):
         committed = []
         editor.valueCommitted.connect(lambda: committed.append("committed"))
         switch.click()
+        animation = switch._animation
+        self.assertEqual(animation.state(), animation.Running)
+        animation.setCurrentTime(210)
+        card.sync_from_state()
+        self.assertAlmostEqual(switch.progress, 0.5)
+        animation.setCurrentTime(420)
+        self.assertEqual(switch.progress, 1.0)
         self.assertEqual(self.state.display_style("page-1")["opacity"]["interpolation"], "linear")
         self.assertAlmostEqual(card.opacity_editor.curve_alpha(0.375), 0.5, places=6)
         self.assertTrue(committed)
         switch.click()
+        animation = switch._animation
+        self.assertEqual(animation.state(), animation.Running)
+        animation.setCurrentTime(210)
+        self.assertAlmostEqual(switch.progress, 0.5)
+        animation.setCurrentTime(420)
+        self.assertEqual(switch.progress, 0.0)
         self.assertEqual(self.state.display_style("page-1")["opacity"]["interpolation"], "smooth")
         self.assertAlmostEqual(card.opacity_editor.curve_alpha(0.375), 0.5375, places=6)
 
@@ -547,6 +560,74 @@ class DisplayControlsSlotPlacementTests(unittest.TestCase):
                         f"{view_kind}:{item_id}",
                     )
 
+    def test_phase3_toolbar_contributions_render_with_1x_visibility(self):
+        toolbar = self.window.slot_host("canvas.floating_toolbar")
+        self.assertFalse(toolbar.widgets_for_item("builtin.display_controls:preset_3d"))
+        new_ids = (
+            "anchor:tool.reset",
+            "anchor:tool.flip",
+            "anchor:tool.focus",
+        )
+        for item_id in new_ids:
+            self.assertTrue(toolbar.widgets_for_item(item_id), item_id)
+
+        def assert_visible(kind, *, expected, view_count=1, return_3d=None):
+            self.shell.set_workspace_context(
+                WorkspaceContext(
+                    view_kind=kind,
+                    has_source=kind != "empty",
+                    view_count=view_count,
+                    return_3d_page_id=return_3d,
+                )
+            )
+            process_events(self.app)
+            for item_id in new_ids:
+                self.assertEqual(
+                    toolbar.entry_visible(item_id),
+                    bool(expected.get(item_id, False)),
+                    f"{kind}:{item_id}",
+                )
+
+        all_but_focus = {
+            "anchor:tool.reset": True,
+            "anchor:tool.flip": True,
+        }
+        assert_visible("3d", expected=all_but_focus)
+        assert_visible(
+            "3d", expected=dict(all_but_focus, **{"anchor:tool.focus": True}), view_count=2
+        )
+        assert_visible(
+            "2d",
+            expected={
+                "anchor:tool.reset": True,
+                "anchor:tool.flip": True,
+            },
+        )
+        assert_visible(
+            "2d",
+            expected={
+                "anchor:tool.reset": True,
+                "anchor:tool.flip": True,
+            },
+            return_3d="page-3d",
+        )
+        assert_visible(
+            "1d",
+            expected={
+                "anchor:tool.reset": True,
+                "anchor:tool.flip": True,
+            },
+        )
+        assert_visible(
+            "empty",
+            expected={
+                "anchor:tool.reset": False,
+                "anchor:tool.flip": False,
+                "anchor:tool.focus": False,
+            },
+            view_count=2,
+        )
+
     def test_deactivation_destroys_slot_widgets(self):
         side = self.window.slot_host("sidebar.right.cards")
         self.assertTrue(side.widgets_for_item("anchor:card.camera"))
@@ -567,6 +648,38 @@ class DisplayControlsSlotPlacementTests(unittest.TestCase):
                 else self.window.slot_host("canvas.floating_toolbar")
             )
             self.assertEqual(host.widgets_for_item(item_id), [], item_id)
+
+    def test_right_sidebar_slider_widths_match_1x_proportions(self):
+        from bandscope.builtin.display_controls.widgets import SLIDER_BLOCK_HORIZONTAL_INSET
+        from bandscope.builtin.shell.window import RIGHT_PANEL_INITIAL_WIDTH, RIGHT_PANEL_MIN_WIDTH
+        from bandscope.ui.opacity_curve_editor import OpacityCurveCanvas
+
+        self.assertEqual(RIGHT_PANEL_INITIAL_WIDTH, RIGHT_PANEL_MIN_WIDTH)
+        self.shell.set_workspace_context(WorkspaceContext(view_kind="3d", has_source=True))
+        self.window.show()
+        process_events(self.app)
+        side = self.window.slot_host("sidebar.right.cards")
+        levels_card = side.widgets_for_item("anchor:card.levels")[0]
+        opacity_card = side.widgets_for_item("anchor:card.opacity")[0]
+        canvas = opacity_card.opacity_editor.findChild(OpacityCurveCanvas)
+
+        self.assertEqual(self.window.right_panel.width(), RIGHT_PANEL_INITIAL_WIDTH)
+        expected_block_width = levels_card.card_group.width() - 2 * SLIDER_BLOCK_HORIZONTAL_INSET
+        self.assertEqual(levels_card.levels_editor.width(), expected_block_width)
+        self.assertEqual(levels_card.colormap_selector.width(), expected_block_width)
+        self.assertEqual(levels_card.colormap_range_editor.width(), expected_block_width)
+        self.assertEqual(opacity_card.opacity_editor.width(), expected_block_width)
+        # 初始状态接近 1.x 的 ~229 px（轨道 ~199 px，曲线导轨 ~183 px）。
+        self.assertLessEqual(levels_card.levels_editor.width(), 245)
+        self.assertLessEqual(levels_card.colormap_range_editor._track_rect().width(), 215)
+        self.assertLessEqual(canvas._rail_rect().width(), 200)
+
+        # 拉宽右栏时滑条与曲线仍随容器平滑拉伸。
+        initial_width = levels_card.levels_editor.width()
+        self.window.main_splitter.setSizes([226, 626, 420])
+        process_events(self.app)
+        self.assertGreater(levels_card.levels_editor.width(), initial_width + 70)
+        self.assertGreater(opacity_card.opacity_editor.width(), initial_width + 70)
 
 
 if __name__ == "__main__":
