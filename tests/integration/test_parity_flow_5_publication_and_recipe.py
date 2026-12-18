@@ -29,6 +29,7 @@ from bandscope.contracts.services import (
 )
 from bandscope.core.display_style import new_display_style
 from bandscope.core.view_recipe import ViewRecipeDocument, plain, sidecar_path, state_digest
+from tests.support.environment import requires_opengl
 from tests.integration._parity_flow_support import (
     REPO_ROOT,
     boot_flow_runtime,
@@ -87,7 +88,11 @@ class Flow5PublicationRecipeTests(unittest.TestCase):
         return runtime, window, shell, workspace, data, canvas, export, persistence
 
     # ------------------------------------------------------------------ 5a
+    @requires_opengl
     def test_export_entries_publication_freeze_switch_update_and_pair_rollback(self):
+        # 出版对话框会做真实 3D 预览与导出渲染（publication_renderers 用
+        # pv.Plotter(off_screen=True) + render()/screenshot()）；没有可用 OpenGL 的
+        # 机器上 VTK 会以访问违例带走整个测试进程，按既有做法整条跳过。
         runtime, window, shell, workspace, data, canvas, export, _persistence = self.boot(show=True)
         fixture = synthetic_4d(self.tmp_root / "publication_4d.npz")
         source_id = load_source_via_command(runtime, fixture["path"], display_name="出版源")

@@ -149,7 +149,10 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
             # 动画帧可能晚于控件销毁到达：C++ 对象已释放时不能再访问。
             if sip.isdeleted(widget):
                 return
-            on_update()
+            try:
+                on_update()
+            except Exception:
+                pass
         height_anims[0].valueChanged.connect(_update)
 
     fade = QPropertyAnimation(effect, b"opacity", group)
@@ -164,20 +167,37 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
         # 访问违例（CI 上表现为整个测试进程被带走），一律直接返回。
         if sip.isdeleted(widget):
             return
-        widget._visibility_animation = None
-        widget.setMinimumHeight(0)
-        widget.setMaximumHeight(QWIDGETSIZE_MAX)
-        if visible:
-            if settle_show is not None:
-                settle_show()
-        else:
-            widget.setVisible(False)
-        # 动画只借用透明度效果做过渡，结束后撤掉，恢复正常绘制管线。
-        if not sip.isdeleted(widget) and widget.graphicsEffect() is effect:
-            widget.setGraphicsEffect(None)
-        if on_settled is not None:
-            on_settled()
+        try:
+            widget._visibility_animation = None
+            widget.setMinimumHeight(0)
+            widget.setMaximumHeight(QWIDGETSIZE_MAX)
+            if visible:
+                if settle_show is not None:
+                    settle_show()
+            else:
+                widget.setVisible(False)
+            # 动画只借用透明度效果做过渡，结束后撤掉，恢复正常绘制管线。
+            if not sip.isdeleted(widget) and widget.graphicsEffect() is effect:
+                widget.setGraphicsEffect(None)
+            if on_settled is not None:
+                on_settled()
+        except Exception:
+            # 槽里抛出的异常会被 PyQt5 转成 qFatal 中止整个进程；迟到的回调只做清理。
+            pass
 
+    def _on_widget_destroyed(*_args):
+        # 控件销毁时立刻断开迟到的 finished，避免回调再去访问已释放的对象。
+        try:
+            group.finished.disconnect(_finish)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            if not sip.isdeleted(group):
+                group.stop()
+        except RuntimeError:
+            pass
+
+    widget.destroyed.connect(_on_widget_destroyed)
     group.finished.connect(_finish)
     widget._visibility_animation = group
     group.start()
@@ -234,7 +254,10 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
             # 动画帧可能晚于控件销毁到达：C++ 对象已释放时不能再访问。
             if sip.isdeleted(widget):
                 return
-            on_update()
+            try:
+                on_update()
+            except Exception:
+                pass
         width_anims[0].valueChanged.connect(_update_width)
 
     fade = QPropertyAnimation(effect, b"opacity", group)
@@ -248,19 +271,35 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
         # 同高度动画：控件已销毁时直接返回，不能再访问其 C++ 对象。
         if sip.isdeleted(widget):
             return
-        widget._visibility_animation = None
-        widget.setMinimumWidth(0)
-        widget.setMaximumWidth(QWIDGETSIZE_MAX)
-        if visible:
-            if settle_show is not None:
-                settle_show()
-        else:
-            widget.setVisible(False)
-        if not sip.isdeleted(widget) and widget.graphicsEffect() is effect:
-            widget.setGraphicsEffect(None)
-        if on_settled is not None:
-            on_settled()
+        try:
+            widget._visibility_animation = None
+            widget.setMinimumWidth(0)
+            widget.setMaximumWidth(QWIDGETSIZE_MAX)
+            if visible:
+                if settle_show is not None:
+                    settle_show()
+            else:
+                widget.setVisible(False)
+            if not sip.isdeleted(widget) and widget.graphicsEffect() is effect:
+                widget.setGraphicsEffect(None)
+            if on_settled is not None:
+                on_settled()
+        except Exception:
+            # 槽里抛出的异常会被 PyQt5 转成 qFatal 中止整个进程。
+            pass
 
+    def _on_widget_destroyed_width(*_args):
+        try:
+            group.finished.disconnect(_finish)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            if not sip.isdeleted(group):
+                group.stop()
+        except RuntimeError:
+            pass
+
+    widget.destroyed.connect(_on_widget_destroyed_width)
     group.finished.connect(_finish)
     widget._visibility_animation = group
     group.start()

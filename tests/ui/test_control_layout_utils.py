@@ -237,6 +237,19 @@ class DeletedWidgetAnimationTests(unittest.TestCase):
         self.assertEqual(settled, [])
         self.assertEqual(updates, [])
 
+    def test_callback_exception_does_not_abort_the_process(self):
+        widget = QWidget()
+        widget.resize(120, 40)
+
+        def boom():
+            raise RuntimeError("boom")
+
+        animate_widget_visibility(widget, True, duration=20, on_settled=boom)
+        group = widget._visibility_animation
+        # 槽里抛出的异常会被 PyQt5 转成 qFatal 中止整个进程；这里必须被吞掉。
+        group.finished.emit()
+        self.assertIsNone(widget._visibility_animation)
+
     def test_helpers_tolerate_deleted_widget(self):
         widget = QWidget()
         animate_widget_visibility(widget, True, duration=20)
