@@ -1,8 +1,20 @@
 import os
+import sys
 import unittest
 from unittest.mock import patch
 
-from bandscope.ui.control_layout_utils import align_scroll_content, combo_index_for_text, sync_slider_visual
+from PyQt5 import sip
+from PyQt5.QtWidgets import QApplication, QWidget
+
+from bandscope.ui.control_layout_utils import (
+    _stop_visibility_animation,
+    align_scroll_content,
+    animate_widget_visibility,
+    animate_widget_width,
+    combo_index_for_text,
+    set_widget_visibility_instant,
+    sync_slider_visual,
+)
 from bandscope.kernel.bootstrap import configure_qt_high_dpi
 
 
@@ -164,6 +176,74 @@ class ControlLayoutUtilsTests(unittest.TestCase):
             configure_qt_high_dpi()
             self.assertEqual(os.environ["QT_ENABLE_HIGHDPI_SCALING"], "0")
             self.assertEqual(os.environ["QT_SCALE_FACTOR_ROUNDING_POLICY"], "Round")
+
+
+class DeletedWidgetAnimationTests(unittest.TestCase):
+    """动画回调晚于控件销毁到达时，不得访问已销毁的 C++ 对象。
+
+    迟到的 ``finished`` / ``valueChanged`` 直接操作已释放的控件会让整个进程以
+    访问违例结束（CI 上表现为分段回归以 -1073741819 退出、无摘要）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def _late_finished(self, starter):
+        widget = QWidget()
+        widget.resize(120, 40)
+        settled = []
+        updates = []
+        starter(widget, settled, updates)
+        group = widget._visibility_animation
+        self.assertIsNotNone(group)
+        # 动画组脱离控件后，控件销毁时它仍存活，可以确定性地发出迟到的 finished。
+        group.setParent(None)
+        sip.delete(widget)
+        self.assertTrue(sip.isdeleted(widget))
+        group.finished.emit()
+        for animation in group.findChildren(object):
+            value_changed = getattr(animation, "valueChanged", None)
+            if value_changed is not None:
+                value_changed.emit(1)
+        group.deleteLater()
+        return settled, updates
+
+    def test_height_animation_finished_after_widget_deleted_is_inert(self):
+        def starter(widget, settled, updates):
+            animate_widget_visibility(
+                widget,
+                True,
+                duration=20,
+                on_update=lambda: updates.append(True),
+                on_settled=lambda: settled.append(True),
+            )
+
+        settled, updates = self._late_finished(starter)
+        self.assertEqual(settled, [])
+        self.assertEqual(updates, [])
+
+    def test_width_animation_finished_after_widget_deleted_is_inert(self):
+        def starter(widget, settled, updates):
+            animate_widget_width(
+                widget,
+                True,
+                duration=20,
+                on_update=lambda: updates.append(True),
+                on_settled=lambda: settled.append(True),
+            )
+
+        settled, updates = self._late_finished(starter)
+        self.assertEqual(settled, [])
+        self.assertEqual(updates, [])
+
+    def test_helpers_tolerate_deleted_widget(self):
+        widget = QWidget()
+        animate_widget_visibility(widget, True, duration=20)
+        sip.delete(widget)
+        # 已销毁控件上调用不应抛异常，也不应触碰 C++ 对象。
+        _stop_visibility_animation(widget)
+        set_widget_visibility_instant(widget, True)
 
 
 if __name__ == "__main__":

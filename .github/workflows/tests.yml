@@ -84,7 +84,10 @@ jobs:
                 $mlog = Join-Path $env:RUNNER_TEMP ("module-" + $f.BaseName + ".log")
                 python -X faulthandler -m unittest discover -s $f.DirectoryName -p $f.Name -t . -v *> $mlog
                 $mcode = $LASTEXITCODE
-                if ($mcode -ne 0) {
+                # 辅助模块（*_support.py 等）没有用例，unittest 以 5 退出并打印
+                # NO TESTS RAN；这类不算失败，也不占注解名额。
+                $empty = Select-String -Path $mlog -Pattern 'NO TESTS RAN' -Quiet
+                if ($mcode -ne 0 -and -not $empty) {
                   $mlast = Get-LastTest $mlog
                   $mhead = Format-Head (Get-CrashHead $mlog)
                   "::error title=Module failed in tests/$d::$($f.Name) exit=$mcode; last started: $mlast || crash head: $mhead"

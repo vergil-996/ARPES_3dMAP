@@ -1,3 +1,4 @@
+from PyQt5 import sip
 from PyQt5.QtCore import QEasingCurve, QParallelAnimationGroup, QPropertyAnimation
 from PyQt5.QtGui import QResizeEvent
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QWIDGETSIZE_MAX
@@ -66,10 +67,13 @@ def centered_widget_row(widget, max_width=None):
 
 def _stop_visibility_animation(widget):
     """停掉控件上进行中的显隐动画（若有），避免新旧动画互相打架。"""
+    if sip.isdeleted(widget):
+        return
     previous = getattr(widget, "_visibility_animation", None)
     if previous is not None:
         try:
-            previous.stop()
+            if not sip.isdeleted(previous):
+                previous.stop()
         except RuntimeError:
             pass
         widget._visibility_animation = None
@@ -77,6 +81,8 @@ def _stop_visibility_animation(widget):
 
 def set_widget_visibility_instant(widget, visible, *, settle_show=None):
     """无动画地落定控件显隐状态（用于启动初始化等不需要过渡的场合）。"""
+    if sip.isdeleted(widget):
+        return
     _stop_visibility_animation(widget)
     widget.setMinimumHeight(0)
     widget.setMaximumHeight(QWIDGETSIZE_MAX)
@@ -139,7 +145,12 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
         height_anims.append(anim)
 
     if on_update is not None:
-        height_anims[0].valueChanged.connect(lambda _value: on_update())
+        def _update(_value):
+            # 动画帧可能晚于控件销毁到达：C++ 对象已释放时不能再访问。
+            if sip.isdeleted(widget):
+                return
+            on_update()
+        height_anims[0].valueChanged.connect(_update)
 
     fade = QPropertyAnimation(effect, b"opacity", group)
     fade.setDuration(duration)
@@ -149,6 +160,10 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
     group.addAnimation(fade)
 
     def _finish():
+        # finished 信号可能晚于控件销毁到达：此时 C++ 对象已释放，任何访问都是
+        # 访问违例（CI 上表现为整个测试进程被带走），一律直接返回。
+        if sip.isdeleted(widget):
+            return
         widget._visibility_animation = None
         widget.setMinimumHeight(0)
         widget.setMaximumHeight(QWIDGETSIZE_MAX)
@@ -158,7 +173,7 @@ def animate_widget_visibility(widget, visible, *, duration=220, target_height=No
         else:
             widget.setVisible(False)
         # 动画只借用透明度效果做过渡，结束后撤掉，恢复正常绘制管线。
-        if widget.graphicsEffect() is effect:
+        if not sip.isdeleted(widget) and widget.graphicsEffect() is effect:
             widget.setGraphicsEffect(None)
         if on_settled is not None:
             on_settled()
@@ -215,7 +230,12 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
         width_anims.append(anim)
 
     if on_update is not None:
-        width_anims[0].valueChanged.connect(lambda _value: on_update())
+        def _update_width(_value):
+            # 动画帧可能晚于控件销毁到达：C++ 对象已释放时不能再访问。
+            if sip.isdeleted(widget):
+                return
+            on_update()
+        width_anims[0].valueChanged.connect(_update_width)
 
     fade = QPropertyAnimation(effect, b"opacity", group)
     fade.setDuration(duration)
@@ -225,6 +245,9 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
     group.addAnimation(fade)
 
     def _finish():
+        # 同高度动画：控件已销毁时直接返回，不能再访问其 C++ 对象。
+        if sip.isdeleted(widget):
+            return
         widget._visibility_animation = None
         widget.setMinimumWidth(0)
         widget.setMaximumWidth(QWIDGETSIZE_MAX)
@@ -233,7 +256,7 @@ def animate_widget_width(widget, visible, *, duration=220, target_width=None,
                 settle_show()
         else:
             widget.setVisible(False)
-        if widget.graphicsEffect() is effect:
+        if not sip.isdeleted(widget) and widget.graphicsEffect() is effect:
             widget.setGraphicsEffect(None)
         if on_settled is not None:
             on_settled()
