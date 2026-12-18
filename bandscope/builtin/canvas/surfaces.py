@@ -3052,18 +3052,32 @@ class BuiltinSurface3D:
         self._apply_native_overlays(render=True)
 
     def _restore_box_opacity(self) -> None:
-        if self._dimmed_opacity is not None:
-            prop, original, lowered = self._dimmed_opacity
+        if self._dimmed_opacity is None:
+            return
+        prop, original, lowered = self._dimmed_opacity
+        self._dimmed_opacity = None
+        try:
             if prop.GetScalarOpacity() is lowered:
                 prop.SetScalarOpacity(original)
-            self._dimmed_opacity = None
+        except Exception:
+            pass
 
     def _clear_native_boxes(self) -> None:
         self._restore_box_opacity()
-        if self._box_renderer is not None:
-            self._box_renderer.RemoveAllViewProps()
-            self.plotter.ren_win.RemoveRenderer(self._box_renderer)
-            self._box_renderer = None
+        renderer = self._box_renderer
+        self._box_renderer = None
+        if renderer is not None:
+            try:
+                renderer.RemoveAllViewProps()
+            except Exception:
+                pass
+            plotter = self.plotter
+            window = getattr(plotter, "ren_win", None) if plotter is not None else None
+            if window is not None:
+                try:
+                    window.RemoveRenderer(renderer)
+                except Exception:
+                    pass
         self._box_props.clear()
         self._handle_sources.clear()
         self._hovered_handle_id = None
@@ -3185,7 +3199,7 @@ class BuiltinSurface3D:
             for item in self._overlay_items
             if isinstance(item, (Box3D, Handle3D, Label3D)) and item.style.visible
         ]
-        if not items:
+        if not items or self.plotter is None:
             self._clear_native_boxes()
             return
         import vtk

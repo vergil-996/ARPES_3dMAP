@@ -111,11 +111,15 @@ class Slice2DProvider(Slice3DProvider):
         if array.ndim != 2:
             raise ValueError("探针二维页要求切片后的二维快照")
         transposed = np.ascontiguousarray(array.T)
+        metadata = dict(snapshot.metadata or {})
+        # 数组已是 (行, 列) 图像顺序：标记 image_order，避免 display_map 再转置一次。
+        metadata["image_order"] = "yx"
         return replace(
             snapshot,
             kind=DataKind.MAP_2D,
             array=transposed,
             axes=tuple(snapshot.axes[:2]),
+            metadata=metadata,
         )
 
 

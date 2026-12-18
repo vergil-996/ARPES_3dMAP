@@ -9,7 +9,24 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
-os.environ.setdefault("BANDSCOPE_SMOKE", "1")
+
+# 冒烟标志只在模块运行期间设置：导入期设置会泄漏到同进程后续模块，
+# 例如 test_updates_controller 会因此把 controller.start() 判为冒烟而失败。
+_SMOKE_ENV_KEY = "BANDSCOPE_SMOKE"
+_previous_smoke: "str | None" = None
+
+
+def setUpModule() -> None:
+    global _previous_smoke
+    _previous_smoke = os.environ.get(_SMOKE_ENV_KEY)
+    os.environ[_SMOKE_ENV_KEY] = "1"
+
+
+def tearDownModule() -> None:
+    if _previous_smoke is None:
+        os.environ.pop(_SMOKE_ENV_KEY, None)
+    else:
+        os.environ[_SMOKE_ENV_KEY] = _previous_smoke
 
 from PyQt5.QtCore import Qt
 

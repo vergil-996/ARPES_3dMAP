@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,6 +53,12 @@ class ViewRecipeTests(unittest.TestCase):
         identity = self.core.source_identity
         identity.future.result()
         synthetic_npz(self.path, seed=22)
+        # 同尺寸重写可能与首次写入落在同一时间戳粒度内（实测 30 次里 24 次 file_stamp
+        # 完全相同），这里显式推进修改时间，保证「加载后文件被改写」对 file_stamp 可见；
+        # 断言本身不变。
+        stamp = os.stat(self.path)
+        os.utime(self.path, ns=(stamp.st_atime_ns + 1_000_000_000,
+                                 stamp.st_mtime_ns + 1_000_000_000))
         with self.assertRaises(RecipeError):
             identity.descriptor(self.core.source_layout)
 

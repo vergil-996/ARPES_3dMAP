@@ -891,7 +891,7 @@ class CropCameraInheritanceTests(unittest.TestCase):
         import vtk
         from unittest import mock
         from types import SimpleNamespace
-        from bandscope.contracts.canvas import Box3D, Label3D
+        from bandscope.contracts.canvas import Box3D, Label3D, OverlayStyle
 
         surface = BuiltinSurface3D(view_id="boxes")
         self.addCleanup(surface.dispose)
@@ -910,7 +910,10 @@ class CropCameraInheritanceTests(unittest.TestCase):
         with mock.patch.object(surface, "plotter", plotter), mock.patch.object(
             surface, "volume_session", SimpleNamespace(volume=volume)
         ):
-            surface._overlay_items = (Box3D("box", bounds), Label3D("id", tuple(a[1] for a in axes), "Z1"))
+            surface._overlay_items = (
+                Box3D("box", bounds, style=OverlayStyle(dim_volume=True)),
+                Label3D("id", tuple(a[1] for a in axes), "Z1"),
+            )
             surface._sync_native_boxes()
             layer = surface._box_renderer
             self.assertEqual(layer.GetViewProps().GetNumberOfItems(), 2)

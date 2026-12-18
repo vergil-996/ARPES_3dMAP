@@ -338,7 +338,10 @@ class Canvas3DAxesMenuTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = ensure_app()
 
-    def test_context_menu_toggles_show_3d_axes_for_3d_only(self):
+    def test_context_menu_has_no_3d_axes_toggle_and_service_toggle_still_applies(self):
+        # 1.x 对等：坐标轴开关只存在于悬浮工具栏的「显示坐标」按钮
+        # （v1.28.0 bandscope/ui/canvas_overlay.py 的 switch_axes），视图右键菜单不出现该项；
+        # 开关本身仍由画布服务提供并写回设置。
         kernel = HarnessKernel()
         install_harness_extension_owners(kernel)
         instance = kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
@@ -361,32 +364,29 @@ class Canvas3DAxesMenuTests(unittest.TestCase):
         )
         surface = canvas._views["v3"].surface
         session = _enable_fake_native(surface)
+
+        # 3D 菜单不出现坐标轴开关。
         menu = canvas.open_context_menu("v3", None, (5.0, 5.0), execute=False)
         try:
-            action = next(
-                item for item in menu.actions() if item.text() == "显示 3D 坐标轴"
-            )
-            self.assertTrue(action.isCheckable())
-            self.assertTrue(action.isChecked())
-            action.setChecked(False)
-            self.assertFalse(canvas.show_3d_axes())
-            self.assertFalse(surface.show_axes)
-            self.assertIs(session.calls[-1][3]["show_axes"], False)
-            store = instance.context.settings_store()
-            self.assertIs(store.get(SHOW_3D_AXES_SETTING_KEY), False)
+            labels = [item.text() for item in menu.actions()]
+            self.assertNotIn("显示 3D 坐标轴", labels)
         finally:
             canvas.close_context_menu()
-        menu2 = canvas.open_context_menu("v3", None, (5.0, 5.0), execute=False)
-        try:
-            action2 = next(
-                item for item in menu2.actions() if item.text() == "显示 3D 坐标轴"
-            )
-            self.assertFalse(action2.isChecked())
-            action2.setChecked(True)
-            self.assertTrue(canvas.show_3d_axes())
-        finally:
-            canvas.close_context_menu()
-        # 2D 菜单不出现坐标轴开关。
+
+        # 服务侧开关仍然生效：应用到已挂载的 3D 渲染面并写回设置。
+        self.assertTrue(canvas.show_3d_axes())
+        self.assertTrue(surface.show_axes)
+        self.assertFalse(canvas.set_show_3d_axes(False))
+        self.assertFalse(canvas.show_3d_axes())
+        self.assertFalse(surface.show_axes)
+        self.assertIs(session.calls[-1][3]["show_axes"], False)
+        store = instance.context.settings_store()
+        self.assertIs(store.get(SHOW_3D_AXES_SETTING_KEY), False)
+        self.assertTrue(canvas.set_show_3d_axes(True))
+        self.assertTrue(canvas.show_3d_axes())
+        self.assertIs(session.calls[-1][3]["show_axes"], True)
+
+        # 2D 菜单同样不出现坐标轴开关。
         menu_2d = canvas.open_context_menu("v2", None, (5.0, 5.0), execute=False)
         try:
             labels_2d = [item.text() for item in menu_2d.actions()]

@@ -894,7 +894,12 @@ class CanvasService:
 
     @staticmethod
     def _two_d_colorbar_target(surface: Any, xy: Any) -> Any:
-        """1.x `_two_d_band_target_at`：判定 2D 视口坐标是否命中色带坐标轴。"""
+        """1.x `_two_d_band_target_at`：判定 2D 视口坐标是否命中色带坐标轴。
+
+        正式路径接收 Qt 逻辑视口坐标（左上原点）；程序化调用方也可能沿用
+        1.x 的 figure 显示坐标（物理像素、左上原点）。仅当输入坐标已超出
+        控件逻辑视口范围时按 figure 显示坐标解释，避免影响真实鼠标事件命中。
+        """
         canvas = getattr(surface, "canvas", None)
         figure = getattr(surface, "figure", None)
         if canvas is None or figure is None or xy is None:
@@ -904,10 +909,25 @@ class CanvasService:
             ratio = float(ratio_fn()) if callable(ratio_fn) else 1.0
             if ratio <= 0.0:
                 ratio = 1.0
-            x = float(xy[0]) * ratio
-            y = (float(canvas.height()) - float(xy[1])) * ratio
+            height = float(canvas.height())
+            raw_x = float(xy[0])
+            raw_y = float(xy[1])
         except Exception:
             return None
+        width = None
+        width_fn = getattr(canvas, "width", None)
+        if callable(width_fn):
+            try:
+                width = float(width_fn())
+            except Exception:
+                width = None
+        points = [(raw_x * ratio, (height - raw_y) * ratio)]
+        if width is not None and not (0.0 <= raw_x <= width and 0.0 <= raw_y <= height):
+            try:
+                figure_height = float(figure.bbox.height)
+            except Exception:
+                figure_height = height * ratio
+            points.append((raw_x, figure_height - raw_y))
         candidates = []
         seen = set()
         for ax in getattr(figure, "axes", ()):
@@ -922,24 +942,29 @@ class CanvasService:
                     candidates.append((candidate, target))
         if not candidates:
             return None
-        for ax, target in candidates:
-            try:
-                if ax.get_visible() and ax.bbox.contains(x, y):
-                    return target
-            except Exception:
-                pass
-        try:
-            renderer = canvas.get_renderer()
-        except Exception:
-            renderer = None
-        if renderer is not None:
+        renderer = None
+        renderer_loaded = False
+        for x, y in points:
             for ax, target in candidates:
                 try:
-                    bbox = ax.get_tightbbox(renderer)
+                    if ax.get_visible() and ax.bbox.contains(x, y):
+                        return target
                 except Exception:
-                    bbox = None
-                if bbox is not None and bbox.contains(x, y):
-                    return target
+                    pass
+            if not renderer_loaded:
+                try:
+                    renderer = canvas.get_renderer()
+                except Exception:
+                    renderer = None
+                renderer_loaded = True
+            if renderer is not None:
+                for ax, target in candidates:
+                    try:
+                        bbox = ax.get_tightbbox(renderer)
+                    except Exception:
+                        bbox = None
+                    if bbox is not None and bbox.contains(x, y):
+                        return target
         return None
 
     @staticmethod

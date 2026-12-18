@@ -109,11 +109,13 @@ def scan_timer_states():
     """当前进程里的 QTimer 状态列表：(对象, 是否无父, 是否活动)。"""
     states = []
     for obj in gc.get_objects():
-        if not isinstance(obj, QTimer):
-            continue
+        # gc 里可能残留已被销毁的 Qt 包装对象：isinstance 与取属性都会抛
+        # ReferenceError/RuntimeError，这类对象不计入当前进程的定时器状态。
         try:
+            if not isinstance(obj, QTimer):
+                continue
             states.append((obj, obj.parent() is None, obj.isActive()))
-        except RuntimeError:
+        except (RuntimeError, ReferenceError):
             continue
     return states
 
