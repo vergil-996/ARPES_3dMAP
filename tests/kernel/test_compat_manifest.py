@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bandscope.app_metadata import APP_VERSION
 from bandscope.contracts.errors import ErrorCode
 from bandscope.contracts.plugin import PluginOrigin
 from bandscope.kernel import compat, discovery, manifest
@@ -240,7 +241,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_repository_product_manifest_loads(self):
         product = discovery.load_product_manifest()
         self.assertEqual(product.manifest_version, 2)
-        self.assertEqual(product.target_app_version, "2.0.0")
+        self.assertEqual(product.target_app_version, APP_VERSION)
         self.assertTrue(product.defaults)
         self.assertEqual(len(product.bundled_plugins), 15)
 

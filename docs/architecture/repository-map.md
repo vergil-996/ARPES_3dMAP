@@ -63,7 +63,7 @@ flowchart LR
 
 ## 随附插件 `bandscope/builtin/`
 
-清单 `product_manifest.json`（`manifest_version: 2`、`contracts_version: "2.0-rc1"`、`target_app_version: "2.0.0"`、`core_services` 默认提供者与 15 个 `bundled_plugins`）声明下列插件；每个插件目录含 `plugin.json`、`entry.py` 与实现模块：
+清单 `product_manifest.json`（`manifest_version: 2`、`contracts_version: "2.0-rc1"`、`target_app_version: "2.0.1"`、`core_services` 默认提供者与 15 个 `bundled_plugins`）声明下列插件；每个插件目录含 `plugin.json`、`entry.py` 与实现模块：
 
 | 插件 ID | 目录 | 职责 |
 |---|---|---|

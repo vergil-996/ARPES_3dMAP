@@ -218,14 +218,24 @@ def main(argv=None) -> int:
         and entry.get("status") == "implemented"
         for entry in bundled
     )
+    # 目标宿主版本以仓库清单为准，避免把版本号写死在这里（每次升版都要改）。
+    repo_target_version = ""
+    if repo_manifest.is_file():
+        try:
+            repo_target_version = str(
+                json.loads(repo_manifest.read_text(encoding="utf-8")).get("target_app_version") or ""
+            )
+        except Exception:  # noqa: BLE001
+            repo_target_version = ""
     check(
-        "product_manifest declares 15 implemented bundled plugins for 2.0.0",
+        f"product_manifest declares 15 implemented bundled plugins for {repo_target_version or 'the target host'}",
         manifest_ok
         and entries_ok
         and len(bundled) == 15
         and len({str(entry.get("id")) for entry in bundled}) == 15
         and manifest.get("product") == "BandScope"
-        and manifest.get("target_app_version") == "2.0.0",
+        and bool(repo_target_version)
+        and manifest.get("target_app_version") == repo_target_version,
         {
             "count": len(bundled),
             "target_app_version": manifest.get("target_app_version"),
