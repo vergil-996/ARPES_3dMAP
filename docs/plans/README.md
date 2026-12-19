@@ -9,7 +9,7 @@
 - [BandScope Agent 总体实施计划](agent-dual-mode.md)（已实施，已随 v1.28.0 发布 GitHub 与 MatElab（2026-12-15）；双模式、Skill、主动澄清、目标执行、热切换授权、标准插件 API 6 与一次性计算；真实模型案例未全部通过，独立安装环境与人工视觉验收未执行，状态见主记录）
 - ~~[Agent 原路线图](agent-roadmap.md)~~ · ~~[产品与架构设计](../architecture/agent-integration.md)~~（历史记录；产品、授权和工具范围以当前主记录为准）
 - ~~[上一版插件制作计划](agent-plugin-creation.md)~~（已由 [BandScope Agent 总体实施计划](agent-dual-mode.md) 取代，仅作历史记录；原实现与验收记录 [1](agent-plugin-creation-stage1.md)、[2](agent-plugin-creation-stage2.md)、[2C](agent-plugin-creation-stage2c.md)、[3](agent-plugin-creation-stage3.md)、[4](agent-plugin-creation-stage4.md)、[5](agent-plugin-creation-stage5.md)、[6](agent-plugin-creation-stage6.md) 保留追溯；个人插件库、草稿／合成测试授权与旧制作流程已下线）
-- [BandScope Agent 通用分析能力优化实施计划](agent-general-analysis.md)（2026-12-19 · 阶段 0–3 已实施，离线回归、严格架构守护与工具目录审查通过；真实模型盲测、人工视觉与冻结包验收待执行）
+- [BandScope Agent 通用分析能力优化实施计划](agent-general-analysis.md)（2026-12-19 · 阶段 0–3 已实施并随 v2.0.2 发布，离线回归、严格架构守护与工具目录审查通过；真实模型盲测、人工视觉与冻结包验收待执行）
 - [Agent 通用科研分析优化计划](agent-scientific-analysis.md)（模型识图、[工具调用失败后的恢复](agent-scientific-analysis.md#p0-工具调用失败后的恢复)、只读探索、选区验证、一次性科研编程）
 - [Agent 会话导出（内部测试反馈用）](agent-session-export.md)（已实施（2026-12-13），改动未提交；会话右键菜单加「导出…」，导出所选会话的脱敏压缩包；条目补时间与轮次、每轮元数据、通知错误码；定向回归 179 项通过，真实窗口导出与人工检查未执行，状态见主记录）
 - [BandScope 解耦总计划](decoupling-roadmap.md)（A–E 五个方向及后续子计划入口）

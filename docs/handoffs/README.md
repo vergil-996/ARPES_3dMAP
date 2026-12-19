@@ -10,9 +10,10 @@
 | --- | --- | --- |
 | [v2.0.0 发布](v2.0.0-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | 两个安装器无 Windows 数字签名（证书 Secret 未配置，维护者裁定接受并如实记录）；干净环境断网启动两种安装版未执行；人工视觉复核、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.0 发布](v2.0.0-release.md) |
 | [v2.0.1 发布](v2.0.1-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | 签名证书为**自签**证书，用户端需导入公开证书才显示可信发布者，彻底消除提示需换公共 CA 证书再发补丁版本；客户端 `TRUSTED_SIGNER_CERT_SHA256` 暂未钉扎；干净环境断网首启、人工视觉复核、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.1 发布](v2.0.1-release.md) |
+| [v2.0.2 发布](v2.0.2-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | Agent 通用分析与插件崩溃保护已交付；签名仍为自签证书且未钉扎；真实模型自主选层盲测、干净环境断网首启、人工视觉、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.2 发布](v2.0.2-release.md) |
 | [BandScope 1.x 业务功能与交互恢复交接指令](full-pluginization-parity-prompt.md) | 按[六阶段计划](../plans/full-pluginization-parity.md)逐插件恢复和验收 | [全面插件化总计划](../plans/full-pluginization.md) |
 | Wave 5 旧单体删除后失效的 1.x 脚本（86 个，2026-12-16） | 去留待维护者确认：先保留并逐条确认 / 现在全部删除 / 永久保留并标注 1.x 遗留；清单按类别列出旧导入与文档引用 | [Wave 5 失效脚本清单](wave5-legacy-scripts.md) |
-| Agent 通用分析能力优化 | 阶段 0–3 已实施并过离线回归/架构守护/目录审查；待真实模型盲测、人工视觉与冻结包验收 | [通用分析能力优化实施计划](../plans/agent-general-analysis.md) · [交接背景](agent-general-analysis.md) |
+| Agent 通用分析能力优化 | 阶段 0–3 已实施并随 v2.0.2 发布，离线回归/架构守护/目录审查通过；待真实模型盲测、人工视觉与冻结包验收 | [通用分析能力优化实施计划](../plans/agent-general-analysis.md) · [交接背景](agent-general-analysis.md) |
 | Agent 插件工具与批量框选 | 真实模型自主选层、窗口定位和异常恢复 | [Agent 插件工具验收](agent-plugin-tools.md) |
 | BandScope Agent 双模式、Skill 与插件制作（v1.28.0 已发布 GitHub 与 MatElab，2026-12-15） | 干净 CPU 与 NVIDIA 独立安装环境验收、安装器构建、冻结包内 Agent 窗口操作、维护者人工视觉复核与真实模型未通过案例；各阶段状态与未执行项以主记录为准 | [BandScope Agent 总体实施计划](../plans/agent-dual-mode.md) |
 | Agent 找价带顶失败（2026-12-12 复盘，未定论；同一模型下内置 agent 选错能量层） | 归因归类与反事实评测（Q1–Q7）；目前只有单一会话轨迹与数值证据，对照实验未做 | [Agent 找价带顶失败](agent-vbm-slice-gap-2026-12-12.md) |
