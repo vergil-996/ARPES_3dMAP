@@ -9,7 +9,7 @@
 | 事项与适用范围 | 需要继续确认的内容 | 状态主记录 |
 | --- | --- | --- |
 | [v2.0.0 发布](v2.0.0-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | 两个安装器无 Windows 数字签名（证书 Secret 未配置，维护者裁定接受并如实记录）；干净环境断网启动两种安装版未执行；人工视觉复核、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.0 发布](v2.0.0-release.md) |
-| [v2.0.1 发布](v2.0.1-release.md)（2026-12-19 签名链路就绪，待推标签发布） | 签名证书为自签证书，用户端导入公开证书后才显示可信发布者；CI 标签构建、安装器签名验证、Release 资产校验、客户端逻辑校验与 MatElab 发布未执行 | [v2.0.1 发布](v2.0.1-release.md) |
+| [v2.0.1 发布](v2.0.1-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | 签名证书为**自签**证书，用户端需导入公开证书才显示可信发布者，彻底消除提示需换公共 CA 证书再发补丁版本；客户端 `TRUSTED_SIGNER_CERT_SHA256` 暂未钉扎；干净环境断网首启、人工视觉复核、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.1 发布](v2.0.1-release.md) |
 | [BandScope 1.x 业务功能与交互恢复交接指令](full-pluginization-parity-prompt.md) | 按[六阶段计划](../plans/full-pluginization-parity.md)逐插件恢复和验收 | [全面插件化总计划](../plans/full-pluginization.md) |
 | Wave 5 旧单体删除后失效的 1.x 脚本（86 个，2026-12-16） | 去留待维护者确认：先保留并逐条确认 / 现在全部删除 / 永久保留并标注 1.x 遗留；清单按类别列出旧导入与文档引用 | [Wave 5 失效脚本清单](wave5-legacy-scripts.md) |
 | BandScope Agent 双模式、Skill 与插件制作（v1.28.0 已发布 GitHub 与 MatElab，2026-12-15） | 干净 CPU 与 NVIDIA 独立安装环境验收、安装器构建、冻结包内 Agent 窗口操作、维护者人工视觉复核与真实模型未通过案例；各阶段状态与未执行项以主记录为准 | [BandScope Agent 总体实施计划](../plans/agent-dual-mode.md) |
