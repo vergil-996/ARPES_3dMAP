@@ -69,6 +69,8 @@ class AgentSettingsPage(QtWidgets.QWidget):
         self._loaded_once = False
         self._providers: List[Any] = []
         self._skills: List[Any] = []
+        self._fetched_models: List[str] = []
+        self._fetched_endpoint: str = ""
         layout = QtWidgets.QVBoxLayout(self)
         title = QtWidgets.QLabel("Agent 设置", self)
         title.setObjectName("bandscope_agent_settings_title")
@@ -106,16 +108,24 @@ class AgentSettingsPage(QtWidgets.QWidget):
         self.endpoint_edit = QtWidgets.QLineEdit(page)
         self.endpoint_edit.setObjectName("bandscope_agent_provider_endpoint")
         self.endpoint_edit.setPlaceholderText(ENDPOINT)
-        self.model_edit = QtWidgets.QLineEdit(page)
+        self.model_combo = WheelLockedComboBox(page)
+        self.model_combo.setObjectName("bandscope_agent_provider_model_combo")
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.model_combo.setMaxVisibleItems(16)
+        self.model_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.model_edit = self.model_combo.lineEdit()
         self.model_edit.setObjectName("bandscope_agent_provider_model")
-        self.model_edit.setPlaceholderText(MODEL + "（可从服务读取，或手动输入模型名）")
+        self.model_edit.setPlaceholderText(MODEL + "（可获取列表后下拉选择，或手动输入）")
+        self.model_edit.setStyleSheet("QLineEdit { background: transparent; border: none; padding: 0; }")
+        self.model_edit.setCompleter(None)
         self.key_edit = QtWidgets.QLineEdit(page)
         self.key_edit.setObjectName("bandscope_agent_provider_key")
         self.key_edit.setEchoMode(QtWidgets.QLineEdit.Password)
         self.key_edit.setPlaceholderText("已保存密钥留空表示不修改")
         form.addRow("显示名称", self.name_edit)
         form.addRow("接口地址", self.endpoint_edit)
-        form.addRow("模型", self.model_edit)
+        form.addRow("模型", self.model_combo)
         form.addRow("API 密钥", self.key_edit)
         layout.addLayout(form)
         self.provider_status = QtWidgets.QLabel("", page)
@@ -138,7 +148,7 @@ class AgentSettingsPage(QtWidgets.QWidget):
         layout.addLayout(row)
         return page
 
-    def refresh_providers(self) -> None:
+    def refresh_providers(self, select_id: Optional[str] = None) -> None:
         try:
             self.config.reload(emit=False)
         except Exception as exc:  # noqa: BLE001
@@ -146,16 +156,21 @@ class AgentSettingsPage(QtWidgets.QWidget):
         self._providers = list(self.config.providers)
         self.provider_list.blockSignals(True)
         self.provider_list.clear()
-        for provider in self._providers:
+        target_row = 0
+        for index, provider in enumerate(self._providers):
             active = "（当前）" if provider.id == self.config.active_id else ""
             item = QtWidgets.QListWidgetItem(f"{provider.name} · {provider.model}{active}")
             item.setToolTip(provider.endpoint)
             item.setData(QtCore.Qt.UserRole, provider.id)
             self.provider_list.addItem(item)
+            if select_id is not None and provider.id == select_id:
+                target_row = index
         self.provider_list.blockSignals(False)
         if self._providers:
-            self.provider_list.setCurrentRow(0)
-            self._provider_selected(0)
+            self.provider_list.setCurrentRow(target_row)
+            self._provider_selected(target_row)
+        else:
+            self._populate_model_choices([])
         if getattr(self.config, "unavailable", False):
             self.provider_status.setText("当前环境无法读取 Windows 凭据管理器。")
         else:
@@ -164,6 +179,21 @@ class AgentSettingsPage(QtWidgets.QWidget):
                 + (getattr(self.config.active(), 'name', '') or "未选择")
             )
         self._loaded_once = True
+
+    def _populate_model_choices(self, ids: List[str], *, text: Optional[str] = None) -> None:
+        items = [str(item) for item in (ids or ()) if str(item).strip()]
+        keep = self.model_edit.text() if text is None else str(text)
+        with QtCore.QSignalBlocker(self.model_combo):
+            self.model_combo.clear()
+            if items:
+                self.model_combo.addItems(items)
+            self.model_combo.setEditText(keep)
+        if items:
+            completer = QtWidgets.QCompleter(items, self)
+            completer.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
+            self.model_edit.setCompleter(completer)
+        else:
+            self.model_edit.setCompleter(None)
 
     def _resolve_fetch_target(self):
         endpoint = self.endpoint_edit.text().strip() or ENDPOINT
@@ -209,21 +239,27 @@ class AgentSettingsPage(QtWidgets.QWidget):
                 pass
 
     def _apply_models(self, target: str, ids: list) -> None:
+        endpoint = self.endpoint_edit.text().strip() or ENDPOINT
         self._fetching.discard(str(target or ""))
-        marker = "draft:" + (self.endpoint_edit.text().strip() or ENDPOINT)
-        self._fetching.discard(marker)
+        self._fetching.discard("draft:" + endpoint)
+        clean = [str(item) for item in ids if isinstance(item, str) and item.strip()]
         if target:
-            self.config.set_models(target, list(ids))
+            self.config.set_models(target, list(clean))
+            self._fetched_models = []
+            self._fetched_endpoint = ""
         else:
-            self._fetched_models = list(ids)
-        if ids:
-            completer = QtWidgets.QCompleter([str(item) for item in ids], self)
-            completer.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
-            self.model_edit.setCompleter(completer)
-            if not self.model_edit.text().strip():
-                self.model_edit.setText(str(ids[0]))
-            self.provider_status.setText(f"已读取 {len(ids)} 个模型。")
+            self._fetched_models = list(clean)
+            self._fetched_endpoint = endpoint
+        if clean:
+            current = self.model_edit.text().strip()
+            self._populate_model_choices(clean, text=current or clean[0])
+            self.provider_status.setText(f"已读取 {len(clean)} 个模型，可在「模型」下拉列表中选择（保存后生效）。")
+            window = self.window()
+            if (self.isVisible() and window is not None and window.isActiveWindow()
+                    and self.tabs.currentIndex() == 0):
+                self.model_combo.showPopup()
         else:
+            self._populate_model_choices([])
             self.provider_status.setText("服务未返回模型，可手动输入模型名。")
 
     def _models_failed(self, target: str, text: str) -> None:
@@ -244,15 +280,20 @@ class AgentSettingsPage(QtWidgets.QWidget):
             return
         self.name_edit.setText(provider.name)
         self.endpoint_edit.setText(provider.endpoint)
-        self.model_edit.setText(provider.model)
+        self._populate_model_choices(list(self.config.models.get(provider.id, [])), text=provider.model)
         self.key_edit.clear()
 
     def add_provider(self) -> None:
         provider_id = ProviderStore.new_id()
         self._new_id = provider_id
+        self._fetched_models = []
+        self._fetched_endpoint = ""
+        with QtCore.QSignalBlocker(self.provider_list):
+            self.provider_list.setCurrentRow(-1)
+            self.provider_list.clearSelection()
         self.name_edit.setText("")
         self.endpoint_edit.setText(ENDPOINT)
-        self.model_edit.setText(MODEL)
+        self._populate_model_choices([], text=MODEL)
         self.key_edit.clear()
         self.provider_status.setText("填写新服务后点击保存。")
 
@@ -270,13 +311,22 @@ class AgentSettingsPage(QtWidgets.QWidget):
                 fresh = None
             key = getattr(fresh, "key", "") if fresh is not None else provider.key
         candidate = Provider(provider_id, name, endpoint, model, key)
+        draft_models = (
+            list(self._fetched_models)
+            if provider is None and self._fetched_models and self._fetched_endpoint == endpoint
+            else []
+        )
         try:
             self.config.save(candidate, active=provider_id if self.config.active_id is None else None)
         except Exception as exc:  # noqa: BLE001
             self.provider_status.setText("保存失败：" + str(getattr(exc, "code", exc))[:120])
             return
+        if draft_models:
+            self.config.set_models(provider_id, draft_models)
+            self._fetched_models = []
+            self._fetched_endpoint = ""
         self._new_id = None
-        self.refresh_providers()
+        self.refresh_providers(select_id=provider_id)
         self.provider_status.setText("已保存模型服务。")
 
     def use_provider(self) -> None:

@@ -18,6 +18,7 @@ from bandscope.ui import theme
 from .cards import ENTRY_CARD_KINDS, make_card
 from .deepseek import ENDPOINT
 from .export_dialog import ExportDialog
+from .project_groups import ProjectGroupStore
 from .tools import Rejected
 from .widgets import (
     _bubble, _button, _icon_button, _line, _mono, _note,
@@ -34,6 +35,9 @@ from .widgets import (
 AGENT_DIALOG_OBJECT = "bandscope_agent_panel"
 
 _CAPTION = QtCore.Qt.UserRole + 1
+_PROJECT_MIME = "application/x-bandscope-agent-project"
+_PROJECT_KIND_ROLE = QtCore.Qt.UserRole
+_PROJECT_ID_ROLE = QtCore.Qt.UserRole + 1
 _STATE_LABELS = {
     "idle": "空闲",
     "running": "思考/执行中",
@@ -234,6 +238,82 @@ class _SessionList(QtWidgets.QListWidget):
             self.scheduleDelayedItemsLayout()
 
 
+class _ProjectTree(QtWidgets.QTreeWidget):
+    """制作中插件的轻量分组树：支持拖拽归组，单击仅选中不打断当前对话。"""
+
+    project_dropped = QtCore.pyqtSignal(str, str)
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setColumnCount(1)
+        self.setHeaderHidden(True)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setIndentation(14)
+        self.setUniformRowHeights(True)
+        self.setIconSize(QtCore.QSize(15, 15))
+        self.setTextElideMode(QtCore.Qt.ElideRight)
+        self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(QtCore.Qt.MoveAction)
+        self.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.setStyleSheet(
+            "QTreeWidget { background: transparent; border: none; outline: none; }"
+            f"QTreeWidget::item {{ padding: 4px 6px; border-radius: {theme.R_M}px; color: {theme.TEXT_1}; }}"
+            f"QTreeWidget::item:hover {{ background: {theme.BG_3}; }}"
+            f"QTreeWidget::item:selected {{ background: {theme.ACCENT_SOFT}; color: {theme.TEXT_1}; }}"
+        )
+
+    def startDrag(self, supported_actions: Any) -> None:  # noqa: N802 - Qt API
+        item = self.currentItem()
+        if item is None or item.data(0, _PROJECT_KIND_ROLE) != "project":
+            return
+        project_id = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
+        if not project_id:
+            return
+        drag = QtGui.QDrag(self)
+        mime = QtCore.QMimeData()
+        mime.setData(_PROJECT_MIME, project_id.encode("utf-8"))
+        drag.setMimeData(mime)
+        drag.exec_(QtCore.Qt.MoveAction)
+
+    def dragEnterEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        if event.mimeData().hasFormat(_PROJECT_MIME):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        if event.mimeData().hasFormat(_PROJECT_MIME):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        if not event.mimeData().hasFormat(_PROJECT_MIME):
+            event.ignore()
+            return
+        raw = bytes(event.mimeData().data(_PROJECT_MIME))
+        project_id = raw.decode("utf-8", errors="ignore").strip()
+        if not project_id:
+            event.ignore()
+            return
+        target = self.itemAt(event.pos())
+        group_id = ""
+        if target is not None:
+            if target.data(0, _PROJECT_KIND_ROLE) == "group":
+                group_id = str(target.data(0, _PROJECT_ID_ROLE) or "").strip()
+            else:
+                parent = target.parent()
+                if parent is not None and parent.data(0, _PROJECT_KIND_ROLE) == "group":
+                    group_id = str(parent.data(0, _PROJECT_ID_ROLE) or "").strip()
+        self.project_dropped.emit(project_id, group_id)
+        event.acceptProposedAction()
+
+
 class AgentDialog(QtWidgets.QDialog):
     models_ready = QtCore.pyqtSignal(str, str, list)
     config_changed = QtCore.pyqtSignal()
@@ -250,6 +330,10 @@ class AgentDialog(QtWidgets.QDialog):
         self._fetching = set()
         self._recent_signature = None
         self._recent_rows = []
+        self._recent_projects_cache = []
+        self._project_session_counts: Dict[str, int] = {}
+        self._fallback_project_groups: Optional[ProjectGroupStore] = None
+        self._updating_project_tree = False
         self._tool_items = {}
         self._tool_session_id = None
         self.models_ready.connect(self._apply_models)
@@ -259,8 +343,6 @@ class AgentDialog(QtWidgets.QDialog):
         self._rendered_signature: Any = None
         self._event_queue = deque()
         self._runtime_dirty = False
-        self._surface = "window"
-        self._collapsing = False
         self._suggest_items: List[Tuple[str, str, str, str]] = []
         self._suggest_span: Optional[Tuple[int, int]] = None
         self._suppress_suggest = False
@@ -422,9 +504,83 @@ class AgentDialog(QtWidgets.QDialog):
             f"QListWidget::item {{ padding: 6px 8px; border-radius: {theme.R_M}px; color: {theme.TEXT_1}; }}"
             f"QListWidget::item:hover {{ background: {theme.BG_3}; }}"
             f"QListWidget::item:selected {{ background: {theme.ACCENT_SOFT}; color: {theme.TEXT_1}; }}")
+        self.sessions.setMinimumHeight(120)
+
+        self.recent_panel = QtWidgets.QFrame()
+        self.recent_panel.setObjectName("recentProjects")
+        self.recent_panel.setMinimumHeight(120)
+        self.recent_panel.setStyleSheet(
+            "QFrame#recentProjects { background: transparent; border: none; }")
+        recent_layout = QtWidgets.QVBoxLayout(self.recent_panel)
+        recent_layout.setContentsMargins(0, 6, 0, 0)
+        recent_layout.setSpacing(6)
+        recent_head = QtWidgets.QHBoxLayout()
+        recent_head.setContentsMargins(2, 0, 0, 0)
+        recent_head.setSpacing(4)
+        self.projects_title = QtWidgets.QLabel("制作的插件")
+        self.projects_title.setObjectName("agent_projects_title")
+        self.projects_title.setStyleSheet(
+            f"color: {theme.TEXT_2}; font-size: 12px; font-weight: 600;")
+        self.new_project_group_button = QtWidgets.QToolButton()
+        self.new_project_group_button.setObjectName("agent_new_project_group_button")
+        self.new_project_group_button.setProperty("raisedButton", True)
+        theme.set_button_icon(self.new_project_group_button, "ic_fluent_folder_add_regular", 18)
+        self.new_project_group_button.setIconSize(QtCore.QSize(18, 18))
+        self.new_project_group_button.setToolTip("创建分组")
+        self.new_project_group_button.setAccessibleName("创建分组")
+        self.new_project_group_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.new_project_group_button.setFixedSize(24, 24)
+        self.new_project_group_button.clicked.connect(lambda: self._create_project_group_dialog())
+        self.open_projects_dir_button = QtWidgets.QToolButton()
+        self.open_projects_dir_button.setObjectName("agent_open_projects_dir_button")
+        self.open_projects_dir_button.setProperty("raisedButton", True)
+        theme.set_button_icon(self.open_projects_dir_button, "ic_fluent_folder_open_regular", 18)
+        self.open_projects_dir_button.setIconSize(QtCore.QSize(18, 18))
+        self.open_projects_dir_button.setToolTip("打开制作目录")
+        self.open_projects_dir_button.setAccessibleName("打开制作目录")
+        self.open_projects_dir_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.open_projects_dir_button.setFixedSize(24, 24)
+        self.open_projects_dir_button.clicked.connect(self._open_projects_directory)
+        recent_head.addWidget(self.projects_title, 1)
+        recent_head.addWidget(self.new_project_group_button)
+        recent_head.addWidget(self.open_projects_dir_button)
+        recent_layout.addLayout(recent_head)
+
+        self.project_tree = _ProjectTree()
+        self.project_tree.setObjectName("agent_project_tree")
+        self.project_tree.setAccessibleName("制作的插件")
+        self.project_tree.customContextMenuRequested.connect(self._project_menu)
+        self.project_tree.itemDoubleClicked.connect(self._on_project_double_clicked)
+        self.project_tree.itemExpanded.connect(
+            lambda item: self._on_project_group_expanded(item, True))
+        self.project_tree.itemCollapsed.connect(
+            lambda item: self._on_project_group_expanded(item, False))
+        self.project_tree.project_dropped.connect(self._move_project_to_group)
+        recent_layout.addWidget(self.project_tree, 1)
+
+        self.projects_empty_label = _note("还没有制作的插件。")
+        self.projects_empty_label.setObjectName("agent_projects_empty")
+        self.projects_empty_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.projects_empty_label.setStyleSheet(
+            f"color: {theme.TEXT_3}; font-size: 11px; padding: 2px 0;")
+        self.projects_empty_label.hide()
+        recent_layout.addWidget(self.projects_empty_label)
+
+        self.sidebar_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.sidebar_splitter.setObjectName("agent_sidebar_splitter")
+        self.sidebar_splitter.setChildrenCollapsible(False)
+        self.sidebar_splitter.setHandleWidth(5)
+        self.sidebar_splitter.setStyleSheet(
+            f"QSplitter#agent_sidebar_splitter::handle {{ background: transparent; border-top: 1px solid {theme.BORDER_HEX}; margin: 2px 0; }}")
+        self.sidebar_splitter.addWidget(self.sessions)
+        self.sidebar_splitter.addWidget(self.recent_panel)
+        self.sidebar_splitter.setStretchFactor(0, 1)
+        self.sidebar_splitter.setStretchFactor(1, 1)
+        self.sidebar_splitter.setSizes([340, 260])
+
         layout.addWidget(self.fresh)
         layout.addWidget(self.search)
-        layout.addWidget(self.sessions, 1)
+        layout.addWidget(self.sidebar_splitter, 1)
         self.search.textChanged.connect(self._on_search_changed)
         self.sessions.currentItemChanged.connect(self._session_selected)
         return side
@@ -466,33 +622,6 @@ class AgentDialog(QtWidgets.QDialog):
         self.scroll.verticalScrollBar().valueChanged.connect(self._follow_value)
         layout.addWidget(self.scroll, 1)
 
-        self.recent_panel = QtWidgets.QFrame()
-        self.recent_panel.setObjectName("recentProjects")
-        self.recent_panel.setStyleSheet(
-            f"QFrame#recentProjects {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER_HEX};"
-            f" border-radius: {theme.R_M}px; }}")
-        recent_layout = QtWidgets.QVBoxLayout(self.recent_panel)
-        recent_layout.setContentsMargins(12, 10, 12, 10)
-        recent_layout.setSpacing(8)
-        recent_head = QtWidgets.QHBoxLayout()
-        recent_head.setContentsMargins(0, 0, 0, 0)
-        recent_head.setSpacing(6)
-        recent_title = QtWidgets.QLabel("最近作品")
-        recent_title.setStyleSheet(theme.card_title_qss())
-        self.open_projects_dir_button = _button("打开制作目录", self._open_projects_directory,
-                                                "quiet")
-        recent_head.addWidget(recent_title)
-        recent_head.addStretch(1)
-        recent_head.addWidget(self.open_projects_dir_button)
-        recent_layout.addLayout(recent_head)
-        self.recent_body = QtWidgets.QWidget()
-        self.recent_body_layout = QtWidgets.QVBoxLayout(self.recent_body)
-        self.recent_body_layout.setContentsMargins(0, 0, 0, 0)
-        self.recent_body_layout.setSpacing(6)
-        recent_layout.addWidget(self.recent_body)
-        self.recent_panel.hide()
-        layout.addWidget(self.recent_panel)
-
         self.restore_bar = QtWidgets.QFrame()
         self.restore_bar.setObjectName("restoreBar")
         self.restore_bar.setStyleSheet(
@@ -509,6 +638,43 @@ class AgentDialog(QtWidgets.QDialog):
         restore_row.addWidget(self.restore_end_button)
         self.restore_bar.hide()
         layout.addWidget(self.restore_bar)
+
+        self._plugin_install_card_id = ""
+        self.plugin_install_bar = QtWidgets.QFrame()
+        self.plugin_install_bar.setObjectName("pluginInstallBar")
+        self.plugin_install_bar.setStyleSheet(
+            f"QFrame#pluginInstallBar {{ background: {theme.BG_2}; border: 1px solid {theme.ACCENT};"
+            f" border-radius: {theme.R_M}px; }}"
+        )
+        plugin_row = QtWidgets.QHBoxLayout(self.plugin_install_bar)
+        plugin_row.setContentsMargins(10, 6, 8, 6)
+        plugin_row.setSpacing(6)
+        self.plugin_install_label = _note("")
+        self.plugin_install_label.setObjectName("pluginInstallLabel")
+        plugin_row.addWidget(self.plugin_install_label, 1)
+        self.plugin_install_button = _button("安装", self._plugin_install_bar_install, "primary")
+        self.plugin_install_button.setObjectName("pluginInstallButton")
+        self.plugin_install_locate_button = _button("查看", self._plugin_install_bar_locate, "quiet")
+        self.plugin_install_locate_button.setObjectName("pluginInstallLocateButton")
+        self.plugin_install_dismiss_button = QtWidgets.QPushButton("×")
+        self.plugin_install_dismiss_button.setObjectName("pluginInstallDismissButton")
+        self.plugin_install_dismiss_button.setFixedSize(22, 22)
+        self.plugin_install_dismiss_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.plugin_install_dismiss_button.setAutoDefault(False)
+        self.plugin_install_dismiss_button.setDefault(False)
+        self.plugin_install_dismiss_button.setToolTip("暂不安装（内容更新后或再次请求时会重新提示）")
+        self.plugin_install_dismiss_button.setAccessibleName("暂不安装")
+        self.plugin_install_dismiss_button.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+            " font-size: 14px; padding: 0; min-width: 22px; }"
+            f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
+        )
+        self.plugin_install_dismiss_button.clicked.connect(self._plugin_install_bar_dismiss)
+        plugin_row.addWidget(self.plugin_install_button)
+        plugin_row.addWidget(self.plugin_install_locate_button)
+        plugin_row.addWidget(self.plugin_install_dismiss_button)
+        self.plugin_install_bar.hide()
+        layout.addWidget(self.plugin_install_bar)
 
         self.policy_warning = QtWidgets.QLabel(POLICY_WARNING)
         self.policy_warning.setWordWrap(True)
@@ -595,11 +761,8 @@ class AgentDialog(QtWidgets.QDialog):
         self.chips_row = ChipRow(composer)
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(4)
-        self.plus = _button("＋", self._open_skill_menu, "quiet")
-        self.plus.setFixedSize(28, 26)
-        self.plus.setStyleSheet(self.plus.styleSheet() + "QPushButton { font-size: 16px; padding: 0; }")
+        self.plus = _icon_button("ic_fluent_add_filled", "选择 Skill", self._open_skill_menu, "quiet")
         self.plus.setAccessibleName("Skill")
-        self.plus.setToolTip("选择 Skill")
         self.model = WheelLockedComboBox()
         self.model.setObjectName("agent_model_combo")
         self.model.setModel(QtGui.QStandardItemModel(self.model))
@@ -781,6 +944,7 @@ class AgentDialog(QtWidgets.QDialog):
         if dirty:
             self.refresh_sessions()
             self.refresh_restore()
+            self._sync_projects()
         signature = self._signature()
         if signature != self._rendered_signature:
             self.refresh_all()
@@ -806,18 +970,6 @@ class AgentDialog(QtWidgets.QDialog):
                     getattr(self.controller, "effort", None))
         except Exception:
             return None
-
-    def changeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
-        try:
-            super().changeEvent(event)
-        except Exception:
-            pass
-        if event.type() == QtCore.QEvent.WindowStateChange and self.isMinimized() and not self._collapsing:
-            QtCore.QTimer.singleShot(0, self._collapse_if_minimized)
-
-    def _collapse_if_minimized(self) -> None:
-        if self.isMinimized():
-            self.collapse()
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         self._save_draft()
@@ -847,9 +999,6 @@ class AgentDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         super().showEvent(event)
-        if self._surface != "window":
-            self._surface = "window"
-            self._sync_pet_wanted(False)
         if not self._timer.isActive():
             self.config.add_listener(self._on_config_changed)
             self.controller.add_listener(self._on_controller_event)
@@ -865,26 +1014,14 @@ class AgentDialog(QtWidgets.QDialog):
         self.refresh_sessions()
         self.refresh_restore()
 
-    # ------------------------------------------------------------------ 折叠/表面状态
-    def surface(self) -> str:
-        return self._surface
-
-    def _sync_pet_wanted(self, wanted: bool) -> None:
-        for label in list(getattr(self.runtime, "_pet_labels", []) or []):
-            setter = getattr(label, "set_wanted", None)
-            if callable(setter):
-                try:
-                    setter(bool(wanted))
-                except Exception:
-                    pass
-
+    # ------------------------------------------------------------------ 窗口展开与活动状态
     def activity(self) -> Tuple[str, str]:
         controller = self.controller
         if controller is None:
             return "idle", "空闲"
         state = str(getattr(controller, "state", "idle") or "idle")
         detail = _STATE_LABELS.get(state, state)
-        if state in ("waiting_permission", "waiting_question", "waiting_plan"):
+        if state in ("waiting_permission", "waiting_question", "waiting_plan", "paused"):
             return "waiting", detail
         if state in ("running", "waiting_background"):
             return "working", detail
@@ -898,22 +1035,7 @@ class AgentDialog(QtWidgets.QDialog):
             pass
         return "idle", detail
 
-    def collapse(self) -> None:
-        if self._collapsing:
-            return
-        self._collapsing = True
-        try:
-            self._save_draft()
-            self.hide()
-            self.setWindowState(QtCore.Qt.WindowNoState)
-        finally:
-            self._collapsing = False
-        self._surface = "pet"
-        self._sync_pet_wanted(True)
-
     def expand(self, *, locate: bool = True) -> None:
-        self._surface = "window"
-        self._sync_pet_wanted(False)
         if locate:
             try:
                 waiting = self.runtime.waiting_sessions()
@@ -924,9 +1046,15 @@ class AgentDialog(QtWidgets.QDialog):
                     self._select_session(str(target.get("session_id")))
             except Exception:
                 pass
-        self.showNormal()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
         self.raise_()
         self.activateWindow()
+        # 顶栏按钮或状态灯点击发生在主窗口上：在本次事件循环收尾后再补一次置前与激活，
+        # 避免主窗口收尾焦点时把 Agent 对话框反压下去造成闪烁。
+        QtCore.QTimer.singleShot(0, self._bring_to_front)
         self.refresh_sessions()
         self.refresh_restore()
         self.refresh_all()
@@ -935,9 +1063,11 @@ class AgentDialog(QtWidgets.QDialog):
         except Exception:
             pass
 
-    def hide_pet(self) -> None:
-        self._surface = "hidden"
-        self._sync_pet_wanted(False)
+    def _bring_to_front(self) -> None:
+        if not self.isVisible():
+            return
+        self.raise_()
+        self.activateWindow()
 
     # ------------------------------------------------------------------ 控制器绑定
     def _session_id(self) -> str:
@@ -1147,6 +1277,7 @@ class AgentDialog(QtWidgets.QDialog):
         self._sync_hint()
         self._sync_chips()
         self.refresh_restore()
+        self.refresh_plugin_install_bar()
         self._rendered_signature = self._signature()
 
     def _show_send_hint(self, text: str, code: str = "") -> None:
@@ -1192,6 +1323,60 @@ class AgentDialog(QtWidgets.QDialog):
         self._rendered_signature = None
         self.refresh_all()
         return result
+
+    def refresh_plugin_install_bar(self) -> None:
+        controller = self.controller
+        card = controller.pending_install_card() if controller is not None and hasattr(controller, "pending_install_card") else None
+        if not card:
+            self._plugin_install_card_id = ""
+            self.plugin_install_bar.setVisible(False)
+            return
+        self._plugin_install_card_id = str(card.get("card_id") or "")
+        info = controller._plugin_install_info(card)
+        project = card.get("project") if isinstance(card.get("project"), Mapping) else {}
+        name = str(project.get("name") or card.get("name") or card.get("project_id") or "插件").strip()
+        version = info["version"]
+        installed = info["installed_version"]
+        parts = [name]
+        if info["trial_loaded"]:
+            parts.append(f"试用 v{version}" if version else "当前试用中")
+        elif version:
+            parts.append(f"v{version}")
+        if info["can_update"]:
+            parts.append(f"可更新（已安装 v{installed}）")
+            self.plugin_install_button.setText("更新安装")
+        else:
+            parts.append("未安装到「已安装插件」")
+            self.plugin_install_button.setText("安装")
+        reason = str(card.get("install_reason") or "").strip()
+        self.plugin_install_label.setText(" · ".join(parts))
+        self.plugin_install_bar.setToolTip(reason or "点击安装即可加入「已安装插件」，下次启动自动加载。")
+        self.plugin_install_bar.setVisible(True)
+
+    def _plugin_install_bar_install(self) -> Any:
+        card_id = self._plugin_install_card_id
+        if not card_id:
+            return None
+        return self._dispatch("plugin_action", card_id, "install")
+
+    def _plugin_install_bar_locate(self) -> None:
+        card_id = self._plugin_install_card_id
+        widget = self._feed_cards.get(card_id) if card_id else None
+        if widget is None:
+            return
+        self._follow = False
+        try:
+            self.feed_scroll.ensureWidgetVisible(widget, 0, 24)
+        except Exception:
+            pass
+
+    def _plugin_install_bar_dismiss(self) -> None:
+        card_id = self._plugin_install_card_id
+        if not card_id or self.controller is None:
+            return
+        self.controller.dismiss_plugin_install(card_id)
+        self._rendered_signature = None
+        self.refresh_all()
 
     # ------------------------------------------------------------------ 控制与占用
     def _style_go(self, stop: bool) -> None:
@@ -1433,34 +1618,89 @@ class AgentDialog(QtWidgets.QDialog):
             self.hint.clear()
             self.hint.hide()
 
+    def _project_groups_store(self) -> ProjectGroupStore:
+        store = getattr(self.runtime, "project_groups", None)
+        if store is not None:
+            return store
+        if self._fallback_project_groups is None:
+            data_dir = Path(getattr(self.runtime, "data_dir", Path.cwd() / ".local" / "agent-data"))
+            self._fallback_project_groups = ProjectGroupStore(data_dir / "project_groups.json")
+        return self._fallback_project_groups
+
+    def _project_sessions_map(self) -> Tuple[Dict[str, str], Dict[str, int]]:
+        latest: Dict[str, str] = {}
+        counts: Dict[str, int] = {}
+        try:
+            summaries = list(self.runtime.list_sessions_summary() or [])
+        except Exception:
+            summaries = []
+        for item in summaries:
+            pid = str(item.get("project_id") or "").strip()
+            sid = str(item.get("session_id") or "").strip()
+            if not pid or not sid:
+                continue
+            counts[pid] = counts.get(pid, 0) + 1
+            if pid not in latest:
+                latest[pid] = sid
+        return latest, counts
+
     def _sync_projects(self, *, force: bool = False) -> None:
         session = self.controller.session
         bound = session.project_id
-        recent = session.work_mode == "authoring" and not session.entries
-        signature = (session.id, bound, recent)
+        self.recent_panel.setVisible(True)
+        try:
+            projects = list(self.runtime.projects.list_projects()["projects"])
+        except Exception:
+            projects = []
+        rows = [
+            dict(
+                item,
+                project_id=str(item.get("project_id") or item.get("id") or ""),
+                modified=item.get("modified_at", item.get("modified", 0)),
+            )
+            for item in projects
+            if str(item.get("project_id") or item.get("id") or "").strip()
+        ]
+        rows.sort(key=lambda item: item["modified"] or 0, reverse=True)
+        try:
+            installed = self.runtime.installed_project_versions(
+                item["project_id"] for item in rows
+            )
+        except Exception:
+            installed = {}
+        for item in rows:
+            item.setdefault("installed_version", installed.get(item["project_id"], ""))
+        _, counts = self._project_sessions_map()
+        store = self._project_groups_store()
+        rows_sig = tuple(
+            (
+                item["project_id"],
+                str(item.get("name") or ""),
+                str(item.get("version") or ""),
+                str(item.get("description") or ""),
+                float(item.get("modified") or 0),
+                str(item.get("installed_version") or ""),
+                bool(item.get("complete", True)),
+                str(item.get("error") or ""),
+                counts.get(item["project_id"], 0),
+            )
+            for item in rows
+        )
+        signature = (session.id, bound, store.signature(), rows_sig)
         if not force and self._recent_signature == signature:
             return
         self._recent_signature = signature
-        self.recent_panel.setVisible(recent)
+        self._recent_projects_cache = rows
+        self._project_session_counts = counts
+        self._render_recent_panel()
+
         self.project_chip.hide()
-        if not bound and not recent:
-            return
-        try:
-            projects = self.runtime.projects.list_projects()["projects"]
-        except OSError:
-            projects = []
-        rows = [dict(item, project_id=item.get("project_id") or item.get("id"),
-                     modified=item.get("modified_at", item.get("modified", 0))) for item in projects]
-        if recent:
-            self._recent_projects_cache = sorted(rows, key=lambda item: item["modified"] or 0, reverse=True)[:8]
-            installed = self.runtime.installed_project_versions(item["project_id"] for item in self._recent_projects_cache)
-            for item in self._recent_projects_cache:
-                item.setdefault("installed_version", installed.get(item["project_id"], ""))
-            self._render_recent_panel()
         if not bound:
             return
-        project = next((item for item in rows if item["project_id"] == bound),
-                       {"project_id": bound, "missing": True})
+        project = next(
+            (item for item in rows if item["project_id"] == bound),
+            {"project_id": bound, "missing": True},
+        )
         pid = str(project.get("project_id") or "")
         name = str(project.get("name") or "").strip()
         version = str(project.get("version") or "").strip()
@@ -1481,7 +1721,7 @@ class AgentDialog(QtWidgets.QDialog):
 
     def _clear_project(self) -> None:
         self.controller.set_project(None)
-        self._sync_projects()
+        self._sync_projects(force=True)
 
     def _continue_project(self, project_id: str) -> bool:
         ok = self.controller.set_project(project_id)
@@ -1489,6 +1729,70 @@ class AgentDialog(QtWidgets.QDialog):
             self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
         self._sync_projects(force=True)
         return ok
+
+    def _find_recent_session_for_project(self, project_id: str) -> Optional[str]:
+        pid = str(project_id or "").strip()
+        if not pid:
+            return None
+        latest, _ = self._project_sessions_map()
+        return latest.get(pid)
+
+    def _ensure_authoring_mode(self) -> bool:
+        current = str(getattr(self.controller.session, "work_mode", "analysis") or "analysis")
+        if current == "authoring":
+            self._sync_work_mode()
+            return True
+        if self._work_mode_locked():
+            self._show_send_hint(_WORK_MODE_LOCK_MESSAGE, "busy")
+            self._sync_work_mode()
+            return False
+        result = self.set_mode("authoring")
+        return bool(result.get("ok"))
+
+    def _project_display_name(self, project_id: str) -> str:
+        pid = str(project_id or "").strip()
+        item = next((row for row in self._recent_projects_cache if row.get("project_id") == pid), None)
+        if item is not None:
+            name = str(item.get("name") or "").strip()
+            if name:
+                return name
+        return pid or "未命名插件"
+
+    def _open_project_recent_session(self, project_id: str) -> bool:
+        pid = str(project_id or "").strip()
+        if not pid or not self.runtime.projects.exists(pid):
+            self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
+            return False
+        recent_sid = self._find_recent_session_for_project(pid)
+        if not recent_sid:
+            return self._open_project_new_session(pid)
+        if recent_sid != self._session_id():
+            if not self._select_session(recent_sid):
+                return self._open_project_new_session(pid)
+        if str(getattr(self.controller.session, "project_id", "") or "") != pid:
+            self.controller.set_project(pid)
+        self._ensure_authoring_mode()
+        self._sync_projects(force=True)
+        self.input.setFocus()
+        return True
+
+    def _open_project_new_session(self, project_id: str) -> bool:
+        pid = str(project_id or "").strip()
+        if not pid or not self.runtime.projects.exists(pid):
+            self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
+            return False
+        name = self._project_display_name(pid)
+        title = f"制作 {name}"[:30]
+        self.new_session(title=title, work_mode="authoring", persist=True)
+        ok = self.controller.set_project(pid)
+        if not ok:
+            self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
+            return False
+        self._sync_work_mode()
+        self.refresh_sessions()
+        self._sync_projects(force=True)
+        self.input.setFocus()
+        return True
 
     def _open_projects_directory(self) -> None:
         folder = self.runtime.projects.root
@@ -1500,67 +1804,312 @@ class AgentDialog(QtWidgets.QDialog):
             pass
         self._show_send_hint("无法打开制作目录。")
 
-    def _render_recent_panel(self):
-        while self.recent_body_layout.count():
-            item = self.recent_body_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.hide()
-                widget.setParent(None)
-                widget.deleteLater()
-        self._recent_rows = []
-        items = self._recent_projects_cache
-        if not items:
-            self.recent_body_layout.addWidget(_note("还没有制作过的作品。"))
+    def _open_project_directory(self, project_id: str) -> None:
+        folder = self.runtime.projects.project_dir(project_id)
+        if not folder.is_dir():
+            self._open_projects_directory()
             return
-        bound_id = self.controller.session.project_id
-        for item in items:
-            pid = str(item.get("project_id") or "")
-            name = str(item.get("name") or pid or "未命名作品")
-            version = str(item.get("version") or "")
-            row = QtWidgets.QFrame()
-            row.setObjectName("recentRow")
-            row.setStyleSheet(
-                f"QFrame#recentRow {{ background: {theme.BG_3}; border: 1px solid {theme.BORDER_HEX};"
-                f" border-radius: {theme.R_M}px; }}")
-            row_layout = QtWidgets.QHBoxLayout(row)
-            row_layout.setContentsMargins(8, 6, 8, 6)
-            row_layout.setSpacing(8)
-            text_col = QtWidgets.QVBoxLayout()
-            text_col.setContentsMargins(0, 0, 0, 0)
-            text_col.setSpacing(2)
-            title_parts = [name]
-            if version:
-                title_parts.append(f"v{version}")
-            if pid and pid == bound_id:
-                title_parts.append("（当前绑定）")
-            title_label = QtWidgets.QLabel(" ".join(title_parts))
-            title_label.setTextFormat(QtCore.Qt.PlainText)
-            title_label.setStyleSheet(
-                f"color: {theme.TEXT_1}; font-size: 12px; font-weight: 600;")
-            title_label.setToolTip(pid)
-            text_col.addWidget(title_label)
-            meta_parts = []
-            modified = item.get("modified")
-            if isinstance(modified, (int, float)) and not isinstance(modified, bool) and modified > 0:
-                meta_parts.append(time.strftime("%Y-%m-%d %H:%M", time.localtime(modified)))
-            installed = str(item.get("installed_version") or "").strip()
-            if installed:
-                meta_parts.append(f"已安装 v{installed}")
-            else:
-                meta_parts.append("未安装")
-            if item.get("complete") is False:
-                meta_parts.append("工程不完整")
-            meta_label = _note(" · ".join(meta_parts))
-            meta_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-            text_col.addWidget(meta_label)
-            row_layout.addLayout(text_col, 1)
-            button = _button("继续", lambda _checked=False, p=pid: self._continue_project(p),
-                             "secondary")
-            button.setProperty("projectId", pid)
-            row_layout.addWidget(button)
-            self.recent_body_layout.addWidget(row)
-            self._recent_rows.append({"project": dict(item), "button": button, "widget": row})
+        try:
+            if QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(folder))):
+                return
+        except OSError:
+            pass
+        self._show_send_hint("无法打开插件工程目录。")
+
+    def _create_project_group_dialog(self, *, assign_project_id: str = "") -> Optional[Dict[str, str]]:
+        text, ok = QtWidgets.QInputDialog.getText(self, "创建分组", "分组名称")
+        if not ok or not str(text or "").strip():
+            return None
+        store = self._project_groups_store()
+        group = store.create_group(str(text).strip())
+        if group is None:
+            return None
+        if assign_project_id:
+            store.assign_project(assign_project_id, group["id"])
+        self._sync_projects(force=True)
+        return group
+
+    def _rename_project_group_dialog(self, group_id: str) -> bool:
+        store = self._project_groups_store()
+        current = next((g for g in store.groups() if g["id"] == group_id), None)
+        if current is None:
+            return False
+        text, ok = QtWidgets.QInputDialog.getText(
+            self, "重命名分组", "分组名称", text=current["name"]
+        )
+        if not ok or not str(text or "").strip():
+            return False
+        changed = store.rename_group(group_id, str(text).strip())
+        if changed:
+            self._sync_projects(force=True)
+        return changed
+
+    def _delete_project_group(self, group_id: str) -> bool:
+        store = self._project_groups_store()
+        changed = store.delete_group(group_id)
+        if changed:
+            self._sync_projects(force=True)
+        return changed
+
+    def _move_project_to_group(self, project_id: str, group_id: str) -> bool:
+        store = self._project_groups_store()
+        ok = store.assign_project(project_id, group_id or None)
+        if ok:
+            if group_id:
+                store.set_expanded(group_id, True)
+            self._sync_projects(force=True)
+        return ok
+
+    def _on_project_group_expanded(self, item: Any, expanded: bool) -> None:
+        if self._updating_project_tree or item is None:
+            return
+        if item.data(0, _PROJECT_KIND_ROLE) != "group":
+            return
+        gid = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
+        if gid:
+            self._project_groups_store().set_expanded(gid, expanded)
+
+    def _on_project_double_clicked(self, item: Any, _column: int = 0) -> None:
+        if item is None:
+            return
+        if item.data(0, _PROJECT_KIND_ROLE) != "project":
+            return
+        pid = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
+        if pid:
+            self._open_project_recent_session(pid)
+
+    def _project_menu_for(self, pos: Any) -> Optional[QtWidgets.QMenu]:
+        item = self.project_tree.itemAt(pos)
+        store = self._project_groups_store()
+        menu = QtWidgets.QMenu(self)
+        if item is not None and item.data(0, _PROJECT_KIND_ROLE) == "project":
+            pid = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
+            open_recent = menu.addAction("回到最近会话")
+            open_recent.triggered.connect(
+                lambda _checked=False, p=pid: self._open_project_recent_session(p)
+            )
+            new_sess = menu.addAction("新建会话")
+            new_sess.triggered.connect(
+                lambda _checked=False, p=pid: self._open_project_new_session(p)
+            )
+            menu.addSeparator()
+            move_menu = menu.addMenu("移到分组")
+            current_gid = store.group_of(pid)
+            groups = store.groups()
+            for grp in groups:
+                gid = grp["id"]
+                act = move_menu.addAction(grp["name"])
+                act.setCheckable(True)
+                act.setChecked(gid == current_gid)
+                act.triggered.connect(
+                    lambda _checked=False, p=pid, g=gid: self._move_project_to_group(p, g)
+                )
+            if groups:
+                move_menu.addSeparator()
+            ungrouped = move_menu.addAction("未分组")
+            ungrouped.setCheckable(True)
+            ungrouped.setChecked(not current_gid)
+            ungrouped.triggered.connect(
+                lambda _checked=False, p=pid: self._move_project_to_group(p, "")
+            )
+            move_menu.addSeparator()
+            create_and_move = move_menu.addAction("创建分组…")
+            create_and_move.triggered.connect(
+                lambda _checked=False, p=pid: self._create_project_group_dialog(assign_project_id=p)
+            )
+            menu.addSeparator()
+            open_dir = menu.addAction("打开工程目录")
+            open_dir.triggered.connect(
+                lambda _checked=False, p=pid: self._open_project_directory(p)
+            )
+            return menu
+        if item is not None and item.data(0, _PROJECT_KIND_ROLE) == "group":
+            gid = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
+            create_act = menu.addAction("创建分组")
+            create_act.triggered.connect(lambda _checked=False: self._create_project_group_dialog())
+            rename_act = menu.addAction("重命名分组")
+            rename_act.triggered.connect(
+                lambda _checked=False, g=gid: self._rename_project_group_dialog(g)
+            )
+            delete_act = menu.addAction("删除分组（保留插件）")
+            delete_act.triggered.connect(
+                lambda _checked=False, g=gid: self._delete_project_group(g)
+            )
+            return menu
+        create_act = menu.addAction("创建分组")
+        create_act.triggered.connect(lambda _checked=False: self._create_project_group_dialog())
+        open_dir = menu.addAction("打开制作目录")
+        open_dir.triggered.connect(self._open_projects_directory)
+        refresh_act = menu.addAction("刷新")
+        refresh_act.triggered.connect(lambda _checked=False: self._sync_projects(force=True))
+        return menu
+
+    def _project_menu(self, pos: Any) -> None:
+        menu = self._project_menu_for(pos)
+        if menu is None:
+            return
+        menu.exec_(self.project_tree.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    @staticmethod
+    def _project_tooltip(item: Mapping[str, Any], *, bound: bool, session_count: int) -> str:
+        pid = str(item.get("project_id") or "")
+        name = str(item.get("name") or pid or "未命名插件").strip()
+        version = str(item.get("version") or "").strip()
+        desc = str(item.get("description") or "").strip()
+        installed = str(item.get("installed_version") or "").strip()
+        error = str(item.get("error") or "").strip()
+        complete = item.get("complete")
+        modified = item.get("modified")
+
+        header = f"{name} (v{version})" if version else name
+        lines = [header]
+        if pid:
+            lines.append(f"ID：{pid}")
+        if desc:
+            lines.append(f"简介：{desc}")
+        status_parts = []
+        if installed:
+            status_parts.append(f"已安装 v{installed}")
+        else:
+            status_parts.append("未安装")
+        if complete is False:
+            status_parts.append("工程不完整")
+        if error:
+            status_parts.append(f"错误：{error}")
+        lines.append("状态：" + " · ".join(status_parts))
+        if isinstance(modified, (int, float)) and not isinstance(modified, bool) and modified > 0:
+            lines.append("更新时间：" + time.strftime("%Y-%m-%d %H:%M", time.localtime(modified)))
+        lines.append(f"关联会话：{session_count} 个")
+        if bound:
+            lines.append("当前会话已绑定")
+        lines.append("双击回到最近会话，右键查看更多操作")
+        return "\n".join(lines)
+
+    def _build_project_tree_item(
+        self, item: Mapping[str, Any], *, bound_id: str
+    ) -> QtWidgets.QTreeWidgetItem:
+        pid = str(item.get("project_id") or "")
+        name = str(item.get("name") or pid or "未命名插件").strip()
+        bound = bool(pid and pid == bound_id)
+        installed = str(item.get("installed_version") or "").strip()
+        error = str(item.get("error") or "").strip()
+        incomplete = item.get("complete") is False or bool(error)
+        session_count = int(self._project_session_counts.get(pid, 0))
+
+        if bound:
+            label = f"● {name}"
+            icon_color = theme.ACCENT
+            text_color = theme.TEXT_1
+        elif incomplete:
+            label = f"! {name}"
+            icon_color = theme.WARNING
+            text_color = theme.WARNING
+        elif installed:
+            label = name
+            icon_color = theme.TEXT_1
+            text_color = theme.TEXT_1
+        else:
+            label = name
+            icon_color = theme.TEXT_3
+            text_color = theme.TEXT_2
+
+        node = QtWidgets.QTreeWidgetItem([label])
+        node.setData(0, _PROJECT_KIND_ROLE, "project")
+        node.setData(0, _PROJECT_ID_ROLE, pid)
+        node.setIcon(0, theme.fluent_icon("ic_fluent_puzzle_piece_regular", 15, icon_color))
+        node.setForeground(0, QtGui.QColor(text_color))
+        node.setFlags(
+            QtCore.Qt.ItemIsEnabled
+            | QtCore.Qt.ItemIsSelectable
+            | QtCore.Qt.ItemIsDragEnabled
+        )
+        font = node.font(0)
+        font.setBold(bound)
+        node.setFont(0, font)
+        node.setToolTip(0, self._project_tooltip(item, bound=bound, session_count=session_count))
+        return node
+
+    def _render_recent_panel(self) -> None:
+        tree = self.project_tree
+        selected_key = None
+        current = tree.currentItem()
+        if current is not None:
+            selected_key = (
+                current.data(0, _PROJECT_KIND_ROLE),
+                str(current.data(0, _PROJECT_ID_ROLE) or ""),
+            )
+        bar = tree.verticalScrollBar()
+        old_scroll = bar.value()
+        store = self._project_groups_store()
+        groups = store.groups()
+        items = list(self._recent_projects_cache)
+        bound_id = str(getattr(self.controller.session, "project_id", "") or "")
+
+        self._updating_project_tree = True
+        try:
+            tree.blockSignals(True)
+            tree.clear()
+            self._recent_rows = []
+            grouped: Dict[str, List[Mapping[str, Any]]] = {g["id"]: [] for g in groups}
+            ungrouped: List[Mapping[str, Any]] = []
+            for item in items:
+                pid = str(item.get("project_id") or "")
+                gid = store.group_of(pid)
+                if gid in grouped:
+                    grouped[gid].append(item)
+                else:
+                    ungrouped.append(item)
+
+            restore_item = None
+            for grp in groups:
+                gid = grp["id"]
+                gname = grp["name"]
+                members = grouped[gid]
+                gnode = QtWidgets.QTreeWidgetItem([f"{gname} ({len(members)})"])
+                gnode.setData(0, _PROJECT_KIND_ROLE, "group")
+                gnode.setData(0, _PROJECT_ID_ROLE, gid)
+                gnode.setIcon(0, theme.fluent_icon("ic_fluent_folder_regular", 15, theme.TEXT_2))
+                gnode.setForeground(0, QtGui.QColor(theme.TEXT_2))
+                gfont = gnode.font(0)
+                gfont.setBold(True)
+                gnode.setFont(0, gfont)
+                gnode.setFlags(
+                    QtCore.Qt.ItemIsEnabled
+                    | QtCore.Qt.ItemIsSelectable
+                    | QtCore.Qt.ItemIsDropEnabled
+                )
+                gnode.setToolTip(0, f"分组：{gname}\n包含 {len(members)} 个插件")
+                tree.addTopLevelItem(gnode)
+                for member in members:
+                    node = self._build_project_tree_item(member, bound_id=bound_id)
+                    gnode.addChild(node)
+                    self._recent_rows.append({"project": dict(member), "item": node})
+                    if selected_key == ("project", str(member.get("project_id") or "")):
+                        restore_item = node
+                gnode.setExpanded(store.is_expanded(gid, default=True))
+                if selected_key == ("group", gid):
+                    restore_item = gnode
+
+            for member in ungrouped:
+                node = self._build_project_tree_item(member, bound_id=bound_id)
+                tree.addTopLevelItem(node)
+                self._recent_rows.append({"project": dict(member), "item": node})
+                if selected_key == ("project", str(member.get("project_id") or "")):
+                    restore_item = node
+
+            if restore_item is not None:
+                tree.setCurrentItem(restore_item)
+            tree.blockSignals(False)
+        finally:
+            self._updating_project_tree = False
+
+        self.projects_empty_label.setVisible(not items)
+        target_scroll = min(old_scroll, bar.maximum())
+        if bar.value() != target_scroll:
+            bar.blockSignals(True)
+            bar.setValue(target_scroll)
+            bar.blockSignals(False)
 
     # ------------------------------------------------------------------ 会话列表
     def _on_search_changed(self, _text: str) -> None:
@@ -2044,6 +2593,7 @@ class AgentDialog(QtWidgets.QDialog):
     def _enable_mcp(self) -> Dict[str, Any]:
         started = self.runtime.start_mcp() if hasattr(self.runtime, "start_mcp") else {"ok": False}
         if started.get("ok"):
+            self.runtime.confirm_mcp_image = self._confirm
             try:
                 self.runtime._publish("builtin.agent.mcp_state", {"enabled": True, "target": started.get("target")})
             except Exception:
@@ -2206,38 +2756,49 @@ class AgentDialog(QtWidgets.QDialog):
             return str(card)
 
     def _sync_card_widgets(self, force: bool = False) -> None:
-        # 控制器将卡片的每次更新追加到历史。首次出现决定位置，最后一次决定内容。
+        # 控制器将卡片的每次更新追加到历史。首次出现决定位置，带 reanchor 标记的更新移到最新处，最后一次决定内容。
         cards = {}
-        positions = {}
-        row = 0
+        order: List[str] = []
         for entry in self.controller.session.entries:
             if entry.get("kind") not in _CARD_KINDS:
-                row += 1
+                order.append("__non_card__")
                 continue
             card_id = entry.get("card_id") or entry.get("id")
             if not card_id:
                 continue
-            if card_id not in positions:
-                positions[card_id] = row
-                row += 1
+            if card_id not in cards:
+                order.append(card_id)
+            elif entry.get("reanchor"):
+                if card_id in order:
+                    order.remove(card_id)
+                order.append(card_id)
             cards[card_id] = entry
+        positions = {cid: idx for idx, cid in enumerate(order) if cid != "__non_card__"}
         cards.update(self.controller.cards)
         latest = next((key for key in reversed(cards) if cards[key].get("kind") == "plan"), None)
         for key, card in cards.items():
             live = key in self.controller.cards
             active = card.get("kind") != "plan" or key == latest
-            signature = (self._card_sig(card), active, live)
-            if not force and self._feed_card_sigs.get(key) == signature:
-                continue
+            target_pos = positions.get(key, self.feed_layout.indexOf(self.hint))
             widget = self._feed_cards.get(key)
+            current_pos = self.feed_layout.indexOf(widget) if widget is not None else -1
+            needs_move = widget is not None and current_pos >= 0 and current_pos != target_pos
+            signature = (self._card_sig(card), active, live, target_pos)
+            if not force and not needs_move and self._feed_card_sigs.get(key) == signature:
+                continue
+            hint_pos = self.feed_layout.indexOf(self.hint)
             if widget is None:
                 widget = make_card(card, self._dispatch, active=active, parent=self.feed)
-                self.feed_layout.insertWidget(positions.get(key, self.feed_layout.indexOf(self.hint)), widget)
+                self.feed_layout.insertWidget(min(target_pos, hint_pos), widget)
                 self._feed_cards[key] = widget
             else:
                 if card.get("kind") == "plan":
                     widget.active = active
                 widget.update_card(card)
+                if needs_move:
+                    self.feed_layout.removeWidget(widget)
+                    hint_pos = self.feed_layout.indexOf(self.hint)
+                    self.feed_layout.insertWidget(min(target_pos, hint_pos), widget)
             # 重启后旧记录只供回看，不能用过期的许可调用新会话的工具。
             if not live and card.get("status") == "open":
                 widget.setEnabled(False)
@@ -2926,8 +3487,8 @@ class AgentDialog(QtWidgets.QDialog):
         return result
 
 
-def create_agent_panel(runtime: Any) -> AgentDialog:
-    return AgentDialog(runtime)
+def create_agent_panel(runtime: Any, *, parent: Optional[QtWidgets.QWidget] = None) -> AgentDialog:
+    return AgentDialog(runtime, parent=parent)
 
 
 __all__ = ["AgentDialog", "create_agent_panel", "AGENT_DIALOG_OBJECT", "POLICY_WARNING"]

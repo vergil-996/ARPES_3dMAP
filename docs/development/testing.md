@@ -89,6 +89,12 @@ python scripts/validation/v2_numeric_baseline.py --compare .local/outputs/v2-bas
 
 新测试不得依赖本机实验文件、用户注册表设置或已安装插件；复用上述合成数据与隔离辅助。加载 NPZ 时后台摘要线程在 Windows 上可能短暂持有文件句柄，`tests/__init__.py` 对 `TemporaryDirectory` 清理做 5 秒有界重试（仅清理动作，断言不变）；不要通过删除断言绕过。
 
+## Agent 工具审查与离线验收
+
+从仓库根目录执行 `python -m scripts.validation.audit_agent_tools`。脚本使用临时内核目录，加载随附插件和四个仓库内的独立官方插件，核对目录、入口、MCP 参数、非法字段拒绝、独立插件停用和重新加载。结果写入 `.local/outputs/agent-catalog.json`。目录审查不代表所有动作都已实际执行。
+
+附加 `--wse2` 时，脚本从默认样本提取 0 fs 帧，沿用[价带顶复盘](../handoffs/agent-vbm-slice-gap-2026-12-12.md)的独立参考位置，在 E 索引 96–100 投影上寻峰。通过脚本模拟模型回复，走对话控制器、工具授权、后台计算与插件命令。要求六个峰与六个参考区一一对应，各中心距参考位置小于 0.18 Å⁻¹，并核对 18 个逐层峰值和最终框选范围。输出 `.local/outputs/agent-wse2.json` 和由选区回读结果绘制的 `agent-wse2.png`。此项不调用外部模型，不能替代自主选择能量窗或桌面窗口视觉验收。
+
 ## 真实数据与视觉验收（1.x 历史遗留说明）
 
 `scripts/validation/` 与 `scripts/diagnostics/` 中仍有 86 个依赖已删除 1.x 模块（旧单体、旧插件宿主、旧 Agent、旧业务控件与 1.x 测试支撑件）的脚本。它们**属于 1.x 历史遗留、已失效**，**尚未删除**，去留由维护者确认，清单与逐条依赖见 [Wave 5 旧脚本清单](../handoffs/wave5-legacy-scripts.md)。不要按旧文档或旧交接运行这些脚本，也不要把它们写成仍可用的现行验收入口。

@@ -144,8 +144,9 @@ class CoordinatePopup(QFrame):
         self.adjustSize()
         self.reposition(global_center)
         self._hide_timer.stop()
-        if layer_blocked(slider.window()):
-            # 别的顶层窗口在前：坐标浮窗不能压在它上面。
+        host = slider.window()
+        if layer_blocked(host) or host.isMinimized():
+            # 别的顶层窗口在前或宿主已最小化：坐标浮窗不能压在桌面上。
             self.hide()
             return
         self.show()

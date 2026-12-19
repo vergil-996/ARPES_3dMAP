@@ -152,8 +152,8 @@ class Tool:
                 raise invalid("image_id", "标点、指定面板或放大时必须引用原图")
         if "operation" in self.properties and "operation" in args:
             op = args.get("operation")
-            if args.keys() & {"layers", "extrema"} and op != "peaks":
-                raise invalid("operation", "layers 和 extrema 只用于 peaks")
+            if args.keys() & {"layers", "extrema", "grouped", "min_distance"} and op != "peaks":
+                raise invalid("operation", "layers、grouped、min_distance 和 extrema 只用于 peaks")
             if "axis" in args and op in ("stats", "scan"):
                 raise invalid("axis", "stats 和 scan 请省略 axis")
             if "border" in args and op == "scan":
@@ -263,7 +263,7 @@ _INTERACTION_TOOLS = ("ask_user", "present_plan", "update_goal", "propose_skill"
 
 def is_write(name: str, args: Any) -> bool:
     args = args if isinstance(args, dict) else {}
-    if name in _INTERACTION_TOOLS:
+    if name in _INTERACTION_TOOLS or name == "request_install_project":
         return False
     if name in _AUTHORING_READ:
         return False
@@ -328,6 +328,9 @@ MEASUREMENT = {
               "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}},
     "layers": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": True,
                "items": {"type": "integer", "minimum": 0}},
+    "min_distance": {"type": "integer", "minimum": 1, "maximum": 4096,
+                     "description": "peaks 投影网格中两峰最小欧氏距离（索引），默认 1，按强度优先保留"},
+    "grouped": {"type": "boolean", "description": "peaks 按每个框及各指定层分别寻峰，最多 64 组"},
     "extrema": {"type": "string", "enum": ["max", "min"]},
     "border": {"type": "integer", "minimum": 1, "maximum": 16},
 }
@@ -429,12 +432,20 @@ _TOOL_DICT: Dict[str, Tool] = {
         TARGET, (), op_class=AuthorizationClass.READ,
     ),
     "observe_plot": Tool(
-        "只读观察已授权数据并生成带参考网格的 PNG（不改页面与选区）。3D 页可选 xy/xz/yz 切面与层号；"
+        "只读观察已授权数据并生成带参考网格的 PNG（不改页面与选区）。3D 页可选 xy/xz/yz 切面与层号，或 plane='ortho' 一次查看俯视+侧视三向切面；"
+        "传 show_selections=true / include_draft_selections=true 可叠加当前全部正式与临时选区框。"
         "2D/1D 页省略 plane/indices。复看原图或圈选时传同一目标与 revision，并给出 image_id、panel（1 起）、"
         "region=[u,v] 或 [左,上,右,下]（0–1 归一化，u 在顶部向右、v 在右侧向下）；可选 zoom=true。",
-        {**VERSIONED, "plane": {"type": "string", "enum": ["xy", "xz", "yz"]},
+        {**VERSIONED, "plane": {"type": "string", "enum": ["xy", "xz", "yz", "ortho"]},
          "indices": {"type": "array", "items": {"type": "integer", "minimum": 0},
                      "minItems": 1, "maxItems": 12, "uniqueItems": True},
+         "ortho_indices": {"type": "object", "properties": {
+             "X": {"type": "integer", "minimum": 0},
+             "Y": {"type": "integer", "minimum": 0},
+             "E": {"type": "integer", "minimum": 0},
+         }, "additionalProperties": False},
+         "show_selections": {"type": "boolean"},
+         "include_draft_selections": {"type": "boolean"},
          **POINTING, "zoom": {"type": "boolean"}},
         (), op_class=AuthorizationClass.SENSITIVE,
     ),
@@ -442,7 +453,7 @@ _TOOL_DICT: Dict[str, Tool] = {
         "在页面快照上做只读临时测量（不登记页面、不改页面状态）。operation：stats（求和/均值/计数，可选 border 背景对照）、"
         "profile（沿 axis 求和并报告峰值与半高位置）、peaks（投影找极值，可给 layers/extrema）、map（沿 axis 投影二维图）、"
         "scan（逐帧求空间积分，保留扫描轴，需要 4D 扫描数据）。ranges 以绝对索引或物理单位包含两端；boxes 为 roi_axes 顺序的"
-        "并集盒框 [A下限,A上限,B下限,B上限]；也可用 observe_plot 返回的 image_id+panel+region 定位。",
+        "并集盒框（按索引，grouped=true 时逐框逐层返回峰位及轴坐标范围）[A下限,A上限,B下限,B上限]；也可用 observe_plot 返回的 image_id+panel+region 定位。",
         MEASUREMENT, ("operation",), op_class=AuthorizationClass.READ,
     ),
     "preview": Tool(
@@ -525,7 +536,7 @@ _TOOL_DICT: Dict[str, Tool] = {
         {}, (), op_class=AuthorizationClass.READ,
     ),
     "list_plugin_actions": Tool(
-        "列出当前动态工具目录（内置工具 + 各插件经 agent.tools 扩展点贡献的工具）及其参数说明。只读。",
+        "列出当前插件经 agent.tools 贡献的动作及参数说明。内置工具可用 describe_plugin_action 单独查询。",
         {}, (), op_class=AuthorizationClass.READ,
     ),
     "describe_plugin_action": Tool(
@@ -533,7 +544,10 @@ _TOOL_DICT: Dict[str, Tool] = {
         {"tool_id": TEXT}, ("tool_id",), op_class=AuthorizationClass.READ,
     ),
     "run_plugin_action": Tool(
-        "调用扩展点贡献（agent.tools）的工具：handler 或 shell 命令。按工具声明的授权类别判定。",
+        "调用扩展点贡献（agent.tools）的工具，按工具声明授权。要在图上框选，先查 "
+        "builtin.crop_selection:add_selection 的参数。多个选区用一次 batch_bounds 提交，传入 view_id、"
+        "page_id 和 revision，再用 builtin.crop_selection:list_selections 核对编号与范围。"
+        "measure 的 boxes 只用于测量。重复请求必须沿用原 request_id 和参数。",
         {"tool_id": TEXT, "params": {"type": "object", "free": True}, "request_id": REQUEST},
         ("tool_id", "request_id"), op_class=AuthorizationClass.SENSITIVE,
     ),
@@ -608,6 +622,12 @@ _TOOL_DICT: Dict[str, Tool] = {
         "一键回滚到上一份成功试用副本（等价于用户点击风险条的回滚按钮）。",
         {"project_id": PROJECT_ID}, ("project_id",), op_class=AuthorizationClass.SENSITIVE,
     ),
+    "request_install_project": Tool(
+        "向用户发起将制作工程正式安装到「已安装插件」的确认入口（在对话最底部置底插件卡并展开输入框上方常驻操作条）。"
+        "模型无权直接安装，任何授权档位都必须由用户亲自点击「安装」/「更新安装」。调用后本轮暂停等待用户操作。",
+        {"project_id": PROJECT_ID, "reason": {"type": "string", "minLength": 1, "maxLength": 400}},
+        ("project_id",), interaction=True, op_class=AuthorizationClass.CHOICE,
+    ),
     "run_oneshot_code": Tool(
         "在已验证的受限进程（AppContainer + Job Object，仅 Windows）里运行一次性临时数值代码 compute(inputs, params)，"
         "读取只读输入并返回声明输出与轴信息；隔离不可用时如实返回 isolation_unavailable，绝不回退普通 Python。",
@@ -676,7 +696,7 @@ PLUGIN_ACTION_TOOLS = ("list_plugin_actions", "describe_plugin_action", "run_plu
 AUTHORING_TOOLS = ("query_plugin_api", "inspect_plugin_contracts", "list_projects", "find_project",
                    "read_project_file", "write_project_file", "delete_project_file", "diff_project",
                    "check_project", "test_project", "test_plugin_interaction", "load_project",
-                   "reload_project", "rollback_project")
+                   "reload_project", "rollback_project", "request_install_project")
 TASK_TOOLS = ("task_status", "task_stop")
 PLAN_ANALYSIS_TOOLS = frozenset({"get_workspace", "describe_page", "observe_plot", "measure",
                                  "preview", "inspect_controls", "run_selection_edc",

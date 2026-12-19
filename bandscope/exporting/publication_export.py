@@ -432,6 +432,14 @@ def _freeze_3d(window, snapshot: PublicationSnapshot, render_context) -> None:
 
     snapshot.camera = camera
     background_style = display.get("background_style") or window._enhancement_background_style()
+    show_axes = True
+    show_3d_axes = getattr(window, "show_3d_axes", None)
+    if callable(show_3d_axes):
+        show_axes = bool(show_3d_axes())
+    else:
+        legacy_switch = getattr(getattr(window, "timeline_bar", None), "switch_axes", None)
+        if legacy_switch is not None:
+            show_axes = bool(legacy_switch.isChecked())
     snapshot.payload.update({
         "volume": data,
         "data_bounds": data_bounds,
@@ -441,7 +449,7 @@ def _freeze_3d(window, snapshot: PublicationSnapshot, render_context) -> None:
         "include_zero": include_zero,
         "opacity_mode": background_style["opacity_mode"],
         "opacity_multiplier": opacity_multiplier,
-        "show_axes": bool(window.timeline_bar.switch_axes.isChecked()),
+        "show_axes": show_axes,
         "viewport_aspect": float(viewport_aspect),
         "level_info": level_info,
         "intensity_label": intensity_label_for(

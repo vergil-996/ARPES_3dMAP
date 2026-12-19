@@ -199,9 +199,15 @@ class BootstrapTests(unittest.TestCase):
                 self.assertIn("测试恢复通知", log_view.toPlainText())
                 label = window.findChild(QtWidgets.QLabel, "safe_recovery_title")
                 button = window.findChild(QtWidgets.QPushButton, "safe_recovery_reset_button")
+                disable_ext_button = window.findChild(QtWidgets.QPushButton, "safe_recovery_disable_external_button")
                 self.assertIsNotNone(label)
                 self.assertIsNotNone(button)
-                self.assertEqual(len(window.findChildren(QtWidgets.QAbstractButton)), 1, "最小安全窗口只应包含重置按钮")
+                self.assertIsNotNone(disable_ext_button)
+                self.assertEqual(
+                    len(window.findChildren(QtWidgets.QAbstractButton)),
+                    2,
+                    "最小安全窗口应包含重置核心提供者与停用全部外部插件两个按钮",
+                )
                 button.click()
                 self.assertIn("已重置", label.text())
                 self.assertFalse((state_dir / "boot_sentinel.json").exists())

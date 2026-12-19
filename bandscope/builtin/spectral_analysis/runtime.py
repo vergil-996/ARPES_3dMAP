@@ -1595,6 +1595,126 @@ class SpectralRuntime:
             )
         return receipt
 
+    def compare_curves(
+        self,
+        page_ids: Sequence[Any],
+        *,
+        x_match_policy: Optional[str] = None,
+        title: Optional[str] = None,
+        open_view: bool = True,
+        activate: bool = True,
+    ) -> WorkspaceReceipt:
+        """声明式叠绘两条及以上可比较 1D 曲线为 curve_comparison_1d 页面（不依赖全局剪贴板）。"""
+        if self._workspace is None:
+            return _fail(ErrorCode.INPUT_UNAVAILABLE, "工作区服务不可用。")
+        ids = [str(pid) for pid in (page_ids or ()) if str(pid or "").strip()]
+        if len(ids) < 2:
+            return _fail(ErrorCode.INVALID_PARAMS, "至少需要提供 2 个曲线页 ID 才能叠绘比较。")
+        first_page = self._resolve_page(ids[0])
+        if first_page is None:
+            return _fail(ErrorCode.PAGE_NOT_FOUND, f"找不到曲线页 {ids[0]}。")
+        try:
+            target_kind, base_curve, overlays = self._curve_group(first_page)
+        except ValueError as exc:
+            return _fail(ErrorCode.INVALID_PARAMS, str(exc))
+        params = page_params(first_page)
+        policy = str(x_match_policy or params.get("x_match_policy") or "shared").strip().lower()
+        if policy not in ("shared", "per_curve"):
+            return _fail(ErrorCode.INVALID_PARAMS, "x_match_policy 必须是 shared 或 per_curve。")
+        overlay_curves = [copy.deepcopy(curve) for curve in overlays]
+        for pid in ids[1:]:
+            other_page = self._resolve_page(pid)
+            if other_page is None:
+                return _fail(ErrorCode.PAGE_NOT_FOUND, f"找不到曲线页 {pid}。")
+            try:
+                other_kind, other_base, other_overlays = self._curve_group(other_page)
+            except ValueError as exc:
+                return _fail(ErrorCode.INVALID_PARAMS, str(exc))
+            if other_kind != target_kind:
+                return _fail(ErrorCode.INVALID_PARAMS, "只能叠绘同类型的 1D 曲线。")
+            for curve in [other_base, *other_overlays]:
+                if policy != "per_curve" and not curve_x_matches(base_curve, curve):
+                    return _fail(ErrorCode.INVALID_PARAMS, "曲线横轴不匹配；若需按各自横轴叠绘请传 x_match_policy='per_curve'。")
+                copied = copy.deepcopy(curve)
+                copied["curve_kind"] = target_kind
+                copied["curve_id"] = uuid.uuid4().hex
+                overlay_curves.append(copied)
+        base_title = base_curve.get("source_title") or base_curve.get("title") or "1D 曲线"
+        new_params = {
+            "comparison_kind": target_kind,
+            "base_curve": copy.deepcopy(base_curve),
+            "overlay_curves": overlay_curves,
+            "x_match_policy": policy,
+        }
+        for key in EDC_SOURCE_PASSTHROUGH_KEYS:
+            if key in params:
+                new_params[key] = copy.deepcopy(params[key])
+        receipt = self._create_page(
+            PAGE_KIND_CURVE_COMPARISON,
+            source_id=str(getattr(first_page, "source_id", "") or "") or None,
+            parent_page_id=str(getattr(first_page, "page_id", "") or "") or None,
+            params=new_params,
+            title=str(title) if title else f"比较 - {base_title}",
+            open_view=open_view,
+            activate=activate,
+        )
+        if getattr(receipt, "ok", False):
+            self._publish(
+                "builtin.spectral_analysis.page_created",
+                {"page_kind": PAGE_KIND_CURVE_COMPARISON, "page_id": receipt.page_id},
+            )
+        return receipt
+
+    def describe_curves(self, page_id: Any = None) -> Dict[str, Any]:
+        """结构化返回单曲线页或曲线比较页的全部曲线、轴信息与峰位摘要。"""
+        page = self._resolve_page(page_id)
+        if page is None:
+            return {"ok": False, "code": "page_not_found", "message": "找不到目标曲线页。"}
+        try:
+            curve_kind, base_curve, overlays = self._curve_group(page)
+        except ValueError as exc:
+            return {"ok": False, "code": "invalid_params", "message": str(exc)}
+        all_curves = [base_curve, *overlays]
+        summaries: List[Dict[str, Any]] = []
+        for idx, curve in enumerate(all_curves, 1):
+            x_arr = np.asarray(curve.get("x_data") or [], dtype=np.float64).reshape(-1)
+            y_arr = np.asarray(
+                [np.nan if v is None else v for v in (curve.get("y_data") or [])],
+                dtype=np.float64,
+            ).reshape(-1)
+            finite = np.isfinite(x_arr) & np.isfinite(y_arr) if x_arr.size == y_arr.size else np.zeros(0, dtype=bool)
+            peak = None
+            x_range = None
+            y_range = None
+            if finite.size and np.any(finite):
+                valid_idx = np.nonzero(finite)[0]
+                best = valid_idx[int(np.argmax(y_arr[valid_idx]))]
+                peak = {"index": int(best), "x": float(x_arr[best]), "y": float(y_arr[best])}
+                x_range = [float(np.min(x_arr[valid_idx])), float(np.max(x_arr[valid_idx]))]
+                y_range = [float(np.min(y_arr[valid_idx])), float(np.max(y_arr[valid_idx]))]
+            summaries.append({
+                "index": idx,
+                "curve_id": str(curve.get("curve_id") or f"curve-{idx}"),
+                "label": str(curve.get("label") or curve.get("title") or f"Curve {idx}"),
+                "xlabel": str(curve.get("xlabel") or ""),
+                "x_axis_key": str(curve.get("x_axis_key") or ""),
+                "point_count": int(np.count_nonzero(finite)),
+                "x_range": x_range,
+                "y_range": y_range,
+                "peak": peak,
+            })
+        params = page_params(page)
+        return {
+            "ok": True,
+            "code": "ok",
+            "page_id": str(getattr(page, "page_id", "") or ""),
+            "page_kind": str(getattr(page, "page_kind", "") or ""),
+            "curve_kind": curve_kind,
+            "x_match_policy": str(params.get("x_match_policy") or "shared"),
+            "curve_count": len(summaries),
+            "curves": summaries,
+        }
+
     def apply_log_curve(self, page_id: Any = None, *, open_view: bool = True, activate: bool = True) -> WorkspaceReceipt:
         if self._workspace is None:
             return _fail(ErrorCode.INPUT_UNAVAILABLE, "工作区服务不可用。")

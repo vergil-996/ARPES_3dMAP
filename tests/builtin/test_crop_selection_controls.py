@@ -63,6 +63,7 @@ class CropControlTests(unittest.TestCase):
 
     def setUp(self):
         self.parent = QWidget()
+        self.parent.show()
         self.controller = CropController(self.parent)
         self.context = line_context()
         self.controller.activate("a", self.context)
@@ -265,6 +266,44 @@ class CropControlTests(unittest.TestCase):
             QApplication.processEvents()
         self.assertTrue(popup.isVisible())
 
+    def test_popup_never_leaks_when_host_is_minimized(self):
+        """宿主最小化期间，哪怕让位对话框关闭触发重新同步，浮窗也不能回到桌面。"""
+        popup = self.controller.popup
+        popup.show_at(QPoint(10, 10))
+        self.assertTrue(popup.isVisible())
+
+        dialog = QDialog(self.parent)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        for _ in range(3):
+            QApplication.processEvents()
+        self.assertFalse(popup.isVisible())
+
+        self.parent.showMinimized()
+        for _ in range(3):
+            QApplication.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertTrue(self.parent.isMinimized())
+
+        dialog.close()
+        for _ in range(3):
+            QApplication.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertFalse(popup.isVisible())
+        # 最小化期间直接请求显示也不能露出。
+        popup.show_at(QPoint(30, 30))
+        self.assertFalse(popup.isVisible())
+
+        self.parent.showNormal()
+        for _ in range(3):
+            QApplication.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertFalse(self.parent.isMinimized())
+        self.assertTrue(popup.isVisible())
+
     def test_dispose_safe_and_removes_app_filter(self):
         controller = CropController(self.parent)
         controller.activate("a", line_context())
@@ -281,6 +320,7 @@ class SelectionBoxControlTests(unittest.TestCase):
 
     def setUp(self):
         self.parent = QWidget()
+        self.parent.show()
         self.stores = PageSelections()
         self.controller = SelectionBoxController(self.parent, page_selections=self.stores)
         self.context = map_context()

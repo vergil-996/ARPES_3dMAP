@@ -168,6 +168,56 @@ def _guide(axes: Any) -> None:
 
 def _curve(snapshot: Any, title: str, flip: bool) -> Tuple[bytes, Tuple[Panel, ...], Dict[str, Any]]:
     axes_list = list(getattr(snapshot, "axes", ()) or ())
+    metadata = getattr(snapshot, "metadata", None)
+    raw_curves = metadata.get("curves") if isinstance(metadata, Mapping) else None
+    figure = Figure(figsize=(7.2, 4.6), layout="constrained")
+    ax = figure.subplots()
+    if isinstance(raw_curves, list) and raw_curves:
+        labels: List[str] = []
+        peaks: List[Dict[str, Any]] = []
+        xlabel = ""
+        for idx, item in enumerate(raw_curves, 1):
+            if not isinstance(item, Mapping):
+                continue
+            cx = np.asarray(item.get("x_data") if item.get("x_data") is not None else item.get("x", []), dtype=np.float64).reshape(-1)
+            cy = np.asarray(
+                [np.nan if v is None else v for v in (item.get("y_data") if item.get("y_data") is not None else item.get("y", []))],
+                dtype=np.float64,
+            ).reshape(-1)
+            if not cx.size or cx.size != cy.size:
+                continue
+            lbl = str(item.get("label") or item.get("title") or f"Curve {idx}")
+            ax.plot(cx, cy, label=lbl)
+            labels.append(lbl)
+            if not xlabel and item.get("xlabel"):
+                xlabel = str(item.get("xlabel"))
+            finite = np.isfinite(cy) & np.isfinite(cx)
+            if np.any(finite):
+                valid_idx = np.nonzero(finite)[0]
+                best = valid_idx[int(np.argmax(cy[valid_idx]))]
+                peaks.append({"label": lbl, "index": int(best), "x": float(cx[best]), "y": float(cy[best])})
+        if not labels:
+            raise Rejected("empty_plot")
+        if not xlabel and axes_list:
+            axis_label = str(getattr(axes_list[0], "label", "") or "Coordinate")
+            axis_unit = str(getattr(axes_list[0], "unit", "") or "").strip()
+            xlabel = axis_label if (not axis_unit or f"({axis_unit})" in axis_label) else f"{axis_label} ({axis_unit})"
+        ax.set_xlabel(xlabel or "Coordinate", parse_math=False)
+        ax.set_ylabel("Intensity")
+        if title:
+            ax.set_title(title, parse_math=False)
+        if len(labels) > 1:
+            ax.legend(loc="best", fontsize=8)
+        if flip:
+            ax.invert_xaxis()
+        return _save(figure), (), {
+            "curve_count": len(labels),
+            "labels": labels,
+            "xlabel": xlabel or "Coordinate",
+            "peaks": peaks,
+            "axis_roles": [str(getattr(axes_list[0], "role", "") or "X")] if axes_list else ["X"],
+        }
+
     y = np.asarray(getattr(snapshot, "array", np.asarray([])), dtype=np.float64).reshape(-1)
     if not y.size:
         raise Rejected("empty_plot")
@@ -177,15 +227,52 @@ def _curve(snapshot: Any, title: str, flip: bool) -> Tuple[bytes, Tuple[Panel, .
         x = np.arange(y.size, dtype=np.float64)
     if x.size != y.size:
         raise Rejected("empty_plot")
-    figure = Figure(figsize=(7.2, 4.6), layout="constrained")
-    ax = figure.subplots()
-    ax.plot(x, y, label="1")
-    x_label = str(getattr(axes_list[0], "label", "") or "Coordinate") if axes_list else "Coordinate"
+    ax.plot(x, y, label=title or "1")
+    if axes_list:
+        axis_label = str(getattr(axes_list[0], "label", "") or "Coordinate")
+        axis_unit = str(getattr(axes_list[0], "unit", "") or "").strip()
+        x_label = axis_label if (not axis_unit or f"({axis_unit})" in axis_label) else f"{axis_label} ({axis_unit})"
+    else:
+        x_label = "Coordinate"
     ax.set_xlabel(x_label, parse_math=False)
     ax.set_ylabel("Intensity")
+    if title:
+        ax.set_title(title, parse_math=False)
     if flip:
         ax.invert_xaxis()
-    return _save(figure), (), {"curve_count": 1, "axis_roles": ["X"]}
+    finite = np.isfinite(y) & np.isfinite(x)
+    peaks = []
+    if np.any(finite):
+        valid_idx = np.nonzero(finite)[0]
+        best = valid_idx[int(np.argmax(y[valid_idx]))]
+        peaks.append({"label": title or "1", "index": int(best), "x": float(x[best]), "y": float(y[best])})
+    return _save(figure), (), {
+        "curve_count": 1,
+        "xlabel": x_label,
+        "peaks": peaks,
+        "axis_roles": [str(getattr(axes_list[0], "role", "") or "X")] if axes_list else ["X"],
+    }
+
+
+def _normalized_3d_array(snapshot: Any) -> np.ndarray:
+    axes_list = list(getattr(snapshot, "axes", ()) or ())
+    dims_by_role: Dict[str, int] = {}
+    for index, axis in enumerate(axes_list[:3]):
+        role = _normalize_role(axis, SPATIAL_KEYS[index])
+        dims_by_role.setdefault(role, index)
+    for index, role in enumerate(SPATIAL_KEYS):
+        dims_by_role.setdefault(role, index)
+    data = np.asarray(getattr(snapshot, "array", np.asarray([])), dtype=np.float64)
+    if data.ndim == 4:
+        frame_index = getattr(snapshot, "frame_index", None)
+        index = int(frame_index) if isinstance(frame_index, int) and 0 <= frame_index < data.shape[3] else 0
+        data = data[..., index]
+    if data.ndim != 3:
+        raise Rejected("empty_plot")
+    order = [dims_by_role[role] for role in SPATIAL_KEYS]
+    if sorted(order) == [0, 1, 2] and order != [0, 1, 2]:
+        data = np.transpose(data, order)
+    return data
 
 
 def _frames(snapshot: Any, coords: Dict[str, np.ndarray], args: Mapping[str, Any], previous: Optional[Panel]) -> Tuple[Tuple[Panel, ...], list, list]:
@@ -213,27 +300,36 @@ def _frames(snapshot: Any, coords: Dict[str, np.ndarray], args: Mapping[str, Any
         return (panel,), [(frame, mask)], [panel]
     if kind != "3d":
         raise Rejected("unsupported_page_kind")
-    axes_list = list(getattr(snapshot, "axes", ()) or ())
-    dims_by_role: Dict[str, int] = {}
-    for index, axis in enumerate(axes_list[:3]):
-        role = _normalize_role(axis, SPATIAL_KEYS[index])
-        dims_by_role.setdefault(role, index)
-    for index, role in enumerate(SPATIAL_KEYS):
-        dims_by_role.setdefault(role, index)
-    data = np.asarray(array)
-    if data.ndim == 4:
-        frame_index = getattr(snapshot, "frame_index", None)
-        index = int(frame_index) if isinstance(frame_index, int) and 0 <= frame_index < data.shape[3] else 0
-        data = data[..., index]
-    if data.ndim != 3:
-        raise Rejected("empty_plot")
-    order = [dims_by_role[role] for role in SPATIAL_KEYS]
-    if sorted(order) == [0, 1, 2] and order != [0, 1, 2]:
-        data = np.transpose(data, order)
-    normal = previous.normal if previous is not None else PLANE_NORMAL.get(str(args.get("plane") or "xy"), 2)
+    data = _normalized_3d_array(snapshot)
+    plane_name = str(args.get("plane") or "xy").lower()
+    if previous is None and plane_name == "ortho":
+        sizes_normalized = {role: data.shape[index] for index, role in enumerate(SPATIAL_KEYS)}
+        raw_ortho = args.get("ortho_indices") if isinstance(args.get("ortho_indices"), Mapping) else {}
+        panels = []
+        frames = []
+        for normal_idx, normal_role in ((2, "E"), (1, "Y"), (0, "X")):
+            plane_roles = tuple(key for key in SPATIAL_KEYS if key != normal_role)
+            hi = max(0, sizes_normalized[normal_role] - 1)
+            raw_val = raw_ortho.get(normal_role)
+            layer = int(raw_val) if isinstance(raw_val, int) and not isinstance(raw_val, bool) else hi // 2
+            if not 0 <= layer <= hi:
+                raise Rejected("invalid_value", reason="layer_out_of_range", field="ortho_indices",
+                               expected=f"{normal_role} 索引 0–{hi}", executed=False)
+            panel = Panel(
+                normal_idx,
+                plane_roles,
+                (layer, layer),
+                (0, max(0, sizes_normalized[plane_roles[0]] - 1)),
+                (0, max(0, sizes_normalized[plane_roles[1]] - 1)),
+                bool(args.get("flip", False)) and normal_idx != 2,
+            )
+            panels.append(panel)
+            frames.append((np.asarray(np.take(data, layer, axis=normal_idx), dtype=np.float64), None))
+        return tuple(panels), frames, panels
+
+    normal = previous.normal if previous is not None else PLANE_NORMAL.get(plane_name, 2)
     normal_role = SPATIAL_KEYS[normal]
     plane_roles = [key for key in SPATIAL_KEYS if key != normal_role]
-    limits = None
     sizes = list(data.shape)
     low, high = 0, max(0, sizes[normal] - 1)
     if previous is not None:
@@ -248,8 +344,6 @@ def _frames(snapshot: Any, coords: Dict[str, np.ndarray], args: Mapping[str, Any
             raise Rejected("invalid_value", reason="layer_out_of_range", field="indices",
                            expected=f"{normal_role} 索引 {low}–{high}", executed=False,
                            next_action="核对当前裁剪边界，分批请求有效层。")
-    horizontal = (0, max(0, sizes[order.index(dims_by_role[plane_roles[0]])] - 1)) if False else None
-    # order 归一化为 X,Y,E 后，角色对应的轴长度
     sizes_normalized = {role: data.shape[index] for index, role in enumerate(SPATIAL_KEYS)}
     horizontal = (0, max(0, sizes_normalized[plane_roles[0]] - 1))
     vertical = (0, max(0, sizes_normalized[plane_roles[1]] - 1))
@@ -261,11 +355,48 @@ def _frames(snapshot: Any, coords: Dict[str, np.ndarray], args: Mapping[str, Any
     frames = []
     for panel in panels:
         index = panel.layers[0]
-        index_low = 0
-        frame = np.take(data, index - index_low, axis=normal)
+        frame = np.take(data, index, axis=normal)
         frame = np.asarray(frame, dtype=np.float64)
         frames.append((frame, None))
     return tuple(panels), frames, panels
+
+
+def _draw_selection_overlays(
+    ax: Any,
+    panel: Panel,
+    overlay_boxes: Optional[Sequence[Mapping[str, Any]]],
+) -> List[str]:
+    if not overlay_boxes:
+        return []
+    drawn: List[str] = []
+    h_role, v_role = panel.axes
+    for item in overlay_boxes:
+        if not isinstance(item, Mapping):
+            continue
+        axes = [str(a).upper() for a in (item.get("axes") or ())]
+        bounds = item.get("bounds")
+        if not isinstance(bounds, (list, tuple)) or len(bounds) < len(axes) * 2:
+            continue
+        if h_role not in axes or v_role not in axes:
+            continue
+        hi = axes.index(h_role)
+        vi = axes.index(v_role)
+        x0, x1 = sorted((float(bounds[hi * 2]), float(bounds[hi * 2 + 1])))
+        y0, y1 = sorted((float(bounds[vi * 2]), float(bounds[vi * 2 + 1])))
+        is_draft = bool(item.get("draft"))
+        color = "#ffaa00" if is_draft else "#00ff88"
+        linestyle = "--" if is_draft else "-"
+        ax.add_patch(Rectangle(
+            (x0, y0), max(x1 - x0, 1e-12), max(y1 - y0, 1e-12),
+            fill=False, edgecolor=color, linewidth=1.6, linestyle=linestyle,
+        ))
+        label = str(item.get("label") or item.get("name") or item.get("selection_id") or "")
+        if label:
+            tag = f"[draft] {label}" if is_draft else label
+            ax.text(x0, y1, tag, color=color, fontsize=7.5, va="top", ha="left",
+                    bbox={"facecolor": "black", "alpha": 0.45, "pad": 1.0, "edgecolor": "none"})
+            drawn.append(tag)
+    return drawn
 
 
 def render_snapshot_plot(
@@ -275,6 +406,7 @@ def render_snapshot_plot(
     args: Optional[Mapping[str, Any]] = None,
     previous: Optional[Panel] = None,
     flip: bool = False,
+    overlay_boxes: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Tuple[bytes, Tuple[Panel, ...], Dict[str, Any]]:
     """Return PNG, panels for later pointing, and a small JSON receipt."""
     args = dict(args or {})
@@ -299,13 +431,7 @@ def render_snapshot_plot(
             # 重新按面板范围裁剪图像
             kind2 = kind_value(snapshot)
             if kind2 == "3d":
-                data = np.asarray(snapshot.array, dtype=np.float64)
-                if data.ndim == 4:
-                    frame_index = getattr(snapshot, "frame_index", None)
-                    index = int(frame_index) if isinstance(frame_index, int) and 0 <= frame_index < data.shape[3] else 0
-                    data = data[..., index]
-                sizes_normalized = {role: data.shape[index] for index, role in enumerate(SPATIAL_KEYS)}
-                indices = list(range(1))
+                data = _normalized_3d_array(snapshot)
                 # 保持 previous 层切片，仅改水平/垂直窗口
                 layer = previous.layers[0]
                 frame = np.take(data, layer, axis=previous.normal)
@@ -369,6 +495,15 @@ def render_snapshot_plot(
         ax.set_title(f"#{number}   {normal_role} index {interval}")
         if selected is not None:
             metadata.update(_highlight(ax, panel, coords, selected, image))
+        if overlay_boxes:
+            drawn = _draw_selection_overlays(ax, panel, overlay_boxes)
+            if drawn:
+                prev_drawn = list(metadata.get("overlaid_selections") or [])
+                for tag in drawn:
+                    if tag not in prev_drawn:
+                        prev_drawn.append(tag)
+                metadata["overlaid_selections"] = prev_drawn
+                metadata["overlay_count"] = len(prev_drawn)
     if mesh is not None:
         figure.colorbar(mesh, ax=figure.axes, shrink=0.82, label="Intensity")
     return _save(figure), panels, metadata
@@ -393,8 +528,8 @@ def _highlight(ax: Any, panel: Panel, coords: Mapping[str, np.ndarray],
     else:
         ax.add_patch(Rectangle((left, bottom), right - left, top - bottom,
                                fill=False, edgecolor="cyan", linewidth=2))
-    h_slice = slice(max(0, slices[0][0]), max(0, slices[0][0]) + slices[0][1])
-    v_slice = slice(max(0, slices[1][0]), max(0, slices[1][0]) + slices[1][1])
+    h_slice = slice(max(0, slices[0][0]), max(0, slices[0][1]))
+    v_slice = slice(max(0, slices[1][0]), max(0, slices[1][1]))
     samples = image[h_slice, v_slice]
     finite = samples[np.isfinite(samples)]
     return {

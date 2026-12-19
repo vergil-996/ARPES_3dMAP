@@ -6,8 +6,9 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -18,6 +19,7 @@ class SelectionBoxEntry:
     selection_id: int
     name: str
     selection: Any
+    instance_uid: int = field(default=0, compare=False)
 
     @property
     def label(self) -> str:
@@ -99,13 +101,47 @@ class PageSelections:
             return None
         entries = self._entries.setdefault(page_id, {})
         selection_id = self.next_id(page_id)
-        entries[selection_id] = SelectionBoxEntry(
-            selection_id, str(name or "").strip(), selection
-        )
         self._sequence += 1
+        entries[selection_id] = SelectionBoxEntry(
+            selection_id, str(name or "").strip(), selection, instance_uid=self._sequence
+        )
         self._last_addition[page_id] = self._sequence
         self._active_ids[page_id] = selection_id
         return selection_id
+
+    @contextmanager
+    def add_batch(self, page_id, selections, *, names=None):
+        """Stage entries off-page, publish once, and undo only our entries on UI failure."""
+        if page_id is None or not selections:
+            raise ValueError("Expected a page and at least one selection")
+        selections_list = list(selections)
+        if names is not None and len(names) != len(selections_list):
+            raise ValueError("Names length must match selections length")
+        previous = self.active_id(page_id)
+        staged = PageSelections()
+        staged._sequence = self._sequence
+        staged._entries[page_id] = dict(self._entries.get(page_id, {}))
+        if names is None:
+            ids = [staged.add(page_id, box) for box in selections_list]
+        else:
+            ids = [staged.add(page_id, box, name=box_name) for box, box_name in zip(selections_list, names)]
+        added = [staged.entry(page_id, i) for i in ids]
+        self._entries[page_id] = staged._entries[page_id]
+        self._active_ids[page_id] = ids[-1]
+        self._sequence = staged._sequence + 1
+        self._last_addition[page_id] = self._sequence
+        try:
+            yield ids
+            if any(self.entry(page_id, e.selection_id) is not e for e in added):
+                raise ValueError("框选在提交过程中已变化。")
+        except Exception:
+            restore = self.active_id(page_id) == ids[-1] and self.entry(page_id, ids[-1]) is added[-1]
+            for entry in added:
+                if self.entry(page_id, entry.selection_id) is entry:
+                    self.remove(page_id, entry.selection_id)
+            if restore and self.entry(page_id, previous) is not None:
+                self._active_ids[page_id] = previous
+            raise
 
     def replace_selection(self, page_id, selection_id, selection) -> bool:
         """替换某个盒框的几何；页面或编号不存在时返回 ``False``。"""

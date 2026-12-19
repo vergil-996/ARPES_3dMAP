@@ -170,12 +170,101 @@ def _run_interaction(config: Mapping[str, Any]) -> Dict[str, Any]:
         finally:
             sys.dont_write_bytecode = old_bytecode
         return {"ok": True, "passed": True, "boot": boot_summary, "report": driver.snapshot()}
-    except Exception as exc:  # noqa: BLE001
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001
         return {
             "ok": False,
             "passed": False,
             "error": f"交互自测失败：{exc}",
             "traceback": traceback.format_exc(limit=8),
+        }
+    finally:
+        if driver is not None:
+            try:
+                driver.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            runtime.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _run_smoke(config: Mapping[str, Any]) -> Dict[str, Any]:
+    """零配置最小离屏冒烟：引导 → 激活 → 刷新外壳槽位/菜单 → 卸载零残留。"""
+    from bandscope.contracts.plugin import PluginOrigin
+    from bandscope.kernel import discovery as discovery_module
+    from bandscope.kernel import manifest as manifest_module
+    from bandscope.kernel.caller import caller_scope
+    from bandscope.kernel.lifecycle import KernelRuntime
+    from bandscope.kernel.selftest_runner import SelftestDriver
+
+    project_dir = Path(str(config["project_dir"]))
+    plugin_id = str(config.get("plugin_id") or project_dir.name)
+    loaded = manifest_module.load_manifest_dir(project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+    if not loaded.ok or loaded.manifest is None:
+        return {"ok": False, "passed": False, "error": f"加载插件清单失败：{loaded.message}"}
+    manifest = loaded.manifest
+    runtime = KernelRuntime(
+        data_root=Path(str(config.get("data_root") or (project_dir.parent / "data"))),
+        builtin_root=config.get("bundled_root"),
+        product_manifest_path=config.get("product_manifest_path"),
+    )
+    driver = None
+    slot_refresh = {"attempted": False, "ok": True, "errors": []}
+    try:
+        if config.get("load_bundled"):
+            runtime.boot()
+        else:
+            runtime.configure_policy({})
+        runtime.register_catalog_entry(
+            discovery_module.DiscoveredPlugin(manifest=manifest, directory=project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+        )
+        runtime.activate_manifest(manifest, project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+        driver = SelftestDriver(runtime, plugin_id=plugin_id, plugin_manifest=manifest, plugin_dir=project_dir)
+        shell = runtime.services.lookup("core.shell")
+        if shell is not None:
+            slot_refresh["attempted"] = True
+            try:
+                driver._ensure_app()
+                with caller_scope("kernel"):
+                    ensure_window = getattr(shell, "ensure_window", None)
+                    if callable(ensure_window):
+                        ensure_window()
+                    refresh_slots = getattr(shell, "refresh_slots", None)
+                    if callable(refresh_slots):
+                        refresh_slots()
+                    build_menu = getattr(shell, "build_context_menu", None)
+                    if callable(build_menu):
+                        for menu_slot in ("canvas.context_menu", "page_tree.context_menu"):
+                            build_menu(menu_slot)
+            except Exception as exc:  # noqa: BLE001
+                slot_refresh["ok"] = False
+                slot_refresh["errors"].append(f"{type(exc).__name__}: {exc}")
+        unload_report = dict(driver.unload_plugin())
+        ok = bool(slot_refresh["ok"]) and bool(unload_report.get("ok"))
+        error = ""
+        if not slot_refresh["ok"]:
+            error = "外壳槽位/菜单刷新失败：" + "；".join(slot_refresh["errors"])
+        elif not unload_report.get("ok"):
+            error = f"插件卸载存在残留：{unload_report}"
+        return {
+            "ok": ok,
+            "passed": ok,
+            "error": error,
+            "slot_refresh": slot_refresh,
+            "unload": unload_report,
+        }
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "passed": False,
+            "error": f"离屏冒烟失败：{exc}",
+            "traceback": traceback.format_exc(limit=8),
+            "slot_refresh": slot_refresh,
         }
     finally:
         if driver is not None:
@@ -206,6 +295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _run_numeric(config)
         elif mode == "interaction":
             result = _run_interaction(config)
+        elif mode == "smoke":
+            result = _run_smoke(config)
         else:
             result = {"ok": False, "passed": False, "error": f"未知自测模式：{mode!r}"}
     except Exception as exc:  # noqa: BLE001

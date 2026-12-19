@@ -799,6 +799,67 @@ class MenuSlotTests(_AppMixin, unittest.TestCase):
         finally:
             super().tearDown()
 
+    def test_broken_visibility_predicate_does_not_break_sibling_items(self):
+        from PyQt5.QtWidgets import QAction, QLabel
+
+        broken_when = VisibilityPredicate(
+            predicate=lambda _ctx: (_ for _ in ()).throw(RuntimeError("pred boom"))
+        )
+
+        class MixedPlugin(BandScopePlugin):
+            def activate(self, ctx):
+                ctx.contribute(
+                    EXT_UI_SLOTS,
+                    SlotContribution(
+                        item_id="p.bad:card",
+                        slot_id="sidebar.right.cards",
+                        anchor=AnchorSpec(relative_to="anchor:card.denoise", position="after"),
+                        order=1.0,
+                        when=broken_when,
+                        widget_factory=lambda parent, _ctx: QLabel("bad", parent),
+                    ),
+                )
+                ctx.contribute(
+                    EXT_UI_SLOTS,
+                    SlotContribution(
+                        item_id="p.ok:card",
+                        slot_id="sidebar.right.cards",
+                        anchor=AnchorSpec(relative_to="anchor:card.denoise", position="after"),
+                        order=2.0,
+                        widget_factory=lambda parent, _ctx: QLabel("ok", parent),
+                    ),
+                )
+                ctx.contribute(
+                    EXT_UI_SLOTS,
+                    SlotContribution(
+                        item_id="p.bad:act",
+                        slot_id="canvas.context_menu",
+                        order=1.0,
+                        when=broken_when,
+                        action_factory=lambda _ctx: QAction("bad"),
+                    ),
+                )
+                ctx.contribute(
+                    EXT_UI_SLOTS,
+                    SlotContribution(
+                        item_id="p.ok:act",
+                        slot_id="canvas.context_menu",
+                        order=2.0,
+                        action_factory=lambda _ctx: QAction("ok"),
+                    ),
+                )
+
+        self.kernel.activate(MixedPlugin(), plugin_id="p.mixed", version="1.0.0")
+        self.shell.ensure_window()
+        window = self.shell._window
+        host = window.slot_host("sidebar.right.cards")
+        self.assertFalse(host.entry_visible("p.bad:card"))
+        self.assertTrue(host.entry_visible("p.ok:card"))
+        menu = self.shell.build_context_menu("canvas.context_menu")
+        labels = [action.text() for action in menu.actions()]
+        self.assertIn("ok", labels)
+        self.assertNotIn("bad", labels)
+
     def test_context_menu_ordering_and_visibility(self):
         from PyQt5.QtWidgets import QAction
 

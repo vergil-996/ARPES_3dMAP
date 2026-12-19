@@ -6,9 +6,8 @@
 单位和物理量由源级轴分配决定。视图按钮和旋转旋钮由 ``CanvasToolOverlay`` 持有。
 """
 
-from PyQt5.QtCore import QObject, QSize, Qt, QSignalBlocker, pyqtSignal
+from PyQt5.QtCore import QObject, QSize, QSignalBlocker, pyqtSignal
 from PyQt5.QtWidgets import (
-    QAbstractSpinBox,
     QFrame,
     QHBoxLayout,
     QLayout,
@@ -25,7 +24,6 @@ from bandscope.ui.control_layout_utils import (
 )
 from bandscope.core.axis_interval import nearest_index
 from bandscope.builtin.display_controls.axis_interval_bar import AxisIntervalControl
-from bandscope.ui.ui_controls import RotationSpinBox, SyncedSwitch
 
 
 class FrameSliderAdapter(QObject):
@@ -108,7 +106,7 @@ class TimelineBar(QFrame):
 
     layoutChanged = pyqtSignal()
 
-    def __init__(self, parent=None, *, view_controls=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("timeline_bar")
         self.setFixedHeight(self.HEIGHT)
@@ -159,10 +157,8 @@ class TimelineBar(QFrame):
         self._timeline_visible_target = True
         self._axis_visible_target = False
         self._wrapped = False
-        self._view_controls_owner = view_controls
         self._create_axis_controls()
         self._create_timeline_controls()
-        self._bind_view_controls(view_controls)
         set_widget_visibility_instant(self.axis_group, False)
 
     def _create_axis_controls(self):
@@ -174,40 +170,6 @@ class TimelineBar(QFrame):
         self._group_layout.addWidget(self.time_interval_control, self.SLIDER_STRETCH)
         self.slider_time = FrameSliderAdapter(self)
         self.total_label = None
-
-    def bind_view_controls(self, view_controls):
-        """活动视图换了：底条改接新视图悬浮工具条上的视图控件。"""
-        if view_controls is None:
-            return
-        self._view_controls_owner = view_controls
-        self.switch_axes = view_controls.switch_axes
-        self.switch_flip = view_controls.switch_flip
-        self.edit_rotation = view_controls.edit_rotation
-
-    def _bind_view_controls(self, view_controls):
-        if view_controls is not None:
-            self.switch_axes = view_controls.switch_axes
-            self.switch_flip = view_controls.switch_flip
-            self.edit_rotation = view_controls.edit_rotation
-            return
-        self.switch_axes = SyncedSwitch(self)
-        self.switch_axes.setFixedSize(30, 18)
-        self.switch_axes.setToolTip("显示物理坐标轴刻度")
-        # 2.0 中 3D 坐标轴开关由画布设置键 show_3d_axes 统一管理
-        # （画布右键菜单与「3D 渲染质量」设置页），迁移底栏里的旧开关不再展示。
-        self.switch_axes.setVisible(False)
-        self.switch_flip = SyncedSwitch(self)
-        self.switch_flip.setFixedSize(30, 18)
-        self.switch_flip.setToolTip("翻转图像显示方向")
-        self.edit_rotation = RotationSpinBox(self)
-        self.edit_rotation.setAccessibleName("Z 轴旋转角度")
-        self.edit_rotation.setRange(-360.0, 360.0)
-        self.edit_rotation.setDecimals(2)
-        self.edit_rotation.setSingleStep(1.0)
-        self.edit_rotation.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.edit_rotation.setValue(0.0)
-        self.edit_rotation.setFixedSize(88, 30)
-        self.edit_rotation.setToolTip("在 Kx–Ky 平面内旋转（−360° 到 +360°）")
 
     def sync_time_interval(self, space, interval, enabled=True):
         self.time_space = space
@@ -278,38 +240,9 @@ class TimelineBar(QFrame):
             available = available // 2
         return max(available, self._axis_group_min_width())
 
-    def get_rotation_angle(self):
-        if self._view_controls_owner is not None:
-            return float(self._view_controls_owner.rotation_angle())
-        try:
-            return float(self.edit_rotation.text().strip())
-        except (TypeError, ValueError):
-            return float(self.edit_rotation.value())
-
-    def set_rotation_angle(self, angle):
-        if self._view_controls_owner is not None:
-            self._view_controls_owner.set_rotation_angle(angle)
-        else:
-            self.edit_rotation.setValue(float(angle))
-
-    def export_state(self):
-        return {
-            "switch_axes": bool(self.switch_axes.isChecked()),
-            "switch_flip": bool(self.switch_flip.isChecked()),
-            "rotation_angle": self.get_rotation_angle(),
-        }
-
     def restore_state(self, state, *, block_signals=True):
         state = state or {}
-        blockers = []
-        if block_signals:
-            blockers = [
-                QSignalBlocker(self.slider_time),
-                QSignalBlocker(self.switch_axes),
-                QSignalBlocker(self.switch_flip),
-                QSignalBlocker(self.edit_rotation),
-            ]
-
+        blocker = QSignalBlocker(self.slider_time) if block_signals else None
         try:
             slider_state = state.get("slider_time") or {}
             minimum = slider_state.get("minimum")
@@ -321,14 +254,8 @@ class TimelineBar(QFrame):
                 value = max(int(self.slider_time.minimum()),
                             min(int(self.slider_time.maximum()), value))
                 self.slider_time.setValue(value)
-
-            if "switch_axes" in state:
-                self.switch_axes.setChecked(bool(state["switch_axes"]))
-            self.set_rotation_angle(state.get("rotation_angle", 0.0))
-            if "switch_flip" in state:
-                self.switch_flip.setChecked(bool(state["switch_flip"]))
         finally:
-            del blockers
+            del blocker
 
     def set_total_frames(self, count):
         if self.total_label is not None:

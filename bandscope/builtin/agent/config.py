@@ -168,10 +168,12 @@ class AgentConfig:
         return settings
 
     def save(self, provider: Any, *, active: Optional[str] = None) -> None:
+        previous = next((p for p in self.providers if p.id == provider.id), None)
         self.store.save(provider, active=active)
         self.temp_keys.pop(provider.id, None)
         self.unsaved = None
-        self.models.pop(provider.id, None)
+        if previous is None or previous.endpoint != provider.endpoint or previous.key != provider.key:
+            self.models.pop(provider.id, None)
         self.reload()
 
     def delete(self, provider_id: str) -> None:

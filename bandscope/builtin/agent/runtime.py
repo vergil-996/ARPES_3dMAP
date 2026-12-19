@@ -57,6 +57,7 @@ from .conflicts import (
 )
 from .jobs import JobRunner
 from .one_shot import FakeRunner, expected_rank_for, isolation_status, run_oneshot
+from .project_groups import ProjectGroupStore
 from .projects import ProjectService, TrialHost
 from .recovery import admit
 from .sessions import Session, SessionStore, auto_title, clean_history, jsonable, tool_entry
@@ -98,16 +99,19 @@ def _receipt_dict(receipt: Any) -> Dict[str, Any]:
 
 
 def _axis_brief(axis: Any) -> Dict[str, Any]:
-    values = np.asarray(getattr(axis, "values", np.asarray([], dtype=float)))
-    entry = {
+    values = np.asarray(getattr(axis, "values", np.asarray([], dtype=float)), dtype=np.float64)
+    unit = str(getattr(axis, "unit", "") or "")
+    entry: Dict[str, Any] = {
         "role": str(getattr(axis, "role", "") or ""),
         "label": str(getattr(axis, "label", "") or ""),
-        "unit": str(getattr(axis, "unit", "") or ""),
+        "unit": unit,
+        "calibrated": bool(unit.strip()),
         "size": int(values.size),
     }
-    if values.size:
-        entry["minimum"] = float(np.min(values))
-        entry["maximum"] = float(np.max(values))
+    finite = values[np.isfinite(values)]
+    if finite.size:
+        entry["minimum"] = float(np.min(finite))
+        entry["maximum"] = float(np.max(finite))
     return entry
 
 
@@ -115,7 +119,7 @@ def _snapshot_brief(snapshot: Any) -> Dict[str, Any]:
     if snapshot is None:
         return {"available": False}
     array = np.asarray(getattr(snapshot, "array", np.asarray([])))
-    axes = [axis_brief for axis_brief in (getattr(snapshot, "axes", ()) or ())]
+    axes = [_axis_brief(axis) for axis in (getattr(snapshot, "axes", ()) or ())]
     info: Dict[str, Any] = {
         "available": True,
         "kind": str(getattr(getattr(snapshot, "kind", ""), "value", getattr(snapshot, "kind", ""))),
@@ -205,6 +209,7 @@ class AgentRuntime:
             product_manifest_path=Path(product_manifest_path) if product_manifest_path is not None else None,
         )
         self.sessions_store = SessionStore(Path(session_root) if session_root is not None else self.data_dir / "sessions")
+        self.project_groups = ProjectGroupStore(self.data_dir / "project_groups.json")
         self._sessions: Dict[str, Session] = {}
         self.active_session_id: str = ""
         self.conflicts = ConflictCoordinator()
@@ -227,6 +232,7 @@ class AgentRuntime:
         self._pet_state: str = "idle"
         self._suppress_tool_record = False
         self.confirm_callback = confirm_callback
+        self.confirm_mcp_image = None
         self.choice_callback = choice_callback
         self.export_dir: Optional[Path] = Path(export_dir) if export_dir is not None else None
         self.oneshot_runner_factory = oneshot_runner_factory
@@ -538,15 +544,18 @@ class AgentRuntime:
                 controller.viewed = self.viewed_session_id is None or str(sid) == self.viewed_session_id
             except Exception:
                 pass
+        self._refresh_pet()
         return self.viewed_session_id
 
     def mark_unread(self, session_id: Optional[str]) -> None:
         if session_id:
             self._summary(str(session_id))["unread"] = True
+            self._refresh_pet()
 
     def clear_unread(self, session_id: Optional[str]) -> None:
         if session_id:
             self._summary(str(session_id))["unread"] = False
+            self._refresh_pet()
 
     def session_summary(self, session_id: Optional[str]) -> Optional[Dict[str, Any]]:
         key = str(session_id or "")
@@ -713,11 +722,106 @@ class AgentRuntime:
             self._session_sources[session.id].add(target["source_id"])
         return {"ok": True, "session_id": session.id, "target": target}
 
+    def _live_page_state(self, page_id: str, *, snapshot: Any = None, view_id: str = "") -> Dict[str, Any]:
+        """Collect live selection identities, creation revision, and frame indices for a page."""
+        if not view_id:
+            page_views = self._page_views(page_id)
+            if page_views:
+                view_id = str(getattr(page_views[0], "view_id", "") or "")
+        if snapshot is None:
+            snapshot, snap_view_id = self._snapshot_for_page(page_id)
+            if not view_id and snap_view_id:
+                view_id = snap_view_id
+        selections: List[Dict[str, Any]] = []
+        selection_ids: List[str] = []
+        selection_revision = 0
+        if self.shell is not None and (view_id or page_id):
+            try:
+                kwargs: Dict[str, Any] = {}
+                if view_id:
+                    kwargs["view_id"] = view_id
+                if page_id:
+                    kwargs["page_id"] = page_id
+                receipt = self.shell.execute_command("builtin.crop_selection:list_selections", **kwargs)
+                inner = getattr(receipt, "result", None)
+                body = _receipt_dict(inner) if inner is not None else _receipt_dict(receipt)
+                if isinstance(body, Mapping):
+                    selection_revision = int(body.get("creation_revision") or 0)
+                    entries = body.get("entries")
+                    if isinstance(entries, list):
+                        for item in entries:
+                            if not isinstance(item, Mapping) or item.get("selection_id") is None:
+                                continue
+                            sid = str(item.get("selection_id"))
+                            selection_ids.append(sid)
+                            sel = item.get("selection") if isinstance(item.get("selection"), Mapping) else {}
+                            selections.append({
+                                "selection_id": sid,
+                                "instance_uid": int(item.get("instance_uid") or 0),
+                                "name": str(item.get("name") or ""),
+                                "label": str(item.get("label") or f"Z{sid}"),
+                                "axes": list(sel.get("axes") or ()),
+                                "bounds": list(sel.get("bounds") or ()),
+                            })
+            except Exception:
+                selections = []
+                selection_ids = []
+                selection_revision = 0
+        frame_indices: List[int] = []
+        if snapshot is not None:
+            metadata = getattr(snapshot, "metadata", None)
+            if isinstance(metadata, Mapping):
+                time_range = metadata.get("time_range")
+                if isinstance(time_range, (list, tuple)) and len(time_range) == 2:
+                    try:
+                        frame_indices = [int(time_range[0]), int(time_range[1])]
+                    except (TypeError, ValueError):
+                        frame_indices = []
+                frame_index = metadata.get("frame_index")
+                if not frame_indices and isinstance(frame_index, int) and not isinstance(frame_index, bool):
+                    frame_indices = [int(frame_index), int(frame_index)]
+            if not frame_indices:
+                direct = getattr(snapshot, "frame_index", None)
+                if isinstance(direct, int) and not isinstance(direct, bool):
+                    frame_indices = [int(direct), int(direct)]
+        revision = revision_of(
+            self.workspace,
+            page_id,
+            selections=selections,
+            selection_revision=selection_revision,
+            frame_indices=frame_indices if frame_indices else None,
+        )
+        return {
+            "view_id": view_id,
+            "snapshot": snapshot,
+            "selections": selections,
+            "selection_ids": selection_ids,
+            "selection_revision": selection_revision,
+            "frame_indices": frame_indices,
+            "revision": revision,
+        }
+
+    def page_revision(self, page_id: str) -> str:
+        """Compute live page revision including selection identities and active frame."""
+        if self.workspace is None or not page_id:
+            return ""
+        return str(self._live_page_state(str(page_id)).get("revision") or "")
+
     def session_binding(self, session: Optional[Session]) -> Optional[TaskBinding]:
         if session is None or not isinstance(session.target, Mapping):
             return None
         if not self.source_selected(session, session.target.get("source_id")):
             return None
+        page_id = str(session.target.get("page_id") or "")
+        if page_id and self.workspace is not None:
+            live = self._live_page_state(page_id)
+            return build_binding(
+                self.workspace,
+                session.target,
+                selection_ids=live["selection_ids"],
+                frame_indices=live["frame_indices"],
+                revision=live["revision"],
+            )
         return build_binding(self.workspace, session.target)
 
     def source_selected(self, session: Optional[Session], source_id: Optional[str]) -> bool:
@@ -734,7 +838,9 @@ class AgentRuntime:
                 raise Rejected("not_authorized", message="请先在对话窗的「数据源」中勾选目标数据源。")
 
         require(args.get("source_id"))
-        pages = {str(args[key]).strip() for key in ("page_id", "parent_page_id", "other_page_id") if args.get(key)}
+        if name.startswith("builtin.crop_selection:") and not args.get("view_id"):
+            require(getattr(self.workspace.active_view(), "source_id", None))
+        pages = {str(args[key]).strip() for key in ("page_id", "parent_page_id", "other_page_id", "source_page_id") if args.get(key)}
         if name in ("describe_page", "observe_plot", "measure", "preview", "commit_result",
                     "inspect_controls", "operate_control", "run_selection_edc", "export_1d", "export_map",
                     "oneshot_input"):
@@ -869,13 +975,29 @@ class AgentRuntime:
                 contributions.append(item)
         return contributions
 
+    def _plugin_tools(self) -> Dict[str, AgentToolContribution]:
+        return {item.tool_id: item for item in self._live_contributions()}
+
     def _tool_from_contribution(self, item: AgentToolContribution) -> Tool:
         schema = dict(item.parameters_schema or {})
         if not schema:
             schema = {"type": "object", "properties": {}, "required": []}
         rule = dict(schema)
         rule.setdefault("type", "object")
-        properties = dict(rule.get("properties") or {})
+        # A plugin may declare an opaque JSON object (e.g. effect parameters).
+        # Keep explicit property lists strict and bound free-form payloads.
+        def normalize(schema):
+            schema = dict(schema)
+            if schema.get("type") == "object":
+                if "properties" in schema:
+                    schema["properties"] = {k: normalize(v) for k, v in schema["properties"].items()}
+                elif schema.get("additionalProperties", True) is True:
+                    schema["free"] = True
+            elif schema.get("type") == "array" and isinstance(schema.get("items"), Mapping):
+                schema["items"] = normalize(schema["items"])
+            return schema
+
+        properties = {k: normalize(v) for k, v in (rule.get("properties") or {}).items()}
         required = tuple(rule.get("required") or ())
         if rule.get("type") == "object" and "properties" not in rule:
             properties = {}
@@ -984,7 +1106,8 @@ class AgentRuntime:
 
     # ------------------------------------------------------------------ 工具执行
     def execute_tool(self, name: str, args: Optional[Mapping[str, Any]] = None, *,
-                     session_id: Optional[str] = None, conflict_override: bool = False) -> Dict[str, Any]:
+                     session_id: Optional[str] = None, conflict_override: bool = False,
+                     measurement_snapshot: Any = None) -> Dict[str, Any]:
         if self._closed:
             return {"ok": False, "error_code": "stale_instance", "message": "Agent 插件实例已停用。"}
         args = dict(args) if isinstance(args, Mapping) else {}
@@ -1000,6 +1123,18 @@ class AgentRuntime:
         except Rejected as exc:
             return exc.receipt()
         session = self._session_or_active(session_id)
+        plugin_request = None
+        if name == "run_plugin_action" and contribution is None:
+            # Resolve once, then authorize the actual action, including its source.
+            name, plugin_request, args = args["tool_id"], args["request_id"], dict(args.get("params") or {})
+            entry = entries.get(name)
+            if not entry or not entry.get("contribution"):
+                return failure("not_found", message="插件动作不存在或已停用。")
+            contribution, spec, op_class = entry["contribution"], entry["tool"], entry["op_class"]
+            try:
+                spec.validate(args)
+            except Rejected as exc:
+                return exc.receipt()
         try:
             self._check_tool_sources(session, name, args)
         except Rejected as exc:
@@ -1081,16 +1216,49 @@ class AgentRuntime:
         conflict = self._conflict_gate(session, name, args, force=bool(conflict_override))
         if conflict is not None:
             self._record_tool_call(session, name, args, conflict)
-            self._refresh_pet("idle")
+            self._refresh_pet()
             return conflict
 
         try:
             if contribution is not None:
-                result = self._run_contribution(contribution, args)
+                def invoke():
+                    call_args = dict(args)
+                    if name == "builtin.crop_selection:add_selection":
+                        if "bounds" not in call_args and "batch_bounds" not in call_args:
+                            return failure(
+                                "invalid_arguments",
+                                reason="missing_bounds",
+                                field="bounds",
+                                expected="显式提供 bounds 或 batch_bounds；三维页须提供 6 边界或显式 full_axes=['E']",
+                                next_action="请提供明确边界坐标，禁止空参数创建默认框。",
+                                executed=False,
+                            )
+                        call_args["allow_default"] = False
+                        if "batch_bounds" in call_args:
+                            if not all(call_args.get(k) for k in ("revision", "view_id", "page_id")):
+                                return failure("invalid_arguments", message="批量框选需要 view_id、page_id、revision。", executed=False)
+                            operations._check_revision(call_args["revision"], self.page_revision(str(call_args["page_id"])))
+                        elif call_args.get("revision"):
+                            target_pid = str(call_args.get("page_id") or self.target_page_id(call_args, session) or "")
+                            if target_pid:
+                                operations._check_revision(call_args["revision"], self.page_revision(target_pid))
+                    elif name == "builtin.crop_selection:commit_draft_selections":
+                        if not all(call_args.get(k) for k in ("revision", "view_id", "page_id")):
+                            return failure("invalid_arguments", message="提交临时选区需要 view_id、page_id、revision。", executed=False)
+                        operations._check_revision(call_args["revision"], self.page_revision(str(call_args["page_id"])))
+                    return self._run_contribution(contribution, call_args)
+
+                if plugin_request and op_class != AuthorizationClass.READ:
+                    key = f"plugin:{session.id if session else ''}:{plugin_request}"
+                    result = operations._idempotent(self, key, {"tool": name, "params": args}, invoke)
+                else:
+                    result = invoke()
             else:
                 handler = getattr(self, "_tool_" + name, None)
                 if handler is None:
                     result = failure("unknown_tool", message=f"工具 {name} 未实现。")
+                elif name == "measure" and measurement_snapshot is not None:
+                    result = operations.measure(self, session, args, captured=measurement_snapshot)
                 else:
                     result = handler(args, session)
         except Rejected as exc:
@@ -1101,7 +1269,7 @@ class AgentRuntime:
         result = self._normalize_result(result)
         self._after_tool(session, name, args, result)
         self._record_tool_call(session, name, args, result)
-        self._refresh_pet("idle")
+        self._refresh_pet()
         return result
 
     def _normalize_result(self, result: Any) -> Dict[str, Any]:
@@ -1170,7 +1338,11 @@ class AgentRuntime:
             payload = _receipt_dict(receipt)
             inner = getattr(receipt, "result", None)
             if inner is not None:
-                payload["result"] = _receipt_dict(inner)
+                result = payload["result"] = _receipt_dict(inner)
+                if payload.get("ok") and result.get("ok") is False:
+                    payload.update(ok=False, code=result.get("code") or "action_failed",
+                                   error_code=result.get("error_code") or result.get("code")
+                                   or "action_failed", message=result.get("message", ""))
             payload["command_id"] = contribution.command_id
             return payload
         return {"ok": False, "error_code": "input_unavailable", "message": "该工具没有可执行的 handler 或外壳命令。"}
@@ -1218,11 +1390,35 @@ class AgentRuntime:
             shared_key = str(args.get("filename") or "")
             payload = shared_key
             auto_name = True
+        elif name in ("commit_result", "run_selection_edc"):
+            if name == "commit_result" or bool(args.get("register")):
+                effect = EFFECT_CREATE
+        elif name == "run_plugin_action" or ":" in name or name.startswith("builtin."):
+            target_tool_id = str(args.get("tool_id") or "") if name == "run_plugin_action" else name
+            target_params = args.get("params") if name == "run_plugin_action" and isinstance(args.get("params"), Mapping) else args
+            target_contrib = self._plugin_tools().get(target_tool_id)
+            if target_contrib is not None and target_contrib.op_class != AuthorizationClass.READ:
+                if target_tool_id.startswith(("builtin.denoise.", "builtin.calibration:", "builtin.local_enhancement:")):
+                    effect = EFFECT_DATA
+                    binding_tmp = self.session_binding(session) or current_display(self.workspace)
+                    source_id = str(target_params.get("source_id") or getattr(binding_tmp, "source_id", "") or "")
+                    page_id_tmp = str(target_params.get("page_id") or getattr(binding_tmp, "page_id", "") or "")
+                    shared_key = source_id + "|" + page_id_tmp
+                    payload = {"tool_id": target_tool_id, "params": dict(target_params)}
+                elif target_tool_id.startswith(("builtin.crop_selection:", "builtin.display_controls:")):
+                    effect = EFFECT_DISPLAY
+                    payload = {"tool_id": target_tool_id, "params": dict(target_params)}
+                elif target_tool_id.startswith(("builtin.slicing:", "builtin.spectral_analysis:")):
+                    effect = EFFECT_CREATE
+                elif target_contrib.op_class == AuthorizationClass.EXPORT:
+                    effect = EFFECT_EXPORT
+                    shared_key = str(target_params.get("target_path") or target_params.get("path") or "")
+                    payload = shared_key
         if not effect:
             return None
         binding = self.session_binding(session) or current_display(self.workspace)
         task_id = str((session.task or {}).get("id") if isinstance(session.task, Mapping) else session.id)
-        self.conflicts.note_task_start(session.id, task_id, binding)
+        self.conflicts.ensure_task(session.id, task_id, binding)
         op = Operation(
             session_id=session.id,
             task_id=task_id,
@@ -1338,11 +1534,22 @@ class AgentRuntime:
             except Exception:
                 pass
         if result.get("banner"):
-            self._refresh_pet("idle")
+            self._refresh_pet()
 
     # ------------------------------------------------------------------ 工具实现
     def _tool_observe_plot(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return operations.observe_plot(self, session, args)
+
+    def prepare_measurement(self, session_id, args):
+        """Pin displayed data on the UI thread before handing numerical work to a job."""
+        session = self._session_or_active(session_id)
+        if not self.auth.decide(AuthorizationClass.READ).allowed:
+            return None
+        self._check_tool_sources(session, "measure", args)
+        _, _, page_id, revision = operations._target(self, session, args)
+        operations._check_revision(args.get("revision"), revision)
+        args.update(page_id=page_id, revision=revision)
+        return operations._snapshot(self, page_id)
 
     def _tool_measure(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return operations.measure(self, session, args)
@@ -1398,39 +1605,11 @@ class AgentRuntime:
         snapshot, view_id = self._snapshot_for_page(page_id)
         if not view_id and page_views:
             view_id = str(getattr(page_views[0], "view_id", "") or "")
-        info = _snapshot_brief(snapshot)
-        if view_id and not info.get("available"):
-            info["view_id"] = view_id
-        selection_ids: List[str] = []
-        if view_id and self.shell is not None:
-            try:
-                receipt = self.shell.execute_command("builtin.crop_selection:list_selections", view_id=view_id)
-                inner = getattr(receipt, "result", None)
-                body = _receipt_dict(inner) if inner is not None else _receipt_dict(receipt)
-                entries = body.get("entries") if isinstance(body, Mapping) else None
-                if isinstance(entries, list):
-                    for item in entries:
-                        if isinstance(item, Mapping) and item.get("selection_id") is not None:
-                            selection_ids.append(str(item.get("selection_id")))
-            except Exception:
-                selection_ids = []
-        frame_indices: List[int] = []
-        if snapshot is not None:
-            metadata = getattr(snapshot, "metadata", None)
-            if isinstance(metadata, Mapping):
-                time_range = metadata.get("time_range")
-                if isinstance(time_range, (list, tuple)) and len(time_range) == 2:
-                    try:
-                        frame_indices = [int(time_range[0]), int(time_range[1])]
-                    except (TypeError, ValueError):
-                        frame_indices = []
-                frame_index = metadata.get("frame_index")
-                if not frame_indices and isinstance(frame_index, int) and not isinstance(frame_index, bool):
-                    frame_indices = [int(frame_index), int(frame_index)]
-            if not frame_indices:
-                direct = getattr(snapshot, "frame_index", None)
-                if isinstance(direct, int) and not isinstance(direct, bool):
-                    frame_indices = [int(direct), int(direct)]
+        live = self._live_page_state(page_id, snapshot=snapshot, view_id=view_id)
+        info = _snapshot_brief(live["snapshot"])
+        if live["view_id"] and not info.get("available"):
+            info["view_id"] = live["view_id"]
+        available_actions = sorted(self._plugin_tools().keys())
         result = {
             "ok": True,
             "page": _record(page),
@@ -1439,12 +1618,15 @@ class AgentRuntime:
             "kind": str(getattr(page, "page_kind", "") or ""),
             "views": views,
             "snapshot": info,
-            "selection_ids": selection_ids,
-            "revision": revision_of(self.workspace, page_id),
+            "selections": live["selections"],
+            "selection_ids": live["selection_ids"],
+            "selection_revision": live["selection_revision"],
+            "available_actions": available_actions,
+            "revision": live["revision"],
             "bound_target": session.target if session is not None else None,
         }
-        if frame_indices:
-            result["frame_indices"] = frame_indices
+        if live["frame_indices"]:
+            result["frame_indices"] = live["frame_indices"]
         return result
 
     def _tool_manage_view(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
@@ -1689,23 +1871,6 @@ class AgentRuntime:
             }
         return failure("not_found", message=f"找不到工具 {tool_id}。")
 
-    def _tool_run_plugin_action(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        tool_id = str(args.get("tool_id") or "").strip()
-        params = dict(args.get("params") or {})
-        entries = self.catalog()
-        entry = entries.get(tool_id)
-        if entry is None or entry.get("contribution") is None:
-            return failure("not_found", message=f"找不到扩展点工具 {tool_id}。")
-        contribution = entry["contribution"]
-        if contribution.op_class in (AuthorizationClass.INSTALL, AuthorizationClass.REPLACE_CORE_PROVIDER):
-            return {
-                "ok": False,
-                "error_code": ErrorCode.CONFIRMATION_REQUIRED.value,
-                "requires_ui_confirm": True,
-                "message": "该插件工具要求界面确认，模型不能调用。",
-            }
-        return self.execute_tool(tool_id, params, session_id=session.id if session is not None else None)
-
     def _tool_inspect_plugin_contracts(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         text = contracts_introspection.inspect_plugin_contracts(str(args.get("topic") or ""))
         return {"ok": True, "text": text}
@@ -1914,14 +2079,6 @@ class AgentRuntime:
     def waiting_session_count(self) -> int:
         return len(self.waiting_sessions())
 
-    def collapse_panel(self) -> None:
-        panel = self._panel
-        if panel is not None and hasattr(panel, "collapse"):
-            try:
-                panel.collapse()
-            except Exception:
-                pass
-
     def close_panel(self) -> None:
         panel, self._panel = self._panel, None
         if panel is not None:
@@ -1974,13 +2131,75 @@ class AgentRuntime:
         except Exception:
             return False
 
-    def open_panel(self) -> Any:
+    def register_host_widget(self, widget: Any) -> None:
+        """登记宿主窗口内的随附控件（顶栏按钮/状态灯），用于解析顶层主窗口作为 Agent 对话框的 owner。"""
+        if widget is None:
+            return
+        widgets = getattr(self, "_host_widgets", None)
+        if widgets is None:
+            widgets = []
+            self._host_widgets = widgets
+        if widget not in widgets:
+            widgets.append(widget)
+
+    def _resolve_host_window(self, parent: Any = None) -> Any:
+        try:
+            from PyQt5 import QtCore, QtWidgets
+        except Exception:
+            return None
+
+        def _valid_owner(candidate: Any) -> Any:
+            if not isinstance(candidate, QtWidgets.QWidget):
+                return None
+            try:
+                top = candidate.window()
+            except RuntimeError:
+                return None
+            if not isinstance(top, QtWidgets.QWidget) or top is self._panel:
+                return None
+            if top.objectName() == "bandscope_agent_dialog":
+                return None
+            if (top.windowFlags() & QtCore.Qt.WindowType_Mask) == QtCore.Qt.Tool:
+                return None
+            return top
+
+        owner = _valid_owner(parent)
+        if owner is not None:
+            return owner
+        for widget in list(getattr(self, "_host_widgets", ()) or ()):
+            owner = _valid_owner(widget)
+            if owner is not None:
+                return owner
+        for label in list(getattr(self, "_pet_labels", ()) or ()):
+            owner = _valid_owner(label)
+            if owner is not None:
+                return owner
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            owner = _valid_owner(app.activeWindow())
+            if owner is not None:
+                return owner
+            for top in app.topLevelWidgets():
+                if isinstance(top, QtWidgets.QMainWindow):
+                    owner = _valid_owner(top)
+                    if owner is not None:
+                        return owner
+        return None
+
+    def open_panel(self, *, parent: Any = None) -> Any:
         try:
             from .ui import create_agent_panel
         except Exception:
             return None
+        owner = self._resolve_host_window(parent)
         if self._panel is not None:
             try:
+                if owner is not None and hasattr(self._panel, "parentWidget") and self._panel.parentWidget() is None:
+                    geo = self._panel.geometry()
+                    flags = self._panel.windowFlags()
+                    self._panel.setParent(owner, flags)
+                    if geo.isValid():
+                        self._panel.setGeometry(geo)
                 if hasattr(self._panel, "expand"):
                     self._panel.expand()
                 else:
@@ -1990,7 +2209,7 @@ class AgentRuntime:
                 return self._panel
             except Exception:
                 self._panel = None
-        self._panel = create_agent_panel(self)
+        self._panel = create_agent_panel(self, parent=owner)
         try:
             if hasattr(self._panel, "expand"):
                 self._panel.expand()
@@ -2003,37 +2222,89 @@ class AgentRuntime:
     def attach_pet_label(self, label: Any) -> None:
         if label is not None and label not in self._pet_labels:
             self._pet_labels.append(label)
-        self._refresh_pet("working" if self.jobs.active_count() else "idle")
+        self._refresh_pet()
 
-    _PET_TEXT = {
-        "idle": "● Agent 空闲",
-        "working": "● Agent 工作中",
-        "waiting": "● Agent 等待确认",
-        "unread": "● Agent 有新消息",
-        "error": "● Agent 需要检查",
-    }
+    _PET_STATES = ("idle", "working", "waiting", "unread", "error")
 
-    def _refresh_pet(self, state: Optional[str] = None) -> None:
+    def _aggregate_pet_state(self) -> Tuple[str, str]:
+        """按优先级汇总全部会话与后台任务的状态，避免低优先级事件覆盖提醒。"""
+        from .pet import label_for_state
+
+        has_error = False
+        has_waiting_confirm = False
+        has_paused = False
+        has_working = bool(self.jobs.active_count())
+        has_unread = False
+
+        seen_ids = set()
+        for sid, summary in self._session_summaries.items():
+            seen_ids.add(sid)
+            controller = self._controllers.get(sid)
+            raw_state = str(
+                (getattr(controller, "state", None) if controller is not None else None)
+                or summary.get("state")
+                or "idle"
+            )
+            if raw_state == "error":
+                has_error = True
+            elif raw_state in ("waiting_permission", "waiting_question", "waiting_plan"):
+                has_waiting_confirm = True
+            elif raw_state == "paused":
+                has_paused = True
+            elif raw_state in ("running", "waiting_background"):
+                has_working = True
+            if summary.get("unread"):
+                has_unread = True
+
+        for sid, controller in self._controllers.items():
+            if sid in seen_ids or controller is None:
+                continue
+            raw_state = str(getattr(controller, "state", None) or "idle")
+            if raw_state == "error":
+                has_error = True
+            elif raw_state in ("waiting_permission", "waiting_question", "waiting_plan"):
+                has_waiting_confirm = True
+            elif raw_state == "paused":
+                has_paused = True
+            elif raw_state in ("running", "waiting_background"):
+                has_working = True
+
+        if has_error:
+            return "error", label_for_state("error")
+        if has_waiting_confirm:
+            return "waiting", label_for_state("waiting")
+        if has_paused:
+            return "waiting", "Agent 待恢复"
+        if has_working:
+            return "working", label_for_state("working")
+        if has_unread:
+            return "unread", label_for_state("unread")
+        return "idle", label_for_state("idle")
+
+    def _refresh_pet(self, state: Optional[str] = None, text: Optional[str] = None) -> None:
+        from .pet import label_for_state
+
         if state is None:
-            state = "working" if self.jobs.active_count() else self._pet_state
-        state = state if state in self._PET_TEXT else "idle"
-        self._pet_state = state
-        text = self._PET_TEXT[state]
+            resolved_state, resolved_text = self._aggregate_pet_state()
+        else:
+            resolved_state = state if state in self._PET_STATES else "idle"
+            resolved_text = text if text is not None else label_for_state(resolved_state)
+        self._pet_state = resolved_state
         for label in list(self._pet_labels):
             try:
                 if hasattr(label, "set_agent_state"):
-                    label.set_agent_state(state, text)
+                    label.set_agent_state(resolved_state, resolved_text)
                 else:
-                    label.setText(text)
-                    label.setProperty("bandscopeAgentPetState", state)
+                    label.setText(resolved_text)
+                    label.setProperty("bandscopeAgentPetState", resolved_state)
             except Exception:
                 try:
                     self._pet_labels.remove(label)
                 except ValueError:
                     pass
 
-    def set_pet_state(self, state: str) -> None:
-        self._refresh_pet(state)
+    def set_pet_state(self, state: str, text: Optional[str] = None) -> None:
+        self._refresh_pet(state, text)
 
     def export_state(self) -> Dict[str, Any]:
         sessions_state = []
@@ -2108,6 +2379,7 @@ class AgentRuntime:
     def stop_mcp(self) -> None:
         bridge, self.mcp_bridge = self.mcp_bridge, None
         self.mcp_target = ""
+        self.confirm_mcp_image = None
         if bridge is not None:
             try:
                 bridge.stop()

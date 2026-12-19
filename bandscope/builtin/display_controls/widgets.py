@@ -25,7 +25,7 @@ from bandscope.core.camera_pose import CameraPose
 from bandscope.rendering.color_mapping import DEFAULT_COLORMAP
 from bandscope.ui.control_page_base import CardGroup
 from bandscope.ui.opacity_curve_editor import OpacityCurveEditor
-from bandscope.ui.ui_controls import ActionButton, RotationSpinBox
+from bandscope.ui.ui_controls import ActionButton
 
 
 def _bind_listener(service: Any, callback: Callable[[str, Dict[str, Any]], None]) -> Callable[[], None]:
@@ -736,19 +736,8 @@ class TimelineBarWidget(QFrame):
         self._page_id = ""
         self._space = None
         self._interval = None
-        self._flip_syncing = False
-        self._cleanup_listener = lambda: None
-        self.bar.switch_flip.setToolTip("图像翻转")
-        self.bar.edit_rotation.setToolTip(rotation_tooltip(0.0))
-        if service is not None:
-            self._cleanup_listener = _bind_listener(service, self._on_state)
-            self.bar.switch_flip.toggled.connect(self._on_flip_toggled)
-            self.bar.edit_rotation.textChanged.connect(self._on_rotation_text_changed)
-            self.bar.edit_rotation.editingFinished.connect(
-                self._on_rotation_editing_finished
-            )
-            self._sync_from_service()
-        self.destroyed.connect(lambda *_args: self._cleanup_listener())
+        self._switch_flip = False
+        self._rotation_angle = 0.0
         self.destroyed.connect(lambda *_args: self._dispose_popups())
 
     @property
@@ -812,7 +801,7 @@ class TimelineBarWidget(QFrame):
         self.frame_changed.emit(int(value))
         self.interval_changed.emit()
 
-    # ------------------------------------------------------------------ 与悬浮工具栏共享状态（G1-032 / G3-008）
+    # ------------------------------------------------------------------ 共享视图状态导出/恢复
     def _active_view_id(self) -> str:
         return _active_view_id(None, self._service)
 
@@ -826,125 +815,43 @@ class TimelineBarWidget(QFrame):
                 return str(page_id)
         return str(self._page_id or "")
 
-    def _present_flip(self, flipped: Any) -> None:
-        self._flip_syncing = True
-        try:
-            blocker = QSignalBlocker(self.bar.switch_flip)
-            self.bar.switch_flip.setChecked(bool(flipped))
-            del blocker
-        finally:
-            self._flip_syncing = False
-
-    def _present_rotation(self, angle: Any) -> None:
+    @staticmethod
+    def _clamp_rotation(angle: Any) -> float:
         try:
             value = float(angle)
         except (TypeError, ValueError):
             value = 0.0
-        value = max(-360.0, min(360.0, round(value, 2)))
-        blocker = QSignalBlocker(self.bar.edit_rotation)
-        try:
-            self.bar.edit_rotation.setValue(value)
-        finally:
-            del blocker
-        self.bar.edit_rotation.setToolTip(rotation_tooltip(value))
-
-    def _current_rotation_angle(self) -> float:
-        try:
-            angle = float(self.bar.edit_rotation.text().strip())
-        except (TypeError, ValueError):
-            angle = float(self.bar.edit_rotation.value())
-        return max(-360.0, min(360.0, angle))
-
-    def _sync_from_service(self) -> None:
-        service = self._service
-        if service is None:
-            return
-        view_id = self._active_view_id()
-        try:
-            flipped = service.e_flipped(view_id=view_id or None)
-        except Exception:
-            flipped = False
-        self._present_flip(flipped)
-        try:
-            angle = service.rotation(view_id).angle
-        except Exception:
-            angle = 0.0
-        self._present_rotation(angle)
-
-    def _on_flip_toggled(self, checked: bool) -> None:
-        if self._flip_syncing or self._service is None:
-            return
-        try:
-            self._service.set_e_flipped(
-                bool(checked),
-                page_id=self._active_page_id() or None,
-                view_id=self._active_view_id() or None,
-            )
-        except Exception:
-            pass
-
-    def _on_rotation_text_changed(self, text: str) -> None:
-        if self._service is None:
-            return
-        try:
-            angle = float(str(text).strip())
-        except (TypeError, ValueError):
-            return
-        if not -360.0 <= angle <= 360.0:
-            return
-        self.bar.edit_rotation.setToolTip(rotation_tooltip(angle))
-        try:
-            self._service.preview_rotation(self._active_view_id(), angle)
-        except Exception:
-            pass
-
-    def _on_rotation_editing_finished(self) -> None:
-        if self._service is None:
-            return
-        angle = self._current_rotation_angle()
-        self._present_rotation(angle)
-        try:
-            self._service.commit_rotation(self._active_view_id(), angle)
-        except Exception:
-            pass
-
-    def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
-        if self._service is None:
-            return
-        if event == "active_changed":
-            self._sync_from_service()
-            return
-        if event == "e_flipped_changed":
-            try:
-                flipped = self._service.e_flipped(view_id=self._active_view_id() or None)
-            except Exception:
-                flipped = bool(payload.get("flipped"))
-            self._present_flip(flipped)
-            return
-        if event == "rotation_changed":
-            payload = payload if isinstance(payload, Mapping) else {}
-            vid = str(payload.get("view_id") or "")
-            if vid and self._active_view_id() and vid != self._active_view_id():
-                return
-            rejected = bool(payload.get("rejected"))
-            if self.bar.edit_rotation.hasFocus() and not rejected:
-                return
-            angle = payload.get("angle")
-            if rejected:
-                angle = 0.0
-            if isinstance(angle, (int, float)):
-                self._present_rotation(float(angle))
+        return max(-360.0, min(360.0, round(value, 2)))
 
     def export_state(self) -> Dict[str, Any]:
-        """导出与悬浮工具栏共享的同一份视图状态（翻转/旋转/坐标开关）。"""
+        """导出与悬浮工具栏共享的同一份视图状态（翻转/旋转）。"""
 
-        self._sync_from_service()
-        return self.bar.export_state()
+        service = self._service
+        if service is not None:
+            view_id = self._active_view_id()
+            try:
+                self._switch_flip = bool(service.e_flipped(view_id=view_id or None))
+            except Exception:
+                pass
+            try:
+                self._rotation_angle = self._clamp_rotation(
+                    service.rotation(view_id).angle
+                )
+            except Exception:
+                pass
+        return {
+            "switch_flip": bool(self._switch_flip),
+            "rotation_angle": float(self._rotation_angle),
+        }
 
     def restore_state(self, state: Mapping[str, Any], *, block_signals: bool = True) -> None:
-        """恢复控件状态；同步共享服务但不触发预览/提交写回。"""
+        """恢复底栏与共享视图状态；同步共享服务但不触发预览/提交写回。"""
 
+        state = state or {}
         self.bar.restore_state(state, block_signals=block_signals)
+        if "switch_flip" in state:
+            self._switch_flip = bool(state["switch_flip"])
+        self._rotation_angle = self._clamp_rotation(state.get("rotation_angle", 0.0))
         service = self._service
         if service is None:
             return
@@ -952,14 +859,14 @@ class TimelineBarWidget(QFrame):
         view_id = self._active_view_id() or None
         try:
             service.restore_e_flipped(
-                bool(self.bar.switch_flip.isChecked()),
+                bool(self._switch_flip),
                 page_id=page_id,
                 view_id=view_id,
             )
         except Exception:
             pass
         try:
-            service.restore_rotation(view_id, self._current_rotation_angle())
+            service.restore_rotation(view_id, float(self._rotation_angle))
         except Exception:
             pass
 

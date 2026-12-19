@@ -368,6 +368,38 @@ def make_agent_tools(runtime: Any):
             return {"ok": False, "code": "stale_instance", "message": "能谱分析插件已停用。"}
         return _receipt_payload(runtime.apply_log_curve(_page_id(payload)))
 
+    def compare_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "能谱分析插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        receipt = runtime.compare_curves(
+            body.get("page_ids") or (),
+            x_match_policy=body.get("x_match_policy"),
+            title=body.get("title"),
+        )
+        out = _receipt_payload(receipt)
+        if out.get("ok") and out.get("page_id"):
+            desc = runtime.describe_curves(out["page_id"])
+            if desc.get("ok"):
+                out["curve_count"] = desc["curve_count"]
+                out["curves"] = desc["curves"]
+        return out
+
+    def describe_curves_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "能谱分析插件已停用。"}
+        return runtime.describe_curves(_page_id(payload))
+
+    def threshold_handler(payload=None):
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "能谱分析插件已停用。"}
+        body = payload if isinstance(payload, Mapping) else {}
+        try:
+            val = float(body.get("threshold", 0.0))
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "invalid_params", "message": "threshold 必须是数值。"}
+        return _receipt_payload(runtime.set_second_derivative_threshold(val, page_id=_page_id(body)))
+
     page_schema = {
         "type": "object",
         "properties": {
@@ -453,6 +485,56 @@ def make_agent_tools(runtime: Any):
             parameters_schema=page_schema,
             op_class=AuthorizationClass.PROJECT_EDIT,
             examples=("对当前 EDC 取 log10",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.spectral_analysis:compare_curves",
+            title="叠绘比较两条及以上 1D 曲线",
+            description_plain="按 page_ids 直接叠绘两条及以上同类型 1D 曲线（如扫描曲线 slice_dos 或 EDC），生成 curve_comparison_1d 并返回轴与峰位摘要。",
+            handler=compare_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "page_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 2,
+                        "maxItems": 16,
+                        "description": "要叠绘比较的 1D 曲线页 ID 列表",
+                    },
+                    "x_match_policy": {"type": "string", "enum": ["shared", "per_curve"]},
+                    "title": {"type": "string"},
+                },
+                "required": ["page_ids"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("叠绘比较两条扫描曲线",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.spectral_analysis:describe_curves",
+            title="核对 1D 曲线轴与峰位摘要",
+            description_plain="只读返回单曲线页或曲线比较页中每条曲线的标签、横轴单位、范围、有效点数与主峰位置。",
+            handler=describe_curves_handler,
+            parameters_schema=page_schema,
+            op_class=AuthorizationClass.READ,
+            examples=("核对比较页中两条扫描曲线的轴范围与峰位",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.spectral_analysis:set_second_derivative_threshold",
+            title="设置二阶导曲率阈值",
+            description_plain="调整二阶导页面的曲率阈值。",
+            handler=threshold_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "page_id": {"type": "string"},
+                    "threshold": {"type": "number"},
+                },
+                "required": ["threshold"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("将当前二阶导页阈值调整为 0.1",),
         ),
     )
 

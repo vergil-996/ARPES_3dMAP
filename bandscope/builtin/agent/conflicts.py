@@ -231,6 +231,28 @@ class ConflictCoordinator:
         self._session_tasks.setdefault(sid, set()).add(key)
         return True
 
+    def ensure_task(self, session_id, task_id, binding):
+        """确保任务已登记但不清除已有写入记录与占用。"""
+        sid = str(session_id or "")
+        tid = str(task_id or "")
+        if not sid:
+            return False
+        key = (sid, tid)
+        existing = self._tasks.get(key)
+        if existing is not None:
+            source_id, page_id, sample_alias, page_title = _binding_values(binding)
+            if source_id and not existing.source_id:
+                existing.source_id = source_id
+            if page_id and not existing.page_id:
+                existing.page_id = page_id
+            if page_id and (sample_alias or page_title):
+                label = target_label(sample_alias, page_title)
+                self._page_labels[page_id] = label
+                if not existing.page_label:
+                    existing.page_label = label
+            return True
+        return self.note_task_start(session_id, task_id, binding)
+
     def note_task_end(self, session_id, task_id):
         """任务结束/停止：释放它的绑定、写入记录与占用。"""
         key = (str(session_id or ""), str(task_id or ""))

@@ -75,6 +75,7 @@ class SentinelCheck:
 
     present: bool = False
     entries: Tuple[Tuple[str, str], ...] = ()
+    external_plugins: Tuple[str, ...] = ()
     error: str = ""
     raw: Mapping[str, Any] = field(default_factory=dict)
 
@@ -165,8 +166,13 @@ class RecoveryManager:
         return self.state_dir / QUARANTINE_FILENAME
 
     # ------------------------------------------------------------------ 哨兵
-    def write_boot_sentinel(self, entries: Sequence[Tuple[str, str]]) -> None:
-        """原子写入待验证的非默认核心提供者列表；空列表等价于清除。"""
+    def write_boot_sentinel(
+        self,
+        entries: Sequence[Tuple[str, str]] = (),
+        *,
+        external_plugins: Sequence[str] = (),
+    ) -> None:
+        """原子写入待验证的非默认核心提供者与外部插件列表；均为空时等价于清除。"""
         cleaned: List[Tuple[str, str]] = []
         seen = set()
         for service_id, plugin_id in entries:
@@ -175,15 +181,26 @@ class RecoveryManager:
                 continue
             seen.add(key)
             cleaned.append(key)
-        if not cleaned:
+        cleaned_ext: List[str] = []
+        seen_ext = set()
+        for plugin_id in external_plugins:
+            pid = str(plugin_id or "").strip()
+            if not pid or pid in seen_ext:
+                continue
+            seen_ext.add(pid)
+            cleaned_ext.append(pid)
+        if not cleaned and not cleaned_ext:
             self.clear_boot_sentinel()
             return
-        payload = {
-            "service_id": cleaned[0][0],
-            "plugin_id": cleaned[0][1],
+        payload: Dict[str, Any] = {
             "attempt_ts": float(self._clock()),
             "pending": [{"service_id": sid, "plugin_id": pid} for sid, pid in cleaned],
         }
+        if cleaned:
+            payload["service_id"] = cleaned[0][0]
+            payload["plugin_id"] = cleaned[0][1]
+        if cleaned_ext:
+            payload["external_plugins"] = cleaned_ext
         _atomic_write_json(self.boot_sentinel_path, payload)
 
     def clear_boot_sentinel(self) -> None:
@@ -193,7 +210,7 @@ class RecoveryManager:
             pass
 
     def check_boot_sentinel(self) -> SentinelCheck:
-        """只读检查遗留哨兵；返回解析后的待隔离提供者列表。"""
+        """只读检查遗留哨兵；返回解析后的待隔离提供者与待停用外部插件列表。"""
         path = self.boot_sentinel_path
         if not path.exists():
             return SentinelCheck()
@@ -214,9 +231,21 @@ class RecoveryManager:
             pid = str(raw.get("plugin_id") or "").strip()
             if sid and pid:
                 entries.append((sid, pid))
-        if not entries:
+        external_plugins: List[str] = []
+        raw_ext = raw.get("external_plugins")
+        if isinstance(raw_ext, list):
+            for item in raw_ext:
+                pid = str(item or "").strip()
+                if pid and pid not in external_plugins:
+                    external_plugins.append(pid)
+        if not entries and not external_plugins:
             return SentinelCheck(present=True, error="boot_sentinel.json 缺少有效的 service_id/plugin_id，已忽略。", raw=dict(raw))
-        return SentinelCheck(present=True, entries=tuple(entries), raw=dict(raw))
+        return SentinelCheck(
+            present=True,
+            entries=tuple(entries),
+            external_plugins=tuple(external_plugins),
+            raw=dict(raw),
+        )
 
     def consume_boot_sentinel(self) -> SentinelCheck:
         check = self.check_boot_sentinel()

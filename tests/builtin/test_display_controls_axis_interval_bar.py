@@ -608,6 +608,25 @@ class DualIntervalMouseTests(unittest.TestCase):
 
         self.assertFalse(popup.isVisible())
 
+    def test_popup_is_not_shown_while_the_host_window_is_minimized(self):
+        """最小化主窗口期间即使被程序请求显示坐标浮窗，也不能出现在桌面上。"""
+        popup = self.slider.coordinate_popup
+        host = self.control.window()
+        host.showMinimized()
+        self.app.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertTrue(host.isMinimized())
+
+        self.slider._show_popup("low")
+        self.assertFalse(popup.isVisible())
+
+        host.showNormal()
+        self.app.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertFalse(host.isMinimized())
+
     def test_popup_hides_when_the_slider_is_disabled_or_hidden(self):
         popup = self.slider.coordinate_popup
         self.slider._show_popup("low")

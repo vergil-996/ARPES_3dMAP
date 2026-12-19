@@ -601,7 +601,11 @@ def resolve_activation_order(
     conflicts: List[Tuple[str, str]] = []
     for service_id, owners in provided.items():
         if len(owners) > 1:
-            for owner in owners[1:]:
+            ordered_owners = sorted(
+                owners,
+                key=lambda pid: (0 if pid.startswith("builtin.") else 1, pid),
+            )
+            for owner in ordered_owners[1:]:
                 conflicts.append((owner, service_id))
     available = set(available_services_extra) | set(provided)
 
@@ -645,7 +649,12 @@ def resolve_activation_order(
     for plugin_id in included:
         if color[plugin_id] == 0:
             visit(plugin_id)
-    blame.extend(sorted({node for cycle in cycles for node in cycle}))
+    for cycle in cycles:
+        external_in_cycle = sorted({node for node in cycle if not node.startswith("builtin.")})
+        if external_in_cycle:
+            blame.extend(external_in_cycle)
+        else:
+            blame.extend(sorted(set(cycle)))
 
     if conflicts:
         owner, service_id = conflicts[0]
@@ -755,7 +764,9 @@ def load_plugin_object(
     sys.dont_write_bytecode = True
     try:
         spec.loader.exec_module(module)
-    except Exception as exc:
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
         for name in [key for key in tuple(sys.modules) if key == package_name or key.startswith(package_name + ".")]:
             sys.modules.pop(name, None)
         raise LifecycleError(
@@ -776,7 +787,9 @@ def load_plugin_object(
         )
     try:
         instance = factory() if callable(factory) else factory
-    except Exception as exc:
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:
         for name in [key for key in tuple(sys.modules) if key == package_name or key.startswith(package_name + ".")]:
             sys.modules.pop(name, None)
         raise LifecycleError(
@@ -1179,6 +1192,7 @@ class KernelRuntime:
         product_manifest_path: Optional[str | Path] = None,
         builtin_root: Optional[str | Path] = None,
         external_plugin_roots: Sequence[str | Path] = (),
+        load_external_plugins: bool = True,
         policy_level: str = "ask",
         provider_admin_allowed_plugins: Sequence[str] = ("builtin.shell",),
         plugin_admin_allowed_plugins: Sequence[str] = ("builtin.shell",),
@@ -1194,6 +1208,7 @@ class KernelRuntime:
         self.product_manifest_path = Path(product_manifest_path) if product_manifest_path is not None else None
         self.builtin_root = Path(builtin_root) if builtin_root is not None else None
         self.external_plugin_roots = tuple(Path(item) for item in external_plugin_roots)
+        self.load_external_plugins = bool(load_external_plugins)
         self.policy_level = policy_level
         allowed_admins = tuple(
             str(item).strip() for item in provider_admin_allowed_plugins if str(item).strip()
@@ -1601,7 +1616,13 @@ class KernelRuntime:
         try:
             with caller_scope(pid, context=instance.context):
                 plugin.activate(instance.context)
-        except Exception:
+        except KeyboardInterrupt:
+            instance.abort_activation()
+            with self._lock:
+                if instance in self._instances:
+                    self._instances.remove(instance)
+            raise
+        except BaseException:
             instance.abort_activation()
             with self._lock:
                 if instance in self._instances:
@@ -2310,28 +2331,82 @@ class KernelRuntime:
                 return True
         return False
 
-    def boot(self, *, discovered: Optional[discovery_module.DiscoveryResult] = None) -> BootReceipt:
-        """引导内核：遗留哨兵处理 → 静态发现 → DAG 激活 → 健康自检与回退。"""
+    def disable_all_external_plugins(self) -> int:
+        """停用存储根中全部已启用外部插件（安全恢复窗口一键自救用）。"""
+        disabled = 0
+        try:
+            entries = self.plugin_store.list_installed()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("安全恢复读取已安装插件列表失败")
+            return 0
+        for entry in entries:
+            if not entry.enabled:
+                continue
+            try:
+                self.plugin_store.set_enabled(entry.plugin_id, False)
+                disabled += 1
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("停用外部插件 %s 失败", entry.plugin_id)
+        return disabled
+
+    def _disable_crashed_external_plugin(self, plugin_id: str, reason: str) -> None:
+        """上次启动遗留哨兵命中外部插件时，自动持久化停用避免二次启动崩死循环。"""
+        pid = str(plugin_id or "").strip()
+        if not pid:
+            return
+        try:
+            state = self.plugin_store.read_state()
+            entry = state.entries.get(pid)
+            if entry is not None and entry.enabled:
+                self.plugin_store.set_enabled(pid, False)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("自动停用故障外部插件 %s 失败", pid)
+        try:
+            self.plugin_manager().note_error(pid, reason)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def boot(
+        self,
+        *,
+        discovered: Optional[discovery_module.DiscoveryResult] = None,
+        defer_sentinel_clear: bool = False,
+    ) -> BootReceipt:
+        """引导内核：遗留哨兵处理 → 静态发现 → 分阶段 DAG 激活 → 健康自检与回退。"""
         if discovered is None:
             discovered = discovery_module.discover_all(
                 product_manifest_path=self.product_manifest_path,
                 builtin_root=self.builtin_root,
-                external_roots=self.external_plugin_roots,
+                external_roots=self.external_plugin_roots if self.load_external_plugins else (),
                 app_version=self.app_version,
             )
-        try:
-            store_plugins, store_issues = self.plugin_manager().discover_installed(enabled_only=True)
-        except Exception as exc:  # noqa: BLE001 - 存储异常不阻塞随附插件启动
-            store_plugins = ()
-            store_issues = (
-                discovery_module.DiscoveryIssue(
-                    source="store",
-                    plugin_id="",
-                    code=ErrorCode.INVALID_PARAMS.value,
-                    message=f"读取插件存储失败：{exc}",
-                    directory=str(self.plugin_store.root),
-                ),
+        if not self.load_external_plugins:
+            store_plugins: Tuple[discovery_module.DiscoveredPlugin, ...] = ()
+            store_issues: Tuple[discovery_module.DiscoveryIssue, ...] = ()
+            bundled_only = tuple(
+                item for item in discovered.plugins
+                if item.origin is PluginOrigin.BUNDLED or item.plugin_id.startswith("builtin.")
             )
+            discovered = discovery_module.DiscoveryResult(
+                plugins=bundled_only,
+                issues=discovered.issues,
+                skipped=discovered.skipped,
+                product_manifest=discovered.product_manifest,
+            )
+        else:
+            try:
+                store_plugins, store_issues = self.plugin_manager().discover_installed(enabled_only=True)
+            except Exception as exc:  # noqa: BLE001 - 存储异常不阻塞随附插件启动
+                store_plugins = ()
+                store_issues = (
+                    discovery_module.DiscoveryIssue(
+                        source="store",
+                        plugin_id="",
+                        code=ErrorCode.INVALID_PARAMS.value,
+                        message=f"读取插件存储失败：{exc}",
+                        directory=str(self.plugin_store.root),
+                    ),
+                )
         if store_plugins or store_issues:
             existing_ids = {item.plugin_id for item in discovered.plugins}
             merged_plugins = list(discovered.plugins)
@@ -2384,9 +2459,10 @@ class KernelRuntime:
         if policy.last_error:
             self.recovery.add_notice("warning", policy.last_error)
 
-        # 1. 遗留启动哨兵：上次非默认核心提供者在健康态前原生硬崩溃。
+        # 1. 遗留启动哨兵：上次非默认核心提供者或外部插件在健康态前原生硬崩溃。
         leftover = self.recovery.consume_boot_sentinel()
         quarantined: List[Tuple[str, str]] = []
+        excluded_ids: set = set()
         if leftover.error:
             self.recovery.add_notice("warning", leftover.error)
         for sid, pid in leftover.entries:
@@ -2410,6 +2486,31 @@ class KernelRuntime:
                 action_kind="view_diagnostics",
                 details={"source": "boot_sentinel"},
             )
+        for ext_pid in leftover.external_plugins:
+            if ext_pid.startswith("builtin."):
+                continue
+            excluded_ids.add(ext_pid)
+            self._disable_crashed_external_plugin(
+                ext_pid,
+                "上次启动期间发生异常崩溃，已自动停用。",
+            )
+            self.recovery.quarantine_provider(
+                "external.plugin",
+                ext_pid,
+                source="boot_sentinel",
+                reason="上次启动加载该外部插件后未进入健康态，已自动停用",
+                error_message="上次启动未正常完成",
+            )
+            quarantined.append(("external.plugin", ext_pid))
+            self.recovery.add_notice(
+                "warning",
+                f"检测到上次启动异常中断，已自动停用外部插件 {ext_pid} 以确保主程序正常打开。可在「设置 → 插件管理」排查后重新启用。",
+                service_id="external.plugin",
+                plugin_id=ext_pid,
+                action_label="查看诊断",
+                action_kind="view_diagnostics",
+                details={"source": "boot_sentinel"},
+            )
 
         # 2. 填充目录。
         self._catalog = discovered.by_id()
@@ -2420,16 +2521,24 @@ class KernelRuntime:
             )
 
         errors: List[str] = []
-        excluded_ids: set = set()
         activated_ids: List[str] = []
         plan_code = ""
         pending_non_default: List[Tuple[str, str]] = []
+        external_sentinel_ids: List[str] = []
         critical_errors: List[str] = []
         pending_core: List[str] = []
         unhealthy_core: List[str] = []
         missing_core: List[str] = []
 
+        def _is_phase1(pid: str, item: discovery_module.DiscoveredPlugin, chosen_map: Mapping[str, str]) -> bool:
+            if item.origin is PluginOrigin.BUNDLED or pid.startswith("builtin."):
+                return True
+            if pid in chosen_map.values():
+                return True
+            return False
+
         try:
+            # 阶段一：随附插件与当前选中的核心提供者（确保主程序先稳定就绪）。
             for _attempt in range(6):
                 policy = self._ensure_policy()
                 chosen = policy.effective_providers()
@@ -2454,12 +2563,13 @@ class KernelRuntime:
                 if restart:
                     continue
 
+                phase1_catalog = {
+                    pid: item.manifest
+                    for pid, item in self._catalog.items()
+                    if pid not in excluded_ids and _is_phase1(pid, item, chosen)
+                }
                 active_manifests = select_active_manifests(
-                    {
-                        pid: item.manifest
-                        for pid, item in self._catalog.items()
-                        if pid not in excluded_ids
-                    },
+                    phase1_catalog,
                     chosen_core_providers=chosen,
                 )
                 plan = resolve_activation_order(active_manifests, chosen_core_providers=chosen)
@@ -2501,10 +2611,14 @@ class KernelRuntime:
                         for sid in non_default_sids:
                             if (sid, pid) not in pending_non_default:
                                 pending_non_default.append((sid, pid))
-                        self.recovery.write_boot_sentinel(pending_non_default)
+                        self.recovery.write_boot_sentinel(
+                            pending_non_default, external_plugins=external_sentinel_ids
+                        )
                     try:
                         self.activate_manifest(disc.manifest, disc.directory, origin=disc.origin)
-                    except Exception as exc:  # noqa: BLE001
+                    except KeyboardInterrupt:
+                        raise
+                    except BaseException as exc:  # noqa: BLE001
                         if non_default_sids:
                             for sid in non_default_sids:
                                 self.recovery.quarantine_provider(
@@ -2529,10 +2643,9 @@ class KernelRuntime:
                                 pending_non_default = [
                                     item for item in pending_non_default if item != (sid, pid)
                                 ]
-                            if pending_non_default:
-                                self.recovery.write_boot_sentinel(pending_non_default)
-                            else:
-                                self.recovery.clear_boot_sentinel()
+                            self.recovery.write_boot_sentinel(
+                                pending_non_default, external_plugins=external_sentinel_ids
+                            )
                             retry_loop = True
                             break
                         excluded_ids.add(pid)
@@ -2630,13 +2743,96 @@ class KernelRuntime:
                             action_kind="view_diagnostics",
                         )
                 if health_restart:
-                    if pending_non_default:
-                        self.recovery.write_boot_sentinel(pending_non_default)
-                    else:
-                        self.recovery.clear_boot_sentinel()
+                    self.recovery.write_boot_sentinel(
+                        pending_non_default, external_plugins=external_sentinel_ids
+                    )
                     continue
                 break
-        except Exception as exc:  # noqa: BLE001 - 引导阶段绝不裸崩
+
+            # 阶段二：逐个激活外部插件（失败绝不消耗阶段一重试额度或拖垮后续插件）。
+            if self.load_external_plugins:
+                policy = self._ensure_policy()
+                chosen = policy.effective_providers()
+                ext_excluded: set = set(excluded_ids)
+                ext_order: List[str] = []
+                # 解析外部插件 DAG（以已激活服务作为 extra），最多剔除坏依赖直到收敛。
+                for _ext_pass in range(max(1, len(self._catalog) + 1)):
+                    ext_manifests = {
+                        pid: item.manifest
+                        for pid, item in self._catalog.items()
+                        if pid not in ext_excluded
+                        and pid not in self._active_by_id
+                        and not _is_phase1(pid, item, chosen)
+                    }
+                    if not ext_manifests:
+                        break
+                    ext_selected = select_active_manifests(ext_manifests, chosen_core_providers=chosen)
+                    ext_plan = resolve_activation_order(
+                        ext_selected,
+                        chosen_core_providers=chosen,
+                        available_services_extra=self.services.service_ids(),
+                    )
+                    if ext_plan.ok:
+                        ext_order = list(ext_plan.order)
+                        break
+                    plan_code = plan_code or ext_plan.code
+                    errors.append(ext_plan.message)
+                    new_blame = [pid for pid in ext_plan.blame if pid not in ext_excluded]
+                    if not new_blame:
+                        break
+                    for pid in new_blame:
+                        ext_excluded.add(pid)
+                        self.recovery.add_notice(
+                            "warning",
+                            f"外部插件 {pid} 依赖冲突或缺失，已跳过：{ext_plan.message}",
+                            plugin_id=pid,
+                            action_label="查看诊断",
+                            action_kind="view_diagnostics",
+                        )
+
+                for pid in ext_order:
+                    if pid in self._active_by_id or pid in excluded_ids or pid in ext_excluded:
+                        continue
+                    disc = self._catalog.get(pid)
+                    if disc is None:
+                        continue
+                    if pid not in external_sentinel_ids:
+                        external_sentinel_ids.append(pid)
+                    self.recovery.write_boot_sentinel(
+                        pending_non_default, external_plugins=external_sentinel_ids
+                    )
+                    try:
+                        self.activate_manifest(disc.manifest, disc.directory, origin=disc.origin)
+                    except KeyboardInterrupt:
+                        raise
+                    except BaseException as exc:  # noqa: BLE001 - 外部插件任何异常/sys.exit均不得杀进程
+                        excluded_ids.add(pid)
+                        external_sentinel_ids = [item for item in external_sentinel_ids if item != pid]
+                        self.recovery.write_boot_sentinel(
+                            pending_non_default, external_plugins=external_sentinel_ids
+                        )
+                        message = f"外部插件 {pid} 激活失败：{exc}"
+                        errors.append(message)
+                        try:
+                            self.plugin_manager().note_error(pid, str(exc))
+                        except Exception:  # noqa: BLE001
+                            _LOGGER.exception("记录插件 %s 启动错误失败", pid)
+                        self.recovery.add_notice(
+                            "warning",
+                            f"外部插件 {pid} 启动激活失败，已跳过：{exc}",
+                            plugin_id=pid,
+                            action_label="查看诊断",
+                            action_kind="view_diagnostics",
+                        )
+                    else:
+                        activated_ids.append(pid)
+                        try:
+                            self.plugin_manager().clear_error(pid)
+                        except Exception:  # noqa: BLE001
+                            pass
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - 引导阶段绝不裸崩
             critical_errors.append(f"内核引导异常：{exc}")
             _LOGGER.exception("内核引导异常")
 
@@ -2660,9 +2856,11 @@ class KernelRuntime:
             sid for sid in check_services
             if sid in required_ids and self.services.lookup(sid) is None
         ]
-        # 只有「实际故障」（critical_errors）才进入最小安全恢复模式；
-        # Wave 1 尚未实现的 planned 随附服务记录为 pending，不阻塞内核启动。
-        safe_mode = bool(critical_errors)
+        if missing_or_pending_required and not critical_errors:
+            critical_errors.append(
+                f"缺少必需核心服务：{'、'.join(missing_or_pending_required)}。"
+            )
+        safe_mode = bool(critical_errors) or bool(missing_or_pending_required)
         healthy_required = not critical_errors and not missing_or_pending_required and not unhealthy_core
         # 严格健康口径：全部核心服务都存在且健康（含可选服务）。
         strict_healthy = (
@@ -2680,8 +2878,8 @@ class KernelRuntime:
                 action_label="重置",
                 action_kind="reset_providers",
             )
-        else:
-            # 正常启动完成：清除哨兵，避免下次误判。
+        elif not defer_sentinel_clear:
+            # 正常启动完成（非延迟清除模式）：清除哨兵，避免下次误判。
             self.recovery.clear_boot_sentinel()
         self._booted = True
         receipt = BootReceipt(

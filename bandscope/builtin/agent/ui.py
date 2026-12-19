@@ -2,7 +2,7 @@
 """Agent 2.0 界面贡献入口：顶栏按钮、状态栏灯珠、设置页与富对话窗口（模块级工厂）。
 
 旧轻量面板升级为等价覆盖旧 `ui/agent_*.py` 的富界面组件：
-- `pet.py`：五态状态灯珠；
+- `pet.py`：五态状态指示灯；
 - `settings.py`：并入总设置窗口的多提供商/限额/三档授权/Skill/MCP 设置页；
 - `dialog.py` + `cards.py`：左会话列表、右工具历史、模式切换、交互卡片与导出。
 界面名称统一为「Agent」。
@@ -43,7 +43,11 @@ def create_agent_toolbar_button(parent, ctx):
     button.setObjectName(AGENT_TOOLBAR_OBJECT)
     button.setToolTip("打开 BandScope Agent（多会话并行、插件制作与离屏自测）")
     if runtime is not None:
-        button.clicked.connect(lambda _checked=False, rt=runtime: rt.open_panel())
+        if hasattr(runtime, "register_host_widget"):
+            runtime.register_host_widget(button)
+        button.clicked.connect(
+            lambda _checked=False, rt=runtime, btn=button: rt.open_panel(parent=btn.window())
+        )
     return button
 
 
@@ -55,14 +59,13 @@ def create_agent_pet_widget(parent, ctx):
     parent_widget = parent if isinstance(parent, QtWidgets.QWidget) else None
     pet = AgentPet(
         parent_widget,
-        open_callback=(lambda rt=runtime: rt.open_panel()) if runtime is not None else None,
-        settings=getattr(runtime, "settings", None) if runtime is not None else None,
-        hide_callback=(lambda: setattr(runtime, "_pet_hidden", True)) if runtime is not None else None,
-        collapse_callback=(lambda rt=runtime: rt.collapse_panel()) if runtime is not None else None,
+        open_callback=(lambda rt=runtime: rt.open_panel(parent=pet.window())) if runtime is not None else None,
         waiting_callback=(lambda rt=runtime: rt.waiting_session_count()) if runtime is not None else None,
     )
     pet.setObjectName(AGENT_PET_OBJECT)
     if runtime is not None:
+        if hasattr(runtime, "register_host_widget"):
+            runtime.register_host_widget(pet)
         runtime.attach_pet_label(pet)
     return pet
 
@@ -74,11 +77,11 @@ def create_agent_settings_page(parent, ctx):
     return _create(parent, ctx)
 
 
-def create_agent_panel(runtime: Any):
+def create_agent_panel(runtime: Any, *, parent: Any = None):
     """富对话窗口：由 runtime.open_panel() 创建并缓存。"""
     from .dialog import create_agent_panel as _create
 
-    return _create(runtime)
+    return _create(runtime, parent=parent)
 
 
 __all__ = [

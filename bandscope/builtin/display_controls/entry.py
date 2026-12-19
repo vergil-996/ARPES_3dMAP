@@ -7,6 +7,7 @@ from typing import Any, Dict, Mapping, Optional
 from bandscope.builtin.display_controls.home_page import HomePageProvider
 from bandscope.builtin.display_controls.interval_binder import IntervalBinder
 from bandscope.builtin.display_controls.state import DisplayControlsService
+from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
 from bandscope.contracts.plugin import BandScopePlugin, PluginContext
 from bandscope.contracts.services import (
     CORE_CANVAS,
@@ -17,6 +18,7 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_PAGE_UPDATED,
     EVENT_WORKSPACE_SOURCE_CHANGED,
     EVENT_WORKSPACE_VIEW_CLOSED,
+    EXT_AGENT_TOOLS,
     EXT_PAGE_TYPES,
     EXT_UI_SLOTS,
 )
@@ -211,6 +213,172 @@ def build_slot_contributions():
     )
 
 
+def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
+    """构造显示控制与相机视角 Agent 工具（按指定 view_id/page_id 隔离生效）。"""
+
+    def _resolve_target(payload: Optional[Mapping[str, Any]]):
+        body = payload if isinstance(payload, Mapping) else {}
+        view_id = str(body.get("view_id") or "")
+        page_id = str(body.get("page_id") or "")
+        workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+        if not view_id and page_id and workspace is not None:
+            for view in workspace.list_views():
+                if str(getattr(view, "page_id", "") or "") == page_id:
+                    view_id = str(getattr(view, "view_id", "") or "")
+                    break
+        if not view_id:
+            view_id = str(getattr(state, "active_view_id", "") or "")
+            if not view_id and workspace is not None:
+                active = workspace.active_view()
+                view_id = str(getattr(active, "view_id", "") or "")
+        if not page_id and view_id and workspace is not None:
+            view = workspace.get_view(view_id) if hasattr(workspace, "get_view") else None
+            if view is None:
+                for item in workspace.list_views():
+                    if str(getattr(item, "view_id", "") or "") == view_id:
+                        view = item
+                        break
+            if view is not None:
+                page_id = str(getattr(view, "page_id", "") or "")
+        return view_id, page_id
+
+    def get_view_state_handler(payload=None):
+        view_id, page_id = _resolve_target(payload)
+        if not view_id and not page_id:
+            return {"ok": False, "code": "no_source_page", "message": "找不到目标视图或页面。"}
+        pose = state.camera_pose(view_id) if view_id else None
+        style = state.display_style(page_id) if page_id and hasattr(state, "display_style") else {}
+        cmap = state.colormap(page_id) if page_id else ""
+        flipped = state.e_flipped(page_id=page_id, view_id=view_id) if hasattr(state, "e_flipped") else False
+        return {
+            "ok": True,
+            "code": "ok",
+            "view_id": view_id or None,
+            "page_id": page_id or None,
+            "camera_pose": dict(pose) if isinstance(pose, Mapping) else None,
+            "colormap": cmap,
+            "e_flipped": bool(flipped),
+            "display_style": dict(style) if isinstance(style, Mapping) else {},
+        }
+
+    def set_camera_preset_handler(payload=None):
+        body = payload if isinstance(payload, Mapping) else {}
+        preset = str(body.get("preset") or "").strip().lower()
+        view_id, page_id = _resolve_target(body)
+        if not view_id:
+            return {"ok": False, "code": "no_source_page", "message": "找不到目标视图，无法切换视角预设。"}
+        pose = state.apply_camera_preset(view_id, preset)
+        if pose is None:
+            return {"ok": False, "code": "invalid_params", "message": f"不支持的视角预设：{preset}（可选 3d/xy/xz/yz）。"}
+        return {
+            "ok": True,
+            "code": "ok",
+            "view_id": view_id,
+            "page_id": page_id or None,
+            "preset": preset,
+            "camera_pose": dict(pose),
+        }
+
+    def set_camera_pose_handler(payload=None):
+        body = payload if isinstance(payload, Mapping) else {}
+        view_id, page_id = _resolve_target(body)
+        if not view_id:
+            return {"ok": False, "code": "no_source_page", "message": "找不到目标视图。"}
+        pose_patch = {k: float(body[k]) for k in ("azimuth", "elevation", "roll", "distance") if k in body and body[k] is not None}
+        if not pose_patch:
+            return {"ok": False, "code": "invalid_params", "message": "请提供至少一个相机姿态字段（azimuth/elevation/roll/distance）。"}
+        pose = state.set_camera_pose(view_id, pose_patch)
+        return {"ok": True, "code": "ok", "view_id": view_id, "page_id": page_id or None, "camera_pose": dict(pose)}
+
+    def set_display_style_handler(payload=None):
+        body = payload if isinstance(payload, Mapping) else {}
+        view_id, page_id = _resolve_target(body)
+        if not page_id:
+            return {"ok": False, "code": "no_source_page", "message": "找不到目标页面。"}
+        if "levels" in body and body["levels"] is not None:
+            lv = body["levels"]
+            if not isinstance(lv, (list, tuple)) or len(lv) != 3:
+                return {"ok": False, "code": "invalid_params", "message": "levels 须为 [black, gray, white] 三元组。"}
+            state.set_levels(page_id, lv[0], lv[1], lv[2])
+        if "colormap" in body and body["colormap"] is not None:
+            state.set_colormap(page_id, str(body["colormap"]))
+        if "e_flipped" in body and body["e_flipped"] is not None:
+            state.set_e_flipped(bool(body["e_flipped"]), page_id=page_id, view_id=view_id or None)
+        return get_view_state_handler({"view_id": view_id, "page_id": page_id})
+
+    target_props = {
+        "view_id": {"type": "string", "description": "目标视图 ID（省略时按 page_id 或活动视图解析）"},
+        "page_id": {"type": "string", "description": "目标页面 ID"},
+    }
+    return (
+        AgentToolContribution(
+            tool_id="builtin.display_controls:get_view_state",
+            title="读取视图相机与显示状态",
+            description_plain="只读获取指定视图/页面的相机姿态、色带、色阶与 E 轴翻转状态。",
+            handler=get_view_state_handler,
+            parameters_schema={"type": "object", "properties": target_props, "required": [], "additionalProperties": False},
+            op_class=AuthorizationClass.READ,
+            examples=("核对副本三维视图的相机姿态",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.display_controls:set_camera_preset",
+            title="切换指定视图相机预设",
+            description_plain="仅将指定三维视图切换到 3d/xy/xz/yz 预设视角，不影响其他视图或原始页面。",
+            handler=set_camera_preset_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    **target_props,
+                    "preset": {"type": "string", "enum": ["3d", "xy", "xz", "yz"], "description": "视角预设"},
+                },
+                "required": ["preset"],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.SENSITIVE,
+            examples=("复制三维页后仅把副本视图切换到 XY 俯视",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.display_controls:set_camera_pose",
+            title="设置指定视图相机姿态",
+            description_plain="调整指定三维视图的 azimuth/elevation/roll/distance，不影响其他视图。",
+            handler=set_camera_pose_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    **target_props,
+                    "azimuth": {"type": "number"},
+                    "elevation": {"type": "number"},
+                    "roll": {"type": "number"},
+                    "distance": {"type": "number", "minimum": 0.0001},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.SENSITIVE,
+            examples=("将目标三维视图旋转到指定方位角",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.display_controls:set_display_style",
+            title="调整页面显示样式",
+            description_plain="修改指定页面的色阶（levels）、色带（colormap）或 E 轴翻转状态。",
+            handler=set_display_style_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    **target_props,
+                    "levels": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "colormap": {"type": "string"},
+                    "e_flipped": {"type": "boolean"},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            op_class=AuthorizationClass.SENSITIVE,
+            examples=("调整目标页色带为 viridis",),
+        ),
+    )
+
+
 class DisplayControlsPlugin(BandScopePlugin):
     """随附显示控制插件：注册 ``builtin:home`` 与六个标准锚点卡片/工具。"""
 
@@ -235,6 +403,8 @@ class DisplayControlsPlugin(BandScopePlugin):
         ctx.contribute(EXT_PAGE_TYPES, HomePageProvider())
         for contribution in build_slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
+        for tool in build_agent_tools(ctx, state):
+            ctx.contribute(EXT_AGENT_TOOLS, tool)
         ctx.subscribe(EVENT_DATA_SOURCE_LOADED, self._on_data_source_loaded)
         ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, self._on_workspace_source_changed)
         ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, self._on_focus_changed)

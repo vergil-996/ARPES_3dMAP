@@ -404,6 +404,140 @@ class RestoreTests(Parity2Case):
 
 
 class DeferredBackgroundTests(Parity2Case):
+    def test_grouped_peak_grid_distance_and_missing_region(self):
+        from bandscope.builtin.agent.operations import _grouped_peaks, _selection_mask
+        # E, Y, X order with descending Y. A weak, distant feature must survive
+        # suppression of two adjacent peaks inside a brighter region.
+        data = np.full((2, 4, 9), np.nan)
+        data[:, 1, [1, 3, 7]] = [10, 8, 4]
+        roles = ["E", "Y", "X"]
+        values = {"E": np.arange(2), "Y": np.arange(4)[::-1], "X": np.arange(9) * .5}
+        args = dict(boxes=[[0, 8, 0, 2], [0, 8, 3, 3]], layers=[0, 1], min_distance=3)
+        mask = _selection_mask(data, roles, values, args)
+        groups = _grouped_peaks(data, roles, values, "E", args, mask)
+        self.assertEqual([len(g["peaks"]) for g in groups], [2, 2, 0, 0])
+        self.assertEqual(groups[0]["coordinate_ranges"]["Y"], [1, 3])
+        self.assertEqual(groups[0]["peaks"][1]["coordinates"], {"Y": 2, "X": 3.5})
+        self.assertEqual(groups[0]["peaks"], groups[1]["peaks"])
+
+    def test_stale_batch_view_never_creates_a_default_selection(self):
+        _, page_id, view_id = self.load_home_data()
+        params = dict(page_id=page_id, view_id=view_id, revision="outdated", batch_bounds=[[0, 1, 0, 1]])
+        reply = self.ar.execute_tool("run_plugin_action", dict(
+            tool_id="builtin.crop_selection:add_selection", request_id="stale", params=params))
+        self.assertEqual(reply["error_code"], "stale_target")
+        read = self.ar.execute_tool("builtin.crop_selection:list_selections", {"view_id": view_id})
+        self.assertEqual(read["result"]["entries"], [])
+
+    def test_plugin_schema_and_mcp_image_authorization(self):
+        _, page_id, _ = self.load_home_data()
+        catalog = self.ar.catalog()
+        spec = catalog["builtin.denoise.apply_pipeline"]["tool"]
+        spec.validate({"nodes": [{"method": "example", "params": {"sigma": 2}}]})
+        invalid = self.ar.execute_tool("builtin.denoise.apply_pipeline", {"nodes": [{"typo": True}]})
+        self.assertEqual(invalid["error_code"], "invalid_arguments")
+        self.assertEqual(invalid["reason"], "unexpected_field")
+        pair = self.ar.pair_mcp_session("test")
+        self.ar.confirm_mcp_image = lambda prompt: False
+        denied = pair.call("observe_plot", {"page_id": page_id})
+        self.assertEqual(denied["error_code"], "image_declined")
+        self.ar.confirm_mcp_image = lambda prompt: True
+        accepted = pair.call("observe_plot", {"page_id": page_id})
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertTrue(pair.take_image(accepted["image_id"]).startswith(b"\x89PNG"))
+        self.assertIsNone(pair.take_image(accepted["image_id"]))
+
+    def test_batch_selection_via_controller_and_retry(self):
+        _, page_id, view_id = self.load_home_data()
+        snapshot, _, roles, _ = self.page_axes(page_id)
+        x, y = [np.asarray(snapshot.axes[roles.index(role)].values) for role in ("X", "Y")]
+        edges = np.linspace(x.min(), x.max(), 7).tolist()
+        boxes = [[a, b, float(y.min()), float(y.max())] for a, b in zip(edges, edges[1:])]
+        revision = self.ar.execute_tool("describe_page", {"page_id": page_id})["revision"]
+        params = dict(page_id=page_id, view_id=view_id, revision=revision, batch_bounds=boxes, full_axes=["E"])
+        create = dict(tool_id="builtin.crop_selection:add_selection", params=params, request_id="six")
+        read = dict(tool_id="builtin.crop_selection:list_selections",
+                    params={"view_id": view_id}, request_id="check")
+        ctrl, _ = self.controller([
+            {"calls": [("write", "run_plugin_action", create)]},
+            {"calls": [("retry", "run_plugin_action", create), ("read", "run_plugin_action", read)]},
+            {"content": "已核对"},
+        ])
+        ctrl.send("框出六个区域并核对")
+        self.assertEqual(ctrl.wait_idle(10), "idle", ctrl.last_error)
+        replies = {m["tool_call_id"]: json.loads(m["content"])
+                   for m in ctrl.session.messages if m["role"] == "tool"}
+        self.assertTrue(replies["write"]["ok"], replies["write"])
+        self.assertEqual(replies["retry"], replies["write"])
+        self.assertEqual([e["selection"]["bounds"][:4] for e in replies["read"]["result"]["entries"]], boxes)
+        params["batch_bounds"] = boxes[:2]
+        conflict = self.ar.execute_tool("run_plugin_action", create)
+        self.assertEqual(conflict["error_code"], "request_conflict")
+        params["batch_bounds"] = boxes[:3] + [[1, 0, 1, 0]]
+        failed = self.ar.execute_tool("run_plugin_action", dict(create, request_id="invalid"))
+        self.assertFalse(failed["ok"])
+        self.assertEqual(len(self.ar.execute_tool("run_plugin_action", read)["result"]["entries"]), 6)
+
+    def test_grouped_peaks_preserve_axis_and_layer_identity(self):
+        _, page_id, _ = self.load_home_data()
+        snapshot, data, roles, _ = self.page_axes(page_id)
+        result = self.ar.execute_tool("measure", dict(page_id=page_id, operation="peaks",
+            grouped=True, axis="E", layers=[0, 1], roi_axes=["Y", "X"],
+            boxes=[[0, 1, 0, 2], [0, 1, 1, 3]]))
+        self.assertTrue(result["ok"], result)
+        groups = result["measured"]["groups"]
+        self.assertEqual(len(groups), 4)
+        xyz = data.transpose([roles.index(role) for role in ("X", "Y", "E")])
+        for group in groups:
+            start = group["box"] - 1
+            expected = xyz[start:start + 3, :2, group["layer"]]
+            self.assertAlmostEqual(group["peaks"][0]["value"], float(np.nanmax(expected)))
+            self.assertIn("X", group["coordinate_ranges"])
+
+    def test_position_six_plugin_selections(self):
+        _, page_id, view_id = self.load_home_data()
+
+        seq = iter(range(1, 1000))
+
+        def action(name, *, expect_ok=True, **params):
+            reply = self.ar.execute_tool("run_plugin_action", {
+                "tool_id": "builtin.crop_selection:" + name,
+                "request_id": f"pos-{next(seq)}", "params": dict(view_id=view_id, **params),
+            })
+            self.assertEqual(reply["ok"], expect_ok, reply)
+            return reply["result"]
+
+        snapshot, _, roles, _ = self.page_axes(page_id)
+        x, y = [np.asarray(snapshot.axes[roles.index(role)].values) for role in ("X", "Y")]
+        edges = np.linspace(x.min(), x.max(), 7).tolist()
+        boxes = [[a, b, float(y.min()), float(y.max())] for a, b in zip(edges, edges[1:])]
+        for bounds in boxes:
+            result = action("add_selection", bounds=bounds, full_axes=["E"])
+            self.assertTrue(result["ok"], result)
+        action("add_selection", bounds=[1, 0, 1, 0], expect_ok=False)
+        entries = action("list_selections")["entries"]
+        self.assertEqual([list(e["selection"]["bounds"][:4]) for e in entries], boxes)
+
+    def test_profile_stats_then_peaks_return_paired_receipts(self):
+        _, page_id, _ = self.load_home_data()
+        ctrl, requests = self.controller([
+            {"calls": [
+                ("p", "measure", dict(page_id=page_id, operation="profile", axis="E")),
+                ("s", "measure", dict(page_id=page_id, operation="stats")),
+            ]},
+            {"calls": [("k", "measure", dict(page_id=page_id, operation="peaks", axis="E"))]},
+            {"content": "完成"},
+        ])
+        ctrl.send("帮我把价带顶的6个K点框出来")
+        self.assertEqual(ctrl.wait_idle(10), "idle", ctrl.last_error)
+        self.assertEqual(len(requests), 3)
+        replies = {m["tool_call_id"]: json.loads(m["content"])
+                   for m in ctrl.session.messages if m["role"] == "tool"}
+        self.assertEqual(set(replies), {"p", "s", "k"})
+        self.assertIn("level", replies["p"]["measured"]["half_max"])
+        self.assertTrue(replies["s"]["ok"])
+        self.assertTrue(replies["k"]["measured"]["peaks"])
+
     def test_deferred_measure_progress_completion_and_stop_cancel(self):
         source_id, page_id, view_id = self.load_home_data()
         original = self.ar.execute_tool
@@ -965,7 +1099,7 @@ class RichDialogAndHelpersTests(Parity2Case):
         self.ar.clear_unread(first_id)
         dialog.refresh_sessions()
 
-        # 窗口位置记忆、折叠最小化/恢复。
+        # 窗口位置记忆与恢复（浮标折叠逻辑已移除）。
         dialog.resize(912, 654)
         dialog.move(120, 110)
         self.app.processEvents()
@@ -975,41 +1109,93 @@ class RichDialogAndHelpersTests(Parity2Case):
         restored = AgentDialog(self.ar)
         self.assertEqual((restored.width(), restored.height()), saved_size)
         restored.close()
-        dialog.collapse()
-        self.assertEqual(dialog.surface(), "pet")
+        self.assertFalse(hasattr(dialog, "collapse"))
+        self.assertFalse(hasattr(dialog, "hide_pet"))
+        self.assertFalse(hasattr(dialog, "surface"))
+        dialog.hide()
         self.assertFalse(dialog.isVisible())
         dialog.expand()
-        self.assertEqual(dialog.surface(), "window")
         self.assertTrue(dialog.isVisible())
         dialog.close()
 
-    def test_pet_drag_animation_menu_and_widget_helpers(self):
+    def test_pet_breathing_theme_menu_aggregation_and_widget_helpers(self):
+        from bandscope.ui import theme
+
+        original_theme = theme.current_theme()
         pet = AgentPet(None)
-        pet.set_settings_store(self.ar.settings)
-        pet.resize(80, 26)
-        pet.move(37, 43)
-        pet._save_position()
-        self.assertEqual(pet._read_position(), QtCore.QPoint(37, 43))
-        pet2 = AgentPet(None)
-        pet2.set_settings_store(self.ar.settings)
-        pet2.resize(80, 26)
-        self.assertTrue(pet2.restore_position())
-        self.assertEqual(pet2.pos(), QtCore.QPoint(37, 43))
-        pet2.set_agent_state("working")
-        self.assertTrue(pet2.is_animating())
-        before = pet2.animation_phase()
-        pet2._animate_tick()
-        self.assertNotEqual(pet2.animation_phase(), before)
-        self.assertIn("bandscopeAgentPetPulse", [pet2.property("bandscopeAgentPetPulse") is not None and "bandscopeAgentPetPulse" or ""])
-        pet2.set_agent_state("idle")
-        self.assertFalse(pet2.is_animating())
-        menu = pet2._menu()
-        texts = [action.text() for action in menu.actions()]
-        self.assertIn("打开 Agent 窗口", texts)
-        self.assertIn("隐藏浮标", texts)
-        self.assertEqual(pet2.wanted(), False)
-        pet2.set_wanted(True)
-        self.assertTrue(pet2.wanted())
+        try:
+            self.assertEqual(pet.state(), "idle")
+            self.assertEqual(pet.text(), "Agent 空闲")
+            self.assertFalse(pet.is_animating())
+            self.assertAlmostEqual(pet.dot_alpha(), 1.0)
+            self.assertIn("border: none", pet.styleSheet())
+            self.assertIn("background: transparent", pet.styleSheet())
+            self.assertFalse(hasattr(pet, "restore_position"))
+            self.assertFalse(hasattr(pet, "set_wanted"))
+
+            # 前缀圆点会被自动剥离，避免双圆点。
+            pet.set_agent_state("waiting", "● Agent 待恢复")
+            self.assertEqual(pet.text(), "Agent 待恢复")
+            self.assertFalse(pet.is_animating())
+            self.assertAlmostEqual(pet.dot_alpha(), 1.0)
+
+            # 仅工作中启用呼吸灯，且只改变圆点透明度。
+            pet.set_agent_state("working")
+            self.assertTrue(pet.is_animating())
+            before_phase = pet.animation_phase()
+            for _ in range(10):
+                pet._animate_tick()
+            self.assertNotEqual(pet.animation_phase(), before_phase)
+            self.assertLess(pet.dot_alpha(), 1.0)
+            self.assertGreaterEqual(pet.dot_alpha(), 0.28)
+            self.assertIsNotNone(pet.property("bandscopeAgentPetPulse"))
+
+            for steady_state in ("idle", "waiting", "unread", "error"):
+                pet.set_agent_state(steady_state)
+                self.assertFalse(pet.is_animating())
+                self.assertAlmostEqual(pet.dot_alpha(), 1.0)
+
+            # 深/浅主题切换自动更新灯色。
+            theme.set_theme("dark", notify=False)
+            pet._on_theme_changed("dark")
+            dark_idle = pet.lamp_color()
+            theme.set_theme("light", notify=False)
+            pet._on_theme_changed("light")
+            light_idle = pet.lamp_color()
+            self.assertNotEqual(dark_idle, light_idle)
+
+            menu = pet._menu()
+            texts = [action.text() for action in menu.actions()]
+            self.assertIn("打开 Agent 窗口", texts)
+            self.assertNotIn("隐藏浮标", texts)
+            self.assertNotIn("折叠为浮标", texts)
+            self.assertFalse(hasattr(self.ar, "collapse_panel"))
+
+            # 多会话聚合：paused -> waiting("Agent 待恢复")，waiting_background -> working。
+            sid = self.ar.active_session_id
+            summary = self.ar._summary(sid)
+            orig_state = summary.get("state")
+            orig_unread = summary.get("unread")
+            controller = self.ar._controllers.get(sid)
+            orig_ctrl_state = getattr(controller, "state", None) if controller is not None else None
+            try:
+                if controller is not None:
+                    controller.state = "paused"
+                summary["state"] = "paused"
+                summary["unread"] = False
+                self.assertEqual(self.ar._aggregate_pet_state(), ("waiting", "Agent 待恢复"))
+                if controller is not None:
+                    controller.state = "waiting_background"
+                summary["state"] = "waiting_background"
+                self.assertEqual(self.ar._aggregate_pet_state(), ("working", "Agent 工作中"))
+            finally:
+                if controller is not None and orig_ctrl_state is not None:
+                    controller.state = orig_ctrl_state
+                summary["state"] = orig_state
+                summary["unread"] = orig_unread
+        finally:
+            pet.stop_animation()
+            theme.set_theme(original_theme, notify=False)
 
         # 获得焦点后滚动页面也不能更改模型、授权或数字设置。
         combo = WheelLockedComboBox()
@@ -1059,12 +1245,47 @@ class RichDialogAndHelpersTests(Parity2Case):
             time.sleep(0.01)
         self.assertEqual(self.ar.config.models.get(provider.id), ["model-a", "model-b"])
         self.assertIn("已读取 2 个模型", page.provider_status.text())
+        combo_items = [page.model_combo.itemText(i) for i in range(page.model_combo.count())]
+        self.assertEqual(combo_items, ["model-a", "model-b"])
+        page.model_combo.setCurrentIndex(1)
+        self.assertEqual(page.model_edit.text(), "model-b")
+        page.save_provider()
+        self.assertEqual(self.ar.config.models.get(provider.id), ["model-a", "model-b"])
+        self.assertEqual(self.provider_store.providers[0].model, "model-b")
         completer = page.model_edit.completer()
         self.assertIsNotNone(completer)
         completion_model = completer.model()
         values = (completion_model.stringList() if hasattr(completion_model, "stringList")
                   else [completion_model.index(i, 0).data() for i in range(completion_model.rowCount())])
         self.assertIn("model-a", values)
+
+        # 未保存的新服务获取到的模型列表，保存后应转移至 config.models 且保留选中新服务。
+        page.add_provider()
+        page.name_edit.setText("草稿服务")
+        page.endpoint_edit.setText("http://127.0.0.1")
+        page.key_edit.setText("sk-draft-test-key-123456")
+        page.fetcher = lambda key, endpoint: ["draft-1", "draft-2"]
+        button.click()
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not page._fetched_models:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(page._fetched_models, ["draft-1", "draft-2"])
+        self.assertEqual([page.model_combo.itemText(i) for i in range(page.model_combo.count())],
+                         ["draft-1", "draft-2"])
+        page.model_combo.setCurrentIndex(1)
+        page.save_provider()
+        self.assertEqual(len(self.provider_store.providers), 2)
+        draft_provider = self.provider_store.providers[1]
+        self.assertEqual(draft_provider.model, "draft-2")
+        self.assertEqual(self.ar.config.models.get(draft_provider.id), ["draft-1", "draft-2"])
+        self.assertEqual(page.provider_list.currentRow(), 1)
+        # 修改接口地址后保存应清空旧模型缓存。
+        page.endpoint_edit.setText("http://localhost:8080")
+        page.save_provider()
+        self.assertNotIn(draft_provider.id, self.ar.config.models)
+        page.provider_list.setCurrentRow(0)
+        page._provider_selected(0)
 
         def failing(key, endpoint):
             raise Rejected("invalid_service")

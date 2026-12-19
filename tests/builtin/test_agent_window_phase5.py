@@ -1064,11 +1064,28 @@ class ReferenceDialogTests(Phase5AgentCase):
         write_probe_project(self.ar, project_id="probe.dialog")
         self.ar.create_session("制作新作品")
         dialog = self.make_dialog()
+        self.app.processEvents()
+        # 左侧栏「制作的插件」常驻显示，且不随工作模式或会话内容隐藏。
+        self.assertTrue(dialog.recent_panel.isVisible())
+        self.assertEqual(dialog.projects_title.text(), "制作的插件")
+        sidebar = dialog.findChild(QtWidgets.QFrame, "agentSidebar")
+        self.assertTrue(sidebar.isAncestorOf(dialog.recent_panel))
+        self.assertTrue(dialog.new_project_group_button.isVisible())
+        self.assertTrue(dialog.open_projects_dir_button.isVisible())
+
+        row = next(r for r in dialog._recent_rows if r["project"]["project_id"] == "probe.dialog")
+        item = row["item"]
+        # 树节点保持极简名称，完整描述与状态通过 Tooltip 呈现。
+        self.assertNotIn("v0.1.0", item.text(0))
+        tip = item.toolTip(0)
+        self.assertIn("probe.dialog", tip)
+        self.assertIn("v0.1.0", tip)
+        self.assertIn("双击回到最近会话", tip)
+
         dialog._work_menu().actions()[1].trigger()
         self.app.processEvents()
         self.assertTrue(dialog.recent_panel.isVisible())
-        row = next(r for r in dialog._recent_rows if r["button"].property("projectId") == "probe.dialog")
-        row["button"].click()
+        self.assertTrue(dialog._continue_project("probe.dialog"))
         session = dialog.controller.session
         self.assertEqual(session.project_id, "probe.dialog")
         self.assertTrue(dialog.project_chip.isVisible())
@@ -1080,7 +1097,101 @@ class ReferenceDialogTests(Phase5AgentCase):
         self.assertFalse(dialog._continue_project("missing.project"))
         self.assertFalse(dialog._continue_project("../invalid"))
         dialog._work_menu().actions()[0].trigger()
-        self.assertFalse(dialog.recent_panel.isVisible())
+        self.assertTrue(dialog.recent_panel.isVisible())
+
+    def test_authored_plugins_grouping_and_session_jump(self):
+        from bandscope.builtin.agent.dialog import _PROJECT_ID_ROLE, _PROJECT_KIND_ROLE
+        from tests.builtin.test_agent_support import write_probe_project
+
+        self.ar.set_authorization_level("always")
+        write_probe_project(self.ar, project_id="probe.alpha")
+        write_probe_project(self.ar, project_id="probe.beta")
+
+        # 创建两个会话：一个旧的分析会话，一个较新的绑定到 probe.alpha 的分析会话（模拟曾切回分析模式）。
+        s_old = self.ar.create_session("旧会话", work_mode="authoring", activate=False, persist=True)
+        s_old.project_id = "probe.alpha"
+        s_old.updated = 100.0
+        self.ar.sessions_store.save(s_old)
+
+        s_recent = self.ar.create_session("最近会话", work_mode="analysis", activate=False, persist=True)
+        s_recent.project_id = "probe.alpha"
+        s_recent.updated = 200.0
+        self.ar.sessions_store.save(s_recent)
+
+        s_other = self.ar.create_session("分析聊天", work_mode="analysis", activate=True, persist=True)
+        dialog = self.make_dialog()
+        self.app.processEvents()
+        self.assertEqual(dialog.controller.session.id, s_other.id)
+        self.assertEqual(dialog.controller.session.work_mode, "analysis")
+
+        # 创建分组并把 probe.alpha 移入分组。
+        group = self.ar.project_groups.create_group("光谱工具")
+        self.assertIsNotNone(group)
+        self.assertTrue(dialog._move_project_to_group("probe.alpha", group["id"]))
+        self.app.processEvents()
+        top_group = next(
+            dialog.project_tree.topLevelItem(i)
+            for i in range(dialog.project_tree.topLevelItemCount())
+            if dialog.project_tree.topLevelItem(i).data(0, _PROJECT_KIND_ROLE) == "group"
+        )
+        self.assertIn("光谱工具 (1)", top_group.text(0))
+        child = top_group.child(0)
+        self.assertEqual(child.data(0, _PROJECT_ID_ROLE), "probe.alpha")
+
+        # 确认分组持久化到 Agent 数据目录，未污染插件工程目录。
+        self.assertTrue((self.ar.data_dir / "project_groups.json").is_file())
+        self.assertFalse((self.ar.projects.project_dir("probe.alpha") / "project_groups.json").exists())
+
+        # 右键菜单同时包含「回到最近会话」「新建会话」和「移到分组」。
+        rect = dialog.project_tree.visualItemRect(child)
+        menu = dialog._project_menu_for(rect.center())
+        labels = [a.text() for a in menu.actions() if a.text()]
+        self.assertIn("回到最近会话", labels)
+        self.assertIn("新建会话", labels)
+        self.assertIn("移到分组", labels)
+
+        # 双击 probe.alpha → 回到最近的 s_recent 并自动切为插件制作模式。
+        dialog._on_project_double_clicked(child, 0)
+        self.app.processEvents()
+        self.assertEqual(dialog.controller.session.id, s_recent.id)
+        self.assertEqual(dialog.controller.session.work_mode, "authoring")
+        self.assertEqual(dialog.controller.session.project_id, "probe.alpha")
+        self.assertIn("插件制作", dialog.work_bubble.text())
+
+        # 右键「新建会话」→ 为 probe.alpha 创建全新的 authoring 会话并绑定工程。
+        new_act = next(a for a in menu.actions() if a.text() == "新建会话")
+        new_act.trigger()
+        self.app.processEvents()
+        self.assertNotEqual(dialog.controller.session.id, s_recent.id)
+        self.assertEqual(dialog.controller.session.work_mode, "authoring")
+        self.assertEqual(dialog.controller.session.project_id, "probe.alpha")
+
+        # probe.beta 没有历史会话 → 双击自动新建并切为插件制作模式。
+        beta_row = next(r for r in dialog._recent_rows if r["project"]["project_id"] == "probe.beta")
+        dialog._on_project_double_clicked(beta_row["item"], 0)
+        self.app.processEvents()
+        self.assertEqual(dialog.controller.session.work_mode, "authoring")
+        self.assertEqual(dialog.controller.session.project_id, "probe.beta")
+
+        # 重命名分组 & 删除分组（保留插件回到顶层）。
+        self.assertTrue(self.ar.project_groups.rename_group(group["id"], "常用工具"))
+        dialog._sync_projects(force=True)
+        top_group = next(
+            dialog.project_tree.topLevelItem(i)
+            for i in range(dialog.project_tree.topLevelItemCount())
+            if dialog.project_tree.topLevelItem(i).data(0, _PROJECT_KIND_ROLE) == "group"
+        )
+        self.assertIn("常用工具 (1)", top_group.text(0))
+        self.assertTrue(dialog._delete_project_group(group["id"]))
+        self.assertEqual(self.ar.project_groups.group_of("probe.alpha"), "")
+        self.assertTrue(any(r["project"]["project_id"] == "probe.alpha" for r in dialog._recent_rows))
+
+        # 拖拽归组：直接模拟 _ProjectTree 的 project_dropped 信号。
+        g2 = self.ar.project_groups.create_group("导出")
+        dialog.project_tree.project_dropped.emit("probe.beta", g2["id"])
+        self.assertEqual(self.ar.project_groups.group_of("probe.beta"), g2["id"])
+        dialog.project_tree.project_dropped.emit("probe.beta", "")
+        self.assertEqual(self.ar.project_groups.group_of("probe.beta"), "")
 
     def test_source_menu_filters_the_workspace_and_revokes_page_access(self):
         source_id, page_id, view_id = self.load_home_data()

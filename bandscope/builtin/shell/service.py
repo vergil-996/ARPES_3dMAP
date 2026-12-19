@@ -1613,7 +1613,8 @@ class ShellService:
             reply = QMessageBox.question(
                 self._window, title,
                 f"确定安装「{project_id}」v{built.version}？\n{replace}"
-                "这是本地制作的未验证插件。启用后会在主程序中运行其代码，请确认信任该工程。",
+                "这是本地制作的未验证插件，启用后会在主程序进程内运行其代码。\n"
+                "提示：安装前建议确认已完成离屏自测/冒烟测试；若插件导致启动崩溃，下次启动会自动停用它。",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
             if reply != QMessageBox.Yes:

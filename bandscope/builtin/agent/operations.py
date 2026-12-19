@@ -118,9 +118,12 @@ def _target(runtime: Any, session: Any, args: Mapping[str, Any]) -> Tuple[Any, s
         if source_ids and source_id not in source_ids:
             raise Rejected("not_authorized", message="目标数据源未授权。")
     try:
-        from .target import revision_of
+        if hasattr(runtime, "page_revision"):
+            revision = runtime.page_revision(page_id)
+        else:
+            from .target import revision_of
 
-        revision = revision_of(workspace, page_id)
+            revision = revision_of(workspace, page_id)
     except Exception:
         revision = str(getattr(page, "state_version", ""))
     return page, source_id, page_id, str(revision)
@@ -536,7 +539,7 @@ def _selection_mask(data: np.ndarray, roles: List[str], values: Dict[str, np.nda
         shape = [1] * data.ndim
         shape[da] = va.size
         shape[db] = vb.size
-        mask &= region.reshape(shape)
+        mask &= (region if da < db else region.T).reshape(shape)
     return mask
 
 
@@ -589,8 +592,44 @@ def observe_plot(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[st
             raise invalid("panel", f"指定原图面板编号 1–{len(panels_list)}")
         previous = panels_list[number - 1]
         args = dict(args, region=args.get("region"))
+    overlay_boxes: List[Dict[str, Any]] = []
+    if args.get("show_selections") or args.get("include_draft_selections"):
+        if args.get("show_selections", True):
+            for entry in _selection_entries(runtime, page_id, _page_params(page)):
+                sel = entry.get("selection") if isinstance(entry.get("selection"), Mapping) else {}
+                if sel.get("axes") and sel.get("bounds"):
+                    overlay_boxes.append({
+                        "selection_id": entry.get("selection_id"),
+                        "label": entry.get("label") or f"Z{entry.get('selection_id')}",
+                        "axes": list(sel.get("axes") or ()),
+                        "bounds": list(sel.get("bounds") or ()),
+                        "draft": False,
+                    })
+        if args.get("include_draft_selections") and getattr(runtime, "shell", None) is not None:
+            try:
+                draft_receipt = runtime.shell.execute_command(
+                    "builtin.crop_selection:draft_selections", op="list", page_id=page_id
+                )
+                body = _receipt_dict(getattr(draft_receipt, "result", None))
+                for item in (body.get("entries") or ()):
+                    sel = item.get("selection") if isinstance(item.get("selection"), Mapping) else {}
+                    if sel.get("axes") and sel.get("bounds"):
+                        overlay_boxes.append({
+                            "selection_id": item.get("selection_id"),
+                            "label": item.get("label") or f"D{item.get('selection_id')}",
+                            "axes": list(sel.get("axes") or ()),
+                            "bounds": list(sel.get("bounds") or ()),
+                            "draft": True,
+                        })
+            except Exception:
+                pass
     png, panels, metadata = render_snapshot_plot(
-        snapshot, title=str(getattr(page, "title", "") or ""), args=args, previous=previous, flip=flip
+        snapshot,
+        title=str(getattr(page, "title", "") or ""),
+        args=args,
+        previous=previous,
+        flip=flip,
+        overlay_boxes=overlay_boxes or None,
     )
     image_id = "img-" + uuid.uuid4().hex[:16]
     runtime._images[image_id] = png
@@ -622,13 +661,86 @@ def observe_plot(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[st
 # --------------------------------------------------------------------------- measure
 
 
-def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
+def _projection_peaks(masked, roles, values, axis, args):
+    axis_index = roles.index(axis)
+    other_indices = tuple(i for i in range(masked.ndim) if i != axis_index)
+    desired = args.get("extrema") or "max"
+    valid_any = np.any(np.isfinite(masked), axis=axis_index)
+    summed = np.nansum(masked, axis=axis_index, dtype=np.float64)
+    projection = np.where(valid_any, summed, np.nan)
+    remaining_roles = [roles[i] for i in other_indices]
+    if projection.ndim not in (1, 2):
+        raise Rejected("unsupported_page_kind", message="寻峰需要一维或二维投影。")
+    # Compare against finite neighbours only. Stable index tie-breaking matches the old list sort.
+    score = projection if desired == "max" else -projection
+    score = np.where(np.isfinite(score), score, -np.inf)
+    padded = np.pad(score, 1, constant_values=-np.inf)
+    maxima = np.isfinite(score)
+    for offset in np.ndindex(*(3,) * score.ndim):
+        window = tuple(slice(i, i + size) for i, size in zip(offset, score.shape))
+        maxima &= score >= padded[window]
+    candidates = np.flatnonzero(maxima)
+    order = np.argsort(projection.flat[candidates], kind="stable")
+    if desired == "max":
+        order = order[::-1]
+    distance = args.get("min_distance", 1)
+    accepted = []
+    peaks = []
+    for position in candidates[order]:
+        point = tuple(map(int, np.unravel_index(position, score.shape)))
+        if distance > 1 and any(sum((a - b) ** 2 for a, b in zip(point, prev)) < distance ** 2
+                                for prev in accepted):
+            continue
+        accepted.append(point)
+        indices = dict(zip(remaining_roles, point))
+        peaks.append({"value": float(projection[point]), "indices": indices,
+                      "coordinates": {role: float(values[role][i]) for role, i in indices.items()}})
+        if len(peaks) == 12:
+            break
+    return peaks
+
+
+def _grouped_peaks(data, roles, values, axis, args, mask):
+    """Return independent peaks in original grid coordinates, one row per ROI/layer."""
+    boxes = args.get("boxes") or [None]
+    layers = args.get("layers") or [None]
+    if len(boxes) * len(layers) > 64:
+        raise invalid("grouped", "每次最多 64 个区域与层号组合")
+    rows, locations = [], {}
+    dim = roles.index(axis)
+    for number, box in enumerate(boxes, 1):
+        region = mask if box is None else _selection_mask(data, roles, values, dict(args, boxes=[box]))
+        for layer in layers:
+            selection = [slice(None)] * data.ndim
+            if layer is not None:
+                selection[dim] = slice(layer, layer + 1)
+            window = tuple(selection)
+            keep = region[window]
+            coords = {}
+            for index, role in enumerate(roles):
+                occupied = np.any(keep, axis=tuple(i for i in range(data.ndim) if i != index))
+                samples = values[role][selection[index]][occupied]
+                if samples.size:
+                    coords[role] = [float(samples.min()), float(samples.max())]
+            masked = np.where(keep, data[window], np.nan)
+            peaks = _projection_peaks(masked, roles, values, axis, args)
+            for peak in peaks:
+                key = tuple(peak["indices"].items())
+                peak["position_id"] = locations.setdefault(key, len(locations) + 1)
+            rows.append({"box": number if box is not None else None, "layer": layer,
+                         "coordinate_ranges": coords, "peaks": peaks})
+    return rows
+
+
+def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=None) -> Dict[str, Any]:
     page, source_id, page_id, revision = _target(runtime, session, args)
     _check_revision(args.get("revision"), revision)
     operation = str(args.get("operation") or "")
     if operation not in ("stats", "profile", "peaks", "map", "scan"):
         raise invalid("operation", "stats / profile / peaks / map / scan")
     if args.get("image_id"):
+        if args.get("boxes") or args.get("units", "index") != "index":
+            raise invalid("image_id", "图上标记不能与物理坐标或 boxes 混用")
         reference = _plot_reference(runtime, str(args["image_id"]), page_id, revision)
         panels_list = list(reference.get("panels") or ())
         if not panels_list:
@@ -639,7 +751,7 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
         panel = panels_list[number - 1]
         if len(args.get("region") or ()) not in (2, 4):
             raise invalid("region", "[u,v] 或 [左,上,右,下]")
-        snapshot = _snapshot(runtime, page_id)
+        snapshot = captured if captured is not None else _snapshot(runtime, page_id)
         snapshot, _ordered, _meta, _rotation = _replay_page_view(snapshot, page)
         coords = snapshot_coords(snapshot)
         selected = panel.locate(coords, args["region"])
@@ -649,8 +761,6 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
         ranges[panel.axes[1]] = [selected[1][0], selected[1][1]]
         args = dict(args, ranges=ranges, units="index")
         args.pop("boxes", None)
-    if args.get("boxes") and args.get("units", "index") != "index":
-        raise invalid("image_id", "图上标记不能与物理坐标或 boxes 混用")
 
     if operation == "scan":
         data_4d = None
@@ -789,7 +899,7 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
                 "revision": revision, "operation": "scan", "measured": measured,
                 "frame_count": int(scan_values.size)}
 
-    snapshot = _snapshot(runtime, page_id)
+    snapshot = captured if captured is not None else _snapshot(runtime, page_id)
     snapshot, _ordered, _meta, _rotation = _replay_page_view(snapshot, page)
     data, ordered, meta = _canonical(snapshot)
     roles = [role for role, _values in ordered]
@@ -896,7 +1006,7 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
         peak_value = float(trace[peak_index])
         half = peak_value / 2.0 if peak_value != 0 else 0.0
         above = np.nonzero(finite & (trace >= half))[0]
-        low_index, high_index = int(above.min()), int(above.max()) if above.size else (peak_index, peak_index)
+        low_index, high_index = (int(above.min()), int(above.max())) if above.size else (peak_index, peak_index)
         measured.update({
             "axis": axis,
             "point_count": int(trace.size),
@@ -913,65 +1023,13 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
                  "xlabel": meta.get(axis, {}).get("label", axis), "x_axis_key": axis}
         map_payload = None
     elif operation == "peaks":
-        axis_index = roles.index(axis)
-        other_indices = tuple(i for i in range(data.ndim) if i != axis_index)
-        desired = args.get("extrema") or "max"
-        valid_any = np.any(np.isfinite(masked), axis=axis_index)
-        summed = np.nansum(masked, axis=axis_index, dtype=np.float64)
-        projection = np.where(valid_any, summed, np.nan)
-        remaining_roles = [roles[i] for i in other_indices]
-        peaks_out: List[Dict[str, Any]] = []
-        if projection.ndim == 1:
-            candidates_1d = []
-            for index in range(projection.size):
-                value = projection[index]
-                if not np.isfinite(value):
-                    continue
-                left = projection[index - 1] if index > 0 else np.nan
-                right = projection[index + 1] if index + 1 < projection.size else np.nan
-                test_left = np.isfinite(left) and ((value >= left) if desired != "min" else (value <= left))
-                test_right = np.isfinite(right) and ((value >= right) if desired != "min" else (value <= right))
-                if (not np.isfinite(left) or test_left) and (not np.isfinite(right) or test_right):
-                    candidates_1d.append((float(value), index))
-            candidates_1d.sort(reverse=(desired != "min"))
-            for value, index in candidates_1d[:12]:
-                peaks_out.append({
-                    "value": value,
-                    "indices": {remaining_roles[0]: int(index)},
-                    "coordinates": {remaining_roles[0]: float(values[remaining_roles[0]][index])},
-                })
+        measured.update({"axis": axis, "extrema": args.get("extrema") or "max"})
+        if args.get("grouped"):
+            groups = _grouped_peaks(data, roles, values, axis, args, mask)
+            measured.update(groups=groups, count=sum(len(row["peaks"]) for row in groups))
         else:
-            rows, cols = projection.shape[:2]
-            candidates_2d = []
-            for r in range(rows):
-                for c in range(cols):
-                    value = projection[r, c]
-                    if not np.isfinite(value):
-                        continue
-                    neighbours = []
-                    for dr in (-1, 0, 1):
-                        for dc in (-1, 0, 1):
-                            if dr == 0 and dc == 0:
-                                continue
-                            rr, cc = r + dr, c + dc
-                            if 0 <= rr < rows and 0 <= cc < cols and np.isfinite(projection[rr, cc]):
-                                neighbours.append(float(projection[rr, cc]))
-                    if desired == "min":
-                        if all(value <= item for item in neighbours):
-                            candidates_2d.append((float(value), r, c))
-                    else:
-                        if all(value >= item for item in neighbours):
-                            candidates_2d.append((float(value), r, c))
-            candidates_2d.sort(reverse=(desired != "min"))
-            for value, r, c in candidates_2d[:12]:
-                entry = {"value": float(value), "indices": {}, "coordinates": {}}
-                for dim_pos, role in enumerate(remaining_roles[:2]):
-                    idx = (r, c)[dim_pos]
-                    entry["indices"][role] = int(idx)
-                    entry["coordinates"][role] = float(values[role][idx])
-                peaks_out.append(entry)
-        measured.update({"axis": axis, "extrema": args.get("extrema") or "max",
-                         "peaks": peaks_out, "count": len(peaks_out)})
+            peaks_out = _projection_peaks(masked, roles, values, axis, args)
+            measured.update(peaks=peaks_out, count=len(peaks_out))
         map_payload = None
     elif operation == "map":
         axis_index = roles.index(axis)
@@ -1176,7 +1234,7 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
                 "source_page_id": page_id,
                 "source_title": title,
                 "xlabel": base["xlabel"],
-                "x_axis_key": "delay",
+                "x_axis_key": str(curve.get("x_axis_key") or "delay"),
                 "criterion": criterion,
             }
             page_kind = "builtin:slice_dos"
@@ -1590,8 +1648,21 @@ def _selection_mask_for_box(box: CropSelection, ordered: List[Tuple[str, np.ndar
     raise Rejected("invalid_selection", message="选区视图与当前页面不匹配。")
 
 
+def _format_axis_label(axis_meta: Optional[Mapping[str, Any]], default_role: str = "E") -> str:
+    if not isinstance(axis_meta, Mapping):
+        return f"{default_role} (index)"
+    label = str(axis_meta.get("label") or default_role).strip()
+    unit = str(axis_meta.get("unit") or "").strip()
+    if unit:
+        return label if f"({unit})" in label else f"{label} ({unit})"
+    if "index" in label.lower() or "索引" in label:
+        return label
+    return f"{label} (index)"
+
+
 def _edc_curve_for_box(data: np.ndarray, ordered: List[Tuple[str, np.ndarray]],
-                       mask: np.ndarray, *, page_title: str, label: str, curve_id: str) -> Optional[Dict[str, Any]]:
+                       mask: np.ndarray, *, page_title: str, label: str, curve_id: str,
+                       e_meta: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     roles = [role for role, _ in ordered]
     if "E" not in roles:
         return None
@@ -1599,25 +1670,34 @@ def _edc_curve_for_box(data: np.ndarray, ordered: List[Tuple[str, np.ndarray]],
     e_index = roles.index("E")
     other = tuple(i for i in range(data.ndim) if i != e_index)
     masked = np.where(mask, data, np.nan)
-    if not np.any(np.isfinite(masked)):
+    finite_masked = np.isfinite(masked)
+    if not np.any(finite_masked):
         return None
-    valid_any = np.any(np.isfinite(masked), axis=other)
+    valid_any = np.any(finite_masked, axis=other)
+    mask_e = np.any(mask, axis=other)
     summed = np.nansum(masked, axis=other, dtype=np.float64)
-    y = np.where(valid_any, summed, np.nan)
-    x = values["E"]
+    y_full = np.where(valid_any, summed, np.nan)
+    x_full = np.asarray(values["E"], dtype=np.float64)
+    x_sel = x_full[mask_e]
+    y_sel = y_full[mask_e]
+    valid_x = x_full[valid_any & np.isfinite(x_full)]
+    valid_y = y_full[valid_any]
+    xlabel = _format_axis_label(e_meta, "E")
     return {
         "curve_kind": "edc_curve",
         "curve_id": curve_id,
         "title": page_title or "EDC",
         "source_title": page_title or "",
         "label": label,
-        "xlabel": "Energy (eV)",
+        "xlabel": xlabel,
         "x_axis_key": "E",
-        "x_data": [float(v) if np.isfinite(v) else None for v in x.tolist()],
-        "y_data": [float(v) if np.isfinite(v) else None for v in y.tolist()],
-        "point_count": int(np.count_nonzero(mask)),
-        "x_range": [float(np.min(x)), float(np.max(x))] if x.size else None,
-        "y_range": [float(np.nanmin(y)), float(np.nanmax(y))] if np.any(np.isfinite(y)) else None,
+        "x_data": [float(v) if np.isfinite(v) else None for v in x_sel.tolist()],
+        "y_data": [float(v) if np.isfinite(v) else None for v in y_sel.tolist()],
+        "point_count": int(np.count_nonzero(valid_any)),
+        "voxel_count": int(np.count_nonzero(finite_masked)),
+        "masked_voxel_count": int(np.count_nonzero(mask)),
+        "x_range": [float(np.nanmin(valid_x)), float(np.nanmax(valid_x))] if valid_x.size else None,
+        "y_range": [float(np.nanmin(valid_y)), float(np.nanmax(valid_y))] if valid_y.size else None,
     }
 
 
@@ -1782,6 +1862,7 @@ def run_selection_edc(runtime: Any, session: Any, args: Mapping[str, Any]) -> Di
                 data, ordered, mask, page_title=str(getattr(page, "title", "") or ""),
                 label=entry.get("label") or f"Z{selection_id}",
                 curve_id=f"selection:{selection_id}",
+                e_meta=meta.get("E"),
             )
             if curve is None:
                 raise Rejected("invalid_selection", message="选区范围内没有有效数据。")
@@ -1789,6 +1870,8 @@ def run_selection_edc(runtime: Any, session: Any, args: Mapping[str, Any]) -> Di
             safe.append({
                 "selection_id": str(selection_id),
                 "point_count": int(curve["point_count"]),
+                "voxel_count": int(curve["voxel_count"]),
+                "xlabel": curve["xlabel"],
                 "x_range": curve["x_range"],
                 "y_range": curve["y_range"],
             })

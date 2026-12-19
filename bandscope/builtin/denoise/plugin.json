@@ -38,7 +38,8 @@
     ],
     "agent_tools": [
       "builtin.denoise.apply_pipeline",
-      "builtin.denoise.pipeline_state"
+      "builtin.denoise.pipeline_state",
+      "builtin.denoise.update_node"
     ]
   },
   "permissions": [

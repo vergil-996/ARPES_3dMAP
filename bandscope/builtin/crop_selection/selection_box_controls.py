@@ -193,7 +193,7 @@ class SelectionBoxController(QObject):
         if selection_id is None and entries:
             selection_id = entries[0].selection_id
         entry = self.entry(selection_id)
-        if entry is not None and default is not None:
+        if entry is not None and default is not None and entry.selection.e_flip != e_flip:
             self.page_selections.replace_selection(
                 page_id, selection_id,
                 reorient_volume_selection(context, entry.selection, e_flip),

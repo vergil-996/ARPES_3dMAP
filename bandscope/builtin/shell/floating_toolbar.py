@@ -989,6 +989,18 @@ class FloatingSelectionPanel(QFrame):
         defer(self, 0, _run)
         defer(self, 250, _run)
 
+    def _owner_ready(self) -> bool:
+        """宿主窗口是否允许显示次栏：最小化 / 隐藏时顶层浮窗会留在桌面上。"""
+        try:
+            owner = self._owner_window
+            if owner is None or not owner.isVisible():
+                return False
+            if owner.isMinimized():
+                return False
+            return True
+        except RuntimeError:
+            return False
+
     def _reposition(self) -> None:
         owner = self._owner_window
         target = self._target_widget
@@ -1002,7 +1014,7 @@ class FloatingSelectionPanel(QFrame):
             self._visible_requested
             and target is not None
             and not blocked
-            and self._widget_alive(owner)
+            and self._owner_ready()
             and self._widget_alive(target)
             and self._has_visible_items()
         )

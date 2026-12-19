@@ -218,6 +218,12 @@ def _prepare_isolated_env(temp_root: Path) -> Dict[str, str]:
     return env
 
 
+def _selftest_child_command(config_path: Path) -> List[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--selftest-child", str(config_path)]
+    return [sys.executable, "-m", "bandscope.kernel._selftest_child", str(config_path)]
+
+
 def _run_child(
     config: Mapping[str, Any],
     *,
@@ -242,7 +248,7 @@ def _run_child(
     timed_out = False
     try:
         process = subprocess.Popen(
-            [sys.executable, "-m", "bandscope.kernel._selftest_child", str(config_path)],
+            _selftest_child_command(config_path),
             cwd=str(REPO_ROOT),
             env=env,
             stdout=subprocess.PIPE,
@@ -821,13 +827,15 @@ def run_selftest(
     load_bundled: bool = True,
     bundled_root: Optional[str | Path] = None,
     product_manifest_path: Optional[str | Path] = None,
+    run_default_smoke: bool = True,
 ) -> SelfTestReport:
-    """运行一个插件工程的静态检查 + 数值自测 + 离屏交互自测。"""
+    """运行一个插件工程的静态检查 + 数值自测 + 离屏交互自测（缺省时执行最小离屏冒烟）。"""
     started = time.monotonic()
     source_dir = Path(project_dir)
     details: Dict[str, Any] = {
         "numeric_state": "not_run",
         "interaction_state": "not_run",
+        "smoke_state": "not_run",
         "static_problems": [],
         "project_dir": str(source_dir),
     }
@@ -962,6 +970,44 @@ def run_selftest(
                         details["interaction_state"] = "passed"
                     else:
                         details["interaction_error"] = result.get("error") or "交互自测未通过。"
+    elif run_default_smoke:
+        # 未声明 tests/ui_selftest.py 时，自动在离屏子进程执行最小冒烟检查：
+        # 引导内核 → 激活插件 → 刷新外壳槽位/菜单（若可用）→ 卸载零残留。
+        details["smoke_state"] = "failed"
+        with tempfile.TemporaryDirectory(prefix="bandscope-selftest-smoke-") as tmp:
+            temp_root = Path(tmp)
+            copy_root = temp_root / "project"
+            try:
+                files = projects_module._read_tree(source_dir, enforce_limits=True, reject_symlinks=True)
+                projects_module._write_tree(copy_root, files)
+            except projects_module.ProjectError as exc:
+                details["smoke_error"] = exc.message
+            else:
+                result = _run_child(
+                    {
+                        "mode": "smoke",
+                        "project_dir": str(copy_root),
+                        "plugin_id": pid,
+                        "load_bundled": bool(load_bundled),
+                        "bundled_root": builtin_root_value,
+                        "product_manifest_path": product_manifest_value,
+                    },
+                    temp_root=temp_root,
+                    timeout=float(timeout),
+                    memory_mb=memory_mb,
+                    max_processes=max_processes,
+                )
+                details["smoke_result"] = {
+                    key: result.get(key)
+                    for key in ("ok", "passed", "error", "traceback", "timed_out", "returncode", "duration", "unload", "slot_refresh")
+                    if key in result
+                }
+                details["job_object_created"] = bool(result.get("job_object_created"))
+                details["job_object_assigned"] = bool(result.get("job_object_assigned"))
+                if result.get("ok") and result.get("passed"):
+                    details["smoke_state"] = "passed"
+                else:
+                    details["smoke_error"] = result.get("error") or "最小离屏冒烟测试未通过。"
 
     return SelfTestReport(
         project_id=pid,

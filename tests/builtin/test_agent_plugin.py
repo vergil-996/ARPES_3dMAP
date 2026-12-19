@@ -506,7 +506,7 @@ class AuthorizationAndToolTests(_RuntimeCase):
         binding = self.agent_runtime.session_binding(session_a)
         self.assertIsNotNone(binding)
         self.assertEqual(binding.page_id, page.page_id)
-        self.assertEqual(binding.revision, target_module.revision_of(self.agent_runtime.workspace, page.page_id))
+        self.assertEqual(binding.revision, self.agent_runtime.page_revision(page.page_id))
         self.assertEqual(target_module.target_status(self.agent_runtime.workspace, binding), (target_module.TARGET_OK, ""))
         self.assertEqual(target_module.invalid_reason(self.agent_runtime.workspace, [source_id], binding), "")
         self.assertEqual(target_module.invalid_reason(self.agent_runtime.workspace, ["other.source"], binding), "revoked")

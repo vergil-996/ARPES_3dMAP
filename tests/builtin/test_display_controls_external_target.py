@@ -274,13 +274,17 @@ class TimelineLegacyAxesSwitchTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = _ensure_app()
 
-    def test_legacy_switch_axes_no_longer_visible(self):
+    def test_timeline_bar_has_no_legacy_view_controls(self):
         from bandscope.builtin.display_controls.timeline_bar import TimelineBar
+        from bandscope.ui.ui_controls import RotationSpinBox, SyncedSwitch
 
         bar = TimelineBar()
         self.addCleanup(bar.deleteLater)
-        self.assertTrue(bar.switch_axes.isHidden())
-        self.assertFalse(bar.switch_axes.isVisible())
+        self.assertFalse(hasattr(bar, "switch_axes"))
+        self.assertFalse(hasattr(bar, "switch_flip"))
+        self.assertFalse(hasattr(bar, "edit_rotation"))
+        self.assertEqual(bar.findChildren(RotationSpinBox), [])
+        self.assertEqual(bar.findChildren(SyncedSwitch), [])
 
 
 class ExternalTargetCardEchoTests(unittest.TestCase):

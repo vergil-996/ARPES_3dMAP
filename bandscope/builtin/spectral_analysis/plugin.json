@@ -66,7 +66,10 @@
       "builtin.spectral_analysis:create_second_derivative",
       "builtin.spectral_analysis:copy_curve",
       "builtin.spectral_analysis:paste_curve",
-      "builtin.spectral_analysis:log_curve"
+      "builtin.spectral_analysis:log_curve",
+      "builtin.spectral_analysis:compare_curves",
+      "builtin.spectral_analysis:describe_curves",
+      "builtin.spectral_analysis:set_second_derivative_threshold"
     ],
     "settings_pages": [],
     "volume_display_hooks": [],

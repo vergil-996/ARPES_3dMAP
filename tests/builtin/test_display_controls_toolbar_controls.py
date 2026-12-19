@@ -336,13 +336,12 @@ class SharedViewControlsTests(_ToolbarCase):
         flip_button = self._make(display_entry.create_flip_button)
         timeline = self._make(display_entry.create_timeline_bar)
         self.assertFalse(flip_button.isChecked())
-        self.assertFalse(timeline.bar.switch_flip.isChecked())
-        self.assertEqual(timeline.bar.switch_flip.toolTip(), flip_button.toolTip())
+        self.assertFalse(timeline.export_state()["switch_flip"])
 
         self.workspace.calls.clear()
         flip_button.click()
         self.assertTrue(flip_button.isChecked())
-        self.assertTrue(timeline.bar.switch_flip.isChecked())
+        self.assertTrue(timeline.export_state()["switch_flip"])
         self.assertTrue(self.state.e_flipped())
         self.assertEqual(len(self.workspace.calls), 1)
         call = self.workspace.calls[-1]
@@ -354,9 +353,10 @@ class SharedViewControlsTests(_ToolbarCase):
         self.assertTrue(self._params()["e_flipped"])
         self.assertIn("view-1", self.canvas.refreshed)
 
-        # 底栏开关翻转 -> 悬浮栏按钮同步；两次翻转回到原方向。
-        timeline.bar.switch_flip.setChecked(False)
+        # 再次点击悬浮栏按钮回到原方向，底栏导出状态同步。
+        flip_button.click()
         self.assertFalse(flip_button.isChecked())
+        self.assertFalse(timeline.export_state()["switch_flip"])
         self.assertFalse(self.state.e_flipped())
         self.assertFalse(self._params()["e_flipped"])
         self.assertEqual(self._params()["frame_index"], 0)
@@ -369,48 +369,47 @@ class SharedViewControlsTests(_ToolbarCase):
 
     def test_rotation_input_and_tooltips_shared_between_bottom_bar_and_toolbar(self):
         timeline = self._make(display_entry.create_timeline_bar)
+        flip_button = self._make(display_entry.create_flip_button)
         rotation = self._make(display_entry.create_rotation_dial)
-        self.assertEqual(timeline.bar.edit_rotation.toolTip(), rotation.toggle_button.toolTip())
-        self.assertEqual(timeline.bar.edit_rotation.toolTip(), "Kx–Ky 平面旋转 0°")
+        self.assertEqual(rotation.toggle_button.toolTip(), "Kx–Ky 平面旋转 0°")
+        self.assertAlmostEqual(timeline.export_state()["rotation_angle"], 0.0)
 
-        # 底栏输入 -7.5° 并提交 -> 悬浮栏旋钮/角度/提示同步，写入页面 rotation_deg。
-        timeline.bar.edit_rotation.lineEdit().setText("-7.5")
-        timeline.bar.edit_rotation.editingFinished.emit()
+        # 悬浮栏输入 -7.5° 并提交 -> 旋钮/角度/提示/底栏导出状态同步，写入页面 rotation_deg。
+        rotation.edit_rotation.lineEdit().setText("-7.5")
+        rotation.edit_rotation.editingFinished.emit()
         self.assertAlmostEqual(self.state.rotation("view-1").angle, -7.5)
         self.assertAlmostEqual(rotation.edit_rotation.value(), -7.5)
         self.assertAlmostEqual(rotation.dial.angle(), -7.5)
         expected_tip = "Kx–Ky 平面旋转 −7.5°"
-        self.assertEqual(timeline.bar.edit_rotation.toolTip(), expected_tip)
         self.assertEqual(rotation.toggle_button.toolTip(), expected_tip)
         self.assertEqual(rotation.edit_rotation.toolTip(), expected_tip)
         self.assertAlmostEqual(timeline.export_state()["rotation_angle"], -7.5)
         self.assertAlmostEqual(self._params()["rotation_deg"], -7.5)
 
-        # 悬浮栏圆盘预览/提交 -> 底栏输入框与导出状态同步。
+        # 悬浮栏圆盘预览/提交 -> 底栏导出状态同步。
         rotation.dial.angle_changed.emit(30.0)
-        self.assertAlmostEqual(timeline.bar.edit_rotation.value(), 30.0)
-        self.assertEqual(timeline.bar.edit_rotation.toolTip(), "Kx–Ky 平面旋转 30°")
         self.assertAlmostEqual(timeline.export_state()["rotation_angle"], 30.0)
         rotation.dial.drag_finished.emit(30.0)
         self.assertAlmostEqual(self.state.rotation("view-1").angle, 30.0)
         self.assertAlmostEqual(timeline.export_state()["rotation_angle"], 30.0)
         self.assertAlmostEqual(self._params()["rotation_deg"], 30.0)
 
-        # 状态恢复只回写共享控件，不触发页面写回/预览提交。
+        # 状态恢复只回写共享服务与悬浮工具栏控件，不触发页面写回/预览提交。
         calls_before = len(self.workspace.calls)
         timeline.restore_state({"switch_flip": True, "rotation_angle": 12.5})
         self.assertEqual(len(self.workspace.calls), calls_before)
         exported = timeline.export_state()
         self.assertTrue(exported["switch_flip"])
+        self.assertTrue(flip_button.isChecked())
         self.assertAlmostEqual(exported["rotation_angle"], 12.5)
         self.assertAlmostEqual(rotation.edit_rotation.value(), 12.5)
         self.assertAlmostEqual(rotation.dial.angle(), 12.5)
         self.assertEqual(rotation.toggle_button.toolTip(), "Kx–Ky 平面旋转 12.5°")
-        self.assertEqual(timeline.bar.edit_rotation.toolTip(), rotation.toggle_button.toolTip())
 
     def test_toolbar_state_events_follow_active_view(self):
         timeline = self._make(display_entry.create_timeline_bar)
         flip_button = self._make(display_entry.create_flip_button)
+        rotation = self._make(display_entry.create_rotation_dial)
         page2 = PageRecord(
             page_id="page-2",
             source_id="s",
@@ -425,8 +424,10 @@ class SharedViewControlsTests(_ToolbarCase):
         self.state.set_active("view-2", "page-2")
         self.state.load_page_state("page-2", {"e_flipped": True, "rotation_deg": 15.0}, view_id="view-2")
         self.assertTrue(flip_button.isChecked())
-        self.assertTrue(timeline.bar.switch_flip.isChecked())
-        self.assertAlmostEqual(timeline.bar.edit_rotation.value(), 15.0)
+        self.assertAlmostEqual(rotation.edit_rotation.value(), 15.0)
+        exported = timeline.export_state()
+        self.assertTrue(exported["switch_flip"])
+        self.assertAlmostEqual(exported["rotation_angle"], 15.0)
 
 
 if __name__ == "__main__":

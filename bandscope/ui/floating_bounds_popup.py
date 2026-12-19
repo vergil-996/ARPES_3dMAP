@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
-from PyQt5.QtCore import QPoint, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
     QApplication,
@@ -229,9 +229,28 @@ class FloatingBoundsPopup(QFrame):
     # ------------------------------------------------------------------
     # 让位：别的顶层窗口在前时不显示、不提层
     # ------------------------------------------------------------------
-    def _layer_blocked(self):
+    def _host_window(self):
         parent = self.parentWidget()
-        return layer_blocked(parent.window() if parent is not None else None)
+        return parent.window() if parent is not None else None
+
+    def _layer_blocked(self):
+        return layer_blocked(self._host_window())
+
+    def _host_ready(self) -> bool:
+        """宿主窗口是否允许显示浮窗：隐藏 / 最小化时 ``show()`` 会把浮窗留在桌面上。"""
+        host = self._host_window()
+        if host is None:
+            return True
+        try:
+            if host.isMinimized():
+                return False
+            if host.isVisible():
+                return True
+            # 从未显示过的宿主（如离屏单测里独立的工具按钮）没有原生窗口，谈不上
+            # 隐藏到后台；已经创建过原生窗口的宿主则必须可见。
+            return host.windowHandle() is None
+        except RuntimeError:
+            return False
 
     def hide(self):
         # 显式收起：用户或宿主不要它显示了。
@@ -240,11 +259,15 @@ class FloatingBoundsPopup(QFrame):
 
     def eventFilter(self, watched, event):
         try:
+            if watched is self:
+                return False
             if (
-                watched is not self
-                and is_layer_event(watched, event)
-                and not is_layer_window(watched)
+                event.type() == QEvent.WindowStateChange
+                and watched is self._host_window()
             ):
+                # 最小化 / 还原：让位窗口在别的顶层窗口事件里未必出现，必须自己跟。
+                defer(self, 0, self._sync_visibility)
+            elif is_layer_event(watched, event) and not is_layer_window(watched):
                 defer(self, 0, self._sync_visibility)
         except RuntimeError:
             # 应用级过滤器：事件投递期间本浮窗可能已被销毁。
@@ -254,7 +277,7 @@ class FloatingBoundsPopup(QFrame):
     def _sync_visibility(self):
         if not self._desired_visible:
             return
-        if self._layer_blocked():
+        if self._layer_blocked() or not self._host_ready():
             if self.isVisible():
                 # 只收窗口，不改「想显示」的状态。
                 super().hide()
@@ -271,8 +294,8 @@ class FloatingBoundsPopup(QFrame):
             position = self._clamp_into(position, view_rect)
         self.move(self._clamp_position(position))
         self._desired_visible = True
-        if self._layer_blocked():
-            # 别的顶层窗口在前：浮窗不能压在它上面，先收起，宿主回到前台再原样显示。
+        if self._layer_blocked() or not self._host_ready():
+            # 别的顶层窗口在前或宿主不可见 / 最小化：先收起，回到前台再原样显示。
             if self.isVisible():
                 super().hide()
             return

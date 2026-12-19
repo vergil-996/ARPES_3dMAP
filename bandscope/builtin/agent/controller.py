@@ -74,7 +74,7 @@ _NO_RECORD_ERROR_CODES = frozenset({
 _FINAL_TASK_STATES = frozenset({DONE, STOPPED})
 _DEFERRED_TOOLS = frozenset({
     "measure", "export_1d", "export_map", "test_project", "test_plugin_interaction",
-    "run_plugin_action", "run_oneshot_code",
+    "run_oneshot_code",  # Plugin commands can touch Qt and must stay on the UI thread.
 })
 _PROJECT_TOOLS = frozenset({
     "read_project_file", "write_project_file", "delete_project_file", "diff_project",
@@ -195,6 +195,7 @@ class ChatController:
         self._closed = False
         self._last_call_started = 0.0
         self._card_order: List[str] = []
+        self._pause_after_batch = False
         self._listeners: List[Any] = []
         self.viewed = True
         self._restorable_pending = False
@@ -253,15 +254,6 @@ class ChatController:
                 pass
 
     def _pet(self, state: Optional[str] = None) -> None:
-        if state is None:
-            if self.state in ("waiting_permission", "waiting_question", "waiting_plan"):
-                state = "waiting"
-            elif self.state == "running":
-                state = "working"
-            elif self.state == "error":
-                state = "error"
-            else:
-                state = "idle"
         try:
             self.runtime._refresh_pet(state)
         except Exception:
@@ -285,14 +277,19 @@ class ChatController:
         self._emit("entry", {"entry": _safe_json(data)})
         return data
 
-    def _record_card(self, card: Dict[str, Any]) -> Dict[str, Any]:
+    def _record_card(self, card: Dict[str, Any], *, reanchor: bool = False) -> Dict[str, Any]:
         card = _safe_json(card)
         card.setdefault("status", "open")
         card.setdefault("created", time.time())
         self.cards[card["card_id"]] = card
-        if card["card_id"] not in self._card_order:
+        if reanchor and card["card_id"] in self._card_order:
+            self._card_order.remove(card["card_id"])
+            self._card_order.append(card["card_id"])
+        elif card["card_id"] not in self._card_order:
             self._card_order.append(card["card_id"])
         entry = dict(card)
+        if reanchor:
+            entry["reanchor"] = True
         entry["time"] = time.time()
         entry["turn"] = self._turn_index
         self.session.entries.append(entry)
@@ -301,13 +298,18 @@ class ChatController:
         self._emit("card", {"card": card})
         return card
 
-    def _update_card(self, card_id: str, **changes: Any) -> Optional[Dict[str, Any]]:
+    def _update_card(self, card_id: str, *, reanchor: bool = False, **changes: Any) -> Optional[Dict[str, Any]]:
         card = self.cards.get(card_id)
         if card is None:
             return None
         card.update(_safe_json(changes))
         card["updated"] = time.time()
+        if reanchor and card_id in self._card_order:
+            self._card_order.remove(card_id)
+            self._card_order.append(card_id)
         entry = dict(card)
+        if reanchor:
+            entry["reanchor"] = True
         entry["time"] = time.time()
         entry["turn"] = self._turn_index
         self.session.entries.append(entry)
@@ -1241,6 +1243,7 @@ class ChatController:
         self._turn = turn
         self._user_text = prompt_text
         self._pending_batch = []
+        self._pause_after_batch = False
         self._held_call = None
         self._current_call = None
         self._cancelled = False
@@ -1362,6 +1365,11 @@ class ChatController:
         batch = turn.hold_batch()
         self._pending_batch = [(str(cid), str(name), dict(args)) for cid, name, args in batch]
         if not self._pending_batch:
+            if self._pause_after_batch:
+                self._pause_after_batch = False
+                self._close_turn(assistant_text=None, state="idle")
+                self._set_state("idle")
+                return
             self._start_request()
             return
         self._continue_batch()
@@ -1414,6 +1422,7 @@ class ChatController:
         self._save_session()
         self._turn = None
         self._pending_batch = []
+        self._pause_after_batch = False
         self._held_call = None
         self._current_call = None
         self._cancelled = False
@@ -1432,12 +1441,55 @@ class ChatController:
             pass
         return ""
 
+    def _verify_turn_outcomes(self) -> Dict[str, Any]:
+        """核对本轮写入产物是否真实存在于实时工作区与选区状态（普通对话与目标模式共用）。"""
+        checked: List[Dict[str, Any]] = []
+        mismatches: List[Dict[str, Any]] = []
+        workspace = getattr(self.runtime, "workspace", None)
+        entries = list(self.session.entries or ())
+        turn_id = getattr(self, "_turn_index", None)
+        for entry in entries:
+            if not isinstance(entry, Mapping) or entry.get("kind") != "tool":
+                continue
+            if turn_id is not None and entry.get("turn") not in (turn_id, None):
+                continue
+            result = entry.get("result")
+            if not isinstance(result, Mapping) or not result.get("ok"):
+                continue
+            inner = result.get("result") if isinstance(result.get("result"), Mapping) else result
+            created_pid = inner.get("result_page_id") or (
+                inner.get("page_id") if entry.get("name") in ("create_result", "commit_result") else None
+            )
+            if created_pid and workspace is not None:
+                exists = workspace.get_page(str(created_pid)) is not None
+                checked.append({"kind": "page", "page_id": str(created_pid), "exists": exists})
+                if not exists:
+                    mismatches.append({"kind": "page_missing", "page_id": str(created_pid), "tool": entry.get("name")})
+            sel_ids = inner.get("selection_ids")
+            if sel_ids is None and inner.get("selection_id") is not None:
+                sel_ids = [inner.get("selection_id")]
+            sel_pid = inner.get("page_id")
+            if sel_ids and sel_pid and hasattr(self.runtime, "_live_page_state"):
+                live = self.runtime._live_page_state(str(sel_pid))
+                live_ids = set(str(x) for x in (live.get("selection_ids") or ()))
+                missing_ids = [str(sid) for sid in sel_ids if str(sid) not in live_ids]
+                checked.append({"kind": "selections", "page_id": str(sel_pid), "expected": [str(s) for s in sel_ids], "missing": missing_ids})
+                if missing_ids:
+                    mismatches.append({"kind": "selection_missing", "page_id": str(sel_pid), "missing_ids": missing_ids, "tool": entry.get("name")})
+        report = {"verified": not mismatches, "checked": checked, "mismatches": mismatches}
+        self.last_verification = report
+        if mismatches:
+            self._notice("写后核对发现实际产物与回执不一致，请重新查证。", "verification_mismatch")
+            self._record_error("verification", {"error_code": "verification_mismatch", "mismatches": mismatches})
+        return report
+
     def _finish_reply(self, text: str) -> None:
         reasoning = (self._stream_reasoning or self._reasoning_from_response()).strip()
         if reasoning:
             self._record_entry({"kind": "reasoning", "text": reasoning[:200000]})
+        verification = self._verify_turn_outcomes()
         if self.task is not None and self.task.builtin == "goal":
-            self._evaluate_goal_reply_text(str(text))
+            self._evaluate_goal_reply_text(str(text), verification=verification)
         self._close_turn(assistant_text=text, state="idle")
         self._set_state("idle")
         self._start_queued_turn()
@@ -1470,6 +1522,11 @@ class ChatController:
         if self.state in ("waiting_permission", "waiting_question", "waiting_plan"):
             return
         if not self._pending_batch:
+            if self._pause_after_batch:
+                self._pause_after_batch = False
+                self._close_turn(assistant_text=None, state="idle")
+                self._set_state("idle")
+                return
             self._start_request()
             return
         call_id, name, args = self._pending_batch.pop(0)
@@ -1515,7 +1572,9 @@ class ChatController:
             self._open_conflict_card(call_id, name, args, result)
             return
         # CHOICE / 交互工具：交宿主处理，模型不能替用户决定。
-        if result.get("requires_user_choice") or name in ("ask_user", "present_plan", "update_goal", "propose_skill"):
+        if result.get("requires_user_choice") or name in (
+            "ask_user", "present_plan", "update_goal", "propose_skill", "request_install_project"
+        ):
             self._handle_interaction(call_id, name, args, result)
             return
         if result.get("requires_ui_confirm"):
@@ -1536,11 +1595,12 @@ class ChatController:
                      result: Mapping[str, Any], *, duration: float = 0.0) -> None:
         duration = duration or max(0.0, time.time() - self._last_call_started)
         turn = self._turn
+        settlement_error = None
         if turn is not None:
             try:
                 turn.settle(call_id, name, args, dict(result), session=_TurnAdapter(self))
-            except Exception:
-                pass
+            except Exception as exc:
+                settlement_error = exc
         session = self.session
         entry = tool_entry(
             name, args, dict(result),
@@ -1548,6 +1608,9 @@ class ChatController:
             time=time.time(), call_id=call_id, duration=duration, turn=self._turn_index,
         )
         self._record_entry(entry)
+        if settlement_error is not None:
+            self._handle_error(settlement_error)
+            return
         if turn is not None:
             try:
                 session.messages = clean_history(list(turn.messages[1:]))
@@ -1556,7 +1619,7 @@ class ChatController:
             except Exception:
                 pass
             self._save_session()
-        if name not in ("ask_user", "present_plan", "update_goal", "propose_skill"):
+        if name not in ("ask_user", "present_plan", "update_goal", "propose_skill", "request_install_project"):
             self._record_tool_result(name, args, result)
         self._maybe_plugin_card(name, args, result)
         self._current_call = None
@@ -1923,21 +1986,7 @@ class ChatController:
 
     def _finish_goal_call(self, call_id: str, name: str, args: Mapping[str, Any],
                           receipt: Mapping[str, Any]) -> Dict[str, Any]:
-        turn = self._turn
-        if turn is not None:
-            try:
-                turn.settle(call_id, name, args, dict(receipt), session=_TurnAdapter(self))
-            except Exception:
-                pass
-        self._record_entry(tool_entry(name, args, dict(receipt),
-                                      summary=self._tool_summary(name, receipt),
-                                      time=time.time(), call_id=call_id, turn=self._turn_index))
-        if name not in ("ask_user", "present_plan", "update_goal", "propose_skill"):
-            self._record_tool_result(name, args, receipt)
-        self._current_call = None
-        self._held_call = None
-        self._save_session()
-        self._continue_batch()
+        self._finish_call(call_id, name, args, receipt)
         return dict(receipt)
 
     def _handle_update_goal(self, call_id: str, name: str, args: Mapping[str, Any]) -> None:
@@ -2016,17 +2065,18 @@ class ChatController:
         self._update_goal_card(host_status, new_criteria, reason, rejected)
         self._finish_goal_call(call_id, name, args, receipt)
 
-    def _evaluate_goal_reply_text(self, text: str) -> None:
+    def _evaluate_goal_reply_text(self, text: str, *, verification: Optional[Mapping[str, Any]] = None) -> None:
         task = self.task
         if task is None or not isinstance(task.criteria, list):
             return
         items = self._current_evidence()
+        has_mismatch = bool(isinstance(verification, Mapping) and verification.get("mismatches"))
         downgraded: List[str] = []
         criteria: List[Criterion] = []
         for item in task.criteria:
             if not isinstance(item, Criterion):
                 continue
-            if item.state == PASSED and not self._evidence_supported(item.evidence, items):
+            if item.state == PASSED and (has_mismatch or not self._evidence_supported(item.evidence, items)):
                 item.state = PENDING
                 item.evidence = ""
                 downgraded.append(item.id)
@@ -2106,16 +2156,10 @@ class ChatController:
                 "saved": False,
                 "message": "Skill 预览卡已展示，等待用户确认保存。",
             }
-            turn = self._turn
-            if turn is not None:
-                try:
-                    turn.settle(call_id, name, args, receipt, session=_TurnAdapter(self))
-                except Exception:
-                    pass
-            self._record_entry(tool_entry(name, args, receipt, summary=self._tool_summary(name, receipt),
-                                          time=time.time(), call_id=call_id, turn=self._turn_index))
-            self._current_call = None
-            self._continue_batch()
+            self._finish_call(call_id, name, args, receipt)
+            return
+        if name == "request_install_project":
+            self._handle_request_install_project(call_id, name, args)
             return
         self._finish_call(call_id, name, args, failure("declined", message="该交互必须由用户本人决定。"))
 
@@ -2313,6 +2357,178 @@ class ChatController:
                 card["status"] = "missing"
                 card["actions"] = []
 
+    @staticmethod
+    def _plugin_install_info(card: Mapping[str, Any]) -> Dict[str, Any]:
+        project = card.get("project") if isinstance(card.get("project"), Mapping) else {}
+        complete = bool(project.get("complete"))
+        installed = str(card.get("installed_version") or "").strip()
+        version = str(project.get("version") or card.get("version") or "").strip()
+        digest = str(project.get("digest") or "").strip()
+        installed_digest = str(card.get("installed_digest") or "").strip()
+        changed = installed != version or bool(installed_digest and installed_digest != digest)
+        can_install = bool(complete and not installed)
+        can_update = bool(complete and installed and changed)
+        return {
+            "complete": complete,
+            "installed_version": installed,
+            "version": version,
+            "digest": digest,
+            "can_install": can_install,
+            "can_update": can_update,
+            "trial_loaded": bool(card.get("trial_loaded")),
+        }
+
+    def pending_install_card(self) -> Optional[Dict[str, Any]]:
+        """返回最适合展示在输入框上方常驻操作条的插件卡（没有则返回 None）。"""
+        preferred_requested: Optional[Dict[str, Any]] = None
+        preferred_trial: Optional[Dict[str, Any]] = None
+        preferred_any: Optional[Dict[str, Any]] = None
+        for card_id in reversed(self._card_order):
+            card = self.cards.get(card_id)
+            if not card or card.get("kind") != "plugin":
+                continue
+            info = self._plugin_install_info(card)
+            if not (info["can_install"] or info["can_update"]):
+                continue
+            if card.get("install_dismissed") and str(card.get("dismissed_digest") or "") == info["digest"]:
+                continue
+            if card.get("install_requested") and preferred_requested is None:
+                preferred_requested = card
+            elif info["trial_loaded"] and preferred_trial is None:
+                preferred_trial = card
+            elif preferred_any is None:
+                preferred_any = card
+        return preferred_requested or preferred_trial or preferred_any
+
+    def dismiss_plugin_install(self, card_id: str) -> Optional[Dict[str, Any]]:
+        card = self.cards.get(card_id)
+        if not card or card.get("kind") != "plugin":
+            return None
+        digest = self._plugin_install_info(card)["digest"]
+        return self._update_card(
+            card_id,
+            install_dismissed=True,
+            install_requested=False,
+            dismissed_digest=digest,
+        )
+
+    def _handle_request_install_project(self, call_id: str, name: str, args: Mapping[str, Any]) -> None:
+        project_id = str((args or {}).get("project_id") or "").strip()
+        reason = str((args or {}).get("reason") or "").strip()
+        if not project_id:
+            self._finish_call(call_id, name, args, failure("invalid_arguments", field="project_id"))
+            return
+        try:
+            summary = self.runtime.projects.summary(project_id)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_call(
+                call_id, name, args,
+                failure("not_found", message=f"找不到插件工程「{project_id}」：{exc}"),
+            )
+            return
+        if not isinstance(summary, Mapping) or not summary.get("complete"):
+            self._finish_call(
+                call_id, name, args,
+                failure("incomplete_project", message="工程尚未包含完整清单或入口，请先补齐后再请求安装。"),
+            )
+            return
+        versions = self.runtime.installed_project_versions([project_id])
+        installed_version = str(versions.get(project_id, "") or "").strip()
+        trial_loaded = bool(self.runtime.auth.gate_for(project_id).loaded)
+        existing = next(
+            (card for card in self.cards.values()
+             if card.get("kind") == "plugin" and card.get("project_id") == project_id),
+            None,
+        )
+        installed_digest = str((existing or {}).get("installed_digest") or "")
+        version = str(summary.get("version") or "").strip()
+        digest = str(summary.get("digest") or "").strip()
+        selftest_status = "not_run"
+        selftest_warning = ""
+        report = getattr(self.runtime.projects, "reports", {}).get(project_id)
+        if report is not None:
+            report_digest = str(getattr(report, "content_sha256", "") or "").strip()
+            details = dict(getattr(report, "details", {}) or {})
+            if digest and report_digest and report_digest != digest:
+                selftest_status = "stale"
+                selftest_warning = "工程内容在最近一次自测后已修改，建议重新运行自测后再安装。"
+            elif not getattr(report, "static_check_passed", True) or (
+                details.get("numeric_state") == "failed"
+                or details.get("interaction_state") == "failed"
+                or details.get("smoke_state") == "failed"
+            ):
+                reason_text = (
+                    str(details.get("static_error") or "")
+                    or str(details.get("smoke_error") or "")
+                    or str(details.get("interaction_error") or "")
+                    or str(details.get("numeric_error") or "")
+                    or "自测未通过"
+                )
+                self._finish_call(
+                    call_id, name, args,
+                    failure("selftest_failed", message=f"插件工程当前版本的离屏自测/冒烟未通过，已拦截安装请求：{reason_text}"),
+                )
+                return
+            elif getattr(report, "passed", False) or details.get("smoke_state") == "passed":
+                selftest_status = "passed"
+            else:
+                selftest_status = "not_run"
+                selftest_warning = "尚未完成当前版本的离屏自测/冒烟测试，建议先自测确认不会影响主程序启动。"
+        else:
+            selftest_warning = "尚未完成当前版本的离屏自测/冒烟测试，建议先自测确认不会影响主程序启动。"
+        changed = installed_version != version or bool(installed_digest and installed_digest != digest)
+        if installed_version and not changed:
+            self._finish_call(
+                call_id, name, args,
+                {
+                    "ok": True,
+                    "project_id": project_id,
+                    "installed": True,
+                    "already_installed": True,
+                    "installed_version": installed_version,
+                    "trial_loaded": trial_loaded,
+                    "selftest_status": selftest_status,
+                    "message": f"插件「{project_id}」v{installed_version} 已安装且内容未变更，无需重复安装。",
+                },
+            )
+            return
+        payload = {
+            "project_id": project_id,
+            "project": dict(summary),
+            "trial_loaded": trial_loaded,
+            "installed_version": installed_version,
+            "install_requested": True,
+            "install_dismissed": False,
+            "dismissed_digest": "",
+            "install_reason": reason,
+            "selftest_status": selftest_status,
+            "selftest_warning": selftest_warning,
+            "last_action": name,
+            "status": "open",
+        }
+        if existing:
+            card = self._update_card(existing["card_id"], reanchor=True, **payload)
+        else:
+            card = self._record_card({"kind": "plugin", "card_id": _card_id("plugin"), **payload}, reanchor=True)
+        self._pause_after_batch = True
+        action_label = "更新安装" if installed_version else "安装"
+        message = f"已在对话最底部与输入框上方显示「{action_label}」按钮，等待用户点击确认。"
+        if selftest_warning:
+            message += f" 注意：{selftest_warning}"
+        receipt = {
+            "ok": True,
+            "project_id": project_id,
+            "card_id": card["card_id"] if card else "",
+            "installed": False,
+            "awaiting_user_click": True,
+            "installed_version": installed_version,
+            "trial_loaded": trial_loaded,
+            "selftest_status": selftest_status,
+            "selftest_warning": selftest_warning,
+            "message": message,
+        }
+        self._finish_call(call_id, name, args, receipt)
+
     def record_project_result(self, card_id: str, *, installed_version: str = "") -> None:
         """界面完成安装或结束试用后更新卡片，不暴露安装工具。"""
         card = self.cards.get(card_id)
@@ -2323,6 +2539,9 @@ class ChatController:
         if installed_version:
             state["installed_version"] = installed_version
             state["installed_digest"] = (card.get("project") or {}).get("digest")
+            state["install_requested"] = False
+            state["install_dismissed"] = False
+            state["dismissed_digest"] = ""
         self._update_card(card_id, **state)
 
     def _maybe_plugin_card(self, name: str, args: Mapping[str, Any], result: Mapping[str, Any]) -> None:
@@ -2956,6 +3175,19 @@ class ChatController:
         session_id = self.session_id
         task_id = str(self.task.id) if self.task is not None else session_id
         snapshot_args = dict(args or {})
+        options = {}
+        if name == "measure" and hasattr(self.runtime, "prepare_measurement"):
+            try:
+                captured = self.runtime.prepare_measurement(session_id, snapshot_args)
+                if captured is None:
+                    return False
+                options["measurement_snapshot"] = captured
+            except Rejected as exc:
+                self._process_tool_result(call_id, name, args, exc.receipt())
+                return True
+            except Exception:
+                self._process_tool_result(call_id, name, args, failure("input_unavailable", executed=False))
+                return True
 
         def _job(token: Any, progress: Any) -> Dict[str, Any]:
             try:
@@ -2965,7 +3197,7 @@ class ChatController:
             previous = getattr(self.runtime, "_suppress_tool_record", False)
             self.runtime._suppress_tool_record = True
             try:
-                outcome = self.runtime.execute_tool(name, snapshot_args, session_id=session_id)
+                outcome = self.runtime.execute_tool(name, snapshot_args, session_id=session_id, **options)
             except Rejected as exc:
                 outcome = exc.receipt()
             except Exception as exc:  # noqa: BLE001

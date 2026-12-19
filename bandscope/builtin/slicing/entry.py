@@ -472,14 +472,81 @@ class SlicingPlugin(BandScopePlugin):
                     page = runtime.workspace.get_page(str(source_page_id))
                 return runtime.create_axis_slice((2, 1, 0), source_page=page)
 
-            def _generate_path(**_kwargs):
-                return runtime.generate_path_slice()
+            def _slice_axis(**kwargs):
+                axis_name = str(kwargs.get("axis") or "XY").strip().upper()
+                axis_map = {"XY": 2, "XZ": 1, "YZ": 0}
+                if axis_name not in axis_map:
+                    return {"ok": False, "code": "invalid_params", "message": "axis 必须是 XY、XZ 或 YZ。"}
+                page = None
+                source_page_id = kwargs.get("source_page_id")
+                if source_page_id and runtime.workspace is not None:
+                    page = runtime.workspace.get_page(str(source_page_id))
+                receipts = runtime.create_axis_slice((axis_map[axis_name],), source_page=page)
+                first = receipts[0] if isinstance(receipts, (list, tuple)) and receipts else receipts
+                if first is None:
+                    return {"ok": False, "code": "action_failed", "message": "无法生成单轴切片。"}
+                out = first.to_dict() if hasattr(first, "to_dict") else {"ok": bool(getattr(first, "ok", False)), "page_id": getattr(first, "page_id", None)}
+                out["axis"] = axis_name
+                return out
+
+            def _generate_path(**kwargs):
+                page = None
+                source_page_id = kwargs.get("source_page_id")
+                if source_page_id and runtime.workspace is not None:
+                    page = runtime.workspace.get_page(str(source_page_id))
+                nodes = kwargs.get("nodes")
+                receipt = runtime.generate_path_slice(
+                    source_page=page,
+                    nodes=nodes,
+                    thickness=kwargs.get("thickness", 0.0),
+                    show_guides=kwargs.get("show_guides", True),
+                    show_labels=kwargs.get("show_labels", True),
+                    title=kwargs.get("title"),
+                )
+                if receipt is None:
+                    return {"ok": False, "code": "invalid_params", "message": "无法生成路径切片，请核对来源 XY 页与节点坐标。"}
+                out = receipt.to_dict() if hasattr(receipt, "to_dict") else {"ok": bool(getattr(receipt, "ok", False)), "page_id": getattr(receipt, "page_id", None)}
+                resolved_source = page if page is not None else runtime.active_page()
+                if out.get("ok") and out.get("page_id") and runtime.workspace is not None:
+                    created_page = runtime.workspace.get_page(str(out["page_id"]))
+                    params = dict(getattr(created_page, "provenance", {}).get("params") or {}) if created_page is not None else {}
+                    raw_nodes = params.get("path_nodes") or params.get("nodes") or []
+                    endpoints = [
+                        {"x": float(n["x"]), "y": float(n["y"]), "label": str(n.get("label") or "")}
+                        for n in raw_nodes
+                        if isinstance(n, dict) and "x" in n and "y" in n
+                    ]
+                    if not endpoints and isinstance(nodes, list):
+                        for idx, n in enumerate(nodes, 1):
+                            if isinstance(n, dict) and "x" in n and "y" in n:
+                                endpoints.append({"x": float(n["x"]), "y": float(n["y"]), "label": str(n.get("label") or f"P{idx}")})
+                            elif isinstance(n, (list, tuple)) and len(n) >= 2:
+                                endpoints.append({"x": float(n[0]), "y": float(n[1]), "label": f"P{idx}"})
+                    direction = None
+                    if len(endpoints) >= 2:
+                        dx = endpoints[-1]["x"] - endpoints[0]["x"]
+                        dy = endpoints[-1]["y"] - endpoints[0]["y"]
+                        import math
+                        length = math.hypot(dx, dy)
+                        direction = {
+                            "dx": dx, "dy": dy, "length": length,
+                            "unit_vector": [dx / length, dy / length] if length > 0 else [0.0, 0.0],
+                            "angle_deg": math.degrees(math.atan2(dy, dx)),
+                        }
+                    out.update({
+                        "source_page_id": str(getattr(resolved_source, "page_id", "") or source_page_id or ""),
+                        "endpoints": endpoints,
+                        "direction": direction,
+                        "result_axes": ["k_path", "E"],
+                    })
+                return out
 
             def _toggle_path(**_kwargs):
                 return runtime.toggle_path_tool()
 
             for command_id, title, handler in (
                 (COMMAND_SLICE_THREE, "生成 XY/XZ/YZ 三向切片", _slice_three),
+                ("builtin.slicing:create_axis_slice", "生成单轴切片", _slice_axis),
                 (COMMAND_GENERATE_PATH, "由折线选点生成路径切片", _generate_path),
                 (COMMAND_TOGGLE_PATH, "开启/退出折线路径选点", _toggle_path),
             ):
@@ -509,13 +576,57 @@ class SlicingPlugin(BandScopePlugin):
                 examples=("为当前三维页生成三向切片",),
             ),
             AgentToolContribution(
-                tool_id="builtin.slicing:generate_path_slice",
-                title="由折线选点生成路径切片",
-                description_plain="使用当前二维页面上的折线路径草稿生成路径切片结果页。",
-                command_id=COMMAND_GENERATE_PATH,
-                parameters_schema={"type": "object", "properties": {}, "required": []},
+                tool_id="builtin.slicing:create_axis_slice",
+                title="生成单轴切片",
+                description_plain="按三维来源页生成指定方向（XY、XZ 或 YZ）的单个轴积分切片页。",
+                command_id="builtin.slicing:create_axis_slice",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "axis": {"type": "string", "enum": ["XY", "XZ", "YZ"], "description": "切片方向：XY/XZ/YZ"},
+                        "source_page_id": {"type": "string", "description": "三维来源页 ID（省略时取活动页）"},
+                    },
+                    "required": ["axis"],
+                    "additionalProperties": False,
+                },
                 op_class=AuthorizationClass.PROJECT_EDIT,
-                examples=("把当前折线路径生成切片页",),
+                examples=("为当前三维页生成 XY 切片",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.slicing:generate_path_slice",
+                title="由物理坐标或草稿生成 E–k 路径切片",
+                description_plain="传入两个及以上物理坐标 nodes（或使用当前 XY 二维页草稿）直接生成 E–k 路径切片页，并返回源页、端点、方向与结果轴。",
+                command_id=COMMAND_GENERATE_PATH,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "source_page_id": {"type": "string", "description": "XY 二维来源页 ID（省略时取活动页）"},
+                        "nodes": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 64,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "label": {"type": "string"},
+                                },
+                                "required": ["x", "y"],
+                                "additionalProperties": False,
+                            },
+                            "description": "物理坐标节点列表 [{x, y, label?}, ...]，空白草稿也可直接生成。",
+                        },
+                        "thickness": {"type": "number", "minimum": 0, "description": "积分厚度（物理单位，默认 0）"},
+                        "show_guides": {"type": "boolean"},
+                        "show_labels": {"type": "boolean"},
+                        "title": {"type": "string"},
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.PROJECT_EDIT,
+                examples=("在 XY 切片上按两个物理坐标生成 E–k 路径切片",),
             ),
             AgentToolContribution(
                 tool_id="builtin.slicing:toggle_path_selection",

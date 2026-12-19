@@ -72,6 +72,7 @@ from bandscope.builtin.crop_selection.model import (
     capture_geometry,
     default_box_selection,
     default_crop_selection,
+    selection_for,
 )
 
 _LOGGER = logging.getLogger("bandscope.crop_selection")
@@ -157,7 +158,15 @@ class CropSelectionManager:
         self._remembered_views: Dict[str, _RememberedViewTool] = {}
         self._gestures: Dict[str, _Gesture] = {}
         self._buttons: Dict[str, List[Any]] = {}
+        self._draft_selections = None
         self._disposed = False
+
+    def _draft_store(self):
+        if self._draft_selections is None:
+            from bandscope.core.page_selections import PageSelections
+
+            self._draft_selections = PageSelections()
+        return self._draft_selections
 
     # ------------------------------------------------------------------ 控制器
     def _ensure_controllers(self) -> None:
@@ -1812,8 +1821,28 @@ class CropSelectionManager:
                 pass
         return bool(removed)
 
+    def _apply_explicit_crop_bounds(self, view_id: Optional[str], bounds: Any, full_axes: Any = None) -> Optional[Dict[str, Any]]:
+        vid = str(view_id or self.active_view_id() or "")
+        page = self._page_for_view(vid) if vid else None
+        if not vid or page is None:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标视图或页面。"}
+        context = self._capture_context_for_page(vid, page)
+        full = selection_for(context, e_flip=bool((context or {}).get("e_flip")))
+        try:
+            box = self._positioned_box(full, bounds, full_axes=full_axes)
+        except (ValueError, OverflowError) as exc:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc) or "裁剪边界无效。"}
+        self._ensure_controllers()
+        self._crop_controller.set_page_id(getattr(page, "page_id", None))
+        self._crop_controller.set_selection(box)
+        return None
+
     def command_apply_crop(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = kwargs.get("view_id")
+        if "bounds" in kwargs and kwargs["bounds"] is not None:
+            err = self._apply_explicit_crop_bounds(view_id, kwargs["bounds"], kwargs.get("full_axes"))
+            if err is not None:
+                return err
         result = self.execute_crop(
             str(view_id) if view_id else None,
             "erase" if bool(kwargs.get("erase")) else "crop",
@@ -1823,6 +1852,10 @@ class CropSelectionManager:
 
     def command_apply_erase(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = kwargs.get("view_id")
+        if "bounds" in kwargs and kwargs["bounds"] is not None:
+            err = self._apply_explicit_crop_bounds(view_id, kwargs["bounds"], kwargs.get("full_axes"))
+            if err is not None:
+                return err
         result = self.execute_crop(
             str(view_id) if view_id else None, "erase", source="command"
         )
@@ -1831,16 +1864,19 @@ class CropSelectionManager:
     def command_list_selections(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
         page = self._page_for_view(view_id) if view_id else None
-        page_id = str(getattr(page, "page_id", "") or "")
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
         entries: List[Dict[str, Any]] = []
         active_id = None
+        creation_revision = 0
         if self._controllers_ready and page_id:
             page_selections = self._selection_controller.page_selections
             active_id = page_selections.active_id(page_id)
+            creation_revision = int(page_selections.creation_revision(page_id))
             for entry in page_selections.entries_for_page(page_id):
                 entries.append(
                     {
                         "selection_id": entry.selection_id,
+                        "instance_uid": int(getattr(entry, "instance_uid", 0) or 0),
                         "name": entry.name,
                         "label": entry.label,
                         "selection": entry.selection.to_dict()
@@ -1853,6 +1889,7 @@ class CropSelectionManager:
             "view_id": view_id or None,
             "page_id": page_id or None,
             "active_id": active_id,
+            "creation_revision": creation_revision,
             "entries": entries,
         }
 
@@ -1971,6 +2008,79 @@ class CropSelectionManager:
     def command_restore_selections(self, **kwargs: Any) -> Dict[str, Any]:
         return self.restore_page_geometry(kwargs.get("snapshot"))
 
+    @staticmethod
+    def _positioned_box(full, bounds, *, full_axes=None):
+        if full is None or len(getattr(full, "axes", ()) or ()) not in (2, 3):
+            raise ValueError("当前页面不支持框选。")
+        if not isinstance(bounds, (tuple, list)) or any(
+            isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(float(v))
+            for v in bounds
+        ):
+            raise ValueError("坐标必须是有限数值。")
+        numeric = tuple(float(v) for v in bounds)
+        expected_len = len(full.bounds)
+        full_axis_set = {str(axis).strip().upper() for axis in (full_axes or ()) if str(axis).strip()}
+        if len(full.axes) == 3:
+            if len(numeric) == 6:
+                resolved = numeric
+            elif len(numeric) == 4 and "E" in full_axis_set and full.axes == ("X", "Y", "E"):
+                resolved = numeric + tuple(float(v) for v in full.bounds[4:6])
+            else:
+                raise ValueError("三维选区须提供 6 个轴边界 [x0,x1,y0,y1,e0,e1]，或显式传 full_axes=['E'] 表示全 E 轴。")
+        else:
+            if len(numeric) != expected_len:
+                raise ValueError(f"二维选区须提供 {expected_len} 个边界值。")
+            resolved = numeric
+        if full_axis_set:
+            mutable = list(resolved)
+            for idx, axis in enumerate(full.axes):
+                if axis in full_axis_set:
+                    mutable[idx * 2] = float(full.bounds[idx * 2])
+                    mutable[idx * 2 + 1] = float(full.bounds[idx * 2 + 1])
+            resolved = tuple(mutable)
+        box = replace(full, bounds=resolved)
+        for i in range(0, len(box.bounds), 2):
+            low, high = box.bounds[i:i + 2]
+            if low > high:
+                raise ValueError("边界下限不能大于上限。")
+            if low < full.bounds[i] or high > full.bounds[i + 1] or (i < 4 and low == high):
+                raise ValueError("边界超出页面范围或空间宽度为零。")
+        return box
+
+    def _commit_boxes(self, view_id, page_id, boxes, *, names=None):
+        controller = self.selection_controller
+        for entry in controller.page_selections.entries_for_page(page_id):
+            if entry.selection is None or (entry.selection.view, entry.selection.axes) != (boxes[0].view, boxes[0].axes):
+                return {"ok": False, "code": "stale_target", "message": "已有选区与目标轴不一致。"}
+        try:
+            # Publish before activation so the tool never creates a default box.
+            with controller.page_selections.add_batch(page_id, boxes, names=names) as ids:
+                state = self._views.get(view_id)
+                if state is None or state.tool_id != SELECTION_TOOL_ID:
+                    if not self._service(CORE_CANVAS).activate_tool(view_id, SELECTION_TOOL_ID):
+                        raise RuntimeError("框选工具未激活")
+                state = self._views.get(view_id)
+                if state is None or state.page_id != page_id:
+                    raise RuntimeError("目标页面已切换")
+                self._sync_controller_for_view(state)
+                controller._refresh_after_geometry_change([page_id])
+                self.refresh_overlay(view_id)
+                if getattr(self._page_for_view(view_id), "page_id", None) != page_id:
+                    raise RuntimeError("目标页面已切换")
+        except Exception:
+            self.logger.warning("批量框选失败", exc_info=True)
+            controller._refresh_after_geometry_change([page_id])
+            self._refresh_overlays_for_page_ids([page_id])
+            return {"ok": False, "code": "action_failed", "message": "批量框选失败，请核对当前页面和选区。"}
+        return {
+            "ok": True,
+            "page_id": page_id,
+            "view_id": view_id,
+            "selection_id": ids[-1] if ids else None,
+            "selection_ids": ids,
+            "bounds": [list(box.bounds) for box in boxes],
+        }
+
     def command_add_selection(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
         if not view_id:
@@ -1982,6 +2092,41 @@ class CropSelectionManager:
                 workspace.activate_view(view_id)
             except Exception:
                 pass
+        if self.active_view_id() != view_id:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "目标视图未激活。"}
+        page = self._page_for_view(view_id)
+        if "page_id" in kwargs and kwargs["page_id"] != getattr(page, "page_id", None):
+            return {"ok": False, "code": "stale_target", "message": "视图页面已变化。"}
+        full_axes = kwargs.get("full_axes")
+        if "bounds" in kwargs or "batch_bounds" in kwargs:
+            context = self._capture_context_for_page(view_id, page)
+            full = selection_for(context, e_flip=bool((context or {}).get("e_flip")))
+            try:
+                if "batch_bounds" in kwargs:
+                    batch = kwargs["batch_bounds"]
+                    if ("bounds" in kwargs or not isinstance(batch, (tuple, list))
+                            or not 1 <= len(batch) <= 16
+                            or not all(kwargs.get(k) for k in ("view_id", "page_id", "revision"))):
+                        raise ValueError("批量框选需要 view_id、page_id、revision 及 1–16 组边界。")
+                    names = kwargs.get("names")
+                    if names is not None:
+                        if not isinstance(names, (tuple, list)) or len(names) != len(batch):
+                            raise ValueError("names 长度须与 batch_bounds 一致。")
+                        names = [str(n or "").strip() for n in names]
+                    boxes = [self._positioned_box(full, item, full_axes=full_axes) for item in batch]
+                    return self._commit_boxes(view_id, page.page_id, boxes, names=names)
+                box = self._positioned_box(full, kwargs["bounds"], full_axes=full_axes)
+                single_name = kwargs.get("name")
+                names = [str(single_name or "").strip()] if single_name is not None else None
+                return self._commit_boxes(view_id, page.page_id, [box], names=names)
+            except (ValueError, OverflowError) as exc:
+                return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value,
+                        "message": str(exc) or "请核对目标和坐标。三维选区须提供完整 6 边界或显式 full_axes=['E']。"}
+
+        if kwargs.get("allow_default") is False:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value,
+                    "message": "请显式提供 bounds 或 batch_bounds，禁止空参数创建默认框。"}
+
         selection_id = self.menu_add_selection()
         state = self._views.get(view_id)
         return {
@@ -1992,6 +2137,240 @@ class CropSelectionManager:
             "page_id": getattr(state, "page_id", None),
             "selection_id": selection_id,
         }
+
+    def command_draft_selections(self, **kwargs: Any) -> Dict[str, Any]:
+        """临时选区草稿增删改查/命名/激活（不改动正式 PageSelections 与画布焦点）。"""
+        op = str(kwargs.get("op") or "list").strip().lower()
+        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
+        page = self._page_for_view(view_id) if view_id else None
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+        if not page_id:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标页面。"}
+        store = self._draft_store()
+
+        def _serialize() -> List[Dict[str, Any]]:
+            return [
+                {
+                    "selection_id": entry.selection_id,
+                    "instance_uid": int(getattr(entry, "instance_uid", 0) or 0),
+                    "name": entry.name,
+                    "label": entry.label,
+                    "draft": True,
+                    "selection": entry.selection.to_dict() if entry.selection is not None else None,
+                }
+                for entry in store.entries_for_page(page_id)
+            ]
+
+        if op == "list":
+            return {
+                "ok": True,
+                "page_id": page_id,
+                "view_id": view_id or None,
+                "active_id": store.active_id(page_id),
+                "entries": _serialize(),
+            }
+        if op == "clear":
+            store.clear_page(page_id)
+            return {"ok": True, "page_id": page_id, "active_id": None, "entries": []}
+        if op == "activate":
+            sid = kwargs.get("selection_id")
+            if type(sid) is not int or not store.set_active(page_id, sid):
+                return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "临时选区编号不存在。"}
+            return {"ok": True, "page_id": page_id, "active_id": store.active_id(page_id), "entries": _serialize()}
+        if op == "remove":
+            sid = kwargs.get("selection_id")
+            if type(sid) is not int or not store.remove(page_id, sid):
+                return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "临时选区编号不存在。"}
+            return {"ok": True, "page_id": page_id, "active_id": store.active_id(page_id), "entries": _serialize()}
+        if op == "rename":
+            sid = kwargs.get("selection_id")
+            name = kwargs.get("name")
+            if type(sid) is not int or not isinstance(name, str) or store.entry(page_id, sid) is None:
+                return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "临时选区编号或名称无效。"}
+            store.rename(page_id, sid, name)
+            return {"ok": True, "page_id": page_id, "active_id": store.active_id(page_id), "entries": _serialize()}
+        if op in ("add", "batch_add", "update"):
+            if page is None:
+                workspace = self._service(CORE_WORKSPACE)
+                page = _service_call(workspace, "get_page", page_id)
+            context = self._capture_context_for_page(view_id, page) if page is not None else None
+            full = selection_for(context, e_flip=bool((context or {}).get("e_flip")))
+            full_axes = kwargs.get("full_axes")
+            try:
+                if op == "batch_add":
+                    batch = kwargs.get("batch_bounds")
+                    if not isinstance(batch, (tuple, list)) or not 1 <= len(batch) <= 16:
+                        raise ValueError("batch_bounds 须提供 1–16 组边界。")
+                    names = kwargs.get("names")
+                    if names is not None and (not isinstance(names, (tuple, list)) or len(names) != len(batch)):
+                        raise ValueError("names 长度须与 batch_bounds 一致。")
+                    boxes = [self._positioned_box(full, item, full_axes=full_axes) for item in batch]
+                    with store.add_batch(page_id, boxes, names=names) as ids:
+                        pass
+                    return {
+                        "ok": True,
+                        "page_id": page_id,
+                        "selection_ids": ids,
+                        "active_id": store.active_id(page_id),
+                        "entries": _serialize(),
+                    }
+                if op == "add":
+                    box = self._positioned_box(full, kwargs.get("bounds"), full_axes=full_axes)
+                    sid = store.add(page_id, box, name=str(kwargs.get("name") or ""))
+                    return {
+                        "ok": sid is not None,
+                        "page_id": page_id,
+                        "selection_id": sid,
+                        "active_id": store.active_id(page_id),
+                        "entries": _serialize(),
+                    }
+                # op == "update"
+                sid = kwargs.get("selection_id")
+                if type(sid) is not int or store.entry(page_id, sid) is None:
+                    raise ValueError("临时选区编号不存在。")
+                if "bounds" in kwargs and kwargs["bounds"] is not None:
+                    box = self._positioned_box(full, kwargs["bounds"], full_axes=full_axes)
+                    store.replace_selection(page_id, sid, box)
+                if "name" in kwargs and isinstance(kwargs["name"], str):
+                    store.rename(page_id, sid, kwargs["name"])
+                return {
+                    "ok": True,
+                    "page_id": page_id,
+                    "selection_id": sid,
+                    "active_id": store.active_id(page_id),
+                    "entries": _serialize(),
+                }
+            except (ValueError, OverflowError) as exc:
+                return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc) or "临时选区边界无效。"}
+        return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": f"不支持的临时选区操作：{op}"}
+
+    def command_commit_draft_selections(self, **kwargs: Any) -> Dict[str, Any]:
+        """将当前页面的全部临时选区草稿原子提交为正式选区并清空草稿。"""
+        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
+        if not view_id:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "当前没有活动视图。"}
+        workspace = self._service(CORE_WORKSPACE)
+        if kwargs.get("view_id") and workspace is not None:
+            try:
+                workspace.activate_view(view_id)
+            except Exception:
+                pass
+        if self.active_view_id() != view_id:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "目标视图未激活。"}
+        page = self._page_for_view(view_id)
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+        if not page_id or page_id != getattr(page, "page_id", None):
+            return {"ok": False, "code": "stale_target", "message": "视图页面已变化。"}
+        store = self._draft_store()
+        entries = list(store.entries_for_page(page_id))
+        if not entries:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "当前页面没有待提交的临时选区草稿。"}
+        boxes = [entry.selection for entry in entries]
+        names = [entry.name for entry in entries]
+        result = self._commit_boxes(view_id, page_id, boxes, names=names)
+        if result.get("ok"):
+            store.clear_page(page_id)
+            result["committed_from_draft"] = True
+        return result
+
+    def command_update_selection(self, **kwargs: Any) -> Dict[str, Any]:
+        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
+        page = self._page_for_view(view_id) if view_id else None
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+        if not page_id:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标页面。"}
+        if page is None:
+            workspace = self._service(CORE_WORKSPACE)
+            page = _service_call(workspace, "get_page", page_id)
+        sid = kwargs.get("selection_id")
+        self._ensure_controllers()
+        store = self._selection_controller.page_selections
+        if type(sid) is not int or store.entry(page_id, sid) is None:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "选区编号不存在。"}
+        updated_bounds = None
+        if "bounds" in kwargs and kwargs["bounds"] is not None:
+            context = self._capture_context_for_page(view_id, page) if page is not None else None
+            full = selection_for(context, e_flip=bool((context or {}).get("e_flip")))
+            try:
+                box = self._positioned_box(full, kwargs["bounds"], full_axes=kwargs.get("full_axes"))
+            except (ValueError, OverflowError) as exc:
+                return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc) or "选区边界无效。"}
+            store.replace_selection(page_id, sid, box)
+            updated_bounds = list(box.bounds)
+        if "name" in kwargs and isinstance(kwargs["name"], str):
+            store.rename(page_id, sid, kwargs["name"])
+        self._selection_controller._refresh_after_geometry_change([page_id])
+        self._refresh_overlays_for_page_ids([page_id])
+        entry = store.entry(page_id, sid)
+        return {
+            "ok": True,
+            "page_id": page_id,
+            "view_id": view_id or None,
+            "selection_id": sid,
+            "name": entry.name if entry is not None else "",
+            "label": entry.label if entry is not None else f"Z{sid}",
+            "bounds": updated_bounds or (list(entry.selection.bounds) if entry and entry.selection else None),
+        }
+
+    def command_rename_selection(self, **kwargs: Any) -> Dict[str, Any]:
+        if "name" not in kwargs or not isinstance(kwargs.get("name"), str):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供有效的选区名称。"}
+        return self.command_update_selection(
+            view_id=kwargs.get("view_id"),
+            page_id=kwargs.get("page_id"),
+            selection_id=kwargs.get("selection_id"),
+            name=kwargs.get("name"),
+        )
+
+    def command_remove_selection(self, **kwargs: Any) -> Dict[str, Any]:
+        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
+        page = self._page_for_view(view_id) if view_id else None
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+        sid = kwargs.get("selection_id")
+        if not page_id or type(sid) is not int:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供有效的页面与选区编号。"}
+        self._ensure_controllers()
+        store = self._selection_controller.page_selections
+        if not store.remove(page_id, sid):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": f"选区 Z{sid} 不存在。"}
+        self._selection_controller._refresh_after_geometry_change([page_id])
+        self._refresh_overlays_for_page_ids([page_id])
+        return {
+            "ok": True,
+            "page_id": page_id,
+            "removed_id": sid,
+            "active_id": store.active_id(page_id),
+            "remaining_ids": [e.selection_id for e in store.entries_for_page(page_id)],
+        }
+
+    def command_clear_selections(self, **kwargs: Any) -> Dict[str, Any]:
+        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
+        page = self._page_for_view(view_id) if view_id else None
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+        if not page_id:
+            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标页面。"}
+        self._ensure_controllers()
+        store = self._selection_controller.page_selections
+        removed = len(store.entries_for_page(page_id))
+        store.clear_page(page_id)
+        self._selection_controller._refresh_after_geometry_change([page_id])
+        self._refresh_overlays_for_page_ids([page_id])
+        return {"ok": True, "page_id": page_id, "removed_count": removed}
+
+    def command_activate_selection(self, **kwargs: Any) -> Dict[str, Any]:
+        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
+        page = self._page_for_view(view_id) if view_id else None
+        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+        sid = kwargs.get("selection_id")
+        if not page_id or (sid is not None and type(sid) is not int):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供有效的页面与选区编号。"}
+        self._ensure_controllers()
+        store = self._selection_controller.page_selections
+        if not store.set_active(page_id, sid):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "选区编号不存在。"}
+        self._selection_controller._refresh_after_geometry_change([page_id])
+        self._refresh_overlays_for_page_ids([page_id])
+        return {"ok": True, "page_id": page_id, "active_id": store.active_id(page_id)}
 
     # ------------------------------------------------------------------ 停用
     def dispose(self) -> None:

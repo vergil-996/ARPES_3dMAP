@@ -40,6 +40,13 @@ COMMAND_APPLY_CROP = "builtin.crop_selection:apply_crop"
 COMMAND_APPLY_ERASE = "builtin.crop_selection:apply_erase"
 COMMAND_LIST_SELECTIONS = "builtin.crop_selection:list_selections"
 COMMAND_ADD_SELECTION = "builtin.crop_selection:add_selection"
+COMMAND_UPDATE_SELECTION = "builtin.crop_selection:update_selection"
+COMMAND_RENAME_SELECTION = "builtin.crop_selection:rename_selection"
+COMMAND_REMOVE_SELECTION = "builtin.crop_selection:remove_selection"
+COMMAND_CLEAR_SELECTIONS = "builtin.crop_selection:clear_selections"
+COMMAND_ACTIVATE_SELECTION = "builtin.crop_selection:activate_selection"
+COMMAND_DRAFT_SELECTIONS = "builtin.crop_selection:draft_selections"
+COMMAND_COMMIT_DRAFT_SELECTIONS = "builtin.crop_selection:commit_draft_selections"
 COMMAND_REMAP_SELECTIONS = "builtin.crop_selection:remap_selections"
 COMMAND_RESTORE_SELECTIONS = "builtin.crop_selection:restore_selections"
 
@@ -289,6 +296,13 @@ class CropSelectionPlugin(BandScopePlugin):
                 (COMMAND_APPLY_ERASE, "置空当前页", manager.command_apply_erase),
                 (COMMAND_LIST_SELECTIONS, "列出当前页框选", manager.command_list_selections),
                 (COMMAND_ADD_SELECTION, "新建框选", manager.command_add_selection),
+                (COMMAND_UPDATE_SELECTION, "修改框选", manager.command_update_selection),
+                (COMMAND_RENAME_SELECTION, "重命名框选", manager.command_rename_selection),
+                (COMMAND_REMOVE_SELECTION, "删除框选", manager.command_remove_selection),
+                (COMMAND_CLEAR_SELECTIONS, "清空页面框选", manager.command_clear_selections),
+                (COMMAND_ACTIVATE_SELECTION, "激活框选", manager.command_activate_selection),
+                (COMMAND_DRAFT_SELECTIONS, "临时框选草稿", manager.command_draft_selections),
+                (COMMAND_COMMIT_DRAFT_SELECTIONS, "提交临时框选草稿", manager.command_commit_draft_selections),
                 (COMMAND_REMAP_SELECTIONS, "换算页面框选几何", manager.command_remap_selections),
                 (COMMAND_RESTORE_SELECTIONS, "恢复页面框选几何", manager.command_restore_selections),
             ):
@@ -305,22 +319,32 @@ class CropSelectionPlugin(BandScopePlugin):
             "properties": {"view_id": {"type": "string", "description": "目标视图 ID（省略时取活动视图）"}},
             "additionalProperties": False,
         }
+        crop_bounds_schema = {
+            "type": "object",
+            "properties": {
+                "view_id": {"type": "string", "description": "目标视图 ID（省略时取活动视图）"},
+                "bounds": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 6,
+                           "description": "可选显式裁剪/置空边界（2D 为 4 值，3D 为 6 值或搭配 full_axes）"},
+                "full_axes": {"type": "array", "items": {"type": "string", "enum": ["X", "Y", "E"]}},
+            },
+            "additionalProperties": False,
+        }
         for contribution in (
             AgentToolContribution(
                 tool_id="builtin.crop_selection:apply_crop",
                 title="裁剪当前页",
-                description_plain="按裁剪工具当前的单盒范围裁剪活动页面，并打开、聚焦新的结果页。",
+                description_plain="按裁剪工具当前的单盒范围（或显式 bounds）裁剪活动页面，并打开、聚焦新的结果页。",
                 command_id=COMMAND_APPLY_CROP,
-                parameters_schema=view_id_schema,
+                parameters_schema=crop_bounds_schema,
                 op_class=AuthorizationClass.SENSITIVE,
                 examples=("裁剪当前三维页",),
             ),
             AgentToolContribution(
                 tool_id="builtin.crop_selection:apply_erase",
                 title="置空当前页",
-                description_plain="按裁剪工具当前的单盒范围把活动页面内该区域的数据置空，并打开、聚焦新的结果页。",
+                description_plain="按裁剪工具当前的单盒范围（或显式 bounds）把活动页面内该区域的数据置空，并打开、聚焦新的结果页。",
                 command_id=COMMAND_APPLY_ERASE,
-                parameters_schema=view_id_schema,
+                parameters_schema=crop_bounds_schema,
                 op_class=AuthorizationClass.SENSITIVE,
                 examples=("置空当前页中的噪声区域",),
             ),
@@ -336,11 +360,174 @@ class CropSelectionPlugin(BandScopePlugin):
             AgentToolContribution(
                 tool_id="builtin.crop_selection:add_selection",
                 title="新建框选",
-                description_plain="打开框选工具并在活动页面上新建一个按页编号的选区盒框。",
+                description_plain="新建一个或多个可编辑框选。须显式提供 bounds 或 batch_bounds；三维页须传完整 6 边界或显式 full_axes=['E']。不会裁剪数据。",
                 command_id=COMMAND_ADD_SELECTION,
-                parameters_schema=view_id_schema,
+                parameters_schema={
+                    **view_id_schema,
+                    "properties": {
+                        **view_id_schema["properties"],
+                        "page_id": {"type": "string", "description": "批量时必填，须与视图一致"},
+                        "revision": {"type": "string", "description": "批量时必填，取自 describe_page"},
+                        "name": {"type": "string", "description": "单个框选的可选名称"},
+                        "names": {
+                            "type": "array", "items": {"type": "string"},
+                            "description": "批量框选时与 batch_bounds 等长的可选名称列表",
+                        },
+                        "full_axes": {
+                            "type": "array", "items": {"type": "string", "enum": ["X", "Y", "E"]},
+                            "description": "显式声明取全范围的轴（例如三维页传 4 值 XY 边界时须显式传 ['E']）。",
+                        },
+                        "batch_bounds": {
+                            "type": "array", "minItems": 1, "maxItems": 16,
+                            "items": {"type": "array", "items": {"type": "number"},
+                                      "minItems": 4, "maxItems": 6},
+                            "description": "一次提交多个 bounds，须提供 view_id、page_id、revision，不与 bounds 混用。",
+                        },
+                        "bounds": {
+                            "type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 6,
+                            "description": "页面轴物理坐标：2D 为 4 值，3D 为 6 值 [X0,X1,Y0,Y1,E0,E1]（仅当 full_axes 含 'E' 时允许 4 值）。",
+                        },
+                    },
+                },
                 op_class=AuthorizationClass.SENSITIVE,
-                examples=("在当前页新建一个框选",),
+                examples=("在当前页新建一个显式三维框选",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:draft_selections",
+                title="临时框选预览草稿",
+                description_plain="在临时草稿中增删改查、命名或激活选区（不修改正式页面选区与焦点），供叠图核对后再提交。",
+                command_id=COMMAND_DRAFT_SELECTIONS,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": ["list", "add", "batch_add", "update", "rename", "remove", "activate", "clear"],
+                            "description": "草稿操作类型，默认 list",
+                        },
+                        "view_id": {"type": "string", "description": "目标视图 ID"},
+                        "page_id": {"type": "string", "description": "目标页面 ID"},
+                        "selection_id": {"type": "integer", "minimum": 1, "description": "草稿选区编号"},
+                        "name": {"type": "string", "description": "草稿选区名称"},
+                        "names": {"type": "array", "items": {"type": "string"}},
+                        "full_axes": {"type": "array", "items": {"type": "string", "enum": ["X", "Y", "E"]}},
+                        "bounds": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 6},
+                        "batch_bounds": {
+                            "type": "array", "minItems": 1, "maxItems": 16,
+                            "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 6},
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.READ,
+                examples=("在临时草稿中试放三维选区并核对",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:commit_draft_selections",
+                title="提交临时框选草稿",
+                description_plain="核对版本后将当前页全部临时选区草稿原子提交为正式选区（失败整批回滚）。",
+                command_id=COMMAND_COMMIT_DRAFT_SELECTIONS,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "view_id": {"type": "string", "description": "目标视图 ID"},
+                        "page_id": {"type": "string", "description": "目标页面 ID"},
+                        "revision": {"type": "string", "description": "取自 describe_page 的当前 revision"},
+                    },
+                    "required": ["view_id", "page_id", "revision"],
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.SENSITIVE,
+                examples=("将已核对的临时框选草稿提交到正式页面",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:update_selection",
+                title="按编号修改框选",
+                description_plain="按选区编号修改已有框选的边界与/或名称（支持 2D/3D 与 full_axes）。",
+                command_id=COMMAND_UPDATE_SELECTION,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "view_id": {"type": "string"},
+                        "page_id": {"type": "string"},
+                        "selection_id": {"type": "integer", "minimum": 1},
+                        "bounds": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 6},
+                        "full_axes": {"type": "array", "items": {"type": "string", "enum": ["X", "Y", "E"]}},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["selection_id"],
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.SENSITIVE,
+                examples=("把 Z1 的能量范围调整为 95–120",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:rename_selection",
+                title="重命名框选",
+                description_plain="按选区编号修改已有框选的名称。",
+                command_id=COMMAND_RENAME_SELECTION,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "view_id": {"type": "string"},
+                        "page_id": {"type": "string"},
+                        "selection_id": {"type": "integer", "minimum": 1},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["selection_id", "name"],
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.SENSITIVE,
+                examples=("将 Z1 重命名为 K1",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:remove_selection",
+                title="删除框选",
+                description_plain="按选区编号删除页面上的指定框选。",
+                command_id=COMMAND_REMOVE_SELECTION,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "view_id": {"type": "string"},
+                        "page_id": {"type": "string"},
+                        "selection_id": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["selection_id"],
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.SENSITIVE,
+                examples=("删除多余的 Z7 框选",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:clear_selections",
+                title="清空页面框选",
+                description_plain="清空指定页面的全部正式框选。",
+                command_id=COMMAND_CLEAR_SELECTIONS,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {"view_id": {"type": "string"}, "page_id": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.SENSITIVE,
+                examples=("清空当前页框选",),
+            ),
+            AgentToolContribution(
+                tool_id="builtin.crop_selection:activate_selection",
+                title="激活指定框选",
+                description_plain="将页面上指定编号的框选设为活动框。",
+                command_id=COMMAND_ACTIVATE_SELECTION,
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "view_id": {"type": "string"},
+                        "page_id": {"type": "string"},
+                        "selection_id": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["selection_id"],
+                    "additionalProperties": False,
+                },
+                op_class=AuthorizationClass.SENSITIVE,
+                examples=("激活 Z2 框选",),
             ),
         ):
             ctx.contribute(EXT_AGENT_TOOLS, contribution)

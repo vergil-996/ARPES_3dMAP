@@ -47,7 +47,14 @@
       "builtin.crop_selection:apply_crop",
       "builtin.crop_selection:apply_erase",
       "builtin.crop_selection:list_selections",
-      "builtin.crop_selection:add_selection"
+      "builtin.crop_selection:add_selection",
+      "builtin.crop_selection:draft_selections",
+      "builtin.crop_selection:commit_draft_selections",
+      "builtin.crop_selection:update_selection",
+      "builtin.crop_selection:rename_selection",
+      "builtin.crop_selection:remove_selection",
+      "builtin.crop_selection:clear_selections",
+      "builtin.crop_selection:activate_selection"
     ],
     "settings_pages": []
   },

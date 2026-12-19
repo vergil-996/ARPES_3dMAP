@@ -88,10 +88,73 @@ def make_agent_tools(pipeline: Any) -> Tuple[AgentToolContribution, ...]:
             return {"ok": False, "code": "stale_instance", "message": "去噪管线服务已停用。"}
         try:
             info = dict(pipeline.info())
+            nodes = list(pipeline.current_nodes()) if hasattr(pipeline, "current_nodes") else []
+            methods = list(pipeline.active_methods()) if hasattr(pipeline, "active_methods") else []
         except Exception as exc:
             return {"ok": False, "code": "stale_instance", "message": str(exc)}
-        info.update({"ok": True, "code": "ok"})
+        info.update({"ok": True, "code": "ok", "nodes": nodes, "active_methods": methods})
         return info
+
+    def update_node_handler(payload: Mapping[str, Any]) -> Any:
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "去噪管线服务已停用。"}
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "code": "invalid_params", "message": "工具参数必须是键值映射。"}
+        try:
+            nodes = [dict(n) for n in pipeline.current_nodes()]
+        except Exception as exc:
+            return {"ok": False, "code": "stale_instance", "message": str(exc)}
+        if not nodes:
+            return {"ok": False, "code": "invalid_params", "message": "当前去噪管线没有可修改的节点。"}
+        target_idx = None
+        if "node_id" in payload and payload.get("node_id") is not None:
+            nid = str(payload.get("node_id"))
+            for idx, node in enumerate(nodes):
+                if str(node.get("id") or "") == nid:
+                    target_idx = idx
+                    break
+        elif "index" in payload and isinstance(payload.get("index"), int) and not isinstance(payload.get("index"), bool):
+            idx = int(payload["index"])
+            if 0 <= idx < len(nodes):
+                target_idx = idx
+        if target_idx is None:
+            return {"ok": False, "code": "invalid_params", "message": "找不到指定的去噪节点（请检查 index 或 node_id）。"}
+        updated = dict(nodes[target_idx])
+        merged_params = dict(updated.get("params") or {})
+        patch = payload.get("params")
+        if patch is not None:
+            if not isinstance(patch, Mapping):
+                return {"ok": False, "code": "invalid_params", "message": "params 必须是键值映射。"}
+            merged_params.update(dict(patch))
+        updated["params"] = merged_params
+        if "enabled" in payload and payload.get("enabled") is not None:
+            updated["enabled"] = bool(payload["enabled"])
+        nodes[target_idx] = updated
+        try:
+            pipeline.set_pipeline(nodes)
+        except ValueError as exc:
+            return {"ok": False, "code": "invalid_params", "message": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "code": "stale_instance", "message": str(exc)}
+        if bool(payload.get("apply", True)):
+            try:
+                res = pipeline.apply_async()
+                if isinstance(res, Mapping):
+                    out = dict(res)
+                    out["nodes"] = list(pipeline.current_nodes())
+                    out["updated_index"] = target_idx
+                    return out
+                return res
+            except Exception as exc:
+                return {"ok": False, "code": "stale_instance", "message": str(exc)}
+        return {
+            "ok": True,
+            "code": "ok",
+            "status": pipeline.status(),
+            "signature": pipeline.signature(),
+            "updated_index": target_idx,
+            "nodes": list(pipeline.current_nodes()),
+        }
 
     return (
         AgentToolContribution(
@@ -104,7 +167,11 @@ def make_agent_tools(pipeline: Any) -> Tuple[AgentToolContribution, ...]:
                 "properties": {
                     "nodes": {
                         "type": "array",
-                        "items": {"type": "object"},
+                        "items": {"type": "object", "properties": {
+                            "id": {"type": "string"}, "label": {"type": "string"},
+                            "method": {"type": "string"}, "enabled": {"type": "boolean"},
+                            "params": {"type": "object", "free": True},
+                        }},
                         "description": "去噪节点列表（label/method 与 params，可选 enabled/id）。",
                     },
                     "apply": {
@@ -120,11 +187,30 @@ def make_agent_tools(pipeline: Any) -> Tuple[AgentToolContribution, ...]:
         AgentToolContribution(
             tool_id="builtin.denoise.pipeline_state",
             title="查询去噪流水线状态",
-            description_plain="返回共享源级去噪管线的当前状态、签名、缓存数量与结果形状。",
+            description_plain="返回共享源级去噪管线的当前状态、节点明细（nodes）、激活方法、签名与结果形状。",
             handler=state_handler,
             parameters_schema={"type": "object", "properties": {}, "required": []},
             op_class=AuthorizationClass.READ,
-            examples=("查看去噪是否已应用",),
+            examples=("查看当前去噪节点与参数",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.denoise.update_node",
+            title="局部修改单个去噪节点参数",
+            description_plain="按 index（0 起）或 node_id 仅修改指定去噪节点的部分参数或开关，完整保留其余节点与配置。",
+            handler=update_node_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "minimum": 0, "description": "0 起节点序号"},
+                    "node_id": {"type": "string", "description": "节点 ID"},
+                    "params": {"type": "object", "free": True, "description": "仅需修改的参数键值对"},
+                    "enabled": {"type": "boolean", "description": "可选启用开关"},
+                    "apply": {"type": "boolean", "description": "是否立即提交异步计算，默认 true"},
+                },
+                "required": [],
+            },
+            op_class=AuthorizationClass.PROJECT_EDIT,
+            examples=("只把第 2 个滤波器的窗口长度改为 9 并保留其余配置",),
         ),
     )
 

@@ -51,6 +51,12 @@
     ],
     "page_types": [
       "builtin:home"
+    ],
+    "agent_tools": [
+      "builtin.display_controls:get_view_state",
+      "builtin.display_controls:set_camera_preset",
+      "builtin.display_controls:set_camera_pose",
+      "builtin.display_controls:set_display_style"
     ]
   },
   "permissions": [

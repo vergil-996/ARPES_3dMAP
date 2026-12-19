@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -55,6 +56,172 @@ def run_agent_mcp(target: str) -> int:
     return 2
 
 
+def run_selftest_child(config_path: str) -> int:
+    """``--selftest-child`` 分流：供冻结版与源码版离屏自测子进程复用。"""
+    from bandscope.kernel._selftest_child import main as selftest_child_main
+
+    return int(selftest_child_main([str(config_path or "")]) or 0)
+
+
+_ORIGINAL_EXCEPTHOOK: Optional[Callable[..., Any]] = None
+_INSTALLED_EXCEPTHOOK: Optional[Callable[..., Any]] = None
+_PLUGIN_CRASH_COUNTS: Dict[str, int] = {}
+_AUTO_DISABLE_THRESHOLD = 3
+_IN_EXCEPTHOOK = False
+
+
+def identify_plugin_from_traceback(
+    tb: Any,
+    runtime: Optional[lifecycle_module.KernelRuntime] = None,
+) -> Optional[str]:
+    """根据异常调用栈的 ``_bandscope_pkg_*`` 模块名识别涉事插件 ID。"""
+    if tb is None:
+        return None
+    prefix_to_plugin: Dict[str, str] = {}
+    if runtime is not None:
+        try:
+            for instance in runtime.active_instances():
+                for prefix in getattr(instance, "_module_prefixes", ()):
+                    if prefix:
+                        prefix_to_plugin[str(prefix)] = str(instance.plugin_id)
+        except Exception:  # noqa: BLE001
+            pass
+    matched: Optional[str] = None
+    current = tb
+    while current is not None:
+        frame = getattr(current, "tb_frame", None)
+        module_name = str(frame.f_globals.get("__name__", "") if frame is not None else "")
+        if module_name.startswith("_bandscope_pkg_"):
+            for prefix, pid in prefix_to_plugin.items():
+                if module_name == prefix or module_name.startswith(prefix + "."):
+                    matched = pid
+                    break
+            else:
+                parts = module_name[len("_bandscope_pkg_"):].split(".", 1)[0]
+                if "_" in parts:
+                    candidate = parts.rsplit("_", 1)[0]
+                    if candidate:
+                        matched = candidate
+        current = getattr(current, "tb_next", None)
+    return matched
+
+
+def _notify_runtime_exception(
+    runtime: Optional[lifecycle_module.KernelRuntime],
+    plugin_id: Optional[str],
+    exc_type: Any,
+    exc_value: BaseException,
+    *,
+    auto_disabled: bool = False,
+) -> None:
+    summary = f"{getattr(exc_type, '__name__', 'Exception')}: {exc_value}"
+    if plugin_id:
+        title = "插件运行异常"
+        if auto_disabled:
+            message = f"插件 {plugin_id} 连续发生未捕获异常，已自动停用（下次启动不再加载）：{summary}"
+        else:
+            message = f"插件 {plugin_id} 发生未捕获异常（已拦截以防止闪退）：{summary}"
+    else:
+        title = "程序异常"
+        message = f"捕获到未处理异常（已拦截以防止闪退）：{summary}"
+    if runtime is None:
+        return
+    try:
+        runtime.recovery.add_notice(
+            "error" if auto_disabled else "warning",
+            message,
+            plugin_id=plugin_id or "",
+            action_label="查看诊断",
+            action_kind="view_diagnostics",
+            details={"error": summary, "auto_disabled": auto_disabled},
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        shell = runtime.services.lookup("core.shell")
+        notifier = getattr(shell, "show_recovery_notice", None) if shell is not None else None
+        if callable(notifier):
+            with caller_scope("kernel"):
+                notifier(title, message)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def install_qt_excepthook(
+    runtime: Optional[lifecycle_module.KernelRuntime] = None,
+    *,
+    auto_disable_threshold: int = _AUTO_DISABLE_THRESHOLD,
+    on_exception: Optional[Callable[[Optional[str], Any, BaseException, Any], None]] = None,
+) -> Callable[..., Any]:
+    """安装全局 ``sys.excepthook``，阻断 PyQt5 把槽函数/定时器未捕获异常升级为 ``qFatal``。"""
+    global _ORIGINAL_EXCEPTHOOK, _INSTALLED_EXCEPTHOOK
+    if _ORIGINAL_EXCEPTHOOK is None:
+        _ORIGINAL_EXCEPTHOOK = sys.excepthook
+    _PLUGIN_CRASH_COUNTS.clear()
+
+    def _hook(exc_type: Any, exc_value: BaseException, exc_tb: Any) -> None:
+        global _IN_EXCEPTHOOK
+        if issubclass(exc_type, KeyboardInterrupt):
+            if _ORIGINAL_EXCEPTHOOK is not None:
+                _ORIGINAL_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+            return
+        if _IN_EXCEPTHOOK:
+            return
+        _IN_EXCEPTHOOK = True
+        try:
+            plugin_id = identify_plugin_from_traceback(exc_tb, runtime)
+            if plugin_id:
+                _LOGGER.error(
+                    "拦截到插件 %s 的未捕获异常（已阻止 qFatal 闪退）",
+                    plugin_id,
+                    exc_info=(exc_type, exc_value, exc_tb),
+                )
+            else:
+                _LOGGER.error(
+                    "拦截到未捕获异常（已阻止 qFatal 闪退）",
+                    exc_info=(exc_type, exc_value, exc_tb),
+                )
+            auto_disabled = False
+            if plugin_id and not plugin_id.startswith("builtin.") and runtime is not None:
+                count = _PLUGIN_CRASH_COUNTS.get(plugin_id, 0) + 1
+                _PLUGIN_CRASH_COUNTS[plugin_id] = count
+                if auto_disable_threshold > 0 and count >= auto_disable_threshold:
+                    try:
+                        runtime._disable_crashed_external_plugin(
+                            plugin_id,
+                            f"运行期连续 {count} 次未捕获异常：{exc_type.__name__}: {exc_value}",
+                        )
+                        auto_disabled = True
+                    except Exception:  # noqa: BLE001
+                        _LOGGER.exception("自动停用反复异常插件 %s 失败", plugin_id)
+            _notify_runtime_exception(
+                runtime, plugin_id, exc_type, exc_value, auto_disabled=auto_disabled
+            )
+            if callable(on_exception):
+                on_exception(plugin_id, exc_type, exc_value, exc_tb)
+        except Exception:  # noqa: BLE001
+            try:
+                sys.stderr.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            _IN_EXCEPTHOOK = False
+
+    _INSTALLED_EXCEPTHOOK = _hook
+    sys.excepthook = _hook
+    return _hook
+
+
+def uninstall_qt_excepthook() -> None:
+    """恢复安装前的 ``sys.excepthook``（避免测试或嵌套引导残留）。"""
+    global _ORIGINAL_EXCEPTHOOK, _INSTALLED_EXCEPTHOOK
+    if _INSTALLED_EXCEPTHOOK is not None and sys.excepthook is _INSTALLED_EXCEPTHOOK:
+        sys.excepthook = _ORIGINAL_EXCEPTHOOK if _ORIGINAL_EXCEPTHOOK is not None else sys.__excepthook__
+    _INSTALLED_EXCEPTHOOK = None
+    _ORIGINAL_EXCEPTHOOK = None
+    _PLUGIN_CRASH_COUNTS.clear()
+
+
 def configure_qt_high_dpi() -> None:
     """在创建 QApplication 之前启用高分屏属性与原生兄弟控件保护。"""
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
@@ -97,6 +264,8 @@ def _parse_args(argv: Sequence[str]) -> Tuple[Optional[Dict[str, Any]], str]:
         "product_manifest": None,
         "plugin_dirs": [],
         "smoke": False,
+        "safe_mode": False,
+        "no_external_plugins": False,
         "help": False,
     }
     index = 0
@@ -108,6 +277,14 @@ def _parse_args(argv: Sequence[str]) -> Tuple[Optional[Dict[str, Any]], str]:
             continue
         if arg == "--smoke":
             options["smoke"] = True
+            index += 1
+            continue
+        if arg == "--safe-mode":
+            options["safe_mode"] = True
+            index += 1
+            continue
+        if arg == "--no-external-plugins":
+            options["no_external_plugins"] = True
             index += 1
             continue
         if arg in ("--data-root", "--bundled-root", "--product-manifest", "--plugin-dir"):
@@ -179,6 +356,29 @@ def build_safe_recovery_window(
 
     reset_button.clicked.connect(_reset)
     layout.addWidget(reset_button)
+
+    disable_ext_button = QtWidgets.QPushButton("停用全部外部插件")
+    disable_ext_button.setObjectName("safe_recovery_disable_external_button")
+
+    def _disable_external() -> None:
+        count = 0
+        if runtime is not None:
+            try:
+                count = int(runtime.disable_all_external_plugins() or 0)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("停用全部外部插件失败")
+            try:
+                runtime.recovery.clear_boot_sentinel()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                runtime.recovery.clear_quarantine(service_id="external.plugin")
+            except Exception:  # noqa: BLE001
+                pass
+        label.setText(f"已停用 {count} 个外部插件并清除启动哨兵，请重新启动 BandScope。")
+
+    disable_ext_button.clicked.connect(_disable_external)
+    layout.addWidget(disable_ext_button)
     return dialog
 
 
@@ -238,6 +438,9 @@ def _bind_main_window_exit(app: Any, runtime: Any) -> Any:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """微内核主入口（``python -m bandscope.kernel.bootstrap``）。"""
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "--selftest-child":
+        target = raw_args[1] if len(raw_args) > 1 else ""
+        return run_selftest_child(target)
     if raw_args and raw_args[0] == "--agent-mcp":
         target = raw_args[1] if len(raw_args) > 1 else ""
         return run_agent_mcp(target)
@@ -247,7 +450,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(error, file=sys.stderr)
         return 2
     if options.get("help"):
-        print("用法: python -m bandscope.kernel.bootstrap [--smoke] [--data-root PATH] [--bundled-root PATH] [--product-manifest PATH] [--plugin-dir PATH]")
+        print("用法: python -m bandscope.kernel.bootstrap [--smoke] [--safe-mode] [--no-external-plugins] [--data-root PATH] [--bundled-root PATH] [--product-manifest PATH] [--plugin-dir PATH]")
         return 0
 
     # Qt 属性与插件路径必须在 QApplication 创建之前配置。
@@ -255,7 +458,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     configure_qt_plugin_path()
 
     try:
-        from PyQt5 import QtWidgets
+        from PyQt5 import QtCore, QtWidgets
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
         app.setApplicationName(APP_NAME)
@@ -265,6 +468,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"无法初始化 Qt 应用：{exc}", file=sys.stderr)
         return 1
 
+    load_external = not bool(options.get("safe_mode") or options.get("no_external_plugins"))
+    offscreen = _is_offscreen()
+    headless = bool(options.get("smoke") or offscreen)
+
     data_root = options.get("data_root")
     runtime = lifecycle_module.KernelRuntime(
         data_root=Path(data_root) if data_root else None,
@@ -272,10 +479,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         product_manifest_path=Path(options["product_manifest"]) if options.get("product_manifest") else None,
         builtin_root=Path(options["bundled_root"]) if options.get("bundled_root") else None,
         external_plugin_roots=[Path(item) for item in options.get("plugin_dirs") or []],
+        load_external_plugins=load_external,
     )
+    if not headless:
+        install_qt_excepthook(runtime)
     try:
-        receipt = runtime.boot()
-    except Exception as exc:  # noqa: BLE001 - 引导期兜底进入最小安全恢复窗口
+        receipt = runtime.boot(defer_sentinel_clear=not headless)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 引导期兜底进入最小安全恢复窗口
         _LOGGER.exception("内核引导异常")
         receipt = lifecycle_module.BootReceipt(
             ok=False,
@@ -285,8 +497,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             message=f"内核引导异常：{exc}",
         )
 
-    offscreen = _is_offscreen()
-    if options.get("smoke") or offscreen:
+    if not load_external:
+        runtime.recovery.add_notice(
+            "info",
+            "本次以安全模式启动（已跳过全部外部插件）。如需恢复，请移除 --safe-mode / --no-external-plugins 参数后重启。",
+        )
+
+    if headless:
         _print_smoke_summary(receipt)
         try:
             runtime.shutdown()
@@ -294,21 +511,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _LOGGER.exception("内核关闭时出错")
         return 0 if receipt.ok else 2
 
-    if receipt.safe_mode:
-        window = build_safe_recovery_window(receipt.message, runtime)
-        window.show()
+    def _run_safe_recovery(summary: str) -> int:
+        recovery_window = build_safe_recovery_window(summary, runtime)
+        recovery_window.show()
         try:
             return int(app.exec_())
         finally:
+            uninstall_qt_excepthook()
             try:
                 runtime.shutdown()
             except Exception:  # noqa: BLE001
                 pass
 
+    if receipt.safe_mode:
+        return _run_safe_recovery(receipt.message)
+
     # 外壳插件负责展示主窗口：优先 make/取得 window() 再显示，其次调用 show_main_window()。
     shell = runtime.services.lookup("core.shell")
+    shown = False
     if shell is not None:
-        shown = False
         for factory_name in ("window", "ensure_window"):
             factory = getattr(shell, factory_name, None)
             if not callable(factory):
@@ -332,28 +553,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     try:
                         with caller_scope("kernel"):
                             method()
+                        shown = True
                         break
                     except Exception:  # noqa: BLE001
                         _LOGGER.exception("调用外壳 %s() 失败", method_name)
         # 把启动期恢复通知送入外壳非模态恢复提示条。
         notifier = getattr(shell, "show_recovery_notice", None)
         if callable(notifier):
-            for notice in receipt.notices:
+            for notice in runtime.recovery.notices():
                 try:
                     title = "启动恢复说明" if notice.level != "error" else "启动故障"
                     with caller_scope("kernel"):
                         notifier(title, notice.message)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("展示恢复通知条失败")
+    if not shown:
+        return _run_safe_recovery(
+            "主窗口外壳（core.shell）未就绪或展示失败，已进入最小安全恢复模式。"
+        )
+    # 延后清除启动哨兵：确保主窗口构建与首帧事件循环平稳度过后再解除硬崩溃保护。
+    sentinel_timer = QtCore.QTimer()
+    sentinel_timer.setSingleShot(True)
+    sentinel_timer.timeout.connect(runtime.recovery.clear_boot_sentinel)
+    sentinel_timer.start(2000)
     close_subscription = _bind_main_window_exit(app, runtime)
     try:
         return int(app.exec_())
     finally:
+        sentinel_timer.stop()
         if close_subscription is not None:
             try:
                 close_subscription.release()
             except Exception:  # noqa: BLE001
                 pass
+        uninstall_qt_excepthook()
         try:
             runtime.shutdown()
         except Exception:  # noqa: BLE001

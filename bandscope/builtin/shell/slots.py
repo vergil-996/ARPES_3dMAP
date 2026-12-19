@@ -520,6 +520,26 @@ def _action_for_menu(
     return None, None
 
 
+def _safe_predicate_matches(
+    predicate: Any,
+    context: WorkspaceContext,
+    item_id: str,
+    kind: str,
+    *,
+    default: bool,
+    logger: Any = None,
+) -> bool:
+    """安全求值 VisibilityPredicate；单个插件谓词抛错不得中断整条槽位或菜单刷新。"""
+    if predicate is None:
+        return True
+    try:
+        return bool(predicate.matches(context))
+    except Exception as exc:  # noqa: BLE001
+        if logger is not None:
+            logger.warning("槽位贡献 %s 的 %s 谓词求值失败，已按默认(%s)处理：%s", item_id, kind, default, exc)
+        return default
+
+
 def populate_menu(
     menu: QMenu,
     slot_id: str,
@@ -537,7 +557,9 @@ def populate_menu(
     plan = plan_slot(slot_id, contributions)
     actions: List[QAction] = []
     for _anchor_id, _position, item in iter_planned(plan):
-        if item.when is not None and not item.when.matches(context):
+        if item.when is not None and not _safe_predicate_matches(
+            item.when, context, item.item_id, "when", default=False, logger=logger
+        ):
             continue
         try:
             ctx = context_for(item) if callable(context_for) else None
@@ -552,12 +574,13 @@ def populate_menu(
                 )
             continue
         action, submenu = _action_for_menu(menu, item, ctx, logger=logger)
-        predicate_enabled = True
-        if item.enabled_when is not None:
-            try:
-                predicate_enabled = bool(item.enabled_when.matches(context))
-            except Exception:
-                predicate_enabled = False
+        predicate_enabled = (
+            True
+            if item.enabled_when is None
+            else _safe_predicate_matches(
+                item.enabled_when, context, item.item_id, "enabled_when", default=False, logger=logger
+            )
+        )
         if submenu is not None:
             if submenu.parentWidget() is None:
                 submenu.setParent(menu)
@@ -960,9 +983,11 @@ class SlotHost(QWidget):
                     widget=widget,
                     cell=cell,
                 )
-            entry.visible = bool(item.when is None or item.when.matches(context))
-            predicate_enabled = bool(
-                item.enabled_when is None or item.enabled_when.matches(context)
+            entry.visible = _safe_predicate_matches(
+                item.when, context, item.item_id, "when", default=False, logger=self._logger()
+            )
+            predicate_enabled = _safe_predicate_matches(
+                item.enabled_when, context, item.item_id, "enabled_when", default=False, logger=self._logger()
             )
             was_predicate_enabled = bool(entry.predicate_enabled)
             entry.predicate_enabled = predicate_enabled

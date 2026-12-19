@@ -53,6 +53,7 @@
     "exporters": [],
     "agent_tools": [
       "builtin.slicing:slice_three_directions",
+      "builtin.slicing:create_axis_slice",
       "builtin.slicing:generate_path_slice",
       "builtin.slicing:toggle_path_selection"
     ],

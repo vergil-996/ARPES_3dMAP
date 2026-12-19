@@ -23,7 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DISPLAY_DIR = REPO_ROOT / "bandscope" / "builtin" / "display_controls"
 DENOISE_DIR = REPO_ROOT / "bandscope" / "builtin" / "denoise"
 
-#: 测试最小运行时只加载 Wave 1 五个插件与 R6A 两个插件，避免受同波次其他目录影响。
+#: 测试最小运行时只加载 Wave 1 五个插件、R6A 两个插件与必需的核心服务提供者，
+#: 避免受同波次其他目录影响，同时满足启动时对必需核心服务的检查。
 WAVE2_ACTIVE_PLUGIN_IDS = frozenset(
     {
         "builtin.shell",
@@ -33,6 +34,8 @@ WAVE2_ACTIVE_PLUGIN_IDS = frozenset(
         "builtin.updates",
         "builtin.display_controls",
         "builtin.denoise",
+        "builtin.persistence",
+        "builtin.export",
     }
 )
 

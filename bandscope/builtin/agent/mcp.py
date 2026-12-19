@@ -61,6 +61,9 @@ class Protocol:
                       "isError": not data["ok"]}
             if name in ("observe_plot", "preview") and data.get("image_id"):
                 image = self.session.take_image(data["image_id"])
+                if not image:
+                    result.update(isError=True, content=[{"type": "text", "text": "image_unavailable"}])
+                    return dict(base, result=result)
                 result["content"].append({"type": "image", "mimeType": "image/png",
                                           "data": base64.b64encode(image).decode("ascii")})
             if not data["ok"] and data.get("error_code") == "invalid_arguments":
@@ -79,6 +82,7 @@ class McpSession:
         self.runtime = runtime
         self.client = str(client or "MCP")
         self.active = True
+        self.session_id = getattr(runtime, "active_session_id", None)
         self.history = {}
         self.mode = "analysis"
         self.directory = ""
@@ -91,13 +95,21 @@ class McpSession:
         return {name: entry["tool"] for name, entry in self.runtime.catalog().items()}
 
     def call(self, name, args):
-        result = self.runtime.execute_tool(str(name), dict(args or {}))
+        if not self.active or not isinstance(args, dict):
+            return {"ok": False, "error_code": "invalid_arguments"}
+        if name == "observe_plot" or (name == "preview" and args.get("image")):
+            confirm = getattr(self.runtime, "confirm_mcp_image", None)
+            if not confirm or not confirm(f"允许向 MCP 客户端 {self.client} 发送本次图像？"):
+                return {"ok": False, "error_code": "image_declined"}
+        if not self.active:
+            return {"ok": False, "error_code": "revoked"}
+        result = self.runtime.execute_tool(name, args, session_id=self.session_id)
         if "error_code" not in result and not result.get("ok"):
             result["error_code"] = "action_failed"
         return result
 
     def take_image(self, image_id):
-        return b""
+        return self.runtime.take_image(image_id) if self.active else None
 
     def lock_to_analysis(self):
         self.mode = "analysis"

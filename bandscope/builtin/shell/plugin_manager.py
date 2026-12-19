@@ -1358,6 +1358,21 @@ class PluginManagerPage(QWidget):
 
     def _install_package(self, path: str) -> CommandReceipt:
         try:
+            from bandscope.kernel import trust as trust_module
+
+            source = trust_module.inspect_package_source(path, purpose=trust_module.PURPOSE_PLUGIN)
+            if not source.verified and not source.rejected:
+                confirmed = self._confirm(
+                    "安装未验证本地插件",
+                    f"「{Path(path).name}」未带有效官方签名，属于本地未验证插件。\n"
+                    "启用后会在主程序进程内执行其代码；若插件导致启动崩溃，下次启动会自动停用它。\n\n"
+                    "确定继续安装？",
+                )
+                if not confirmed:
+                    return CommandReceipt(False, "declined", "已取消安装未验证插件。")
+        except Exception:  # noqa: BLE001 - 来源探测异常交由后端验包给出正式错误
+            pass
+        try:
             receipt = self._backend.install_package(str(path))
         except Exception as exc:  # noqa: BLE001
             receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))

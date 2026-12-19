@@ -277,6 +277,15 @@ class EdcWaterfallPlugin(BandScopePlugin):
 - **Agent 工具**（`agent.tools`）：贡献 `AgentToolContribution(tool_id, title, description_plain, handler 或 command_id, parameters_schema, unit_constraints, applicable_page_kinds, op_class, examples)`；`handler` 与 `command_id` 必须且只能提供一个，`tool_id` 建议使用 `<plugin_id>:<action>`（官方示例：`flat_band_opacity:set_state`、`integral_demo:analyze`、`edc_waterfall:create`、`voxel_swarm_intro:set_params`）。工具目录、离线契约参考与 MCP 列表都由实时注册表动态生成。
 - **Agent 交互与命令**：需要用户从界面触发的能力通过 `core.shell.register_command` 注册命令，再把工具指向该 `command_id`；用户安装、导出与选择外部文件夹仍只由界面点击触发。
 
+### Agent 的动态动作和批量框选
+
+分析对话通过 `list_plugin_actions` 查看实时插件动作，`describe_plugin_action` 也能查询内置工具。插件停用后应重新查询。调用 `run_plugin_action` 时传入 `tool_id`、`params` 和 `request_id`。运行时按目标动作校验参数、数据源和授权。嵌套对象有固定字段时声明 `properties`，开放对象只允许有大小和深度限制的 JSON。通过外壳命令执行时还要检查内层回执的 `ok`。
+
+- 测量使用 `measure(operation="peaks")`。默认按框的并集沿指定轴投影。传入 `grouped=true` 可在 `measured.groups` 获取逐框、逐层的峰表，每次最多 64 组。`box` 从 1 开始，`layer` 使用原网格层号，未指定层时对整个窗口投影。`position_id` 仅在同次测量中标识完全相同的投影索引。`min_distance` 是组内峰位在投影网格上的最小欧氏距离，按极值优先，每组最多返回 12 个峰。
+- `boxes` 输入网格索引，`roi_axes` 指定轴序，`coordinate_ranges` 返回实际采样范围的轴坐标。用相邻切片和局部谱线复核候选，只有索引的轴不推断物理单位。
+- `builtin.crop_selection:add_selection` 保留默认框和单个 `bounds` 入口。批量时把 `view_id`、`page_id`、`revision` 和 `batch_bounds` 一并放入 `params`。每批 1–16 个框，按页面轴坐标传入 `[xmin,xmax,ymin,ymax]`，三维可追加 `emin,emax`。缺省 E 范围覆盖当前完整 E 轴。批量操作一次提交，失败只撤销本批新增项。用 `builtin.crop_selection:list_selections` 核对编号与范围。
+- 在同一运行时和会话内，包装入口对已成功的非只读动作按请求编号和参数复用回执。不同参数复用同一成功编号会返回 `request_conflict`。重启后或结果不明时先回读状态，不能盲目重发。直接调用外壳命令不经过该缓存。
+
 ## 插件工程、试用与双自测
 
 可信源码（手写或 Agent 制作）与随附插件走同一套 2.0 清单、协议与自测规则。源码在 BandScope 进程内执行，拥有当前用户权限；首次加载与重载都按 `bandscope.kernel.policy` 的统一三档授权裁决。

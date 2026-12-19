@@ -1005,10 +1005,19 @@ class SlicingRuntime:
         return ""
 
     # ------------------------------------------------------------------ 路径页生成与底条
-    def generate_path_slice(self):
+    def generate_path_slice(
+        self,
+        *,
+        source_page: Any = None,
+        nodes: Optional[Sequence[Any]] = None,
+        thickness: float = 0.0,
+        show_guides: bool = True,
+        show_labels: bool = True,
+        title: Optional[str] = None,
+    ):
         if self._workspace is None:
             return None
-        page = self.active_page()
+        page = source_page if source_page is not None else self.active_page()
         if page is None:
             self._toast("warning", "没有聚焦的页面，无法生成路径切片。")
             return None
@@ -1017,17 +1026,43 @@ class SlicingRuntime:
             self._toast("warning", "当前页面不支持折线路径切片（需要 XY 二维图）。")
             return None
         params = context["params"]
-        nodes = list(draft_nodes(params))
-        if len(nodes) < MIN_PATH_NODES or len(nodes) > MAX_PATH_NODES:
+        if nodes is not None:
+            parsed_nodes: List[PathNode] = []
+            for idx, item in enumerate(nodes, 1):
+                if isinstance(item, PathNode):
+                    parsed_nodes.append(item)
+                elif isinstance(item, Mapping):
+                    px = float(item["x"])
+                    py = float(item["y"])
+                    lbl = str(item.get("label") or f"P{idx}")
+                    parsed_nodes.append(PathNode(px, py, lbl))
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    px = float(item[0])
+                    py = float(item[1])
+                    lbl = str(item[2]) if len(item) >= 3 and item[2] else f"P{idx}"
+                    parsed_nodes.append(PathNode(px, py, lbl))
+                else:
+                    return None
+            resolved_nodes = parsed_nodes
+        else:
+            resolved_nodes = list(draft_nodes(params))
+        if len(resolved_nodes) < MIN_PATH_NODES or len(resolved_nodes) > MAX_PATH_NODES:
             self._toast(
                 "warning",
                 f"无法生成路径切片：节点数必须在 {MIN_PATH_NODES}–{MAX_PATH_NODES} 之间。",
             )
             return None
-        for start, end in zip(nodes, nodes[1:]):
+        for start, end in zip(resolved_nodes, resolved_nodes[1:]):
+            if not (math.isfinite(start.x) and math.isfinite(start.y) and math.isfinite(end.x) and math.isfinite(end.y)):
+                return None
             if math.hypot(end.x - start.x, end.y - start.y) <= 1e-12:
                 self._toast("warning", "无法生成路径切片：至少需要两个位置不同的相邻节点。")
                 return None
+        nodes = resolved_nodes
+        try:
+            thickness_val = max(0.0, float(thickness or 0.0))
+        except (TypeError, ValueError):
+            thickness_val = 0.0
         style_map = params.get("display_style") if isinstance(params.get("display_style"), Mapping) else {}
         raw_levels = style_map.get("levels")
         if isinstance(raw_levels, (list, tuple)) and len(raw_levels) == 3:
@@ -1049,7 +1084,7 @@ class SlicingRuntime:
             nodes=[PathNode(node.x, node.y, node.label) for node in nodes],
             segments=[
                 PathSegmentStyle(
-                    thickness=0.0,
+                    thickness=thickness_val,
                     black=levels[0],
                     gray=levels[1],
                     white=levels[2],
@@ -1058,8 +1093,8 @@ class SlicingRuntime:
                 )
                 for _ in range(len(nodes) - 1)
             ],
-            show_guides=True,
-            show_labels=True,
+            show_guides=bool(show_guides),
+            show_labels=bool(show_labels),
             selected=[0],
             viewport=None,
         )
@@ -1112,7 +1147,7 @@ class SlicingRuntime:
                 source_id=getattr(page, "source_id", None),
                 parent_page_id=str(getattr(page, "page_id", "") or "") or None,
                 params=new_params,
-                title=f"路径切片 {model.path_name()}",
+                title=str(title) if title else f"路径切片 {model.path_name()}",
                 open_view=True,
                 activate=True,
             )

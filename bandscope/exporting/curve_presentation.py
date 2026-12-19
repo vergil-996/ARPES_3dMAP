@@ -226,9 +226,15 @@ def source_revision(window, spec):
     state = window.__dict__
     timeline = state.get("timeline_bar")
     flip = getattr(timeline, "switch_flip", None)
+    if flip is not None:
+        flipped = bool(flip.isChecked())
+    else:
+        exporter = getattr(timeline, "export_state", None)
+        exported = exporter() if callable(exporter) else None
+        flipped = bool(exported.get("switch_flip", False)) if isinstance(exported, dict) else False
     time = getattr(timeline, "slider_time", None)
     return (state.get("shared_denoise_version", 0),
-            bool(flip.isChecked()) if flip is not None else False,
+            flipped,
             int(time.value()) if time is not None else None,
             repr(state.get("render_quality")), repr(getattr(spec, "params", {})))
 

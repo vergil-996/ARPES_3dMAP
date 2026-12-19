@@ -692,6 +692,7 @@ class PluginCard(CardFrame):
         self.status_label = None
         self.test_label = None
         self.install_caption = None
+        self.install_request_label = None
         super().__init__(card, dispatch, parent)
 
     def _resolve_action(self, key):
@@ -778,6 +779,30 @@ class PluginCard(CardFrame):
             caption += f"（已安装 v{installed}）"
         self.install_caption = _note(caption)
         self._layout.addWidget(self.install_caption)
+        install_reason = str(self.card.get("install_reason") or "").strip()
+        show_install_prompt = (
+            bool(self.card.get("install_requested"))
+            and bool(self.card.get("can_install") or self.card.get("can_update"))
+        )
+        if show_install_prompt:
+            prompt_text = (
+                f"待确认安装：{install_reason}"
+                if install_reason
+                else "待确认安装：点击下方「安装」/「更新安装」将其加入「已安装插件」。"
+            )
+            selftest_warning = str(self.card.get("selftest_warning") or "").strip()
+            if selftest_warning:
+                prompt_text += f"\n⚠ {selftest_warning}"
+            self.install_request_label = QLabel(prompt_text)
+            self.install_request_label.setObjectName("plugin_install_request_label")
+            self.install_request_label.setWordWrap(True)
+            color = theme.WARNING if selftest_warning and hasattr(theme, "WARNING") else theme.ACCENT
+            self.install_request_label.setStyleSheet(
+                f"color: {color}; font-size: 12px; font-weight: 500;"
+            )
+            self._layout.addWidget(self.install_request_label)
+        else:
+            self.install_request_label = None
         flow = FlowLayout()
         self.open_raw, open_on = self._enabled("open", status)
         self.open_button = _button("打开插件", lambda: self._act("open", self.open_raw), "secondary")

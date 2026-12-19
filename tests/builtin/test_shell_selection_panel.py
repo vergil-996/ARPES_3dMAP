@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from PyQt5.QtCore import QPoint, QRect
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QDialog, QWidget
 
 from bandscope.contracts.ui import SlotContribution
@@ -163,6 +164,34 @@ class SelectionPanelPositioningTests(_Phase3ToolbarCase):
         self.assertTrue(self.panel._visible_requested)
         self.assertTrue(self.panel._recheck_scheduled)
         self.assertFalse(self.panel.isVisible())
+
+    def test_panel_stays_hidden_while_host_window_minimized(self):
+        """最小化主窗口后，次栏不得被恢复定位重新显示到桌面上。"""
+        target = self._target()
+        anchor = self._anchor_in_other_window(target)
+        self.panel.update_state(visible=True, target=target, anchor=anchor)
+        before = self.panel.last_local_position
+        self.assertIsNotNone(before)
+
+        self.window.showMinimized()
+        self.app.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertTrue(self.window.isMinimized())
+        self.assertTrue(self.window.isVisible())
+
+        other = self._target()
+        other.move(500, 300)
+        other_anchor = self._anchor_in_other_window(other)
+        self.panel.update_state(visible=True, target=other, anchor=other_anchor)
+        self.assertEqual(self.panel.last_local_position, before)
+
+        self.window.showNormal()
+        self.app.processEvents()
+        QTest.qWait(20)
+        self.app.processEvents()
+        self.assertFalse(self.window.isMinimized())
+        self.assertNotEqual(self.panel.last_local_position, before)
 
     def test_hidden_request_clears_pending_recheck(self):
         target = self._target()

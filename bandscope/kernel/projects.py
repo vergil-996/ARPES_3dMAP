@@ -85,10 +85,120 @@ class ProjectInfo:
     manifest: Optional[PluginManifestV2] = None
 
 
+# 已清退的 1.x 旧模块（插件静态检查拦截，防止导入失效旧接口）。
+LEGACY_IMPORT_PREFIXES: Tuple[str, ...] = (
+    "plugin_api",
+    "theme",
+    "ui_controls",
+    "bandscope.extensions",
+    "bandscope.agent",
+    "bandscope.app.refactored_app",
+    "bandscope.app.qt_bootstrap",
+    "bandscope.ui.settings_dialog",
+    "bandscope.ui.result_workspace",
+    "bandscope.ui.view_grid",
+    "bandscope.ui.page_tree",
+    "bandscope.ui.source_switcher",
+    "bandscope.ui.view_mime",
+    "bandscope.ui.blank_control_page",
+    "bandscope.ui.axis_assignment_dialog",
+    "bandscope.ui.drawing_ratio_dialog",
+    "bandscope.ui.canvas_overlay",
+    "bandscope.ui.view_frame_overlay",
+    "bandscope.ui.plot_coordinate_tooltip",
+    "bandscope.ui.axis_title_controller",
+    "bandscope.ui.slice_locator",
+    "bandscope.ui.page_render_control",
+    "bandscope.ui.camera_view_controls",
+    "bandscope.ui.levels_controls",
+    "bandscope.ui.colormap_selector",
+    "bandscope.ui.opacity_controls",
+    "bandscope.ui.opacity_interpolation_switch",
+    "bandscope.ui.rotation_dial",
+    "bandscope.ui.axis_interval_bar",
+    "bandscope.ui.axis_interval_controller",
+    "bandscope.ui.timeline_bar",
+    "bandscope.ui.denoise_pipeline",
+    "bandscope.ui.denoise_control_utils",
+    "bandscope.ui.crop_controls",
+    "bandscope.ui.selection_box_controls",
+    "bandscope.ui.interactive_crop_box",
+    "bandscope.ui.enhancement_controls",
+    "bandscope.ui.path_slice_controls",
+    "bandscope.ui.momentum_calibration_dialog",
+    "bandscope.ui.energy_calibration_dialog",
+    "bandscope.ui.agent_cards",
+    "bandscope.ui.agent_common",
+    "bandscope.ui.agent_config",
+    "bandscope.ui.agent_dialog",
+    "bandscope.ui.agent_export_dialog",
+    "bandscope.ui.agent_pet",
+    "bandscope.ui.agent_settings",
+)
+
+_BLOCKING_EXIT_CALLS = frozenset({"sys.exit", "os._exit"})
+_DANGEROUS_GLOBAL_HOOKS = frozenset({"sys.excepthook", "os.kill"})
+
+
+def _dotted_name(node: ast.AST) -> str:
+    parts: List[str] = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _scan_ast_safety(source: str, relative: str) -> Tuple[List[str], List[str]]:
+    """轻量 AST 安全与兼容检查：返回 (阻断问题, 告警)。"""
+    problems: List[str] = []
+    warnings: List[str] = []
+    try:
+        tree = ast.parse(source, filename=relative)
+    except SyntaxError:
+        return problems, warnings
+
+    def _matches_legacy(name: str) -> bool:
+        return any(name == prefix or name.startswith(prefix + ".") for prefix in LEGACY_IMPORT_PREFIXES)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _matches_legacy(alias.name):
+                    problems.append(f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module and _matches_legacy(node.module):
+                problems.append(f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{node.module}")
+        elif isinstance(node, ast.Call):
+            dotted = _dotted_name(node.func)
+            if dotted in _BLOCKING_EXIT_CALLS:
+                problems.append(f"{relative} 第 {node.lineno} 行调用了 {dotted}()，插件不得终止宿主进程。")
+            elif dotted == "qInstallMessageHandler" or dotted.endswith(".qInstallMessageHandler"):
+                warnings.append(f"{relative} 第 {node.lineno} 行调用了 {dotted}()，可能覆盖宿主 Qt 日志钩子。")
+            elif dotted in _DANGEROUS_GLOBAL_HOOKS:
+                warnings.append(f"{relative} 第 {node.lineno} 行调用了 {dotted}()，可能影响宿主进程稳定性。")
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if _dotted_name(target) == "sys.excepthook":
+                    warnings.append(f"{relative} 第 {node.lineno} 行改写了 sys.excepthook，可能覆盖宿主崩溃拦截钩子。")
+
+    # 仅对模块顶层的 exit() / quit() 报错，避免误伤类方法或普通测试代码。
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            if isinstance(stmt.value.func, ast.Name) and stmt.value.func.id in ("exit", "quit"):
+                problems.append(f"{relative} 第 {stmt.lineno} 行顶层调用了 {stmt.value.func.id}()，插件不得终止宿主进程。")
+
+    return problems, warnings
+
+
 @dataclass(frozen=True)
 class ProjectCheck:
     ok: bool
     problems: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
     manifest: Optional[PluginManifestV2] = None
     digest: str = ""
     files: Tuple[str, ...] = ()
@@ -97,6 +207,7 @@ class ProjectCheck:
         return {
             "ok": self.ok,
             "problems": list(self.problems),
+            "warnings": list(self.warnings),
             "digest": self.digest,
             "files": list(self.files),
         }
@@ -294,6 +405,7 @@ def check_project_directory(
     entry_module, _symbol = ("", "")
     if manifest is not None:
         entry_module, _symbol = manifest_module.split_entry_point(manifest)
+    warnings: List[str] = []
     for relative, data in files.items():
         if relative.endswith(".py"):
             source = data.decode("utf-8-sig", errors="replace")
@@ -301,6 +413,10 @@ def check_project_directory(
                 compile(source, str(root / relative), "exec", dont_inherit=True)
             except SyntaxError as exc:
                 problems.append(f"{relative} 语法错误：第 {exc.lineno} 行 {exc.msg}")
+            else:
+                ast_problems, ast_warnings = _scan_ast_safety(source, relative)
+                problems.extend(ast_problems)
+                warnings.extend(ast_warnings)
         if relative == "plugin.json":
             continue
         # 禁止夹带主程序已提供的依赖（顶层同名模块或目录）。
@@ -315,6 +431,7 @@ def check_project_directory(
     return ProjectCheck(
         ok=not problems,
         problems=tuple(problems),
+        warnings=tuple(warnings),
         manifest=manifest,
         digest=files_digest(files),
         files=tuple(sorted(files)),

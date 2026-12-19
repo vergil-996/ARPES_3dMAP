@@ -19,28 +19,13 @@ def operation_key(name, args):
 def measurement_receipt(result):
     """Compact repeated probes without dropping actual windows or the delivery reference."""
     receipt = {k: v for k, v in result.items() if k not in ("summary", "axes")}
-    if "measured" not in result:
-        return receipt
-    measured = dict(result["measured"])
-    if measured.get("operation") == "profile":
-        measured.pop("checks", None)
-        if len(measured.get("boxes", ())) == 1:
-            measured.pop("boxes")
-        # In a one-trace comparison the aggregate peak is already the individual peak.
-        if all(lo == hi for key, (lo, hi) in measured["indices"].items() if key != measured["axis"]):
-            half = measured.get("half_max")
-            if half:
-                measured["half_max"] = dict(indices=half["indices"], threshold=half["threshold"])
-    elif measured.get("operation") == "peaks":
-        # Give column order once for all candidates instead of repeating keys for every point.
-        x, y = measured["axes"]
-        measured["columns"] = [x + "_index", y + "_index", x, y, "value"]
-        measured["candidates"] = [
-            dict(layer=group["layer"], points=[
-                [p["indices"][x], p["indices"][y], p["coordinates"][x], p["coordinates"][y], p["value"]]
-                for p in group["points"]])
-            for group in measured["candidates"]]
-    return dict(receipt, measured=measured)
+    # Current measurements already bound trace summaries and peak lists.
+    measured = result.get("measured")
+    if isinstance(measured, Mapping):
+        for key in ("peak", "half_max", "peaks"):
+            if key in measured and receipt.get(key) == measured[key]:
+                receipt.pop(key, None)
+    return receipt
 
 
 def _object(items):

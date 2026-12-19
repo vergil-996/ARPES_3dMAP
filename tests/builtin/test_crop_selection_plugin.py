@@ -123,7 +123,7 @@ class CropSelectionContributionTests(unittest.TestCase):
     def test_agent_tools_and_commands_are_executable(self):
         tools = list(self.fx.kernel.contributions(EXT_AGENT_TOOLS))
         crop_tools = [item for item in tools if item.tool_id.startswith("builtin.crop_selection:")]
-        self.assertEqual(len(crop_tools), 4)
+        self.assertEqual(len(crop_tools), 11)
         for item in crop_tools:
             self.assertIsNone(item.handler)
             self.assertTrue(item.command_id)
@@ -298,7 +298,10 @@ class CropSelectionRealKernelTests(unittest.TestCase):
         try:
             builtin = tmp / "builtin"
             builtin.mkdir()
-            for name in ("shell", "workspace", "data", "canvas", "updates", "crop_selection"):
+            for name in (
+                "shell", "workspace", "data", "canvas", "updates", "crop_selection",
+                "persistence", "export",
+            ):
                 shutil.copytree(
                     REPO_ROOT / "bandscope" / "builtin" / name,
                     builtin / name,
@@ -312,6 +315,7 @@ class CropSelectionRealKernelTests(unittest.TestCase):
             keep = {
                 "builtin.shell", "builtin.workspace", "builtin.data",
                 "builtin.canvas", "builtin.updates", "builtin.crop_selection",
+                "builtin.persistence", "builtin.export",
             }
             manifest = dict(real_manifest)
             manifest["bundled_plugins"] = []

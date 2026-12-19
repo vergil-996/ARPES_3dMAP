@@ -269,8 +269,15 @@ def view_confirm_required(binding: Any) -> Tuple[str, str]:
     return (VIEW_CONFIRM_MESSAGE, VIEW_CONFIRM_NEXT)
 
 
-def revision_of(workspace: Any, page_id: str) -> str:
-    """A stable content revision derived from the page record state."""
+def revision_of(
+    workspace: Any,
+    page_id: str,
+    *,
+    selections: Any = None,
+    selection_revision: Any = None,
+    frame_indices: Any = None,
+) -> str:
+    """A stable content revision derived from the page record and live selection/frame state."""
     page = _page(workspace, page_id)
     if page is None:
         return ""
@@ -278,13 +285,19 @@ def revision_of(workspace: Any, page_id: str) -> str:
         import hashlib
         import json
 
-        payload = {
+        payload: Dict[str, Any] = {
             "page_id": getattr(page, "page_id", ""),
             "source_id": getattr(page, "source_id", None),
             "page_kind": getattr(page, "page_kind", ""),
             "state_version": getattr(page, "state_version", 1),
             "provenance": dict(getattr(page, "provenance", {}) or {}),
         }
+        if selections:
+            payload["selections"] = list(selections)
+        if selection_revision:
+            payload["selection_revision"] = int(selection_revision)
+        if frame_indices:
+            payload["frame_indices"] = list(frame_indices)
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=str)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
     except Exception:
@@ -318,7 +331,14 @@ def invalid_reason(workspace: Any, selected_sources: Sequence[str], binding: Opt
     return ""
 
 
-def build_binding(workspace: Any, target: Any) -> Optional["TaskBinding"]:
+def build_binding(
+    workspace: Any,
+    target: Any,
+    *,
+    selection_ids: Optional[Sequence[str]] = None,
+    frame_indices: Optional[Sequence[int]] = None,
+    revision: Optional[str] = None,
+) -> Optional["TaskBinding"]:
     """Pin the resolved target page and its current revision into a TaskBinding."""
     normalized = normalize_target(target)
     if normalized is None or workspace is None:
@@ -327,16 +347,27 @@ def build_binding(workspace: Any, target: Any) -> Optional["TaskBinding"]:
         return None
     page = _page(workspace, normalized["page_id"])
     provenance = dict(getattr(page, "provenance", {}) or {}) if page is not None else {}
+    resolved_selection_ids = (
+        tuple(str(item) for item in selection_ids)
+        if selection_ids is not None
+        else tuple(str(item) for item in (provenance.get("selection_ids") or ()))
+    )
+    resolved_frame_indices = (
+        tuple(int(item) for item in frame_indices if isinstance(item, int) and not isinstance(item, bool))
+        if frame_indices is not None
+        else tuple(int(item) for item in (provenance.get("frame_indices") or ()) if isinstance(item, int))
+    )
+    resolved_revision = revision if revision is not None else revision_of(workspace, normalized["page_id"])
     return TaskBinding(
         source_id=normalized["source_id"],
         page_id=normalized["page_id"],
         page_title=page_title(workspace, normalized["source_id"], normalized["page_id"]) or normalized.get("page_title", ""),
         sample_alias=_alias(workspace, normalized["source_id"], normalized.get("sample_alias", "")),
         data_scope_id=normalized.get("data_scope_id"),
-        selection_ids=tuple(str(item) for item in (provenance.get("selection_ids") or ())),
+        selection_ids=resolved_selection_ids,
         time_interval=dict(provenance.get("time_interval") or {}) if isinstance(provenance.get("time_interval"), Mapping) else {},
-        frame_indices=tuple(int(item) for item in (provenance.get("frame_indices") or ()) if isinstance(item, int)),
-        revision=revision_of(workspace, normalized["page_id"]),
+        frame_indices=resolved_frame_indices,
+        revision=resolved_revision,
         pinned_at=float(normalized.get("pinned_at") or time.time()),
     )
 
