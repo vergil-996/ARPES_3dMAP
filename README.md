@@ -23,6 +23,7 @@ BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工
 - **安装与安全**：外部插件安装在 `%LOCALAPPDATA%\BandScope\plugins`，内容按 SHA-256 不可变保存，`registry.json` 原子登记；`.bsplugin` 走确定性打包与重开验包，官方包和目录使用 Ed25519 签名与内置公钥验签；核心服务提供者可显式替换并在崩溃时隔离回退到默认提供者。
 - **随附功能与结果**：配方容器升到 Schema 8，缺失插件的页面以只读占位显示并支持无损保存写回；支持 Level 1 空白视图槽与 2D/3D 原图交互、声明式叠加层；保留共享控件库与导出纯库，业务控件迁入对应随附插件。
 - **离屏自测与授权**：插件工程提供 `tests/selftest.json` 数值自测与 `tests/ui_selftest.py` 离屏交互自测，由 `bandscope.kernel.selftest_runner` 在临时副本与 Windows Job Object 限额下执行；统一三档授权（每次询问／自动授权／始终允许）与强制界面确认表由 `bandscope/contracts/agent.py` 冻结。
+- **安装器签名**：本版两个安装包**未做 Windows 数字签名**（发布时仓库未配置签名证书），Windows 可能提示未知发布者；插件包与官方目录的 Ed25519 签名与客户端验签正常。
 - **清理与文档**：旧单体业务模块、旧 Agent 与更新/扩展宿主模块、旧 1.x 业务控件与测试已删除，根目录旧兼容导入模块已删除；`scripts/validation/` 与 `scripts/diagnostics/` 中依赖旧模块的 86 个脚本尚未删除、已失效，清单见 `docs/handoffs/wave5-legacy-scripts.md`（维护者尚未确认去留）。
 
 真实 `deepseek-flash` 模型联调（Wave 6 / R11）、真实 Blender `.blend` 导出回读、真实 Illustrator `.ai` 转换、NVIDIA 构建、冻结包安装器构建与安装、维护者人工视觉复核由 R0 在 Merge Gate 5 / Wave 6 验收，本文不将其记为已通过；CPU 开发冻结包已在 Merge Gate 5 构建并通过断网空数据目录首启验证（零 `plugins/` 泄漏）。
