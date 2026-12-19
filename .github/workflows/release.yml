@@ -198,11 +198,13 @@ jobs:
           & $iscc "/DAppVersion=$version" "/DBuildFlavor=${{ matrix.flavor }}" "packaging\windows\BandScope.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Sign installer when certificate is configured
+      - name: Sign installer with the configured certificate
         shell: pwsh
         env:
           WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
           WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          WINDOWS_SIGNING_ROOT_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_ROOT_CERT_BASE64 }}
+          WINDOWS_SIGNING_ALLOW_UNSIGNED: ${{ vars.WINDOWS_SIGNING_ALLOW_UNSIGNED }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
         run: |
           $version = (python -c "from bandscope.app_metadata import APP_VERSION; print(APP_VERSION)").Trim()
@@ -231,9 +233,34 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  cert:
+    name: Publish code-signing certificate
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the public code-signing certificate
+        env:
+          WINDOWS_SIGNING_ROOT_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_ROOT_CERT_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WINDOWS_SIGNING_ROOT_CERT_BASE64:-}" ]; then
+            echo "No code-signing certificate configured; skipping the public certificate asset."
+            exit 0
+          fi
+          mkdir -p release
+          printf '%s' "$WINDOWS_SIGNING_ROOT_CERT_BASE64" | base64 -d > release/BandScope-Code-Signing-Cert.cer
+
+      - name: Upload certificate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BandScope-cert
+          path: release/*.cer
+          if-no-files-found: ignore
+          compression-level: 0
+
   release:
     name: Publish GitHub Release
-    needs: [build, plugin]
+    needs: [build, plugin, cert]
     runs-on: ubuntu-latest
     steps:
       - name: Check out release notes
