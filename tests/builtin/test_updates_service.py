@@ -10,6 +10,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from PyQt5.QtWidgets import QApplication, QDialogButtonBox, QLabel
 
@@ -274,6 +275,37 @@ class UpdateServiceCoreTests(unittest.TestCase):
         self.assertEqual(payload["source"], "matelab")
         self.assertEqual(payload["source_label"], "MatElab 实验记录本（所内）")
         self.assertEqual(calls, [("alice", "pw", "1.28.0", "CPU")])
+
+    def test_matelab_check_and_download_reuse_the_same_client(self):
+        created = []
+
+        class _FakeMatelab:
+            def __init__(self, provider, opener=None):
+                self.provider = provider
+                self.downloads = []
+                created.append(self)
+
+            def check_for_update(self, current_version, flavor):
+                return _check_result(update=True)
+
+            def download_installer(self, asset, destination_dir=None, *, progress=None):
+                self.downloads.append(asset.name)
+                target = Path(destination_dir) / asset.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"installer")
+                return target, asset.sha256
+
+        with patch("bandscope.builtin.updates.service.MatelabReleaseClient", _FakeMatelab):
+            service = self._service()
+            service.save_settings(SOURCE_MATELAB, MatelabCredentials("alice", "pw"))
+            payload = service.check_for_update()
+            result = service.download_installer(
+                payload["installer"], destination_dir=Path(self.tmp.name) / "downloads"
+            )
+        self.assertTrue(payload["ok"], payload)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].downloads, ["BandScope-2.0.0-Windows-x64-CPU-Setup.exe"])
 
     def test_automatic_check_interval_and_snooze(self):
         service = self._service(github=_FakeGithubClient(result=_check_result(update=False)))

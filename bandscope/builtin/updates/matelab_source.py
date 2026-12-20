@@ -682,6 +682,12 @@ class MatelabReleaseClient:
         with self._lock:
             ref = self._asset_files.get(asset.name)
         if ref is None:
+            # 调用方可能是检查更新之后新建的客户端（或安装包引用已随记录刷新）：
+            # 重新解析对应记录后重试，而不是让用户无意义地反复点击“检查更新”。
+            self.fetch_latest_release()
+            with self._lock:
+                ref = self._asset_files.get(asset.name)
+        if ref is None:
             raise UpdateError("安装包信息已过期，请重新检查更新后再下载。")
         url = self._file_url(ref, self._token())
         ensure_https_download_url(url, allowed_hosts=self._allowed_hosts())

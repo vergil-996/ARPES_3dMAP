@@ -276,6 +276,7 @@ class UpdateService:
         self._cache_dir = Path(cache_dir) if cache_dir else None
         self._trusted_keys = trusted_keys
         self._github_client = github_client
+        self._matelab_client: Any = None
         self._matelab_client_factory = matelab_client_factory
         self._catalog_client_factory = catalog_client_factory
         self._client_factory = client_factory
@@ -363,6 +364,7 @@ class UpdateService:
         # 清理旧源的活动目录快照 / 缓存与控制器里的 release / 影响缓存。
         self._last_catalog = None
         self._last_check_result = None
+        self._matelab_client = None
         self._clear_catalog_cache()
         controller = self._controller
         handler = getattr(controller, "on_source_changed", None)
@@ -449,10 +451,12 @@ class UpdateService:
         self._settings.setValue(MATELAB_USERNAME_SETTING, credentials.username)
         encoded = base64.b64encode(credentials.password.encode("utf-8")).decode("ascii")
         self._settings.setValue(MATELAB_PASSWORD_SETTING, encoded)
+        self._matelab_client = None
 
     def clear_matelab_credentials(self) -> None:
         self._settings.remove(MATELAB_USERNAME_SETTING)
         self._settings.remove(MATELAB_PASSWORD_SETTING)
+        self._matelab_client = None
 
     # -- 源客户端 ---------------------------------------------------------
 
@@ -468,7 +472,9 @@ class UpdateService:
                 return self._matelab_client_factory(provider)
             except TypeError:
                 return self._matelab_client_factory()
-        return MatelabReleaseClient(provider, opener=self._opener)
+        if self._matelab_client is None:
+            self._matelab_client = MatelabReleaseClient(provider, opener=self._opener)
+        return self._matelab_client
 
     def _active_client(self) -> Any:
         source = self.current_source()
