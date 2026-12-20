@@ -1,6 +1,6 @@
 # BandScope Agent 第三阶段实施计划
 
-2026-12-20 · **离线实施与自动化验收已完成，待真实服务与人工视觉验收**。本文是第三阶段的状态主记录。已核对[第一阶段请求恢复](agent-project-editing-and-retry.md)、[第二阶段科研自检与插件检查](agent-analysis-evidence-and-plugin-checks.md)、现行源码及协议文档。前两阶段的实测和未完成验收仍由各自主记录跟踪。
+2026-12-20 · **离线实施与自动化验收已完成，已随 v2.0.3 发布（2026-12-20）；待真实服务与人工视觉验收**。本文是第三阶段的状态主记录。已核对[第一阶段请求恢复](agent-project-editing-and-retry.md)、[第二阶段科研自检与插件检查](agent-analysis-evidence-and-plugin-checks.md)、现行源码及协议文档。前两阶段的实测和未完成验收仍由各自主记录跟踪。
 
 ## 1. 交付目标与范围
 
@@ -168,4 +168,5 @@ git diff --check
   - `python -m unittest tests.kernel.test_plugin_static_checks tests.integration.test_parity_flow_6_agent_sessions -v`：8/8 通过。
   - `python -m scripts.validation.audit_agent_tools`：`19 plugins, 100 tools, missing: []`。
   - 注：另有 2 个旧测试按新契约同步更新（`test_agent_project_edit_and_retry.py` 图片重试用例显式开启视觉能力；`test_agent_stream_recovery.py` 续写预算用例按新口径设置 `budget`）。
-- **未执行项**：全仓库按目录全量回归、真实 DeepSeek 与非默认兼容网关在线联调、维护者人工界面视觉复核、冻结包检查均未执行。发布与冻结包验收按既有发布流程另行安排。
+- **发布回归（2026-12-20）**：全仓库按目录全量回归 **3,294 项全绿**（日志 `.local/logs/regress-2.0.3-*.log`），本阶段随 v2.0.3 发布。
+- **未执行项**：真实 DeepSeek 与非默认兼容网关在线联调、维护者人工界面视觉复核、冻结包检查均未执行。发布与冻结包验收按既有发布流程另行安排。

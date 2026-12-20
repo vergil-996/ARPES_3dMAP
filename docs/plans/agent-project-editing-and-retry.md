@@ -1,6 +1,6 @@
 # BandScope Agent 第一阶段实施计划
 
-2026-12-19 · **已完成离线实施与定向验收（待全目录分段回归与真实模型对照评估）**。本文是本阶段唯一状态记录。下文的接口、限额和通过标准均已按本阶段要求落地并经离线测试验证。
+2026-12-19 · **已完成离线实施与定向验收，已随 v2.0.3 发布（2026-12-20）；全目录分段回归通过，真实模型对照评估待执行**。本文是本阶段唯一状态记录。下文的接口、限额和通过标准均已按本阶段要求落地并经离线测试验证。
 
 ## 1. 交付目标与范围
 
@@ -140,7 +140,7 @@ git diff --check
   - `$env:BANDSCOPE_INVARIANTS_STRICT='1'; .\.venv\Scripts\python.exe -m unittest tests.architecture.test_pluginization_invariants -v` → **53/53 OK**（5.620s）
   - `.\.venv\Scripts\python.exe -m compileall -q bandscope/builtin/agent bandscope/kernel/projects.py scripts/validation/audit_agent_tools.py tests/builtin/test_agent_project_edit_and_retry.py` → **OK**
   - `git diff --check` → **OK**
+  - v2.0.3 发布前（2026-12-20）按目录全量回归 **3,294 项全绿**；本阶段涉及的 Agent 与内核测试均在 `tests/builtin`（1,805 项）与 `tests/kernel`（127 项）中通过，日志 `.local/logs/regress-2.0.3-*.log`。
 - **未执行项及原因**：
-  - 集成前全目录分进程回归（`tests/core`、`tests/processing`、`tests/rendering`、`tests/exporting`、`tests/ui`、`tests/plugins`、`tests/release` 等其余目录）：本次改动仅涉及 `builtin.agent` 与 `kernel/projects.py`，未改共享业务插件或 UI；建议合并前按 `docs/development/testing.md` 补跑。
   - 冻结程序验收：未新增依赖或修改构建脚本，本次未执行 PyInstaller 冻结验收。
   - 真实模型对照效果评估：未调用真实模型 API，不宣称成功率或速度已提升。

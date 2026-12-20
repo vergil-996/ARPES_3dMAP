@@ -1,6 +1,6 @@
 # BandScope Agent 第四阶段实施计划
 
-2026-12-20 · **已完成离线实施、定向验收与性能对照（待全目录回归、真实联调与人工/冻结验收）**。本文是第四阶段的状态主记录。前三阶段分别见[工程编辑与请求恢复](agent-project-editing-and-retry.md)、[科研自检与插件检查](agent-analysis-evidence-and-plugin-checks.md)、[模型能力与兼容网关](agent-model-capabilities-and-gateways.md)。前三个阶段的全目录回归、真实服务联调、人工视觉与冻结包检查仍待执行。
+2026-12-20 · **已完成离线实施、定向验收与性能对照，已随 v2.0.3 发布（2026-12-20）；全目录回归通过，真实联调与人工/冻结验收待执行**。本文是第四阶段的状态主记录。前三阶段分别见[工程编辑与请求恢复](agent-project-editing-and-retry.md)、[科研自检与插件检查](agent-analysis-evidence-and-plugin-checks.md)、[模型能力与兼容网关](agent-model-capabilities-and-gateways.md)。前三个阶段的真实服务联调、人工视觉与冻结包检查仍待执行。
 
 ## 1. 交付目标和边界
 
@@ -182,4 +182,5 @@ git diff --check
 | `read_project_file` | `35.3 / 37.5 ms`（`-6.1%`） | `109.7 / 142.1 ms`（`-29.5%`） | **`307.5 / 352.8 ms`（`-14.7%`，P95 `364.6 → 432.6 ms`）** | `768.4 / 862.8 ms`（`-12.3%`） | **保持默认 `1`**（本地缓存下整树摘要与线程调度开销高于小文件重叠收益） |
 
 - **回退办法**：调用 `runtime.set_read_batch_concurrency(measure=1, read_project_file=1)` 可立即回退至串行路径（仅影响新批次）；`read_batch.DEFAULT_CONCURRENCY` 决定默认并发度。
-- **未执行项**：全仓分进程目录回归（含第三阶段未结项）、真实 WSe₂ 双会话人工交互/视觉验收、真实模型与网关联调、冻结包构建验证均保留待办，不记为已通过。
+- **发布回归（2026-12-20）**：全仓分进程目录回归 **3,294 项全绿**（含第三阶段，日志 `.local/logs/regress-2.0.3-*.log`），本阶段随 v2.0.3 发布。
+- **未执行项**：真实 WSe₂ 双会话人工交互/视觉验收、真实模型与网关联调、冻结包构建验证均保留待办，不记为已通过。

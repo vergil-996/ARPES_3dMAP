@@ -1,6 +1,6 @@
 # BandScope Agent 第二阶段实施计划
 
-2026-12-20 · **离线实施与验收已完成（待实测效果对照）**。本文是第二阶段的状态主记录。现行源码、文档与离线验收测试（S1–S9、P1–P5）已按本计划实施并验证通过；效果单独验收（模型端到端成对盲测）与冻结包验收未执行，详见第 8 节。第一阶段的剩余验收继续在[第一阶段记录](agent-project-editing-and-retry.md)跟踪。
+2026-12-20 · **离线实施与验收已完成，已随 v2.0.3 发布（2026-12-20）；待实测效果对照与冻结包验收**。本文是第二阶段的状态主记录。现行源码、文档与离线验收测试（S1–S9、P1–P5）已按本计划实施并验证通过；效果单独验收（模型端到端成对盲测）与冻结包验收未执行，详见第 8 节。第一阶段的剩余验收继续在[第一阶段记录](agent-project-editing-and-retry.md)跟踪。
 
 ## 1. 交付目标与边界
 
@@ -164,4 +164,4 @@ git diff --check
 - **2A 科研分析自检**：已更新 [runtime.py](../../bandscope/builtin/agent/runtime.py)、[operations.py](../../bandscope/builtin/agent/operations.py)、[tools.py](../../bandscope/builtin/agent/tools.py)、[mcp.py](../../bandscope/builtin/agent/mcp.py)、[recovery.py](../../bandscope/builtin/agent/recovery.py)、[prompts.py](../../bandscope/builtin/agent/prompts.py)、[controller.py](../../bandscope/builtin/agent/controller.py)。完成轴定标/长度失配/非有限区分与物理范围拒绝、全 5 种操作 `evidence` 摘要、`stats(border=...)` 窗外泄漏修复、`scan` 轴单位与缺测保留（`None` 非 `0`）、`result_id`/`image_id`/`review_id` 调用方/会话/连接/代次归属隔离、`preview(review=...)` 与未舍入均值方向复核、`commit_result(review_id=...)` 与未解决争议阻断（含显式用户保留接口 `approve_numeric_despite_dispute`）、`measurement_receipt` 保留证据摘要、`_verify_turn_outcomes` 争议提示与目标模式按争议 ID 精确降级。
 - **2B 插件静态检查**：已更新 [projects.py](../../bandscope/kernel/projects.py)。`ProjectCheck` 新增结构化、按路径/行列/规则排序去重的 `diagnostics[]`（1 起 Unicode 字符列）；单次 AST 扫描新增 `private_import`（错误）、`blocking_activate`（警告）、`unguarded_slot`（警告），保留既有规则并修正 `import_folder` 将含 `bandscope.builtin.` 的诊断误标为 `reserved` 的问题。
 - **文档与测试**：已同步 [Agent 使用说明](../development/agent.md) 与 [插件开发](../development/plugins.md)；新增 [test_agent_evidence_and_review.py](../../tests/builtin/test_agent_evidence_and_review.py)（S1–S9）与 [test_plugin_static_checks.py](../../tests/kernel/test_plugin_static_checks.py)（P1–P5）。
-- **验证状态**：离线验收 S1–S9、P1–P5 与 4 个官方插件静态兼容检查均通过；`compileall`、`BANDSCOPE_INVARIANTS_STRICT=1` 架构守护、工具目录审查（19 plugins / 100 tools / missing `[]`）与全目录分进程回归（11 个目录共 3,198 个用例，详见 `.local/logs/phase2-regression.log`）全部通过。模型端到端成对盲测、人工视觉复核与冻结包验收未执行（本轮仅离线代码实施与回归）。
+- **验证状态**：离线验收 S1–S9、P1–P5 与 4 个官方插件静态兼容检查均通过；`compileall`、`BANDSCOPE_INVARIANTS_STRICT=1` 架构守护、工具目录审查（19 plugins / 100 tools / missing `[]`）与全目录分进程回归（11 个目录共 3,198 个用例，详见 `.local/logs/phase2-regression.log`）全部通过。v2.0.3 发布前（2026-12-20）按目录复跑 **3,294 项全绿**（日志 `.local/logs/regress-2.0.3-*.log`），本阶段随 v2.0.3 发布。模型端到端成对盲测、人工视觉复核与冻结包验收未执行（本轮仅离线代码实施与回归）。

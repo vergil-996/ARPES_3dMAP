@@ -1,6 +1,6 @@
 # BandScope Agent 通用交互与任务恢复优化计划
 
-**已完成 Stages 0–5 离线实施与 Stage 6 自动化回归；真实模型盲测与桌面窗口人工验收待执行。** 本文是该项优化的实施状态主记录。已核对代码、在隔离环境完成实现与回归。真实模型盲测和真实桌面窗口验收尚未执行，不记为已通过。
+**已完成 Stages 0–5 离线实施与 Stage 6 自动化回归，已随 v2.0.3 发布（2026-12-20）；真实模型盲测与桌面窗口人工验收待执行。** 本文是该项优化的实施状态主记录。已核对代码、在隔离环境完成实现与回归。真实模型盲测和真实桌面窗口验收尚未执行，不记为已通过。
 
 让 BandScope Agent 在各类任务中识别需要用户决定的事项，遇到中断时说清原因和下一步。用户从对话和浮标就能判断任务进度、是否需要操作，以及哪些结果已经验证。
 
@@ -174,8 +174,12 @@ foreach ($dir in $dirs) {
 | `tests/builtin` 全量 | `.local/logs/regress_builtin.log` | 1783/1785 通过；2 项失败均在未改动的 [`test_calibration_plugin.py`](../../tests/builtin/test_calibration_plugin.py)（既有工作区 `theme.py` 将硬编码色值改为 `palette(window-text)` / `palette(link)` 所致，与本任务无关） |
 | 空白/冲突检查 | `git diff --check` | **通过**（exit 0） |
 
+### 发布回归补充（2026-12-20）
+
+- 随 v2.0.3 发布前按目录重跑 **3,294 项全绿**：`builtin` 1,805、`integration` 97（直接通过，未启用 `BANDSCOPE_SMOKE=1`），其余目录与上表一致；日志 `.local/logs/regress-2.0.3-*.log`。
+- 上表 2 项 `test_calibration_plugin.py` 主题样式断言已按当前 `palette(...)` 实现改为核对 `theme.card_title_qss()` / `field_label_qss()`，随 v2.0.3 发布；不再作为未结失败保留。
+
 ### 未执行项与下一步
 
 - **真实模型盲测**：尚未在获准调用的真实模型上执行 12 组对照盲测（本机无授权在线模型凭据与盲测调用许可）。
 - **真实桌面窗口验收**：尚未在真实 Windows 桌面 GUI 窗口中人工核对多会话左栏单击、搜索、新建、草稿、深浅主题与缩放手感及浮标定位动画。
-- **既有无关失败**：`test_calibration_plugin.py` 2 项主题样式断言失败来自工作区既有未提交 `theme.py` 改动，未越权修改。
