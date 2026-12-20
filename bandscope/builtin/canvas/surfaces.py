@@ -1503,8 +1503,13 @@ class BuiltinSurface2D:
     # ---- 主题 / 聚焦 / 状态 -------------------------------------------
     def apply_theme(self, _theme_name: str = "") -> None:
         try:
-            self.figure.set_facecolor(theme.CANVAS_BG)
-            self.ax.set_facecolor(theme.CANVAS_BG)
+            bg = theme.CANVAS_BG
+            if getattr(self, "_last_theme_bg", None) == bg:
+                self.canvas.sync_background()
+                return
+            self._last_theme_bg = bg
+            self.figure.set_facecolor(bg)
+            self.ax.set_facecolor(bg)
             self.canvas.sync_background()
             self.canvas.draw_idle()
         except Exception:
@@ -3415,7 +3420,11 @@ class BuiltinSurface3D:
     def apply_theme(self, _theme_name: str = "") -> None:
         if self.native_backend and self.plotter is not None:
             try:
-                self.plotter.set_background(theme.CANVAS_BG)
+                bg = theme.CANVAS_BG
+                if getattr(self, "_last_theme_bg", None) == bg:
+                    return
+                self._last_theme_bg = bg
+                self.plotter.set_background(bg)
                 self.plotter.render()
             except Exception:
                 pass

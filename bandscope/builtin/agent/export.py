@@ -130,7 +130,8 @@ def _clip(text, where, truncations):
     return cut + f"…[已截断 {lost} 字节]"
 
 
-_SOURCE_KEYS = frozenset({"source", "source_code", "code", "script", "content"})
+_ALWAYS_OMIT_SOURCE_KEYS = frozenset({"source", "source_code", "script", "old_text", "new_text", "snippet", "diff"})
+_SOURCE_KEYS = _ALWAYS_OMIT_SOURCE_KEYS | frozenset({"code", "content", "reasoning_content"})
 _IMAGE_KEYS = frozenset({"image", "images", "image_data", "image_url", "png", "data_url",
                          "base64", "attachment", "attachments"})
 _ARRAY_KEYS = frozenset({"values", "data", "array", "samples", "trace"})
@@ -158,14 +159,17 @@ def _number_count(value, depth=0):
     return 0
 
 
-def _strip_sensitive(value, key="", scan_base64=True):
-    """Remove full source code, image payloads and raw numeric arrays before redaction."""
+def _strip_sensitive(value, key="", scan_base64=True, omit_all_content=False):
+    """Remove full source code, snippets, diffs, image payloads and raw numeric arrays."""
     if isinstance(value, dict):
         clean = {}
         for name, item in value.items():
             lowered = name.lower() if isinstance(name, str) else ""
+            if lowered in _ALWAYS_OMIT_SOURCE_KEYS and isinstance(item, str) and item:
+                clean[name] = "<源码已省略>"
+                continue
             if lowered in _SOURCE_KEYS and isinstance(item, str) and (
-                    len(item) > 80 or "\n" in item or lowered in ("source", "source_code", "script")):
+                    omit_all_content or len(item) > 80 or "\n" in item):
                 clean[name] = "<源码已省略>"
                 continue
             if lowered in _IMAGE_KEYS and item not in (None, "", False):
@@ -174,18 +178,34 @@ def _strip_sensitive(value, key="", scan_base64=True):
             if _number_count(item) > 32:
                 clean[name] = {"omitted": "raw_array", "length": _number_count(item)}
                 continue
-            clean[name] = _strip_sensitive(item, lowered, scan_base64)
+            clean[name] = _strip_sensitive(item, lowered, scan_base64, omit_all_content=omit_all_content)
         return clean
     if isinstance(value, list):
         if _number_count(value) > 32:
             return {"omitted": "raw_array", "length": _number_count(value)}
-        return [_strip_sensitive(item, key, scan_base64) for item in value]
+        return [_strip_sensitive(item, key, scan_base64, omit_all_content=omit_all_content) for item in value]
     if isinstance(value, str):
         if value.startswith("data:image/"):
             return "<图片已省略>"
         if scan_base64 and len(value) >= 512 and _BASE64_TEXT.fullmatch(value):
             return "<数据已省略>"
     return value
+
+
+def _sanitize_json_string(raw, *, omit_all_content=True):
+    if not isinstance(raw, str) or not raw:
+        return raw
+    stripped = raw.lstrip()
+    if not stripped or stripped[0] not in ("{", "["):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw
+    if not isinstance(parsed, (dict, list)):
+        return raw
+    cleaned = _strip_sensitive(parsed, scan_base64=False, omit_all_content=omit_all_content)
+    return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
 
 
 def _clean(value, secrets, hits, truncations, where):
@@ -271,12 +291,28 @@ def transcript(record):
         lines.append("（无：此会话在记录轮次元数据之前保存，或只有外部 MCP 调用。）")
     for turn in turns:
         requests = turn.get("requests") or []
+        usage_src = turn.get("usage_source") or "未知"
+        resp_mode = turn.get("response_mode") or "未知"
+        caps = turn.get("capabilities")
+        cap_line = ""
+        if isinstance(caps, dict) and caps:
+            cap_line = (
+                f" · 预设 {caps.get('preset', '未知')}"
+                f" · 工具 {caps.get('tool_calling', '未知')}"
+                f" · 视觉 {caps.get('vision', '未知')}"
+                + (f"（{caps.get('image_role')}）" if caps.get("vision") and caps.get("image_role") else "")
+                + f" · 推理 {caps.get('reasoning_format', '未知')}"
+                + f" · 输出字段 {caps.get('output_field', '未知')}"
+                + f" · 流式用量 {caps.get('stream_usage', '未知')}"
+            )
         lines += [
             f"### 第 {turn.get('index', 0) + 1} 轮 · {_clock(turn.get('started'))} → {_clock(turn.get('ended'))}",
             "",
             f"- 模型：{turn.get('model', '')} @ {turn.get('endpoint_host', '')} · 思考强度 {turn.get('effort', '')}"
+            f" · 响应格式 {resp_mode} · 用量来源 {usage_src}"
             f" · 授权 {turn.get('grant_mode', '')} · 仅问答 {turn.get('chat_only', False)}"
-            f" · 授权来源数 {turn.get('source_count', 0)}",
+            f" · 授权来源数 {turn.get('source_count', 0)}"
+            + cap_line,
             f"- 提示词指纹 {turn.get('prompt_fingerprint', '')} · 工具指纹 {turn.get('tool_fingerprint', '')}"
             f" · 提供的工具 {len(turn.get('tools') or [])} 个",
             f"- 请求 {len(requests)} 次 · tokens {turn.get('tokens', 0)}"
@@ -287,9 +323,22 @@ def transcript(record):
         ]
         for item in requests:
             error = f" · 错误 {item['error']}" if item.get("error") else ""
-            lines.append(f"  - 请求 {_clock(item.get('started'))} · {item.get('total_tokens', 0)} tokens"
+            retry = ""
+            attempts = item.get("attempt_count")
+            if isinstance(attempts, int) and attempts > 1:
+                reason = item.get("last_retry_reason") or ""
+                wait_ms = item.get("retry_wait_ms") or 0
+                retry = f" · 尝试 {attempts} 次（等待 {wait_ms} ms" + (f"，{reason}" if reason else "") + "）"
+            src_label = {"reported": "实报", "estimated": "估算", "unknown": "未知"}.get(
+                str(item.get("usage_source") or ""), "未知"
+            )
+            req_tokens = (
+                "未知" if src_label == "未知" and int(item.get("total_tokens", 0) or 0) == 0
+                else f"{item.get('total_tokens', 0)} tokens（{src_label}）"
+            )
+            lines.append(f"  - 请求 {_clock(item.get('started'))} · {req_tokens}"
                          f" · 结束原因 {item.get('finish_reason') or '-'}"
-                         f" · 工具调用 {item.get('tool_calls', 0)} · 图片 {item.get('images', 0)}{error}")
+                         f" · 工具调用 {item.get('tool_calls', 0)} · 图片 {item.get('images', 0)}{retry}{error}")
         for item in turn.get("compactions") or []:
             lines.append(f"  - 压缩 {_clock(item.get('time'))} · 替换 {item.get('replaced', 0)} 条"
                          f" · 摘要 {'成功' if item.get('summarized') else '失败'}"
@@ -379,6 +428,7 @@ def build(session, *, note="", secrets=(), context=None, generated_at=None):
     generated_at = time.time() if generated_at is None else float(generated_at)
     hits, truncations = {}, []
     data = jsonable(session.to_dict())
+    data.pop("recipient_contexts", None)  # Local recovery cache, never part of a diagnostic export.
     for entry in data.get("entries") or []:
         if isinstance(entry, dict) and entry.get("kind") in (
                 "question", "plan", "goal", "plugin", "skill", "choice"):
@@ -386,9 +436,29 @@ def build(session, *, note="", secrets=(), context=None, generated_at=None):
             entry.clear()
             entry.update(sanitized)
         elif isinstance(entry, dict) and entry.get("kind") == "tool":
+            tool_name = str(entry.get("name") or "")
+            omit_content = tool_name in (
+                "search_project_files", "read_project_file", "write_project_file",
+                "edit_project_file", "diff_project", "run_oneshot_code",
+            )
             for field in ("args", "result"):
                 if isinstance(entry.get(field), dict):
-                    entry[field] = _strip_sensitive(entry[field], scan_base64=False)
+                    entry[field] = _strip_sensitive(
+                        entry[field], scan_base64=False, omit_all_content=omit_content
+                    )
+    for message in data.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        message.pop("reasoning_content", None)
+        role = message.get("role")
+        if role == "tool" and isinstance(message.get("content"), str):
+            message["content"] = _sanitize_json_string(message["content"], omit_all_content=True)
+        elif role == "assistant" and isinstance(message.get("tool_calls"), list):
+            for call in message["tool_calls"]:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    fn = call["function"]
+                    if isinstance(fn.get("arguments"), str):
+                        fn["arguments"] = _sanitize_json_string(fn["arguments"], omit_all_content=True)
     if isinstance(data.get("task"), dict):
         data["task"] = _strip_sensitive(data["task"])
     record = _clean(data, tuple(secrets), hits, truncations, "session")

@@ -148,6 +148,9 @@ class _AxisTitleDialogBase(QDialog):
         self.setStyleSheet(self._stylesheet())
         self._restored = False
 
+    def apply_theme(self) -> None:
+        self.setStyleSheet(self._stylesheet())
+
     @staticmethod
     def _stylesheet() -> str:
         return (

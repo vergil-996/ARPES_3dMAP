@@ -107,7 +107,8 @@ def _validate(value: Any, rule: Mapping[str, Any], key: str) -> None:
     else:
         text = value if isinstance(value, str) else ""
         minimum = rule.get("minLength", 1)
-        valid = (isinstance(value, str) and (not text or text.strip())
+        allow_blank = (minimum == 0 and key == "new_text")
+        valid = (isinstance(value, str) and (allow_blank or not text or text.strip())
                  and minimum <= len(text) <= rule.get("maxLength", 128)
                  and ("pattern" not in rule or (minimum == 0 and not text)
                       or re.fullmatch(rule["pattern"], text)))
@@ -137,6 +138,23 @@ class Tool:
         _validate(args, self.schema(), "arguments")
         if "project_id" in self.properties and "path" in args:
             _check_relative_path(args.get("path"))
+        if "query" in self.properties and "project_id" in self.properties and "query" in args:
+            query = args.get("query")
+            if isinstance(query, str) and ("\n" in query or "\r" in query):
+                raise invalid("query", "1–256 个字符的非空白单行文本", "invalid_value")
+        if "start_line" in self.properties and "end_line" in self.properties:
+            has_start = "start_line" in args
+            has_end = "end_line" in args
+            if has_start != has_end:
+                missing_key = "end_line" if has_start else "start_line"
+                raise invalid(missing_key, "分段读取须同时提供 start_line 与 end_line", "missing_field")
+            if has_start and has_end:
+                start_line = args.get("start_line")
+                end_line = args.get("end_line")
+                if start_line > end_line:
+                    raise invalid("end_line", "须满足 1 ≤ start_line ≤ end_line", "invalid_value")
+                if end_line - start_line + 1 > 200:
+                    raise invalid("end_line", "单次最多请求 200 行", "invalid_value")
         if "questions" in self.properties and "questions" in args:
             _check_questions(args.get("questions"))
         if "criteria" in self.properties and "status" in self.properties:
@@ -250,12 +268,12 @@ def _check_oneshot(args: Mapping[str, Any]) -> None:
 
 _AUTHORING_READ = frozenset({
     "query_plugin_api", "inspect_plugin_contracts", "list_projects", "find_project",
-    "read_project_file", "diff_project", "check_project",
+    "search_project_files", "read_project_file", "diff_project", "check_project",
 })
 _MUTATING = frozenset({
     "manage_view", "create_result", "export_1d", "export_map", "run_plugin_action",
-    "run_oneshot_code", "write_project_file", "delete_project_file", "test_project",
-    "load_project", "reload_project", "rollback_project", "operate_control",
+    "run_oneshot_code", "write_project_file", "edit_project_file", "delete_project_file",
+    "test_project", "load_project", "reload_project", "rollback_project", "operate_control",
     "commit_result",
 })
 _INTERACTION_TOOLS = ("ask_user", "present_plan", "update_goal", "propose_skill")
@@ -335,6 +353,17 @@ MEASUREMENT = {
     "border": {"type": "integer", "minimum": 1, "maximum": 16},
 }
 RESULT_REF = {**VERSIONED, "result_id": TEXT}
+REVIEW_SPEC = {
+    "type": "object",
+    "properties": {
+        "signal_id": TEXT,
+        "control": {"type": "string", "enum": ["border", "region", "layer"]},
+        "control_id": TEXT,
+        "expected": {"type": "string", "enum": ["higher", "lower"]},
+    },
+    "required": ("signal_id", "control", "expected"),
+    "additionalProperties": False,
+}
 
 ONESHOT_INPUT = {
     "type": "object",
@@ -407,6 +436,19 @@ CRITERION = {
     "required": ("id", "text", "state"),
 }
 
+FILE_SHA256 = {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64,
+                "description": "目标文件完整原始字节的小写 SHA-256（来自最近一次 read_project_file 或 search_project_files 的 file_digest），不能是片段摘要、工程摘要或空串"}
+EDIT_ITEM = {
+    "type": "object",
+    "properties": {
+        "old_text": {"type": "string", "minLength": 1, "maxLength": 8192,
+                     "description": "精确字面匹配的旧文本（含非空白字符，区分大小写、缩进与行尾）"},
+        "new_text": {"type": "string", "minLength": 0, "maxLength": 8192,
+                     "description": "替换后的新文本（可为空串表示删除；插入时把唯一锚点保留在新文本中）"},
+    },
+    "required": ("old_text", "new_text"),
+    "additionalProperties": False,
+}
 PROJECT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -457,16 +499,17 @@ _TOOL_DICT: Dict[str, Tool] = {
         MEASUREMENT, ("operation",), op_class=AuthorizationClass.READ,
     ),
     "preview": Tool(
-        "查看临时测量结果；image=true 时只生成一次预览 PNG（不登记页面）。",
-        {**RESULT_REF, "image": {"type": "boolean"}}, ("result_id",),
+        "查看临时测量结果及证据摘要；image=true 时只生成一次预览 PNG；提供 review 时执行只读候选-对照均值方向复核（不登记页面）。",
+        {**RESULT_REF, "image": {"type": "boolean"}, "review": REVIEW_SPEC}, ("result_id",),
         op_class=AuthorizationClass.READ,
     ),
     "commit_result": Tool(
         "把已核验的临时结果登记为结果页：scan 曲线提交为 slice_dos，X/Y/E 法向二维投影提交为 slice_yz/slice_xz/slice_xy。"
-        "必须给出判据 criterion；不改变当前焦点视图。",
+        "必须给出判据 criterion；自主定位复核时附带 review_id；存在未解决争议时会暂停写入。不改变当前焦点视图。",
         {**RESULT_REF, "request_id": REQUEST,
          "artifact": {"type": "string", "enum": ["slice_xy", "slice_xz", "slice_yz", "slice_dos"]},
-         "criterion": TEXT},
+         "criterion": TEXT,
+         "review_id": TEXT},
         ("result_id", "request_id", "artifact", "criterion"),
         op_class=AuthorizationClass.SENSITIVE,
     ),
@@ -577,14 +620,53 @@ _TOOL_DICT: Dict[str, Tool] = {
         "按名称查找本机制作的插件工程。只读。",
         {"name": {**TEXT, "maxLength": 120}}, ("name",), op_class=AuthorizationClass.READ,
     ),
-    "read_project_file": Tool(
-        "读取工程内单个相对文件及内容摘要（供后续带基线写入）。只读。",
-        {"project_id": PROJECT_ID, "path": REL_PATH}, ("project_id", "path"),
+    "search_project_files": Tool(
+        "在当前绑定工程内按字面或单行正则逐行搜索文本，返回匹配行位置、裁剪后的上下文与整文件 SHA-256（file_digest）。"
+        "每行只报首个命中，按路径/行/列稳定排序，回执上限 32 KiB。只读，不修改工程。",
+        {
+            "project_id": PROJECT_ID,
+            "query": {"type": "string", "minLength": 1, "maxLength": 256,
+                      "description": "1–256 个字符的非空白单行文本；默认字面匹配，区分大小写"},
+            "regex": {"type": "boolean"},
+            "path": REL_PATH,
+            "context_lines": {"type": "integer", "minimum": 0, "maximum": 2},
+            "max_results": {"type": "integer", "minimum": 1, "maximum": 50},
+            "offset": {"type": "integer", "minimum": 0},
+        },
+        ("project_id", "query"),
         op_class=AuthorizationClass.READ,
+    ),
+    "read_project_file": Tool(
+        "读取当前工程内单个相对文件及整文件摘要 file_digest（供后续带基线写入或局部编辑）。"
+        "省略 start_line/end_line 时读取整文件（保留兼容）；同时提供时按 1 起行号分段读取（单次最多 200 行，回执上限 32 KiB）。只读。",
+        {
+            "project_id": PROJECT_ID,
+            "path": REL_PATH,
+            "start_line": {"type": "integer", "minimum": 1},
+            "end_line": {"type": "integer", "minimum": 1},
+        },
+        ("project_id", "path"),
+        op_class=AuthorizationClass.READ,
+    ),
+    "edit_project_file": Tool(
+        "对当前绑定工程内的已有 UTF-8 文本文件做同文件多处精确字面替换（1–8 项，每项 old_text/new_text 各不超过 8,192 字符）。"
+        "全部旧文本须在同一原文上唯一命中且互不重叠，否则整组不写。优先用于大文件局部修复；"
+        "注意模型单次工具参数 JSON 总长（含外壳与转义）仍受 65,536 字符限制。必须提供整文件 file_digest 作为 baseline。",
+        {
+            "project_id": PROJECT_ID,
+            "path": REL_PATH,
+            "baseline": FILE_SHA256,
+            "request_id": REQUEST,
+            "edits": {"type": "array", "items": EDIT_ITEM, "minItems": 1, "maxItems": 8},
+        },
+        ("project_id", "path", "baseline", "request_id", "edits"),
+        op_class=AuthorizationClass.PROJECT_EDIT,
     ),
     "write_project_file": Tool(
         "写入工程内单个相对文件；写入前核对基线摘要防覆盖外部修改。创建新工程时 baseline 为空串、"
-        "path 为 plugin.json 且 content 为完整 2.0 清单。保留修订快照。",
+        "path 为 plugin.json 且 content 为完整 2.0 清单。保留修订快照。"
+        "整文件内容声明上限为 262,144 字符，但模型单次工具参数 JSON 总长（含外壳与转义）受 65,536 字符限制；"
+        "修改已有大文件请优先使用 search_project_files + 分段 read_project_file + edit_project_file。",
         PROJECT_SCHEMA["properties"], ("project_id", "path", "content", "baseline", "request_id"),
         op_class=AuthorizationClass.PROJECT_EDIT,
     ),
@@ -694,29 +776,55 @@ ANALYSIS_TOOLS = ("get_workspace", "describe_page", "observe_plot", "measure", "
                   "run_plugin_action", "inspect_plugin_contracts", "run_oneshot_code")
 PLUGIN_ACTION_TOOLS = ("list_plugin_actions", "describe_plugin_action", "run_plugin_action")
 AUTHORING_TOOLS = ("query_plugin_api", "inspect_plugin_contracts", "list_projects", "find_project",
-                   "read_project_file", "write_project_file", "delete_project_file", "diff_project",
-                   "check_project", "test_project", "test_plugin_interaction", "load_project",
-                   "reload_project", "rollback_project", "request_install_project")
+                   "search_project_files", "read_project_file", "write_project_file", "edit_project_file",
+                   "delete_project_file", "diff_project", "check_project", "test_project",
+                   "test_plugin_interaction", "load_project", "reload_project", "rollback_project",
+                   "request_install_project")
 TASK_TOOLS = ("task_status", "task_stop")
 PLAN_ANALYSIS_TOOLS = frozenset({"get_workspace", "describe_page", "observe_plot", "measure",
                                  "preview", "inspect_controls", "run_selection_edc",
                                  "list_plugin_actions", "describe_plugin_action",
                                  "inspect_plugin_contracts", "task_status", "task_stop"})
 PLAN_AUTHORING_TOOLS = frozenset({"query_plugin_api", "inspect_plugin_contracts", "list_projects",
-                                  "find_project", "read_project_file", "diff_project",
-                                  "check_project", "task_status", "task_stop"})
+                                  "find_project", "search_project_files", "read_project_file",
+                                  "diff_project", "check_project", "task_status", "task_stop"})
 WORK_MODES = ("analysis", "authoring")
 BUILTINS = (None, "plan", "goal")
 
 
+def _tighten_measure_no_vision(tool: Tool) -> Tool:
+    """Return a shallow copy of ``measure`` without image-pointing fields (never mutates TOOLS)."""
+    props = {k: v for k, v in tool.properties.items() if k not in ("image_id", "panel", "region")}
+    desc = (
+        "在页面快照上做只读临时数值测量（不登记页面、不改页面状态）。operation：stats（求和/均值/计数，可选 border 背景对照）、"
+        "profile（沿 axis 求和并报告峰值与半高位置）、peaks（投影找极值，可给 layers/extrema）、map（沿 axis 投影二维图）、"
+        "scan（逐帧求空间积分，保留扫描轴，需要 4D 扫描数据）。ranges 以绝对索引或物理单位包含两端；boxes 为 roi_axes 顺序的"
+        "并集盒框（按索引，grouped=true 时逐框逐层返回峰位及轴坐标范围）[A下限,A上限,B下限,B上限]。当前模型未启用视觉，不支持按图定位。"
+    )
+    return Tool(desc, props, tool.required, interaction=tool.interaction,
+                op_class=tool.op_class, version=tool.version)
+
+
+def _tighten_preview_no_vision(tool: Tool) -> Tool:
+    """Return a shallow copy of ``preview`` without ``image`` flag (never mutates TOOLS)."""
+    props = {k: v for k, v in tool.properties.items() if k != "image"}
+    desc = "查看临时测量结果及证据摘要；提供 review 时执行只读候选-对照均值方向复核（不登记页面）。当前模型未启用视觉，不支持生成或发送预览图。"
+    return Tool(desc, props, tool.required, interaction=tool.interaction,
+                op_class=tool.op_class, version=tool.version)
+
+
 def toolset(work_mode: str, builtin: Optional[str] = None, *, oneshot: bool = False,
             plugin_actions: Any = (), chat_only: bool = False,
-            extra_tools: Optional[Mapping[str, Tool]] = None) -> Dict[str, Tool]:
-    """Single pure source of the offered tool vocabulary for one turn and mode."""
+            extra_tools: Optional[Mapping[str, Tool]] = None,
+            tool_calling: bool = True,
+            vision: bool = True) -> Dict[str, Tool]:
+    """Single pure source of the offered tool vocabulary for one turn, mode and capability."""
     if work_mode not in WORK_MODES:
         raise ValueError("Unknown work mode: " + str(work_mode))
     if builtin not in BUILTINS:
         raise ValueError("Unknown built-in Skill: " + str(builtin))
+    if not tool_calling:
+        return {}
     pool: Dict[str, Tool] = dict(TOOLS)
     for key, value in (extra_tools or {}).items():
         if isinstance(value, Tool):
@@ -732,9 +840,34 @@ def toolset(work_mode: str, builtin: Optional[str] = None, *, oneshot: bool = Fa
             names.add("run_oneshot_code")
     else:
         names = set(AUTHORING_TOOLS) | set(INTERACTION_TOOLS) | set(TASK_TOOLS)
+    if not vision:
+        names.discard("observe_plot")
     chosen = {name: pool[name] for name in sorted(names) if name in pool}
+    if not vision:
+        if "measure" in chosen:
+            chosen["measure"] = _tighten_measure_no_vision(chosen["measure"])
+        if "preview" in chosen:
+            chosen["preview"] = _tighten_preview_no_vision(chosen["preview"])
     if builtin == "plan" and "export_1d" in chosen:
         pass
+    return chosen
+
+
+def chat_toolset(work_mode: str, builtin: Optional[str] = None, *, oneshot: bool = False,
+                 plugin_actions: Any = (), chat_only: bool = False,
+                 extra_tools: Optional[Mapping[str, Tool]] = None,
+                 tool_calling: bool = True,
+                 vision: bool = True,
+                 include_internal_check: bool = True) -> Dict[str, Tool]:
+    """Built-in chat tool composition; adds the private requirement-check tool without mutating TOOLS."""
+    chosen = toolset(
+        work_mode, builtin, oneshot=oneshot, plugin_actions=plugin_actions,
+        chat_only=chat_only, extra_tools=extra_tools,
+        tool_calling=tool_calling, vision=vision,
+    )
+    if include_internal_check and tool_calling and not chat_only:
+        from .requirements import INTERNAL_CHECK_TOOL, INTERNAL_CHECK_TOOL_NAME
+        chosen[INTERNAL_CHECK_TOOL_NAME] = INTERNAL_CHECK_TOOL
     return chosen
 
 

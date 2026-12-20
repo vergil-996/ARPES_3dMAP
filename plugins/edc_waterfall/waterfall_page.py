@@ -30,7 +30,7 @@ from .edc import (
 
 PAGE_KIND = "edc_waterfall:waterfall"
 DISPLAY_NAME = "EDC 瀑布图"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.1"
 PAGE_SCHEMA_VERSION = 1
 EXPORT_FORMATS = ("npz", "json")
 RESERVED_PREFIX = "__bandscope_"
@@ -238,7 +238,40 @@ class _WaterfallViewController:
             self._canvas.draw_idle()
 
     def on_theme_changed(self, theme_name: str) -> None:
-        self.render()
+        axes = getattr(self, "_axes", None)
+        figure = getattr(self, "_figure", None)
+        canvas = getattr(self, "_canvas", None)
+        if axes is None or figure is None:
+            self.render()
+            return
+        try:
+            from bandscope.ui import theme
+
+            bg = theme.CANVAS_BG
+            text_color = theme.TEXT_1
+            grid_color = theme.BORDER_HEX
+            accent_color = theme.ACCENT
+        except Exception:
+            self.render()
+            return
+        figure.set_facecolor(bg)
+        axes.set_facecolor(bg)
+        for line in axes.lines:
+            line.set_color(accent_color)
+        for artist in axes.texts:
+            artist.set_color(text_color)
+        axes.title.set_color(text_color)
+        axes.xaxis.label.set_color(text_color)
+        axes.yaxis.label.set_color(text_color)
+        axes.tick_params(colors=text_color)
+        axes.grid(True, color=grid_color, linewidth=0.5, alpha=0.35)
+        for spine in axes.spines.values():
+            spine.set_color(grid_color)
+        if canvas is not None:
+            sync_bg = getattr(canvas, "sync_background", None)
+            if callable(sync_bg):
+                sync_bg()
+            canvas.draw_idle()
 
     def on_view_focus_changed(self, focused: bool) -> None:
         return None

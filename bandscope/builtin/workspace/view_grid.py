@@ -474,9 +474,10 @@ class ViewPlaceholder(QFrame):
 
     def apply_theme(self):
         """主题切换：边框与文字颜色按新主题重画。"""
-        accent = theme.ACCENT if self._highlighted else theme.TEXT_3
-        self.label.setStyleSheet(
-            f"color: {accent}; background: transparent; font-size: 11px;"
+        accent = theme._qss_color("ACCENT") if self._highlighted else theme._qss_color("TEXT_3")
+        theme.set_stylesheet_if_changed(
+            self.label,
+            f"color: {accent}; background: transparent; font-size: 11px;",
         )
         self.update()
 
@@ -591,7 +592,8 @@ class ViewGrid(QWidget):
 
     # ---------------------------------------------------------------- 外观
     def _apply_style(self):
-        self.setStyleSheet(
+        theme.set_stylesheet_if_changed(
+            self,
             """
             QWidget#view_grid {
                 background-color: %(BG0)s;
@@ -626,16 +628,15 @@ class ViewGrid(QWidget):
             }
             """
             % {
-                "BG0": theme.BG_0,
-                "BG2": theme.BG_2,
-                "BORD": theme.BORDER_HEX,
-                "CANVAS": theme.CANVAS_BG,
-                "T2": theme.TEXT_2,
-                "T3": theme.TEXT_3,
-                "ACC": theme.ACCENT,
+                "BG0": theme._qss_color("BG_0"),
+                "BG2": theme._qss_color("BG_2"),
+                "BORD": theme._qss_color("BORDER_HEX"),
+                "T2": theme._qss_color("TEXT_2"),
+                "T3": theme._qss_color("TEXT_3"),
+                "ACC": theme._qss_color("ACCENT"),
                 "DANGER": theme.DANGER,
                 "DANGER_SOFT": theme.DANGER_SOFT,
-            }
+            },
         )
 
     def paintEvent(self, event):

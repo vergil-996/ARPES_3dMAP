@@ -175,7 +175,7 @@ class WindowLayoutSessionTests(Phase5AgentCase):
         menu = dialog._session_menu_for(dialog.sessions.visualItemRect(row_item).center())
         self.assertIsNotNone(menu)
         texts = [action.text() for action in menu.actions()]
-        self.assertEqual(texts, ["重命名", "导出…", "删除"])
+        self.assertEqual(texts, ["重命名", "导出…", "归档", "删除"])
         # 右键不改当前会话；重命名作用于指针所在行。
         self.assertEqual(dialog._session_id(), before_id)
         with mock.patch.object(QtWidgets.QInputDialog, "getText", return_value=("改名后的第三", True)):
@@ -197,6 +197,41 @@ class WindowLayoutSessionTests(Phase5AgentCase):
         blank_item = next(dialog.sessions.item(i) for i in range(dialog.sessions.count())
                           if dialog.sessions.item(i).data(QtCore.Qt.UserRole) == blank.id)
         self.assertIsNone(dialog._session_menu_for(dialog.sessions.visualItemRect(blank_item).center()))
+
+    def test_archive_and_restore_session(self):
+        session, = self.seed_sessions(["历史记录"], entries=[{"kind": "user", "text": "问题"}])
+        dialog = self.make_dialog()
+        dialog._select_session(session.id)
+        def toggle(label):
+            rect = dialog.sessions.visualItemRect(dialog.sessions.currentItem())
+            menu = dialog._session_menu_for(rect.center())
+            next(action for action in menu.actions() if action.text() == label).trigger()
+        toggle("归档")
+        self.assertTrue(self.ar.sessions_store.load(session.id).archived)
+        self.assertNotEqual(dialog._session_id(), session.id)
+        self.assertFalse(dialog.sessions.findItems(session.title, QtCore.Qt.MatchExactly))
+        dialog.archive_filter.click()
+        self.assertEqual(dialog.sessions.count(), 1)
+        dialog._select_session(session.id)
+        toggle("取消归档")
+        restored = self.ar.sessions_store.load(session.id)
+        self.assertFalse(restored.archived)
+        self.assertEqual(restored.entries[0]["text"], "问题")
+        self.assertFalse(dialog.archive_filter.isChecked())
+
+    def test_finished_legacy_reply_does_not_resume_interrupted_work(self):
+        session, = self.seed_sessions(["旧会话"], task={"state": "running", "updated": 10},
+                                      entries=[{"kind": "assistant", "text": "答复", "time": 12}])
+        request = {"finish_reason": "stop", "ended": 11, "tool_calls": 0}
+        session.turns = [{"requests": [request]}]
+        for extra, expected in [({}, "done"), ({"updated": 13}, "running"),
+                                ({"pending": [{"status": "unverified"}]}, "running"),
+                                ({"state": "paused"}, "paused"), ({"phase": ""}, "running"),
+                                ({"background": {"job": {"state": "running"}}}, "running")]:
+            with self.subTest(extra=extra):
+                session.task = {"state": "running", "updated": 10, **extra}
+                self.ar.sessions_store.save(session)
+                self.assertEqual(self.ar.sessions_store.load(session.id).task["state"], expected)
 
     def test_g6_006_delete_confirmation_accept_reject(self):
         seeded = self.seed_sessions(["保留", "待删"])
@@ -273,14 +308,54 @@ class WindowLayoutSessionTests(Phase5AgentCase):
         self.assertIn(time.strftime("%Y-%m-%d", time.localtime(now)), plain_row.toolTip())
         self.assertIn("当前会话", plain_row.toolTip())
         running_row = row_for(running.id)
-        self.assertEqual(running_row.text(), "● 未完成会话（未完成）")
+        self.assertEqual(running_row.text(), "未完成会话（未完成）")
+        self.assertTrue(running_row.data(QtCore.Qt.UserRole + 1))
+        self.assertFalse(plain_row.data(QtCore.Qt.UserRole + 1))
         self.assertIn("未完成任务", running_row.toolTip())
         self.assertIn("执行中", running_row.toolTip())
         unread_row = row_for(unread.id)
-        self.assertTrue(unread_row.text().startswith("● "))
+        self.assertEqual(unread_row.text(), "未读会话")
+        self.assertTrue(unread_row.data(QtCore.Qt.UserRole + 1))
         self.assertIn("有新消息", unread_row.toolTip())
         self.assertIn("模式：", unread_row.toolTip())
         self.ar.clear_unread(unread.id)
+
+    def test_switch_reuses_recent_transcript_without_scanning_other_sessions_or_projects(self):
+        rows = [self.tool_entry("get_workspace", summary=f"第{i}步") for i in range(100)]
+        rows.append({"kind": "reasoning", "text": "思考过程" * 50000})
+        heavy, = self.seed_sessions(["长会话"], entries=rows)
+        b, c, d = self.seed_sessions(["乙", "丙", "丁"], entries=[{"kind": "user", "text": "提问"}])
+        dialog = self.make_dialog()
+        with mock.patch.object(self.ar.projects, "list_projects", wraps=self.ar.projects.list_projects) as projects, \
+                mock.patch.object(self.ar.sessions_store, "load", wraps=self.ar.sessions_store.load) as read:
+            self.assertTrue(dialog._select_session(heavy.id))
+            self.app.processEvents()
+            self.app.processEvents()
+            feed = dialog.feed_scroll
+            fold = dialog.feed.findChild(QtWidgets.QWidget, "agent_message_reasoning")
+            self.assertIsNone(fold.body)
+            self.assertFalse(dialog._tool_items)
+            bar = feed.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 100)
+            bar.setValue(80)
+            self.assertTrue(dialog._select_session(b.id))
+            heavy.entries.append({"kind": "assistant", "text": "后台新回复"})
+            with mock.patch.object(dialog, "_entry_widget", wraps=dialog._entry_widget) as build:
+                self.assertTrue(dialog._select_session(heavy.id))
+                self.app.processEvents()
+                build.assert_called_once_with(heavy.entries[-1])
+            self.assertIs(dialog.feed_scroll, feed)
+            self.assertEqual(bar.value(), 80)
+            self.assertIsNone(fold.body)
+            projects.assert_not_called()
+            read.assert_not_called()
+        for session in (b, c, d):
+            self.assertTrue(dialog._select_session(session.id))
+            self.app.processEvents()
+        self.assertEqual(len(dialog._recent_feeds), 2)
+        self.assertNotIn(heavy.id, dialog._recent_feeds)
+        self.assertTrue(dialog._select_session(heavy.id))
+        self.assertEqual(dialog._feed_rendered_entries, len(heavy.entries))
 
     def test_g6_028_seventy_sessions_all_reachable_and_searchable(self):
         titles = [f"会话{index:03d}" for index in range(70)]
@@ -523,6 +598,66 @@ class RunningInputTests(Phase5AgentCase):
         self.assertFalse(dialog.policy_warning.isVisible())
         self.ar.set_authorization_level("auto")
 
+    def test_policy_warning_close_and_never_show_again(self):
+        # 1. 「关闭」仅本次窗口隐藏，不持久化；重新打开窗口仍提示。
+        dialog = self.make_dialog()
+        self.ar.set_authorization_level("always")
+        self.assertTrue(dialog.set_mode("authoring").get("ok"))
+        dialog.refresh_all()
+        self.app.processEvents()
+        self.assertTrue(dialog.policy_warning_bar.isVisible())
+        self.assertTrue(dialog.policy_warning.isVisible())
+        self.assertTrue(dialog.policy_warning_close_button.isVisible())
+        self.assertTrue(dialog.policy_warning_dismiss_button.isVisible())
+        self.assertEqual(dialog.policy_warning_close_button.text(), "关闭")
+        self.assertEqual(dialog.policy_warning_dismiss_button.text(), "不再提示")
+
+        dialog.policy_warning_close_button.click()
+        self.app.processEvents()
+        self.assertFalse(dialog.policy_warning_bar.isVisible())
+        self.assertFalse(dialog.policy_warning.isVisible())
+        # 刷新、切换授权或模式后本次会话内仍保持关闭。
+        self.ar.set_authorization_level("ask")
+        dialog.refresh_all()
+        self.ar.set_authorization_level("always")
+        dialog.refresh_all()
+        self.app.processEvents()
+        self.assertFalse(dialog.policy_warning_bar.isVisible())
+
+        # 重开窗口未写入永久忽略，应再次提示。
+        reopened = self.make_dialog()
+        self.assertTrue(reopened.set_mode("authoring").get("ok"))
+        reopened.refresh_all()
+        self.app.processEvents()
+        self.assertTrue(reopened.policy_warning_bar.isVisible())
+        self.assertTrue(reopened.policy_warning.isVisible())
+
+        # 2. 「不再提示」持久化到 settings；重开窗口（含字符串 "true"）永不提示。
+        reopened.policy_warning_dismiss_button.click()
+        self.app.processEvents()
+        self.assertFalse(reopened.policy_warning_bar.isVisible())
+        self.assertFalse(reopened.policy_warning.isVisible())
+        self.assertIn(
+            self.ar.settings.get("agent/hide_authoring_always_warning", False),
+            (True, "true", "1", 1),
+        )
+
+        # 模拟 QSettings 读回字符串 "true" 的场景。
+        self.ar.settings.set("agent/hide_authoring_always_warning", "true")
+        later = self.make_dialog()
+        self.assertTrue(later.set_mode("authoring").get("ok"))
+        later.refresh_all()
+        self.app.processEvents()
+        self.assertFalse(later.policy_warning_bar.isVisible())
+        self.assertFalse(later.policy_warning.isVisible())
+        self.ar.set_authorization_level("ask")
+        later.refresh_all()
+        self.ar.set_authorization_level("always")
+        later.refresh_all()
+        self.app.processEvents()
+        self.assertFalse(later.policy_warning_bar.isVisible())
+        self.ar.set_authorization_level("auto")
+
     def test_g6_017_038_slash_replaces_fragment_adds_skill_and_keeps_focus_and_keys(self):
         skill = self.ar.skill_store.save("EDC 积分", "积分", "步骤")
         dialog = self.make_dialog()
@@ -753,6 +888,54 @@ class RunningInputTests(Phase5AgentCase):
 
 
 class StreamToolsExportRuntimeTests(Phase5AgentCase):
+    def test_live_reasoning_bounds_layout_and_keeps_earlier_sections(self):
+        dialog = self.make_dialog()
+        source = "计算步骤\n\n" * 3200
+        dialog._apply_delta({"kind": "reasoning_content", "text": source})
+        view = dialog._live_reasoning_view
+        self.assertLessEqual(len(view.tail.source_text()), view._CHUNK)
+        dialog._live_reasoning_fold.set_open(False)
+        dialog._apply_delta({"kind": "reasoning_content", "text": "补充"})
+        self.assertEqual(view.source_text(), source)
+        dialog._live_reasoning_fold.set_open(True)
+        parts = []
+        for index in range(view.layout().count() - 1):
+            section = view.layout().itemAt(index).widget()
+            self.assertIsNone(section.body)
+            section.set_open(True)
+            parts.append(section.body.source_text())
+        self.assertEqual("".join(parts) + view.tail.source_text(), source + "补充")
+
+    def test_drag_feed_outside_track_during_stream(self):
+        from PyQt5.QtTest import QTest
+
+        dialog = self.make_dialog()
+        dialog.feed.setMinimumHeight(5000)
+        self.app.processEvents()
+        bar = dialog.feed_scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.assertGreaterEqual(bar.width(), 16)
+        self.assertGreaterEqual(dialog.sessions.verticalScrollBar().sizeHint().width(), 16)
+        start = QtCore.QPoint(bar.width() // 2, bar.height() - 12)
+        QTest.mousePress(bar, QtCore.Qt.LeftButton, pos=start)
+        try:
+            self.assertTrue(bar.isSliderDown())
+            before = bar.value()
+            dialog.feed.setMinimumHeight(6000)
+            self.app.processEvents()
+            dialog._safe_to_end()
+            self.assertGreater(bar.maximum(), before)
+            self.assertEqual(bar.value(), before)
+            outside = QtCore.QPoint(-35, bar.height() // 2)
+            move = QtGui.QMouseEvent(QtCore.QEvent.MouseMove, outside, bar.mapToGlobal(outside),
+                                     QtCore.Qt.NoButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
+            self.app.sendEvent(bar, move)
+            self.assertTrue(bar.isVisible() and bar.isSliderDown())
+            self.assertLess(bar.value(), before)
+        finally:
+            QTest.mouseRelease(bar, QtCore.Qt.LeftButton, pos=start)
+        self.assertFalse(dialog._follow)
+
     def test_g6_021_follow_scroll_selection_and_incremental_feed(self):
         dialog = self.make_dialog()
         controller = dialog.controller
@@ -815,6 +998,8 @@ class StreamToolsExportRuntimeTests(Phase5AgentCase):
         session.entries.append(self.tool_entry("beta", call_id="call-2", summary="第二步"))
         dialog.refresh_all()
         self.app.processEvents()
+        self.assertFalse(dialog._tool_items)
+        dialog.tools_toggle.click()
         self.assertEqual(len(dialog._tool_items), 2)
         first, second = dialog._tool_items.values()
         first.toggle.click()
@@ -827,6 +1012,7 @@ class StreamToolsExportRuntimeTests(Phase5AgentCase):
         self.assertIn("alpha", first.body.toPlainText())
         buttons = dialog.feed.findChildren(QtWidgets.QPushButton, "agent_feed_tool")
         self.assertEqual(len(buttons), 2)
+        dialog.tool_collapse_button.click()
         self.assertFalse(dialog.tool_panel.isVisible())
         buttons[1].click()
         self.app.processEvents()
@@ -849,17 +1035,18 @@ class StreamToolsExportRuntimeTests(Phase5AgentCase):
         self.app.processEvents()
         self.assertEqual(dialog.tools_toggle.text(), "工具调用 (1)")
         self.assertFalse(dialog.tool_empty.isVisible())
+        self.assertFalse(dialog.tool_panel.isVisible())
+        self.assertFalse(dialog._tool_items)
+        dialog.tools_toggle.click()
+        self.app.processEvents()
         fold = next(iter(dialog._tool_items.values()))
         row_text = fold.toggle.text()
         self.assertIn("外部 MCP", row_text)
         self.assertIn("1.25s", fold.toggle.toolTip())
         self.assertIn("long_tool", row_text)
-        self.assertFalse(dialog.tool_panel.isVisible())
-        dialog.tools_toggle.click()
-        self.app.processEvents()
         self.assertTrue(dialog.tool_panel.isVisible())
         self.assertFalse(fold.is_open())
-        self.assertTrue(fold.body.document().isEmpty())
+        self.assertIsNone(fold.body)
         fold.toggle.click()
         self.app.processEvents()
         self.assertIn("long_tool", fold.body.toPlainText())
@@ -867,6 +1054,24 @@ class StreamToolsExportRuntimeTests(Phase5AgentCase):
         dialog.tool_collapse_button.click()
         self.app.processEvents()
         self.assertFalse(dialog.tool_panel.isVisible())
+
+    def test_handoff_preview_cancellation_and_edited_text(self):
+        dialog = self.make_dialog()
+        review = {"ok": False, "error_code": "handoff_required", "draft": "原任务",
+                  "recipient": "other", "session_id": "session"}
+        with mock.patch.object(dialog.controller, "send_handoff", return_value={"ok": True}) as send:
+            QtCore.QTimer.singleShot(0, lambda: self.app.activeModalWidget().reject())
+            self.assertFalse(dialog._review_handoff(review)["ok"])
+            send.assert_not_called()
+
+            def confirm():
+                modal = self.app.activeModalWidget()
+                modal.findChild(QtWidgets.QPlainTextEdit).setPlainText("编辑后的摘要")
+                modal.accept()
+
+            QtCore.QTimer.singleShot(0, confirm)
+            self.assertTrue(dialog._review_handoff(review)["ok"])
+            send.assert_called_once_with("编辑后的摘要", "other", "session")
 
     def test_g6_024_restore_bar_text_and_position(self):
         dialog = self.make_dialog()
@@ -1193,6 +1398,89 @@ class ReferenceDialogTests(Phase5AgentCase):
         dialog.project_tree.project_dropped.emit("probe.beta", "")
         self.assertEqual(self.ar.project_groups.group_of("probe.beta"), "")
 
+    def test_authored_plugin_recent_session_inference_autobind_and_delete_fallback(self):
+        from bandscope.builtin.agent.sessions import tool_entry
+        from tests.builtin.test_agent_support import write_probe_project
+
+        self.ar.set_authorization_level("always")
+        write_probe_project(self.ar, project_id="probe.alpha")
+        write_probe_project(self.ar, project_id="probe.beta")
+
+        # 旧会话未写入 project_id，仅包含成功的插件工具记录。
+        s_tool = self.ar.create_session("工具旧会话", work_mode="authoring", activate=False, persist=True)
+        s_tool.entries.append(
+            tool_entry("write_project_file", {"project_id": "probe.alpha", "path": "entry.py"}, {"ok": True})
+        )
+        s_tool.updated = 100.0
+        self.ar.sessions_store.save(s_tool)
+
+        # 更近的旧会话未写入 project_id，仅包含插件卡记录。
+        s_card = self.ar.create_session("卡片最近会话", work_mode="authoring", activate=False, persist=True)
+        s_card.entries.append({"kind": "plugin", "card_id": "plugin-1", "project_id": "probe.alpha"})
+        s_card.updated = 200.0
+        self.ar.sessions_store.save(s_card)
+
+        # 失败的插件工具调用不应被当作关联会话。
+        s_fail = self.ar.create_session("失败调用会话", work_mode="authoring", activate=False, persist=True)
+        s_fail.entries.append(
+            tool_entry("write_project_file", {"project_id": "probe.alpha", "path": "entry.py"}, {"ok": False})
+        )
+        s_fail.updated = 300.0
+        self.ar.sessions_store.save(s_fail)
+
+        s_active = self.ar.create_session("当前分析", work_mode="analysis", activate=True, persist=True)
+        dialog = self.make_dialog()
+        self.app.processEvents()
+        self.assertEqual(dialog.controller.session.id, s_active.id)
+
+        def alpha_tip() -> str:
+            row = next(r for r in dialog._recent_rows if r["project"]["project_id"] == "probe.alpha")
+            return row["item"].toolTip(0)
+
+        self.assertIn("关联会话：2 个", alpha_tip())
+
+        # 搜索框过滤掉目标会话时，「回到最近会话」仍能正确切换并清理未读状态。
+        self.ar._summary(s_card.id)["unread"] = True
+        dialog.search.setText("不存在的关键词")
+        self.app.processEvents()
+        self.assertTrue(dialog._open_project_recent_session("probe.alpha"))
+        self.app.processEvents()
+        self.assertEqual(dialog.controller.session.id, s_card.id)
+        self.assertEqual(dialog.controller.session.project_id, "probe.alpha")
+        self.assertFalse(self.ar._summary(s_card.id).get("unread"))
+        dialog.search.clear()
+        self.app.processEvents()
+
+        # 删除最新关联会话后，tooltip 计数立即更新，再点「回到最近会话」退回到次新会话。
+        self.assertTrue(dialog.delete_session(s_card.id))
+        self.app.processEvents()
+        self.assertIn("关联会话：1 个", alpha_tip())
+        self.assertTrue(dialog._open_project_recent_session("probe.alpha"))
+        self.app.processEvents()
+        self.assertEqual(dialog.controller.session.id, s_tool.id)
+        self.assertEqual(dialog.controller.session.project_id, "probe.alpha")
+
+        # 删除最后一个关联会话后，再点「回到最近会话」自动新建 authoring 会话。
+        self.assertTrue(dialog.delete_session(s_tool.id))
+        self.app.processEvents()
+        self.assertIn("关联会话：0 个", alpha_tip())
+        self.assertTrue(dialog._open_project_recent_session("probe.alpha"))
+        self.app.processEvents()
+        created = dialog.controller.session
+        self.assertNotIn(created.id, {s_tool.id, s_card.id, s_fail.id})
+        self.assertEqual(created.work_mode, "authoring")
+        self.assertEqual(created.project_id, "probe.alpha")
+
+        # 控制器在工具成功触发插件卡时自动绑定空的 project_id，且不覆盖已有显式绑定。
+        s_auto = self.ar.create_session("自动绑定测试", work_mode="authoring", activate=True, persist=True)
+        ctrl = self.ar.controller(s_auto.id)
+        self.assertEqual(ctrl.session.project_id, "")
+        ctrl._maybe_plugin_card("write_project_file", {"project_id": "probe.alpha"}, {"ok": True})
+        self.assertEqual(ctrl.session.project_id, "probe.alpha")
+        self.assertEqual(self.ar.sessions_store.load(s_auto.id).project_id, "probe.alpha")
+        ctrl._maybe_plugin_card("write_project_file", {"project_id": "probe.beta"}, {"ok": True})
+        self.assertEqual(ctrl.session.project_id, "probe.alpha")
+
     def test_source_menu_filters_the_workspace_and_revokes_page_access(self):
         source_id, page_id, view_id = self.load_home_data()
         dialog = self.make_dialog()
@@ -1346,9 +1634,9 @@ class ReferenceDialogTests(Phase5AgentCase):
         controller = dialog.controller
         controller.state = "running"
         dialog.refresh_all()
-        self.assertFalse(dialog.sessions.isEnabled())
-        self.assertFalse(dialog.search.isEnabled())
-        self.assertFalse(dialog.fresh.isEnabled())
+        self.assertTrue(dialog.sessions.isEnabled())
+        self.assertTrue(dialog.search.isEnabled())
+        self.assertTrue(dialog.fresh.isEnabled())
         self.assertTrue(dialog.busy.isVisible())
         with mock.patch.object(dialog, "_apply_delta", wraps=dialog._apply_delta) as paint:
             for i in range(100):
@@ -1449,6 +1737,194 @@ class ReferenceDialogTests(Phase5AgentCase):
         preview.note.setPlainText("测试备注")
         self.assertEqual(preview.bundle().text("note.txt"), "测试备注")
         self.assertEqual(preview.bundle().text("session.md"), preview.preview.toPlainText())
+
+    def test_card_dock_priority_switching_collapse_and_fall_back_to_feed(self):
+        dialog = self.make_dialog()
+        ctrl = dialog.controller
+        ctrl._record_card({"kind": "skill", "card_id": "sk1", "name": "示例技能",
+                           "summary": "摘要", "body": "步骤"})
+        ctrl._record_card({"kind": "plan", "card_id": "pl1", "version": 1,
+                           "plan": {"goal": "计划目标", "steps": []}, "status": "open"})
+        ctrl._record_card({"kind": "choice", "card_id": "ch1", "prompt": "请选择路径",
+                           "options": [{"id": "a", "label": "路径 A"}], "allow_text": False})
+        ctrl._record_card({"kind": "question", "card_id": "qu1", "status": "open",
+                           "questions": [{"id": "q1", "prompt": "问题一", "options": [{"id": "x", "label": "X"}]}]})
+        ctrl._record_card({"kind": "permission", "card_id": "pm1", "status": "open",
+                           "tool": "export_1d", "message": "确认导出"})
+        # Subsequent assistant messages must not push docked cards into scrollback.
+        ctrl._record_entry({"kind": "assistant", "text": "后续输出 1"})
+        ctrl._record_entry({"kind": "assistant", "text": "后续输出 2"})
+        dialog.refresh_all()
+
+        self.assertFalse(dialog.card_dock.isHidden())
+        self.assertEqual(dialog._dock_card_ids, ["pm1", "qu1", "ch1", "pl1", "sk1"])
+        self.assertEqual(dialog._dock_card_id, "pm1")
+        self.assertEqual(dialog.card_dock_title.text(), "等待操作许可")
+        self.assertEqual(dialog.card_dock_count.text(), "1/5")
+        self.assertFalse(dialog.card_dock_prev.isHidden())
+        self.assertFalse(dialog.card_dock_next.isHidden())
+        for cid in ("pm1", "qu1", "ch1", "pl1", "sk1"):
+            self.assertEqual(dialog.feed_layout.indexOf(dialog._feed_cards[cid]), -1, cid)
+
+        # Cycle dock to question -> placeholder reflects open question.
+        dialog.card_dock_next.click()
+        self.assertEqual(dialog._dock_card_id, "qu1")
+        self.assertEqual(dialog.card_dock_count.text(), "2/5")
+        self.assertIn("回答", dialog.prompt.placeholderText())
+
+        # Cycle to choice -> placeholder reflects choice.
+        dialog.card_dock_next.click()
+        self.assertEqual(dialog._dock_card_id, "ch1")
+        self.assertIn("选择", dialog.prompt.placeholderText())
+
+        # Collapse and expand dock scroll container.
+        dialog.card_dock_toggle.click()
+        self.assertTrue(dialog.card_dock_scroll.isHidden())
+        self.assertEqual(dialog.card_dock_toggle.text(), "展开")
+        dialog.card_dock_toggle.click()
+        self.assertFalse(dialog.card_dock_scroll.isHidden())
+        self.assertEqual(dialog.card_dock_toggle.text(), "收起")
+
+        # Mark non-live historical open card in entries only: must stay disabled in feed, never dock.
+        ctrl.session.entries.append({
+            "kind": "question", "card_id": "stale-q", "status": "open",
+            "questions": [{"id": "s1", "prompt": "旧问题", "options": [{"id": "o1", "label": "O1"}]}],
+        })
+        # Close all live cards -> all live cards fall back to feed and dock hides.
+        ctrl._update_card("pm1", status="approved")
+        ctrl._update_card("qu1", status="answered", answers={"q1": {"selected": ["x"], "text": ""}})
+        ctrl._update_card("ch1", status="resolved", choice={"option": "a", "text": ""})
+        ctrl._update_card("pl1", status="approved")
+        ctrl._update_card("sk1", status="saved")
+        dialog.refresh_all()
+
+        self.assertTrue(dialog.card_dock.isHidden())
+        self.assertEqual(dialog.prompt.placeholderText(), "描述你想进行的分析…")
+        for cid in ("pm1", "qu1", "ch1", "pl1", "sk1"):
+            self.assertGreaterEqual(dialog.feed_layout.indexOf(dialog._feed_cards[cid]), 0, cid)
+        stale_widget = dialog._feed_cards["stale-q"]
+        self.assertGreaterEqual(dialog.feed_layout.indexOf(stale_widget), 0)
+        self.assertFalse(stale_widget.isEnabled())
+
+    def test_card_dock_follows_session_switch_and_returns_question_supplement(self):
+        dialog = self.make_dialog()
+        ctrl_a = dialog.controller
+        sid_a = ctrl_a.session_id
+        card = ctrl_a._record_card({
+            "kind": "question", "card_id": "q-sup", "status": "open", "call_id": "call-1",
+            "questions": [
+                {"id": "q1", "prompt": "选一个", "options": [{"id": "a", "label": "A"}], "allow_text": False},
+                {"id": "q2", "prompt": "选另一个", "options": [{"id": "b", "label": "B"}], "allow_text": False},
+            ],
+        })
+        ctrl_a._held_call = {"call_id": "call-1", "name": "ask_user", "args": {}, "card_id": card["card_id"]}
+        ctrl_a._set_state("waiting_question")
+        self.assertTrue(ctrl_a._supplement_open_question("补充说明内容"))
+        dialog.refresh_all()
+        self.assertFalse(dialog.card_dock.isHidden())
+        self.assertEqual(dialog._dock_card_id, "q-sup")
+        question = dialog._feed_cards["q-sup"]
+        question.option_widgets["q1"]["a"].click()
+        question.next_button.click()
+
+        # Switching to a fresh session hides the dock cleanly.
+        dialog.new_session(title="空会话", work_mode="analysis")
+        dialog.refresh_all()
+        self.assertTrue(dialog.card_dock.isHidden())
+        self.assertEqual(dialog._dock_card_id, "")
+        self.assertEqual(question.dispatch("cancel_card", "q-sup")["error_code"], "stale_instance")
+
+        # Switching back restores the docked question card.
+        self.assertTrue(dialog._select_session(sid_a))
+        dialog.refresh_all()
+        self.assertFalse(dialog.card_dock.isHidden())
+        self.assertEqual(dialog._dock_card_id, "q-sup")
+        self.assertIs(dialog._feed_cards["q-sup"], question)
+        self.assertTrue(question.option_widgets["q1"]["a"].isChecked())
+        self.assertEqual(question.step_label.text(), "2/2")
+
+        # Answering includes the stored supplement and closes the card.
+        res = ctrl_a.answer_question("q-sup", {"q1": {"selected": ["a"]}, "q2": {"selected": ["b"]}})
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("supplement"), "补充说明内容")
+        dialog.refresh_all()
+        self.assertTrue(dialog.card_dock.isHidden())
+
+    def test_sidebar_click_switch_while_active_states(self):
+        """Real mouse clicks switch sidebar sessions across active states without disturbing tasks."""
+        from PyQt5 import QtTest
+
+        dialog = self.make_dialog()
+        dialog.show()
+        QtWidgets.QApplication.processEvents()
+        session_a = dialog.controller.session
+        session_a.title = "会话Alpha"
+        self.ar.sessions_store.save(session_a)
+        ctrl_a = dialog.controller
+        session_b = self.ar.create_session("会话Beta", work_mode="analysis", activate=False, persist=True)
+        dialog.refresh_sessions()
+        QtWidgets.QApplication.processEvents()
+
+        def click_session(target_id):
+            for row in range(dialog.sessions.count()):
+                item = dialog.sessions.item(row)
+                if item.data(QtCore.Qt.UserRole) == target_id:
+                    rect = dialog.sessions.visualItemRect(item)
+                    QtTest.QTest.mouseClick(dialog.sessions.viewport(), QtCore.Qt.LeftButton, pos=rect.center())
+                    QtWidgets.QApplication.processEvents()
+                    return True
+            return False
+
+        # Save draft in B first, then return to A.
+        self.assertTrue(click_session(session_b.id))
+        dialog.input.setPlainText("B 的草稿")
+        self.assertTrue(click_session(session_a.id))
+        dialog.input.setPlainText("A 的草稿")
+
+        # Every active/waiting state keeps sidebar navigation enabled and clickable.
+        for active_state in ("running", "waiting_background", "waiting_question", "waiting_permission"):
+            ctrl_a.state = active_state
+            dialog.refresh_all()
+            self.assertTrue(dialog.sessions.isEnabled(), active_state)
+            self.assertTrue(dialog.search.isEnabled(), active_state)
+            self.assertTrue(dialog.fresh.isEnabled(), active_state)
+            self.assertEqual(dialog.go.property("goState"), "stop", active_state)
+            self.assertTrue(click_session(session_b.id), active_state)
+            self.assertEqual(dialog.controller.session_id, session_b.id)
+            self.assertEqual(dialog.input.toPlainText(), "B 的草稿")
+            self.assertEqual(dialog.go.property("goState"), "send")
+            self.assertEqual(ctrl_a.state, active_state)
+            # Search filtering remains usable while A is active.
+            dialog.search.setText("Alpha")
+            QtWidgets.QApplication.processEvents()
+            visible_ids = [
+                dialog.sessions.item(r).data(QtCore.Qt.UserRole)
+                for r in range(dialog.sessions.count())
+                if not dialog.sessions.item(r).isHidden()
+            ]
+            self.assertEqual(visible_ids, [session_a.id])
+            dialog.search.clear()
+            QtWidgets.QApplication.processEvents()
+            self.assertTrue(click_session(session_a.id), active_state)
+            self.assertEqual(dialog.controller.session_id, session_a.id)
+            self.assertEqual(dialog.input.toPlainText(), "A 的草稿")
+
+        # Work mode lock remains enforced on the running session A while B stays unlocked.
+        ctrl_a.state = "running"
+        dialog.refresh_all()
+        self.assertTrue(bool(dialog.work_bubble.property("locked")))
+        self.assertTrue(click_session(session_b.id))
+        dialog.refresh_all()
+        self.assertFalse(bool(dialog.work_bubble.property("locked")))
+        # Recovering state stays active on A without disabling navigation.
+        ctrl_a.state = "recovering"
+        self.assertTrue(click_session(session_a.id))
+        dialog.refresh_all()
+        self.assertTrue(dialog.sessions.isEnabled())
+        self.assertTrue(dialog.search.isEnabled())
+        self.assertTrue(dialog.fresh.isEnabled())
+        self.assertTrue(bool(dialog.work_bubble.property("locked")))
+        ctrl_a.state = "idle"
 
 
 if __name__ == "__main__":

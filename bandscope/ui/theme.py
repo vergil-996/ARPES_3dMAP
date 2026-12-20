@@ -103,6 +103,52 @@ def _qss_color(key):
     return f"palette({role})" if role else PALETTES[_CURRENT_THEME][key]
 
 
+def set_stylesheet_if_changed(widget, style):
+    """仅当样式串与当前值不同时调用 ``setStyleSheet``，避免 Qt 无效全子树 re-polish。"""
+    if widget is None or sip.isdeleted(widget):
+        return False
+    style = style or ""
+    if widget.styleSheet() == style:
+        return False
+    widget.setStyleSheet(style)
+    return True
+
+
+def _checkbox_theme_qss():
+    """静态双规则复选框勾号样式，避免切换主题时重写全局 QApp QSS。"""
+    return (
+        "QCheckBox::indicator:checked {"
+        f" background: {_qss_color('ACCENT')}; border: 1px solid {_qss_color('ACCENT')};"
+        f" border-radius: 3px; image: url({asset_path('assets/ui/check-light.svg')}); }}"
+        "QCheckBox[bsTheme=\"dark\"]::indicator:checked {"
+        f" image: url({asset_path('assets/ui/check-dark.svg')}); }}"
+    )
+
+
+def _sync_checkbox_theme(widget):
+    """同步 QCheckBox 的 ``bsTheme`` 动态属性，仅在变化时返回 True 提示局部 re-polish。"""
+    desired = _CURRENT_THEME
+    if widget.property("bsTheme") == desired:
+        return False
+    widget.setProperty("bsTheme", desired)
+    return True
+
+
+_APP_QSS_SUFFIX = ""
+
+
+def register_application_qss_suffix(suffix):
+    """登记附加在 ``application_qss()`` 之后的静态应用级 QSS（如反馈对话框模板）。"""
+    global _APP_QSS_SUFFIX
+    _APP_QSS_SUFFIX = str(suffix or "")
+
+
+def effective_application_qss():
+    """完整应用级 QSS：基础控件样式 + 已登记的静态扩展样式。"""
+    base = application_qss()
+    return base + _APP_QSS_SUFFIX if _APP_QSS_SUFFIX else base
+
+
 def _palette_qcolor(value):
     if not value.startswith("rgba("):
         return QColor(value)
@@ -141,13 +187,27 @@ _QPALETTE_DISABLED_ROLES = (
 )
 
 
+_THEME_QCOLOR_CACHE = {}
+
+
+def _cached_palette_qcolor(theme_name, key):
+    cache_key = (theme_name, key)
+    color = _THEME_QCOLOR_CACHE.get(cache_key)
+    if color is None:
+        color = _palette_qcolor(PALETTES[theme_name][key])
+        _THEME_QCOLOR_CACHE[cache_key] = color
+    return color
+
+
 def _apply_palette_colors(palette):
+    theme_name = _CURRENT_THEME
     for role, key in _QPALETTE_ROLE_TOKENS:
-        palette.setColor(role, _palette_qcolor(PALETTES[_CURRENT_THEME][key]))
-    combo_text = "#000000" if _CURRENT_THEME == "light" else PALETTES[_CURRENT_THEME]["TEXT_1"]
-    palette.setColor(QPalette.Text, QColor(combo_text))
+        palette.setColor(role, _cached_palette_qcolor(theme_name, key))
+    combo_text = _cached_palette_qcolor(theme_name, "TEXT_1") if theme_name != "light" else QColor("#000000")
+    palette.setColor(QPalette.Text, combo_text)
+    disabled_color = _cached_palette_qcolor(theme_name, "TEXT_3")
     for role in _QPALETTE_DISABLED_ROLES:
-        palette.setColor(QPalette.Disabled, role, QColor(TEXT_3))
+        palette.setColor(QPalette.Disabled, role, disabled_color)
 
 
 SP_1 = 4
@@ -241,6 +301,7 @@ QSS_TOKENS = {
 }
 
 _CURRENT_THEME = "light"
+_PREVIOUS_THEME = "light"
 
 
 class _ThemeChange:
@@ -282,7 +343,7 @@ def asset_path(relative_path):
 
 
 def _install_palette(name):
-    global _CURRENT_THEME, ACCENT, ACCENT_HOVER, ACCENT_SOFT, ACCENT_DIM
+    global _CURRENT_THEME, _PREVIOUS_THEME, ACCENT, ACCENT_HOVER, ACCENT_SOFT, ACCENT_DIM
     global ACCENT_ON, ACCENT_TRANSITION, ACCENT_DEEP, INFO, INFO_SOFT
     global SUCCESS, WARNING, DANGER, DANGER_HOVER, DANGER_SOFT, DANGER_BORDER
     global BG_0, BG_1, BG_2, BG_3, BG_4, CANVAS_BG
@@ -290,6 +351,7 @@ def _install_palette(name):
     global TITLE_HIGHLIGHT, SCROLLBAR
     if name not in PALETTES:
         raise ValueError(f"unknown theme: {name!r}")
+    _PREVIOUS_THEME = _CURRENT_THEME
     _CURRENT_THEME = name
     palette = PALETTES[name]
     globals().update(palette)
@@ -509,8 +571,7 @@ def style_push_button(btn, kind="primary"):
         if btn.property("compactIconButton"):
             minimum_height = 23 if btn.property("raisedButton") else 24
             style += f"QPushButton {{ min-height: {minimum_height}px; min-width: 26px; padding: 0; }}"
-        if btn.styleSheet() != style:
-            btn.setStyleSheet(style)
+        set_stylesheet_if_changed(btn, style)
         if btn.property("compactIconButton"):
             btn.setFixedSize(28, 26)
         if fixed_width is not None:
@@ -557,21 +618,21 @@ def card_qss():
     return (
         "QFrame#CardGroup {"
         "background: transparent;"
-        f"border: none; border-bottom: 1px solid {BORDER}; border-radius: 0;"
+        f"border: none; border-bottom: 1px solid {_qss_color('BORDER_HEX')}; border-radius: 0;"
         "}"
     )
 
 
 def card_title_qss():
-    return f"color: {TEXT_1}; background: transparent; font-size: 13px; font-weight: 600;"
+    return f"color: {_qss_color('TEXT_1')}; background: transparent; font-size: 13px; font-weight: 600;"
 
 
 def field_label_qss():
-    return f"color: {TEXT_2}; background: transparent; font-size: 12px;"
+    return f"color: {_qss_color('TEXT_2')}; background: transparent; font-size: 12px;"
 
 
 def slider_value_qss():
-    return f"color: {TEXT_1}; font-size: 11px; font-family: {FONT_MONO};"
+    return f"color: {_qss_color('TEXT_1')}; font-size: 11px; font-family: {FONT_MONO};"
 
 
 def _combo_text_color():
@@ -581,6 +642,8 @@ def _combo_text_color():
 def _style_combo_menu_text(menu):
     text_color = QColor(_combo_text_color())
     disabled_color = QColor(TEXT_3)
+    text_qss = text_color.name() if _CURRENT_THEME == "light" else _qss_color("TEXT_1")
+    disabled_qss = _qss_color("TEXT_3")
     for item in getattr(menu, "_widgets", {}).values():
         style_data = getattr(item, "style_data", None)
         if style_data is not None:
@@ -590,11 +653,12 @@ def _style_combo_menu_text(menu):
                 style_data.label_text_color_disabled = disabled_color
         label = getattr(item, "_name_label", None)
         if label is not None:
-            label.setStyleSheet(
+            set_stylesheet_if_changed(
+                label,
                 "QLabel { margin: 0px 8px 1px 0px;"
-                f"color: {text_color.name()}; }}"
+                f"color: {text_qss}; }}"
                 "QLabel:disabled { margin: 0px 8px 1px 0px;"
-                f"color: {disabled_color.name()}; }}"
+                f"color: {disabled_qss}; }}",
             )
 
 
@@ -644,14 +708,14 @@ def raise_well_on_card(widget, *, adjust_layout=True):
 def value_input_qss():
     return (
         "QLineEdit, QSpinBox, QDoubleSpinBox {"
-        f"background-color: {BG_1}; color: {TEXT_1};"
-        f"border: 1px solid {BORDER_HEX}; border-radius: 5px;"
+        f"background-color: {_qss_color('BG_1')}; color: {_qss_color('TEXT_1')};"
+        f"border: 1px solid {_qss_color('BORDER_HEX')}; border-radius: 5px;"
         "padding-left: 8px; padding-right: 8px;"
         f"font-family: {FONT_MONO}; font-size: 11px; }}"
         "QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {"
-        f"border: 1px solid {TEXT_2}; }}"
-        f"QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{"
-        f"color: {TEXT_3}; background: {BG_3}; }}"
+        f"border: 1px solid {_qss_color('TEXT_2')}; }}"
+        "QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {"
+        f"color: {_qss_color('TEXT_3')}; background: {_qss_color('BG_3')}; }}"
         "QSpinBox::up-button, QSpinBox::down-button,"
         "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {"
         "width: 0px; border: none; }"
@@ -659,31 +723,31 @@ def value_input_qss():
 
 
 def section_label_qss():
-    return f"color: {TEXT_1}; font-size: 11px; font-weight: 600;"
+    return f"color: {_qss_color('TEXT_1')}; font-size: 11px; font-weight: 600;"
 
 
 def nav_tab_qss():
     return (
         "QPushButton { background-color: transparent;"
-        f"color: {TEXT_2}; border: 1px solid transparent; border-radius: 5px;"
+        f"color: {_qss_color('TEXT_2')}; border: 1px solid transparent; border-radius: 5px;"
         "padding: 0 10px; font-size: 12px; }"
-        f"QPushButton:hover {{ color: {TEXT_1}; background-color: {BG_4}; }}"
+        f"QPushButton:hover {{ color: {_qss_color('TEXT_1')}; background-color: {_qss_color('BG_4')}; }}"
         "QPushButton:checked {"
-        f"background-color: {BG_3}; color: {TEXT_1};"
-        f"border: 1px solid {BORDER_HEX}; font-weight: 500; }}"
+        f"background-color: {_qss_color('BG_3')}; color: {_qss_color('TEXT_1')};"
+        f"border: 1px solid {_qss_color('BORDER_HEX')}; font-weight: 500; }}"
     )
 
 
 def context_menu_qss():
     return (
         "QMenu {"
-        f"color: {TEXT_1}; background-color: {BG_3};"
-        f"border: 1px solid {BORDER_HEX}; border-radius: {R_S}px; padding: 6px; }}"
+        f"color: {_qss_color('TEXT_1')}; background-color: {_qss_color('BG_3')};"
+        f"border: 1px solid {_qss_color('BORDER_HEX')}; border-radius: {R_S}px; padding: 6px; }}"
         "QMenu::item {"
         "padding: 7px 24px 7px 12px; border-radius: 4px; background: transparent; }"
-        f"QMenu::item:selected {{ background-color: {BG_4}; }}"
-        f"QMenu::item:disabled {{ color: {TEXT_3}; }}"
-        f"QMenu::separator {{ height: 1px; background: {BORDER_HEX}; margin: 4px 8px; }}"
+        f"QMenu::item:selected {{ background-color: {_qss_color('BG_4')}; }}"
+        f"QMenu::item:disabled {{ color: {_qss_color('TEXT_3')}; }}"
+        f"QMenu::separator {{ height: 1px; background: {_qss_color('BORDER_HEX')}; margin: 4px 8px; }}"
     )
 
 
@@ -723,16 +787,23 @@ def application_qss():
         QLabel {{ background: transparent; }}
         QToolTip {{ color: {TEXT_1}; background-color: {BG_3};
             border: 1px solid {BORDER_HEX}; padding: 6px 8px; }}
-        QPushButton, QToolButton {{
+        QPushButton {{
             color: {TEXT_1}; background-color: {BG_3};
             border: 1px solid {BORDER_HEX}; border-radius: {R_S}px;
             min-height: 30px; padding: 0 10px; font-size: 12px;
+        }}
+        QToolButton {{
+            color: {TEXT_1}; background-color: {BG_3};
+            border: 1px solid {BORDER_HEX}; border-radius: {R_S}px;
+            font-size: 12px;
         }}
         QPushButton:hover, QToolButton:hover {{ background-color: {BG_4}; }}
         QPushButton:disabled, QToolButton:disabled {{ color: {TEXT_3}; }}
         QPushButton[buttonKind="primary"] {{ background-color: {ACCENT}; color: {ACCENT_ON};
             border-color: {ACCENT}; }}
         QPushButton[buttonKind="primary"]:hover {{ background-color: {ACCENT_HOVER}; }}
+        QInputDialog, QColorDialog {{ background-color: {BG_0}; color: {TEXT_1}; }}
+        QInputDialog QLabel, QColorDialog QLabel {{ color: {TEXT_1}; background: transparent; }}
         QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
             color: {TEXT_1}; background-color: {BG_1};
             border: 1px solid {BORDER_HEX}; border-radius: 5px;
@@ -782,8 +853,7 @@ def application_qss():
         QCheckBox::indicator, QRadioButton::indicator {{ width: 13px; height: 13px; }}
         QCheckBox::indicator:unchecked {{ background: {BG_1}; border: 1px solid {BORDER_HEX};
             border-radius: 3px; }}
-        QCheckBox::indicator:checked {{ background: {ACCENT}; border: 1px solid {ACCENT};
-            border-radius: 3px; image: url({asset_path('assets/ui/check.svg')}); }}
+        {_checkbox_theme_qss()}
         QSlider::groove:horizontal {{ height: 3px; background: {BORDER_HEX}; border-radius: 1px; }}
         QSlider::sub-page:horizontal {{ background: {TEXT_2}; border-radius: 1px; }}
         QSlider::handle:horizontal {{ width: 9px; margin: -6px 0; background: {ACCENT};
@@ -862,7 +932,7 @@ def apply_siui_palette():
     }
     for token, code in mapping.items():
         SiGlobal.siui.colors.assign(token, code)
-    apply_application_style()
+    return apply_application_style()
 
 
 def apply_application_style():
@@ -870,24 +940,31 @@ def apply_application_style():
 
     app = QApplication.instance()
     if app is None:
-        return
+        return False
     palette = app.palette()
     _apply_palette_colors(palette)
     app.setPalette(palette)
-    style = application_qss()
+    style = effective_application_qss()
     if app.styleSheet() != style:
         app.setStyleSheet(style)
+        return True
+    return False
 
 
 def _build_style_color_maps():
     replacements = {}
     value_keys = {}
-    for palette in PALETTES.values():
+    per_theme_keys = {}
+    for theme_name, palette in PALETTES.items():
+        theme_map = per_theme_keys.setdefault(theme_name, {})
         for key, value in palette.items():
             if not isinstance(value, str) or not (value.startswith("#") or value.startswith("rgba")):
                 continue
             normalized = value.lower().replace(" ", "")
             value_keys.setdefault(normalized, set()).add(key)
+            theme_map.setdefault(normalized, [])
+            if key not in theme_map[normalized]:
+                theme_map[normalized].append(key)
             if normalized not in replacements or key.startswith("BG_"):
                 replacements[normalized] = key
     roles = {}
@@ -899,45 +976,195 @@ def _build_style_color_maps():
         )
         if equivalent and selected in _QSS_PALETTE_ROLES:
             roles[normalized] = _QSS_PALETTE_ROLES[selected]
-    return replacements, roles
+    return replacements, roles, per_theme_keys
 
 
-_STYLE_REPLACEMENTS, _STYLE_ROLES = _build_style_color_maps()
+_STYLE_REPLACEMENTS, _STYLE_ROLES, _THEME_KEY_MAP = _build_style_color_maps()
 _STYLE_PATTERN = re.compile(r"#[0-9a-fA-F]{8}\b|#[0-9a-fA-F]{6}\b|rgba?\([^)]*\)")
+_FG_COLOR_PROP_RE = re.compile(r"(?<![a-zA-Z0-9-])color\s*:\s*$", re.IGNORECASE)
 
 
-def _retranslate_style(style):
+def _pick_key_for_theme(keys, is_fg_color):
+    if not keys:
+        return None
+    if len(keys) == 1:
+        return keys[0]
+    if is_fg_color:
+        for preferred in ("ACCENT_ON", "TEXT_1", "TEXT_2", "TEXT_3", "ACCENT", "ACCENT_HOVER"):
+            if preferred in keys:
+                return preferred
+    else:
+        for preferred in ("BG_0", "BG_1", "BG_2", "BG_3", "BG_4", "ACCENT", "ACCENT_TRANSITION", "ACCENT_HOVER"):
+            if preferred in keys:
+                return preferred
+    return keys[0]
+
+
+def _retranslate_style(style, *, from_theme=None):
     if not style:
         return style
+    source_keys = _THEME_KEY_MAP.get(from_theme) if from_theme in _THEME_KEY_MAP else None
 
     def replace(match):
-        normalized = match.group(0).lower().replace(" ", "")
+        raw = match.group(0)
+        normalized = raw.lower().replace(" ", "")
+        start = match.start()
+        prefix = style[max(0, start - 32):start]
+        is_fg = bool(_FG_COLOR_PROP_RE.search(prefix))
+        if source_keys is not None and normalized in source_keys:
+            key = _pick_key_for_theme(source_keys[normalized], is_fg)
+            if key:
+                role = _QSS_PALETTE_ROLES.get(key)
+                if role:
+                    return f"palette({role})"
+                return str(PALETTES[_CURRENT_THEME][key])
         role = _STYLE_ROLES.get(normalized)
         if role:
             return f"palette({role})"
         key = _STYLE_REPLACEMENTS.get(normalized)
-        return str(PALETTES[_CURRENT_THEME][key]) if key else match.group(0)
+        return str(PALETTES[_CURRENT_THEME][key]) if key else raw
 
     return _STYLE_PATTERN.sub(replace, style)
 
 
-def apply_widget_theme(root):
-    from PyQt5.QtWidgets import QPushButton, QToolButton, QWidget
+def apply_native_title_bar_theme(window):
+    """在 Windows 上同步顶层窗口的原生深浅标题栏（离屏与非 Windows 安全跳过）。"""
+    import os
 
+    if sys.platform != "win32":
+        return False
+    if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+        return False
+    try:
+        from PyQt5.QtCore import Qt
+
+        if window is None or sip.isdeleted(window) or not window.isWindow():
+            return False
+        if not window.testAttribute(Qt.WA_WState_Created):
+            return False
+        import ctypes
+
+        hwnd = int(window.winId())
+        if not hwnd:
+            return False
+        hwnd_ptr = ctypes.c_void_p(hwnd)
+        value = ctypes.c_int(1 if _CURRENT_THEME == "dark" else 0)
+        dwm_set = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dwm_set.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dwm_set.restype = ctypes.c_long
+        updated = False
+        for attr in (20, 19):
+            res = dwm_set(
+                hwnd_ptr,
+                ctypes.c_uint(attr),
+                ctypes.byref(value),
+                ctypes.sizeof(value),
+            )
+            if res == 0:
+                updated = True
+                break
+        if updated and window.isVisible():
+            set_pos = ctypes.windll.user32.SetWindowPos
+            set_pos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            set_pos.restype = ctypes.c_int
+            # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            set_pos(hwnd_ptr, None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        return updated
+    except Exception:
+        return False
+
+
+_TITLE_BAR_FILTER_REF = None
+
+
+def install_title_bar_theme_filter(app):
+    """为应用安装一次性事件过滤器，使新显示的顶层窗口自动匹配深浅标题栏。"""
+    global _TITLE_BAR_FILTER_REF
+    if app is None or sys.platform != "win32":
+        return
+    if app.property("bandscopeTitleBarThemeFilterInstalled"):
+        return
+    from PyQt5.QtCore import QEvent, QObject
+
+    class _TitleBarThemeFilter(QObject):
+        def eventFilter(self, obj, event):
+            etype = event.type()
+            if etype in (QEvent.Show, QEvent.WinIdChange):
+                try:
+                    if hasattr(obj, "isWindow") and obj.isWindow():
+                        apply_native_title_bar_theme(obj)
+                    elif hasattr(obj, "property"):
+                        from PyQt5.QtWidgets import QCheckBox
+
+                        if isinstance(obj, QCheckBox) and _sync_checkbox_theme(obj):
+                            from PyQt5.QtWidgets import QWidget
+
+                            qt_style = QWidget.style(obj)
+                            qt_style.unpolish(obj)
+                            qt_style.polish(obj)
+                except Exception:
+                    pass
+            return False
+
+    flt = _TitleBarThemeFilter(app)
+    app.installEventFilter(flt)
+    app.setProperty("bandscopeTitleBarThemeFilterInstalled", True)
+    _TITLE_BAR_FILTER_REF = flt
+
+
+def apply_widget_theme(root, *, from_theme=None, force_repolish=False):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QCheckBox, QPushButton, QToolButton, QWidget
+
+    if from_theme is None and _PREVIOUS_THEME != _CURRENT_THEME:
+        from_theme = _PREVIOUS_THEME
     # 父控件换肤可能重建子控件，快照中的旧 Qt 对象此时已被销毁。
     widgets = [root, *root.findChildren(QWidget)]
+    windows_to_refresh = []
     for widget in widgets:
         if sip.isdeleted(widget):
             continue
-        original_palette = widget.palette()
-        palette = QPalette(original_palette)
-        _apply_palette_colors(palette)
-        if palette != original_palette:
-            widget.setPalette(palette)
-        style = widget.styleSheet()
-        translated = _retranslate_style(style)
-        if translated != style:
-            widget.setStyleSheet(translated)
+        if widget.isWindow():
+            windows_to_refresh.append(widget)
+        # 仅刷新已显式设置调色板的控件；其余控件直接继承 app.palette()。
+        palette_changed = False
+        if widget.testAttribute(Qt.WA_SetPalette):
+            original_palette = widget.palette()
+            palette = QPalette(original_palette)
+            _apply_palette_colors(palette)
+            if palette != original_palette:
+                widget.setPalette(palette)
+                palette_changed = True
+        needs_repolish = bool(force_repolish)
+        apply_theme = getattr(widget, "apply_theme", None)
+        old_style = widget.styleSheet()
+        handled_by_hook = False
+        style_was_set = False
+        if callable(apply_theme):
+            apply_theme()
+            if sip.isdeleted(widget):
+                continue
+            handled_by_hook = widget.styleSheet() != old_style
+            style_was_set = handled_by_hook
+        effective_style = old_style if not callable(apply_theme) else widget.styleSheet()
+        if not handled_by_hook and effective_style:
+            translated = _retranslate_style(effective_style, from_theme=from_theme)
+            if translated != effective_style:
+                widget.setStyleSheet(translated)
+                effective_style = translated
+                style_was_set = True
+        if palette_changed and not style_was_set:
+            needs_repolish = True
+        if isinstance(widget, QCheckBox) and _sync_checkbox_theme(widget):
+            needs_repolish = True
         if isinstance(widget, QPushButton) and widget.property("buttonKind"):
             style_push_button(widget, widget.property("buttonKind"))
         if isinstance(widget, QToolButton) and widget.property("buttonKind"):
@@ -945,8 +1172,7 @@ def apply_widget_theme(root):
                 str(widget.property("buttonKind")),
                 raised=bool(widget.property("raisedButton")),
             )
-            if widget.styleSheet() != tool_style:
-                widget.setStyleSheet(tool_style)
+            set_stylesheet_if_changed(widget, tool_style)
         if widget.property("neutralSlider") and hasattr(widget, "style_data"):
             style_accent_slider(widget)
         if widget.property("neutralCombo"):
@@ -954,11 +1180,6 @@ def apply_widget_theme(root):
                 widget,
                 adjust_layout=widget.property("neutralComboAdjustLayout") is not False,
             )
-        apply_theme = getattr(widget, "apply_theme", None)
-        if callable(apply_theme):
-            apply_theme()
-            if sip.isdeleted(widget):
-                continue
         icon_name = widget.property("fluentIconName") if hasattr(widget, "property") else None
         if icon_name and hasattr(widget, "setIcon"):
             widget.setIcon(fluent_icon(
@@ -967,18 +1188,25 @@ def apply_widget_theme(root):
                 ACCENT_ON if widget.property("fluentIconOnAccent") else TEXT_2,
                 relief=bool(widget.property("fluentIconRelief")),
             ))
-        qt_style = QWidget.style(widget)
-        qt_style.unpolish(widget)
-        qt_style.polish(widget)
-        widget.update()
+        if needs_repolish:
+            qt_style = QWidget.style(widget)
+            qt_style.unpolish(widget)
+            qt_style.polish(widget)
+            widget.update()
+    if not sip.isdeleted(root):
+        root.update()
+    for window in windows_to_refresh:
+        if not sip.isdeleted(window):
+            apply_native_title_bar_theme(window)
 
 
 def set_theme(name, *, notify=True):
     if name not in PALETTES:
         raise ValueError(f"unknown theme: {name!r}")
-    changed_theme = name != _CURRENT_THEME
+    prev_theme = _CURRENT_THEME
+    changed_theme = name != prev_theme
     _install_palette(name)
-    apply_siui_palette()
+    app_style_changed = bool(apply_siui_palette())
     if changed_theme and notify:
         from PyQt5.QtWidgets import QApplication
 
@@ -996,7 +1224,11 @@ def set_theme(name, *, notify=True):
                         break
                     ancestor = ancestor.parentWidget()
                 if not nested:
-                    apply_widget_theme(widget)
+                    apply_widget_theme(
+                        widget,
+                        from_theme=prev_theme,
+                        force_repolish=app_style_changed,
+                    )
         changed.emit(name)
 
 

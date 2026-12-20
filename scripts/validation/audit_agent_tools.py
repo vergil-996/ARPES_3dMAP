@@ -48,13 +48,21 @@ def audit(kernel, agent):
         assert set(agent.catalog()).isdisjoint(manifests[owner])
         kernel.activate_manifest(manifest, folder)
         assert set(agent.catalog()) == set(catalog)
-    assert set(mcp) == set(catalog)
+    mcp_excluded = {"search_project_files", "edit_project_file"}
+    assert set(catalog) - set(mcp) == mcp_excluded, (set(catalog) - set(mcp), set(mcp) - set(catalog))
+    assert not (set(mcp) - set(catalog))
     assert set(declared) == {name for name, item in catalog.items() if item["contribution"]}
     assert len(manifests) == 19
     for name, item in catalog.items():
         plugin = item["contribution"]
         spec = item["tool"]
-        assert mcp[name]["inputSchema"] == spec.schema()
+        if name == "read_project_file":
+            legacy_props = {k: v for k, v in spec.properties.items() if k in ("project_id", "path")}
+            assert mcp[name]["inputSchema"]["properties"] == legacy_props
+            assert mcp[name]["inputSchema"]["required"] == ["project_id", "path"]
+            assert mcp[name]["inputSchema"]["additionalProperties"] is False
+        elif name not in mcp_excluded:
+            assert mcp[name]["inputSchema"] == spec.schema()
         if not plugin and not spec.interaction and name != "run_plugin_action":
             assert callable(getattr(agent, "_tool_" + name, None)), name
         try:

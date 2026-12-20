@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
@@ -24,6 +25,22 @@ from bandscope.kernel import selftest_runner as selftest_runner_module
 from bandscope.kernel.policy import SelftestEvidence
 
 from .auth import AuthorizationManager
+from .jobs import cancel_requested
+from .project_search import (
+    DEFAULT_REGEX_BUDGET_S,
+    MAX_CONTEXT_LINE_CHARS,
+    MAX_READ_RANGE_LINES,
+    MAX_RECEIPT_BYTES,
+    RegexCancelled,
+    RegexCompileError,
+    RegexTimeout,
+    apply_literal_edits,
+    compact_json_bytes,
+    compile_line_matcher,
+    crop_line,
+    split_lines_keepends,
+    strip_line_ending,
+)
 
 
 def _error(code: str, message: str, **details: Any) -> Dict[str, Any]:
@@ -194,23 +211,372 @@ class ProjectService:
     def exists(self, project_id: str) -> bool:
         return self.project_dir(project_id).is_dir()
 
-    def read_file(self, project_id: str, path: str) -> Dict[str, Any]:
+    @staticmethod
+    def validate_read_range(start_line: Optional[int], end_line: Optional[int]) -> Optional[Dict[str, Any]]:
+        """Validate optional ``start_line``/``end_line`` pair; return error receipt or None."""
+        if start_line is None and end_line is None:
+            return None
+        if (type(start_line) is not int or type(end_line) is not int
+                or start_line < 1 or end_line < start_line
+                or (end_line - start_line + 1) > MAX_READ_RANGE_LINES):
+            return _error(
+                "invalid_arguments",
+                "分段读取参数非法：须同时提供 1 起整数且 1 ≤ start_line ≤ end_line，单次最多 200 行。",
+                reason="invalid_value",
+                field="end_line" if type(start_line) is int else "start_line",
+                executed=False,
+            )
+        return None
+
+    def scan_project_digest(self, project_id: str) -> Tuple[str, str]:
+        """Strictly scan project tree (rejecting symlinks/escapes) and return ``(version, digest)``."""
+        info = self.store.get(project_id)
+        _files, digest = self.store.scan_files(project_id)
+        version = getattr(getattr(info, "manifest", None), "version", "")
+        return version, digest
+
+    def read_file_raw_checked(
+        self,
+        project_id: str,
+        path: str,
+        *,
+        ranged: bool = False,
+    ) -> Tuple[str, bytes, str]:
+        """Read verified raw bytes and matching SHA-256 once inside the project root."""
+        max_bytes = projects_module.MAX_TEXT_FILE_BYTES if ranged else None
+        return self.store.read_file_bytes_checked(project_id, path, max_bytes=max_bytes)
+
+    @staticmethod
+    def format_read_receipt(
+        project_id: str,
+        rel: str,
+        raw: bytes,
+        digest: str,
+        *,
+        project_digest: str,
+        version: str,
+        requested_path: str = "",
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Build the exact whole-file or ranged read receipt from verified raw bytes."""
+        if start_line is None and end_line is None:
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "path": requested_path or rel,
+                "content": text,
+                "baseline": digest,
+                "file_digest": digest,
+                "project_digest": project_digest,
+                "version": version,
+            }
+        try:
+            text, _has_bom = projects_module.decode_strict_utf8(raw)
+        except projects_module.ProjectError as exc:
+            return _error(exc.code, exc.message, executed=False, **exc.details)
+        lines = split_lines_keepends(text)
+        total_lines = len(lines)
+        if total_lines == 0 or start_line > total_lines:
+            return _error(
+                "invalid_arguments",
+                f"起始行 {start_line} 超出文件行数（共 {total_lines} 行）。",
+                reason="line_out_of_range",
+                field="start_line",
+                total_lines=total_lines,
+                executed=False,
+                next_action="请根据 total_lines 调整读取行范围。",
+            )
+        req_end = min(end_line, total_lines)
+        base = {
+            "ok": True,
+            "project_id": project_id,
+            "path": rel,
+            "content": "",
+            "baseline": digest,
+            "file_digest": digest,
+            "project_digest": project_digest,
+            "version": version,
+            "start_line": start_line,
+            "end_line": start_line,
+            "total_lines": total_lines,
+            "truncated": False,
+            "next_line": None,
+        }
+        kept: list = []
+        for idx in range(start_line - 1, req_end):
+            candidate_lines = kept + [lines[idx]]
+            actual_end = start_line + len(candidate_lines) - 1
+            truncated = actual_end < req_end
+            next_line = (actual_end + 1) if actual_end < total_lines else None
+            probe = dict(
+                base,
+                content="".join(candidate_lines),
+                end_line=actual_end,
+                truncated=truncated,
+                next_line=next_line,
+            )
+            if compact_json_bytes(probe) > MAX_RECEIPT_BYTES:
+                if not kept:
+                    return _error(
+                        "limit",
+                        "起始单行超过 32 KiB 回执上限，无法完整返回。",
+                        reason="line_too_long",
+                        field="start_line",
+                        total_lines=total_lines,
+                        executed=False,
+                        next_action="请改用搜索定位或缩小读取范围。",
+                    )
+                break
+            kept = candidate_lines
+        actual_end = start_line + len(kept) - 1
+        truncated = actual_end < req_end
+        next_line = (actual_end + 1) if actual_end < total_lines else None
+        base.update(
+            content="".join(kept),
+            end_line=actual_end,
+            truncated=truncated,
+            next_line=next_line,
+        )
+        return base
+
+    def read_file(
+        self,
+        project_id: str,
+        path: str,
+        *,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        range_err = self.validate_read_range(start_line, end_line)
+        if range_err is not None:
+            return range_err
+        ranged = start_line is not None or end_line is not None
         try:
             info = self.store.get(project_id)
-            data = self.store.read_file(project_id, path)
-            digest = self.store.file_digest(project_id, path)
+            rel, raw, digest = self.read_file_raw_checked(project_id, path, ranged=ranged)
+            project_digest = self.store.digest(project_id)
         except projects_module.ProjectError as exc:
-            return _error(exc.code, exc.message, **exc.details)
-        text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
+            extra = {"executed": False} if ranged else {}
+            return _error(exc.code, exc.message, **extra, **exc.details)
+        version = getattr(getattr(info, "manifest", None), "version", "")
+        return self.format_read_receipt(
+            project_id,
+            rel,
+            raw,
+            digest,
+            project_digest=project_digest,
+            version=version,
+            requested_path=path,
+            start_line=start_line,
+            end_line=end_line,
+        )
+
+    def search_files(
+        self,
+        project_id: str,
+        query: str,
+        *,
+        regex: bool = False,
+        path: Optional[str] = None,
+        context_lines: int = 1,
+        max_results: int = 20,
+        offset: int = 0,
+        cancel_token: Any = None,
+        deadline: Optional[float] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> Dict[str, Any]:
+        if "\n" in query or "\r" in query or not query.strip() or len(query) > 256:
+            return _error(
+                "invalid_arguments",
+                "query 必须为 1–256 个字符的非空白单行文本。",
+                reason="invalid_value",
+                field="query",
+                executed=False,
+            )
+        try:
+            matcher = compile_line_matcher(query, regex=bool(regex))
+        except RegexCompileError as exc:
+            return _error(
+                "invalid_arguments",
+                str(exc),
+                reason="invalid_regex",
+                field="query",
+                executed=False,
+                next_action="请修正正则表达式（不支持跨行、环视、反向引用或内联标志），或改用字面搜索。",
+            )
+        if regex and deadline is None:
+            deadline = clock() + DEFAULT_REGEX_BUDGET_S
+
+        skipped = {"non_text": 0, "oversized": 0}
+        try:
+            if path:
+                rel, raw, fdigest = self.store.read_file_bytes_checked(
+                    project_id, path, max_bytes=projects_module.MAX_TEXT_FILE_BYTES
+                )
+                # Ensure strict UTF-8 / no NUL for explicit single-file search.
+                projects_module.decode_strict_utf8(raw)
+                candidates = [(rel, raw)]
+                project_digest = self.store.digest(project_id)
+            else:
+                files, project_digest = self.store.scan_files(project_id)
+                candidates = sorted(files.items(), key=lambda item: item[0])
+        except projects_module.ProjectError as exc:
+            return _error(exc.code, exc.message, executed=False, **exc.details)
+
+        matches: list = []
+        seen_hits = 0
+        truncated = False
+        next_offset: Optional[int] = None
+
+        base = {
+            "ok": True,
+            "project_id": project_id,
+            "matches": [],
+            "project_digest": project_digest,
+            "skipped": skipped,
+            "truncated": False,
+            "next_offset": None,
+        }
+
+        try:
+            for rel, raw in candidates:
+                if cancel_requested(cancel_token):
+                    return _error("cancelled", "搜索已取消。", executed=False)
+                if len(raw) > projects_module.MAX_TEXT_FILE_BYTES:
+                    skipped["oversized"] += 1
+                    continue
+                try:
+                    text, _has_bom = projects_module.decode_strict_utf8(raw)
+                except projects_module.ProjectError:
+                    skipped["non_text"] += 1
+                    continue
+                fdigest = projects_module.file_sha256(raw)
+                raw_lines = split_lines_keepends(text)
+                plain_lines = [strip_line_ending(item) for item in raw_lines]
+                for idx, line_text in enumerate(plain_lines):
+                    span = matcher.search_line(
+                        line_text,
+                        deadline=deadline,
+                        cancel_token=cancel_token,
+                        clock=clock,
+                    )
+                    if span is None:
+                        continue
+                    if seen_hits < offset:
+                        seen_hits += 1
+                        continue
+                    if len(matches) >= max_results:
+                        truncated = True
+                        next_offset = offset + len(matches)
+                        break
+                    start_ctx = max(0, idx - context_lines)
+                    end_ctx = min(len(plain_lines), idx + context_lines + 1)
+                    snippet_lines = []
+                    for cidx in range(start_ctx, end_ctx):
+                        if cidx == idx:
+                            snippet_lines.append(crop_line(plain_lines[cidx], span[0], span[1], MAX_CONTEXT_LINE_CHARS))
+                        else:
+                            snippet_lines.append(crop_line(plain_lines[cidx], None, None, MAX_CONTEXT_LINE_CHARS))
+                    record = {
+                        "path": rel,
+                        "line": idx + 1,
+                        "column": span[0] + 1,
+                        "snippet": "\n".join(snippet_lines),
+                        "file_digest": fdigest,
+                    }
+                    probe = dict(
+                        base,
+                        matches=matches + [record],
+                        skipped=skipped,
+                        truncated=True,
+                        next_offset=offset + len(matches) + 1,
+                    )
+                    if compact_json_bytes(probe) > MAX_RECEIPT_BYTES:
+                        truncated = True
+                        next_offset = offset + len(matches)
+                        break
+                    matches.append(record)
+                    seen_hits += 1
+                if truncated:
+                    break
+        except RegexTimeout:
+            return _error(
+                "timeout",
+                "正则搜索超过时间预算，已中止且未返回部分结果。",
+                reason="regex_timeout",
+                executed=False,
+                next_action="请简化正则表达式、指定 path 限定单文件，或改用字面搜索。",
+            )
+        except RegexCancelled:
+            return _error("cancelled", "搜索已取消。", executed=False)
+
         return {
             "ok": True,
             "project_id": project_id,
-            "path": path,
-            "content": text,
-            "baseline": digest,
-            "file_digest": digest,
-            "project_digest": self.store.digest(project_id),
-            "version": getattr(getattr(info, "manifest", None), "version", ""),
+            "matches": matches,
+            "project_digest": project_digest,
+            "skipped": skipped,
+            "truncated": truncated,
+            "next_offset": next_offset,
+        }
+
+    def edit_file(
+        self,
+        project_id: str,
+        path: str,
+        baseline: str,
+        edits: Sequence[Mapping[str, Any]],
+        *,
+        request_id: str = "",
+        before_commit: Optional[Callable[[str, str, str], None]] = None,
+    ) -> Dict[str, Any]:
+        pid = str(project_id or "").strip()
+        rel = str(path or "")
+        if not self.exists(pid):
+            return _error("not_found", f"找不到插件工程「{pid}」。", executed=False)
+        replaced_box = [0]
+
+        def _transform(old_bytes: bytes) -> bytes:
+            new_bytes, count = apply_literal_edits(
+                old_bytes, edits, max_bytes=projects_module.MAX_TEXT_FILE_BYTES
+            )
+            replaced_box[0] = count
+            return new_bytes
+
+        try:
+            result = self.store.replace_file_with_baseline(
+                pid,
+                rel,
+                expected_baseline=str(baseline),
+                transform=_transform,
+                summary="edit",
+                max_bytes=projects_module.MAX_TEXT_FILE_BYTES,
+                before_commit=before_commit,
+            )
+        except projects_module.ProjectError as exc:
+            if exc.code == "write_unknown":
+                details = {
+                    "project_id": pid,
+                    "path": rel,
+                    "request_id": str(request_id or ""),
+                    **exc.details,
+                }
+                return _error("write_unknown", exc.message, **details)
+            return _error(exc.code, exc.message, executed=False, **exc.details)
+        old_report = self.reports.get(pid)
+        if old_report is not None and str(old_report.content_sha256 or "") != result.project_digest:
+            self.reports.pop(pid, None)
+        return {
+            "ok": True,
+            "project_id": pid,
+            "path": result.relative,
+            "replaced_count": replaced_box[0],
+            "file_digest": result.digest,
+            "project_digest": result.project_digest,
+            "revision": result.revision,
+            "request_id": str(request_id or ""),
         }
 
     def diff(self, project_id: str, path: Optional[str] = None) -> Dict[str, Any]:
@@ -536,6 +902,42 @@ class ProjectService:
         if result.get("ok"):
             self.auth.note_ended(pid)
         return result
+
+    def end_trial_if_active(self, project_id: str) -> bool:
+        """若该工程当前存在试用记录则先结束试用（用于删除或卸载前释放运行态）。"""
+        pid = str(project_id or "").strip()
+        if not pid or not self.trial.available:
+            return False
+        status = self.trial.status(pid)
+        active = False
+        if isinstance(status, Mapping):
+            active = bool(status.get("active")) or bool(status.get("working_copy"))
+        if not active:
+            return False
+        result = self.trial.end(pid)
+        if result.get("ok"):
+            self.auth.note_ended(pid)
+            return True
+        return False
+
+    def remove_project(self, project_id: str) -> Dict[str, Any]:
+        """删除工程目录、修订快照与索引项，并清理本机试用/自测内存状态。
+
+        仅面向用户 UI 显式操作，不注册为模型可调用工具。
+        """
+        pid = str(project_id or "").strip()
+        if not pid:
+            return _error("invalid", "工程 ID 不能为空。")
+        self.end_trial_if_active(pid)
+        try:
+            self.store.remove(pid)
+        except projects_module.ProjectError as exc:
+            return _error(exc.code, exc.message)
+        except OSError as exc:
+            return _error(ErrorCode.INPUT_UNAVAILABLE.value, f"删除插件工程目录失败：{exc}")
+        self.reports.pop(pid, None)
+        self.auth.note_ended(pid)
+        return {"ok": True, "project_id": pid}
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
         if not isinstance(state, Mapping):

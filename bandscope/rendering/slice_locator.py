@@ -521,7 +521,14 @@ def render_mini_volume(small, frame: LocatorFrame, *, levels_params, opacity_mod
             plotter = pv.Plotter(
                 off_screen=True, window_size=(int(size_px[0]), int(size_px[1]))
             )
-            plotter.set_background("white")
+            bg_color = "white"
+            try:
+                from bandscope.ui import theme
+
+                bg_color = theme.CANVAS_BG
+            except Exception:
+                pass
+            plotter.set_background(bg_color)
             grid = build_volume_grid(data.shape, bounds_small, spacing_small, masked=has_mask)
             buffer = np.asfortranarray(np.nan_to_num(data) if has_mask else data)
             grid.point_data["values"] = buffer.ravel(order="F")

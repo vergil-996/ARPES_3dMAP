@@ -6,7 +6,7 @@
   "api_version": "2.0",
   "requires_app": ">=2.0.0,<3.0.0",
   "entry_point": "entry:AgentPlugin",
-  "description": "Agent 2.0：多会话并行、目标绑定、冲突协调、动态工具目录（agent.tools）、受限一次性计算、本地 stdio MCP 桥接、插件制作模式 2.0（实时契约自省、离屏交互自测、统一三档授权与热加载回滚）。贡献顶栏按钮、状态栏悬浮灯珠、Agent 设置页与 Agent 工具目录。",
+  "description": "Agent 2.0：多会话并行、目标绑定、冲突协调、动态工具目录（agent.tools）、受限一次性计算、本地 stdio MCP 桥接、插件制作模式 2.0（实时契约自省、离屏交互自测、统一三档授权与热加载回滚）。贡献顶栏按钮、最小化悬浮浮标、Agent 设置页与 Agent 工具目录。",
   "author": "BandScope",
   "provides_services": [
     {
@@ -55,9 +55,7 @@
   "contributes": {
     "ui_slots": [
       "top_toolbar.right",
-      "statusbar.right",
-      "anchor:tb.agent",
-      "anchor:status.agent_pet"
+      "anchor:tb.agent"
     ],
     "page_types": [],
     "canvas_tools": [],

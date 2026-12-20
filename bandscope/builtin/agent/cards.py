@@ -92,6 +92,12 @@ class CardFrame(QFrame):
         self._layout.setSpacing(6)
         self._build()
 
+    def apply_theme(self):
+        self.setStyleSheet(
+            f"QFrame[agentCard='true'] {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER_HEX};"
+            f" border-radius: {theme.R_M}px; }}"
+            "QFrame[agentCard='true'] QLabel { background: transparent; }")
+
     @property
     def card_id(self):
         return str(self.card.get("id") or "")
@@ -141,10 +147,81 @@ class QuestionCard(CardFrame):
         self.option_widgets = {}
         self.text_edits = {}
         self.groups = {}
+        self.step_pages = []
+        self.step_bar = None
+        self.step_label = None
+        self.prev_button = None
+        self.next_button = None
         self.submit_button = None
         self.cancel_button = None
         self.error = None
+        self._current_step = 0
+        self._question_ids = []
         super().__init__(card, dispatch, parent)
+
+    @staticmethod
+    def _option_tip_style():
+        return (
+            f"QToolTip {{ background-color: {theme.BG_2}; color: {theme.TEXT_1};"
+            f" border: 1px solid {theme.BORDER_HEX}; padding: 6px 8px; }}"
+        )
+
+    def apply_theme(self):
+        super().apply_theme()
+        for options in self.option_widgets.values():
+            for option in options.values():
+                if option.toolTip():
+                    option.setStyleSheet(self._option_tip_style())
+
+    def _reset(self):
+        self.option_widgets = {}
+        self.text_edits = {}
+        self.groups = {}
+        self.step_pages = []
+        self.step_bar = None
+        self.step_label = None
+        self.prev_button = None
+        self.next_button = None
+        self.submit_button = None
+        self.cancel_button = None
+        self.error = None
+        super()._reset()
+
+    def update_card(self, card):
+        incoming = view_payload(card or {})
+        incoming_status = str(incoming.get("status") or "open").strip().lower()
+        incoming_questions = [q for q in (incoming.get("questions") or []) if isinstance(q, dict)]
+        incoming_qids = [str(q.get("id") or i) for i, q in enumerate(incoming_questions)]
+        draft_selected = {}
+        draft_text = {}
+        keep_draft = (
+            incoming_status not in ("answered", "cancelled")
+            and bool(incoming_qids)
+            and incoming_qids == self._question_ids
+        )
+        if keep_draft:
+            for qid, widgets in self.option_widgets.items():
+                draft_selected[qid] = [oid for oid, widget in widgets.items() if widget.isChecked()]
+            for qid, edit in self.text_edits.items():
+                draft_text[qid] = edit.text()
+            saved_step = self._current_step
+        else:
+            saved_step = 0
+        self.card = incoming
+        self._current_step = max(0, min(saved_step, max(0, len(incoming_questions) - 1)))
+        self._reset()
+        self._build()
+        if keep_draft:
+            for qid, selected in draft_selected.items():
+                widgets = self.option_widgets.get(qid, {})
+                for oid in selected:
+                    widget = widgets.get(oid)
+                    if widget is not None:
+                        widget.setChecked(True)
+            for qid, text in draft_text.items():
+                edit = self.text_edits.get(qid)
+                if edit is not None:
+                    edit.setText(text)
 
     @staticmethod
     def _multiple(question):
@@ -179,6 +256,7 @@ class QuestionCard(CardFrame):
     def _build(self):
         status = str(self.card.get("status") or "open").strip().lower()
         questions = [q for q in (self.card.get("questions") or []) if isinstance(q, dict)]
+        self._question_ids = [str(q.get("id") or i) for i, q in enumerate(questions)]
         if status in ("answered", "cancelled"):
             title = self._title("已回答的问题" if status == "answered" else "已取消询问")
             self._layout.addWidget(title)
@@ -199,25 +277,50 @@ class QuestionCard(CardFrame):
                     record = _note("已取消本次询问。")
                 self._layout.addWidget(record)
             return
-        self._layout.addWidget(self._title("需要你回答"))
+        total = len(questions)
+        stepped = total > 1
+        self._current_step = max(0, min(self._current_step, total - 1)) if stepped else 0
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        header.addWidget(self._title("需要你回答"), 1)
+        if stepped:
+            self.step_bar = QWidget()
+            bar_layout = QHBoxLayout(self.step_bar)
+            bar_layout.setContentsMargins(0, 0, 0, 0)
+            bar_layout.setSpacing(4)
+            self.step_label = QLabel(f"{self._current_step + 1}/{total}")
+            self.step_label.setObjectName("agent_question_step_label")
+            self.step_label.setStyleSheet(
+                f"QLabel {{ color: {theme.TEXT_2}; font-size: 11px; font-weight: 600;"
+                f" border: 1px solid {theme.BORDER_HEX}; border-radius: 4px; padding: 1px 6px; }}")
+            bar_layout.addWidget(self.step_label)
+            header.addWidget(self.step_bar)
+        self._layout.addLayout(header)
         self.option_widgets = {}
         self.text_edits = {}
         self.groups = {}
+        self.step_pages = []
         for index, question in enumerate(questions):
             qid = str(question.get("id") or index)
+            page = QWidget()
+            page.setObjectName(f"agent_question_step_{index + 1}")
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 0, 0, 0)
+            page_layout.setSpacing(6)
             prompt = QLabel(str(question.get("prompt") or ""))
             prompt.setStyleSheet(theme.card_title_qss())
             prompt.setWordWrap(True)
             prompt.setTextFormat(Qt.PlainText)
-            self._layout.addWidget(prompt)
+            page_layout.addWidget(prompt)
             context = str(question.get("context") or "").strip()
             if context:
-                self._layout.addWidget(_note(context))
+                page_layout.addWidget(_note(context))
             options = [opt for opt in (question.get("options") or []) if isinstance(opt, dict)]
             multiple = self._multiple(question)
             group = None
             if not multiple and options:
-                group = QButtonGroup(self)
+                group = QButtonGroup(page)
                 group.setExclusive(True)
                 self.groups[qid] = group
             widgets = {}
@@ -235,6 +338,7 @@ class QuestionCard(CardFrame):
                 widget.setObjectName(f"agent_option_{qid}_{oid}")
                 reason = str(opt.get("reason") or "").strip()
                 if reason:
+                    widget.setStyleSheet(self._option_tip_style())
                     widget.setToolTip(reason)
                 if group is not None:
                     group.addButton(widget)
@@ -251,7 +355,7 @@ class QuestionCard(CardFrame):
                     tip = _note(reason)
                     tip.setContentsMargins(22, 0, 0, 0)
                     box.addWidget(tip)
-                self._layout.addWidget(row)
+                page_layout.addWidget(row)
                 widgets[oid] = widget
             self.option_widgets[qid] = widgets
             allow_text = question.get("allow_text")
@@ -266,27 +370,96 @@ class QuestionCard(CardFrame):
                 edit.setStyleSheet(theme.value_input_qss())
                 unit = str(question.get("unit") or "").strip()
                 edit.setPlaceholderText("写下你的要求…" if not unit else f"填写数值或要求（{unit}）")
+                edit.returnPressed.connect(self._advance_or_submit)
                 row.addWidget(edit, 1)
                 if unit:
                     unit_label = QLabel(f"单位：{unit}")
                     unit_label.setStyleSheet(theme.field_label_qss())
                     row.addWidget(unit_label)
-                self._layout.addLayout(row)
+                page_layout.addLayout(row)
                 self.text_edits[qid] = edit
+            self._layout.addWidget(page)
+            self.step_pages.append(page)
         self.error = QLabel("")
         self.error.setStyleSheet(f"color: {theme.DANGER}; font-size: 12px;")
         self.error.hide()
         self._layout.addWidget(self.error)
         row = QHBoxLayout()
         row.setSpacing(6)
-        row.addStretch(1)
         self.cancel_button = _button("取消", self._cancel)
-        self.submit_button = _button("提交回答", self._submit, "primary")
-        row.addWidget(self.cancel_button)
-        self.submit_button.setObjectName("agent_question_submit")
         self.cancel_button.setObjectName("agent_question_cancel")
+        row.addWidget(self.cancel_button)
+        row.addStretch(1)
+        if stepped:
+            self.prev_button = _button("上一题", self.prev_step, "quiet")
+            self.prev_button.setObjectName("agent_question_prev")
+            self.next_button = _button("下一题", self.next_step, "primary")
+            self.next_button.setObjectName("agent_question_next")
+            row.addWidget(self.prev_button)
+            row.addWidget(self.next_button)
+        self.submit_button = _button("提交回答", self._submit, "primary")
+        self.submit_button.setObjectName("agent_question_submit")
         row.addWidget(self.submit_button)
         self._layout.addLayout(row)
+        self._sync_step()
+
+    def _sync_step(self):
+        total = len(self.step_pages)
+        if total <= 1:
+            if self.step_pages:
+                self.step_pages[0].setVisible(True)
+            if self.submit_button is not None:
+                self.submit_button.setVisible(True)
+            return
+        self._current_step = max(0, min(self._current_step, total - 1))
+        for idx, page in enumerate(self.step_pages):
+            page.setVisible(idx == self._current_step)
+        if self.step_label is not None:
+            self.step_label.setText(f"{self._current_step + 1}/{total}")
+        if self.prev_button is not None:
+            self.prev_button.setEnabled(self._current_step > 0)
+        on_last = self._current_step == total - 1
+        if self.next_button is not None:
+            self.next_button.setVisible(not on_last)
+        if self.submit_button is not None:
+            self.submit_button.setVisible(on_last)
+
+    def go_to_step(self, index):
+        total = len(self.step_pages)
+        if total <= 1:
+            return
+        target = max(0, min(int(index), total - 1))
+        if target != self._current_step:
+            self._current_step = target
+            if self.error is not None:
+                self.error.hide()
+            self._sync_step()
+            self.updateGeometry()
+
+    def prev_step(self):
+        self.go_to_step(self._current_step - 1)
+
+    def next_step(self):
+        self.go_to_step(self._current_step + 1)
+
+    def _advance_or_submit(self):
+        if len(self.step_pages) > 1 and self._current_step < len(self.step_pages) - 1:
+            self.next_step()
+            return
+        self._submit()
+
+    def _question_answered(self, index):
+        questions = [q for q in (self.card.get("questions") or []) if isinstance(q, dict)]
+        if not (0 <= index < len(questions)):
+            return True
+        qid = str(questions[index].get("id") or index)
+        widgets = self.option_widgets.get(qid, {})
+        selected = any(widget.isChecked() for widget in widgets.values())
+        edit = self.text_edits.get(qid)
+        text = edit.text().strip() if edit is not None else ""
+        if not widgets and edit is None:
+            return True
+        return bool(selected or text)
 
     def collect(self):
         answers = {}
@@ -306,15 +479,29 @@ class QuestionCard(CardFrame):
     def _submit(self):
         complete, answers = self.collect()
         if not complete:
-            self.error.setText("请先回答每个问题，或取消本次询问。")
+            questions = [q for q in (self.card.get("questions") or []) if isinstance(q, dict)]
+            missing = next((i for i in range(len(questions)) if not self._question_answered(i)), None)
+            if len(questions) > 1 and missing is not None:
+                self.go_to_step(missing)
+                self.error.setText(f"请先回答第 {missing + 1} 题，或取消本次询问。")
+            else:
+                self.error.setText("请先回答每个问题，或取消本次询问。")
             self.error.show()
             return
         self.error.hide()
+        if self.prev_button is not None:
+            self.prev_button.setEnabled(False)
+        if self.next_button is not None:
+            self.next_button.setEnabled(False)
         self.submit_button.setEnabled(False)
         self.cancel_button.setEnabled(False)
         self._send("answer", self.card_id, answers)
 
     def _cancel(self):
+        if self.prev_button is not None:
+            self.prev_button.setEnabled(False)
+        if self.next_button is not None:
+            self.next_button.setEnabled(False)
         self.submit_button.setEnabled(False)
         self.cancel_button.setEnabled(False)
         self._send("cancel_card", self.card_id)
@@ -693,6 +880,8 @@ class PluginCard(CardFrame):
         self.test_label = None
         self.install_caption = None
         self.install_request_label = None
+        self.output_busy_label = None
+        self._model_outputting = bool((card or {}).get("model_outputting"))
         super().__init__(card, dispatch, parent)
 
     def _resolve_action(self, key):
@@ -712,6 +901,8 @@ class PluginCard(CardFrame):
 
     def _enabled(self, key, status):
         raw, allowed = self._resolve_action(key)
+        if self._model_outputting:
+            return raw, False
         if not allowed:
             return raw, False
         if key == "open":
@@ -721,6 +912,29 @@ class PluginCard(CardFrame):
         if key == "end_trial":
             return raw, status == "loaded"
         return raw, True
+
+    def set_model_outputting(self, active):
+        busy = bool(active)
+        if busy == self._model_outputting and self.output_busy_label is not None:
+            return
+        self._model_outputting = busy
+        status = str(self.card.get("status") or "not_loaded").strip().lower()
+        if self.output_busy_label is not None:
+            self.output_busy_label.setVisible(busy)
+        if self.open_button is not None:
+            _, open_on = self._enabled("open", status)
+            self.open_button.setEnabled(open_on)
+        if self.install_button is not None:
+            _, install_on = self._enabled("install", status)
+            self.install_button.setEnabled(install_on)
+        if self.export_button is not None:
+            _, export_on = self._enabled("export", status)
+            self.export_button.setEnabled(export_on)
+        for key, action in self.menu_actions.items():
+            _, allowed = self._enabled(key, status)
+            action.setEnabled(bool(allowed))
+        if self.more_button is not None:
+            self.more_button.setEnabled(not busy and any(a.isEnabled() for a in self.menu_actions.values()))
 
     def _build(self):
         status = str(self.card.get("status") or "not_loaded").strip().lower()
@@ -803,6 +1017,15 @@ class PluginCard(CardFrame):
             self._layout.addWidget(self.install_request_label)
         else:
             self.install_request_label = None
+        self.output_busy_label = QLabel("模型正在输出或任务仍待处理。制作任务结束后可操作插件。")
+        self.output_busy_label.setObjectName("plugin_output_busy_label")
+        self.output_busy_label.setWordWrap(True)
+        busy_color = theme.WARNING if hasattr(theme, "WARNING") else theme.TEXT_2
+        self.output_busy_label.setStyleSheet(
+            f"color: {busy_color}; font-size: 12px; font-weight: 500;"
+        )
+        self.output_busy_label.setVisible(self._model_outputting)
+        self._layout.addWidget(self.output_busy_label)
         flow = FlowLayout()
         self.open_raw, open_on = self._enabled("open", status)
         self.open_button = _button("打开插件", lambda: self._act("open", self.open_raw), "secondary")
@@ -833,16 +1056,21 @@ class PluginCard(CardFrame):
         self.more_button = _button("···", self._open_more, "quiet")
         self.more_button.setToolTip("更多操作")
         self.more_button.setMenu(self.more_menu)
+        self.more_button.setEnabled(not self._model_outputting and any(a.isEnabled() for a in self.menu_actions.values()))
         for button in (self.open_button, self.install_button, self.export_button, self.more_button):
             flow.addWidget(button)
         self._layout.addLayout(flow)
 
     def _act(self, key, raw):
+        if self._model_outputting:
+            return
         raw, allowed = self._enabled(key, str(self.card.get("status") or "not_loaded").strip().lower())
         if allowed:
             self._send("plugin_action", self.card_id, raw)
 
     def _open_more(self):
+        if self._model_outputting:
+            return
         self.more_menu.exec_(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()))
 
 

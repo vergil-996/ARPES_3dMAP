@@ -19,6 +19,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_IDS = ("flat_band_opacity", "integral_demo", "edc_waterfall", "voxel_swarm_intro")
 
 
+def plugin_manifest(plugin_id: str) -> dict:
+    """读取仓库内官方插件清单，供断言使用当前维护的版本号。"""
+    return json.loads((REPO_ROOT / "plugins" / plugin_id / "plugin.json").read_text(encoding="utf-8"))
+
+
+def plugin_version(plugin_id: str) -> str:
+    return str(plugin_manifest(plugin_id)["version"])
+
+
 def ensure_app():
     from PyQt5.QtWidgets import QApplication
 

@@ -116,8 +116,9 @@ class DayNightSwitch(QAbstractButton):
 
     def _on_clicked(self, checked):
         name = "dark" if checked else "light"
-        self.set_theme(name, animate=True)
+        # 先同步完成主题切换，再启动滑动动画，避免切换阻塞吃掉动画首帧。
         self.theme_requested.emit(name)
+        self.set_theme(name, animate=True)
 
     def _update_accessibility(self):
         current = "深色" if self._theme_name == "dark" else "浅色"

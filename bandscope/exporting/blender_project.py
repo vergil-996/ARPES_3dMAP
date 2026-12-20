@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+import datetime
 import hashlib
 import json
 import math
@@ -12,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 from types import MappingProxyType
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+import uuid
 
 import numpy as np
 
@@ -290,6 +292,16 @@ class LoadedBlenderProject:
             if entry.entry_id == str(entry_id):
                 return entry
         raise KeyError(str(entry_id))
+
+    @property
+    def project_id(self) -> str:
+        value = (self.metadata.get("project") or {}).get("project_id")
+        return str(value).strip() if value else ""
+
+    @property
+    def exported_at(self) -> str:
+        value = (self.metadata.get("project") or {}).get("exported_at")
+        return str(value).strip() if value else ""
 
     @property
     def supports_box_materials(self) -> bool:
@@ -741,6 +753,9 @@ def make_project_metadata(items, request: BlenderProjectRequest, assets_dir_name
         "schema_version": BLENDER_PROJECT_SCHEMA,
         "project": {
             "format": BLENDER_PROJECT_FORMAT,
+            "marker": BLENDER_PROJECT_FORMAT,
+            "project_id": f"bsbp_{uuid.uuid4().hex}",
+            "exported_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
             "display_edit_format": BLENDER_EDIT_FORMAT,
             "entry_order": [scene["entry_id"] for scene in entries],
             "assets": {"directory": str(assets_dir_name), "readme": "README.txt"},

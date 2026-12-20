@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import inspect
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -139,6 +139,9 @@ def catalog_snapshot_from_mapping(
         name = str(raw.get("name") or plugin_id)
         version = str(raw.get("version") or "")
         status = str(raw.get("status") or ("installable" if ok else ""))
+        # 仅本地安装的插件只应出现在「已安装」页，不混入「官方目录」。
+        if status == "not_in_catalog":
+            continue
         can_install = bool(
             raw.get("can_install", status in ("installable", "update_available"))
         )
@@ -152,8 +155,6 @@ def catalog_snapshot_from_mapping(
                 status_text = f"已是最新（{raw.get('installed_version') or '—'}）"
             elif status == "incompatible":
                 status_text = f"不兼容：{raw.get('reason') or ''}".rstrip("：")
-            elif status == "not_in_catalog":
-                status_text = "官方目录中没有此插件"
             else:
                 status_text = status or "无法确认"
         raw_package = raw.get("package")
@@ -1163,8 +1164,13 @@ class PluginManagerPage(QWidget):
                 source_label=snapshot.source_label,
                 message="更新源已切换，已丢弃旧更新源的目录结果。",
             )
+        filtered_entries = tuple(
+            entry for entry in snapshot.entries if entry.status != "not_in_catalog"
+        )
+        if len(filtered_entries) != len(snapshot.entries):
+            snapshot = replace(snapshot, entries=filtered_entries)
         self.catalog_snapshot = snapshot
-        self._catalog_rows = list(snapshot.entries)
+        self._catalog_rows = list(filtered_entries)
         previous = self._selected_catalog_plugin_id()
         self.catalog_table.blockSignals(True)
         self.catalog_table.setRowCount(len(self._catalog_rows))

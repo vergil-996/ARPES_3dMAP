@@ -305,6 +305,10 @@ class IntentTextChainTests(Parity2Case):
         self.assertTrue(ctrl.answer_question(card["card_id"], {"q1": ["a"]})["ok"])
         self.assertEqual(ctrl.wait_idle(5), "idle")
 
+        saved = self.ar.sessions_store.load(ctrl.session_id)
+        self.assertEqual(saved.task["state"], "done")
+        self.assertIn("选哪个？ A", saved.task["decisions"])
+
         # 显式插件制作路径自动切换并记录。
         other = self.ar.create_session("显式路径", activate=True)
         explicit_ctrl, requests = self.controller([{"content": "开始制作。"}], session_id=other.id)
@@ -352,7 +356,8 @@ class RestoreTests(Parity2Case):
         self.assertEqual(restored.task.id, task_id)
         transport, requests = self.scripted(["继续完成。"])
         restored.transport = transport
-        result = restored.restore_continue()
+        self.assertEqual(restored.restore_continue()["error_code"], "waiting_question")
+        result = restored.answer_question(restored._held_call["card_id"], {"q1": ["a"]})
         self.assertTrue(result, result)
         self.assertTrue(result["ok"])
         self.assertEqual(restored.wait_idle(5), "idle")
@@ -373,7 +378,8 @@ class RestoreTests(Parity2Case):
         receipt = self.ar.workspace.update_page_params(page_id, {"probe_value": 99}, recompute=True)
         self.assertTrue(receipt.ok, getattr(receipt, "message", ""))
         restored = ChatController(self.ar, session_id=session.id)
-        result = restored.restore_continue()
+        self.assertEqual(restored.restore_continue()["error_code"], "waiting_question")
+        result = restored.answer_question(restored._held_call["card_id"], {"q1": ["a"]})
         self.assertTrue(result["ok"], result)
         self.assertEqual(result.get("status"), "diff")
         card_id = result.get("card_id")
@@ -394,7 +400,7 @@ class RestoreTests(Parity2Case):
         session2, ctrl2, task_id2, page_id2, _sid2, _vid2 = self._unfinished_session()
         self.ar.workspace.update_page_params(page_id2, {"probe_value": 123}, recompute=True)
         restored2 = ChatController(self.ar, session_id=session2.id)
-        result2 = restored2.restore_continue()
+        result2 = restored2.answer_question(restored2._held_call["card_id"], {"q1": ["b"]})
         self.assertEqual(result2.get("status"), "diff")
         ended = restored2.choice_action(result2["card_id"], {"option": "end"})
         self.assertTrue(ended.get("ok"), ended)
@@ -459,7 +465,13 @@ class DeferredBackgroundTests(Parity2Case):
         read = dict(tool_id="builtin.crop_selection:list_selections",
                     params={"view_id": view_id}, request_id="check")
         ctrl, _ = self.controller([
-            {"calls": [("write", "run_plugin_action", create)]},
+            {"calls": [
+                ("chk-six", "check_requirements", {
+                    "scope_version": 1, "goal": "框出六个区域并核对",
+                    "completion_basis": "六个选区范围回读一致", "key_choices": [], "ready": True,
+                }),
+                ("write", "run_plugin_action", create),
+            ]},
             {"calls": [("retry", "run_plugin_action", create), ("read", "run_plugin_action", read)]},
             {"content": "已核对"},
         ])
@@ -628,9 +640,15 @@ class ConflictInteractionTests(Parity2Case):
         self.assertTrue(ok_a.get("ok"), ok_a)
 
         ctrl_b.transport, _ = self.scripted([
-            {"calls": [("op-skip", "operate_control", {
-                "page_id": page_id, "control_id": "param:denoise_method", "value": "boxcar",
-                "request_id": "denoise-b-skip"})]},
+            {"calls": [
+                ("chk-skip", "check_requirements", {
+                    "scope_version": 1, "goal": "修改去噪参数",
+                    "completion_basis": "控件回执确认或冲突跳过", "key_choices": [], "ready": True,
+                }),
+                ("op-skip", "operate_control", {
+                    "page_id": page_id, "control_id": "param:denoise_method", "value": "boxcar",
+                    "request_id": "denoise-b-skip"}),
+            ]},
             {"content": "已跳过冲突操作。"},
         ])
         ctrl_b.send("修改去噪")
@@ -648,9 +666,15 @@ class ConflictInteractionTests(Parity2Case):
 
         # 等待另一个会话完成：释放 A 后 tick 自动继续执行。
         ctrl_b.transport, _ = self.scripted([
-            {"calls": [("op-wait", "operate_control", {
-                "page_id": page_id, "control_id": "param:denoise_method", "value": "boxcar2",
-                "request_id": "denoise-b-wait"})]},
+            {"calls": [
+                ("chk-wait", "check_requirements", {
+                    "scope_version": 1, "goal": "等待冲突解除后修改去噪",
+                    "completion_basis": "控件回执确认", "key_choices": [], "ready": True,
+                }),
+                ("op-wait", "operate_control", {
+                    "page_id": page_id, "control_id": "param:denoise_method", "value": "boxcar2",
+                    "request_id": "denoise-b-wait"}),
+            ]},
             {"content": "等待后已完成。"},
         ])
         ctrl_b.send("等待冲突解除")
@@ -681,9 +705,15 @@ class ConflictInteractionTests(Parity2Case):
 
         ctrl.set_work_mode("authoring")
         ctrl.transport, _ = self.scripted([
-            {"calls": [("w1", "write_project_file", {
-                "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
-                "baseline": current_digest(), "request_id": "conflict-decline-1"})]},
+            {"calls": [
+                ("chk-cd", "check_requirements", {
+                    "scope_version": 1, "goal": "写入额外文件",
+                    "completion_basis": "文件写入回执确认或冲突拒绝", "key_choices": [], "ready": True,
+                }),
+                ("w1", "write_project_file", {
+                    "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
+                    "baseline": current_digest(), "request_id": "conflict-decline-1"}),
+            ]},
             {"content": "冲突已拒绝。"},
         ])
         ctrl.send("写入额外文件")
@@ -698,9 +728,15 @@ class ConflictInteractionTests(Parity2Case):
 
         # 应用中：使用一次性冲突覆盖写入，后续步骤继续。
         ctrl.transport, _ = self.scripted([
-            {"calls": [("w2", "write_project_file", {
-                "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
-                "baseline": current_digest(), "request_id": "conflict-apply-1"})]},
+            {"calls": [
+                ("chk-ca", "check_requirements", {
+                    "scope_version": 1, "goal": "再次写入额外文件",
+                    "completion_basis": "覆盖冲突后文件写入成功", "key_choices": [], "ready": True,
+                }),
+                ("w2", "write_project_file", {
+                    "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
+                    "baseline": current_digest(), "request_id": "conflict-apply-1"}),
+            ]},
             {"content": "冲突已应用中。"},
         ])
         ctrl.send("再次写入额外文件")
@@ -716,9 +752,15 @@ class ConflictInteractionTests(Parity2Case):
 
         # 卡片文本选项（send 文本直接答复冲突卡）。
         ctrl.transport, _ = self.scripted([
-            {"calls": [("w3", "write_project_file", {
-                "project_id": "probe.conflict", "path": "extra2.txt", "content": "second",
-                "baseline": current_digest(), "request_id": "conflict-text-1"})]},
+            {"calls": [
+                ("chk-ct", "check_requirements", {
+                    "scope_version": 1, "goal": "写入第三个文件",
+                    "completion_basis": "覆盖冲突或用户拒绝", "key_choices": [], "ready": True,
+                }),
+                ("w3", "write_project_file", {
+                    "project_id": "probe.conflict", "path": "extra2.txt", "content": "second",
+                    "baseline": current_digest(), "request_id": "conflict-text-1"}),
+            ]},
             {"content": "文本拒绝完成。"},
         ])
         ctrl.send("第三个文件")
@@ -731,6 +773,31 @@ class ConflictInteractionTests(Parity2Case):
 
 
 class GoalEvidenceTests(Parity2Case):
+    def test_passing_goal_criteria_does_not_finish_a_turn_waiting_for_an_answer(self):
+        _, page_id, _ = self.load_home_data()
+        ctrl, _requests = self.controller([
+            {"calls": [("d", "describe_page", {"page_id": page_id})]},
+            {"calls": [("g", "update_goal", {
+                "criteria": [{"id": "home", "text": "主页已核对", "state": "passed", "evidence": "home"}],
+                "status": "complete", "reason": "已核对",
+            })]},
+            {"calls": [("q", "ask_user", {"questions": [
+                {"id": "label", "prompt": "结果名称？", "context": "展示结果",
+                 "selection": "single", "options": [], "allow_text": True},
+            ]})]},
+            "已收到回答。",
+        ])
+        ctrl.set_builtin("goal")
+        self.assertTrue(ctrl.send("核对主页并询问名称")["ok"])
+        self.assertEqual(ctrl.wait_idle(), "waiting_question")
+        goal = next(card for card in ctrl.cards.values() if card["kind"] == "goal")
+        self.assertEqual(goal["status"], "complete")
+        self.assertEqual(ctrl.task.state, "waiting_answer")
+        self.assertEqual(ctrl.session.task["state"], "waiting_answer")
+        self.assertTrue(ctrl.answer_question(ctrl._held_call["card_id"], {"label": "汇总图"})["ok"])
+        self.assertEqual(ctrl.wait_idle(), "idle")
+        self.assertEqual(ctrl.task.state, "done")
+
     def test_update_goal_evidence_verification_rejection_narrowing_and_reply_downgrade(self):
         source_id, page_id, view_id = self.load_home_data()
         ctrl, _ = self.controller([
@@ -994,6 +1061,8 @@ class RichDialogAndHelpersTests(Parity2Case):
         self.assertIn("reasoning", kinds)
         reasoning_folds = dialog.feed.findChildren(QtWidgets.QWidget, "agent_message_reasoning")
         self.assertTrue(reasoning_folds)
+        self.assertIsNone(reasoning_folds[0].body)
+        reasoning_folds[0].set_open(True)
         fold_body = reasoning_folds[0].findChild(QtWidgets.QTextBrowser, "agent_message_reasoning_body")
         self.assertIsNotNone(fold_body)
         self.assertIn("先确认页面。", fold_body.toPlainText())
@@ -1090,12 +1159,13 @@ class RichDialogAndHelpersTests(Parity2Case):
 
         with mock.patch.object(QtWidgets.QMenu, "exec_", fake_exec):
             dialog._session_menu(QtCore.QPoint(0, 0))
-        self.assertEqual(captured_menu, ["重命名", "导出…", "删除"])
+        self.assertEqual(captured_menu, ["重命名", "导出…", "归档", "删除"])
         self.ar.mark_unread(first_id)
         dialog.refresh_sessions()
-        row_text = next(dialog.session_list.item(i).text() for i in range(dialog.session_list.count())
+        marked_row = next(dialog.session_list.item(i) for i in range(dialog.session_list.count())
                         if dialog.session_list.item(i).data(QtCore.Qt.UserRole) == first_id)
-        self.assertTrue(row_text.startswith("● "))
+        self.assertFalse(marked_row.text().startswith("● "))
+        self.assertTrue(marked_row.data(QtCore.Qt.UserRole + 1))
         self.ar.clear_unread(first_id)
         dialog.refresh_sessions()
 
@@ -1120,22 +1190,41 @@ class RichDialogAndHelpersTests(Parity2Case):
 
     def test_pet_breathing_theme_menu_aggregation_and_widget_helpers(self):
         from bandscope.ui import theme
+        from bandscope.ui.floating_layer import NON_BLOCKING_WINDOW_PROP
 
         original_theme = theme.current_theme()
-        pet = AgentPet(None)
+        host = QtWidgets.QMainWindow()
+        host.resize(1200, 800)
+        host.show()
+        self.addCleanup(host.deleteLater)
+        pet = AgentPet(host, settings=self.ar.settings)
         try:
+            self.assertEqual(pet.objectName(), "bandscope_agent_buoy")
             self.assertEqual(pet.state(), "idle")
             self.assertEqual(pet.text(), "Agent 空闲")
+            self.assertEqual(pet.detail_text(), "空闲")
             self.assertFalse(pet.is_animating())
             self.assertAlmostEqual(pet.dot_alpha(), 1.0)
-            self.assertIn("border: none", pet.styleSheet())
-            self.assertIn("background: transparent", pet.styleSheet())
-            self.assertFalse(hasattr(pet, "restore_position"))
-            self.assertFalse(hasattr(pet, "set_wanted"))
+            self.assertFalse(pet.wanted)
+
+            # 悬停微展开：宽度从紧凑胶囊顺滑展宽露出状态细节，收回后还原。
+            compact_w = pet.width()
+            pet._animate_hover(1.0)
+            expanded_w = pet.width()
+            self.assertGreater(expanded_w, compact_w)
+            pet._animate_hover(0.0)
+            self.assertEqual(pet.width(), compact_w)
+
+            # 拖拽比例记忆与双击/复位。
+            pet.set_user_ratio((0.25, 0.35))
+            self.assertEqual(pet.user_ratio, (0.25, 0.35))
+            pet.clear_user_position(animate=False)
+            self.assertIsNone(pet.user_ratio)
 
             # 前缀圆点会被自动剥离，避免双圆点。
             pet.set_agent_state("waiting", "● Agent 待恢复")
             self.assertEqual(pet.text(), "Agent 待恢复")
+            self.assertEqual(pet.detail_text(), "待恢复")
             self.assertFalse(pet.is_animating())
             self.assertAlmostEqual(pet.dot_alpha(), 1.0)
 
@@ -1164,14 +1253,31 @@ class RichDialogAndHelpersTests(Parity2Case):
             light_idle = pet.lamp_color()
             self.assertNotEqual(dark_idle, light_idle)
 
+            # 右键菜单包含展开、复位默认位置与隐藏浮标。
             menu = pet._menu()
-            texts = [action.text() for action in menu.actions()]
-            self.assertIn("打开 Agent 窗口", texts)
-            self.assertNotIn("隐藏浮标", texts)
-            self.assertNotIn("折叠为浮标", texts)
-            self.assertFalse(hasattr(self.ar, "collapse_panel"))
+            texts = [action.text() for action in menu.actions() if not action.isSeparator()]
+            self.assertIn("展开 Agent 窗口", texts)
+            self.assertIn("复位默认位置", texts)
+            self.assertIn("隐藏浮标", texts)
+            self.assertTrue(hasattr(self.ar, "collapse_panel"))
 
-            # 多会话聚合：paused -> waiting("Agent 待恢复")，waiting_background -> working。
+            # 最小化收缩为浮标 + 展开还原 + 忙碌时关闭自动收为浮标 + 空闲关闭不留浮标 + 强制关闭清理浮标。
+            dialog = self.ar.open_panel(parent=host, animate=False)
+            self.assertIsNotNone(dialog)
+            self.assertTrue(bool(dialog.property(NON_BLOCKING_WINDOW_PROP)))
+            self.assertTrue(dialog.isVisible())
+
+            buoy = dialog.collapse_to_buoy(animate=True)
+            self.assertIsNotNone(buoy)
+            self.assertFalse(dialog.isVisible())
+            self.assertTrue(buoy.wanted)
+
+            # 再次打开窗口自动收起浮标。
+            self.ar.open_panel(parent=host, animate=True)
+            self.assertTrue(dialog.isVisible())
+            self.assertFalse(buoy.wanted)
+
+            # 后台工作中或等待确认时点击关闭，自动收缩为浮标；右键可隐藏。
             sid = self.ar.active_session_id
             summary = self.ar._summary(sid)
             orig_state = summary.get("state")
@@ -1179,6 +1285,29 @@ class RichDialogAndHelpersTests(Parity2Case):
             controller = self.ar._controllers.get(sid)
             orig_ctrl_state = getattr(controller, "state", None) if controller is not None else None
             try:
+                if controller is not None:
+                    controller.state = "running"
+                summary["state"] = "running"
+                dialog.close()
+                self.assertFalse(dialog.isVisible())
+                self.assertTrue(self.ar.buoy.wanted)
+                self.assertEqual(self.ar.buoy.state(), "working")
+
+                # 右键菜单隐藏浮标。
+                self.ar.buoy._request_hide()
+                self.assertFalse(self.ar.buoy.wanted)
+
+                # 空闲态点击关闭不会弹出浮标。
+                self.ar.open_panel(parent=host, animate=False)
+                if controller is not None:
+                    controller.state = "idle"
+                summary["state"] = "idle"
+                summary["unread"] = False
+                dialog.close()
+                self.assertFalse(dialog.isVisible())
+                self.assertFalse(self.ar.buoy.wanted)
+
+                # 多会话聚合：paused -> waiting("Agent 待恢复")，waiting_background -> working。
                 if controller is not None:
                     controller.state = "paused"
                 summary["state"] = "paused"
@@ -1188,13 +1317,18 @@ class RichDialogAndHelpersTests(Parity2Case):
                     controller.state = "waiting_background"
                 summary["state"] = "waiting_background"
                 self.assertEqual(self.ar._aggregate_pet_state(), ("working", "Agent 工作中"))
+
+                # 宿主退出调用 close_panel 时即使后台忙碌也必须强制关闭并销毁浮标。
+                self.ar.open_panel(parent=host, animate=False)
+                self.ar.close_panel()
+                self.assertIsNone(self.ar.buoy)
             finally:
                 if controller is not None and orig_ctrl_state is not None:
                     controller.state = orig_ctrl_state
                 summary["state"] = orig_state
                 summary["unread"] = orig_unread
         finally:
-            pet.stop_animation()
+            pet.dispose()
             theme.set_theme(original_theme, notify=False)
 
         # 获得焦点后滚动页面也不能更改模型、授权或数字设置。

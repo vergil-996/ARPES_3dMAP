@@ -1102,8 +1102,8 @@ class CalibrationPluginTests(unittest.TestCase):
                     to_hex(dialog.figure.get_facecolor()).upper(), theme.BG_1.upper()
                 )
                 self.assertIn(theme.BG_2, dialog.styleSheet())
-                self.assertIn(theme.TEXT_2, dialog.point_hint_label.styleSheet())
-                self.assertIn(theme.TEXT_1, dialog.title_label.styleSheet())
+                self.assertEqual(dialog.point_hint_label.styleSheet(), theme.field_label_qss())
+                self.assertEqual(dialog.title_label.styleSheet(), theme.card_title_qss())
                 for axis_label in (dialog.axes.xaxis.label, dialog.axes.yaxis.label):
                     self.assertEqual(
                         to_hex(axis_label.get_color()).upper(), theme.TEXT_2.upper()
@@ -1392,7 +1392,7 @@ class CalibrationPluginTests(unittest.TestCase):
                     to_hex(adopt.figure.get_facecolor()).upper(), theme.BG_1.upper()
                 )
                 self.assertIn(theme.BG_2, adopt.styleSheet())
-                self.assertIn(theme.TEXT_1, adopt.title_label.styleSheet())
+                self.assertEqual(adopt.title_label.styleSheet(), theme.card_title_qss())
                 for axis_label in (adopt.axes.xaxis.label, adopt.axes.yaxis.label):
                     self.assertEqual(
                         to_hex(axis_label.get_color()).upper(), theme.TEXT_2.upper()

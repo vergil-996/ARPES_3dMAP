@@ -27,7 +27,6 @@ from .registry import register_runtime, unregister_runtime
 from .runtime import AgentRuntime, _receipt_dict
 from .service import AgentService
 from .ui import (
-    create_agent_pet_widget,
     create_agent_settings_page,
     create_agent_toolbar_button,
 )
@@ -36,7 +35,6 @@ PLUGIN_ID = "builtin.agent"
 COMMAND_OPEN_PANEL = "builtin.agent:open_panel"
 
 SLOT_AGENT_BUTTON = "anchor:tb.agent"
-SLOT_AGENT_PET = "anchor:status.agent_pet"
 SETTINGS_PAGE_ID = "builtin.agent:settings"
 EVENT_SHELL_WINDOW_CLOSING = "shell.window_closing"
 
@@ -251,7 +249,7 @@ class AgentPlugin(BandScopePlugin):
         self._service = service
         ctx.register_service("core.agent", service, version=SERVICE_CONTRACT_VERSION)
 
-        # UI contributions: top toolbar button, statusbar pet, settings page.
+        # UI contributions: top toolbar button, settings page (status buoy floats on minimize/busy close).
         ctx.contribute(
             EXT_UI_SLOTS,
             SlotContribution(
@@ -259,15 +257,6 @@ class AgentPlugin(BandScopePlugin):
                 slot_id="top_toolbar.right",
                 order=50.0,
                 widget_factory=create_agent_toolbar_button,
-            ),
-        )
-        ctx.contribute(
-            EXT_UI_SLOTS,
-            SlotContribution(
-                item_id=SLOT_AGENT_PET,
-                slot_id="statusbar.right",
-                order=50.0,
-                widget_factory=create_agent_pet_widget,
             ),
         )
         ctx.contribute(

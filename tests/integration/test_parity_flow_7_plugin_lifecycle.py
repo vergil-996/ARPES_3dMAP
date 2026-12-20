@@ -44,7 +44,7 @@ from tests.integration._parity_flow_support import (
     wait_until,
     wait_view_snapshot,
 )
-from tests.plugins._official_support import build_plugin_package
+from tests.plugins._official_support import build_plugin_package, plugin_version
 
 
 EXPECTED = {
@@ -182,7 +182,7 @@ class Flow7OfficialPluginTests(unittest.TestCase):
                         instance = runtime.active_instance(plugin_id)
                         self.assertIsNotNone(instance)
                         self.assertTrue(instance.active)
-                        self.assertEqual(instance.version, "2.0.0")
+                        self.assertEqual(instance.version, plugin_version(plugin_id))
                     else:
                         self.assertIsNone(runtime.active_instance(other))
                 self.assert_plugin_contributions(runtime, plugin_id)
@@ -495,7 +495,7 @@ class Flow7OfficialPluginTests(unittest.TestCase):
             process_events(self.app, rounds=3)
             instance = runtime.active_instance(pid)
             self.assertIsNotNone(instance, pid)
-            self.assertEqual(instance.version, "2.0.0")
+            self.assertEqual(instance.version, plugin_version(pid))
             self.assert_plugin_contributions(runtime, pid)
             command = shell.execute_command(EXPECTED[pid]["command"])
             self.assertTrue(command.ok, (pid, command))

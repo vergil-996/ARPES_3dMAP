@@ -17,8 +17,8 @@ def operation_key(name, args):
 
 
 def measurement_receipt(result):
-    """Compact repeated probes without dropping actual windows or the delivery reference."""
-    receipt = {k: v for k, v in result.items() if k not in ("summary", "axes")}
+    """Compact repeated probes without dropping actual windows, evidence, axes, or delivery refs."""
+    receipt = {k: v for k, v in result.items() if k not in ("summary",)}
     # Current measurements already bound trace summaries and peak lists.
     measured = result.get("measured")
     if isinstance(measured, Mapping):
@@ -39,9 +39,19 @@ def _reject_constant(_value):
     raise ValueError("non-finite JSON")
 
 
+MAX_ARGUMENTS_CHARS = 65536
+
+
 def _arguments(raw):
+    if isinstance(raw, str) and len(raw) > MAX_ARGUMENTS_CHARS:
+        raise invalid(
+            "arguments",
+            f"工具参数 JSON 总长度不能超过 {MAX_ARGUMENTS_CHARS} 个字符",
+            "arguments_too_long",
+            "请缩小修改范围或拆分为独立步骤后重试，禁止截断后执行。",
+        )
     try:
-        if isinstance(raw, str) and len(raw) <= 65536:
+        if isinstance(raw, str):
             return json.loads(raw, object_pairs_hook=_object, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         pass
@@ -100,6 +110,10 @@ def _admit_receipt(exc, name, tool, context):
     else:
         receipt["field_types"] = {}
     if isinstance(context, Mapping) and context.get("work_mode") == "authoring":
+        if receipt.get("reason") == "arguments_too_long":
+            hint = "请缩小修改范围或拆分为独立步骤，大文件修改请优先使用 search_project_files、分段 read_project_file 和 edit_project_file。"
+            existing = str(receipt.get("next_action") or "").strip()
+            receipt["next_action"] = (existing + " " + hint).strip() if existing else hint
         project_id = context.get("project_id")
         project_id = project_id.strip() if isinstance(project_id, str) else ""
         if _PROJECT_ID.fullmatch(project_id):
@@ -191,12 +205,28 @@ class Recovery:
                        for v in (args.get("source_id"), args.get("page_id")))
         self.failed_targets.add(target)
         self.failed_write |= is_write(name, args)
-        if code in {"declined", "revoked", "not_authorized", "write_unknown", "request_conflict",
-                    "source_closing", "source_not_found", "page_not_found", "source_page_mismatch",
-                    "result_missing", "decision_required"} or result.get("requires_user"):
+        if code == "not_authorized":
+            reason = str(result.get("reason") or "")
+            if reason in ("user_declined", "declined"):
+                self.stop = "declined"
+                return
+            recoverable_reasons = (
+                "target_mismatch", "wrong_target", "project_mismatch",
+                "source_mismatch", "page_mismatch",
+            )
+            if (reason in recoverable_reasons and result.get("executed") is False
+                    and not result.get("requires_user")):
+                # Confirmed non-executed target mismatch under valid auth: allow bounded re-generation.
+                pass
+            else:
+                self.stop = "not_authorized"
+                return
+        elif code in {"declined", "revoked", "write_unknown", "request_conflict",
+                      "source_closing", "source_not_found", "page_not_found", "source_page_mismatch",
+                      "result_missing", "decision_required"} or result.get("requires_user"):
             self.stop = code
             return
-        if code == "image_declined":
+        elif code == "image_declined":
             return
         step = fingerprint([name, target, args.get("action"), args.get("control_id"), args.get("operation")])
         if code == "stale_target":

@@ -62,10 +62,11 @@ class OpenDataButton(QPushButton):
             self.setToolTip("数据插件尚未激活")
 
     def apply_theme(self) -> None:
-        self.setStyleSheet(
-            f"QPushButton#data_open_button {{ background: transparent; color: {theme.TEXT_1};"
+        theme.set_stylesheet_if_changed(
+            self,
+            f"QPushButton#data_open_button {{ background: transparent; color: {theme._qss_color('TEXT_1')};"
             " border: none; border-radius: 6px; padding: 0 10px; font-weight: 500; }"
-            f"QPushButton#data_open_button:hover {{ background-color: {theme.BG_4}; }}"
+            f"QPushButton#data_open_button:hover {{ background-color: {theme._qss_color('BG_4')}; }}",
         )
 
     def refresh_sources(self) -> None:

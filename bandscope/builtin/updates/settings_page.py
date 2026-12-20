@@ -50,10 +50,6 @@ class MatelabLoginDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("设置 MatElab 账号")
         self.setMinimumWidth(460)
-        self.setStyleSheet(
-            f"QDialog {{ background-color: {theme.BG_0}; }}"
-            f" QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
-        )
         layout = QFormLayout(self)
         layout.setContentsMargins(20, 20, 20, 16)
         layout.setSpacing(12)
@@ -63,8 +59,8 @@ class MatelabLoginDialog(QDialog):
             "检查更新、获取官方插件目录与下载插件包时会使用此账号登录。",
             self,
         )
+        self._hint_label = hint
         hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {theme.TEXT_2};")
         layout.addRow(hint)
         self.username_edit = QLineEdit(str(username or ""), self)
         self.username_edit.setPlaceholderText("中文姓名或电子邮箱")
@@ -84,6 +80,15 @@ class MatelabLoginDialog(QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addRow(self.buttons)
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {theme.BG_0}; }}"
+            f" QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
+        )
+        self._hint_label.setStyleSheet(f"color: {theme.TEXT_2};")
+        self.error_label.setStyleSheet(f"color: {theme.WARNING};")
 
     def _current_credentials(self) -> Optional[MatelabCredentials]:
         username = self.username_edit.text().strip()
@@ -140,21 +145,7 @@ class UpdatesSettingsPage(QWidget):
         super().__init__(parent)
         self._service = service
         self.setObjectName("UpdateSettingsPage")
-        self.setStyleSheet(
-            f"QWidget#UpdateSettingsPage {{ background-color: {theme.BG_0}; }}"
-            f" QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
-            f" QGroupBox {{ color: {theme.TEXT_2}; border: 1px solid {theme.BORDER_HEX};"
-            " border-radius: 8px; margin-top: 12px; padding: 16px 12px 12px; }"
-            f" QGroupBox::title {{ subcontrol-origin: margin; left: 12px;"
-            f" padding: 0 4px; background: {theme.BG_0}; }}"
-            f" QLineEdit, QComboBox {{ color: {theme.TEXT_1}; background: {theme.BG_1};"
-            f" border: 1px solid {theme.BORDER_HEX}; border-radius: {theme.R_S}px;"
-            " min-height: 30px; padding: 0 10px; }"
-            f" QLineEdit:focus, QComboBox:focus {{ border-color: {theme.ACCENT}; }}"
-            f" QComboBox QAbstractItemView {{ color: palette(text);"
-            f" background: {theme.BG_2}; selection-background-color: {theme.ACCENT_SOFT};"
-            " selection-color: palette(text); }"
-        )
+        self.apply_theme()
         self._saved_source = normalize_source(service.current_source())
         self._credentials = service.stored_matelab_credentials()
         self._saved_credentials = self._credentials
@@ -522,3 +513,22 @@ class UpdatesSettingsPage(QWidget):
             except RuntimeError:
                 pass
         self._set_busy(False)
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(
+            f"QWidget#UpdateSettingsPage {{ background-color: {theme.BG_0}; }}"
+            f" QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
+            f" QGroupBox {{ color: {theme.TEXT_2}; border: 1px solid {theme.BORDER_HEX};"
+            " border-radius: 8px; margin-top: 12px; padding: 16px 12px 12px; }"
+            f" QGroupBox::title {{ subcontrol-origin: margin; left: 12px;"
+            f" padding: 0 4px; background: {theme.BG_0}; }}"
+            f" QLineEdit, QComboBox {{ color: {theme.TEXT_1}; background: {theme.BG_1};"
+            f" border: 1px solid {theme.BORDER_HEX}; border-radius: {theme.R_S}px;"
+            " min-height: 30px; padding: 0 10px; }"
+            f" QLineEdit:focus, QComboBox:focus {{ border-color: {theme.ACCENT}; }}"
+            f" QComboBox QAbstractItemView {{ color: palette(text);"
+            f" background: {theme.BG_2}; selection-background-color: {theme.ACCENT_SOFT};"
+            " selection-color: palette(text); }"
+        )
+        if hasattr(self, "source_hint"):
+            self.source_hint.setStyleSheet(f"color: {theme.TEXT_2};")

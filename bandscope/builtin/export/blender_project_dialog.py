@@ -488,7 +488,7 @@ class BlenderProjectEditor(QWidget):
             self.preview_host.layout().addWidget(self._plotter)
             self.preview_label.hide()
             self._volume_session = VolumeRenderSession(self._plotter)
-            self._plotter.set_background("white")
+            self._plotter.set_background(theme.CANVAS_BG)
             return True
         except Exception as exc:
             self.preview_label.setText(f"VTK 预览不可用：{exc}")
@@ -665,6 +665,15 @@ class BlenderProjectEditor(QWidget):
             self._plotter = None
             self._volume_session = None
 
+    def apply_theme(self):
+        self.warning_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
+        if self._plotter is not None:
+            try:
+                self._plotter.set_background(theme.CANVAS_BG)
+                self._plotter.render()
+            except Exception:
+                pass
+
 
 class BlenderProjectDialog(QDialog):
     def __init__(self, ctx=None, parent=None):
@@ -695,6 +704,7 @@ class BlenderProjectDialog(QDialog):
         self.title_label.setStyleSheet("font-size: 14px; font-weight: 600;")
         title_column.addWidget(self.title_label)
         subtitle = QLabel("导出、回读与原位更新，保留后续创作内容", self)
+        self.subtitle_label = subtitle
         subtitle.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 10px;")
         title_column.addWidget(subtitle)
         header.addLayout(title_column)
@@ -737,7 +747,18 @@ class BlenderProjectDialog(QDialog):
         self.editor.busyChanged.connect(self._on_busy)
         self.export_panel.exportSucceeded.connect(self._toast)
         self.editor.updateSucceeded.connect(self._toast)
+        self.apply_theme()
         self._sync_buttons()
+
+    def apply_theme(self):
+        self.title_icon.setStyleSheet(
+            f"background: {theme.BG_3}; border: 1px solid {theme.BORDER_HEX}; border-radius: 7px;"
+        )
+        self.subtitle_label.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 10px;")
+        if hasattr(self.export_panel, "apply_theme"):
+            self.export_panel.apply_theme()
+        if hasattr(self.editor, "apply_theme"):
+            self.editor.apply_theme()
 
     @property
     def busy(self):
@@ -764,6 +785,7 @@ class BlenderProjectDialog(QDialog):
         self.stack.setCurrentWidget(self.export_scroll)
         self.title_label.setText("Blender 工程导出")
         self.export_panel.refresh_pages()
+        self.export_panel.refresh_index_groups(preserve_selection=True, reload_store=True)
         self.export_panel.progress_bar.setValue(0)
         self._sync_buttons()
         self.show()
@@ -774,9 +796,16 @@ class BlenderProjectDialog(QDialog):
         if self.busy:
             return False
         if blend_path is None:
-            blend_path, _ = QFileDialog.getOpenFileName(
-                self, "打开 BandScope Blender 工程", str(Path.home()), "Blender 工程 (*.blend)",
+            from bandscope.builtin.export.blender_index_dialog import BlenderProjectIndexDialog
+
+            picker = BlenderProjectIndexDialog(
+                store=self.export_panel.index_store, ctx=self._ctx, parent=self,
             )
+            if picker.exec_() != QDialog.Accepted or not picker.selected_blend_path:
+                self.export_panel.refresh_index_groups(preserve_selection=True, reload_store=True)
+                return False
+            blend_path = picker.selected_blend_path
+            self.export_panel.refresh_index_groups(preserve_selection=True, reload_store=True)
         if not blend_path:
             return False
         QApplication.setOverrideCursor(Qt.WaitCursor)

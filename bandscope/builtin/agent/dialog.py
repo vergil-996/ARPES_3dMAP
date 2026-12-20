@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import json
+import sys
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -14,10 +16,12 @@ from urllib.parse import urlsplit
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from bandscope.ui import theme
+from bandscope.ui.floating_layer import NON_BLOCKING_WINDOW_PROP
 
 from .cards import ENTRY_CARD_KINDS, make_card
 from .deepseek import ENDPOINT
 from .export_dialog import ExportDialog
+from .model_capabilities import is_local_endpoint, is_official_deepseek, normalize_endpoint, resolve_capabilities
 from .project_groups import ProjectGroupStore
 from .tools import Rejected
 from .widgets import (
@@ -28,6 +32,7 @@ from .widgets import (
     FoldWidget,
     MarkdownView,
     PromptEdit,
+    ReasoningView,
     WheelLockedComboBox,
     format_tokens,
 )
@@ -43,8 +48,10 @@ _STATE_LABELS = {
     "running": "思考/执行中",
     "waiting_permission": "等待操作许可",
     "waiting_question": "等待回答",
+    "waiting_answer": "等待回答",
     "waiting_plan": "等待计划确认",
     "waiting_background": "等待后台计算",
+    "recovering": "正在恢复",
     "paused": "已暂停",
     "error": "需要检查",
 }
@@ -66,14 +73,110 @@ POLICY_WARNING = (
 )
 _WORK_MODE_LOCK_MESSAGE = "任务运行中，请先暂停或结束任务再切换工作模式。"
 _GEOMETRY_KEY = "agent/window_geometry"
+_POLICY_WARNING_DISMISSED_KEY = "agent/hide_authoring_always_warning"
 _CHIP_PUNCTUATION = "，。；：、（(【[「『"
 _CARD_KINDS = frozenset(ENTRY_CARD_KINDS)
+_DOCK_CARD_KINDS = frozenset({"question", "choice", "permission", "plan", "skill_preview", "plugin"})
+_DOCK_CARD_PRIORITY = {
+    "permission": 0,
+    "question": 1,
+    "choice": 2,
+    "plan": 3,
+    "skill_preview": 4,
+    "plugin": 5,
+}
+_DOCK_CARD_LABELS = {
+    "permission": "等待操作许可",
+    "question": "需要你回答",
+    "choice": "等待你的选择",
+    "plan": "等待计划确认",
+    "skill_preview": "待保存 Skill",
+    "plugin": "待安装插件",
+}
+_DEFAULT_PROMPT_PLACEHOLDER = "描述你想进行的分析…"
+
+
+class _SessionFeed(QtWidgets.QScrollArea):
+    """A single session's rendered transcript and card widgets, never its controller."""
+
+    def __init__(self, session_id: str, parent: QtWidgets.QWidget):
+        super().__init__(parent)
+        self.session_id = session_id
+        self.entry_sigs = []
+        self.cards = {}
+        self.card_sigs = {}
+        self.follow = True
+        self.hint = _note("")
+        self.hint.setAlignment(QtCore.Qt.AlignCenter)
+        self.hint.setFixedWidth(440)
+        self.busy = _line("正在思考…")
+        self.busy.hide()
+        content = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(content)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(10)
+        layout.addWidget(self.hint, 0, QtCore.Qt.AlignHCenter)
+        layout.addStretch(1)
+        layout.addWidget(self.busy)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setWidget(content)
+        self.dock = QtWidgets.QWidget(self)
+        self.dock.setObjectName("cardDockContent")
+        self.dock.setStyleSheet("QWidget#cardDockContent { background: transparent; }")
+        dock_layout = QtWidgets.QVBoxLayout(self.dock)
+        dock_layout.setContentsMargins(0, 0, 0, 0)
+        dock_layout.setSpacing(0)
+
+
+class _DockScrollArea(QtWidgets.QScrollArea):
+    """Scroll container that hugs short docked cards and caps/scrolls tall ones."""
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self._max_dock_height = 320
+        self.setWidgetResizable(True)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Maximum)
+        self.setMaximumHeight(self._max_dock_height)
+
+    def set_max_dock_height(self, height: int) -> None:
+        cap = max(140, int(height))
+        if cap != self._max_dock_height:
+            self._max_dock_height = cap
+            self.setMaximumHeight(cap)
+        self.updateGeometry()
+
+    def _desired_height(self) -> int:
+        widget = self.widget()
+        if widget is None:
+            return 0
+        # Ensure wrapped labels compute height against current viewport width when available.
+        vw = self.viewport().width()
+        if vw > 40 and widget.hasHeightForWidth():
+            content_h = widget.heightForWidth(vw)
+        else:
+            content_h = widget.sizeHint().height()
+        return max(0, min(int(content_h) + 2, self._max_dock_height))
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802 - Qt API
+        base = super().sizeHint()
+        return QtCore.QSize(base.width(), self._desired_height())
+
+    def minimumSizeHint(self) -> QtCore.QSize:  # noqa: N802 - Qt API
+        return QtCore.QSize(0, min(60, self._desired_height()))
 _CREDENTIAL_CODES = {
     "missing_credentials", "missing_key", "no_provider", "profile_changed",
     "profile_unavailable", "invalid_key", "invalid_provider", "invalid_service",
     "invalid_endpoint", "auth_error", "unauthorized", "profile_too_large",
 }
-_OPEN_SETTINGS_CODES = _CREDENTIAL_CODES | {"invalid_limits", "context_exceeded"}
+_OPEN_SETTINGS_CODES = _CREDENTIAL_CODES | {
+    "invalid_limits", "context_exceeded", "invalid_capabilities", "tools_unavailable",
+    "HTTP 400", "HTTP 422",
+}
 
 _HINTS = {
     "unpaired_calls": "工具编号缺失或重复，本批没有执行。",
@@ -137,7 +240,13 @@ _HINTS = {
     "no_source_page": "当前没有可处理的来源页面。",
     "invalid_directory": "导出目录不存在或无法访问。",
     "page_not_found": "找不到目标页面。",
-    "HTTP 400": "服务拒绝了请求，请检查模型名与参数。",
+    "HTTP 400": "服务拒绝了请求参数，请检查模型名与「模型能力」设置（如输出字段、流式用量或推理参数）。",
+    "HTTP 422": "服务无法处理请求参数，请检查模型名与「模型能力」设置。",
+    "tools_unavailable": "当前模型未启用工具调用，请在「设置 → Agent → 模型服务」中启用工具调用或切换模型。",
+    "invalid_capabilities": "模型能力配置无效或已损坏，请在「设置 → Agent → 模型服务 → 模型能力」中修正或恢复默认值。",
+    "read_timeout": "等待服务响应超时，未自动重发，请确认服务状态后再重试。",
+    "tls_error": "TLS/证书校验失败，未自动重发，请检查服务地址和证书。",
+    "recipient_switched": "已切换模型服务接收方，新服务从新消息开始。",
     "HTTP 401": "服务拒绝了密钥，请重新填写。",
     "HTTP 402": "请检查模型服务账户余额。",
     "HTTP 404": "接口地址或模型名不存在。",
@@ -222,6 +331,26 @@ class _ModelPopup(QtWidgets.QStyledItemDelegate):
         painter.restore()
 
 
+class _SessionDelegate(QtWidgets.QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if option.rect.isValid() and index.data(QtCore.Qt.UserRole + 1):
+            # Reserve the right gutter while keeping the full selection background.
+            option.text = option.fontMetrics.elidedText(
+                option.text, QtCore.Qt.ElideRight, max(0, option.rect.width() - 36))
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if not index.data(QtCore.Qt.UserRole + 1):
+            return
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor(theme.ACCENT))
+        painter.drawEllipse(QtCore.QPoint(option.rect.right() - 9, option.rect.center().y()), 4, 4)
+        painter.restore()
+
+
 class _SessionList(QtWidgets.QListWidget):
     """Session titles are as wide as the list, so long ones elide instead of scrolling sideways."""
 
@@ -260,6 +389,14 @@ class _ProjectTree(QtWidgets.QTreeWidget):
         self.setDragDropMode(QtWidgets.QAbstractItemView.DragDrop)
         self.setDefaultDropAction(QtCore.Qt.MoveAction)
         self.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.setStyleSheet(
+            "QTreeWidget { background: transparent; border: none; outline: none; }"
+            f"QTreeWidget::item {{ padding: 4px 6px; border-radius: {theme.R_M}px; color: {theme.TEXT_1}; }}"
+            f"QTreeWidget::item:hover {{ background: {theme.BG_3}; }}"
+            f"QTreeWidget::item:selected {{ background: {theme.ACCENT_SOFT}; color: {theme.TEXT_1}; }}"
+        )
+
+    def apply_theme(self) -> None:
         self.setStyleSheet(
             "QTreeWidget { background: transparent; border: none; outline: none; }"
             f"QTreeWidget::item {{ padding: 4px 6px; border-radius: {theme.R_M}px; color: {theme.TEXT_1}; }}"
@@ -329,6 +466,8 @@ class AgentDialog(QtWidgets.QDialog):
         self._model_signature = None
         self._fetching = set()
         self._recent_signature = None
+        self._highlighted_project = ""
+        self._projects_dirty = True
         self._recent_rows = []
         self._recent_projects_cache = []
         self._project_session_counts: Dict[str, int] = {}
@@ -349,22 +488,30 @@ class AgentDialog(QtWidgets.QDialog):
         self._chip_widgets: Dict[Tuple[str, str], QtWidgets.QWidget] = {}
         self._chip_signature: Any = None
         self._live_reasoning_fold: Optional[FoldWidget] = None
-        self._live_reasoning_view: Optional[MarkdownView] = None
+        self._live_reasoning_view: Optional[ReasoningView] = None
         self._live_assistant_view: Optional[MarkdownView] = None
         self._live_reasoning_text = ""
         self._live_assistant_text = ""
+        self._recent_feeds = OrderedDict()
         self._feed_session_id: Optional[str] = None
-        self._feed_rendered_entries = 0
-        self._feed_entry_sigs: List[Any] = []
-        self._feed_cards: Dict[str, QtWidgets.QWidget] = {}
-        self._feed_card_sigs: Dict[str, Tuple[str, bool, bool]] = {}
+        self._dock_card_id = ""
+        self._dock_card_ids: List[str] = []
+        self._dock_selected_id = ""
+        self._dock_collapsed = False
+        self._dock_seen_held = ""
+        self._policy_warning_closed = False
         self._follow = True
         self._selected_sources: set = set()
         self._source_signature: Any = None
         self._mcp_config = ""
         self._mcp_text = "外部 MCP：未启用"
+        self._collapsing = False
+        self._force_closing = False
+        self._last_normal_geometry: Optional[QtCore.QRect] = None
+        self._last_collapse_pixmap: Optional[QtGui.QPixmap] = None
         self.setObjectName(AGENT_DIALOG_OBJECT)
         self.setProperty("bandscopeAgentSurface", "dialog")
+        self.setProperty(NON_BLOCKING_WINDOW_PROP, True)
         self.setWindowTitle("BandScope Agent")
         self.setWindowFlag(QtCore.Qt.WindowMinMaxButtonsHint, True)
         self._build_ui()
@@ -441,7 +588,105 @@ class AgentDialog(QtWidgets.QDialog):
         self.gear.customContextMenuRequested.connect(self._settings_menu)
         self.new_session_button = self.fresh
         self.session_list = self.sessions
-        self.feed_scroll = self.scroll
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(
+            f"QDialog#{AGENT_DIALOG_OBJECT} {{ background: {theme.BG_0}; }}"
+            + theme.scrollbar_qss()
+            + "QScrollBar:vertical { width: 16px; margin: 0; }"
+            "QScrollBar::handle:vertical { min-height: 40px; border-radius: 7px;"
+            f" background: {theme.TEXT_3}; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {theme.TEXT_2}; }}"
+            f"QScrollBar::handle:vertical:pressed {{ background: {theme.ACCENT}; }}"
+        )
+        side = getattr(self, "_sidebar_frame", None)
+        if side is not None:
+            side.setStyleSheet(
+                f"QFrame#agentSidebar {{ background: {theme.BG_2};"
+                f" border-right: 1px solid {theme.BORDER_HEX}; }}"
+            )
+        if hasattr(self, "search"):
+            self.search.setStyleSheet(theme.value_input_qss())
+        if hasattr(self, "sessions"):
+            self.sessions.setStyleSheet(
+                "QListWidget { background: transparent; border: none; }"
+                f"QListWidget::item {{ padding: 6px 8px; border-radius: {theme.R_M}px; color: {theme.TEXT_1}; }}"
+                f"QListWidget::item:hover {{ background: {theme.BG_3}; }}"
+                f"QListWidget::item:selected {{ background: {theme.ACCENT_SOFT}; color: {theme.TEXT_1}; }}"
+            )
+        if hasattr(self, "projects_title"):
+            self.projects_title.setStyleSheet(
+                f"color: {theme.TEXT_2}; font-size: 12px; font-weight: 600;"
+            )
+        if hasattr(self, "projects_empty_label"):
+            self.projects_empty_label.setStyleSheet(
+                f"color: {theme.TEXT_3}; font-size: 11px; padding: 2px 0;"
+            )
+        if hasattr(self, "sidebar_splitter"):
+            self.sidebar_splitter.setStyleSheet(
+                f"QSplitter#agent_sidebar_splitter::handle {{ background: transparent; border-top: 1px solid {theme.BORDER_HEX}; margin: 2px 0; }}"
+            )
+        if hasattr(self, "card_dock"):
+            self.card_dock.setStyleSheet(
+                f"QFrame#cardDock {{ background: {theme.BG_1}; border: 1px solid {theme.ACCENT};"
+                f" border-radius: {theme.R_M}px; }}"
+            )
+        if hasattr(self, "card_dock_title"):
+            self.card_dock_title.setStyleSheet(
+                f"color: {theme.ACCENT}; font-size: 12px; font-weight: 600; background: transparent;"
+            )
+        if hasattr(self, "card_dock_count"):
+            self.card_dock_count.setStyleSheet(
+                f"color: {theme.TEXT_2}; font-size: 11px; background: transparent;"
+            )
+        if hasattr(self, "card_dock_dismiss"):
+            self.card_dock_dismiss.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+                " font-size: 14px; padding: 0; min-width: 22px; }"
+                f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
+            )
+        if hasattr(self, "restore_bar"):
+            self.restore_bar.setStyleSheet(
+                f"QFrame#restoreBar {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER_HEX};"
+                f" border-radius: {theme.R_M}px; }}"
+            )
+        if hasattr(self, "policy_warning_bar"):
+            self.policy_warning_bar.setStyleSheet(
+                f"QFrame#policyWarningBar {{ background: {theme.BG_2};"
+                f" border: 1px solid {theme.WARNING}; border-radius: {theme.R_M}px; }}"
+            )
+        if hasattr(self, "policy_warning"):
+            self.policy_warning.setStyleSheet(
+                f"color: {theme.WARNING}; font-size: 12px; background: transparent; border: none;"
+            )
+        for btn_name in ("policy_warning_dismiss_button", "policy_warning_close_button"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                theme.style_push_button(btn, "quiet")
+        bubble_qss = _bubble_qss()
+        for btn_name in ("work_bubble", "source_bubble"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.setStyleSheet(bubble_qss)
+        if hasattr(self, "project_chip"):
+            self.project_chip.setStyleSheet(
+                f"QFrame#projectChip {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER_HEX};"
+                f" border-radius: {theme.R_L}px; }}"
+            )
+        if hasattr(self, "project_label"):
+            self.project_label.setStyleSheet(f"color: {theme.TEXT_1}; font-size: 12px;")
+        if hasattr(self, "project_clear_button"):
+            self.project_clear_button.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+                " font-size: 13px; padding: 0; min-width: 18px; }"
+                f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
+            )
+        if hasattr(self, "project_tree") and hasattr(self, "controller") and self._recent_projects_cache is not None:
+            try:
+                self._render_recent_panel()
+            except Exception:
+                pass
         self.input = self.prompt
         self.input.installEventFilter(self)
         self.model_combo = self.model
@@ -472,6 +717,7 @@ class AgentDialog(QtWidgets.QDialog):
 
     def _sidebar(self):
         side = QtWidgets.QFrame()
+        self._sidebar_frame = side
         side.setObjectName("agentSidebar")
         side.setFixedWidth(236)
         side.setStyleSheet(f"QFrame#agentSidebar {{ background: {theme.BG_2};"
@@ -487,12 +733,18 @@ class AgentDialog(QtWidgets.QDialog):
         self.search.setStyleSheet(theme.value_input_qss())
         self.fresh.setObjectName("agent_new_session_button")
         self.search.setObjectName("agent_session_search")
+        self.archive_filter = QtWidgets.QPushButton("已归档")
+        self.archive_filter.setCheckable(True)
+        self.archive_filter.setToolTip("切换会话历史与已归档会话。右键会话可归档或恢复。")
+        theme.style_push_button(self.archive_filter, "quiet")
+        self.archive_filter.toggled.connect(self._toggle_archive)
         self.sessions = _SessionList()
+        self.sessions.setItemDelegate(_SessionDelegate(self.sessions))
         self.sessions.setObjectName("agent_session_list")
         self.sessions.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.sessions.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.sessions.setAccessibleName("会话历史")
-        # 保留 2.0 手动标记，快捷键不在旧版三项菜单内增加常驻项。
+        # 手动标记已读和未读。
         for key, mark in (("Ctrl+U", self.runtime.mark_unread), ("Ctrl+R", self.runtime.clear_unread)):
             shortcut = QtWidgets.QShortcut(QtGui.QKeySequence(key), self.sessions,
                                            context=QtCore.Qt.WidgetShortcut)
@@ -524,8 +776,10 @@ class AgentDialog(QtWidgets.QDialog):
         self.new_project_group_button = QtWidgets.QToolButton()
         self.new_project_group_button.setObjectName("agent_new_project_group_button")
         self.new_project_group_button.setProperty("raisedButton", True)
+        self.new_project_group_button.setProperty("buttonKind", "secondary")
         theme.set_button_icon(self.new_project_group_button, "ic_fluent_folder_add_regular", 18)
         self.new_project_group_button.setIconSize(QtCore.QSize(18, 18))
+        self.new_project_group_button.setStyleSheet(theme.tool_button_qss("secondary", raised=True))
         self.new_project_group_button.setToolTip("创建分组")
         self.new_project_group_button.setAccessibleName("创建分组")
         self.new_project_group_button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -534,8 +788,10 @@ class AgentDialog(QtWidgets.QDialog):
         self.open_projects_dir_button = QtWidgets.QToolButton()
         self.open_projects_dir_button.setObjectName("agent_open_projects_dir_button")
         self.open_projects_dir_button.setProperty("raisedButton", True)
+        self.open_projects_dir_button.setProperty("buttonKind", "secondary")
         theme.set_button_icon(self.open_projects_dir_button, "ic_fluent_folder_open_regular", 18)
         self.open_projects_dir_button.setIconSize(QtCore.QSize(18, 18))
+        self.open_projects_dir_button.setStyleSheet(theme.tool_button_qss("secondary", raised=True))
         self.open_projects_dir_button.setToolTip("打开制作目录")
         self.open_projects_dir_button.setAccessibleName("打开制作目录")
         self.open_projects_dir_button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -579,7 +835,10 @@ class AgentDialog(QtWidgets.QDialog):
         self.sidebar_splitter.setSizes([340, 260])
 
         layout.addWidget(self.fresh)
-        layout.addWidget(self.search)
+        filters = QtWidgets.QHBoxLayout()
+        filters.addWidget(self.search, 1)
+        filters.addWidget(self.archive_filter)
+        layout.addLayout(filters)
         layout.addWidget(self.sidebar_splitter, 1)
         self.search.textChanged.connect(self._on_search_changed)
         self.sessions.currentItemChanged.connect(self._session_selected)
@@ -601,26 +860,75 @@ class AgentDialog(QtWidgets.QDialog):
         head.addWidget(self.gear)
         layout.addLayout(head)
 
-        self.hint = _note("")
-        self.hint.setAlignment(QtCore.Qt.AlignCenter)
-        self.hint.setFixedWidth(440)
-        self.busy = _line("正在思考…")
-        self.busy.hide()
-        self.feed = QtWidgets.QWidget()
-        self.feed_layout = QtWidgets.QVBoxLayout(self.feed)
-        self.feed_layout.setContentsMargins(4, 4, 4, 4)
-        self.feed_layout.setSpacing(10)
-        self.feed_layout.addWidget(self.hint, 0, QtCore.Qt.AlignHCenter)
-        self.feed_layout.addStretch(1)
-        self.feed_layout.addWidget(self.busy)
-        self.scroll = QtWidgets.QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.scroll.setWidget(self.feed)
-        self.scroll.verticalScrollBar().rangeChanged.connect(self._follow_range)
-        self.scroll.verticalScrollBar().valueChanged.connect(self._follow_value)
-        layout.addWidget(self.scroll, 1)
+        self._chat_layout = layout
+        self.scroll = None
+
+        self.card_dock = QtWidgets.QFrame()
+        self.card_dock.setObjectName("cardDock")
+        self.card_dock.setStyleSheet(
+            f"QFrame#cardDock {{ background: {theme.BG_1}; border: 1px solid {theme.ACCENT};"
+            f" border-radius: {theme.R_M}px; }}"
+        )
+        dock_outer = QtWidgets.QVBoxLayout(self.card_dock)
+        dock_outer.setContentsMargins(6, 4, 6, 6)
+        dock_outer.setSpacing(4)
+        dock_header = QtWidgets.QHBoxLayout()
+        dock_header.setContentsMargins(2, 0, 2, 0)
+        dock_header.setSpacing(6)
+        self.card_dock_title = QtWidgets.QLabel("待处理")
+        self.card_dock_title.setObjectName("cardDockTitle")
+        self.card_dock_title.setStyleSheet(
+            f"color: {theme.ACCENT}; font-size: 12px; font-weight: 600; background: transparent;"
+        )
+        dock_header.addWidget(self.card_dock_title)
+        self.card_dock_count = QtWidgets.QLabel("")
+        self.card_dock_count.setObjectName("cardDockCount")
+        self.card_dock_count.setStyleSheet(
+            f"color: {theme.TEXT_2}; font-size: 11px; background: transparent;"
+        )
+        self.card_dock_count.hide()
+        dock_header.addWidget(self.card_dock_count)
+        dock_header.addStretch(1)
+        self.card_dock_prev = _button("‹", lambda: self._step_dock_card(-1), "quiet")
+        self.card_dock_prev.setObjectName("cardDockPrev")
+        self.card_dock_prev.setFixedSize(22, 20)
+        self.card_dock_prev.setToolTip("上一张待处理卡片")
+        self.card_dock_prev.hide()
+        self.card_dock_next = _button("›", lambda: self._step_dock_card(1), "quiet")
+        self.card_dock_next.setObjectName("cardDockNext")
+        self.card_dock_next.setFixedSize(22, 20)
+        self.card_dock_next.setToolTip("下一张待处理卡片")
+        self.card_dock_next.hide()
+        self.card_dock_toggle = _button("收起", self._toggle_dock_collapsed, "quiet")
+        self.card_dock_toggle.setObjectName("cardDockToggle")
+        self.card_dock_toggle.setToolTip("收起或展开待处理卡片")
+        self.card_dock_dismiss = QtWidgets.QPushButton("×")
+        self.card_dock_dismiss.setObjectName("cardDockDismiss")
+        self.card_dock_dismiss.setFixedSize(22, 20)
+        self.card_dock_dismiss.setCursor(QtCore.Qt.PointingHandCursor)
+        self.card_dock_dismiss.setAutoDefault(False)
+        self.card_dock_dismiss.setDefault(False)
+        self.card_dock_dismiss.setToolTip("暂不安装（内容更新后或再次请求时会重新提示）")
+        self.card_dock_dismiss.setAccessibleName("暂不安装")
+        self.card_dock_dismiss.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+            " font-size: 14px; padding: 0; min-width: 22px; }"
+            f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
+        )
+        self.card_dock_dismiss.clicked.connect(self._dismiss_dock_card)
+        self.card_dock_dismiss.hide()
+        dock_header.addWidget(self.card_dock_prev)
+        dock_header.addWidget(self.card_dock_next)
+        dock_header.addWidget(self.card_dock_toggle)
+        dock_header.addWidget(self.card_dock_dismiss)
+        dock_outer.addLayout(dock_header)
+        self.card_dock_scroll = _DockScrollArea(self.card_dock)
+        self.card_dock_scroll.setObjectName("cardDockScroll")
+        self.card_dock_scroll.setStyleSheet("QScrollArea#cardDockScroll { background: transparent; }")
+        self._select_feed(self._session_id())
+        dock_outer.addWidget(self.card_dock_scroll)
+        self.card_dock.hide()
+        layout.addWidget(self.card_dock)
 
         self.restore_bar = QtWidgets.QFrame()
         self.restore_bar.setObjectName("restoreBar")
@@ -639,51 +947,42 @@ class AgentDialog(QtWidgets.QDialog):
         self.restore_bar.hide()
         layout.addWidget(self.restore_bar)
 
-        self._plugin_install_card_id = ""
-        self.plugin_install_bar = QtWidgets.QFrame()
-        self.plugin_install_bar.setObjectName("pluginInstallBar")
-        self.plugin_install_bar.setStyleSheet(
-            f"QFrame#pluginInstallBar {{ background: {theme.BG_2}; border: 1px solid {theme.ACCENT};"
-            f" border-radius: {theme.R_M}px; }}"
+        self.policy_warning_bar = QtWidgets.QFrame()
+        self.policy_warning_bar.setObjectName("policyWarningBar")
+        self.policy_warning_bar.setStyleSheet(
+            f"QFrame#policyWarningBar {{ background: {theme.BG_2};"
+            f" border: 1px solid {theme.WARNING}; border-radius: {theme.R_M}px; }}"
         )
-        plugin_row = QtWidgets.QHBoxLayout(self.plugin_install_bar)
-        plugin_row.setContentsMargins(10, 6, 8, 6)
-        plugin_row.setSpacing(6)
-        self.plugin_install_label = _note("")
-        self.plugin_install_label.setObjectName("pluginInstallLabel")
-        plugin_row.addWidget(self.plugin_install_label, 1)
-        self.plugin_install_button = _button("安装", self._plugin_install_bar_install, "primary")
-        self.plugin_install_button.setObjectName("pluginInstallButton")
-        self.plugin_install_locate_button = _button("查看", self._plugin_install_bar_locate, "quiet")
-        self.plugin_install_locate_button.setObjectName("pluginInstallLocateButton")
-        self.plugin_install_dismiss_button = QtWidgets.QPushButton("×")
-        self.plugin_install_dismiss_button.setObjectName("pluginInstallDismissButton")
-        self.plugin_install_dismiss_button.setFixedSize(22, 22)
-        self.plugin_install_dismiss_button.setCursor(QtCore.Qt.PointingHandCursor)
-        self.plugin_install_dismiss_button.setAutoDefault(False)
-        self.plugin_install_dismiss_button.setDefault(False)
-        self.plugin_install_dismiss_button.setToolTip("暂不安装（内容更新后或再次请求时会重新提示）")
-        self.plugin_install_dismiss_button.setAccessibleName("暂不安装")
-        self.plugin_install_dismiss_button.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
-            " font-size: 14px; padding: 0; min-width: 22px; }"
-            f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
-        )
-        self.plugin_install_dismiss_button.clicked.connect(self._plugin_install_bar_dismiss)
-        plugin_row.addWidget(self.plugin_install_button)
-        plugin_row.addWidget(self.plugin_install_locate_button)
-        plugin_row.addWidget(self.plugin_install_dismiss_button)
-        self.plugin_install_bar.hide()
-        layout.addWidget(self.plugin_install_bar)
-
+        policy_warning_row = QtWidgets.QHBoxLayout(self.policy_warning_bar)
+        policy_warning_row.setContentsMargins(8, 4, 6, 4)
+        policy_warning_row.setSpacing(6)
         self.policy_warning = QtWidgets.QLabel(POLICY_WARNING)
         self.policy_warning.setWordWrap(True)
         self.policy_warning.setTextFormat(QtCore.Qt.PlainText)
         self.policy_warning.setStyleSheet(
-            f"color: {theme.WARNING}; font-size: 12px; padding: 4px 6px;"
-            f" background: {theme.BG_2}; border: 1px solid {theme.WARNING}; border-radius: {theme.R_M}px;")
-        self.policy_warning.hide()
-        layout.addWidget(self.policy_warning)
+            f"color: {theme.WARNING}; font-size: 12px; background: transparent; border: none;"
+        )
+        policy_warning_row.addWidget(self.policy_warning, 1)
+        self.policy_warning_dismiss_button = _button(
+            "不再提示", self._suppress_policy_warning, "quiet"
+        )
+        self.policy_warning_dismiss_button.setObjectName("policyWarningNeverShowButton")
+        self.policy_warning_dismiss_button.setToolTip("关闭并永久不再显示此提示")
+        self.policy_warning_dismiss_button.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
+        )
+        self.policy_warning_close_button = _button(
+            "关闭", self._close_policy_warning, "quiet"
+        )
+        self.policy_warning_close_button.setObjectName("policyWarningCloseButton")
+        self.policy_warning_close_button.setToolTip("本次关闭此提示")
+        self.policy_warning_close_button.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
+        )
+        policy_warning_row.addWidget(self.policy_warning_dismiss_button, 0, QtCore.Qt.AlignVCenter)
+        policy_warning_row.addWidget(self.policy_warning_close_button, 0, QtCore.Qt.AlignVCenter)
+        self.policy_warning_bar.hide()
+        layout.addWidget(self.policy_warning_bar)
 
         top = QtWidgets.QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -890,6 +1189,8 @@ class AgentDialog(QtWidgets.QDialog):
         self._restoring_geometry = False
 
     def _save_geometry(self) -> None:
+        if self.isMinimized():
+            return
         store = getattr(self.runtime, "settings", None)
         try:
             data = bytes(self.saveGeometry().toBase64()).decode("ascii")
@@ -924,15 +1225,26 @@ class AgentDialog(QtWidgets.QDialog):
         # 当前会话的逐字增量由控制器发送。后台会话的每个字都不应触发重建会话列表。
         if topic != "builtin.agent.delta":
             self._runtime_dirty = True
+        if isinstance(payload, Mapping):
+            card = payload.get("card") or {}
+            entry = payload.get("entry") or {}
+            if (topic == "builtin.agent.project_changed"
+                    or (isinstance(card, Mapping) and card.get("kind") == "plugin")
+                    or (isinstance(entry, Mapping) and entry.get("name") in (
+                        "write_project_file", "edit_project_file", "delete_project_file"))):
+                self._projects_dirty = True
 
     def _tick(self) -> None:
         if self._scheduler is None:
             self.controller.tick()
         dirty = self._runtime_dirty
         self._runtime_dirty = False
+        current_id = self._session_id()
         chunks = {}
         while self._event_queue:
             topic, payload = self._event_queue.popleft()
+            if payload.get("session_id") and payload.get("session_id") != current_id:
+                continue
             if topic.endswith(".delta") or topic == "delta":
                 kind = payload.get("kind") or "content"
                 chunks.setdefault(kind, []).append(str(payload.get("text") or ""))
@@ -944,7 +1256,8 @@ class AgentDialog(QtWidgets.QDialog):
         if dirty:
             self.refresh_sessions()
             self.refresh_restore()
-            self._sync_projects()
+            if self._projects_dirty:
+                self._sync_projects()
         signature = self._signature()
         if signature != self._rendered_signature:
             self.refresh_all()
@@ -956,22 +1269,140 @@ class AgentDialog(QtWidgets.QDialog):
         try:
             session = self.controller.session
             cards = tuple((card_id, self.controller.cards.get(card_id, {}).get("status"),
-                           self.controller.cards.get(card_id, {}).get("updated"))
+                           self.controller.cards.get(card_id, {}).get("updated"),
+                           bool(self.controller.cards.get(card_id, {}).get("revise_requested")),
+                           bool(self.controller.cards.get(card_id, {}).get("install_requested")),
+                           bool(self.controller.cards.get(card_id, {}).get("install_dismissed")))
                           for card_id in self.controller._card_order)
+            pending_plugin = (
+                self.controller.pending_install_card()
+                if hasattr(self.controller, "pending_install_card") else None
+            )
+            pending_plugin_id = str(pending_plugin.get("card_id") or "") if isinstance(pending_plugin, Mapping) else ""
+            held = getattr(self.controller, "_held_call", None)
+            held_card_id = str(held.get("card_id") or "") if isinstance(held, Mapping) else ""
             auth_level = ""
             auth = getattr(self.runtime, "auth", None)
             if auth is not None and hasattr(auth, "level_value"):
                 auth_level = auth.level_value()
-            return (session.id, len(session.entries), self.controller.state, cards,
+            return (session.id, len(session.entries), self.controller.state, cards, held_card_id,
+                    pending_plugin_id,
                     session.work_mode, session.title, session.project_id, id(session.target),
                     bool(getattr(self.controller, "_restorable_pending", False)),
                     auth_level, getattr(self.controller, "builtin", None),
                     tuple(getattr(self.controller, "skills", []) or ()),
-                    getattr(self.controller, "effort", None))
+                    getattr(self.controller, "effort", None),
+                    self._plugin_actions_locked())
         except Exception:
             return None
 
+    def _record_normal_geometry(self) -> None:
+        try:
+            if not self.isMinimized():
+                rect = self.frameGeometry()
+                if rect.isValid() and rect.width() >= 200 and rect.height() >= 150:
+                    self._last_normal_geometry = QtCore.QRect(rect)
+        except Exception:
+            pass
+
+    def restore_target_rect(self) -> QtCore.QRect:
+        """返回展开动画的目标窗口矩形（全局坐标）。"""
+        if self._last_normal_geometry is not None and self._last_normal_geometry.isValid():
+            return QtCore.QRect(self._last_normal_geometry)
+        rect = self.frameGeometry()
+        if rect.isValid() and rect.width() >= 200 and rect.height() >= 150:
+            return QtCore.QRect(rect)
+        return QtCore.QRect(self.geometry())
+
+    def moveEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        super().moveEvent(event)
+        if self.isVisible() and not self.isMinimized():
+            self._record_normal_geometry()
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._update_dock_max_height()
+        if self.isVisible() and not self.isMinimized():
+            self._record_normal_geometry()
+
+    def nativeEvent(self, event_type: Any, message: Any):  # noqa: N802 - Qt API
+        if sys.platform == "win32" and event_type in (b"windows_generic_MSG", "windows_generic_MSG"):
+            try:
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                # 拦截标题栏最小化系统命令（WM_SYSCOMMAND + SC_MINIMIZE），避免原生飞向任务栏动画，
+                # 直接从当前位置平滑收缩为浮标。
+                if msg.message == 0x0112 and (msg.wParam & 0xFFF0) == 0xF020:
+                    if not self._collapsing:
+                        QtCore.QTimer.singleShot(0, lambda: self.collapse_to_buoy(animate=True))
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
+    def changeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.WindowStateChange and self.isMinimized() and not self._collapsing:
+            QtCore.QTimer.singleShot(0, self._collapse_if_minimized)
+
+    def _collapse_if_minimized(self) -> None:
+        if self._collapsing or not self.isMinimized():
+            return
+        self.collapse_to_buoy(animate=True)
+
+    def collapse_to_buoy(self, *, animate: bool = True) -> Any:
+        """将 Agent 窗口收缩为悬浮浮标（附带平滑缩放形变动画）。"""
+        if self._collapsing:
+            return getattr(self.runtime, "buoy", None)
+        self._collapsing = True
+        try:
+            self._save_draft()
+            self._save_geometry()
+            start_rect = self.restore_target_rect()
+            if self.isVisible() and not self.isMinimized():
+                rect = self.frameGeometry()
+                if rect.isValid() and rect.width() >= 200 and rect.height() >= 150:
+                    start_rect = QtCore.QRect(rect)
+                    self._last_normal_geometry = QtCore.QRect(rect)
+            pixmap = None
+            try:
+                from .pet import _is_offscreen_platform
+
+                if self.isVisible() and not _is_offscreen_platform():
+                    grabbed = self.grab()
+                    if grabbed is not None and not grabbed.isNull():
+                        pixmap = grabbed
+                        self._last_collapse_pixmap = grabbed
+            except Exception:
+                pixmap = None
+            if self.isMinimized():
+                self.setWindowState(self.windowState() & ~QtCore.Qt.WindowMinimized)
+            self.hide()
+        finally:
+            self._collapsing = False
+        show_buoy = getattr(self.runtime, "show_buoy_from_collapse", None)
+        if callable(show_buoy):
+            return show_buoy(
+                start_rect,
+                pixmap=pixmap,
+                animate=animate,
+                parent=self.parentWidget(),
+            )
+        return None
+
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        should_collapse = False
+        if not self._force_closing and not self._collapsing and not getattr(self.runtime, "_closed", False):
+            try:
+                checker = getattr(self.runtime, "has_active_or_waiting_work", None)
+                should_collapse = bool(callable(checker) and checker())
+            except Exception:
+                should_collapse = False
+        if should_collapse:
+            self.collapse_to_buoy(animate=True)
+            event.ignore()
+            return
         self._save_draft()
         self._save_geometry()
         for child in list(self.findChildren(QtWidgets.QDialog)):
@@ -999,11 +1430,19 @@ class AgentDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         super().showEvent(event)
+        self._record_normal_geometry()
+        hide_buoy = getattr(self.runtime, "hide_buoy", None)
+        if callable(hide_buoy):
+            try:
+                hide_buoy()
+            except Exception:
+                pass
         if not self._timer.isActive():
             self.config.add_listener(self._on_config_changed)
             self.controller.add_listener(self._on_controller_event)
             self.runtime.add_listener(self._on_runtime_event)
             self._config_changed()
+            self._sync_projects()
             self._timer.start()
         self._ensure_runtime_scheduler()
         try:
@@ -1081,6 +1520,49 @@ class AgentDialog(QtWidgets.QDialog):
         except Exception:
             pass
 
+    def _select_feed(self, session_id: str) -> None:
+        old = self.scroll
+        if old is not None and old.session_id == session_id:
+            return
+        view = self._recent_feeds.pop(session_id, None)
+        if old is not None:
+            old.follow = self._follow
+            old.hide()
+            self._chat_layout.removeWidget(old)
+            self.card_dock_scroll.takeWidget()
+            old.dock.hide()
+            old.dock.setParent(old)
+            if old.entry_sigs and not getattr(self.controller, "_closed", False):
+                self._recent_feeds[old.session_id] = old
+                # Keep at most two inactive views. Tasks and history live in the runtime.
+                if len(self._recent_feeds) > 2:
+                    self._recent_feeds.popitem(last=False)[1].deleteLater()
+            else:
+                old.deleteLater()
+        if view is None:
+            view = _SessionFeed(session_id, self._chat_layout.parentWidget())
+            bar = view.verticalScrollBar()
+            bar.rangeChanged.connect(self._follow_range)
+            bar.valueChanged.connect(self._follow_value)
+            bar.sliderReleased.connect(self._finish_feed_drag)
+        self.scroll = self.feed_scroll = view
+        self.feed = view.widget()
+        self.feed_layout = self.feed.layout()
+        self.hint, self.busy = view.hint, view.busy
+        self._feed_cards, self._feed_card_sigs = view.cards, view.card_sigs
+        self._feed_entry_sigs = view.entry_sigs
+        self._feed_rendered_entries = len(view.entry_sigs)
+        self._feed_session_id = session_id if view.entry_sigs else None
+        self._follow = view.follow
+        self._dock_card_id = self._dock_selected_id = self._dock_seen_held = ""
+        self._dock_card_ids = []
+        self._dock_collapsed = False
+        self.card_dock_content = view.dock
+        self.card_dock_layout = view.dock.layout()
+        self.card_dock_scroll.setWidget(view.dock)
+        self._chat_layout.insertWidget(1, view, 1)
+        view.show()
+
     def _bind_controller(self, controller: Any) -> None:
         previous = self.controller
         if previous is not None and previous is not controller and hasattr(previous, "remove_listener"):
@@ -1090,29 +1572,20 @@ class AgentDialog(QtWidgets.QDialog):
                 pass
         if previous is not controller:
             self._event_queue.clear()
+            self._clear_live_widgets()
+            self._select_feed(controller.session_id)
         self.controller = controller
         if hasattr(controller, "add_listener"):
             controller.add_listener(self._on_controller_event)
-        session = controller.session
-        self._sync_work_mode()
-        config = getattr(self.runtime, "config", None)
-        effort = getattr(config, "effort", None) or getattr(controller, "effort", "max")
-        effort_index = self.effort_combo.findData(effort)
-        if effort_index >= 0:
-            self.effort_combo.blockSignals(True)
-            self.effort_combo.setCurrentIndex(effort_index)
-            self.effort_combo.blockSignals(False)
-            try:
-                controller.set_effort(str(effort))
-            except Exception:
-                pass
+        effort = getattr(self.config, "effort", None)
+        if effort and effort != controller.effort:
+            controller.set_effort(effort)
         self._restore_draft(self._session_id())
         self._refresh_sources()
-        if self._feed_session_id != self._session_id():
-            self._feed_session_id = None
         self._rendered_signature = None
         self.refresh_all()
-        self.refresh_restore()
+        if previous is not controller and self._live_assistant_view is None:
+            self._restore_stream()
 
     # ------------------------------------------------------------------ 工作模式 / 锁定
     def _task_active(self) -> bool:
@@ -1129,6 +1602,22 @@ class AgentDialog(QtWidgets.QDialog):
         if getattr(controller, "paused", False):
             return False
         return self._task_active()
+
+    def _plugin_actions_locked(self) -> bool:
+        controller = self.controller
+        if controller is None:
+            return False
+        return controller.plugin_actions_locked or (
+            controller.session.work_mode == "authoring"
+            and bool(self._live_assistant_text or self._live_reasoning_text))
+
+    def _sync_plugin_output_state(self) -> None:
+        busy = self._plugin_actions_locked()
+        self.card_dock_dismiss.setEnabled(not busy)
+        for widget in self._feed_cards.values():
+            setter = getattr(widget, "set_model_outputting", None)
+            if callable(setter):
+                setter(busy)
 
     def _work_mode_locked(self) -> bool:
         controller = self.controller
@@ -1220,15 +1709,59 @@ class AgentDialog(QtWidgets.QDialog):
         if provider is None:
             provider = getattr(config, "unsaved", None)
         endpoint = str(getattr(provider, "endpoint", "") or ENDPOINT)
-        try:
-            official = urlsplit(endpoint).hostname == "api.deepseek.com"
-        except Exception:
-            official = False
-        self.effort_combo.setEnabled(official)
-        self.effort_combo.setToolTip("思考强度" if official else "思考强度仅适用于 DeepSeek 官方服务")
+        model = str(getattr(provider, "model", "") or "")
+        caps = None
+        cap_fn = getattr(config, "capabilities", None)
+        if callable(cap_fn):
+            try:
+                caps = cap_fn(provider, model)
+            except Exception:
+                caps = None
+        if caps is None:
+            try:
+                caps = resolve_capabilities("", endpoint, model)
+            except Exception:
+                caps = None
+        pref = str(getattr(config, "effort", None) or getattr(self.controller, "effort", "max") or "max")
+        supported = list(caps.effort_levels) if caps is not None and caps.supports_effort() else []
+        enabled = bool(supported)
+        labels = {"off": "关闭", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+        combo = self.effort_combo
+        with QtCore.QSignalBlocker(combo):
+            combo.clear()
+            if enabled:
+                show_default = pref not in supported
+                if show_default:
+                    combo.addItem("服务默认", "")
+                for idx, level in enumerate(supported):
+                    combo.addItem(labels.get(level, level), level)
+                    if caps is not None and caps.reasoning_format == "deepseek" and level in ("medium", "xhigh"):
+                        combo.setItemData(combo.count() - 1, f"{level}（在 DeepSeek 官方接口映射为 high）", QtCore.Qt.ToolTipRole)
+                target_data = "" if show_default else pref
+                found = combo.findData(target_data)
+                if found >= 0:
+                    combo.setCurrentIndex(found)
+            else:
+                for level in ("off", "low", "medium", "high", "xhigh", "max"):
+                    combo.addItem(labels[level], level)
+                found = combo.findData(pref)
+                if found >= 0:
+                    combo.setCurrentIndex(found)
+        combo.setEnabled(enabled)
+        if enabled:
+            if pref not in supported:
+                combo.setToolTip("当前模型不支持原偏好档位，已回退为「服务默认」（省略参数）")
+            else:
+                combo.setToolTip("思考强度")
+        else:
+            combo.setToolTip("思考强度仅适用于 DeepSeek 官方服务（或已在「模型能力」中启用推理参数的模型）")
 
     def _effort_changed(self, _index: int) -> None:
-        effort = str(self.effort_combo.currentData() or "max")
+        raw = self.effort_combo.currentData()
+        if raw in (None, ""):
+            # "服务默认" omits the parameter without overwriting the saved preference.
+            return
+        effort = str(raw)
         config = getattr(self.runtime, "config", None)
         if config is not None:
             setter = getattr(config, "set_effort", None)
@@ -1277,7 +1810,6 @@ class AgentDialog(QtWidgets.QDialog):
         self._sync_hint()
         self._sync_chips()
         self.refresh_restore()
-        self.refresh_plugin_install_bar()
         self._rendered_signature = self._signature()
 
     def _show_send_hint(self, text: str, code: str = "") -> None:
@@ -1293,7 +1825,7 @@ class AgentDialog(QtWidgets.QDialog):
     def refresh_restore(self) -> None:
         controller = self.controller
         pending = bool(getattr(controller, "_restorable_pending", False)) if controller is not None else False
-        if pending:
+        if pending and not controller.restored_question:
             diffs = list(getattr(controller, "_restore_differences", []) or [])
             task = getattr(controller, "task", None)
             goal = str(getattr(task, "goal", "") or "") if task is not None else ""
@@ -1308,10 +1840,36 @@ class AgentDialog(QtWidgets.QDialog):
         else:
             self.restore_bar.setVisible(False)
 
+    def _review_handoff(self, result):
+        if not isinstance(result, Mapping) or result.get("error_code") != "handoff_required":
+            return result
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("继续任务 · " + result.get("service", ""))
+        layout = QtWidgets.QVBoxLayout(dialog)
+        info = QtWidgets.QLabel("请检查将发给当前模型服务的内容。旧对话、工具记录和授权不会随摘要发送。")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        editor = QtWidgets.QPlainTextEdit(dialog)
+        editor.setPlainText(result["draft"])
+        layout.addWidget(editor)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel, parent=dialog)
+        submit = buttons.addButton("发送摘要", QtWidgets.QDialogButtonBox.AcceptRole)
+        editor.textChanged.connect(lambda: submit.setEnabled(bool(editor.toPlainText().strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(480, 320)
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            dialog.deleteLater()
+            return {"ok": False, "error_code": "cancelled", "message": "已取消交接，原任务仍保留。"}
+        text = editor.toPlainText()
+        dialog.deleteLater()
+        return self.controller.send_handoff(text, result["recipient"], result["session_id"])
+
     def _restore_continue(self) -> Any:
         if self.controller is None:
             return None
-        result = self.controller.restore_continue()
+        result = self._review_handoff(self.controller.restore_continue())
         self._rendered_signature = None
         self.refresh_all()
         return result
@@ -1324,57 +1882,15 @@ class AgentDialog(QtWidgets.QDialog):
         self.refresh_all()
         return result
 
-    def refresh_plugin_install_bar(self) -> None:
-        controller = self.controller
-        card = controller.pending_install_card() if controller is not None and hasattr(controller, "pending_install_card") else None
-        if not card:
-            self._plugin_install_card_id = ""
-            self.plugin_install_bar.setVisible(False)
-            return
-        self._plugin_install_card_id = str(card.get("card_id") or "")
-        info = controller._plugin_install_info(card)
-        project = card.get("project") if isinstance(card.get("project"), Mapping) else {}
-        name = str(project.get("name") or card.get("name") or card.get("project_id") or "插件").strip()
-        version = info["version"]
-        installed = info["installed_version"]
-        parts = [name]
-        if info["trial_loaded"]:
-            parts.append(f"试用 v{version}" if version else "当前试用中")
-        elif version:
-            parts.append(f"v{version}")
-        if info["can_update"]:
-            parts.append(f"可更新（已安装 v{installed}）")
-            self.plugin_install_button.setText("更新安装")
-        else:
-            parts.append("未安装到「已安装插件」")
-            self.plugin_install_button.setText("安装")
-        reason = str(card.get("install_reason") or "").strip()
-        self.plugin_install_label.setText(" · ".join(parts))
-        self.plugin_install_bar.setToolTip(reason or "点击安装即可加入「已安装插件」，下次启动自动加载。")
-        self.plugin_install_bar.setVisible(True)
-
-    def _plugin_install_bar_install(self) -> Any:
-        card_id = self._plugin_install_card_id
-        if not card_id:
-            return None
-        return self._dispatch("plugin_action", card_id, "install")
-
-    def _plugin_install_bar_locate(self) -> None:
-        card_id = self._plugin_install_card_id
-        widget = self._feed_cards.get(card_id) if card_id else None
-        if widget is None:
-            return
-        self._follow = False
-        try:
-            self.feed_scroll.ensureWidgetVisible(widget, 0, 24)
-        except Exception:
-            pass
-
-    def _plugin_install_bar_dismiss(self) -> None:
-        card_id = self._plugin_install_card_id
+    def _dismiss_dock_card(self) -> None:
+        card_id = self._dock_card_id
         if not card_id or self.controller is None:
             return
-        self.controller.dismiss_plugin_install(card_id)
+        card = self.controller.cards.get(card_id) or {}
+        if ENTRY_CARD_KINDS.get(card.get("kind"), card.get("kind")) != "plugin":
+            return
+        if hasattr(self.controller, "dismiss_plugin_install"):
+            self.controller.dismiss_plugin_install(card_id)
         self._rendered_signature = None
         self.refresh_all()
 
@@ -1403,14 +1919,44 @@ class AgentDialog(QtWidgets.QDialog):
         active = self._task_active()
         stop_available = active or paused
         self._style_go(stop_available)
-        self.pause_button.setVisible(active or paused)
+        self.pause_button.setVisible((active or paused) and not controller.restored_question)
         self.pause_button.setText("继续" if paused else "暂停")
         self.pause_button.setToolTip("继续任务" if paused else "暂停任务")
         self.pause_button.setEnabled(active or paused)
+        # 会话导航在任务运行或等待期间始终保持可用；仅锁定当前任务的工作模式切换。
         for widget in (self.sessions, self.fresh, self.search):
-            widget.setEnabled(not active)
-        self.busy.setText("正在后台计算…" if state == "waiting_background" else "正在思考…")
-        self.busy.setVisible(active and not paused)
+            widget.setEnabled(True)
+        task = getattr(controller, "task", None)
+        recovering = state == "recovering" or (
+            state in ("running", "waiting_background")
+            and str(getattr(task, "phase", "") or "") == "recovering"
+        )
+        if state == "waiting_background":
+            busy_text = "正在后台计算…"
+        elif recovering:
+            busy_text = "正在恢复…"
+        else:
+            busy_text = "正在思考…"
+        self.busy.setText(busy_text)
+        self.busy.setVisible(active and not paused and state not in (
+            "waiting_question", "waiting_plan", "waiting_permission"))
+
+    def _policy_warning_permanently_hidden(self) -> bool:
+        store = getattr(self.runtime, "settings", None)
+        raw = _setting_get(store, _POLICY_WARNING_DISMISSED_KEY, False)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("true", "1", "yes")
+
+    def _close_policy_warning(self) -> None:
+        self._policy_warning_closed = True
+        self._sync_policy()
+
+    def _suppress_policy_warning(self) -> None:
+        store = getattr(self.runtime, "settings", None)
+        _setting_set(store, _POLICY_WARNING_DISMISSED_KEY, True)
+        self._policy_warning_closed = True
+        self._sync_policy()
 
     def _sync_policy(self) -> None:
         controller = self.controller
@@ -1425,7 +1971,13 @@ class AgentDialog(QtWidgets.QDialog):
             with QtCore.QSignalBlocker(self.mode):
                 self.mode.setCurrentIndex(index)
         work_mode = str(getattr(controller.session, "work_mode", "analysis") or "analysis")
-        self.policy_warning.setVisible(level == "always" and work_mode == "authoring")
+        should_show = (
+            level == "always"
+            and work_mode == "authoring"
+            and not self._policy_warning_closed
+            and not self._policy_warning_permanently_hidden()
+        )
+        self.policy_warning_bar.setVisible(should_show)
 
     def _policy_changed(self, index: int) -> None:
         level = self.mode.itemData(index)
@@ -1440,6 +1992,12 @@ class AgentDialog(QtWidgets.QDialog):
         used = int(getattr(session, "context_tokens", 0) or 0)
         tokens = int(getattr(session, "tokens", 0) or 0)
         window = int(getattr(config, "context_tokens", 0) or 0)
+        eff_fn = getattr(config, "effective_context", None)
+        if callable(eff_fn):
+            try:
+                window = int(eff_fn() or window)
+            except Exception:
+                pass
         if window <= 0:
             window = 1_000_000
         return used, tokens, window
@@ -1478,7 +2036,10 @@ class AgentDialog(QtWidgets.QDialog):
         self._sync_effort()
         self._sync_usage()
         self.refresh_target()
-        self._sync_projects()
+        if self._projects_dirty:
+            self._sync_projects()
+        elif session.project_id != self._highlighted_project:
+            self._render_project_binding(session.project_id)
 
     def _open_settings(self) -> bool:
         opener = getattr(self.runtime, "open_settings_page", None)
@@ -1582,27 +2143,47 @@ class AgentDialog(QtWidgets.QDialog):
     def _load_models(self) -> None:
         """异步补齐每个服务的可选模型，列表不可用时仍可手输。"""
         for _, provider in self._providers():
-            token = (provider.id, provider.endpoint)
+            try:
+                canon = normalize_endpoint(provider.endpoint)
+            except Rejected:
+                continue
+            token = (provider.id, canon)
             if provider.id in self.config.models or token in self._fetching:
                 continue
             self._fetching.add(token)
             key = provider.key or self.config.temp_keys.get(provider.id, "")
-            threading.Thread(target=self._fetch_models, args=(*token, key), daemon=True).start()
+            if not key and not is_local_endpoint(provider.endpoint):
+                self._fetching.discard(token)
+                continue
+            threading.Thread(target=self._fetch_models, args=(provider.id, provider.endpoint, canon, key), daemon=True).start()
 
-    def _fetch_models(self, provider_id: str, endpoint: str, key: str) -> None:
+    def _fetch_models(self, provider_id: str, endpoint: str, canon: str, key: str) -> None:
         try:
             models = list(self.config.model_fetcher(key, endpoint))
         except Exception:
             models = []
         try:
-            self.models_ready.emit(provider_id, endpoint, models)
+            self.models_ready.emit(provider_id, canon, models)
         except RuntimeError:
             pass  # 窗口在网络请求完成前已销毁。
 
     def _apply_models(self, provider_id: str, endpoint: str, models: list) -> None:
+        try:
+            canon = normalize_endpoint(endpoint)
+        except Rejected:
+            canon = endpoint
+        self._fetching.discard((provider_id, canon))
         self._fetching.discard((provider_id, endpoint))
-        if any(p.id == provider_id and p.endpoint == endpoint for _, p in self._providers()):
-            self.config.set_models(provider_id, models)
+        for _, p in self._providers():
+            if p.id != provider_id:
+                continue
+            try:
+                p_canon = normalize_endpoint(p.endpoint)
+            except Rejected:
+                p_canon = p.endpoint
+            if p_canon == canon:
+                self.config.set_models(provider_id, models)
+                break
 
     def _sync_hint(self) -> None:
         empty = not self.controller.session.entries and not self._live_assistant_text
@@ -1635,7 +2216,7 @@ class AgentDialog(QtWidgets.QDialog):
         except Exception:
             summaries = []
         for item in summaries:
-            pid = str(item.get("project_id") or "").strip()
+            pid = str(item.get("project_id") or item.get("inferred_project_id") or "").strip()
             sid = str(item.get("session_id") or "").strip()
             if not pid or not sid:
                 continue
@@ -1645,6 +2226,7 @@ class AgentDialog(QtWidgets.QDialog):
         return latest, counts
 
     def _sync_projects(self, *, force: bool = False) -> None:
+        self._projects_dirty = False
         session = self.controller.session
         bound = session.project_id
         self.recent_panel.setVisible(True)
@@ -1686,19 +2268,24 @@ class AgentDialog(QtWidgets.QDialog):
             )
             for item in rows
         )
-        signature = (session.id, bound, store.signature(), rows_sig)
-        if not force and self._recent_signature == signature:
+        signature = (store.signature(), rows_sig)
+        if not force and self._recent_signature == signature and bound == self._highlighted_project:
             return
         self._recent_signature = signature
         self._recent_projects_cache = rows
         self._project_session_counts = counts
+        self._render_project_binding(bound)
+
+    def _render_project_binding(self, bound: str) -> None:
+        # Switching chats changes the highlight, not the contents of every project.
+        self._highlighted_project = bound
         self._render_recent_panel()
 
         self.project_chip.hide()
         if not bound:
             return
         project = next(
-            (item for item in rows if item["project_id"] == bound),
+            (item for item in self._recent_projects_cache if item["project_id"] == bound),
             {"project_id": bound, "missing": True},
         )
         pid = str(project.get("project_id") or "")
@@ -1922,6 +2509,11 @@ class AgentDialog(QtWidgets.QDialog):
             open_dir.triggered.connect(
                 lambda _checked=False, p=pid: self._open_project_directory(p)
             )
+            menu.addSeparator()
+            delete_project = menu.addAction("删除工程…")
+            delete_project.triggered.connect(
+                lambda _checked=False, p=pid: self._request_delete_project(p)
+            )
             return menu
         if item is not None and item.data(0, _PROJECT_KIND_ROLE) == "group":
             gid = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
@@ -1950,6 +2542,120 @@ class AgentDialog(QtWidgets.QDialog):
             return
         menu.exec_(self.project_tree.viewport().mapToGlobal(pos))
         menu.deleteLater()
+
+    def _confirm_delete_project(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        installed_info: Mapping[str, Any],
+    ) -> Tuple[bool, bool]:
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("删除插件工程")
+        box.setText(
+            f"确定删除插件工程「{name}」（{project_id}）？\n"
+            "将删除工程目录和修订历史，此操作无法撤销。\n"
+            "关联的会话记录会保留。"
+        )
+        checkbox: Optional[QtWidgets.QCheckBox] = None
+        is_installed = bool(installed_info.get("installed"))
+        version = str(installed_info.get("version") or "").strip()
+        if is_installed:
+            ver_text = f" v{version}" if version else ""
+            checkbox = QtWidgets.QCheckBox(
+                f"同时卸载已安装的插件{ver_text}（会停用插件并清理其运行数据与设置）",
+                box,
+            )
+            checkbox.setChecked(False)
+            allow_uninstall = bool(installed_info.get("allow_project_uninstall"))
+            if not allow_uninstall:
+                checkbox.setEnabled(False)
+                origin = str(installed_info.get("origin") or "").strip()
+                source_label = str(installed_info.get("source_label") or "").strip() or origin
+                if source_label:
+                    reason = f"已安装版本来源为「{source_label}」或受保护，不能随制作工程一并卸载。"
+                else:
+                    reason = "无法确认已安装版本为本地未验证插件，请在插件管理页单独卸载。"
+                box.setInformativeText(reason)
+            box.setCheckBox(checkbox)
+        cancel_btn = box.addButton("取消", QtWidgets.QMessageBox.RejectRole)
+        delete_btn = box.addButton("删除", QtWidgets.QMessageBox.DestructiveRole)
+        box.setDefaultButton(cancel_btn)
+        box.exec_()
+        confirmed = box.clickedButton() is delete_btn
+        uninstall = bool(confirmed and checkbox is not None and checkbox.isEnabled() and checkbox.isChecked())
+        return confirmed, uninstall
+
+    def _request_delete_project(self, project_id: str) -> bool:
+        pid = str(project_id or "").strip()
+        if not pid:
+            return False
+        name = self._project_display_name(pid)
+        installed_info: Dict[str, Any] = {}
+        try:
+            installed_info = dict(self.runtime.installed_project_info(pid))
+        except Exception:
+            installed_info = {}
+        if not installed_info.get("installed"):
+            cached = next(
+                (row for row in self._recent_projects_cache if row.get("project_id") == pid),
+                None,
+            )
+            cached_ver = str((cached or {}).get("installed_version") or "").strip()
+            if cached_ver:
+                installed_info = {
+                    "installed": True,
+                    "plugin_id": pid,
+                    "version": cached_ver,
+                    "origin": "",
+                    "source_label": "",
+                    "removable": False,
+                    "allow_project_uninstall": False,
+                }
+        confirmed, uninstall_requested = self._confirm_delete_project(
+            pid, name, installed_info=installed_info
+        )
+        if not confirmed:
+            return False
+
+        uninstalled = False
+        if uninstall_requested:
+            self.runtime.projects.end_trial_if_active(pid)
+            receipt = self.runtime.review_project_uninstall(pid)
+            if not receipt.get("ok"):
+                err_code = str(receipt.get("error_code") or "")
+                message = str(receipt.get("message") or "卸载已安装插件失败。")
+                if err_code == "declined":
+                    self._show_send_hint("已取消卸载，未删除插件工程。", "project_delete_cancelled")
+                else:
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "删除插件工程",
+                        f"卸载已安装插件失败，工程目录未删除：\n{message}",
+                    )
+                    self._show_send_hint(message, "project_uninstall_failed")
+                return False
+            uninstalled = True
+
+        removed = self.runtime.projects.remove_project(pid)
+        if not removed.get("ok"):
+            message = str(removed.get("message") or "删除插件工程目录失败。")
+            prefix = "已安装插件已卸载，但删除工程目录失败：" if uninstalled else "删除插件工程失败："
+            QtWidgets.QMessageBox.warning(self, "删除插件工程", f"{prefix}\n{message}")
+            self._show_send_hint(f"{prefix}{message}", "project_delete_failed")
+            self._sync_projects(force=True)
+            return False
+
+        self._project_groups_store().assign_project(pid, None)
+        if str(getattr(self.controller.session, "project_id", "") or "") == pid:
+            self.controller.set_project(None)
+        self._sync_projects(force=True)
+        if uninstalled:
+            self._show_send_hint(f"已删除插件工程「{name}」并卸载已安装插件。", "project_deleted")
+        else:
+            self._show_send_hint(f"已删除插件工程「{name}」。", "project_deleted")
+        return True
 
     @staticmethod
     def _project_tooltip(item: Mapping[str, Any], *, bound: bool, session_count: int) -> str:
@@ -2136,13 +2842,6 @@ class AgentDialog(QtWidgets.QDialog):
         return False
 
     @staticmethod
-    def _session_row_text(title: str, unfinished: bool, unread: bool) -> str:
-        label = ("● " if unread or unfinished else "") + title
-        if unfinished:
-            label += "（未完成）"
-        return label
-
-    @staticmethod
     def _session_tooltip(item: Mapping[str, Any]) -> str:
         updated = item.get("updated")
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(updated))) if isinstance(updated, (int, float)) else ""
@@ -2171,7 +2870,8 @@ class AgentDialog(QtWidgets.QDialog):
             needle = self.search.text().strip().lower()
             items = list(self.runtime.list_sessions_summary() or [])
             filtered = [item for item in items
-                        if self._session_matches(str(item.get("session_id") or ""),
+                        if bool(item.get("archived")) == self.archive_filter.isChecked()
+                        and self._session_matches(str(item.get("session_id") or ""),
                                                  str(item.get("title") or ""), needle)]
             specs: List[Tuple[str, str, str, bool]] = []
             for item in filtered:
@@ -2179,33 +2879,33 @@ class AgentDialog(QtWidgets.QDialog):
                 title = str(item.get("title") or "新对话")
                 unread = bool(item.get("unread"))
                 unfinished = bool(item.get("has_task"))
-                label = self._session_row_text(title, unfinished, unread)
+                label = title + "（未完成）" if unfinished else title
                 tip = self._session_tooltip(item)
-                specs.append((session_id, label, tip, unread))
+                specs.append((session_id, label, tip, unread or unfinished))
             existing_ids = [str(session_list.item(row).data(QtCore.Qt.UserRole) or "")
                             for row in range(session_list.count())]
             new_ids = [spec[0] for spec in specs]
             current_row = -1
             if existing_ids == new_ids:
                 # 增量更新现有行：不重建控件，保留滚动位置与当前行高亮。
-                for row, (session_id, label, tip, unread) in enumerate(specs):
+                for row, (session_id, label, tip, marked) in enumerate(specs):
                     item = session_list.item(row)
                     if item.text() != label:
                         item.setText(label)
                     if item.toolTip() != tip:
                         item.setToolTip(tip)
                     item.setData(QtCore.Qt.UserRole, session_id)
-                    item.setData(QtCore.Qt.UserRole + 1, unread)
+                    item.setData(QtCore.Qt.UserRole + 1, marked)
                     if session_id == active_id:
                         current_row = row
             else:
                 session_list.blockSignals(True)
                 session_list.clear()
-                for row, (session_id, label, tip, unread) in enumerate(specs):
+                for row, (session_id, label, tip, marked) in enumerate(specs):
                     item = QtWidgets.QListWidgetItem(label)
                     item.setSizeHint(QtCore.QSize(session_list.viewport().width(), 32))
                     item.setData(QtCore.Qt.UserRole, session_id)
-                    item.setData(QtCore.Qt.UserRole + 1, unread)
+                    item.setData(QtCore.Qt.UserRole + 1, marked)
                     item.setToolTip(tip)
                     session_list.addItem(item)
                     if session_id == active_id:
@@ -2231,12 +2931,34 @@ class AgentDialog(QtWidgets.QDialog):
     def _render_sessions(self) -> None:
         self.refresh_sessions()
 
-    def _session_selected(self, current: Any, _previous: Any) -> None:
-        if self._updating_sessions or current is None:
-            return
-        session_id = str(current.data(QtCore.Qt.UserRole) or "")
-        if not session_id or session_id == self._session_id():
-            return
+    def focus_attention(self, target: Mapping[str, Any]) -> bool:
+        """Navigate to the highest-priority pending session/card/message without executing actions."""
+        if not isinstance(target, Mapping):
+            return False
+        target_id = str(target.get("session_id") or "")
+        if not target_id:
+            return False
+        # Clear search filter only when the target session would be hidden by it.
+        if self.search.text().strip():
+            self.search.clear()
+        if not self._activate_session(target_id):
+            return False
+        self.refresh_all()
+        card_id = str(target.get("card_id") or "")
+        if card_id:
+            # Scroll chat feed to bottom where open cards or latest notice live.
+            scroll = getattr(self, "scroll", None)
+            if scroll is not None and hasattr(scroll, "verticalScrollBar"):
+                bar = scroll.verticalScrollBar()
+                bar.setValue(bar.maximum())
+        return True
+
+    def _activate_session(self, session_id: str) -> bool:
+        target_id = str(session_id or "")
+        if not target_id:
+            return False
+        if target_id == self._session_id():
+            return True
         previous_id = self._session_id()
         previous_session = None
         try:
@@ -2244,39 +2966,44 @@ class AgentDialog(QtWidgets.QDialog):
         except Exception:
             previous_session = None
         self._save_draft()
-        result = self.runtime.switch_session(session_id)
+        result = self.runtime.switch_session(target_id)
         if not result.get("ok"):
-            return
+            return False
         try:
-            self.runtime.set_viewed_session(session_id)
-            self.runtime.clear_unread(session_id)
+            self.runtime.set_viewed_session(target_id)
         except Exception:
             pass
-        self._bind_controller(self.runtime.controller(session_id))
+        self._bind_controller(self.runtime.controller(target_id))
         # 未落盘的空白新会话在离开时丢弃，避免空记录堆积。
         if previous_session is not None and not getattr(previous_session, "saved", False) \
-                and not previous_session.entries and previous_id != session_id:
+                and not previous_session.entries and previous_id != target_id:
             try:
                 self.runtime.close_session(previous_id)
             except Exception:
                 pass
         self.refresh_sessions()
-        self.refresh_restore()
+        return True
+
+    def _session_selected(self, current: Any, _previous: Any) -> None:
+        if self._updating_sessions or current is None:
+            return
+        self._activate_session(str(current.data(QtCore.Qt.UserRole) or ""))
 
     def _select_session(self, session_id: str) -> bool:
+        target_id = str(session_id or "")
+        if not target_id:
+            return False
+        target = self._session_by_id(target_id)
+        if target is not None:
+            self.archive_filter.setChecked(target.archived)
         for row in range(self.session_list.count()):
             item = self.session_list.item(row)
-            if str(item.data(QtCore.Qt.UserRole) or "") == str(session_id):
+            if str(item.data(QtCore.Qt.UserRole) or "") == target_id:
                 if self.session_list.currentItem() is item:
-                    return True
+                    return self._activate_session(target_id)
                 self.session_list.setCurrentItem(item)
-                return True
-        result = self.runtime.switch_session(str(session_id)) if session_id else {"ok": False}
-        if result.get("ok"):
-            self._bind_controller(self.runtime.controller(session_id))
-            self.refresh_sessions()
-            return True
-        return False
+                return self._session_id() == target_id
+        return self._activate_session(target_id)
 
     def _session_at(self, item: Any) -> str:
         return str(item.data(QtCore.Qt.UserRole) or "") if item is not None else ""
@@ -2290,6 +3017,7 @@ class AgentDialog(QtWidgets.QDialog):
     def new_session(self, *, title: str = "新对话", work_mode: Optional[str] = None,
                     persist: Optional[bool] = None) -> Any:
         self._save_draft()
+        self.archive_filter.setChecked(False)
         explicit = str(title or "") not in ("", "新对话") or work_mode is not None
         if persist is None:
             persist = explicit
@@ -2309,6 +3037,31 @@ class AgentDialog(QtWidgets.QDialog):
         if not persist:
             self.input.setFocus()
         return session
+
+    def _toggle_archive(self, checked: bool) -> None:
+        self.archive_filter.setText("返回历史" if checked else "已归档")
+        self.search.setPlaceholderText("搜索归档" if checked else "搜索会话")
+        self.refresh_sessions()
+
+    def set_session_archived(self, session_id: str, archived: bool) -> bool:
+        session = self._session_by_id(session_id)
+        if session is None:
+            return False
+        previous = session.archived
+        session.archived = archived
+        try:
+            self.runtime.sessions_store.save(session)
+        except Exception:
+            session.archived = previous
+            self._show_send_hint("无法保存会话归档状态，请重试。")
+            return False
+        if session_id == self._session_id():
+            if archived:
+                self.new_session()
+            else:
+                self.archive_filter.setChecked(False)
+        self.refresh_sessions()
+        return True
 
     def rename_session(self, session_id: str, title: str) -> bool:
         session = self._session_by_id(session_id)
@@ -2355,6 +3108,9 @@ class AgentDialog(QtWidgets.QDialog):
             return False
         exists = self._session_by_id(session_id) is not None
         self.runtime.close_session(session_id)
+        cached = self._recent_feeds.pop(session_id, None)
+        if cached is not None:
+            cached.deleteLater()
         try:
             self.runtime.sessions_store.delete(session_id)
         except Exception:
@@ -2363,6 +3119,7 @@ class AgentDialog(QtWidgets.QDialog):
         if self.controller is None or self._session_id() != active.id or getattr(self.controller, "_closed", False):
             self._bind_controller(self.runtime.controller(active.id))
         self.refresh_sessions()
+        self._sync_projects(force=True)
         return bool(exists)
 
     def _mark_selected_session(self, mark: Callable[[str], Any]) -> None:
@@ -2389,6 +3146,9 @@ class AgentDialog(QtWidgets.QDialog):
         rename_action.triggered.connect(lambda _checked=False, sid=session_id: self._rename_session_dialog(sid))
         export_action = menu.addAction("导出…")
         export_action.triggered.connect(lambda _checked=False, sid=session_id: self._request_export(sid))
+        archive = not session.archived
+        menu.addAction("归档" if archive else "取消归档").triggered.connect(
+            lambda _checked=False: self.set_session_archived(session_id, archive))
         delete_action = menu.addAction("删除")
         delete_action.triggered.connect(lambda _checked=False, sid=session_id: self.request_delete_session(sid))
         return menu
@@ -2625,6 +3385,44 @@ class AgentDialog(QtWidgets.QDialog):
         return True
 
     # ------------------------------------------------------------------ 对话流（增量 + 跟随）
+    def _update_dock_max_height(self) -> None:
+        if not hasattr(self, "card_dock_scroll"):
+            return
+        max_h = max(180, min(380, int(self.height() * 0.45)))
+        self.card_dock_scroll.set_max_dock_height(max_h)
+
+    def _toggle_dock_collapsed(self) -> None:
+        self._dock_collapsed = not self._dock_collapsed
+        self.card_dock_scroll.setVisible(bool(self._dock_card_id) and not self._dock_collapsed)
+        self.card_dock_toggle.setText("展开" if self._dock_collapsed else "收起")
+
+    def _step_dock_card(self, delta: int) -> None:
+        if len(self._dock_card_ids) <= 1:
+            return
+        try:
+            idx = self._dock_card_ids.index(self._dock_card_id)
+        except ValueError:
+            idx = 0
+        self._dock_selected_id = self._dock_card_ids[(idx + delta) % len(self._dock_card_ids)]
+        self._dock_collapsed = False
+        self._sync_card_widgets()
+
+    def _sync_prompt_placeholder(self) -> None:
+        if not hasattr(self, "prompt"):
+            return
+        controller = self.controller
+        placeholder = _DEFAULT_PROMPT_PLACEHOLDER
+        if controller is not None and self._dock_card_id:
+            card = controller.cards.get(self._dock_card_id) or {}
+            kind = ENTRY_CARD_KINDS.get(card.get("kind"), card.get("kind"))
+            if kind == "question":
+                placeholder = "或在此直接输入回答 / 补充说明…"
+            elif kind == "plan" and card.get("revise_requested"):
+                placeholder = "描述需要修改计划的内容…"
+            elif kind == "choice":
+                placeholder = "或在此直接输入你的选择…"
+        self.prompt.setPlaceholderText(placeholder)
+
     def _clear_feed(self) -> None:
         while self.feed_layout.indexOf(self.hint) > 0:
             item = self.feed_layout.takeAt(0)
@@ -2633,15 +3431,36 @@ class AgentDialog(QtWidgets.QDialog):
                 widget.hide()
                 widget.setParent(None)
                 widget.deleteLater()
+        if hasattr(self, "card_dock_layout"):
+            while self.card_dock_layout.count():
+                item = self.card_dock_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+        for widget in list(self._feed_cards.values()):
+            if widget is not None and widget.parent() is getattr(self, "card_dock_content", None):
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        if hasattr(self, "card_dock"):
+            self.card_dock.hide()
+        self._dock_card_id = ""
+        self._dock_card_ids = []
+        self._dock_selected_id = ""
+        self._dock_collapsed = False
+        self._dock_seen_held = ""
+        self._sync_prompt_placeholder()
         self._live_reasoning_fold = None
         self._live_reasoning_view = None
         self._live_assistant_view = None
         self._live_reasoning_text = ""
         self._live_assistant_text = ""
-        self._feed_cards = {}
-        self._feed_card_sigs = {}
+        self._feed_cards.clear()
+        self._feed_card_sigs.clear()
         self._feed_rendered_entries = 0
-        self._feed_entry_sigs = []
+        self._feed_entry_sigs.clear()
 
     def _feed_insert(self, widget: QtWidgets.QWidget) -> None:
         index = self.feed_layout.indexOf(self.hint)
@@ -2702,10 +3521,12 @@ class AgentDialog(QtWidgets.QDialog):
             view.set_text(entry.get("text", ""))
             return view
         if kind == "reasoning":
-            body = MarkdownView(self.feed)
-            body.setObjectName("agent_message_reasoning_body")
-            body.set_text(str(entry.get("text") or ""))
-            fold = FoldWidget("思考过程", body, self.feed, opened=False)
+            def reasoning_body():
+                body = ReasoningView(self.feed, "agent_message_reasoning_body")
+                body.set_text(str(entry.get("text") or ""))
+                return body
+
+            fold = FoldWidget("思考过程", reasoning_body, self.feed)
             fold.setObjectName("agent_message_reasoning")
             return fold
         if kind == "notice":
@@ -2755,9 +3576,21 @@ class AgentDialog(QtWidgets.QDialog):
         except Exception:
             return str(card)
 
+    def _make_session_card(self, card, active, parent):
+        owner = self._session_id()
+
+        def dispatch(action, *args, **kwargs):
+            if owner != self._session_id():
+                return {"ok": False, "error_code": "stale_instance"}
+            return self._dispatch(action, *args, **kwargs)
+
+        return make_card(card, dispatch, active=active, parent=parent)
+
     def _sync_card_widgets(self, force: bool = False) -> None:
         # 控制器将卡片的每次更新追加到历史。首次出现决定位置，带 reanchor 标记的更新移到最新处，最后一次决定内容。
-        cards = {}
+        # 待决交互卡（permission/question/choice/plan/skill_preview/待安装 plugin）停靠在输入框上方，避免被后续输出淹没；
+        # 解决、取消、被替代、已安装/暂缓或非本会话实时卡落回消息流作为记录。
+        cards: Dict[str, Mapping[str, Any]] = {}
         order: List[str] = []
         for entry in self.controller.session.entries:
             if entry.get("kind") not in _CARD_KINDS:
@@ -2775,34 +3608,163 @@ class AgentDialog(QtWidgets.QDialog):
             cards[card_id] = entry
         positions = {cid: idx for idx, cid in enumerate(order) if cid != "__non_card__"}
         cards.update(self.controller.cards)
-        latest = next((key for key in reversed(cards) if cards[key].get("kind") == "plan"), None)
+        latest = next((key for key in reversed(cards)
+                       if ENTRY_CARD_KINDS.get(cards[key].get("kind"), cards[key].get("kind")) == "plan"), None)
+        held = getattr(self.controller, "_held_call", None)
+        held_card_id = str(held.get("card_id") or "") if isinstance(held, Mapping) else ""
+        pending_plugin = (
+            self.controller.pending_install_card()
+            if hasattr(self.controller, "pending_install_card") else None
+        )
+        pending_plugin_id = str(pending_plugin.get("card_id") or "") if isinstance(pending_plugin, Mapping) else ""
+        dock_candidates: List[str] = []
+        card_meta: Dict[str, Tuple[str, bool, bool, bool]] = {}
         for key, card in cards.items():
+            kind = str(ENTRY_CARD_KINDS.get(card.get("kind"), card.get("kind")) or "")
             live = key in self.controller.cards
-            active = card.get("kind") != "plan" or key == latest
-            target_pos = positions.get(key, self.feed_layout.indexOf(self.hint))
-            widget = self._feed_cards.get(key)
-            current_pos = self.feed_layout.indexOf(widget) if widget is not None else -1
-            needs_move = widget is not None and current_pos >= 0 and current_pos != target_pos
-            signature = (self._card_sig(card), active, live, target_pos)
-            if not force and not needs_move and self._feed_card_sigs.get(key) == signature:
-                continue
-            hint_pos = self.feed_layout.indexOf(self.hint)
-            if widget is None:
-                widget = make_card(card, self._dispatch, active=active, parent=self.feed)
-                self.feed_layout.insertWidget(min(target_pos, hint_pos), widget)
-                self._feed_cards[key] = widget
+            active = kind != "plan" or key == latest
+            raw_status = str(card.get("status") or "open").strip().lower()
+            if kind == "plugin":
+                should_dock = live and bool(pending_plugin_id) and key == pending_plugin_id
             else:
-                if card.get("kind") == "plan":
-                    widget.active = active
-                widget.update_card(card)
-                if needs_move:
-                    self.feed_layout.removeWidget(widget)
-                    hint_pos = self.feed_layout.indexOf(self.hint)
+                should_dock = live and kind in _DOCK_CARD_KINDS and raw_status == "open" and active
+            card_meta[key] = (kind, live, active, should_dock)
+            if should_dock:
+                dock_candidates.append(key)
+        dock_candidates.sort(key=lambda key: (
+            0 if key == held_card_id else 1,
+            _DOCK_CARD_PRIORITY.get(card_meta[key][0], 9),
+            -positions.get(key, 0),
+        ))
+        previous_dock_id = self._dock_card_id
+        self._dock_card_ids = dock_candidates
+        if held_card_id and held_card_id in dock_candidates and held_card_id != self._dock_seen_held:
+            self._dock_selected_id = held_card_id
+            self._dock_seen_held = held_card_id
+            self._dock_collapsed = False
+        elif not held_card_id:
+            self._dock_seen_held = ""
+        if self._dock_selected_id in dock_candidates:
+            active_dock_id = self._dock_selected_id
+        elif dock_candidates:
+            active_dock_id = dock_candidates[0]
+            self._dock_selected_id = active_dock_id
+        else:
+            active_dock_id = ""
+            self._dock_selected_id = ""
+        if active_dock_id and active_dock_id != previous_dock_id:
+            self._dock_collapsed = False
+        self._dock_card_id = active_dock_id
+
+        docked_set = set(dock_candidates)
+        # 计算非停靠条目在 feed_layout 中的准确位置，避免被抽走的停靠卡导致索引偏移。
+        feed_positions: Dict[str, int] = {}
+        feed_cursor = 0
+        for item in order:
+            if item == "__non_card__":
+                feed_cursor += 1
+            elif item not in docked_set:
+                feed_positions[item] = feed_cursor
+                feed_cursor += 1
+
+        for key, card in cards.items():
+            kind, live, active, should_dock = card_meta[key]
+            widget = self._feed_cards.get(key)
+            target_pos = feed_positions.get(key, self.feed_layout.indexOf(self.hint))
+            if should_dock:
+                is_selected = key == active_dock_id
+                in_dock = widget is not None and self.card_dock_layout.indexOf(widget) >= 0
+                needs_move = widget is None or (is_selected and not in_dock) or (not is_selected and in_dock)
+                prev_sig = self._feed_card_sigs.get(key)
+                content_sig = (self._card_sig(card), active, live)
+                signature = (*content_sig, -1 if is_selected else -2, True)
+                if not force and not needs_move and prev_sig == signature:
+                    continue
+                if widget is None:
+                    widget = self._make_session_card(card, active, self.card_dock_content)
+                    self._feed_cards[key] = widget
+                else:
+                    if self.feed_layout.indexOf(widget) >= 0:
+                        self.feed_layout.removeWidget(widget)
+                    if widget.parent() is not self.card_dock_content:
+                        widget.setParent(self.card_dock_content)
+                    if kind == "plan":
+                        widget.active = active
+                    if force or prev_sig is None or prev_sig[:3] != content_sig:
+                        widget.update_card(card)
+                if is_selected:
+                    if self.card_dock_layout.indexOf(widget) < 0:
+                        self.card_dock_layout.addWidget(widget)
+                    widget.show()
+                else:
+                    if self.card_dock_layout.indexOf(widget) >= 0:
+                        self.card_dock_layout.removeWidget(widget)
+                    widget.hide()
+                self._feed_card_sigs[key] = signature
+            else:
+                was_docked = widget is not None and widget.parent() is self.card_dock_content
+                current_pos = self.feed_layout.indexOf(widget) if widget is not None else -1
+                needs_move = widget is not None and (was_docked or current_pos < 0 or current_pos != target_pos)
+                signature = (self._card_sig(card), active, live, target_pos, False)
+                if not force and not needs_move and self._feed_card_sigs.get(key) == signature:
+                    continue
+                hint_pos = self.feed_layout.indexOf(self.hint)
+                if widget is None:
+                    widget = self._make_session_card(card, active, self.feed)
                     self.feed_layout.insertWidget(min(target_pos, hint_pos), widget)
-            # 重启后旧记录只供回看，不能用过期的许可调用新会话的工具。
-            if not live and card.get("status") == "open":
-                widget.setEnabled(False)
-            self._feed_card_sigs[key] = signature
+                    self._feed_cards[key] = widget
+                else:
+                    if self.card_dock_layout.indexOf(widget) >= 0:
+                        self.card_dock_layout.removeWidget(widget)
+                    if widget.parent() is not self.feed:
+                        widget.setParent(self.feed)
+                    if kind == "plan":
+                        widget.active = active
+                    widget.update_card(card)
+                    if needs_move:
+                        self.feed_layout.removeWidget(widget)
+                        hint_pos = self.feed_layout.indexOf(self.hint)
+                        self.feed_layout.insertWidget(min(target_pos, hint_pos), widget)
+                    widget.show()
+                # 重启后旧记录只供回看，不能用过期的许可调用新会话的工具。
+                if not live and card.get("status") == "open":
+                    widget.setEnabled(False)
+                self._feed_card_sigs[key] = signature
+
+        if active_dock_id:
+            active_kind = card_meta[active_dock_id][0]
+            if active_kind == "plugin":
+                active_card = cards.get(active_dock_id) or {}
+                info = (
+                    self.controller._plugin_install_info(active_card)
+                    if hasattr(self.controller, "_plugin_install_info") else {}
+                )
+                if active_card.get("install_requested"):
+                    title = "待确认安装插件"
+                elif info.get("can_update") or active_card.get("can_update"):
+                    title = "插件可更新安装"
+                else:
+                    title = _DOCK_CARD_LABELS["plugin"]
+            else:
+                title = _DOCK_CARD_LABELS.get(active_kind, "待处理")
+            self.card_dock_title.setText(title)
+            multi = len(dock_candidates) > 1
+            if multi:
+                idx = dock_candidates.index(active_dock_id)
+                self.card_dock_count.setText(f"{idx + 1}/{len(dock_candidates)}")
+            self.card_dock_count.setVisible(multi)
+            self.card_dock_prev.setVisible(multi)
+            self.card_dock_next.setVisible(multi)
+            self.card_dock_toggle.setText("展开" if self._dock_collapsed else "收起")
+            self.card_dock_dismiss.setVisible(active_kind == "plugin")
+            self.card_dock_scroll.setVisible(not self._dock_collapsed)
+            self.card_dock.show()
+            self._update_dock_max_height()
+        else:
+            self.card_dock_dismiss.hide()
+            self.card_dock.hide()
+        self._sync_prompt_placeholder()
+        self._sync_plugin_output_state()
 
     @staticmethod
     def _feed_entry_sig(entry: Mapping[str, Any]) -> Any:
@@ -2827,9 +3789,12 @@ class AgentDialog(QtWidgets.QDialog):
             self._feed_insert(widget)
         self._sync_card_widgets(force=True)
         self._feed_rendered_entries = len(session.entries)
-        self._feed_entry_sigs = sigs
+        self._feed_entry_sigs[:] = sigs
         self._feed_session_id = session.id
         self._follow = True
+        self._restore_stream()
+
+    def _restore_stream(self) -> None:
         if self._task_active():
             snapshot = self.controller.describe_state()
             for field, kind in (("streaming_reasoning", "reasoning_content"), ("streaming_text", "content")):
@@ -2845,12 +3810,13 @@ class AgentDialog(QtWidgets.QDialog):
                 widget.deleteLater()
         self._live_reasoning_fold = self._live_reasoning_view = self._live_assistant_view = None
         self._live_reasoning_text = self._live_assistant_text = ""
+        self._sync_plugin_output_state()
 
     def _ensure_live_widgets(self) -> None:
         if self._live_reasoning_fold is None:
-            self._live_reasoning_view = MarkdownView(self.feed)
-            self._live_reasoning_view.setObjectName("agent_streaming_reasoning")
+            self._live_reasoning_view = ReasoningView(self.feed, "agent_streaming_reasoning")
             self._live_reasoning_fold = FoldWidget("思考过程", self._live_reasoning_view, self.feed, opened=True)
+            self._live_reasoning_fold.toggle.toggled.connect(self._render_live_reasoning)
             self._live_reasoning_fold.setObjectName("agent_live_reasoning_fold")
             self._live_reasoning_fold.setVisible(False)
             self._feed_insert(self._live_reasoning_fold)
@@ -2858,6 +3824,10 @@ class AgentDialog(QtWidgets.QDialog):
             self._live_assistant_view = MarkdownView(self.feed)
             self._live_assistant_view.setObjectName("agent_streaming_assistant")
             self._feed_insert(self._live_assistant_view)
+
+    def _render_live_reasoning(self, opened: bool) -> None:
+        if opened and self._live_reasoning_view is not None:
+            self._live_reasoning_view.set_text(self._live_reasoning_text)
 
     def _selecting(self) -> bool:
         for view in self.feed.findChildren(MarkdownView):
@@ -2872,23 +3842,27 @@ class AgentDialog(QtWidgets.QDialog):
 
     def _safe_to_end(self) -> None:
         try:
-            if not (self._follow and not self._selecting()):
-                return
             bar = self.feed_scroll.verticalScrollBar()
-            bar.setValue(bar.maximum())
+            if self._follow and not bar.isSliderDown() and not self._selecting():
+                bar.setValue(bar.maximum())
         except RuntimeError:
             pass
 
-    def _follow_range(self, _minimum: int, maximum: int) -> None:
-        if self._follow and not self._selecting():
-            try:
-                self.feed_scroll.verticalScrollBar().setValue(maximum)
-            except Exception:
-                pass
+    def _follow_range(self, _minimum: int, _maximum: int) -> None:
+        if self.sender() is self.feed_scroll.verticalScrollBar():
+            self._safe_to_end()
+
+    def _finish_feed_drag(self) -> None:
+        bar = self.feed_scroll.verticalScrollBar()
+        if self.sender() is bar:
+            self._follow_value(bar.value())
 
     def _follow_value(self, value: int) -> None:
         try:
-            maximum = self.feed_scroll.verticalScrollBar().maximum()
+            bar = self.feed_scroll.verticalScrollBar()
+            if self.sender() is not bar:
+                return
+            maximum = bar.maximum()
         except Exception:
             return
         self._follow = value >= maximum - 24
@@ -2903,14 +3877,14 @@ class AgentDialog(QtWidgets.QDialog):
         self._ensure_live_widgets()
         if kind == "reasoning_content":
             self._live_reasoning_text += text
-            if self._live_reasoning_view is not None:
-                self._live_reasoning_view.set_text(self._live_reasoning_text)
             if self._live_reasoning_fold is not None:
+                self._render_live_reasoning(self._live_reasoning_fold.is_open())
                 self._live_reasoning_fold.setVisible(True)
         else:
             if self._live_assistant_view is not None:
                 self._live_assistant_view.set_text(self._live_assistant_text + text)
             self._live_assistant_text += text
+        self._sync_plugin_output_state()
         if self._follow and not self._selecting():
             QtCore.QTimer.singleShot(0, self._safe_to_end)
 
@@ -3025,6 +3999,8 @@ class AgentDialog(QtWidgets.QDialog):
         return {"ok": True}
 
     def _plugin_action(self, card_id: str, action: str) -> Any:
+        if self._plugin_actions_locked():
+            return {"ok": False, "error_code": "busy", "message": "插件制作任务尚未结束，请稍后再操作。"}
         card = self.controller.cards.get(card_id, {})
         pid = card.get("project_id", "")
         if card.get("kind") != "plugin" or not pid:
@@ -3082,14 +4058,14 @@ class AgentDialog(QtWidgets.QDialog):
             elif action in ("decline", "permission_decline"):
                 result = controller.decline_permission(args[0])
             elif action in ("answer", "question_answer"):
-                result = controller.answer_question(args[0], args[1])
+                result = self._review_handoff(controller.answer_question(args[0], args[1]))
             elif action in ("cancel_card", "question_cancel"):
                 card = controller.cards.get(args[0], {})
                 if card.get("kind") == "choice":
                     decision = "decline" if card.get("family") == "conflict" else "end"
                     result = controller.choice_action(args[0], decision)
                 else:
-                    result = controller.decline_question(args[0])
+                    result = self._review_handoff(controller.decline_question(args[0]))
             elif action == "locate_artifact":
                 result = self._locate_artifact(args[0])
             elif action == "plan_action":
@@ -3388,6 +4364,8 @@ class AgentDialog(QtWidgets.QDialog):
         """每次调用单独折叠。只追加新行，保留已展开详情和用户选区。"""
         session = self.controller.session
         entries = [entry for entry in session.entries if entry.get("kind") == "tool"]
+        self.tools_toggle.setText(f"工具调用 ({len(entries)})" if entries else "工具调用")
+        self.tool_empty.setVisible(not entries)
         keys = [id(entry) for entry in entries]
         if self._tool_session_id != session.id or list(self._tool_items) != keys[:len(self._tool_items)]:
             for widget in self._tool_items.values():
@@ -3396,35 +4374,30 @@ class AgentDialog(QtWidgets.QDialog):
                 widget.deleteLater()
             self._tool_items.clear()
             self._tool_session_id = session.id
+        if self.tool_panel.isHidden():
+            return
         for entry in entries[len(self._tool_items):]:
             when = entry.get("time")
             stamp = time.strftime("%H:%M:%S", time.localtime(when)) if when else ""
             origin = "外部 MCP" if entry.get("origin") == "mcp" else "Agent"
             title = f"{stamp} · {origin} · {entry.get('name', '')}  ·  {entry.get('summary', '')}"
-            body = _mono("")
-            fold = FoldWidget(title, body)
-            # 详情很大时只在第一次展开时格式化，关闭或增量刷新不重复生成。
-            fold.toggle.toggled.connect(
-                lambda opened, e=entry, w=body: self._populate_tool_details(e, w) if opened else None)
+            fold = FoldWidget(title, lambda e=entry: self._tool_details(e))
             duration = entry.get("duration")
             if isinstance(duration, (int, float)):
                 fold.toggle.setToolTip(f"{title} · {duration:.2f}s")
             self._tool_items[id(entry)] = fold
             self.tool_layout.insertWidget(self.tool_layout.count() - 1, fold)
-        self.tools_toggle.setText(f"工具调用 ({len(entries)})" if entries else "工具调用")
-        self.tool_empty.setVisible(not entries)
 
     @staticmethod
-    def _populate_tool_details(entry: Mapping[str, Any], body: QtWidgets.QPlainTextEdit) -> None:
-        if body.document().isEmpty():
-            detail = {"arguments": entry.get("args", {}), "result": entry.get("result")}
-            body.setPlainText(json.dumps(detail, ensure_ascii=False, indent=2, default=str))
+    def _tool_details(entry: Mapping[str, Any]) -> QtWidgets.QPlainTextEdit:
+        detail = {"arguments": entry.get("args", {}), "result": entry.get("result")}
+        return _mono(json.dumps(detail, ensure_ascii=False, indent=2, default=str))
 
     def _reveal_tool_entry(self, entry: Mapping[str, Any]) -> bool:
+        self._set_tools_visible(True)
         fold = self._tool_items.get(id(entry))
         if fold is None:
             return False
-        self._set_tools_visible(True)
         fold.set_open(True)
         self.tool_scroll.ensureWidgetVisible(fold)
         return True
@@ -3434,6 +4407,8 @@ class AgentDialog(QtWidgets.QDialog):
 
     def _set_tools_visible(self, visible: bool) -> None:
         self.tool_panel.setVisible(bool(visible))
+        if visible:
+            self.refresh_tool_history()
 
     # ------------------------------------------------------------------ 发送 / 停止
     def send_message(self, text: Optional[str] = None) -> Dict[str, Any]:
@@ -3444,7 +4419,7 @@ class AgentDialog(QtWidgets.QDialog):
             return {"ok": False, "error_code": "invalid_arguments", "message": "消息不能为空。"}
         self._close_suggest()
         try:
-            result = self.controller.send(str(content))
+            result = self._review_handoff(self.controller.send(str(content)))
         except Exception as exc:  # noqa: BLE001
             code = str(getattr(exc, "code", "") or "operation_failed")
             hint = _HINTS.get(code, str(exc) or _HINTS["operation_failed"])

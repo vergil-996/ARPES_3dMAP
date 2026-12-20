@@ -22,7 +22,13 @@ from PyQt5.QtWidgets import (
 
 import bandscope.ui.theme as theme
 from bandscope.core.crop_model import axis_labels
-from bandscope.ui.floating_layer import defer, is_layer_event, is_layer_window, layer_blocked
+from bandscope.ui.floating_layer import (
+    defer,
+    is_layer_event,
+    is_layer_window,
+    layer_blocked,
+    raise_overlay,
+)
 from bandscope.ui.numeric_wheel import enable_numeric_wheel
 
 #: 浮窗与工具条 / 视图边缘之间留的间距。
@@ -284,7 +290,7 @@ class FloatingBoundsPopup(QFrame):
             return
         if not self.isVisible():
             self.show()
-            self.raise_()
+            raise_overlay(self, self._host_window())
 
     def show_at(self, position, *, view_key=None, view_rect=None):
         """在指定全局位置打开；给了视图范围就先夹进视图，之后拖动记住的位置归这个视图键。"""
@@ -300,7 +306,7 @@ class FloatingBoundsPopup(QFrame):
                 super().hide()
             return
         self.show()
-        self.raise_()
+        raise_overlay(self, self._host_window())
 
     def show_near(self, anchor=None, *, view_key=None, view_rect=None):
         """在活动视图里、工具条左侧打开；这个视图拖动过则沿用它记住的位置。"""

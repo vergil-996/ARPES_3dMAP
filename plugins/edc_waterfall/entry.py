@@ -49,7 +49,7 @@ from .waterfall_page import (
 )
 
 PLUGIN_ID = "edc_waterfall"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.1"
 ACTION_CREATE = "create"
 ACTION_LABEL = "EDC瀑布图"
 ACTION_ORDER = 20.0

@@ -1,6 +1,7 @@
 """MCP tools protocol. A connection gets no tools until the user pairs it."""
 import base64
 import json
+import uuid
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -81,6 +82,7 @@ class McpSession:
     def __init__(self, runtime, client="MCP"):
         self.runtime = runtime
         self.client = str(client or "MCP")
+        self.connection_id = "mcp:" + uuid.uuid4().hex[:12]
         self.active = True
         self.session_id = getattr(runtime, "active_session_id", None)
         self.history = {}
@@ -92,24 +94,41 @@ class McpSession:
             self.sources = []
 
     def available(self):
-        return {name: entry["tool"] for name, entry in self.runtime.catalog().items()}
+        if hasattr(self.runtime, "mcp_tools"):
+            return dict(self.runtime.mcp_tools())
+        return {name: entry["tool"] for name, entry in self.runtime.catalog().items()
+                if name not in ("search_project_files", "edit_project_file")}
 
     def call(self, name, args):
         if not self.active or not isinstance(args, dict):
-            return {"ok": False, "error_code": "invalid_arguments"}
+            return {"ok": False, "error_code": "invalid_arguments", "executed": False}
+        if name in ("search_project_files", "edit_project_file", "check_requirements"):
+            return {"ok": False, "error_code": "not_authorized", "reason": "caller_not_allowed", "executed": False}
+        if name == "read_project_file" and ("start_line" in args or "end_line" in args):
+            return {"ok": False, "error_code": "invalid_arguments", "reason": "unexpected_field",
+                    "field": "arguments", "executed": False}
         if name == "observe_plot" or (name == "preview" and args.get("image")):
             confirm = getattr(self.runtime, "confirm_mcp_image", None)
             if not confirm or not confirm(f"允许向 MCP 客户端 {self.client} 发送本次图像？"):
                 return {"ok": False, "error_code": "image_declined"}
         if not self.active:
             return {"ok": False, "error_code": "revoked"}
-        result = self.runtime.execute_tool(name, args, session_id=self.session_id)
+        result = self.runtime.execute_tool(
+            name, args, session_id=self.session_id, caller="mcp", caller_id=self.connection_id
+        )
         if "error_code" not in result and not result.get("ok"):
             result["error_code"] = "action_failed"
         return result
 
     def take_image(self, image_id):
-        return self.runtime.take_image(image_id) if self.active else None
+        if not self.active:
+            return None
+        try:
+            return self.runtime.take_image(
+                image_id, caller_id=self.connection_id, session_id=self.session_id
+            )
+        except TypeError:
+            return self.runtime.take_image(image_id)
 
     def lock_to_analysis(self):
         self.mode = "analysis"

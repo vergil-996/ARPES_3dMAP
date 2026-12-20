@@ -222,11 +222,9 @@ class AgentPluginContractTests(_RuntimeCase):
         ]
         item_ids = {item.item_id for item in slots}
         self.assertIn("anchor:tb.agent", item_ids)
-        self.assertIn("anchor:status.agent_pet", item_ids)
+        self.assertNotIn("anchor:status.agent_pet", item_ids)
         toolbar = next(item for item in slots if item.item_id == "anchor:tb.agent")
         self.assertEqual(toolbar.slot_id, "top_toolbar.right")
-        pet = next(item for item in slots if item.item_id == "anchor:status.agent_pet")
-        self.assertEqual(pet.slot_id, "statusbar.right")
 
         settings = [
             item for item in self.runtime.extensions.contributions("ext.settings_pages")
@@ -910,12 +908,14 @@ class AuthorizationAndToolTests(_RuntimeCase):
 
     def test_ui_widget_factories_and_settings_page_wire_to_runtime(self):
         slots = {item.item_id: item for item in self.runtime.extensions.contributions("ui.slot")}
+        self.assertNotIn("anchor:status.agent_pet", slots)
         button = slots["anchor:tb.agent"].widget_factory(None, self.ctx)
         self.assertEqual(button.objectName(), "bandscope_agent_toolbar_button")
         self.assertEqual(button.text(), "Agent")
-        pet = slots["anchor:status.agent_pet"].widget_factory(None, self.ctx)
-        self.assertEqual(pet.objectName(), "bandscope_agent_pet")
-        self.assertIn("Agent", pet.text())
+        buoy = self.agent_runtime.ensure_buoy()
+        self.assertIsNotNone(buoy)
+        self.assertEqual(buoy.objectName(), "bandscope_agent_buoy")
+        self.assertIn("Agent", buoy.text())
         pages = {
             item.page_id: item for item in self.runtime.extensions.contributions("ext.settings_pages")
         }

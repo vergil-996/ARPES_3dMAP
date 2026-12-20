@@ -18,7 +18,8 @@ from bandscope.ui.ui_controls import ActionButton
 from .registry import runtime_for_context
 
 AGENT_TOOLBAR_OBJECT = "bandscope_agent_toolbar_button"
-AGENT_PET_OBJECT = "bandscope_agent_pet"
+AGENT_BUOY_OBJECT = "bandscope_agent_buoy"
+AGENT_PET_OBJECT = AGENT_BUOY_OBJECT
 AGENT_SETTINGS_OBJECT = "bandscope_agent_settings_page"
 AGENT_LEVEL_COMBO_OBJECT = "bandscope_agent_authorization_level"
 AGENT_ROLLBACK_BUTTON_OBJECT = "bandscope_agent_rollback_button"
@@ -51,23 +52,29 @@ def create_agent_toolbar_button(parent, ctx):
     return button
 
 
-def create_agent_pet_widget(parent, ctx):
-    """statusbar.right · anchor:status.agent_pet 的模块级控件工厂。"""
-    from .pet import AgentPet
+def create_agent_buoy(runtime: Any, *, owner: Any = None):
+    """创建 Agent 最小化悬浮浮标并挂接到运行时状态更新。"""
+    from .pet import AgentBuoy
 
-    runtime = runtime_for_context(ctx)
-    parent_widget = parent if isinstance(parent, QtWidgets.QWidget) else None
-    pet = AgentPet(
-        parent_widget,
-        open_callback=(lambda rt=runtime: rt.open_panel(parent=pet.window())) if runtime is not None else None,
+    owner_widget = owner if isinstance(owner, QtWidgets.QWidget) else None
+    buoy = AgentBuoy(
+        owner_widget,
+        open_callback=(lambda rt=runtime: rt.open_panel(focus_attention=True)) if runtime is not None else None,
         waiting_callback=(lambda rt=runtime: rt.waiting_session_count()) if runtime is not None else None,
+        hide_callback=(lambda rt=runtime: rt.hide_buoy()) if runtime is not None else None,
+        settings=getattr(runtime, "settings", None) if runtime is not None else None,
     )
-    pet.setObjectName(AGENT_PET_OBJECT)
+    buoy.setObjectName(AGENT_BUOY_OBJECT)
     if runtime is not None:
-        if hasattr(runtime, "register_host_widget"):
-            runtime.register_host_widget(pet)
-        runtime.attach_pet_label(pet)
-    return pet
+        runtime.attach_pet_label(buoy)
+    return buoy
+
+
+def create_agent_pet_widget(parent, ctx):
+    """兼容旧工厂：返回浮标实例（不再注册到底部状态栏）。"""
+    runtime = runtime_for_context(ctx)
+    owner_widget = parent.window() if isinstance(parent, QtWidgets.QWidget) else None
+    return create_agent_buoy(runtime, owner=owner_widget)
 
 
 def create_agent_settings_page(parent, ctx):
@@ -85,8 +92,8 @@ def create_agent_panel(runtime: Any, *, parent: Any = None):
 
 
 __all__ = [
-    "AGENT_TOOLBAR_OBJECT", "AGENT_PET_OBJECT", "AGENT_SETTINGS_OBJECT",
+    "AGENT_TOOLBAR_OBJECT", "AGENT_BUOY_OBJECT", "AGENT_PET_OBJECT", "AGENT_SETTINGS_OBJECT",
     "AGENT_LEVEL_COMBO_OBJECT", "AGENT_ROLLBACK_BUTTON_OBJECT", "AGENT_RISK_BANNER_OBJECT",
-    "create_agent_toolbar_button", "create_agent_pet_widget",
+    "create_agent_toolbar_button", "create_agent_buoy", "create_agent_pet_widget",
     "create_agent_settings_page", "create_agent_panel",
 ]

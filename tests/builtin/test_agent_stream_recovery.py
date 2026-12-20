@@ -236,7 +236,10 @@ class TurnRecoveryTests(unittest.TestCase):
         self.assertFalse(any(m.get("content") == CONTINUATION_PROMPT for m in turn.messages))
 
     def test_continuation_respects_budget_guard(self):
-        turn = Turn(self.settings, {}, "go", budget=400)
+        # Phase 3 deducts estimated input from remaining budget; size budget dynamically so turn 1 fits and turn 2 stops.
+        probe = Turn(self.settings, {}, "go")
+        input_est = probe._size()
+        turn = Turn(self.settings, {}, "go", budget=input_est + 400)
         transport, seen = self.script([
             reply("半段", finish="length", usage={"prompt_tokens": 250, "completion_tokens": 50, "total_tokens": 300}),
         ])
@@ -575,8 +578,12 @@ class ControllerRecoveryTests(unittest.TestCase):
             "baseline": "",
             "request_id": "req-1",
         })
+        chk = call("chk-1", "check_requirements", {
+            "scope_version": 1, "goal": "写入 plugin.json",
+            "completion_basis": "文件写入成功", "key_choices": [], "ready": True,
+        })
         controller, requests = self.run_controller([
-            reply("", calls=[invalid], finish="tool_calls"),
+            reply("", calls=[chk, invalid], finish="tool_calls"),
             reply("", calls=[valid], finish="tool_calls"),
             reply("已完成。"),
         ])
@@ -592,7 +599,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertTrue(tools[1]["result"]["ok"], tools[1]["result"])
         self.assertTrue((self.ar.projects.project_dir(project_id) / "plugin.json").is_file())
         retry_request = requests[1]["messages"]
-        tool_messages = [m for m in retry_request if m.get("role") == "tool"]
+        tool_messages = [m for m in retry_request if m.get("role") == "tool" and m.get("tool_call_id") != "chk-1"]
         self.assertEqual(len(tool_messages), 1)
         receipt = json.loads(tool_messages[0]["content"])
         self.assertEqual(receipt["error_code"], "invalid_arguments")
@@ -646,8 +653,12 @@ class ControllerRecoveryTests(unittest.TestCase):
             "request_id": "req-track-1",
         })
         bad = call("c2", "test_plugin_interaction", {})
+        chk_track = call("chk-track", "check_requirements", {
+            "scope_version": 1, "goal": "创建并测试插件工程",
+            "completion_basis": "文件写入且测试参数校验回执正确", "key_choices": [], "ready": True,
+        })
         controller, requests = self.run_controller([
-            reply("", calls=[write], finish="tool_calls"),
+            reply("", calls=[chk_track, write], finish="tool_calls"),
             reply("", calls=[bad], finish="tool_calls"),
             reply("已完成。"),
         ])
@@ -655,7 +666,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(controller.last_error, "")
         self.assertEqual(len(requests), 3)
         tool_messages = [message for message in requests[2]["messages"]
-                         if message.get("role") == "tool"]
+                         if message.get("role") == "tool" and message.get("tool_call_id") != "chk-track"]
         self.assertEqual(len(tool_messages), 2)
         receipt = json.loads(tool_messages[1]["content"])
         self.assertEqual(receipt["error_code"], "invalid_arguments")

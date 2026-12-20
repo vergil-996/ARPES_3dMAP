@@ -555,13 +555,23 @@ class DenoisePipelineWidgetTests(unittest.TestCase):
             for theme_name in ("light", "dark"):
                 theme.set_theme(theme_name)
                 self.app.processEvents()
-                self.assertIn(theme.BG_2, self.widget.styleSheet())
-                self.assertIn(theme.TEXT_1, self.widget.styleSheet())
-                self.assertIn(theme.BG_2, dialog.styleSheet())
-                self.assertIn(theme.TEXT_1, dialog.styleSheet())
+                from PyQt5.QtGui import QPalette
+
+                self.assertIn("palette(alternate-base)", self.widget.styleSheet())
+                self.assertIn("palette(window-text)", self.widget.styleSheet())
+                self.assertEqual(
+                    self.widget.palette().color(QPalette.AlternateBase).name().upper(),
+                    theme.BG_2,
+                )
+                self.assertEqual(
+                    self.widget.palette().color(QPalette.WindowText).name().upper(),
+                    theme.TEXT_1,
+                )
+                self.assertIn("palette(alternate-base)", dialog.styleSheet())
+                self.assertIn("palette(window-text)", dialog.styleSheet())
                 self.widget.method_popup.apply_theme()
-                self.assertIn(theme.BG_3, self.widget.method_popup.styleSheet())
-                self.assertIn(theme.TEXT_1, self.widget.method_popup.styleSheet())
+                self.assertIn("palette(button)", self.widget.method_popup.styleSheet())
+                self.assertIn("palette(window-text)", self.widget.method_popup.styleSheet())
 
                 for width in (252, 470):
                     with self.subTest(theme=theme_name, width=width):

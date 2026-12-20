@@ -418,7 +418,13 @@ class ContributedAuthorizationGateTests(unittest.TestCase):
         self.agent_runtime.set_authorization_level("ask")
         ctrl = self.agent_runtime.controller()
         transport, _requests = self._scripted([
-            {"calls": [("c1", "run_plugin_action", {"tool_id": "probe.auth.first_load", "request_id": "req-ask"})]},
+            {"calls": [
+                ("chk-auth", "check_requirements", {
+                    "scope_version": 1, "goal": "尝试首次加载插件",
+                    "completion_basis": "工具回执确认成功", "key_choices": [], "ready": True,
+                }),
+                ("c1", "run_plugin_action", {"tool_id": "probe.auth.first_load", "request_id": "req-ask"}),
+            ]},
             {"content": "已取消该操作。"},
         ])
         ctrl.transport = transport
@@ -439,8 +445,7 @@ class ContributedAuthorizationGateTests(unittest.TestCase):
         self.assertEqual(self.command_calls, [])
 
         # 各类用户拒绝/停止码走正常收尾：回合 idle、灯珠不红。
-        for code in ("declined", "revoked", "cancelled", "plan_declined", "image_declined",
-                     "not_authorized"):
+        for code in ("declined", "cancelled", "plan_declined", "image_declined"):
             def _raise(index, body, _code=code):
                 raise Rejected(_code)
 
@@ -451,6 +456,19 @@ class ContributedAuthorizationGateTests(unittest.TestCase):
             self.assertEqual(ctrl.state, "idle", code)
             self.assertEqual(ctrl.last_error, code)
             self.assertIn(self.agent_runtime._pet_state, ("idle", "unread"), code)
+
+        # 权限缺失与授权撤销明确进入 error 红态并提示原因，不与用户拒绝混淆。
+        for code in ("revoked", "not_authorized"):
+            def _raise_err(index, body, _code=code):
+                raise Rejected(_code)
+
+            ctrl.transport, _ = self._scripted([_raise_err])
+            sent = ctrl.send("触发权限错误 " + code)
+            self.assertTrue(sent.get("ok"), sent)
+            self.assertEqual(ctrl.wait_idle(5), "error", code)
+            self.assertEqual(ctrl.state, "error", code)
+            self.assertEqual(ctrl.last_error, code)
+            self.assertEqual(self.agent_runtime._pet_state, "error", code)
 
 
 if __name__ == "__main__":

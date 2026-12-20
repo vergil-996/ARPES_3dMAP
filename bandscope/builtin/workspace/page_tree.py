@@ -874,23 +874,23 @@ class PageTreePanel(QWidget):
                 border-radius: 5px;
             }
             QTreeWidget#page_tree::item:hover, QTreeWidget#page_group_tree::item:hover {
-                background-color: %(BG3)s;
+                background-color: palette(button);
             }
             QTreeWidget#page_tree::item:selected, QTreeWidget#page_group_tree::item:selected {
-                background-color: %(ACC_SOFT)s;
-                color: %(T1)s;
-                border-left: 2px solid %(ACCENT)s;
+                background-color: palette(link-visited);
+                color: palette(window-text);
+                border-left: 2px solid palette(highlight);
             }
             QLabel#page_group_label {
-                color: %(T2)s;
+                color: palette(link);
                 font-size: 12px;
                 font-weight: 600;
             }
             QToolButton#new_group_button {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 %(RELIEF_TOP)s, stop:0.5 %(BG3)s, stop:1 %(RELIEF_BOTTOM)s);
-                color: %(T2)s;
-                border: 1px solid %(BORD)s;
+                    stop:0 %(RELIEF_TOP)s, stop:0.5 palette(button), stop:1 %(RELIEF_BOTTOM)s);
+                color: palette(link);
+                border: 1px solid palette(mid);
                 border-bottom: 2px solid %(RELIEF_BOTTOM)s;
                 border-radius: 6px;
                 min-width: 0;
@@ -899,33 +899,33 @@ class PageTreePanel(QWidget):
             }
             QToolButton#new_group_button:hover {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 %(RELIEF_TOP)s, stop:0.5 %(BG4)s, stop:1 %(BG3)s);
-                color: %(T1)s;
-                border-color: %(T3)s;
+                    stop:0 %(RELIEF_TOP)s, stop:0.5 palette(light), stop:1 palette(button));
+                color: palette(window-text);
+                border-color: palette(placeholder-text);
             }
             QToolButton#new_group_button:pressed {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 %(RELIEF_BOTTOM)s, stop:0.5 %(BG3)s, stop:1 %(RELIEF_TOP)s);
+                    stop:0 %(RELIEF_BOTTOM)s, stop:0.5 palette(button), stop:1 %(RELIEF_TOP)s);
                 border-bottom-width: 1px;
                 padding-top: 1px;
             }
             QToolButton#new_group_button:disabled {
-                background: %(BG3)s;
-                color: %(T3)s;
-                border: 1px solid %(BORD)s;
+                background: palette(button);
+                color: palette(placeholder-text);
+                border: 1px solid palette(mid);
             }
             QLabel#page_tree_empty {
-                color: %(T3)s;
+                color: palette(placeholder-text);
                 font-size: 11px;
                 padding: 8px 0;
             }
             QFrame#source_summary_card {
-                background-color: %(BG1)s;
-                border: 1px solid %(BORD)s;
+                background-color: palette(base);
+                border: 1px solid palette(mid);
                 border-radius: 8px;
             }
             QLabel#source_summary_name {
-                color: %(T1)s;
+                color: palette(window-text);
                 font-size: 11px;
                 font-weight: 600;
             }
@@ -934,23 +934,23 @@ class PageTreePanel(QWidget):
                 font-size: 9px;
             }
             QLabel#source_summary_file {
-                color: %(T2)s;
+                color: palette(link);
                 font-size: 10px;
             }
             QLabel#source_summary_meta {
-                color: %(T3)s;
+                color: palette(placeholder-text);
                 font-family: %(MONO)s;
                 font-size: 9px;
             }
             QLineEdit#page_tree_editor {
-                background-color: %(BG1)s;
-                color: %(T1)s;
-                border: 1px solid %(ACCENT)s;
+                background-color: palette(base);
+                color: palette(window-text);
+                border: 1px solid palette(highlight);
                 border-radius: 4px;
                 padding: 0 4px;
                 font-size: 12px;
-                selection-background-color: %(ACCENT)s;
-                selection-color: %(ACC_ON)s;
+                selection-background-color: palette(highlight);
+                selection-color: palette(highlighted-text);
             }
             """ % theme.QSS_TOKENS
         )

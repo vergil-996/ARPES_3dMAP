@@ -337,15 +337,15 @@ class ShellService:
             pass
 
     def _sync_theme_widgets(self, *, widgets_refreshed: bool = False) -> None:
-        try:
-            from bandscope.builtin.shell.feedback_style import apply_app_feedback_style
-
-            apply_app_feedback_style()
-        except Exception:
-            pass
         if not widgets_refreshed:
-            # theme.set_theme 已调用 apply_siui_palette；仅在补刷路径（模块主题已切换
-            # 但未经 theme.set_theme）才需要重新套用 SiUI 调色板。
+            # 正常路径下 theme.apply_application_style() 已携带静态反馈后缀；
+            # 仅在未经过 theme.set_theme 的补刷路径重新登记并应用样式。
+            try:
+                from bandscope.builtin.shell.feedback_style import apply_app_feedback_style
+
+                apply_app_feedback_style()
+            except Exception:
+                pass
             try:
                 theme.apply_siui_palette()
             except Exception:
@@ -356,8 +356,9 @@ class ShellService:
             tooltip_window = SiGlobal.siui.windows.get("TOOL_TIP")
             if tooltip_window is not None:
                 tooltip_window.bg_label.setColor(theme.BG_2)
-                tooltip_window.text_label.setStyleSheet(
-                    f"color: {theme.TEXT_1}; padding: 8px;"
+                theme.set_stylesheet_if_changed(
+                    tooltip_window.text_label,
+                    f"color: {theme._qss_color('TEXT_1')}; padding: 8px;",
                 )
         except Exception:
             pass
@@ -1436,7 +1437,9 @@ class ShellService:
             ("builtin.shell:step_frame", "逐帧移动", self._command_step_frame, ""),
             ("builtin.shell:open_plugin_panel", "打开插件面板", self._command_open_plugin_panel, ""),
             ("builtin.shell:project_versions", "查询作品安装版本", self._command_project_versions, ""),
+            ("builtin.shell:project_installed_info", "查询作品安装详情", self._command_project_installed_info, ""),
             ("builtin.shell:review_project_install", "确认安装制作工程", self._command_review_project_install, ""),
+            ("builtin.shell:review_project_uninstall", "确认卸载制作工程插件", self._command_review_project_uninstall, ""),
             ("builtin.shell:curve_copy", "复制当前曲线", self._command_curve_copy, ""),
             ("builtin.shell:curve_paste", "粘贴曲线", self._command_curve_paste, ""),
         )
@@ -1583,6 +1586,81 @@ class ShellService:
         with caller_scope("builtin.shell", context=self._ctx):
             return {item.plugin_id: item.version for item in self.plugin_admin().list_installed()
                     if item.plugin_id in wanted}
+
+    def _command_project_installed_info(self, project_id: str) -> dict:
+        """只读查询单个 Agent 制作工程对应的已安装插件详情。"""
+        from bandscope.contracts.plugin import PLUGIN_ID_PATTERN, PluginOrigin
+
+        pid = str(project_id or "").strip()
+        if current_caller_plugin_id() != "builtin.agent":
+            raise NotAuthorizedError("仅供 Agent 查询作品的安装详情。")
+        if not PLUGIN_ID_PATTERN.fullmatch(pid):
+            return {"installed": False, "plugin_id": pid}
+        with caller_scope("builtin.shell", context=self._ctx):
+            item = next((entry for entry in self.plugin_admin().list_installed() if entry.plugin_id == pid), None)
+        if item is None:
+            return {"installed": False, "plugin_id": pid}
+        origin = str(getattr(item, "origin", "") or "").strip()
+        source_label = str(getattr(item, "source_label", "") or "").strip()
+        removable = bool(getattr(item, "removable", True))
+        return {
+            "installed": True,
+            "plugin_id": item.plugin_id,
+            "name": str(getattr(item, "name", "") or item.plugin_id),
+            "version": str(getattr(item, "version", "") or ""),
+            "origin": origin,
+            "source_label": source_label,
+            "removable": removable,
+            "allow_project_uninstall": removable and origin == PluginOrigin.LOCAL_UNSIGNED.value,
+        }
+
+    def _command_review_project_uninstall(self, project_id: str) -> dict:
+        """只接受 Agent 自己的工程 ID，且仅允许卸载本地未验证且可移除的同名插件。"""
+        from pathlib import Path
+
+        from PyQt5.QtWidgets import QMessageBox
+        from bandscope.contracts.plugin import PLUGIN_ID_PATTERN, PluginOrigin
+
+        pid = str(project_id or "").strip()
+        caller = current_caller_context()
+        if (current_caller_plugin_id() != "builtin.agent" or caller is None
+                or not PLUGIN_ID_PATTERN.fullmatch(pid)):
+            raise NotAuthorizedError("只有 Agent 制作工程能请求确认卸载。")
+        root = (Path(caller.data_dir) / "projects").resolve()
+        folder = (root / pid).resolve()
+        if folder.parent != root or folder.name != pid or not folder.is_dir():
+            return {"ok": False, "error_code": "not_found", "message": "找不到指定的制作工程。"}
+        with caller_scope("builtin.shell", context=self._ctx):
+            backend = self.plugin_admin()
+            item = next((entry for entry in backend.list_installed() if entry.plugin_id == pid), None)
+        if item is None:
+            return {"ok": False, "error_code": "not_installed", "message": f"插件「{pid}」当前未安装。"}
+        origin = str(getattr(item, "origin", "") or "").strip()
+        source_label = str(getattr(item, "source_label", "") or "").strip() or origin or "未知来源"
+        removable = bool(getattr(item, "removable", True))
+        if not removable or origin != PluginOrigin.LOCAL_UNSIGNED.value:
+            return {
+                "ok": False,
+                "error_code": "origin_protected",
+                "message": f"已安装的「{pid}」来源为「{source_label}」或受保护，不能随制作工程一并卸载。",
+            }
+        name = str(getattr(item, "name", "") or pid)
+        version = str(getattr(item, "version", "") or "").strip()
+        ver_text = f" v{version}" if version else ""
+        reply = QMessageBox.question(
+            self._window,
+            "卸载已安装插件",
+            f"确定卸载已安装的本地插件「{name}」（{pid}）{ver_text}？\n"
+            "卸载会立即停用该插件，并清理其运行数据与设置，此操作无法撤销。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return {"ok": False, "error_code": "declined", "message": "已取消卸载。"}
+        with caller_scope("builtin.shell", context=self._ctx):
+            receipt = backend.uninstall(pid)
+        return {"ok": bool(receipt.ok), "error_code": "" if receipt.ok else str(receipt.code or "uninstall_failed"),
+                "message": str(receipt.message or "")}
 
     def _command_review_project_install(self, project_id: str) -> dict:
         """只接受 Agent 自己的工程 ID。包和确认文案由外壳生成，模型无法传入确认结果。"""
@@ -1817,6 +1895,8 @@ class ShellService:
         from bandscope.builtin.shell.window import ShellWindow
 
         # 恢复 1.x 启动视觉初始化顺序：主题 → 字体 → SiUI 调色板 → 反馈样式 → ToolTipWindow。
+        # 先登记静态反馈后缀并应用一次完整全局 QSS，避免后续 theme.apply_siui_palette 重复重排。
+        apply_app_feedback_style()
         try:
             stored_theme = None
             try:
@@ -1842,6 +1922,12 @@ class ShellService:
         except Exception:
             pass
         apply_app_feedback_style()
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                theme.install_title_bar_theme_filter(app)
+        except Exception:
+            pass
         window = ShellWindow(self)
         self._window = window
         self._window_facade = None

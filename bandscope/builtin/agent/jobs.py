@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from queue import Empty, Queue
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -112,6 +112,7 @@ class JobHandle:
         session_id: str,
         task_id: str,
         batch_id: str,
+        caller_id: str = "",
         created_at: float,
     ):
         self._owner = owner
@@ -125,6 +126,7 @@ class JobHandle:
         self.session_id = str(session_id or "")
         self.task_id = str(task_id or "")
         self.batch_id = str(batch_id or "")
+        self.caller_id = str(caller_id or "")
         self.created_at = float(created_at)
         self.started_at: Optional[float] = None
         self.ended_at: Optional[float] = None
@@ -157,6 +159,11 @@ class JobHandle:
     def take_result(self) -> Any:
         """UI-thread helper returning the delivered result (None before drain)."""
         return self.result
+
+    def clear_payload(self) -> None:
+        """Drop worker closure and large result reference after delivery or discard."""
+        self._result = None
+        self._fn = None
 
     def cancel(self) -> bool:
         owner = self._owner
@@ -213,6 +220,7 @@ class JobRunner:
         self._completed: "Queue[str]" = Queue()
         self._running_heavy = 0
         self._running_bytes = 0
+        self._last_scheduled_session: Optional[str] = None
         self._closed = False
 
     # -- submit ----------------------------------------------------------
@@ -227,6 +235,7 @@ class JobRunner:
         session_id: str = "",
         task_id: str = "",
         batch_id: str = "",
+        caller_id: str = "",
     ) -> JobHandle:
         if not callable(fn):
             raise TypeError("job function must be callable")
@@ -246,6 +255,7 @@ class JobRunner:
                 session_id=session_id,
                 task_id=task_id,
                 batch_id=batch_id,
+                caller_id=caller_id,
                 created_at=self._clock(),
             )
             self._jobs[job_id] = handle
@@ -256,7 +266,7 @@ class JobRunner:
     # -- scheduling ------------------------------------------------------
     def _schedule_locked(self) -> None:
         while True:
-            chosen = None
+            eligible: List[Tuple[int, JobHandle]] = []
             cleanup = False
             for index, job_id in enumerate(self._pending):
                 job = self._jobs.get(job_id)
@@ -269,17 +279,26 @@ class JobRunner:
                 if (job.estimate_bytes > 0 and self._running_bytes > 0
                         and self._running_bytes + job.estimate_bytes > self.max_memory_bytes):
                     continue
-                chosen = index
-                break
+                eligible.append((index, job))
             if cleanup:
                 continue
-            if chosen is None:
+            if not eligible:
                 return
+            # Fair round-robin across sessions so one large batch cannot starve others.
+            chosen = eligible[0][0]
+            if self._last_scheduled_session is not None and len(eligible) > 1:
+                distinct_sessions = {j.session_id for _i, j in eligible}
+                if len(distinct_sessions) > 1:
+                    for index, job in eligible:
+                        if job.session_id != self._last_scheduled_session:
+                            chosen = index
+                            break
             job_id = self._pending.pop(chosen)
             job = self._jobs[job_id]
             job.state = RUNNING
             job.started_at = self._clock()
             job._charged = True
+            self._last_scheduled_session = job.session_id
             if job.heavy:
                 self._running_heavy += 1
             self._running_bytes += job.estimate_bytes
@@ -388,11 +407,20 @@ class JobRunner:
 
     def stats(self) -> dict:
         with self._lock:
+            pending_bytes = sum(
+                self._jobs[jid].estimate_bytes for jid in self._pending if jid in self._jobs
+            )
+            undelivered_bytes = sum(
+                job.estimate_bytes for job in self._jobs.values()
+                if job.state in (SUCCEEDED, FAILED) and not job._delivered
+            )
             return {
                 "pending": len(self._pending),
                 "running": sum(1 for job in self._jobs.values() if job.state == RUNNING),
                 "running_heavy": self._running_heavy,
                 "running_bytes": self._running_bytes,
+                "pending_bytes": pending_bytes,
+                "undelivered_bytes": undelivered_bytes,
                 "max_heavy": self.max_heavy,
                 "max_memory_bytes": self.max_memory_bytes,
             }

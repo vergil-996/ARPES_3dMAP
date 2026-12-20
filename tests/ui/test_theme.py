@@ -217,6 +217,105 @@ class ThemeTests(unittest.TestCase):
         self.assertNotEqual(theme.CANVAS_BG, theme.BG_1)
         self.assertEqual(theme.CANVAS_BG, "#FAFBFB")
 
+    def test_retranslate_resolves_accent_and_accent_on_without_collision(self):
+        theme.set_theme("light")
+        light_accent = theme.ACCENT
+        light_accent_on = theme.ACCENT_ON
+        theme.set_theme("dark")
+        self.assertEqual(
+            theme._retranslate_style(f"border: 1px solid {light_accent};", from_theme="light"),
+            "border: 1px solid palette(highlight);",
+        )
+        self.assertEqual(
+            theme._retranslate_style(f"color: {light_accent_on};", from_theme="light"),
+            "color: palette(highlighted-text);",
+        )
+        dark_accent = theme.ACCENT
+        theme.set_theme("light")
+        self.assertEqual(
+            theme._retranslate_style(f"border: 1px solid {dark_accent};", from_theme="dark"),
+            "border: 1px solid palette(highlight);",
+        )
+
+    def test_feedback_style_preserves_application_qss_and_uses_theme_check_icon(self):
+        from bandscope.builtin.shell.feedback_style import app_feedback_style
+
+        theme.set_theme("dark")
+        dark_qss = app_feedback_style()
+        for selector in ("QDialog", "QTreeWidget", "QTabBar", "QToolButton", "QInputDialog", "QColorDialog"):
+            self.assertIn(selector, dark_qss)
+        self.assertIn("check-dark.svg", dark_qss)
+
+        theme.set_theme("light")
+        light_qss = app_feedback_style()
+        self.assertIn("QDialog", light_qss)
+        self.assertIn("check-light.svg", light_qss)
+
+    def test_set_theme_updates_native_title_bar_for_nested_secondary_dialogs(self):
+        root = QWidget()
+        self.addCleanup(root.deleteLater)
+        dialog = QDialog(root)
+        self.addCleanup(dialog.deleteLater)
+        with patch.object(theme, "apply_native_title_bar_theme") as spy:
+            theme.set_theme("light")
+        called = [call.args[0] for call in spy.call_args_list]
+        self.assertIn(root, called)
+        self.assertIn(dialog, called)
+
+    def test_feedback_style_switch_does_not_reload_app_stylesheet_and_syncs_checkbox(self):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QCheckBox
+
+        from bandscope.builtin.shell.feedback_style import apply_app_feedback_style
+
+        apply_app_feedback_style()
+        root = QWidget()
+        self.addCleanup(root.deleteLater)
+        checkbox = QCheckBox("选项", root)
+        plain = QLabel("普通文本", root)
+
+        theme.set_theme("dark")
+        app_style = self.app.styleSheet()
+        with patch.object(self.app, "setStyleSheet", wraps=self.app.setStyleSheet) as app_ss:
+            theme.set_theme("light")
+            theme.set_theme("dark")
+
+        app_ss.assert_not_called()
+        self.assertEqual(self.app.styleSheet(), app_style)
+        self.assertEqual(checkbox.property("bsTheme"), "dark")
+        self.assertFalse(plain.testAttribute(Qt.WA_SetPalette))
+        theme.set_theme("light")
+        self.assertEqual(checkbox.property("bsTheme"), "light")
+
+    def test_child_inheriting_parent_and_app_qss_repaints_on_theme_switch(self):
+        from PyQt5.QtWidgets import QToolButton
+
+        theme.set_theme("light")
+        root = QWidget()
+        root.setObjectName("ThemeRoot")
+        root.setStyleSheet(
+            "QWidget#ThemeRoot, QWidget#ThemeCentral { background-color: palette(window); }"
+        )
+        root.resize(80, 60)
+        central = QWidget(root)
+        central.setObjectName("ThemeCentral")
+        central.setGeometry(0, 0, 80, 60)
+        button = QToolButton(central)
+        button.setGeometry(10, 10, 60, 40)
+        self.addCleanup(root.deleteLater)
+        root.show()
+        self.app.processEvents()
+
+        theme.set_theme("dark")
+        self.app.processEvents()
+        self.assertEqual(central.grab().toImage().pixelColor(2, 2).name().upper(), theme.BG_0)
+        self.assertEqual(button.grab().toImage().pixelColor(30, 20).name().upper(), theme.BG_3)
+
+        theme.set_theme("light")
+        self.app.processEvents()
+        self.assertEqual(central.grab().toImage().pixelColor(2, 2).name().upper(), theme.BG_0)
+        self.assertEqual(button.grab().toImage().pixelColor(30, 20).name().upper(), theme.BG_3)
+
 
 if __name__ == "__main__":
     unittest.main()

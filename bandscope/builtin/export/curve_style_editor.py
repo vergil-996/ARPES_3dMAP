@@ -43,22 +43,6 @@ class CurveStyleEditor(QWidget):
         self._last = self.presentation.to_dict()
         self._undo, self._redo = [], []
         self._errors = {}
-        self.setStyleSheet(
-            f"QWidget#curve-style-page {{ background: {theme.BG_2}; }}"
-            f"QTabWidget::pane {{ border: 1px solid {theme.BORDER_HEX}; background: {theme.BG_2}; }}"
-            f"QTabBar::tab {{ background: {theme.BG_2}; color: {theme.TEXT_2}; padding: 5px 8px; }}"
-            f"QTabBar::tab:selected {{ background: {theme.BG_3}; color: {theme.ACCENT}; }}"
-            f"QScrollArea {{ border: none; background: {theme.BG_2}; }}"
-            f"QTableWidget, QListWidget {{ background: {theme.BG_1}; color: {theme.TEXT_1};"
-            f" border: 1px solid {theme.BORDER_HEX}; selection-background-color: {theme.ACCENT_SOFT};"
-            f" selection-color: {theme.TEXT_1}; }}"
-            f"QHeaderView::section {{ background: {theme.BG_3}; color: {theme.TEXT_1}; padding: 4px;"
-            f" border: 1px solid {theme.BORDER_HEX}; }}"
-            f"QPushButton {{ background: {theme.BG_3}; color: {theme.TEXT_1}; padding: 4px;"
-            f" border: 1px solid {theme.BORDER_HEX}; border-radius: 4px; }}"
-            f"QPushButton:hover {{ border-color: {theme.ACCENT}; }}"
-            f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}"
-        )
         self.fields = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
@@ -92,6 +76,25 @@ class CurveStyleEditor(QWidget):
         common.addLayout(self.common_form)
         self._common_controls = []
         self._common_visible = False
+        self.apply_theme()
+
+    def apply_theme(self):
+        self.setStyleSheet(
+            f"QWidget#curve-style-page {{ background: {theme.BG_2}; }}"
+            f"QTabWidget::pane {{ border: 1px solid {theme.BORDER_HEX}; background: {theme.BG_2}; }}"
+            f"QTabBar::tab {{ background: {theme.BG_2}; color: {theme.TEXT_2}; padding: 5px 8px; }}"
+            f"QTabBar::tab:selected {{ background: {theme.BG_3}; color: {theme.ACCENT}; }}"
+            f"QScrollArea {{ border: none; background: {theme.BG_2}; }}"
+            f"QTableWidget, QListWidget {{ background: {theme.BG_1}; color: {theme.TEXT_1};"
+            f" border: 1px solid {theme.BORDER_HEX}; selection-background-color: {theme.ACCENT_SOFT};"
+            f" selection-color: {theme.TEXT_1}; }}"
+            f"QHeaderView::section {{ background: {theme.BG_3}; color: {theme.TEXT_1}; padding: 4px;"
+            f" border: 1px solid {theme.BORDER_HEX}; }}"
+            f"QPushButton {{ background: {theme.BG_3}; color: {theme.TEXT_1}; padding: 4px;"
+            f" border: 1px solid {theme.BORDER_HEX}; border-radius: 4px; }}"
+            f"QPushButton:hover {{ border-color: {theme.ACCENT}; }}"
+            f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}"
+        )
 
     def _tab(self, title):
         scroll = QScrollArea()
@@ -446,7 +449,7 @@ class CurveStyleEditor(QWidget):
                 value = []
         if key not in _patch({key: value}, CURVE_SCHEMA if target == "curve" else FIGURE_SCHEMA):
             self._errors[target, key] = "颜色需为 #RRGGBB；范围需为有限的 下限,上限 且下限小于上限。"
-            widget.setStyleSheet("border: 1px solid #D0552B;")
+            widget.setStyleSheet(f"border: 1px solid {theme.DANGER};")
             self._validate()
             return
         self._errors.pop((target, key), None)

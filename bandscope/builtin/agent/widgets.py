@@ -283,6 +283,15 @@ class MarkdownView(QtWidgets.QTextBrowser):
 
         self.viewport().setCursor(QtCore.Qt.IBeamCursor)
         self.highlighted[QtCore.QUrl].connect(self._sync_cursor)
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        self.document().setDefaultStyleSheet(
+            f"a {{ color: {theme.TEXT_1}; }}"
+            f"code, pre {{ background-color: {theme.BG_2}; color: {theme.TEXT_1}; }}"
+        )
+        if self._source_text:
+            self.render()
 
     def _sync_cursor(self, link):
         self.viewport().setCursor(QtCore.Qt.PointingHandCursor if not link.isEmpty() else QtCore.Qt.IBeamCursor)
@@ -339,7 +348,7 @@ class MarkdownView(QtWidgets.QTextBrowser):
 class FoldWidget(QtWidgets.QWidget):
     """单行标题展开/收起的折叠块（推理过程、记录详情）。"""
 
-    def __init__(self, title: str, body: QtWidgets.QWidget,
+    def __init__(self, title: str, body: QtWidgets.QWidget | Callable[[], QtWidgets.QWidget],
                  parent: Optional[QtWidgets.QWidget] = None, *, opened: bool = False) -> None:
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
@@ -356,16 +365,28 @@ class FoldWidget(QtWidgets.QWidget):
             f"QToolButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
             " font-size: 12px; padding: 2px 4px; text-align: left; }"
             f"QToolButton:hover {{ color: {theme.TEXT_1}; }}")
-        self.body = body
-        body.setParent(self)
-        body.setVisible(bool(opened))
-        self.toggle.toggled.connect(self._fold)
         layout.addWidget(self.toggle)
-        layout.addWidget(body)
+        self._factory = body if callable(body) else None
+        self.body = None if self._factory else body
+        if self.body is not None:
+            layout.addWidget(self.body)
+        self.toggle.toggled.connect(self._fold)
+        self._fold(opened)
+
+    def apply_theme(self) -> None:
+        self.toggle.setStyleSheet(
+            f"QToolButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+            " font-size: 12px; padding: 2px 4px; text-align: left; }"
+            f"QToolButton:hover {{ color: {theme.TEXT_1}; }}")
 
     def _fold(self, open_: bool) -> None:
         self.toggle.setArrowType(QtCore.Qt.DownArrow if open_ else QtCore.Qt.RightArrow)
-        self.body.setVisible(bool(open_))
+        if open_ and self._factory is not None:
+            self.body = self._factory()
+            self._factory = None
+            self.layout().addWidget(self.body)
+        if self.body is not None:
+            self.body.setVisible(bool(open_))
 
     def set_open(self, open_: bool) -> None:
         if self.toggle.isChecked() != bool(open_):
@@ -375,6 +396,49 @@ class FoldWidget(QtWidgets.QWidget):
 
     def is_open(self) -> bool:
         return bool(self.toggle.isChecked())
+
+
+class ReasoningView(QtWidgets.QWidget):
+    """Keep only the growing tail in the Markdown document that is laid out per delta."""
+
+    _CHUNK = 8192
+
+    def __init__(self, parent, name):
+        super().__init__(parent)
+        self._source = ""
+        self._offset = 0
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.tail = MarkdownView(self)
+        self.tail.setObjectName(name)
+        layout.addWidget(self.tail)
+
+    def source_text(self):
+        return self._source
+
+    @staticmethod
+    def _section(text):
+        view = MarkdownView()
+        view.set_text(text)
+        return view
+
+    def set_text(self, text):
+        layout = self.layout()
+        if not text.startswith(self._source):
+            while layout.count() > 1:
+                layout.takeAt(0).widget().deleteLater()
+            self._offset = 0
+        self._source = text
+        while len(text) - self._offset > self._CHUNK:
+            limit = self._offset + self._CHUNK
+            start = self._offset + self._CHUNK // 2
+            end = text.rfind("\n\n", start, limit) + 1 or text.rfind("\n", start, limit) + 1 or limit
+            part = text[self._offset:end]
+            self._offset = end
+            fold = FoldWidget(f"较早的思考 · 第 {layout.count()} 段",
+                              lambda chunk=part: self._section(chunk), self)
+            layout.insertWidget(layout.count() - 1, fold)
+        self.tail.set_text(text[self._offset:])
 
 
 class PromptEdit(QtWidgets.QPlainTextEdit):
@@ -533,6 +597,17 @@ class ChipWidget(QtWidgets.QFrame):
             f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}")
         self.close_button.clicked.connect(self._clicked)
         layout.addWidget(self.close_button)
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(
+            f"QFrame#agentChip {{ background: {theme.BG_3}; border: 1px solid {theme.BORDER_HEX};"
+            f" border-radius: {theme.R_L}px; }}")
+        self.label_widget.setStyleSheet(f"color: {theme.TEXT_1}; font-size: 12px;")
+        self.close_button.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {theme.TEXT_2};"
+            " font-size: 13px; padding: 0; min-width: 18px; }"
+            f"QPushButton:hover {{ color: {theme.TEXT_1}; }}"
+            f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}")
 
     def _clicked(self, _checked: bool = False) -> None:
         if self.close_button.isEnabled() and callable(self._on_close):

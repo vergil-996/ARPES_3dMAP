@@ -45,7 +45,7 @@ class CardGroup(QFrame):
         self.toggle_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.toggle_button.setFixedHeight(39)
         self.toggle_button.setStyleSheet(
-            f"QToolButton {{ background: transparent; color: {theme.TEXT_1};"
+            f"QToolButton {{ background: transparent; color: {theme._qss_color('TEXT_1')};"
             "border: none; padding: 0; font-size: 11px; font-weight: 600; text-align: left; }"
         )
         self.toggle_button.toggled.connect(self._set_expanded)

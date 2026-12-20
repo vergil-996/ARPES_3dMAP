@@ -476,7 +476,13 @@ class ChatOrchestrationTests(AgentParityCase):
         self.ar.set_authorization_level("ask")
         self.ar.confirm_callback = None
         perm_ctrl, _ = self.controller([
-            {"calls": [("m1", "manage_view", {"action": "new_blank", "request_id": "mv-ask"})]},
+            {"calls": [
+                ("chk-mv1", "check_requirements", {
+                    "scope_version": 1, "goal": "新建空白视图",
+                    "completion_basis": "视图数增加且回执成功", "key_choices": [], "ready": True,
+                }),
+                ("m1", "manage_view", {"action": "new_blank", "request_id": "mv-ask"}),
+            ]},
             {"content": "已新建空白视图。"},
         ])
         views_before = len(self.ar.workspace.list_views())
@@ -494,7 +500,13 @@ class ChatOrchestrationTests(AgentParityCase):
         self.assertTrue(approval_entries and approval_entries[-1]["approved"] is False)
 
         perm_ctrl.transport, _ = self.scripted([
-            {"calls": [("m2", "manage_view", {"action": "new_blank", "request_id": "mv-ask-2"})]},
+            {"calls": [
+                ("chk-mv2", "check_requirements", {
+                    "scope_version": 1, "goal": "再次新建空白视图",
+                    "completion_basis": "视图数增加且回执成功", "key_choices": [], "ready": True,
+                }),
+                ("m2", "manage_view", {"action": "new_blank", "request_id": "mv-ask-2"}),
+            ]},
             {"content": "已新建空白视图。"},
         ])
         perm_ctrl.send("再新建空白视图")
@@ -749,18 +761,20 @@ class SpecializedAnalysisToolsTests(AgentParityCase):
 class RichInterfaceTests(AgentParityCase):
     def test_dialog_mode_switch_sessions_feed_tool_history_cards_and_pet(self):
         self.load_home_data()
-        pet_factory = self.slot_factory("anchor:status.agent_pet")
-        pet = pet_factory(None, self.ctx)
-        self.assertEqual(pet.objectName(), "bandscope_agent_pet")
-        self.assertIn("Agent", pet.text())
-        self.assertEqual(pet.state(), "idle")
+        slots = {item.item_id: item for item in self.runtime.extensions.contributions("ui.slot")}
+        self.assertNotIn("anchor:status.agent_pet", slots)
+        buoy = self.ar.ensure_buoy()
+        self.assertIsNotNone(buoy)
+        self.assertEqual(buoy.objectName(), "bandscope_agent_buoy")
+        self.assertIn("Agent", buoy.text())
+        self.assertEqual(buoy.state(), "idle")
         colors = set()
         for state in ("idle", "working", "waiting", "unread", "error"):
             self.ar.set_pet_state(state)
-            self.assertEqual(pet.state(), state)
-            self.assertEqual(pet.property("bandscopeAgentPetState"), state)
-            colors.add(pet.lamp_color())
-            self.assertIn("Agent", pet.text())
+            self.assertEqual(buoy.state(), state)
+            self.assertEqual(buoy.property("bandscopeAgentPetState"), state)
+            colors.add(buoy.lamp_color())
+            self.assertIn("Agent", buoy.text())
         self.assertEqual(len(colors), 5)
 
         button_factory = self.slot_factory("anchor:tb.agent")
@@ -821,6 +835,7 @@ class RichInterfaceTests(AgentParityCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(dialog.controller.wait_idle(5), "idle")
         dialog.refresh_all()
+        dialog._set_tools_visible(True)
         self.assertEqual(len(dialog._tool_items), 1)
         tool = next(iter(dialog._tool_items.values()))
         self.assertIn("get_workspace", tool.toggle.text())
@@ -845,8 +860,10 @@ class RichInterfaceTests(AgentParityCase):
         dialog.send_message("问我一个问题")
         self.assertEqual(dialog.controller.wait_idle(5), "waiting_question")
         dialog.refresh_all()
-        card_widgets = dialog.feed.findChildren(QtWidgets.QFrame, "agent_card_question")
+        self.assertEqual(dialog.feed.findChildren(QtWidgets.QFrame, "agent_card_question"), [])
+        card_widgets = dialog.card_dock.findChildren(QtWidgets.QFrame, "agent_card_question")
         self.assertEqual(len(card_widgets), 1)
+        self.assertFalse(dialog.card_dock.isHidden())
         radio = card_widgets[0].findChild(QtWidgets.QRadioButton, "agent_option_q1_a")
         self.assertIsNotNone(radio)
         radio.setChecked(True)
@@ -854,6 +871,8 @@ class RichInterfaceTests(AgentParityCase):
         submit.click()
         self.assertEqual(dialog.controller.wait_idle(5), "idle")
         dialog.refresh_all()
+        self.assertTrue(dialog.card_dock.isHidden())
+        self.assertEqual(len(dialog.feed.findChildren(QtWidgets.QFrame, "agent_card_question")), 1)
         answered = [c for c in dialog.controller.cards.values() if c["kind"] == "question"]
         self.assertEqual(answered[-1]["status"], "answered")
 
@@ -861,7 +880,13 @@ class RichInterfaceTests(AgentParityCase):
         self.ar.set_authorization_level("ask")
         self.ar.confirm_callback = None
         transport, _ = self.scripted([
-            {"calls": [("mv-ui", "manage_view", {"action": "new_blank", "request_id": "ui-blank-1"})]},
+            {"calls": [
+                ("chk-ui-mv", "check_requirements", {
+                    "scope_version": 1, "goal": "界面新建空白视图",
+                    "completion_basis": "视图数增加", "key_choices": [], "ready": True,
+                }),
+                ("mv-ui", "manage_view", {"action": "new_blank", "request_id": "ui-blank-1"}),
+            ]},
             {"content": "界面已批准执行。"},
         ])
         dialog.controller.transport = transport
@@ -869,10 +894,15 @@ class RichInterfaceTests(AgentParityCase):
         dialog.send_message("新建空白视图")
         self.assertEqual(dialog.controller.wait_idle(5), "waiting_permission")
         dialog.refresh_all()
-        perm_widgets = dialog.feed.findChildren(QtWidgets.QFrame, "agent_card_permission")
+        self.assertEqual(dialog.feed.findChildren(QtWidgets.QFrame, "agent_card_permission"), [])
+        perm_widgets = dialog.card_dock.findChildren(QtWidgets.QFrame, "agent_card_permission")
         self.assertEqual(len(perm_widgets), 1)
+        self.assertFalse(dialog.card_dock.isHidden())
         perm_widgets[0].findChild(QtWidgets.QPushButton, "agent_permission_approve").click()
         self.assertEqual(dialog.controller.wait_idle(5), "idle")
+        dialog.refresh_all()
+        self.assertTrue(dialog.card_dock.isHidden())
+        self.assertEqual(len(dialog.feed.findChildren(QtWidgets.QFrame, "agent_card_permission")), 1)
         self.assertEqual(len(self.ar.workspace.list_views()), views_before + 1)
         dialog.close()
 

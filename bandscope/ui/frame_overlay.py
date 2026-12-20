@@ -16,7 +16,13 @@ from PyQt5.QtGui import QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QApplication, QWidget
 
 import bandscope.ui.theme as theme
-from bandscope.ui.floating_layer import defer, is_layer_event, is_layer_window, layer_blocked
+from bandscope.ui.floating_layer import (
+    defer,
+    is_layer_event,
+    is_layer_window,
+    layer_blocked,
+    stack_overlay_below_companions,
+)
 
 __all__ = ["ViewFrameOverlay"]
 
@@ -98,6 +104,9 @@ class ViewFrameOverlay(QWidget):
             self.setGeometry(rect)
         if not self.isVisible():
             self.show()
+        parent = self.parentWidget()
+        if parent is not None:
+            stack_overlay_below_companions(self, parent.window())
 
     # ------------------------------------------------------------------ 跟随
     def _install_filters(self):

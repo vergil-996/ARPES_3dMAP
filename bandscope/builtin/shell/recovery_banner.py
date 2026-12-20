@@ -117,14 +117,15 @@ class RecoveryBanner(QFrame):
         self._action_buttons.clear()
 
     def apply_theme(self) -> None:
-        self.setStyleSheet(
+        theme.set_stylesheet_if_changed(
+            self,
             "QFrame#RecoveryBanner {"
-            f" background-color: {theme.BG_2}; border: 1px solid {theme.WARNING};"
+            f" background-color: {theme._qss_color('BG_2')}; border: 1px solid {theme.WARNING};"
             f" border-left: 4px solid {theme.WARNING}; border-radius: {theme.R_S}px; }}"
-            f" QLabel#RecoveryBannerTitle {{ color: {theme.TEXT_1}; font-size: 13px;"
+            f" QLabel#RecoveryBannerTitle {{ color: {theme._qss_color('TEXT_1')}; font-size: 13px;"
             " font-weight: 600; background: transparent; border: none; }"
-            f" QLabel#RecoveryBannerMessage {{ color: {theme.TEXT_2}; font-size: 12px;"
-            " background: transparent; border: none; }"
+            f" QLabel#RecoveryBannerMessage {{ color: {theme._qss_color('TEXT_2')}; font-size: 12px;"
+            " background: transparent; border: none; }",
         )
         theme.style_push_button(self.dismiss_button, "secondary")
         self.dismiss_button.setMinimumHeight(28)

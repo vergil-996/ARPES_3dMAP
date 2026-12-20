@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from bandscope.builtin.agent import grants, jobs, runs, skills, task_state
@@ -35,6 +36,53 @@ from bandscope.builtin.agent.sessions import (
 
 
 class SessionStoreTests(unittest.TestCase):
+    def test_disk_list_reuses_only_unchanged_unloaded_session_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, writer = SessionStore(tmp), SessionStore(tmp)
+            live, old = Session(), Session(title="旧记录")
+            writer.save(live)
+            writer.save(old)
+            with mock.patch.object(store, "load", wraps=store.load) as load:
+                for _ in range(3):
+                    rows = store.disk_summaries({live.id})
+                    self.assertEqual([row["title"] for row in rows], ["旧记录"])
+                    self.assertNotIn("entries", rows[0])
+                load.assert_called_once_with(old.id)
+                old.title = "外部更新后的记录"
+                writer.save(old)
+                self.assertEqual(store.disk_summaries({live.id})[0]["title"], old.title)
+                self.assertEqual(load.call_count, 2)
+                writer.delete(old.id)
+                self.assertEqual(store.disk_summaries({live.id}), [])
+
+    def test_only_unanswered_tail_question_after_legacy_goal_completion_is_live(self):
+        session = Session()
+        session.task = {"session_id": session.id, "id": "task1", "state": "done",
+                        "created": 10, "updated": 20}
+        card = {"kind": "question", "card_id": "q", "time": 21, "status": "open",
+                "call_id": "call-q", "questions": [{
+                    "id": "scale", "selection": "single", "prompt": "选择标度", "context": "绘图",
+                    "options": [{"id": "a", "label": "线性", "reason": "直观"},
+                                {"id": "b", "label": "对数", "reason": "动态范围大"}],
+                }]}
+        session.entries = [card, {"kind": "notice", "code": "waiting_question", "text": "请回答"}]
+        restored = Session.from_dict(session.to_dict(), session.id)
+        self.assertEqual(restored.task["state"], "waiting_answer")
+        self.assertFalse(restored.pending_question()["questions"][0]["allow_text"])
+        for overrides in ({"time": 19}, {"status": "answered"}, {"kind": "permission"},
+                          {"task_id": "other"}, {"questions": []}):
+            with self.subTest(overrides=overrides):
+                session.entries = [dict(card, **overrides)]
+                self.assertIsNone(Session.from_dict(session.to_dict(), session.id).pending_question())
+        session.entries = [card, {"kind": "assistant", "text": "结束"}]
+        self.assertIsNone(session.pending_question())
+        session.entries = [card]
+        session.task["state"] = "stopped"
+        self.assertIsNone(session.pending_question())
+        session.task["state"] = "waiting_answer"
+        card.update(task_id="task1", recipient_key="a" * 32)
+        self.assertIsNone(session.pending_question())
+
     def test_session_roundtrip_target_work_mode_project_and_search(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = SessionStore(Path(tmp) / "sessions")

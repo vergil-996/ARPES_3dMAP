@@ -372,6 +372,10 @@ class Flow6AgentTests(unittest.TestCase):
         ctrl_a = self.ar.controller(session_a.id)
         ctrl_a.transport, _req_a = self.scripted([
             {"calls": [
+                ("chk-a", "check_requirements", {
+                    "scope_version": 1, "goal": "操作会话 A 的绑定页面",
+                    "completion_basis": "页面甲 frame_index 更新为 2", "key_choices": [], "ready": True,
+                }),
                 ("a-desc", "describe_page", {}),
                 ("a-op", "operate_control", {
                     "control_id": "param:frame_index", "value": "2", "request_id": "a-op-1",
@@ -390,6 +394,10 @@ class Flow6AgentTests(unittest.TestCase):
         ctrl_b = self.ar.controller(session_b.id)
         ctrl_b.transport, _req_b = self.scripted([
             {"calls": [
+                ("chk-b", "check_requirements", {
+                    "scope_version": 1, "goal": "操作会话 B 的绑定页面",
+                    "completion_basis": "页面乙 frame_index 更新为 3", "key_choices": [], "ready": True,
+                }),
                 ("b-desc", "describe_page", {}),
                 ("b-op", "operate_control", {
                     "control_id": "param:frame_index", "value": "3", "request_id": "b-op-1",
@@ -436,10 +444,16 @@ class Flow6AgentTests(unittest.TestCase):
         )
         self.assertTrue(first.get("ok"), first)
         ctrl_b.transport, _ = self.scripted([
-            {"calls": [("op-skip", "operate_control", {
-                "page_id": page_a.page_id, "control_id": "param:denoise_method",
-                "value": "boxcar", "request_id": "conflict-b-1",
-            })]},
+            {"calls": [
+                ("chk-b-skip", "check_requirements", {
+                    "scope_version": 1, "goal": "修改同一设置并处理冲突",
+                    "completion_basis": "冲突卡确认跳过", "key_choices": [], "ready": True,
+                }),
+                ("op-skip", "operate_control", {
+                    "page_id": page_a.page_id, "control_id": "param:denoise_method",
+                    "value": "boxcar", "request_id": "conflict-b-1",
+                }),
+            ]},
             {"content": "已跳过冲突操作。"},
         ])
         self.assertTrue(ctrl_b.send("修改同一设置").get("ok"))
@@ -469,10 +483,16 @@ class Flow6AgentTests(unittest.TestCase):
         self.ar.set_authorization_level("ask")
         self.ar.confirm_callback = None
         ctrl_b.transport, _ = self.scripted([
-            {"calls": [("perm-1", "operate_control", {
-                "page_id": page_b.page_id, "control_id": "param:frame_index",
-                "value": "0", "request_id": "perm-ask-1",
-            })]},
+            {"calls": [
+                ("chk-perm-1", "check_requirements", {
+                    "scope_version": 1, "goal": "请求修改页面乙",
+                    "completion_basis": "等待用户权限确认", "key_choices": [], "ready": True,
+                }),
+                ("perm-1", "operate_control", {
+                    "page_id": page_b.page_id, "control_id": "param:frame_index",
+                    "value": "0", "request_id": "perm-ask-1",
+                }),
+            ]},
             {"content": "已拒绝。"},
         ])
         self.assertTrue(ctrl_b.send("尝试修改页面乙").get("ok"))
@@ -490,10 +510,16 @@ class Flow6AgentTests(unittest.TestCase):
             int(self.ar.workspace.get_page(page_b.page_id).provenance["params"]["frame_index"]), 3
         )
         ctrl_b.transport, _ = self.scripted([
-            {"calls": [("perm-2", "operate_control", {
-                "page_id": page_b.page_id, "control_id": "param:frame_index",
-                "value": "1", "request_id": "perm-ask-2",
-            })]},
+            {"calls": [
+                ("chk-perm-2", "check_requirements", {
+                    "scope_version": 1, "goal": "再次请求修改页面乙",
+                    "completion_basis": "用户批准后执行", "key_choices": [], "ready": True,
+                }),
+                ("perm-2", "operate_control", {
+                    "page_id": page_b.page_id, "control_id": "param:frame_index",
+                    "value": "1", "request_id": "perm-ask-2",
+                }),
+            ]},
             {"content": "已批准。"},
         ])
         self.assertTrue(ctrl_b.send("再次修改页面乙").get("ok"))

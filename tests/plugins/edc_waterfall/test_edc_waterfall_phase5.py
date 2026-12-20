@@ -206,7 +206,7 @@ class MenuAndInputValidationTests(unittest.TestCase):
     def test_slot_visibility_uses_page_kind_and_axis_rules(self):
         kernel = HarnessKernel()
         plugin = EdcWaterfallPlugin()
-        instance = kernel.activate(plugin, plugin_id="edc_waterfall", version="2.0.0")
+        instance = kernel.activate(plugin, plugin_id="edc_waterfall", version="2.0.1")
         try:
             slot = next(
                 item

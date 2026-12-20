@@ -11,9 +11,9 @@ import uuid
 from PyQt5.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QDesktopServices, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
+    QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import bandscope.ui.theme as theme
@@ -23,6 +23,8 @@ from bandscope.builtin.export.blender_export import (
     BLENDER_PATH_SETTING, BlenderExportCancelled, assets_path_for, blender_version,
     detect_blender, remember_blender_path,
 )
+from bandscope.builtin.export.blender_index import BlenderProjectIndexStore
+from bandscope.builtin.export.blender_index_dialog import FloatingBubbleHost
 from bandscope.builtin.export.blender_jobs import BlenderProjectExportJob
 from bandscope.exporting.blender_project import (
     PRESET_KEYS, PRESET_LABELS, BlenderProjectRequest,
@@ -152,10 +154,11 @@ class BlenderExportPanel(QWidget):
     availabilityChanged = pyqtSignal()
     exportSucceeded = pyqtSignal(str)
 
-    def __init__(self, ctx=None, parent=None):
+    def __init__(self, ctx=None, parent=None, *, index_store=None):
         super().__init__(parent)
         self._ctx = ctx
         self.settings = context_settings(ctx)
+        self.index_store = index_store if index_store is not None else BlenderProjectIndexStore(ctx=ctx)
         self.snapshot = None
         self._legacy_snapshots = []
         self.output_path = None
@@ -164,9 +167,12 @@ class BlenderExportPanel(QWidget):
         self._cancel_event = None
         self._detection_valid = False
         self._tree_updating = False
+        self._bubbles = FloatingBubbleHost(self)
         self._build_ui()
+        self.apply_theme()
         self.refresh_detection(check_version=False)
         self.refresh_pages()
+        self.refresh_index_groups(preserve_selection=False)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -214,6 +220,7 @@ class BlenderExportPanel(QWidget):
             "自发光保持原有外观；柔和受光以散射为主并保留少量自发光，自动创建三盏灯。"
             "材质参数和灯光请在 Blender 内调整；缩略图不模拟 Blender 灯光。"
         )
+        self.appearance_note = appearance_note
         appearance_note.setWordWrap(True)
         appearance_note.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
         appearance_layout.addWidget(appearance_note)
@@ -227,6 +234,37 @@ class BlenderExportPanel(QWidget):
             self.preset_checks[key] = check
             preset_grid.addWidget(check, index // 2, index % 2)
         right.addWidget(presets)
+
+        index_box = QGroupBox("索引分组（导出时登记，可多选；不选则置于根目录）")
+        index_layout = QVBoxLayout(index_box)
+        index_layout.setContentsMargins(8, 6, 8, 6)
+        index_layout.setSpacing(6)
+        self.index_group_tree = QTreeWidget()
+        self.index_group_tree.setObjectName("blender_export_index_groups")
+        self.index_group_tree.setHeaderHidden(True)
+        self.index_group_tree.setMinimumHeight(88)
+        self.index_group_tree.setMaximumHeight(130)
+        self.index_group_tree.setIndentation(16)
+        self.index_group_tree.itemSelectionChanged.connect(self._sync_index_group_buttons)
+        index_layout.addWidget(self.index_group_tree)
+        index_actions = QHBoxLayout()
+        index_actions.setSpacing(6)
+        self.new_index_group_button = QPushButton("新建分组")
+        self.new_index_group_button.setObjectName("blender_export_new_group_btn")
+        self.new_index_group_button.setFixedHeight(26)
+        self.new_index_group_button.clicked.connect(self._on_create_index_group)
+        self.delete_index_group_button = QPushButton("删除分组")
+        self.delete_index_group_button.setObjectName("blender_export_del_group_btn")
+        self.delete_index_group_button.setFixedHeight(26)
+        self.delete_index_group_button.setEnabled(False)
+        self.delete_index_group_button.clicked.connect(self._on_delete_index_group)
+        for btn in (self.new_index_group_button, self.delete_index_group_button):
+            theme.style_push_button(btn, "secondary")
+            index_actions.addWidget(btn)
+        index_actions.addStretch(1)
+        index_layout.addLayout(index_actions)
+        right.addWidget(index_box)
+
         body.addLayout(right, 2)
         layout.addLayout(body, 1)
 
@@ -250,12 +288,15 @@ class BlenderExportPanel(QWidget):
         self.detection_label.setWordWrap(True)
         self.detection_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
         layout.addWidget(self.detection_label)
-        install = QLabel('未安装时请从 <a href="https://www.blender.org/download/">Blender 官网</a>安装；BandScope 不会自动安装软件。')
+        install = QLabel()
+        self.install_label = install
         install.setOpenExternalLinks(True)
         install.setWordWrap(True)
+        install.setText(self._install_link_html())
         install.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
         layout.addWidget(install)
         assets_note = QLabel("输出为 名称.blend + 名称.assets/，可选名称.blend.bsview.json。移动或分享时请携带整套文件。")
+        self.assets_note = assets_note
         assets_note.setWordWrap(True)
         assets_note.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
         layout.addWidget(assets_note)
@@ -292,6 +333,150 @@ class BlenderExportPanel(QWidget):
             actions.addWidget(button)
         actions.addStretch(1)
         layout.addLayout(actions)
+
+    @staticmethod
+    def _install_link_html():
+        return (
+            f'未安装时请从 <a href="https://www.blender.org/download/" style="color: {theme.TEXT_1};">'
+            'Blender 官网</a>安装；BandScope 不会自动安装软件。'
+        )
+
+    def apply_theme(self):
+        self.captured_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
+        self.reference_label.setStyleSheet(
+            f"background-color: {theme.BG_1}; border: 1px solid {theme.BORDER_HEX};"
+            f"border-radius: 8px; color: {theme.TEXT_2}; padding: 8px;"
+        )
+        self.reference_note.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
+        self.appearance_note.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
+        self.detection_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
+        self.install_label.setText(self._install_link_html())
+        self.install_label.setStyleSheet(f"color: {theme.TEXT_3}; font-size: 11px;")
+        self.assets_note.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
+        self.status_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
+        self.index_group_tree.setStyleSheet(
+            f"#blender_export_index_groups {{"
+            f"  background-color: {theme.BG_1};"
+            f"  border: 1px solid {theme.BORDER_HEX};"
+            f"  border-radius: {theme.R_S}px;"
+            f"  color: {theme.TEXT_1};"
+            f"}}"
+            f"#blender_export_index_groups::item:selected {{"
+            f"  background-color: {theme.BG_4};"
+            f"  color: {theme.TEXT_1};"
+            f"}}"
+        )
+        for btn in (self.new_index_group_button, self.delete_index_group_button):
+            theme.style_push_button(btn, "secondary")
+        self._bubbles.apply_theme()
+
+    def selected_index_group_ids(self):
+        result = []
+        stack = [self.index_group_tree.topLevelItem(i) for i in range(self.index_group_tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop(0)
+            if item is None:
+                continue
+            gid = str(item.data(0, Qt.UserRole) or "").strip()
+            if gid and item.checkState(0) == Qt.Checked and gid not in result:
+                result.append(gid)
+            for i in range(item.childCount()):
+                stack.append(item.child(i))
+        return result
+
+    def refresh_index_groups(self, *, preserve_selection=True, reload_store=True):
+        selected = set(self.selected_index_group_ids()) if preserve_selection else set()
+        if reload_store:
+            self.index_store.reload()
+        self.index_group_tree.clear()
+
+        def populate(parent_widget, parent_gid=""):
+            for group in self.index_store.child_groups(parent_gid):
+                gid = group["id"]
+                item = QTreeWidgetItem([group["name"]])
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                item.setData(0, Qt.UserRole, gid)
+                item.setCheckState(0, Qt.Checked if gid in selected else Qt.Unchecked)
+                if parent_widget is self.index_group_tree:
+                    self.index_group_tree.addTopLevelItem(item)
+                else:
+                    parent_widget.addChild(item)
+                populate(item, gid)
+                item.setExpanded(True)
+
+        populate(self.index_group_tree, "")
+        self._sync_index_group_buttons()
+
+    def _current_index_group_id(self):
+        items = self.index_group_tree.selectedItems()
+        if len(items) != 1:
+            return ""
+        return str(items[0].data(0, Qt.UserRole) or "").strip()
+
+    def _sync_index_group_buttons(self):
+        self.delete_index_group_button.setEnabled(
+            not self.busy and bool(self._current_index_group_id())
+        )
+
+    def _on_create_index_group(self):
+        parent_id = self._current_index_group_id()
+        title = "新建子分组" if parent_id else "新建索引分组"
+        prompt = (
+            f"在「{self.index_store.group_path(parent_id)}」下新建子分组："
+            if parent_id else "输入新分组名称："
+        )
+        name, ok = QInputDialog.getText(self, title, prompt)
+        if not ok or not name.strip():
+            return
+        group = self.index_store.create_group(name.strip(), parent_id=parent_id)
+        if group is None:
+            self._bubbles.show_bubble("分组创建失败。", "warning", 3000)
+            return
+        selected = set(self.selected_index_group_ids())
+        selected.add(group["id"])
+        self.refresh_index_groups(preserve_selection=False, reload_store=False)
+        stack = [self.index_group_tree.topLevelItem(i) for i in range(self.index_group_tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            if item is None:
+                continue
+            if item.data(0, Qt.UserRole) in selected:
+                item.setCheckState(0, Qt.Checked)
+            for idx in range(item.childCount()):
+                stack.append(item.child(idx))
+        self._bubbles.show_bubble(
+            f"已创建分组「{self.index_store.group_path(group['id'])}」并已勾选。",
+            "success",
+            3000,
+        )
+
+    def _on_delete_index_group(self):
+        gid = self._current_index_group_id()
+        if not gid:
+            return
+        group = self.index_store.get_group(gid)
+        if group is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除分组",
+            f"确定删除分组「{self.index_store.group_path(gid)}」吗？\n\n"
+            "其内部子分组与无其他归属的工程索引将全部释放至根目录。\n"
+            "磁盘上的 Blender 工程文件不会被删除。",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        result = self.index_store.delete_group(gid)
+        if not result.deleted:
+            return
+        self.refresh_index_groups(preserve_selection=True, reload_store=False)
+        self._bubbles.show_bubble(
+            f"已删除分组「{group['name']}」：内部索引已释放至根目录，磁盘上的 Blender 工程未删除。",
+            "info",
+            4200,
+        )
 
     @property
     def busy(self):
@@ -621,8 +806,11 @@ class BlenderExportPanel(QWidget):
         for widget in (
             self.path_edit, self.browse_button, self.detect_button, self.page_tree,
             self.volume_mode_combo, self.save_recipe_check,
+            self.index_group_tree, self.new_index_group_button, self.delete_index_group_button,
         ):
             widget.setEnabled(not busy)
+        if not busy:
+            self._sync_index_group_buttons()
         for check in self.preset_checks.values():
             check.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
@@ -637,6 +825,12 @@ class BlenderExportPanel(QWidget):
         self._task = None
         self._cancel_event = None
         self.output_path = Path(result.blend_path)
+        try:
+            self.index_store.register_project(
+                result.blend_path, group_ids=self.selected_index_group_ids(),
+            )
+        except OSError:
+            pass
         self.progress_bar.setValue(100)
         companion = f" 和 {result.recipe_path.name}" if result.recipe_path is not None else ""
         self.status_label.setText(f"已导出：{result.blend_path}\n移动或分享时请同时携带 {result.assets_path.name}/{companion}。")

@@ -31,6 +31,8 @@ from bandscope.ui.floating_layer import (
     is_layer_event,
     is_owned_by,
     layer_blocked,
+    raise_overlay,
+    stack_overlay_below_companions,
 )
 
 _LOGGER = logging.getLogger("bandscope.shell.floating_toolbar")
@@ -100,12 +102,13 @@ class _DragHandle(QFrame):
         self.apply_theme()
 
     def apply_theme(self) -> None:
-        self.setStyleSheet(
+        theme.set_stylesheet_if_changed(
+            self,
             "QFrame#canvas_tool_drag_handle {"
             f" background-color: {theme.BORDER_STRONG};"
             " border: none; border-radius: 2px; }"
             "QFrame#canvas_tool_drag_handle:hover {"
-            f" background-color: {theme.TEXT_3}; }}"
+            f" background-color: {theme._qss_color('TEXT_3')}; }}",
         )
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -500,7 +503,9 @@ class FloatingToolbarOverlay(QFrame):
                     self.move(global_pos)
                 if not self.isVisible():
                     self.show()
-                    self.raise_()
+                    raise_overlay(self, self._owner_window)
+                else:
+                    stack_overlay_below_companions(self, self._owner_window)
         except RuntimeError:
             self._target_widget = None
             if apply_native:
@@ -1052,7 +1057,7 @@ class FloatingSelectionPanel(QFrame):
             self.move(position)
             if not self.isVisible():
                 self.show()
-            self.raise_()
+            raise_overlay(self, self._owner_window)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)

@@ -11,6 +11,8 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
+from PyQt5.QtGui import QPalette
+
 import bandscope.ui.theme as theme
 from bandscope.contracts.services import (
     CORE_CANVAS,
@@ -109,7 +111,11 @@ class ThemeRefreshSinglePassTests(unittest.TestCase):
                 self.assertEqual(panel_theme.call_count, 1)
                 self.assertEqual(grid_theme.call_count, 1)
                 refresh_spy.assert_not_called()
-                self.assertIn(theme.BG_0, self.window.styleSheet())
+                self.assertIn("palette(window)", self.window.styleSheet())
+                self.assertEqual(
+                    self.window.palette().color(QPalette.Window).name().upper(),
+                    theme.BG_0,
+                )
 
                 # 再次点击（dark -> light）：仍然各一次。
                 apply_spy.reset_mock()

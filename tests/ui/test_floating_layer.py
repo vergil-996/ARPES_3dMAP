@@ -10,13 +10,18 @@ from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QMenu, QWidget
 
 from bandscope.ui.floating_layer import (
+    NON_BLOCKING_WINDOW_PROP,
     blocking_windows,
+    companion_windows,
     defer,
     foreign_windows,
     is_layer_event,
     is_layer_window,
+    is_non_blocking_window,
     is_owned_by,
     layer_blocked,
+    raise_overlay,
+    stack_overlay_below_companions,
 )
 
 
@@ -67,6 +72,40 @@ class FloatingLayerTests(unittest.TestCase):
         tool.show()
         self.assertEqual(foreign_windows(self.host), ())
         self.assertFalse(layer_blocked(self.host))
+
+    def test_non_blocking_companion_dialog_does_not_block_toolbar_but_modal_and_children_still_do(self):
+        companion = QDialog(self.host)
+        companion.setProperty(NON_BLOCKING_WINDOW_PROP, True)
+        self.addCleanup(companion.deleteLater)
+        companion.show()
+        self.assertTrue(is_non_blocking_window(companion))
+        self.assertEqual(foreign_windows(self.host), ())
+        self.assertEqual(companion_windows(self.host), (companion,))
+        self.assertFalse(layer_blocked(self.host))
+
+        # 浮窗置前辅助在有伴随窗口时正常返回且不抛出异常。
+        tool = QWidget(self.host, Qt.Tool | Qt.FramelessWindowHint)
+        self.addCleanup(tool.deleteLater)
+        tool.show()
+        self.assertTrue(stack_overlay_below_companions(tool, self.host))
+        raise_overlay(tool, self.host)
+
+        # 伴随窗口名下打开普通子对话框（如导出对话框）时，浮窗仍需让位。
+        child_dialog = QDialog(companion)
+        self.addCleanup(child_dialog.deleteLater)
+        child_dialog.show()
+        self.assertTrue(layer_blocked(self.host))
+        self.assertIn(child_dialog, foreign_windows(self.host))
+        child_dialog.hide()
+        self.assertFalse(layer_blocked(self.host))
+
+        # 模态对话框即使带非阻挡属性也必须让位。
+        companion.setModal(True)
+        self.assertFalse(is_non_blocking_window(companion))
+        companion.hide()
+        companion.show()
+        self.assertTrue(layer_blocked(self.host))
+        companion.hide()
 
     def test_modal_dialog_blocks_even_without_an_owner(self):
         modal = QDialog()

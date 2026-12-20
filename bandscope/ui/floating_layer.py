@@ -5,6 +5,9 @@
 一旦 ``raise_()`` 或重新 ``show()`` 还会压到对话框上面并接走点击——所以只要宿主名下
 还有别的顶层窗口（模态或非模态对话框）可见，浮窗就必须让位。
 """
+import ctypes
+import os
+import sys
 import weakref
 
 from PyQt5 import sip
@@ -14,6 +17,10 @@ from PyQt5.QtWidgets import QApplication, QWidget
 #: 应用自己的浮层与菜单：它们不算「别的顶层窗口」。
 LAYER_WINDOW_TYPES = (Qt.Tool, Qt.ToolTip, Qt.Popup)
 
+#: 非模态伴随窗口（如 Agent 对话窗口）设置此动态属性为 True 后，
+#: 不会触发画布浮层全局隐藏；浮层在 Z 序上会主动排在伴随窗口下方。
+NON_BLOCKING_WINDOW_PROP = "bandscopeFloatingLayerNonBlocking"
+
 #: 顶层窗口的这些变化之后要重新同步浮窗显隐。
 LAYER_EVENTS = (
     QEvent.Show,
@@ -22,10 +29,43 @@ LAYER_EVENTS = (
     QEvent.WindowDeactivate,
 )
 
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+
+
+def _is_offscreen() -> bool:
+    env = str(os.environ.get("QT_QPA_PLATFORM", "") or "").strip().lower()
+    if env in ("offscreen", "minimal", "minimalegl"):
+        return True
+    app = QApplication.instance()
+    if app is not None:
+        try:
+            name = str(app.platformName() or "").strip().lower()
+            if name in ("offscreen", "minimal", "minimalegl"):
+                return True
+        except Exception:
+            pass
+    return False
+
 
 def is_layer_window(window) -> bool:
     """是否应用自己的浮层或菜单（工具窗口、提示、弹出菜单）。"""
     return window is not None and window.windowType() in LAYER_WINDOW_TYPES
+
+
+def is_non_blocking_window(window) -> bool:
+    """是否声明不阻挡画布浮层的非模态伴随窗口（如 Agent 窗口）。"""
+    if window is None:
+        return False
+    try:
+        if sip.isdeleted(window):
+            return False
+        if window.isModal():
+            return False
+        return bool(window.property(NON_BLOCKING_WINDOW_PROP))
+    except RuntimeError:
+        return False
 
 
 def is_owned_by(window, host) -> bool:
@@ -40,19 +80,90 @@ def is_owned_by(window, host) -> bool:
     return False
 
 
+def companion_windows(host):
+    """宿主名下此刻可见的非模态伴随窗口（不阻挡画布浮层，但在 Z 序上应位于浮层之上）。"""
+    app = QApplication.instance()
+    if app is None or host is None:
+        return ()
+    result = []
+    for window in app.topLevelWidgets():
+        try:
+            if (
+                window is not host
+                and not sip.isdeleted(window)
+                and window.isVisible()
+                and not window.isMinimized()
+                and not is_layer_window(window)
+                and is_owned_by(window, host)
+                and is_non_blocking_window(window)
+            ):
+                result.append(window)
+        except RuntimeError:
+            continue
+    return tuple(result)
+
+
 def foreign_windows(host):
-    """宿主名下此刻可见的其它顶层窗口（对话框等）；不含应用自己的浮层。"""
+    """宿主名下此刻可见的其它顶层窗口（对话框等）；不含应用自己的浮层与伴随窗口。"""
     app = QApplication.instance()
     if app is None:
         return ()
-    return tuple(
-        window
-        for window in app.topLevelWidgets()
-        if window is not host
-        and window.isVisible()
-        and not is_layer_window(window)
-        and is_owned_by(window, host)
-    )
+    result = []
+    for window in app.topLevelWidgets():
+        try:
+            if (
+                window is not host
+                and not sip.isdeleted(window)
+                and window.isVisible()
+                and not window.isMinimized()
+                and not is_layer_window(window)
+                and not is_non_blocking_window(window)
+                and is_owned_by(window, host)
+            ):
+                result.append(window)
+        except RuntimeError:
+            continue
+    return tuple(result)
+
+
+def stack_overlay_below_companions(overlay, host) -> bool:
+    """当宿主名下存在可见伴随窗口时，将画布浮窗压在其下方（仍位于主窗口之上），防止浮窗穿透伴随窗口。"""
+    if overlay is None or host is None:
+        return False
+    companions = companion_windows(host)
+    if not companions:
+        return False
+    if sys.platform != "win32" or _is_offscreen():
+        return True
+    try:
+        if sip.isdeleted(overlay) or not overlay.isVisible():
+            return True
+        overlay_hwnd = int(overlay.winId())
+        user32 = ctypes.windll.user32
+        flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE
+        for companion in companions:
+            if sip.isdeleted(companion) or not companion.isVisible():
+                continue
+            comp_hwnd = int(companion.winId())
+            if comp_hwnd and comp_hwnd != overlay_hwnd:
+                user32.SetWindowPos(overlay_hwnd, comp_hwnd, 0, 0, 0, 0, flags)
+    except Exception:
+        pass
+    return True
+
+
+def raise_overlay(overlay, host) -> None:
+    """将画布浮窗置前；若存在伴随窗口则排在伴随窗口下方而非盖过它。"""
+    if overlay is None:
+        return
+    try:
+        if sip.isdeleted(overlay):
+            return
+        if stack_overlay_below_companions(overlay, host):
+            return
+        overlay.raise_()
+    except RuntimeError:
+        pass
 
 
 def blocking_windows(host):

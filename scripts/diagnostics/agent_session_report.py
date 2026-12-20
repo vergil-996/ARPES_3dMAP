@@ -65,6 +65,10 @@ def summarize(record):
     }
 
 
+def _fmt_metric(value):
+    return "未知" if value is None else str(value)
+
+
 def render(summary):
     """The summary as plain text."""
     lines = [f"会话：{summary['title']}（{summary['id']}）",
@@ -80,10 +84,10 @@ def render(summary):
     for turn in summary["turns"]:
         lines.append(f"  #{turn['index']} {clock(turn['started'])} → {clock(turn['ended'])}"
                      f" · {turn['model']} @ {turn['endpoint_host']} · {turn['effort']}"
-                     f" · 请求 {turn['requests']} · tokens {turn['tokens']}"
-                     f" · 工具 {turn['tool_calls']}（失败 {turn['tool_failures']}）"
-                     f" · 发图 {turn['images_approved']} · 压缩 {turn['compactions']}"
-                     f" · 恢复 {turn['recovery_rounds']} · 停止码 {turn['stop_code'] or '-'}")
+                     f" · 请求 {_fmt_metric(turn['requests'])} · tokens {_fmt_metric(turn['tokens'])}"
+                     f" · 工具 {_fmt_metric(turn['tool_calls'])}（失败 {_fmt_metric(turn['tool_failures'])}）"
+                     f" · 发图 {_fmt_metric(turn['images_approved'])} · 压缩 {_fmt_metric(turn['compactions'])}"
+                     f" · 恢复 {_fmt_metric(turn['recovery_rounds'])} · 停止码 {turn['stop_code'] or '-'}")
     lines.append(f"写入：{len(summary['writes'])}")
     lines += [f"  {write['tool']} · 页面 {write['page_id'] or '-'} · 文件 {write['filename'] or '-'}"
               for write in summary["writes"]]

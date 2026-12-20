@@ -956,9 +956,10 @@ class OpacityCurveCanvas(QWidget):
         painter.drawPath(path)
 
     def _paint_point(self, painter, index):
-        # 曲线上的控制点只有黑色实心圆，不带外轮廓。
+        # 曲线上的控制点为实心圆，随深浅主题保持与画布的对比度。
+        dark = theme.current_theme() == "dark"
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#111111"))
+        painter.setBrush(QColor(theme.TEXT_1 if dark else "#111111"))
         painter.drawEllipse(self.point_position(index), self.POINT_RADIUS, self.POINT_RADIUS)
 
     def _paint_points(self, painter):
@@ -968,8 +969,11 @@ class OpacityCurveCanvas(QWidget):
     @staticmethod
     def _paint_raised_dot(painter, center, radius, *, pressed=False):
         rect = QRectF(center.x() - radius, center.y() - radius, radius * 2.0, radius * 2.0)
+        dark = theme.current_theme() == "dark"
+        fill = theme.TEXT_1 if dark else "#111111"
+        border = theme.BORDER_HEX if dark else "#050505"
         paint_raised_ellipse(
-            painter, rect, "#111111", "#050505", pressed=pressed,
+            painter, rect, fill, border, pressed=pressed,
         )
 
     def _paint_rail_handle(self, painter):

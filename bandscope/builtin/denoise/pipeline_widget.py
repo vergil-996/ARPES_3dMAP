@@ -735,16 +735,23 @@ class _MethodPopup(QFrame):
         self.setFocus(Qt.PopupFocusReason)
 
     def apply_theme(self):
-        self.setStyleSheet(f"""
-            QFrame#denoise_method_popup {{ background: {theme.BG_3}; border: 1px solid {theme.BORDER_HEX}; border-radius: 10px; }}
-            QLabel#denoise_popup_title {{ color: {theme.TEXT_1}; font-size: 14px; font-weight: 600; }}
-            QLabel#denoise_popup_subtitle {{ color: {theme.TEXT_2}; font-size: 11px; }}
+        bg2 = theme._qss_color("BG_2")
+        bg3 = theme._qss_color("BG_3")
+        bg4 = theme._qss_color("BG_4")
+        bord = theme._qss_color("BORDER_HEX")
+        t1 = theme._qss_color("TEXT_1")
+        t2 = theme._qss_color("TEXT_2")
+        t3 = theme._qss_color("TEXT_3")
+        theme.set_stylesheet_if_changed(self, f"""
+            QFrame#denoise_method_popup {{ background: {bg3}; border: 1px solid {bord}; border-radius: 10px; }}
+            QLabel#denoise_popup_title {{ color: {t1}; font-size: 14px; font-weight: 600; }}
+            QLabel#denoise_popup_subtitle {{ color: {t2}; font-size: 11px; }}
             QScrollArea#denoise_method_scroll, QScrollArea#denoise_method_scroll > QWidget > QWidget {{ background: transparent; border: none; }}
-            QFrame#denoise_method_choice {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER_HEX}; border-radius: 7px; }}
-            QFrame#denoise_method_choice:hover, QFrame#denoise_method_choice:focus {{ background: {theme.BG_4}; border-color: {theme.TEXT_3}; }}
-            QLabel#denoise_method_badge {{ background: {theme.BG_4}; color: {theme.TEXT_1}; border: 1px solid {theme.BORDER_HEX}; border-radius: 6px; font-family: {theme.FONT_MONO}; font-size: 11px; font-weight: 600; }}
-            QLabel#denoise_method_title {{ color: {theme.TEXT_1}; font-size: 12px; font-weight: 600; background: transparent; border: none; }}
-            QLabel#denoise_method_description {{ color: {theme.TEXT_2}; font-size: 10px; background: transparent; border: none; }}
+            QFrame#denoise_method_choice {{ background: {bg2}; border: 1px solid {bord}; border-radius: 7px; }}
+            QFrame#denoise_method_choice:hover, QFrame#denoise_method_choice:focus {{ background: {bg4}; border-color: {t3}; }}
+            QLabel#denoise_method_badge {{ background: {bg4}; color: {t1}; border: 1px solid {bord}; border-radius: 6px; font-family: {theme.FONT_MONO}; font-size: 11px; font-weight: 600; }}
+            QLabel#denoise_method_title {{ color: {t1}; font-size: 12px; font-weight: 600; background: transparent; border: none; }}
+            QLabel#denoise_method_description {{ color: {t2}; font-size: 10px; background: transparent; border: none; }}
             {theme.scrollbar_qss()}
         """)
 
@@ -993,22 +1000,32 @@ class _ParameterDialog(QDialog):
         self.auto_dot.setStyleSheet(f"color: {theme.DANGER if state == 'error' else theme.TEXT_3 if state == 'idle' else theme.ACCENT};")
 
     def apply_theme(self):
-        self.setStyleSheet(f"""
-            QDialog {{ background: {theme.BG_2}; color: {theme.TEXT_1}; }}
-            QLabel#denoise_dialog_badge {{ background: {theme.BG_4}; color: {theme.TEXT_1}; border: 1px solid {theme.BORDER_HEX}; border-radius: 7px; font-family: {theme.FONT_MONO}; font-size: 12px; font-weight: 600; }}
-            QLabel#denoise_dialog_title {{ color: {theme.TEXT_1}; font-size: 16px; font-weight: 600; }}
-            QLabel#denoise_dialog_subtitle, QLabel#denoise_dialog_hint {{ color: {theme.TEXT_3}; font-size: 10px; }}
+        bg1 = theme._qss_color("BG_1")
+        bg2 = theme._qss_color("BG_2")
+        bg3 = theme._qss_color("BG_3")
+        bg4 = theme._qss_color("BG_4")
+        bord = theme._qss_color("BORDER_HEX")
+        t1 = theme._qss_color("TEXT_1")
+        t2 = theme._qss_color("TEXT_2")
+        t3 = theme._qss_color("TEXT_3")
+        accent = theme._qss_color("ACCENT")
+        accent_on = theme._qss_color("ACCENT_ON")
+        theme.set_stylesheet_if_changed(self, f"""
+            QDialog {{ background: {bg2}; color: {t1}; }}
+            QLabel#denoise_dialog_badge {{ background: {bg4}; color: {t1}; border: 1px solid {bord}; border-radius: 7px; font-family: {theme.FONT_MONO}; font-size: 12px; font-weight: 600; }}
+            QLabel#denoise_dialog_title {{ color: {t1}; font-size: 16px; font-weight: 600; }}
+            QLabel#denoise_dialog_subtitle, QLabel#denoise_dialog_hint {{ color: {t3}; font-size: 10px; }}
             QScrollArea#denoise_dialog_scroll, QScrollArea#denoise_dialog_scroll > QWidget > QWidget {{ background: transparent; border: none; }}
-            QLabel#denoise_field_label {{ color: {theme.TEXT_1}; font-size: 12px; }}
-            QLabel#denoise_field_hint {{ color: {theme.TEXT_3}; font-size: 10px; }}
-            QLabel#denoise_dialog_auto_status {{ color: {theme.TEXT_2}; font-size: 11px; }}
-            QDoubleSpinBox#denoise_parameter_input, QSpinBox#denoise_parameter_input, QComboBox#denoise_parameter_input {{ background: {theme.BG_1}; color: {theme.TEXT_1}; border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 4px 9px; font-family: {theme.FONT_MONO}; font-size: 11px; selection-background-color: {theme.ACCENT}; selection-color: {theme.ACCENT_ON}; }}
-            QDoubleSpinBox#denoise_parameter_input:focus, QSpinBox#denoise_parameter_input:focus, QComboBox#denoise_parameter_input:focus {{ border-color: {theme.TEXT_2}; }}
+            QLabel#denoise_field_label {{ color: {t1}; font-size: 12px; }}
+            QLabel#denoise_field_hint {{ color: {t3}; font-size: 10px; }}
+            QLabel#denoise_dialog_auto_status {{ color: {t2}; font-size: 11px; }}
+            QDoubleSpinBox#denoise_parameter_input, QSpinBox#denoise_parameter_input, QComboBox#denoise_parameter_input {{ background: {bg1}; color: {t1}; border: 1px solid {bord}; border-radius: 5px; padding: 4px 9px; font-family: {theme.FONT_MONO}; font-size: 11px; selection-background-color: {accent}; selection-color: {accent_on}; }}
+            QDoubleSpinBox#denoise_parameter_input:focus, QSpinBox#denoise_parameter_input:focus, QComboBox#denoise_parameter_input:focus {{ border-color: {t2}; }}
             QComboBox#denoise_parameter_input::drop-down {{ border: none; width: 22px; }}
-            QComboBox QAbstractItemView {{ background: {theme.BG_3}; color: {theme.TEXT_1}; border: 1px solid {theme.BORDER_HEX}; selection-background-color: {theme.BG_4}; selection-color: {theme.TEXT_1}; padding: 4px; }}
+            QComboBox QAbstractItemView {{ background: {bg3}; color: {t1}; border: 1px solid {bord}; selection-background-color: {bg4}; selection-color: {t1}; padding: 4px; }}
             {theme.scrollbar_qss()}
         """)
-        self.auto_dot.setStyleSheet(f"color: {theme.ACCENT};")
+        theme.set_stylesheet_if_changed(self.auto_dot, f"color: {accent};")
 
     def closeEvent(self, event):
         self._commit_now()
@@ -1171,24 +1188,33 @@ class DenoisePipelineWidget(QWidget):
             dialog.set_auto_status(state, self._execution_message)
 
     def apply_theme(self, *_args):
-        self.setStyleSheet(f"""
+        bg1 = theme._qss_color("BG_1")
+        bg2 = theme._qss_color("BG_2")
+        bg3 = theme._qss_color("BG_3")
+        bg4 = theme._qss_color("BG_4")
+        bord = theme._qss_color("BORDER_HEX")
+        t1 = theme._qss_color("TEXT_1")
+        t2 = theme._qss_color("TEXT_2")
+        t3 = theme._qss_color("TEXT_3")
+        acc_soft = theme._qss_color("ACCENT_SOFT")
+        theme.set_stylesheet_if_changed(self, f"""
             QWidget#denoise_pipeline {{ background: transparent; }}
-            QLabel#denoise_caption {{ color: {theme.TEXT_2}; font-size: 11px; }}
-            QLabel#denoise_count {{ color: {theme.TEXT_3}; font-family: {theme.FONT_MONO}; font-size: 10px; }}
-            QPushButton#denoise_add {{ color: {theme.TEXT_2}; background: transparent; border: 1px dashed {theme.BORDER_HEX}; border-radius: 7px; padding: 7px 10px; font-size: 11px; }}
-            QPushButton#denoise_add:hover {{ color: {theme.TEXT_1}; background: {theme.ACCENT_SOFT}; border-color: {theme.TEXT_3}; }}
-            QPushButton#denoise_add:focus {{ color: {theme.TEXT_1}; border: 1px solid {theme.TEXT_2}; }}
-            QFrame#denoise_node {{ background: {theme.BG_2}; border: 1px solid {theme.BORDER_HEX}; border-radius: 8px; }}
-            QFrame#denoise_node:hover, QFrame#denoise_node:focus {{ background: {theme.BG_3}; border-color: {theme.TEXT_3}; }}
-            QFrame#denoise_node[nodeEnabled="false"] {{ background: {theme.BG_1}; border-style: dashed; }}
-            QLabel#denoise_node_index {{ color: {theme.TEXT_3}; font-family: {theme.FONT_MONO}; font-size: 10px; background: transparent; border: none; }}
-            QLabel#denoise_node_title {{ color: {theme.TEXT_1}; font-size: 12px; font-weight: 600; background: transparent; border: none; }}
-            QLabel#denoise_node_summary {{ color: {theme.TEXT_2}; font-family: {theme.FONT_MONO}; font-size: 10px; background: transparent; border: none; }}
-            QLabel#denoise_node_hint {{ color: {theme.TEXT_3}; font-size: 9px; background: transparent; border: none; }}
-            QFrame#denoise_node[nodeEnabled="false"] QLabel {{ color: {theme.TEXT_3}; }}
-            QToolButton#denoise_node_more {{ color: {theme.TEXT_2}; background: transparent; border: none; border-radius: 5px; font-size: 17px; padding-bottom: 3px; }}
-            QToolButton#denoise_node_more:hover {{ color: {theme.TEXT_1}; background: {theme.BG_4}; }}
-            QLabel#denoise_status {{ color: {theme.TEXT_3}; font-size: 10px; }}
+            QLabel#denoise_caption {{ color: {t2}; font-size: 11px; }}
+            QLabel#denoise_count {{ color: {t3}; font-family: {theme.FONT_MONO}; font-size: 10px; }}
+            QPushButton#denoise_add {{ color: {t2}; background: transparent; border: 1px dashed {bord}; border-radius: 7px; padding: 7px 10px; font-size: 11px; }}
+            QPushButton#denoise_add:hover {{ color: {t1}; background: {acc_soft}; border-color: {t3}; }}
+            QPushButton#denoise_add:focus {{ color: {t1}; border: 1px solid {t2}; }}
+            QFrame#denoise_node {{ background: {bg2}; border: 1px solid {bord}; border-radius: 8px; }}
+            QFrame#denoise_node:hover, QFrame#denoise_node:focus {{ background: {bg3}; border-color: {t3}; }}
+            QFrame#denoise_node[nodeEnabled="false"] {{ background: {bg1}; border-style: dashed; }}
+            QLabel#denoise_node_index {{ color: {t3}; font-family: {theme.FONT_MONO}; font-size: 10px; background: transparent; border: none; }}
+            QLabel#denoise_node_title {{ color: {t1}; font-size: 12px; font-weight: 600; background: transparent; border: none; }}
+            QLabel#denoise_node_summary {{ color: {t2}; font-family: {theme.FONT_MONO}; font-size: 10px; background: transparent; border: none; }}
+            QLabel#denoise_node_hint {{ color: {t3}; font-size: 9px; background: transparent; border: none; }}
+            QFrame#denoise_node[nodeEnabled="false"] QLabel {{ color: {t3}; }}
+            QToolButton#denoise_node_more {{ color: {t2}; background: transparent; border: none; border-radius: 5px; font-size: 17px; padding-bottom: 3px; }}
+            QToolButton#denoise_node_more:hover {{ color: {t1}; background: {bg4}; }}
+            QLabel#denoise_status {{ color: {t3}; font-size: 10px; }}
             QFrame#denoise_error {{ background: {theme.DANGER_SOFT}; border: 1px solid {theme.DANGER_BORDER}; border-radius: 6px; }}
             QLabel#denoise_error_badge {{ color: {theme.DANGER}; border: 1px solid {theme.DANGER}; border-radius: 9px; font-size: 11px; font-weight: 600; }}
             QLabel#denoise_error_label {{ color: {theme.DANGER}; font-size: 11px; background: transparent; border: none; }}

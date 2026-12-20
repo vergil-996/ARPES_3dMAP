@@ -406,7 +406,39 @@ class CurvesViewController:
 
     def on_theme_changed(self, theme_name: str) -> None:
         self._theme = str(theme_name or "")
-        self.render()
+        axes = getattr(self, "_axes", None)
+        figure = getattr(self, "_figure", None)
+        canvas = getattr(self, "_canvas", None)
+        if axes is None or figure is None:
+            return
+        try:
+            from bandscope.ui import theme
+
+            bg = theme.CANVAS_BG
+            text_color = theme.TEXT_1
+            grid_color = theme.BORDER_HEX
+        except Exception:
+            bg = "#1b1d21"
+            text_color = "#e6e6e6"
+            grid_color = "#3a3d42"
+        figure.set_facecolor(bg)
+        axes.set_facecolor(bg)
+        axes.title.set_color(text_color)
+        axes.xaxis.label.set_color(text_color)
+        axes.yaxis.label.set_color(text_color)
+        axes.tick_params(colors=text_color)
+        axes.grid(True, color=grid_color, linewidth=0.5, alpha=0.35)
+        for spine in axes.spines.values():
+            spine.set_color(grid_color)
+        legend = axes.get_legend()
+        if legend is not None:
+            for text in legend.get_texts():
+                text.set_color(text_color)
+        if canvas is not None:
+            sync_bg = getattr(canvas, "sync_background", None)
+            if callable(sync_bg):
+                sync_bg()
+            canvas.draw_idle()
 
     def on_view_focus_changed(self, focused: bool) -> None:
         self._focused = bool(focused)

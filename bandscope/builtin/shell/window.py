@@ -282,68 +282,96 @@ class ShellWindow(QMainWindow):
 
     def apply_theme(self) -> None:
         """按当前 theme 令牌刷新主窗口外壳、顶栏、分栏、右侧栏与状态栏样式。"""
-        self.setStyleSheet(
-            f"QMainWindow#BandScopeShellWindow, QWidget#BandScopeShellCentral {{ background-color: {theme.BG_0}; }}"
-            f"QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
+        bg0 = theme._qss_color("BG_0")
+        bg1 = theme._qss_color("BG_1")
+        bg2 = theme._qss_color("BG_2")
+        bord = theme._qss_color("BORDER_HEX")
+        t1 = theme._qss_color("TEXT_1")
+        t2 = theme._qss_color("TEXT_2")
+        t3 = theme._qss_color("TEXT_3")
+        accent = theme._qss_color("ACCENT")
+        accent_on = theme._qss_color("ACCENT_ON")
+        theme.set_stylesheet_if_changed(
+            self,
+            f"QMainWindow#BandScopeShellWindow, QWidget#BandScopeShellCentral {{ background-color: {bg0}; }}"
+            f"QLabel {{ color: {t1}; background: transparent; }}",
         )
-        self.top_toolbar_frame.setStyleSheet(
-            f"QFrame#top_toolbar {{ background-color: {theme.BG_2};"
-            f" border: none; border-bottom: 1px solid {theme.BORDER_HEX}; }}"
+        theme.set_stylesheet_if_changed(
+            self.top_toolbar_frame,
+            f"QFrame#top_toolbar {{ background-color: {bg2};"
+            f" border: none; border-bottom: 1px solid {bord}; }}",
         )
-        self._brand_badge.setStyleSheet(
-            f"background: {theme.ACCENT}; color: {theme.ACCENT_ON};"
-            " border-radius: 8px; font-size: 18px; font-weight: 700;"
+        theme.set_stylesheet_if_changed(
+            self._brand_badge,
+            f"background: {accent}; color: {accent_on};"
+            " border-radius: 8px; font-size: 18px; font-weight: 700;",
         )
-        self._brand_title.setStyleSheet(
-            f"color: {theme.TEXT_1}; background: transparent; font-size: 16px; font-weight: 600;"
+        theme.set_stylesheet_if_changed(
+            self._brand_title,
+            f"color: {t1}; background: transparent; font-size: 16px; font-weight: 600;",
         )
-        self._brand_caption.setStyleSheet(
-            f"color: {theme.TEXT_3}; background: transparent; font-size: 8px;"
+        theme.set_stylesheet_if_changed(
+            self._brand_caption,
+            f"color: {t3}; background: transparent; font-size: 8px;",
         )
-        self._brand_sep.setStyleSheet(f"background: {theme.BORDER_HEX}; border: none;")
-        self.main_splitter.setStyleSheet(
-            f"QSplitter#ShellMainSplitter::handle {{ background: {theme.BG_0}; }}"
-            f"QSplitter#ShellMainSplitter::handle:hover {{ background: {theme.BORDER_HEX}; }}"
+        theme.set_stylesheet_if_changed(
+            self._brand_sep, f"background: {bord}; border: none;"
         )
-        self.left_container.setStyleSheet(
-            f"QFrame#ShellLeftRegion {{ background-color: {theme.BG_1};"
-            f" border: none; border-right: 1px solid {theme.BORDER_HEX}; }}"
+        theme.set_stylesheet_if_changed(
+            self.main_splitter,
+            f"QSplitter#ShellMainSplitter::handle {{ background: {bg0}; }}"
+            f"QSplitter#ShellMainSplitter::handle:hover {{ background: {bord}; }}",
         )
-        self.right_panel.setStyleSheet(
-            f"QFrame#control_panel {{ background-color: {theme.BG_2};"
-            f" border: none; border-left: 1px solid {theme.BORDER_HEX}; }}"
+        theme.set_stylesheet_if_changed(
+            self.left_container,
+            f"QFrame#ShellLeftRegion {{ background-color: {bg1};"
+            f" border: none; border-right: 1px solid {bord}; }}",
         )
-        self.right_scroll.setStyleSheet(
+        theme.set_stylesheet_if_changed(
+            self.right_panel,
+            f"QFrame#control_panel {{ background-color: {bg2};"
+            f" border: none; border-left: 1px solid {bord}; }}",
+        )
+        theme.set_stylesheet_if_changed(
+            self.right_scroll,
             "QScrollArea#ShellRightSidebar { background: transparent; border: none; }"
-            + theme.scrollbar_qss()
+            + theme.scrollbar_qss(),
         )
-        self.right_inner.setStyleSheet(
-            "QWidget#ShellRightSidebarInner { background: transparent; }"
+        theme.set_stylesheet_if_changed(
+            self.right_inner,
+            "QWidget#ShellRightSidebarInner { background: transparent; }",
         )
-        self.status_bar_frame.setStyleSheet(
-            f"QFrame#status_bar {{ background-color: {theme.BG_2};"
-            f" border: none; border-top: 1px solid {theme.BORDER_HEX}; }}"
+        theme.set_stylesheet_if_changed(
+            self.status_bar_frame,
+            f"QFrame#status_bar {{ background-color: {bg2};"
+            f" border: none; border-top: 1px solid {bord}; }}",
         )
-        self.status_state_label.setStyleSheet(
-            f"color: {theme.SUCCESS}; font-size: 10px; background: transparent;"
+        theme.set_stylesheet_if_changed(
+            self.status_state_label,
+            f"color: {theme.SUCCESS}; font-size: 10px; background: transparent;",
         )
-        self.status_lock_label.setStyleSheet(
-            f"color: {theme.TEXT_3}; font-size: 10px; background: transparent;"
+        theme.set_stylesheet_if_changed(
+            self.status_lock_label,
+            f"color: {t3}; font-size: 10px; background: transparent;",
         )
-        self.status_page_label.setStyleSheet(
-            f"color: {theme.TEXT_2}; font-size: 10px; background: transparent;"
+        theme.set_stylesheet_if_changed(
+            self.status_page_label,
+            f"color: {t2}; font-size: 10px; background: transparent;",
         )
-        self.status_cursor_label.setStyleSheet(
-            f"color: {theme.TEXT_2}; font-size: 10px; font-family: {theme.FONT_MONO};"
-            " background: transparent;"
+        theme.set_stylesheet_if_changed(
+            self.status_cursor_label,
+            f"color: {t2}; font-size: 10px; font-family: {theme.FONT_MONO};"
+            " background: transparent;",
         )
-        self.status_info_label.setStyleSheet(
-            f"color: {theme.TEXT_2}; font-size: 10px; font-family: {theme.FONT_MONO};"
-            " background: transparent;"
+        theme.set_stylesheet_if_changed(
+            self.status_info_label,
+            f"color: {t2}; font-size: 10px; font-family: {theme.FONT_MONO};"
+            " background: transparent;",
         )
-        self.status_version_label.setStyleSheet(
-            f"color: {theme.TEXT_2}; font-size: 10px; font-family: {theme.FONT_MONO};"
-            " background: transparent; border: none;"
+        theme.set_stylesheet_if_changed(
+            self.status_version_label,
+            f"color: {t2}; font-size: 10px; font-family: {theme.FONT_MONO};"
+            " background: transparent; border: none;",
         )
         if self.floating_toolbar_overlay is not None:
             self.floating_toolbar_overlay.apply_theme()
@@ -568,13 +596,15 @@ class ShellWindow(QMainWindow):
         locked = bool(snapshot.get("locked", False))
         if locked:
             self.status_lock_label.setText("● 区间已锁定")
-            self.status_lock_label.setStyleSheet(
-                f"color: {theme.SUCCESS}; font-size: 10px; background: transparent;"
+            theme.set_stylesheet_if_changed(
+                self.status_lock_label,
+                f"color: {theme.SUCCESS}; font-size: 10px; background: transparent;",
             )
         else:
             self.status_lock_label.setText("● 区间未锁定")
-            self.status_lock_label.setStyleSheet(
-                f"color: {theme.TEXT_3}; font-size: 10px; background: transparent;"
+            theme.set_stylesheet_if_changed(
+                self.status_lock_label,
+                f"color: {theme._qss_color('TEXT_3')}; font-size: 10px; background: transparent;",
             )
 
         phase = str(snapshot.get("state_phase") or "complete").strip().lower()
@@ -585,10 +615,11 @@ class ShellWindow(QMainWindow):
             "ready": ("● 就绪", theme.SUCCESS),
             "failed": ("● 计算失败", theme.DANGER),
         }
-        text, color = state_map.get(phase, (f"● {phase}", theme.TEXT_3))
+        text, color = state_map.get(phase, (f"● {phase}", theme._qss_color("TEXT_3")))
         self.status_state_label.setText(text)
-        self.status_state_label.setStyleSheet(
-            f"color: {color}; font-size: 10px; background: transparent;"
+        theme.set_stylesheet_if_changed(
+            self.status_state_label,
+            f"color: {color}; font-size: 10px; background: transparent;",
         )
 
         info = str(snapshot.get("info") or "")

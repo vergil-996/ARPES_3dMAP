@@ -207,6 +207,10 @@ def _normalize_whole(text):
     return _strip_particles(_raw_compact(text))
 
 
+def is_resume_command(text):
+    return _normalize_whole(text) in _RESUME_NORMALIZED
+
+
 def _normalize_step_text(value):
     return _UNIT_PUNCT.sub("", str(value or "").strip().lower())
 

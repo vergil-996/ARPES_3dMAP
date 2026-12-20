@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Agent 配置：多提供商（Windows 凭据管理器）、上下文/步数/Token 限额与导出目录。
+"""Agent 配置：多提供商（Windows 凭据管理器）、模型能力、上下文/步数/Token 限额与导出目录。
 
 默认值按旧 `bandscope/ui/agent_config.py` 原样保留：上下文窗口 1,000,000、
 单次输出 8192（在 deepseek.py）、最大步数 500、会话 Token 上限 100,000,000。
@@ -7,19 +7,27 @@
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlsplit
 
 from .credentials import ProviderStore
 from .deepseek import DEFAULT_CONTEXT, MAX_CONTEXT, MIN_CONTEXT, Settings, list_models
+from .model_capabilities import (
+    CapabilityError,
+    CapabilityStore,
+    EFFORT_LEVELS,
+    ModelCapabilities,
+    is_local_endpoint,
+    normalize_endpoint,
+    resolve_capabilities,
+    validate_endpoint,
+)
 from .tools import Rejected
 
 MAX_STEPS = 500
 MAX_SESSION_TOKENS = 100_000_000
 GROUP = "agent"
-EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
-_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 def _read_setting(settings: Any, key: str, default: Any) -> Any:
@@ -61,7 +69,7 @@ def _int_setting(settings: Any, key: str, default: int, low: int, high: int) -> 
 
 
 class AgentConfig:
-    """Providers from Credential Manager, limits from app settings, grants per window."""
+    """Providers from Credential Manager, capabilities & limits from app settings."""
 
     def __init__(self, settings: Any = None, store: Any = None, sessions: Any = None,
                  skill_store: Any = None) -> None:
@@ -69,6 +77,7 @@ class AgentConfig:
         self.store = store if store is not None else ProviderStore()
         self.sessions = sessions
         self.skill_store = skill_store
+        self.capability_store = CapabilityStore(settings)
         stored_effort = _read_setting(settings, "effort", "max")
         self.effort = stored_effort if stored_effort in EFFORT_LEVELS else "max"
         self.providers: List[Any] = []
@@ -83,6 +92,10 @@ class AgentConfig:
         self.steps = 0
         self.session_tokens = 0
         self.chat_only = False
+        self.credential_generation = 0
+        self.capability_generation = 0
+        self._provider_cred_gen: Dict[str, int] = {}
+        self._provider_cap_gen: Dict[str, int] = {}
         self._loaded = False
         self._listeners: List[Callable[[], None]] = []
         if settings is not None:
@@ -130,6 +143,22 @@ class AgentConfig:
     def current(self) -> Any:
         return self.active() or self.unsaved
 
+    def _is_saved_provider(self, provider_id: str) -> bool:
+        return bool(provider_id) and any(p.id == provider_id for p in self.providers)
+
+    def recipient_key(self, provider: Any = None) -> str:
+        """Non-sensitive digest identifying ``(provider_id, canonical_endpoint)``."""
+        target = provider if provider is not None else self.current()
+        if target is None:
+            return ""
+        try:
+            canon = normalize_endpoint(str(getattr(target, "endpoint", "") or ""))
+        except Rejected:
+            return ""
+        pid = str(getattr(target, "id", "") or "")
+        raw = f"{pid}\n{canon}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:24]
+
     def has_model_service(self) -> bool:
         """仅检查已加载的配置。发送时才重新读取凭据，避免每次重绘都访问凭据库。"""
         provider = self.current()
@@ -137,12 +166,108 @@ class AgentConfig:
             return False
         key = provider.key or self.temp_keys.get(provider.id, "")
         try:
-            if not key and urlsplit(provider.endpoint).hostname not in _LOCAL_HOSTS:
+            validate_endpoint(provider.endpoint)
+            if not key and not is_local_endpoint(provider.endpoint):
                 return False
             Settings(key, provider.endpoint, provider.model).url()
         except (Rejected, ValueError):
             return False
         return True
+
+    # ------------------------------------------------------------------ capabilities
+    def capabilities(self, provider: Any = None, model: Optional[str] = None) -> ModelCapabilities:
+        """Resolve effective capabilities for the given (or current) provider/model."""
+        target = provider if provider is not None else self.current()
+        if target is None:
+            return resolve_capabilities("", "https://api.deepseek.com", "deepseek-flash",
+                                        user_context=self.context_tokens)
+        endpoint = str(getattr(target, "endpoint", "") or "")
+        model_id = str(model if model is not None else getattr(target, "model", "") or "").strip()
+        pid = str(getattr(target, "id", "") or "")
+        return self.capability_store.resolve(
+            pid, endpoint, model_id, user_context=self.context_tokens,
+        )
+
+    def capability_override(self, provider_id: str, endpoint: str, model: str) -> Optional[Dict[str, Any]]:
+        try:
+            return self.capability_store.get_override(provider_id, endpoint, model)
+        except Rejected:
+            return None
+
+    def capability_error(self, provider_id: str, endpoint: str, model: str) -> Optional[str]:
+        try:
+            self.capability_store.resolve(
+                provider_id, endpoint, model, user_context=self.context_tokens,
+            )
+            return None
+        except CapabilityError as exc:
+            return exc.message or str(exc.code)
+        except Rejected as exc:
+            details = getattr(exc, "details", None) or {}
+            return str(details.get("message") or exc.code)
+
+    def _bump_cred(self, provider_id: str) -> None:
+        self.credential_generation += 1
+        pid = str(provider_id or "")
+        if pid:
+            self._provider_cred_gen[pid] = self._provider_cred_gen.get(pid, 0) + 1
+
+    def _bump_cap(self, provider_id: str) -> None:
+        self.capability_generation += 1
+        pid = str(provider_id or "")
+        if pid:
+            self._provider_cap_gen[pid] = self._provider_cap_gen.get(pid, 0) + 1
+
+    def provider_credential_generation(self, provider_id: str) -> int:
+        return self._provider_cred_gen.get(str(provider_id or ""), 0)
+
+    def provider_capability_generation(self, provider_id: str) -> int:
+        return self._provider_cap_gen.get(str(provider_id or ""), 0)
+
+    def save_capability(
+        self,
+        provider_id: str,
+        endpoint: str,
+        model: str,
+        preset: str,
+        fields: Optional[Dict[str, Any]] = None,
+    ) -> ModelCapabilities:
+        persist = self._is_saved_provider(provider_id)
+        caps = self.capability_store.save_override(
+            provider_id, endpoint, model, preset, fields,
+            persist=persist, user_context=self.context_tokens,
+        )
+        self._bump_cap(provider_id)
+        self._emit()
+        return caps
+
+    def reset_capability(self, provider_id: str, endpoint: str, model: str) -> bool:
+        removed = self.capability_store.reset_override(provider_id, endpoint, model)
+        if removed:
+            self._bump_cap(provider_id)
+            self._emit()
+        return removed
+
+    def reset_corrupted_capabilities(self) -> None:
+        self.capability_store.reset_corrupted_store()
+        self.capability_generation += 1
+        for pid in list(self._provider_cap_gen):
+            self._provider_cap_gen[pid] += 1
+        self._emit()
+
+    def effective_context(self, provider: Any = None, model: Optional[str] = None) -> int:
+        try:
+            caps = self.capabilities(provider, model)
+        except Rejected:
+            return int(self.context_tokens)
+        return int(caps.effective_context(self.context_tokens))
+
+    def effective_effort(self, provider: Any = None, model: Optional[str] = None) -> Optional[str]:
+        try:
+            caps = self.capabilities(provider, model)
+        except Rejected:
+            return None
+        return caps.resolve_effort(self.effort)
 
     def settings(self) -> Settings:
         """Settings for the active provider, re-read so a rotated key takes effect."""
@@ -160,32 +285,70 @@ class AgentConfig:
                 self.reload()
                 raise Rejected("profile_changed")
             provider = fresh
+        validate_endpoint(provider.endpoint)
         key = provider.key or self.temp_keys.get(provider.id, "")
-        if not key and urlsplit(provider.endpoint).hostname not in _LOCAL_HOSTS:
-            raise Rejected("missing_key")
-        settings = Settings(key, provider.endpoint, provider.model)
+        if not key and not is_local_endpoint(provider.endpoint):
+            raise Rejected("missing_key", field="key", message="请填写 API 密钥。")
+        caps = self.capability_store.resolve(
+            provider.id, provider.endpoint, provider.model,
+            user_context=self.context_tokens,
+        )
+        settings = Settings(
+            key,
+            provider.endpoint,
+            provider.model,
+            capabilities=caps,
+            provider_id=provider.id,
+            credential_generation=self.provider_credential_generation(provider.id),
+            capability_generation=self.provider_capability_generation(provider.id),
+        )
         settings.url()
         return settings
 
+    @staticmethod
+    def _safe_canonical(endpoint: str) -> str:
+        try:
+            return normalize_endpoint(endpoint)
+        except Rejected:
+            return str(endpoint or "").strip().rstrip("/")
+
     def save(self, provider: Any, *, active: Optional[str] = None) -> None:
+        validate_endpoint(provider.endpoint)
+        if not getattr(provider, "key", "") and not is_local_endpoint(provider.endpoint):
+            raise Rejected("missing_key", field="key", message="远程服务必须填写 API 密钥。")
         previous = next((p for p in self.providers if p.id == provider.id), None)
+        old_canon = self._safe_canonical(previous.endpoint) if previous is not None else None
+        new_canon = self._safe_canonical(provider.endpoint)
+        endpoint_changed = previous is not None and old_canon != new_canon
+        key_changed = previous is not None and previous.key != provider.key
         self.store.save(provider, active=active)
-        self.temp_keys.pop(provider.id, None)
+        if endpoint_changed or key_changed or provider.id in self.temp_keys:
+            self.temp_keys.pop(provider.id, None)
         self.unsaved = None
-        if previous is None or previous.endpoint != provider.endpoint or previous.key != provider.key:
+        if previous is None or endpoint_changed or key_changed:
             self.models.pop(provider.id, None)
+            self._bump_cred(provider.id)
+        elif active is not None and active != self.active_id:
+            self._bump_cred(active)
         self.reload()
 
     def delete(self, provider_id: str) -> None:
         self.store.delete(provider_id)
         self.temp_keys.pop(provider_id, None)
         self.models.pop(provider_id, None)
+        self.capability_store.delete_provider(provider_id)
+        self._bump_cred(provider_id)
+        self._bump_cap(provider_id)
         self.reload()
 
     def set_active(self, provider_id: str) -> None:
         if provider_id == self.active_id or not any(p.id == provider_id for p in self.providers):
             return
+        old = self.active_id
         self.store.set_active(provider_id)
+        if old:
+            self._bump_cred(old)
+        self._bump_cred(provider_id)
         self.reload()
 
     def set_model(self, model: str) -> None:
@@ -195,6 +358,7 @@ class AgentConfig:
             return
         if provider is None or not str(model or "").strip() or model == provider.model:
             return
+        self._bump_cap(provider.id)
         try:
             fresh = self.store.get(provider.id)
             if fresh is None:
@@ -207,19 +371,35 @@ class AgentConfig:
             self.reload()
 
     def set_temp_key(self, provider_id: str, key: str) -> None:
+        old = self.temp_keys.get(provider_id, "")
         if key:
             self.temp_keys[provider_id] = key
         else:
             self.temp_keys.pop(provider_id, None)
+        if old != (key or ""):
+            self._bump_cred(provider_id)
         self._emit()
 
     def set_unsaved(self, provider: Any) -> None:
+        old_id = getattr(self.unsaved, "id", "") if self.unsaved is not None else ""
         self.unsaved = provider
+        if old_id:
+            self._bump_cred(old_id)
+        new_id = getattr(provider, "id", "") if provider is not None else ""
+        if new_id:
+            self._bump_cred(new_id)
         self._emit()
 
     def clear_temp_keys(self) -> None:
+        pids = set(self.temp_keys.keys())
+        if self.unsaved is not None:
+            pids.add(str(getattr(self.unsaved, "id", "") or ""))
         self.temp_keys.clear()
         self.unsaved = None
+        self.capability_store.clear_memory()
+        for pid in pids:
+            self._bump_cred(pid)
+        self.credential_generation += 1
 
     def set_models(self, provider_id: str, ids: Any) -> None:
         self.models[provider_id] = list(ids)
@@ -246,7 +426,7 @@ class AgentConfig:
         self._emit()
 
     def set_effort(self, effort: Any) -> str:
-        """Validate and persist the thinking effort; invalid values keep the current one."""
+        """Validate and persist the thinking effort preference; never overwrites on missing level."""
         value = str(effort or "").strip()
         if value not in EFFORT_LEVELS:
             return self.effort

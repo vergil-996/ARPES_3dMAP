@@ -218,17 +218,26 @@ class AxisAssignmentDialog(QDialog):
         buttons_row.addWidget(self.button_box)
         root.addLayout(buttons_row)
 
-        self.setStyleSheet(
-            f"QDialog {{ background: {theme.BG_2}; color: {theme.TEXT_1}; }}"
-            f"QComboBox, QLineEdit {{ background: {theme.BG_1}; color: {theme.TEXT_1};"
-            f"border: 1px solid {theme.BORDER}; border-radius: 5px; padding: 5px 7px; }}"
-            f"QPushButton {{ background: {theme.BG_3}; color: {theme.TEXT_1};"
-            f"border: 1px solid {theme.BORDER}; border-radius: 5px; padding: 6px 12px; }}"
-        )
+        self.apply_theme()
         self._set_assignment(self._current)
         self.docking_combo.currentIndexChanged.connect(self._update_ok_button)
         self.pan_combo.currentIndexChanged.connect(self._update_ok_button)
         self._update_ok_button()
+
+    def apply_theme(self):
+        self.setStyleSheet(
+            f"QDialog {{ background: {theme.BG_2}; color: {theme.TEXT_1}; }}"
+            f"QComboBox, QLineEdit {{ background: {theme.BG_1}; color: {theme.TEXT_1};"
+            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 5px 7px; }}"
+            "QComboBox { color: palette(text); }"
+            f"QComboBox QAbstractItemView {{ color: palette(text); background: {theme.BG_3};"
+            f"border: 1px solid {theme.BORDER_HEX}; selection-background-color: {theme.BG_4};"
+            "selection-color: palette(text); }"
+            f"QPushButton {{ background: {theme.BG_3}; color: {theme.TEXT_1};"
+            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 6px 12px; }}"
+            f"QPushButton:hover {{ background: {theme.BG_4}; }}"
+            f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}"
+        )
 
     # ------------------------------------------------------------------
     # 状态装载与交互

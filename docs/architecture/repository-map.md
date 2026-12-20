@@ -81,7 +81,7 @@ flowchart LR
 | `builtin.calibration` | `calibration/` | 动量与能量定标对话框、快照、运行时与注册表。 |
 | `builtin.persistence` | `persistence/` | `core.persistence` 服务、Schema 8 配方读写与缺失插件占位页型。 |
 | `builtin.export` | `export/` | `core.export` 服务与导出器（表格、出版图、定标数据体、Blender 工程）、导出界面。 |
-| `builtin.agent` | `agent/` | Agent 2.0：`core.agent` 服务、对话窗口（`dialog`）、控制器、工具目录（`tools`）、授权（`auth`）、会话（`sessions`）、Skill（`skills`）、制作工程（`projects`）、自测、一次性计算隔离（`sandbox` / `one_shot`）、本地 MCP（`mcp` / `mcp_bridge`）、灯珠与导出。 |
+| `builtin.agent` | `agent/` | Agent 2.0：`core.agent` 服务、对话窗口（`dialog`）、控制器、任务状态与关注度汇总（`task_state`）、内部需求检查（`requirements`）、卡片流程（`card_flow`）、目标验真（`goal_verification`）、工具分发与调用上下文（`tool_dispatch`）、同批只读调度（`read_batch`）、模型能力与预设（`model_capabilities`）、Chat Completions 适配（`deepseek`）、工具目录（`tools`）、授权（`auth`）、会话（`sessions`）、Skill（`skills`）、制作工程（`projects`）、自测、一次性计算隔离（`sandbox` / `one_shot`）、本地 MCP（`mcp` / `mcp_bridge`）、浮标与导出。 |
 
 ## 外部插件 `plugins/`
 

@@ -14,11 +14,13 @@ import json
 import os
 import re
 import shutil
+import stat
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from bandscope.contracts.errors import ErrorCode
 from bandscope.contracts.plugin import (
@@ -38,6 +40,24 @@ REVISIONS_DIRNAME = ".revisions"
 MAX_REVISIONS = 50
 MAX_PROJECT_FILES = 512
 MAX_PROJECT_BYTES = 64 * 1024 * 1024
+MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_ROOT_LOCKS_GUARD = threading.Lock()
+_ROOT_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _lock_for_root(root: Path) -> threading.RLock:
+    try:
+        key = os.path.normcase(os.path.normpath(str(root.resolve(strict=False))))
+    except OSError:
+        key = os.path.normcase(os.path.normpath(str(root)))
+    with _ROOT_LOCKS_GUARD:
+        lock = _ROOT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ROOT_LOCKS[key] = lock
+        return lock
 
 IGNORED_DIR_NAMES = frozenset({
     "__pycache__",
@@ -139,6 +159,137 @@ LEGACY_IMPORT_PREFIXES: Tuple[str, ...] = (
 _BLOCKING_EXIT_CALLS = frozenset({"sys.exit", "os._exit"})
 _DANGEROUS_GLOBAL_HOOKS = frozenset({"sys.excepthook", "os.kill"})
 
+PRIVATE_IMPORT_PREFIXES: Tuple[str, ...] = (
+    "bandscope.app",
+    "bandscope.builtin",
+    "bandscope.kernel",
+    "bandscope.rendering.render_core",
+)
+
+_BLOCKING_CALL_TARGETS = frozenset({
+    "time.sleep",
+    "subprocess.run",
+    "subprocess.check_call",
+    "subprocess.check_output",
+    "urllib.request.urlopen",
+    "PyQt5.QtCore.QThread.sleep",
+    "PyQt5.QtCore.QThread.msleep",
+    "PyQt5.QtCore.QThread.usleep",
+    "QtCore.QThread.sleep",
+    "QtCore.QThread.msleep",
+    "QtCore.QThread.usleep",
+    "QThread.sleep",
+    "QThread.msleep",
+    "QThread.usleep",
+})
+
+_OPEN_CALL_TARGETS = frozenset({"open", "io.open"})
+_JSON_CALL_TARGETS = frozenset({"json.loads", "json.load"})
+_BROAD_EXCEPTIONS = frozenset({"Exception", "BaseException"})
+_OS_EXCEPTIONS = frozenset({"OSError", "IOError", "FileNotFoundError", "PermissionError", *_BROAD_EXCEPTIONS})
+_JSON_EXCEPTIONS = frozenset({"ValueError", "JSONDecodeError", "json.JSONDecodeError", *_BROAD_EXCEPTIONS})
+
+
+def _segment_matches(name: str, prefix: str) -> bool:
+    return name == prefix or name.startswith(prefix + ".")
+
+
+def _char_column(source_lines: Sequence[str], lineno: Optional[int], col_offset: Optional[int]) -> Optional[int]:
+    """Convert Python AST UTF-8 byte col_offset to 1-based Unicode character column."""
+    if lineno is None or lineno < 1:
+        return None
+    if col_offset is None or col_offset < 0:
+        return None
+    if lineno <= len(source_lines):
+        raw_line = source_lines[lineno - 1].encode("utf-8", errors="replace")
+        try:
+            return len(raw_line[:col_offset].decode("utf-8", errors="replace")) + 1
+        except Exception:
+            return col_offset + 1
+    return col_offset + 1
+
+
+def _make_diagnostic(
+    rule_id: str,
+    severity: str,
+    path: str,
+    line: Optional[int],
+    column: Optional[int],
+    message: str,
+    suggestion: str,
+) -> Dict[str, Any]:
+    return {
+        "rule_id": str(rule_id),
+        "severity": "error" if severity == "error" else "warning",
+        "path": str(path).replace("\\", "/"),
+        "line": int(line) if isinstance(line, int) and line >= 1 else None,
+        "column": int(column) if isinstance(column, int) and column >= 1 else None,
+        "message": str(message),
+        "suggestion": str(suggestion),
+    }
+
+
+def _build_import_aliases(tree: ast.Module) -> Dict[str, str]:
+    """Map local names to fully qualified module/symbol paths from module-level imports."""
+    aliases: Dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if alias.asname:
+                    aliases[local] = alias.name
+                else:
+                    aliases[local] = local
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local = alias.asname or alias.name
+                    aliases[local] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def _resolve_dotted(node: ast.AST, aliases: Mapping[str, str]) -> str:
+    dotted = _dotted_name(node)
+    if not dotted:
+        return ""
+    parts = dotted.split(".")
+    head = parts[0]
+    if head in aliases:
+        resolved = aliases[head]
+        return ".".join([resolved] + parts[1:]) if len(parts) > 1 else resolved
+    return dotted
+
+
+def _exception_names_from_handler(handler: ast.ExceptHandler, aliases: Mapping[str, str]) -> Optional[set]:
+    """Return caught exception names, or None when bare except (catches everything)."""
+    if handler.type is None:
+        return None
+    names: set = set()
+    items = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    for item in items:
+        dotted = _resolve_dotted(item, aliases)
+        if dotted:
+            names.add(dotted)
+            names.add(dotted.rsplit(".", 1)[-1])
+    return names
+
+
+def _handler_covers(active_handlers: Sequence[Optional[set]], expected: set) -> bool:
+    for names in active_handlers:
+        if names is None:
+            return True
+        if names & expected:
+            return True
+    return False
+
+
+def _is_pyqt_slot_decorator(dec: ast.AST, aliases: Mapping[str, str]) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    resolved = _resolve_dotted(target, aliases)
+    return resolved == "pyqtSlot" or resolved.endswith(".pyqtSlot")
+
 
 def _dotted_name(node: ast.AST) -> str:
     parts: List[str] = []
@@ -152,46 +303,261 @@ def _dotted_name(node: ast.AST) -> str:
     return ""
 
 
-def _scan_ast_safety(source: str, relative: str) -> Tuple[List[str], List[str]]:
-    """轻量 AST 安全与兼容检查：返回 (阻断问题, 告警)。"""
+def _scan_ast_safety(
+    source: str,
+    relative: str,
+    *,
+    plugin_id: str = "",
+    entry_class: str = "",
+) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
+    """轻量 AST 安全与兼容检查：返回 (阻断问题, 告警, 结构化诊断)。"""
     problems: List[str] = []
     warnings: List[str] = []
+    diagnostics: List[Dict[str, Any]] = []
     try:
         tree = ast.parse(source, filename=relative)
     except SyntaxError:
-        return problems, warnings
+        return problems, warnings, diagnostics
+
+    source_lines = source.splitlines()
+    aliases = _build_import_aliases(tree)
+
+    def _add_error(rule_id: str, node: ast.AST, message: str, suggestion: str) -> None:
+        line = getattr(node, "lineno", None)
+        col = _char_column(source_lines, line, getattr(node, "col_offset", None))
+        problems.append(message)
+        diagnostics.append(_make_diagnostic(rule_id, "error", relative, line, col, message, suggestion))
+
+    def _add_warning(rule_id: str, node: ast.AST, message: str, suggestion: str) -> None:
+        line = getattr(node, "lineno", None)
+        col = _char_column(source_lines, line, getattr(node, "col_offset", None))
+        warnings.append(message)
+        diagnostics.append(_make_diagnostic(rule_id, "warning", relative, line, col, message, suggestion))
 
     def _matches_legacy(name: str) -> bool:
-        return any(name == prefix or name.startswith(prefix + ".") for prefix in LEGACY_IMPORT_PREFIXES)
+        return any(_segment_matches(name, prefix) for prefix in LEGACY_IMPORT_PREFIXES)
+
+    def _is_private_module(name: str) -> Optional[str]:
+        for prefix in PRIVATE_IMPORT_PREFIXES:
+            if _segment_matches(name, prefix):
+                return prefix
+        if name.startswith("plugins."):
+            parts = name.split(".")
+            if len(parts) >= 2:
+                other_id = parts[1]
+                if other_id and (not plugin_id or other_id != plugin_id):
+                    return f"plugins.{other_id}"
+        return None
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _matches_legacy(alias.name):
-                    problems.append(f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{alias.name}")
+                    _add_error(
+                        "legacy_import", node,
+                        f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{alias.name}",
+                        "请改用 bandscope.contracts.* 公共契约或通过 PluginContext 获取服务。",
+                    )
+                else:
+                    private = _is_private_module(alias.name)
+                    if private is not None:
+                        _add_error(
+                            "private_import", node,
+                            f"{relative} 第 {node.lineno} 行直接导入了宿主私有模块或其他插件：{alias.name}",
+                            "请改用 bandscope.contracts.* 公共契约、PluginContext 服务或共享控件 bandscope.ui。",
+                        )
         elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module and _matches_legacy(node.module):
-                problems.append(f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{node.module}")
+            if node.level == 0 and node.module:
+                if _matches_legacy(node.module):
+                    _add_error(
+                        "legacy_import", node,
+                        f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{node.module}",
+                        "请改用 bandscope.contracts.* 公共契约或通过 PluginContext 获取服务。",
+                    )
+                    continue
+                mod_private = _is_private_module(node.module)
+                if mod_private is not None:
+                    _add_error(
+                        "private_import", node,
+                        f"{relative} 第 {node.lineno} 行直接导入了宿主私有模块或其他插件：{node.module}",
+                        "请改用 bandscope.contracts.* 公共契约、PluginContext 服务或共享控件 bandscope.ui。",
+                    )
+                    continue
+                # Split imports: e.g. `from bandscope import builtin` / `from bandscope.rendering import render_core` / `from plugins import other`
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    combined = f"{node.module}.{alias.name}"
+                    if _matches_legacy(combined):
+                        _add_error(
+                            "legacy_import", node,
+                            f"{relative} 第 {node.lineno} 行导入了已移除的 1.x 旧模块：{combined}",
+                            "请改用 bandscope.contracts.* 公共契约或通过 PluginContext 获取服务。",
+                        )
+                    elif _is_private_module(combined) is not None:
+                        _add_error(
+                            "private_import", node,
+                            f"{relative} 第 {node.lineno} 行直接导入了宿主私有模块或其他插件：{combined}",
+                            "请改用 bandscope.contracts.* 公共契约、PluginContext 服务或共享控件 bandscope.ui。",
+                        )
         elif isinstance(node, ast.Call):
             dotted = _dotted_name(node.func)
             if dotted in _BLOCKING_EXIT_CALLS:
-                problems.append(f"{relative} 第 {node.lineno} 行调用了 {dotted}()，插件不得终止宿主进程。")
+                _add_error(
+                    "process_exit", node,
+                    f"{relative} 第 {node.lineno} 行调用了 {dotted}()，插件不得终止宿主进程。",
+                    "请移除退出调用，改为返回错误状态或通过异常/消息向用户报告。",
+                )
             elif dotted == "qInstallMessageHandler" or dotted.endswith(".qInstallMessageHandler"):
-                warnings.append(f"{relative} 第 {node.lineno} 行调用了 {dotted}()，可能覆盖宿主 Qt 日志钩子。")
+                _add_warning(
+                    "global_hook", node,
+                    f"{relative} 第 {node.lineno} 行调用了 {dotted}()，可能覆盖宿主 Qt 日志钩子。",
+                    "请使用标准 logging 或 PluginContext 日志接口，避免替换全局 Qt 日志钩子。",
+                )
             elif dotted in _DANGEROUS_GLOBAL_HOOKS:
-                warnings.append(f"{relative} 第 {node.lineno} 行调用了 {dotted}()，可能影响宿主进程稳定性。")
+                _add_warning(
+                    "global_hook", node,
+                    f"{relative} 第 {node.lineno} 行调用了 {dotted}()，可能影响宿主进程稳定性。",
+                    "请移除对宿主进程级钩子或信号的控制。",
+                )
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if _dotted_name(target) == "sys.excepthook":
-                    warnings.append(f"{relative} 第 {node.lineno} 行改写了 sys.excepthook，可能覆盖宿主崩溃拦截钩子。")
+                    _add_warning(
+                        "global_hook", node,
+                        f"{relative} 第 {node.lineno} 行改写了 sys.excepthook，可能覆盖宿主崩溃拦截钩子。",
+                        "请移除对 sys.excepthook 的改写，在插件自身边界捕获并报告异常。",
+                    )
 
     # 仅对模块顶层的 exit() / quit() 报错，避免误伤类方法或普通测试代码。
     for stmt in tree.body:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
             if isinstance(stmt.value.func, ast.Name) and stmt.value.func.id in ("exit", "quit"):
-                problems.append(f"{relative} 第 {stmt.lineno} 行顶层调用了 {stmt.value.func.id}()，插件不得终止宿主进程。")
+                _add_error(
+                    "process_exit", stmt,
+                    f"{relative} 第 {stmt.lineno} 行顶层调用了 {stmt.value.func.id}()，插件不得终止宿主进程。",
+                    "请移除顶层退出调用。",
+                )
 
-    return problems, warnings
+    # Helper: walk statements inside a function without descending into nested def/async def/lambda/class.
+    def _walk_direct_blocking(stmts: Sequence[ast.stmt]) -> None:
+        stack: List[ast.AST] = list(reversed(stmts))
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            if isinstance(cur, ast.Call):
+                resolved = _resolve_dotted(cur.func, aliases)
+                if resolved in _BLOCKING_CALL_TARGETS:
+                    _add_warning(
+                        "blocking_activate", cur,
+                        f"{relative} 第 {cur.lineno} 行在 activate() 中同步调用了可能阻塞主线程的 {resolved}()。",
+                        "请将耗时等待或外部调用移至后台任务或定时回调，避免阻塞宿主启动与界面响应。",
+                    )
+            for child in reversed(list(ast.iter_child_nodes(cur))):
+                stack.append(child)
+
+    def _walk_slot_unguarded(stmts: Sequence[ast.stmt], active_handlers: Tuple[Optional[set], ...]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Try):
+                new_handlers = tuple(
+                    _exception_names_from_handler(h, aliases) for h in stmt.handlers
+                )
+                # Note: try/finally with NO except handlers adds nothing to active_handlers!
+                body_handlers = active_handlers + new_handlers if new_handlers else active_handlers
+                _walk_slot_unguarded(stmt.body, body_handlers)
+                for h in stmt.handlers:
+                    _walk_slot_unguarded(h.body, active_handlers)
+                _walk_slot_unguarded(stmt.orelse, active_handlers)
+                _walk_slot_unguarded(stmt.finalbody, active_handlers)
+                continue
+            if isinstance(stmt, ast.Raise):
+                expected: set = set(_BROAD_EXCEPTIONS)
+                if isinstance(stmt.exc, ast.Call):
+                    rname = _resolve_dotted(stmt.exc.func, aliases)
+                    if rname:
+                        expected.add(rname)
+                        expected.add(rname.rsplit(".", 1)[-1])
+                elif isinstance(stmt.exc, (ast.Name, ast.Attribute)):
+                    rname = _resolve_dotted(stmt.exc, aliases)
+                    if rname:
+                        expected.add(rname)
+                        expected.add(rname.rsplit(".", 1)[-1])
+                if not _handler_covers(active_handlers, expected):
+                    _add_warning(
+                        "unguarded_slot", stmt,
+                        f"{relative} 第 {stmt.lineno} 行 Qt 槽函数中存在未受保护的 raise 语句。",
+                        "请在槽边界捕获具体异常并向用户报告错误状态（不要静默吞掉异常）。",
+                    )
+                continue
+            # Scan expressions inside this statement (skip nested scopes).
+            expr_stack: List[ast.AST] = list(reversed(list(ast.iter_child_nodes(stmt))))
+            body_stmts: List[ast.stmt] = []
+            while expr_stack:
+                cur = expr_stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    continue
+                if isinstance(cur, ast.stmt):
+                    body_stmts.append(cur)
+                    continue
+                if isinstance(cur, ast.Call):
+                    resolved = _resolve_dotted(cur.func, aliases)
+                    if resolved in _OPEN_CALL_TARGETS and not _handler_covers(active_handlers, _OS_EXCEPTIONS):
+                        _add_warning(
+                            "unguarded_slot", cur,
+                            f"{relative} 第 {cur.lineno} 行 Qt 槽函数中调用了 {resolved}() 但未捕获文件异常。",
+                            "请在槽边界捕获 OSError 等具体异常并向用户报告错误状态，禁止静默忽略异常。",
+                        )
+                    elif resolved in _JSON_CALL_TARGETS and not _handler_covers(active_handlers, _JSON_EXCEPTIONS):
+                        _add_warning(
+                            "unguarded_slot", cur,
+                            f"{relative} 第 {cur.lineno} 行 Qt 槽函数中调用了 {resolved}() 但未捕获 JSON 解析异常。",
+                            "请在槽边界捕获 ValueError / json.JSONDecodeError 并向用户报告错误状态，禁止静默忽略异常。",
+                        )
+                for child in reversed(list(ast.iter_child_nodes(cur))):
+                    expr_stack.append(child)
+            if body_stmts:
+                _walk_slot_unguarded(body_stmts, active_handlers)
+
+    # Rule 2: blocking_activate (only in entry class activate() when entry_class is specified)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            if entry_class and node.name == entry_class:
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "activate":
+                        _walk_direct_blocking(item.body)
+            elif not entry_class:
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "activate":
+                        _walk_direct_blocking(item.body)
+
+    # Rule 3: unguarded_slot (@pyqtSlot or same-class .connect(self.method))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            connected_methods: set = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "connect":
+                    for arg in sub.args:
+                        if isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name) and arg.value.id == "self":
+                            connected_methods.add(arg.attr)
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    is_slot = item.name in connected_methods or any(
+                        _is_pyqt_slot_decorator(dec, aliases) for dec in item.decorator_list
+                    )
+                    if is_slot:
+                        _walk_slot_unguarded(item.body, ())
+        elif isinstance(node, ast.FunctionDef):
+            # Module-level function explicitly decorated with @pyqtSlot
+            if any(_is_pyqt_slot_decorator(dec, aliases) for dec in node.decorator_list):
+                # Avoid double-scanning class methods already checked above
+                is_top = node in tree.body
+                if is_top:
+                    _walk_slot_unguarded(node.body, ())
+
+    return problems, warnings, diagnostics
 
 
 @dataclass(frozen=True)
@@ -202,12 +568,14 @@ class ProjectCheck:
     manifest: Optional[PluginManifestV2] = None
     digest: str = ""
     files: Tuple[str, ...] = ()
+    diagnostics: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ok": self.ok,
             "problems": list(self.problems),
             "warnings": list(self.warnings),
+            "diagnostics": [dict(item) for item in self.diagnostics],
             "digest": self.digest,
             "files": list(self.files),
         }
@@ -295,6 +663,75 @@ def _ignored_name(name: str) -> bool:
     return False
 
 
+def decode_strict_utf8(data: bytes) -> Tuple[str, bool]:
+    """Decode strict UTF-8 text (allowing optional BOM, rejecting NUL bytes)."""
+    raw = bytes(data)
+    if b"\x00" in raw:
+        raise ProjectError("unsupported_text", "文件包含 NUL 字节，不支持作为文本读取或编辑。")
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    payload = raw[3:] if has_bom else raw
+    try:
+        return payload.decode("utf-8", errors="strict"), has_bom
+    except UnicodeDecodeError as exc:
+        raise ProjectError("unsupported_text", "文件不是有效的 UTF-8 文本。") from exc
+
+
+def resolve_safe_relative_path(root: Path, relative_path: Any, *, allow_missing: bool = False) -> Tuple[str, Path]:
+    """Strictly validate a project-relative POSIX path and verify no symlink/junction/escape."""
+    root = Path(root)
+    if not isinstance(relative_path, str):
+        raise ProjectError("invalid", "文件相对路径必须是字符串。")
+    if (not relative_path or relative_path.strip() != relative_path
+            or relative_path.startswith(("/", "\\")) or relative_path.endswith(("/", "\\"))
+            or "\\" in relative_path or ":" in relative_path
+            or any(ord(ch) < 32 for ch in relative_path)):
+        raise ProjectError("invalid", "非法文件相对路径。")
+    parts = relative_path.split("/")
+    for index, part in enumerate(parts):
+        if not part or part in (".", ".."):
+            raise ProjectError("invalid", "非法文件相对路径。")
+        if part.startswith("."):
+            raise ProjectError("invalid", "不允许访问隐藏路径。")
+        if index < len(parts) - 1 and part in IGNORED_DIR_NAMES:
+            raise ProjectError("invalid", "不允许访问保留路径。")
+    if parts[0] in IGNORED_DIR_NAMES or parts[-1] in IGNORED_FILENAMES:
+        raise ProjectError("invalid", "不允许访问保留路径。")
+    if not root.is_dir():
+        raise ProjectError("not_found", "找不到工程目录。")
+    if _is_symlink_or_junction(root):
+        raise ProjectError("symlink", "工程根目录不能是符号链接或联接点。")
+    try:
+        root_real = root.resolve(strict=True)
+    except OSError as exc:
+        raise ProjectError("invalid", "无法解析工程根目录。") from exc
+    current = root
+    for index, part in enumerate(parts):
+        current = current / part
+        exists = False
+        try:
+            current.lstat()
+            exists = True
+        except OSError:
+            exists = False
+        if exists:
+            if _is_symlink_or_junction(current):
+                raise ProjectError("symlink", "工程路径不能包含符号链接或联接点。")
+            if index < len(parts) - 1 and not current.is_dir():
+                raise ProjectError("invalid", "目标父路径不是目录。")
+    try:
+        target_real = current.resolve(strict=False)
+    except OSError as exc:
+        raise ProjectError("invalid", "无法解析目标文件路径。") from exc
+    if target_real == root_real or not target_real.is_relative_to(root_real):
+        raise ProjectError("invalid", "文件路径越界。")
+    if not allow_missing:
+        if not current.is_file():
+            raise ProjectError("not_found", f"找不到文件：{relative_path}")
+    elif current.exists() and not current.is_file():
+        raise ProjectError("invalid", f"目标路径不是普通文件：{relative_path}")
+    return relative_path, current
+
+
 def _is_symlink_or_junction(path: Path) -> bool:
     try:
         if path.is_symlink():
@@ -308,6 +745,15 @@ def _is_symlink_or_junction(path: Path) -> bool:
                 return True
         except OSError:
             return True
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    except OSError:
+        return True
     return False
 
 
@@ -315,9 +761,22 @@ def _read_tree(root: Path, *, enforce_limits: bool = True, reject_symlinks: bool
     root = Path(root)
     if not root.is_dir():
         raise ProjectError("not_found", f"找不到目录：{root}")
+    if reject_symlinks and _is_symlink_or_junction(root):
+        raise ProjectError("symlink", "工程根目录不能是符号链接或联接点。")
+    root_real: Optional[Path] = None
+    if reject_symlinks:
+        try:
+            root_real = root.resolve(strict=True)
+        except OSError as exc:
+            raise ProjectError("invalid", "无法解析工程根目录。") from exc
     files: Dict[str, bytes] = {}
     total = 0
-    for current, dirnames, filenames in os.walk(root):
+
+    def _on_walk_error(exc: OSError) -> None:
+        if reject_symlinks:
+            raise ProjectError("invalid", f"扫描工程目录失败：{exc.strerror or type(exc).__name__}") from exc
+
+    for current, dirnames, filenames in os.walk(root, onerror=_on_walk_error, followlinks=False):
         current_path = Path(current)
         kept_dirs: List[str] = []
         for name in sorted(dirnames):
@@ -326,7 +785,7 @@ def _read_tree(root: Path, *, enforce_limits: bool = True, reject_symlinks: bool
                 continue
             if _is_symlink_or_junction(full):
                 if reject_symlinks:
-                    raise ProjectError("symlink", f"工程不能包含符号链接或联接点：{full}")
+                    raise ProjectError("symlink", f"工程不能包含符号链接或联接点：{full.name}")
                 continue
             kept_dirs.append(name)
         dirnames[:] = kept_dirs
@@ -336,9 +795,16 @@ def _read_tree(root: Path, *, enforce_limits: bool = True, reject_symlinks: bool
             full = current_path / name
             if _is_symlink_or_junction(full):
                 if reject_symlinks:
-                    raise ProjectError("symlink", f"工程不能包含符号链接或联接点：{full}")
+                    raise ProjectError("symlink", f"工程不能包含符号链接或联接点：{full.name}")
                 continue
             relative = full.relative_to(root).as_posix()
+            if root_real is not None:
+                try:
+                    full_real = full.resolve(strict=True)
+                except OSError as exc:
+                    raise ProjectError("invalid", f"无法解析文件 {relative}。") from exc
+                if not full_real.is_relative_to(root_real):
+                    raise ProjectError("invalid", f"文件路径越界：{relative}")
             try:
                 data = full.read_bytes()
             except OSError as exc:
@@ -388,46 +854,99 @@ def check_project_directory(
     """静态检查工程目录（清单、入口、语法、链接、大小、依赖），不导入任何代码。"""
     root = Path(directory)
     problems: List[str] = []
+    diagnostics: List[Dict[str, Any]] = []
     if not root.is_dir():
-        return ProjectCheck(ok=False, problems=(f"找不到工程目录：{root}",))
+        msg = f"找不到工程目录：{root}"
+        return ProjectCheck(
+            ok=False,
+            problems=(msg,),
+            diagnostics=(_make_diagnostic("project_missing", "error", "", None, None, "找不到工程目录。", "请核实工程路径是否存在。"),),
+        )
     try:
         files = _read_tree(root, enforce_limits=True, reject_symlinks=True)
     except ProjectError as exc:
-        return ProjectCheck(ok=False, problems=(exc.message,))
+        return ProjectCheck(
+            ok=False,
+            problems=(exc.message,),
+            diagnostics=(_make_diagnostic("project_invalid", "error", "", None, None, exc.message, "请检查工程目录结构与符号链接限制。"),),
+        )
     manifest: Optional[PluginManifestV2] = None
     loaded = manifest_module.load_manifest_dir(root, origin=PluginOrigin.LOCAL_UNSIGNED, app_version=app_version)
     if not loaded.ok or loaded.manifest is None:
-        problems.append(f"{loaded.code}: {loaded.message}")
+        msg = f"{loaded.code}: {loaded.message}"
+        problems.append(msg)
+        diagnostics.append(_make_diagnostic(
+            str(loaded.code or "manifest_invalid"), "error", "plugin.json", None, None, msg,
+            "请按 2.0 清单规范修正 plugin.json。",
+        ))
     else:
         manifest = loaded.manifest
         if expected_plugin_id is not None and manifest.id != expected_plugin_id:
-            problems.append(f"工程目录 {root.name} 与清单 id {manifest.id} 不一致。")
-    entry_module, _symbol = ("", "")
+            msg = f"工程目录 {root.name} 与清单 id {manifest.id} 不一致。"
+            problems.append(msg)
+            diagnostics.append(_make_diagnostic(
+                "plugin_id_mismatch", "error", "plugin.json", None, None, msg,
+                "请保持工程目录名与 plugin.json 中的 id 一致。",
+            ))
+    entry_module, entry_symbol = ("", "")
     if manifest is not None:
-        entry_module, _symbol = manifest_module.split_entry_point(manifest)
+        entry_module, entry_symbol = manifest_module.split_entry_point(manifest)
+    entry_rel = f"{entry_module.replace('.', '/')}.py" if entry_module else ""
+    effective_pid = manifest.id if manifest is not None else (expected_plugin_id or "")
     warnings: List[str] = []
     for relative, data in files.items():
         if relative.endswith(".py"):
             source = data.decode("utf-8-sig", errors="replace")
             try:
-                compile(source, str(root / relative), "exec", dont_inherit=True)
+                compile(source, relative, "exec", dont_inherit=True)
             except SyntaxError as exc:
-                problems.append(f"{relative} 语法错误：第 {exc.lineno} 行 {exc.msg}")
+                msg = f"{relative} 语法错误：第 {exc.lineno} 行 {exc.msg}"
+                problems.append(msg)
+                diagnostics.append(_make_diagnostic(
+                    "syntax_error", "error", relative, exc.lineno, exc.offset, msg,
+                    "请修正 Python 语法错误后重新检查。",
+                ))
             else:
-                ast_problems, ast_warnings = _scan_ast_safety(source, relative)
+                target_entry_class = entry_symbol if (entry_rel and relative == entry_rel) else ""
+                ast_problems, ast_warnings, ast_diags = _scan_ast_safety(
+                    source, relative,
+                    plugin_id=effective_pid,
+                    entry_class=target_entry_class,
+                )
                 problems.extend(ast_problems)
                 warnings.extend(ast_warnings)
+                diagnostics.extend(ast_diags)
         if relative == "plugin.json":
             continue
         # 禁止夹带主程序已提供的依赖（顶层同名模块或目录）。
         head = relative.split("/")[0]
         stem = head.split(".")[0]
         if stem in FORBIDDEN_BUNDLED_LIBRARIES:
-            problems.append(f"工程不能自带主程序已提供的依赖：{head}")
-    if manifest is not None:
-        entry_rel = f"{entry_module.replace('.', '/')}.py"
-        if entry_rel not in files:
-            problems.append(f"找不到入口模块：{entry_rel}")
+            msg = f"工程不能自带主程序已提供的依赖：{head}"
+            problems.append(msg)
+            diagnostics.append(_make_diagnostic(
+                "forbidden_bundled_library", "error", relative, None, None, msg,
+                "请移除自带的宿主公共库，直接从运行环境导入。",
+            ))
+    if manifest is not None and entry_rel not in files:
+        msg = f"找不到入口模块：{entry_rel}"
+        problems.append(msg)
+        diagnostics.append(_make_diagnostic(
+            "missing_entry_module", "error", entry_rel, None, None, msg,
+            "请确认 plugin.json 的 entry_point 指向工程内存在的模块。",
+        ))
+    # Sort and deduplicate diagnostics deterministically.
+    seen_diags: set = set()
+    ordered_diags: List[Dict[str, Any]] = []
+    for item in sorted(
+        diagnostics,
+        key=lambda d: (str(d.get("path") or ""), int(d.get("line") or 0), int(d.get("column") or 0), str(d.get("rule_id") or "")),
+    ):
+        key = (item.get("rule_id"), item.get("severity"), item.get("path"), item.get("line"), item.get("column"), item.get("message"))
+        if key in seen_diags:
+            continue
+        seen_diags.add(key)
+        ordered_diags.append(item)
     return ProjectCheck(
         ok=not problems,
         problems=tuple(problems),
@@ -435,6 +954,7 @@ def check_project_directory(
         manifest=manifest,
         digest=files_digest(files),
         files=tuple(sorted(files)),
+        diagnostics=tuple(ordered_diags),
     )
 
 
@@ -488,20 +1008,23 @@ class ProjectStore:
                 pass
         return revisions
 
-    def _snapshot(self, plugin_id: str, root: Path, *, summary: str, ok: bool) -> RevisionInfo:
+    def _snapshot(self, plugin_id: str, root: Path, *, summary: str, ok: bool,
+                  raise_on_error: bool = False) -> RevisionInfo:
         payload = self._read_index()
         entry = self._entry(payload, plugin_id, create=True)
         assert entry is not None
         revisions = [item for item in entry.get("revisions", []) if isinstance(item, dict)]
         next_revision = max([int(item.get("revision") or 0) for item in revisions] or [0]) + 1
         try:
-            files = _read_tree(root, enforce_limits=False)
+            files = _read_tree(root, enforce_limits=False, reject_symlinks=raise_on_error)
             digest = files_digest(files)
             revision_dir = self._revision_dir(plugin_id, next_revision)
             if revision_dir.exists():
                 shutil.rmtree(revision_dir, ignore_errors=True)
             _write_tree(revision_dir, files)
-        except ProjectError:
+        except (ProjectError, OSError):
+            if raise_on_error:
+                raise
             digest = ""
         stamp = _now()
         record = {
@@ -680,6 +1203,160 @@ class ProjectStore:
         self._snapshot(pid, root, summary="create", ok=True)
         return self.get(pid)
 
+    def read_file_bytes_checked(
+        self,
+        plugin_id: str,
+        relative: str,
+        *,
+        max_bytes: Optional[int] = None,
+    ) -> Tuple[str, bytes, str]:
+        """Read raw bytes strictly inside the project root (no links, no escapes, optional size cap)."""
+        root = self._project_dir(plugin_id)
+        rel, target = resolve_safe_relative_path(root, relative, allow_missing=False)
+        if max_bytes is not None:
+            try:
+                size = target.stat().st_size
+            except OSError as exc:
+                raise ProjectError("invalid", f"无法读取文件信息：{rel}") from exc
+            if size > int(max_bytes):
+                raise ProjectError("limit", f"文件 {rel} 大小超过文本上限（{int(max_bytes)} 字节）。")
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            raise ProjectError("invalid", f"无法读取文件：{rel}") from exc
+        if max_bytes is not None and len(data) > int(max_bytes):
+            raise ProjectError("limit", f"文件 {rel} 大小超过文本上限（{int(max_bytes)} 字节）。")
+        return rel, data, file_sha256(data)
+
+    def scan_files(self, plugin_id: str) -> Tuple[Dict[str, bytes], str]:
+        """Strictly read project files enforcing limits and rejecting symlinks/junctions/escapes."""
+        root = self._project_dir(plugin_id)
+        if not root.is_dir():
+            raise ProjectError("not_found", f"找不到插件工程「{plugin_id}」。")
+        files = _read_tree(root, enforce_limits=True, reject_symlinks=True)
+        return files, files_digest(files)
+
+    def replace_file_with_baseline(
+        self,
+        plugin_id: str,
+        relative: str,
+        *,
+        expected_baseline: str,
+        transform: Callable[[bytes], bytes],
+        summary: str = "edit",
+        max_bytes: int = MAX_TEXT_FILE_BYTES,
+        before_commit: Optional[Callable[[str, str, str], None]] = None,
+    ) -> WriteResult:
+        """Atomically edit an existing file under a per-root lock with strict file-digest baseline check."""
+        lock = _lock_for_root(self.root)
+        with lock:
+            root = self._project_dir(plugin_id)
+            if not root.is_dir():
+                raise ProjectError("not_found", f"找不到插件工程「{plugin_id}」。")
+            rel, target = resolve_safe_relative_path(root, relative, allow_missing=False)
+            try:
+                size = target.stat().st_size
+            except OSError as exc:
+                raise ProjectError("invalid", f"无法读取文件信息：{rel}") from exc
+            if size > int(max_bytes):
+                raise ProjectError("limit", f"文件 {rel} 大小超过编辑上限（{int(max_bytes)} 字节）。")
+            try:
+                old_bytes = target.read_bytes()
+            except OSError as exc:
+                raise ProjectError("invalid", f"无法读取文件：{rel}") from exc
+            if len(old_bytes) > int(max_bytes):
+                raise ProjectError("limit", f"文件 {rel} 大小超过编辑上限（{int(max_bytes)} 字节）。")
+            current_file = file_sha256(old_bytes)
+            if str(expected_baseline) != current_file:
+                raise ProjectError(
+                    "conflict",
+                    f"文件 {rel} 在基线之外被修改，写入已拒绝（不静默覆盖）。",
+                    details={
+                        "current_file_digest": current_file,
+                        "expected_baseline": str(expected_baseline),
+                    },
+                )
+            new_bytes = bytes(transform(old_bytes))
+            if len(new_bytes) > int(max_bytes):
+                raise ProjectError("limit", f"修改后文件 {rel} 大小超过编辑上限（{int(max_bytes)} 字节）。")
+            new_digest = file_sha256(new_bytes)
+            # Re-verify root, parents, and target right before committing.
+            rel, target = resolve_safe_relative_path(root, rel, allow_missing=False)
+            if before_commit is not None:
+                before_commit(rel, current_file, new_digest)
+            _atomic_write(target, new_bytes)
+            try:
+                revision = self._snapshot(plugin_id, root, summary=summary, ok=True, raise_on_error=True)
+            except BaseException as exc:
+                raise ProjectError(
+                    "write_unknown",
+                    f"文件 {rel} 已尝试写入，但修订快照或索引记录失败，请核实后重试。",
+                    details={
+                        "project_id": plugin_id,
+                        "path": rel,
+                        "old_file_digest": current_file,
+                        "expected_new_digest": new_digest,
+                    },
+                ) from exc
+            return WriteResult(
+                relative=rel,
+                digest=new_digest,
+                project_digest=revision.digest,
+                revision=revision.revision,
+                created=False,
+            )
+
+    def verify_edit_outcome(
+        self,
+        plugin_id: str,
+        relative: str,
+        expected_new_digest: str,
+        *,
+        revision: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Confirm an uncertain edit ONLY when both the live file and revision snapshot match."""
+        expected = str(expected_new_digest or "").strip()
+        if not expected:
+            return {"confirmed": False, "file_matches": False, "revision_matches": False, "revision": None}
+        actual_digest = ""
+        file_matches = False
+        try:
+            rel, _data, actual_digest = self.read_file_bytes_checked(plugin_id, relative)
+            file_matches = (actual_digest == expected)
+        except ProjectError:
+            rel = str(relative or "")
+            file_matches = False
+        matched_revision: Optional[int] = None
+        revision_digest = ""
+        revision_matches = False
+        try:
+            revs = list(reversed(self.revisions(plugin_id)))
+            candidates = [int(revision)] if revision is not None else [item.revision for item in revs if item.ok]
+            for rev_no in candidates:
+                rev_dir = self._revision_dir(plugin_id, rev_no)
+                if not rev_dir.is_dir():
+                    continue
+                try:
+                    _rrel, rev_target = resolve_safe_relative_path(rev_dir, rel, allow_missing=False)
+                    rev_digest = file_sha256(rev_target.read_bytes())
+                except (ProjectError, OSError):
+                    continue
+                if rev_digest == expected:
+                    matched_revision = rev_no
+                    revision_digest = rev_digest
+                    revision_matches = True
+                    break
+        except Exception:
+            revision_matches = False
+        return {
+            "confirmed": bool(file_matches and revision_matches),
+            "file_matches": file_matches,
+            "revision_matches": revision_matches,
+            "revision": matched_revision,
+            "actual_file_digest": actual_digest,
+            "revision_file_digest": revision_digest,
+        }
+
     def read_file(self, plugin_id: str, relative: str, *, encoding: Optional[str] = None) -> Any:
         root = self._project_dir(plugin_id)
         rel = validate_relative_path(relative)
@@ -844,10 +1521,11 @@ class ProjectStore:
             check = check_project_directory(staging, app_version=self.app_version, expected_plugin_id=plugin_id)
             if not check.ok or check.manifest is None:
                 problems = "；".join(check.problems[:3])
+                diag_rules = {str(item.get("rule_id") or "") for item in check.diagnostics if item.get("severity") == "error"}
                 code = "invalid"
-                if "reserved" in problems or "builtin." in problems:
+                if "reserved_plugin_id" in diag_rules or "reserved_plugin_id:" in problems:
                     code = "reserved"
-                elif "legacy_api_unsupported" in problems:
+                elif "legacy_api_unsupported" in diag_rules or "legacy_api_unsupported" in problems:
                     code = "legacy_api_unsupported"
                 raise ProjectError(code, f"导入的工程未通过静态检查：{problems}")
             manifest = check.manifest

@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .tools import LIBRARY_TOOLS, TOOLS
+from .tools import LIBRARY_TOOLS, TOOLS, Rejected
 from bandscope.app_metadata import APP_NAME
 from bandscope.contracts.plugin import PLUGIN_ID_PATTERN
 
@@ -33,6 +33,43 @@ MAX_PROMPTS = 8
 MAX_PROMPT_TEXT = 16 * 1024
 _FINGERPRINT = re.compile(r"[0-9a-f]{16}")
 _MAX_LIST = 1000
+PROJECT_TOOLS = frozenset({
+    "search_project_files", "read_project_file", "write_project_file", "edit_project_file",
+    "delete_project_file", "diff_project", "check_project", "test_project",
+    "test_plugin_interaction", "load_project", "reload_project", "rollback_project",
+})
+
+
+def _valid_project_id(value) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    return text if PLUGIN_ID_PATTERN.fullmatch(text) else ""
+
+
+def infer_session_project_id(session) -> str:
+    """Resolve a session's plugin project from explicit binding, plugin cards, or tool history."""
+    bound = _valid_project_id(getattr(session, "project_id", ""))
+    if bound:
+        return bound
+    for entry in reversed(getattr(session, "entries", None) or ()):
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        if kind == "plugin":
+            found = _valid_project_id(entry.get("project_id"))
+            if found:
+                return found
+            continue
+        if kind != "tool" or str(entry.get("name") or "") not in PROJECT_TOOLS:
+            continue
+        result = entry.get("result")
+        if isinstance(result, dict) and result.get("ok") is False:
+            continue
+        for source in (entry.get("args"), result):
+            if isinstance(source, dict):
+                found = _valid_project_id(source.get("project_id"))
+                if found:
+                    return found
+    return ""
 
 
 def default_root() -> Path:
@@ -84,9 +121,13 @@ def _call(call):
             "function": {"name": function["name"], "arguments": function["arguments"]}}
 
 
+INTERNAL_CHECK_TOOL = "check_requirements"
+INTERNAL_NON_REPLAYABLE_TOOLS = frozenset({INTERNAL_CHECK_TOOL})
+
+
 def _non_replayable(name):
-    """Interaction and retired tools stay visible as history but are never replayed."""
-    if name in LIBRARY_TOOLS:
+    """Interaction, internal-check, and retired tools stay visible as history but are never replayed."""
+    if name in LIBRARY_TOOLS or name in INTERNAL_NON_REPLAYABLE_TOOLS:
         return True
     spec = TOOLS.get(name)
     return bool(spec is not None and spec.interaction)
@@ -256,6 +297,7 @@ def _entry(entry):
             _add(clean, "result_page_id", _short(entry.get("result_page_id"), 128))
             _add(clean, "result_title", _short(entry.get("result_title"), 300))
         if kind == "user":
+            _add(clean, "recipient_key", _short(entry.get("recipient_key"), 64))
             # Keep the fields the controller uses to identify a user message and
             # its task context so reloading a session never creates a second copy.
             _add(clean, "id", _short(entry.get("id"), 200))
@@ -301,6 +343,8 @@ def _entry(entry):
     clean = {"kind": "tool", "name": entry["name"], "args": args, "result": result,
              "summary": entry.get("summary") if isinstance(entry.get("summary"), str) else "",
              "origin": origin, "time": stamp if isinstance(stamp, (int, float)) else 0.0}
+    _add(clean, "recipient_key", _short(entry.get("recipient_key"), 64))
+    _add(clean, "task_id", _short(entry.get("task_id"), 128))
     _add(clean, "call_id", _short(entry.get("call_id"), 200))
     _add(clean, "duration", _seconds(entry.get("duration")))
     if origin == "mcp":
@@ -323,12 +367,44 @@ def _is_finite(value):
 
 _REQUEST_FIELDS = {"started": _is_finite, "ended": _is_finite, "prompt_tokens": _count,
                    "completion_tokens": _count, "total_tokens": _count, "tool_calls": _count,
-                   "images": _count, "finish_reason": _within(32), "error": _within(64)}
+                   "images": _count, "finish_reason": _within(32), "error": _within(64),
+                   "attempt_count": _count, "retry_wait_ms": _count,
+                   "last_retry_reason": _within(64), "http_status": _count,
+                   "usage_source": _within(16), "response_mode": _within(16)}
 _COMPACTION_FIELDS = {"time": _is_finite, "replaced": _count, "summarized": lambda v: isinstance(v, bool),
-                      "summary_tokens": _count}
+                      "summary_tokens": _count, "usage_source": _within(16)}
+_CAP_BOOL_KEYS = ("tool_calling", "vision", "stream_usage")
+_CAP_STR_KEYS = ("preset", "preset_source", "image_role", "reasoning_format", "output_field", "tested_status")
+_CAP_OPT_INT_KEYS = ("context_window", "max_output_tokens")
+
+
+def _capabilities_summary(value):
+    if not isinstance(value, dict):
+        return None
+    clean = {}
+    for key in _CAP_BOOL_KEYS:
+        if key in value and isinstance(value[key], bool):
+            clean[key] = value[key]
+    for key in _CAP_STR_KEYS:
+        if key in value and _within(32)(value[key]):
+            clean[key] = value[key]
+    for key in _CAP_OPT_INT_KEYS:
+        if key in value and (value[key] is None or _count(value[key])):
+            clean[key] = value[key]
+    if "max_retries" in value and _count(value["max_retries"]) and value["max_retries"] <= 2:
+        clean["max_retries"] = value["max_retries"]
+    for key in ("effort_levels", "overridden_fields"):
+        items = value.get(key)
+        if isinstance(items, list) and all(_within(32)(item) for item in items[:32]):
+            clean[key] = items[:32]
+    return clean or None
+
+
 _TURN_FIELDS = {
     "index": _count, "started": _is_finite, "ended": _is_finite, "actor": _within(16),
     "endpoint_host": _within(120), "model": _within(120), "effort": _within(16),
+    "effective_effort": _within(16), "response_mode": _within(16), "usage_source": _within(16),
+    "recipient_key": _within(64),
     "prompt_fingerprint": _within(64), "tool_fingerprint": _within(64),
     "context_window": _count, "steps_limit": _count, "budget": lambda v: v is None or _count(v),
     "chat_only": lambda v: isinstance(v, bool), "grant_mode": _within(16), "source_count": _count,
@@ -365,6 +441,10 @@ def _turn(value):
         elif key == "tools":
             if isinstance(item, list) and all(_within(64)(name) for name in item[:64]):
                 clean[key] = item[:64]
+        elif key == "capabilities":
+            caps = _capabilities_summary(item)
+            if caps is not None:
+                clean[key] = caps
         elif key in _TURN_FIELDS and _TURN_FIELDS[key](item):
             clean[key] = item
     return clean or None
@@ -424,6 +504,34 @@ def _task(value):
     return clean
 
 
+def _legacy_reply_finished(task, entries, turns):
+    """Older writers saved the completed turn before transitioning running → done."""
+    if (not task or task.get("state") != "running" or "phase" in task
+            or task.get("builtin") or task.get("stop_code") or task.get("open_questions")
+            or not entries or not turns or entries[-1].get("kind") != "assistant"
+            or not entries[-1].get("text", "").strip()):
+        return False
+    requests = turns[-1].get("requests") or []
+    if not requests:
+        return False
+    last = requests[-1]
+    if last.get("finish_reason") != "stop" or last.get("error") or last.get("tool_calls") != 0:
+        return False
+    # Require the reply and request to belong to this task, not an earlier turn.
+    updated, ended, replied = map(_stamp, (task.get("updated"), last.get("ended"), entries[-1].get("time")))
+    if None in (updated, ended, replied) or not (0 < updated <= ended <= replied):
+        return False
+    background = task.get("background", {})
+    pending = task.get("pending", [])
+    # A rejected reload produced no write. Keep unresolved writes recoverable.
+    return (isinstance(background, dict) and all(
+        isinstance(job, dict) and job.get("state") == "succeeded" for job in background.values()
+    ) and isinstance(pending, list) and all(
+        isinstance(item, dict) and item.get("status") == "unverified"
+        and item.get("error_code") == "plugin_not_loaded" for item in pending
+    ))
+
+
 @dataclass
 class Session:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -440,14 +548,93 @@ class Session:
     project_id: str = ""                      # bound plugin project in authoring mode
     task: dict | None = None                   # TaskRecord.to_dict() snapshot
     target: dict | None = None                 # pinned 处理对象 (source/page ids + labels)
+    recipient_key: str = ""                    # digest of (provider_id, canonical_endpoint); never full URL
     saved: bool = False
+    recipient_contexts: dict = field(default_factory=dict)
+    archived: bool = False
+
+    def pending_question(self):
+        """Only the unresolved ask_user at the current task's tail may be resumed."""
+        task = self.task or {}
+        if (task.get("state") not in ("waiting_answer", "running", "paused", "done")
+                or task.get("session_id") != self.id or not task.get("id")):
+            return None
+        for entry in reversed(self.entries):
+            if entry.get("kind") == "notice" and entry.get("code") in (
+                    "waiting_question", "answer_supplement", "paused", "resumed"):
+                continue
+            if (entry.get("kind") != "question" or entry.get("status") != "open"
+                    or not isinstance(entry.get("card_id"), str) or not entry["card_id"]
+                    or not entry.get("call_id")):
+                return None
+            if "task_id" in entry:
+                if (entry["task_id"] != task["id"] or entry.get("recipient_key") != self.recipient_key
+                        or task["state"] == "done"):
+                    return None
+            else:
+                # Older builds could record goal completion before a later question.
+                # Do not reactivate a historical card predating this task or its end.
+                created = _stamp(task.get("created"))
+                asked = _stamp(entry.get("time"))
+                if not created or not asked or asked < created:
+                    return None
+                if task["state"] == "done":
+                    finished = _stamp(task.get("updated"))
+                    if not finished or asked <= finished:
+                        return None
+                if self.recipient_contexts:
+                    return None
+            # Older question cards omitted false flags. Normalize only the live copy.
+            try:
+                questions = []
+                for item in entry.get("questions", ()):
+                    question = {"allow_text": False, **item}
+                    question["options"] = [{"recommended": False, **opt} for opt in item["options"]]
+                    questions.append(question)
+                TOOLS["ask_user"].validate({"questions": questions})
+            except (Rejected, KeyError, ValueError, TypeError):
+                return None
+            return {**entry, "questions": questions}
+        return None
+
+    def summary(self):
+        """List metadata only. Do not retain messages, tool results or task evidence here."""
+        task = self.task or {}
+        return {
+            "session_id": self.id, "title": self.title, "work_mode": self.work_mode,
+            "project_id": self.project_id, "inferred_project_id": infer_session_project_id(self),
+            "archived": self.archived, "target": self.target, "updated": self.updated,
+            "tokens": int(self.tokens or 0), "context_tokens": int(self.context_tokens or 0),
+            "state": task.get("state"), "phase": task.get("phase", ""),
+            "stop_code": task.get("stop_code", ""), "next_action": task.get("next_action", ""),
+            "has_task": task.get("state") not in ("done", "stopped", None),
+        }
+
+    def select_recipient(self, key):
+        """Keep the visible timeline shared, but never mix model inputs."""
+        if key == self.recipient_key:
+            return
+        if self.recipient_key:
+            self.recipient_contexts[self.recipient_key] = {
+                "messages": self.messages, "task": self.task, "project_id": self.project_id,
+                "target": self.target, "context_tokens": self.context_tokens,
+            }
+        context = self.recipient_contexts.pop(key, {})
+        self.messages = context.get("messages", [])
+        self.task = context.get("task")
+        self.project_id = context.get("project_id", "")
+        self.target = context.get("target")
+        self.context_tokens = context.get("context_tokens", 0)
+        self.recipient_key = key
+
 
     def to_dict(self):
         return {"version": VERSION, "id": self.id, "title": self.title, "created": self.created,
-                "updated": self.updated, "tokens": self.tokens, "context_tokens": self.context_tokens,
+                "archived": self.archived, "updated": self.updated, "tokens": self.tokens, "context_tokens": self.context_tokens,
                 "messages": self.messages, "entries": self.entries, "turns": self.turns,
                 "prompts": self.prompts, "work_mode": self.work_mode,
-                "project_id": self.project_id, "task": self.task, "target": self.target}
+                "project_id": self.project_id, "task": self.task, "target": self.target,
+                "recipient_key": self.recipient_key, "recipient_contexts": self.recipient_contexts}
 
     @classmethod
     def from_dict(cls, data, session_id):
@@ -474,9 +661,31 @@ class Session:
         session.work_mode = mode if mode in ("analysis", "authoring") else "analysis"
         project = data.get("project_id")
         session.project_id = project if isinstance(project, str) and PLUGIN_ID_PATTERN.fullmatch(project) else ""
+        session.archived = data.get("archived") is True
         session.task = _task(data.get("task"))
+        if _legacy_reply_finished(session.task, session.entries, session.turns):
+            session.task.update(state="done", reason="本轮回复已结束")
         session.target = _target(data.get("target"))
+        rkey = data.get("recipient_key")
+        session.recipient_key = rkey if isinstance(rkey, str) and re.fullmatch(r"[0-9a-f]{16,64}", rkey) else ""
+        contexts = data.get("recipient_contexts")
+        if isinstance(contexts, dict):
+            for key, value in contexts.items():
+                if (not re.fullmatch(r"[0-9a-f]{16,64}", key) or key == session.recipient_key
+                        or not isinstance(value, dict)):
+                    continue
+                messages = value.get("messages")
+                project = value.get("project_id")
+                tokens = value.get("context_tokens")
+                session.recipient_contexts[key] = {
+                    "messages": clean_history(messages) if isinstance(messages, list) else [],
+                    "task": _task(value.get("task")), "target": _target(value.get("target")),
+                    "project_id": project if isinstance(project, str) and PLUGIN_ID_PATTERN.fullmatch(project) else "",
+                    "context_tokens": tokens if _count(tokens) else 0,
+                }
         session.saved = True
+        if session.pending_question() is not None:
+            session.task["state"] = "waiting_answer"
         return session
 
 
@@ -485,6 +694,31 @@ class SessionStore:
 
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else default_root()
+        self._summary_cache = {}
+
+    def disk_summaries(self, exclude):
+        """Refresh only changed files outside the live session set."""
+        cache = {}
+        if self.root.is_dir():
+            with os.scandir(self.root) as files:
+                for entry in files:
+                    sid, ext = os.path.splitext(entry.name)
+                    if ext != ".json" or sid in exclude or not _ID.fullmatch(sid):
+                        continue
+                    try:
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
+                    previous, summary = self._summary_cache.get(sid, (None, None))
+                    if previous != stamp:
+                        session = self.load(sid)
+                        if session is None:
+                            continue
+                        summary = session.summary()
+                    cache[sid] = stamp, summary
+        self._summary_cache = cache
+        return [dict(summary) for _, summary in cache.values()]
 
     def _path(self, session_id):
         if not _ID.fullmatch(session_id):
@@ -522,10 +756,20 @@ class SessionStore:
         temporary = path.with_suffix(".tmp")
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(session.to_dict(), handle, ensure_ascii=False, allow_nan=False, default=_plain)
+        # Never let archived histories push an otherwise readable session past the load limit.
+        if temporary.stat().st_size > _MAX_FILE and session.recipient_contexts:
+            data = session.to_dict()
+            data["recipient_contexts"] = dict(session.recipient_contexts)
+            while data["recipient_contexts"] and temporary.stat().st_size > _MAX_FILE:
+                data["recipient_contexts"].pop(next(iter(data["recipient_contexts"])))
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    json.dump(data, handle, ensure_ascii=False, allow_nan=False, default=_plain)
         os.replace(temporary, path)
+        self._summary_cache.pop(session.id, None)
         session.saved = True
 
     def delete(self, session_id):
+        self._summary_cache.pop(session_id, None)
         try:
             self._path(session_id).unlink()
         except FileNotFoundError:

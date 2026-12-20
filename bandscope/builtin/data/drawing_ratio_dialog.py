@@ -386,6 +386,7 @@ class SliceView(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         label = QLabel(title, self)
+        self._title_label = label
         label.setStyleSheet(theme.field_label_qss())
         layout.addWidget(label)
         layout.addWidget(self.canvas, 1)
@@ -418,6 +419,15 @@ class SliceView(QWidget):
                 linestyle="--", linewidth=1.4, color=DIAGONAL_COLOR,
             )
         self.figure.tight_layout(pad=0.6)
+        self.canvas.draw_idle()
+
+    def apply_theme(self):
+        self._title_label.setStyleSheet(theme.field_label_qss())
+        self.figure.set_facecolor(theme.CANVAS_BG)
+        self.ax.set_facecolor(theme.CANVAS_BG)
+        self.ax.tick_params(colors=theme.TEXT_2, labelsize=7)
+        for spine in self.ax.spines.values():
+            spine.set_color(theme.BORDER_HEX)
         self.canvas.draw_idle()
 
     def _on_press(self, event):
@@ -554,6 +564,14 @@ class DrawingRatioDialog(QDialog):
         self._sync_spins()
         self._update_basis_label()
         self._refresh_all()
+        self.apply_theme()
+
+    def apply_theme(self):
+        self.setStyleSheet(f"QDialog {{ background-color: {theme.BG_0}; }}")
+        self.basis_label.setStyleSheet(theme.field_label_qss())
+        for view in self.slice_views.values():
+            view.apply_theme()
+        self.preview.update()
 
     # ------------------------------------------------------------------
     # 数据与坐标

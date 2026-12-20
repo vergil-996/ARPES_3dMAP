@@ -217,14 +217,15 @@ class RotationDialPanel(QFrame):
         self.adjustSize()
 
     def apply_theme(self):
-        self.drag_handle.setStyleSheet(
+        theme.set_stylesheet_if_changed(
+            self.drag_handle,
             "QFrame#rotation_dial_drag_handle {"
             f" background-color: {theme.BORDER_STRONG};"
             " border: none; border-radius: 2px; }"
             "QFrame#rotation_dial_drag_handle:hover {"
-            f" background-color: {theme.TEXT_3}; }}"
+            f" background-color: {theme._qss_color('TEXT_3')}; }}",
         )
-        self.title_label.setStyleSheet(theme.field_label_qss())
+        theme.set_stylesheet_if_changed(self.title_label, theme.field_label_qss())
         self.update()
 
     @property

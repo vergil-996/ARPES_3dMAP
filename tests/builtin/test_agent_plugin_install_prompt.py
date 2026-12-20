@@ -98,7 +98,10 @@ class PluginInstallPromptTests(unittest.TestCase):
             json.dumps({"derived_root": str(self.tmp / "derived")}, ensure_ascii=False),
             encoding="utf-8",
         )
-        self.kernel = KernelRuntime(data_root=data_root)
+        self._boot()
+
+    def _boot(self):
+        self.kernel = KernelRuntime(data_root=self.tmp / "data")
         receipt = self.kernel.boot()
         self.assertTrue(receipt.ok and receipt.healthy, receipt.to_dict())
         self.instance = self.kernel.active_instance("builtin.agent")
@@ -226,16 +229,22 @@ class PluginInstallPromptTests(unittest.TestCase):
             dlg.refresh_all()
 
             card_widget = dlg._feed_cards[card_id]
-            pos_before = dlg.feed_layout.indexOf(card_widget)
-            hint_pos_before = dlg.feed_layout.indexOf(dlg.hint)
-            self.assertGreaterEqual(pos_before, 0)
-            self.assertEqual(hint_pos_before - pos_before, 3, "过程消息应位于初始插件卡下方")
-            self.assertFalse(dlg.plugin_install_bar.isHidden())
-            self.assertEqual(dlg.plugin_install_button.text(), "安装")
+            self.assertEqual(dlg.feed_layout.indexOf(card_widget), -1, "待安装插件卡应停靠在 card_dock 中")
+            self.assertFalse(dlg.card_dock.isHidden())
+            self.assertEqual(dlg._dock_card_id, card_id)
+            self.assertFalse(dlg.card_dock_dismiss.isHidden())
+            self.assertEqual(card_widget.install_button.text(), "安装")
+            self.assertFalse(hasattr(dlg, "plugin_install_bar"))
 
             # 2. Agent calls request_install_project: card reanchors to bottom and turn stops without extra LLM call.
             transport, requests = self._scripted([
-                {"calls": [("c1", "request_install_project", {"project_id": pid, "reason": "试用通过，是否安装？"})]},
+                {"calls": [
+                    ("chk-inst-1", "check_requirements", {
+                        "scope_version": 1, "goal": "请求安装插件",
+                        "completion_basis": "发起安装确认卡", "key_choices": [], "ready": True,
+                    }),
+                    ("c1", "request_install_project", {"project_id": pid, "reason": "试用通过，是否安装？"}),
+                ]},
                 {"content": "这条后续输出不应被请求！"},
             ])
             ctrl.transport = transport
@@ -249,52 +258,71 @@ class PluginInstallPromptTests(unittest.TestCase):
             self.assertTrue(plugin_cards[0].get("install_requested"))
             self.assertEqual(ctrl._card_order[-1], card_id)
 
-            # Following messages won't hide the persistent bar; the card was reanchored past earlier messages.
+            # Card remains docked above composer with install prompt text.
             dlg.refresh_all()
-            pos_after = dlg.feed_layout.indexOf(dlg._feed_cards[card_id])
-            self.assertGreater(pos_after, pos_before)
+            self.assertFalse(dlg.card_dock.isHidden())
+            self.assertEqual(dlg._dock_card_id, card_id)
+            self.assertEqual(dlg.card_dock_title.text(), "待确认安装插件")
             self.assertIn("试用通过", dlg._feed_cards[card_id].install_request_label.text())
-            self.assertFalse(dlg.plugin_install_bar.isHidden())
 
-            # Even after more messages, the persistent bar stays visible above the composer.
+            # Even after more messages, the card stays docked above the composer.
             ctrl._record_entry({"kind": "assistant", "text": "后续聊天 1"})
             ctrl._record_entry({"kind": "assistant", "text": "后续聊天 2"})
             dlg.refresh_all()
-            self.assertFalse(dlg.plugin_install_bar.isHidden())
+            self.assertFalse(dlg.card_dock.isHidden())
+            self.assertEqual(dlg._dock_card_id, card_id)
+            self.assertEqual(dlg.feed_layout.indexOf(dlg._feed_cards[card_id]), -1)
 
-            # 3. Clicking dismiss hides bar for the same digest.
-            dlg._plugin_install_bar_dismiss()
-            self.assertTrue(dlg.plugin_install_bar.isHidden())
+            # 3. Clicking dismiss (×) hides the card from card_dock back into the feed for the same digest.
+            dlg.card_dock_dismiss.click()
+            self.assertTrue(dlg.card_dock.isHidden())
+            pos_dismissed = dlg.feed_layout.indexOf(dlg._feed_cards[card_id])
+            self.assertGreaterEqual(pos_dismissed, 0)
 
-            # 4. Calling request_install_project again re-shows the bar and reanchors the card.
+            # 4. Calling request_install_project again re-docks the card.
             ctrl.transport, req2 = self._scripted([
-                {"calls": [("c2", "request_install_project", {"project_id": pid, "reason": "再次请求安装"})]},
+                {"calls": [
+                    ("chk-inst-2", "check_requirements", {
+                        "scope_version": 1, "goal": "再次请求安装插件",
+                        "completion_basis": "重新展开安装确认卡", "key_choices": [], "ready": True,
+                    }),
+                    ("c2", "request_install_project", {"project_id": pid, "reason": "再次请求安装"}),
+                ]},
             ])
             ctrl.send("再给我安装按钮")
             self.assertEqual(ctrl.wait_idle(5), "idle")
             self.assertEqual(len(req2), 1)
             dlg.refresh_all()
-            self.assertFalse(dlg.plugin_install_bar.isHidden())
+            self.assertFalse(dlg.card_dock.isHidden())
+            self.assertEqual(dlg._dock_card_id, card_id)
 
-            # 5. Clicking install button invokes shell review_project_install and hides the bar on success.
-            dlg.plugin_install_button.click()
+            # 5. Clicking install button on the docked PluginCard invokes shell review_project_install,
+            # hides card_dock, and drops the card back into the feed.
+            dlg._feed_cards[card_id].install_button.click()
             self.assertTrue(
                 any(cmd == "builtin.shell:review_project_install" and kw.get("project_id") == pid
                     for cmd, kw in self.fake_shell.commands)
             )
             self.assertEqual(ctrl.cards[card_id].get("installed_version"), "1.0.0")
             self.assertFalse(ctrl.cards[card_id].get("install_requested"))
-            self.assertTrue(dlg.plugin_install_bar.isHidden())
+            self.assertTrue(dlg.card_dock.isHidden())
+            self.assertGreaterEqual(dlg.feed_layout.indexOf(dlg._feed_cards[card_id]), 0)
 
             # 6. Calling request_install_project when already installed & unchanged reports already_installed.
             ctrl.transport, req3 = self._scripted([
-                {"calls": [("c3", "request_install_project", {"project_id": pid})]},
+                {"calls": [
+                    ("chk-inst-3", "check_requirements", {
+                        "scope_version": 1, "goal": "检查已安装插件版本",
+                        "completion_basis": "返回 already_installed", "key_choices": [], "ready": True,
+                    }),
+                    ("c3", "request_install_project", {"project_id": pid}),
+                ]},
                 {"content": "已经是最新版本。"},
             ])
             ctrl.send("再安装一次")
             self.assertEqual(ctrl.wait_idle(5), "idle")
             self.assertEqual(len(req3), 2)
-            self.assertTrue(dlg.plugin_install_bar.isHidden())
+            self.assertTrue(dlg.card_dock.isHidden())
         finally:
             dlg.close()
 
@@ -305,7 +333,13 @@ class PluginInstallPromptTests(unittest.TestCase):
         ctrl = self.agent_runtime.controller()
         ctrl.set_work_mode("authoring")
         ctrl.transport, requests = self._scripted([
-            {"calls": [("c1", "request_install_project", {"project_id": "probe.incomplete"})]},
+            {"calls": [
+                ("chk-inc", "check_requirements", {
+                    "scope_version": 1, "goal": "检查不完整工程安装请求",
+                    "completion_basis": "工程不完整应被拒绝", "key_choices": [], "ready": True,
+                }),
+                ("c1", "request_install_project", {"project_id": "probe.incomplete"}),
+            ]},
             {"content": "工程不完整。"},
         ])
         ctrl.send("安装这个空工程")
@@ -324,7 +358,13 @@ class PluginInstallPromptTests(unittest.TestCase):
         ctrl = self.agent_runtime.controller()
         ctrl.set_work_mode("authoring")
         ctrl.transport, _reqs = self._scripted([
-            {"calls": [("c1", "request_install_project", {"project_id": pid})]},
+            {"calls": [
+                ("chk-gate-1", "check_requirements", {
+                    "scope_version": 1, "goal": "安装未自测插件",
+                    "completion_basis": "卡片提示尚未完成自测", "key_choices": [], "ready": True,
+                }),
+                ("c1", "request_install_project", {"project_id": pid}),
+            ]},
         ])
         ctrl.send("安装未自测插件")
         self.assertEqual(ctrl.wait_idle(5), "idle")
@@ -345,12 +385,129 @@ class PluginInstallPromptTests(unittest.TestCase):
             details={"smoke_state": "failed", "smoke_error": "boom"},
         )
         ctrl.transport, reqs2 = self._scripted([
-            {"calls": [("c2", "request_install_project", {"project_id": pid})]},
+            {"calls": [
+                ("chk-inst-fail", "check_requirements", {
+                    "scope_version": 1, "goal": "请求安装插件",
+                    "completion_basis": "自测通过方可安装", "key_choices": [], "ready": True,
+                }),
+                ("c2", "request_install_project", {"project_id": pid}),
+            ]},
             {"content": "自测未通过。"},
         ])
         ctrl.send("强行安装失败插件")
         self.assertEqual(ctrl.wait_idle(5), "idle")
         self.assertEqual(len(reqs2), 2, "自测失败时不应暂停弹安装条，应返回失败给模型修正")
+
+    def test_authoring_output_disables_docked_plugin_card_until_idle(self) -> None:
+        pid = self._write_project("probe.install.busy", version="1.0.0")
+        ctrl = self.agent_runtime.controller()
+        ctrl.set_work_mode("authoring")
+        dlg = AgentDialog(self.agent_runtime, controller=ctrl)
+        try:
+            ctrl._maybe_plugin_card("check_project", {"project_id": pid}, {"ok": True})
+            plugin_card = next(c for c in ctrl.cards.values() if c.get("kind") == "plugin")
+            cid = plugin_card["card_id"]
+            ctrl.state = "running"
+            dlg.refresh_all()
+
+            widget = dlg._feed_cards[cid]
+            self.assertFalse(dlg.card_dock.isHidden())
+            self.assertEqual(dlg._dock_card_id, cid)
+            self.assertEqual(dlg.feed_layout.indexOf(widget), -1)
+            self.assertFalse(widget.output_busy_label.isHidden())
+            self.assertIn("模型正在输出", widget.output_busy_label.text())
+            for btn in (widget.open_button, widget.install_button, widget.export_button, widget.more_button):
+                self.assertFalse(btn.isEnabled())
+            for action in widget.menu_actions.values():
+                self.assertFalse(action.isEnabled())
+            blocked = dlg._dispatch("plugin_action", cid, "install")
+            self.assertEqual(blocked.get("error_code"), "busy")
+
+            for state in ("waiting_question", "waiting_permission", "waiting_plan",
+                          "waiting_background", "paused", "recovering", "error"):
+                with self.subTest(state=state):
+                    ctrl.state = state
+                    dlg.refresh_all()
+                    self.assertFalse(widget.install_button.isEnabled())
+                    self.assertFalse(dlg.card_dock_dismiss.isEnabled())
+                    self.assertEqual(dlg._dispatch("plugin_action", cid, "install")["error_code"], "busy")
+                    self.assertEqual(ctrl.plugin_action(cid, "load")["error_code"], "busy")
+
+            # Model stops outputting -> docked PluginCard buttons re-enable and busy hint hides.
+            ctrl.state = "idle"
+            dlg.refresh_all()
+            self.assertTrue(widget.output_busy_label.isHidden())
+            self.assertTrue(widget.install_button.isEnabled())
+            self.assertTrue(widget.export_button.isEnabled())
+            self.assertTrue(widget.more_button.isEnabled())
+
+            # Streaming delta alone in authoring mode also locks buttons until cleared.
+            dlg._apply_delta({"kind": "content", "text": "继续解释插件用法"})
+            self.assertFalse(widget.output_busy_label.isHidden())
+            self.assertFalse(widget.install_button.isEnabled())
+            dlg._clear_live_widgets()
+            self.assertTrue(widget.output_busy_label.isHidden())
+            self.assertTrue(widget.install_button.isEnabled())
+
+            # Non-authoring mode is unaffected by running state.
+            ctrl.set_work_mode("analysis")
+            ctrl.state = "running"
+            dlg.refresh_all()
+            self.assertTrue(widget.output_busy_label.isHidden())
+            self.assertTrue(widget.install_button.isEnabled())
+        finally:
+            dlg.close()
+
+    def test_pending_question_survives_host_restart_and_blocks_install_until_reply(self):
+        pid = self._write_project("probe.install.restart")
+        ctrl = self.agent_runtime.controller()
+        self.assertTrue(ctrl.set_work_mode("authoring")["ok"])
+        self.assertTrue(ctrl.set_project(pid))
+        ctrl._maybe_plugin_card("check_project", {"project_id": pid}, {"ok": True})
+        plugin_id = ctrl.pending_install_card()["card_id"]
+        question = {"id": "mode", "prompt": "如何显示？", "context": "选择布局",
+                    "selection": "single", "allow_text": False,
+                    "options": [{"id": "a", "label": "并排", "reason": "对比", "recommended": True},
+                                {"id": "b", "label": "叠加", "reason": "对齐", "recommended": False}]}
+        ctrl.transport, _ = self._scripted([{"calls": [("ask1", "ask_user", {"questions": [question]})]}])
+        self.assertTrue(ctrl.send("调整显示方式")["ok"])
+        self.assertEqual(ctrl.wait_idle(), "waiting_question")
+        sid, tid = ctrl.session_id, ctrl.task.id
+        cid = ctrl._held_call["card_id"]
+        self.assertEqual(self.agent_runtime.sessions_store.load(sid).task["state"], "waiting_answer")
+        self.assertTrue(ctrl.plugin_actions_locked)
+        self.agent_runtime.shell = self.orig_shell
+        self.kernel.shutdown()
+        self._boot()
+        self.assertTrue(self.agent_runtime.switch_session(sid)["ok"])
+        ctrl = self.agent_runtime.controller(sid)
+        ctrl.transport, requests = self._scripted(["已按选择完成。"])
+        dlg = AgentDialog(self.agent_runtime, controller=ctrl)
+        self.addCleanup(dlg.deleteLater)
+        self.assertFalse(requests)
+        self.assertTrue(ctrl.restored_question)
+        self.assertIsNone(ctrl._turn)
+        self.assertEqual(dlg._dock_card_id, cid)
+        self.assertTrue(dlg.restore_bar.isHidden())
+        self.assertFalse(dlg._feed_cards[plugin_id].install_button.isEnabled())
+        self.assertEqual(dlg._dispatch("plugin_action", plugin_id, "install")["error_code"], "busy")
+        self.assertFalse(any(cmd == "builtin.shell:review_project_install" for cmd, _ in self.fake_shell.commands))
+        widget = dlg._feed_cards[cid]
+        self.assertTrue(widget.isEnabled())
+        widget.option_widgets["mode"]["b"].click()
+        widget.submit_button.click()
+        self.assertFalse(dlg._feed_cards[plugin_id].install_button.isEnabled())
+        self.assertEqual(ctrl.wait_idle(), "idle")
+        dlg.refresh_all()
+        self.assertEqual(ctrl.task.id, tid)
+        self.assertEqual(ctrl.task.state, "done")
+        self.assertEqual(len(requests), 1)
+        self.assertIn("如何显示？ 叠加", json.dumps(requests[0]["messages"], ensure_ascii=False))
+        self.assertFalse(any(m.get("role") == "tool" for m in requests[0]["messages"]))
+        self.assertTrue(dlg._feed_cards[plugin_id].install_button.isEnabled())
+        self.assertFalse(ctrl.answer_question(cid, {"mode": ["b"]})["ok"])
+        self.assertIsNone(self.agent_runtime.sessions_store.load(sid).pending_question())
+        dlg.close()
 
 
 if __name__ == "__main__":

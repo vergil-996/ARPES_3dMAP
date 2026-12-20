@@ -640,6 +640,38 @@ class DialogYieldTests(_Phase3ToolbarCase):
         self.app.processEvents()
         self.shell.set_workspace_context(None)
 
+    def test_non_blocking_companion_window_keeps_floating_toolbar_active(self):
+        from bandscope.ui.floating_layer import NON_BLOCKING_WINDOW_PROP
+
+        self.activate(
+            [
+                SlotContribution(
+                    item_id="anchor:tool.focus",
+                    slot_id="canvas.floating_toolbar",
+                    widget_factory=_button_factory("聚焦"),
+                )
+            ]
+        )
+        self.shell.refresh_slots()
+        self.app.processEvents()
+        self.set_context(view_kind="2d", view_id="view-companion", has_source=True)
+        overlay = self.window.floating_toolbar_overlay
+        self.assertFalse(overlay._host_suspended)
+
+        companion = QDialog(self.window)
+        companion.setModal(False)
+        companion.setProperty(NON_BLOCKING_WINDOW_PROP, True)
+        companion.show()
+        self.app.processEvents()
+        QTest.qWait(30)
+        self.app.processEvents()
+        self.assertFalse(overlay._host_suspended)
+
+        companion.close()
+        companion.deleteLater()
+        self.app.processEvents()
+        self.shell.set_workspace_context(None)
+
 
 if __name__ == "__main__":
     unittest.main()

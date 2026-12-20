@@ -50,6 +50,53 @@ FAILED = "failed"
 BLOCKED_CRITERION = "blocked"
 CRITERION_STATES = (PENDING, PASSED, FAILED, BLOCKED_CRITERION)
 
+#: Active sub-phases inside running/waiting tasks (kept outside STATES for backward compatibility).
+PHASE_NONE = ""
+PHASE_RECOVERING = "recovering"
+PHASE_CONTINUING = "continuing"
+PHASE_VERIFYING = "verifying"
+PHASES = (PHASE_NONE, PHASE_RECOVERING, PHASE_CONTINUING, PHASE_VERIFYING)
+
+#: Canonical attention categories ordered from highest to lowest buoy/focus priority.
+ATTENTION_ERROR = "error"
+ATTENTION_WAITING_CONFIRM = "waiting_confirm"
+ATTENTION_WAITING_ANSWER = "waiting_answer"
+ATTENTION_PAUSED = "paused"
+ATTENTION_RECOVERING = "recovering"
+ATTENTION_WORKING = "working"
+ATTENTION_UNREAD = "unread"
+ATTENTION_IDLE = "idle"
+ATTENTION_PRIORITY = {
+    ATTENTION_ERROR: 0,
+    ATTENTION_WAITING_CONFIRM: 1,
+    ATTENTION_WAITING_ANSWER: 2,
+    ATTENTION_PAUSED: 3,
+    ATTENTION_RECOVERING: 4,
+    ATTENTION_WORKING: 5,
+    ATTENTION_UNREAD: 6,
+    ATTENTION_IDLE: 7,
+}
+ATTENTION_LABELS = {
+    ATTENTION_ERROR: "Agent 需要检查",
+    ATTENTION_WAITING_CONFIRM: "Agent 等待确认",
+    ATTENTION_WAITING_ANSWER: "Agent 等待回答",
+    ATTENTION_PAUSED: "Agent 待恢复",
+    ATTENTION_RECOVERING: "Agent 正在恢复",
+    ATTENTION_WORKING: "Agent 工作中",
+    ATTENTION_UNREAD: "Agent 有新消息",
+    ATTENTION_IDLE: "Agent 空闲",
+}
+ATTENTION_PET_STATE = {
+    ATTENTION_ERROR: "error",
+    ATTENTION_WAITING_CONFIRM: "waiting",
+    ATTENTION_WAITING_ANSWER: "waiting",
+    ATTENTION_PAUSED: "waiting",
+    ATTENTION_RECOVERING: "recovering",
+    ATTENTION_WORKING: "working",
+    ATTENTION_UNREAD: "unread",
+    ATTENTION_IDLE: "idle",
+}
+
 
 def _now():
     return time.time()
@@ -116,8 +163,12 @@ class TaskRecord:
     builtin: str | None = None
     skills: list = field(default_factory=list)
     goal: str = ""
+    scope_version: int = 1
     constraints: list = field(default_factory=list)
     decisions: list = field(default_factory=list)
+    assumptions: list = field(default_factory=list)
+    open_questions: list = field(default_factory=list)
+    deliverables: list = field(default_factory=list)
     criteria: list = field(default_factory=list)
     steps: list = field(default_factory=list)
     evidence: list = field(default_factory=list)
@@ -126,6 +177,9 @@ class TaskRecord:
     errors: list = field(default_factory=list)
     background: dict = field(default_factory=dict)
     state: str = PREPARING
+    phase: str = PHASE_NONE
+    stop_code: str = ""
+    next_action: str = ""
     segments: int = 0
     no_progress: int = 0
     created: float = field(default_factory=_now)
@@ -140,8 +194,12 @@ class TaskRecord:
             "builtin": self.builtin,
             "skills": list(self.skills),
             "goal": self.goal,
+            "scope_version": int(self.scope_version) if isinstance(self.scope_version, int) and self.scope_version >= 1 else 1,
             "constraints": list(self.constraints),
             "decisions": list(self.decisions),
+            "assumptions": list(self.assumptions),
+            "open_questions": [dict(item) if isinstance(item, dict) else item for item in self.open_questions],
+            "deliverables": [dict(item) if isinstance(item, dict) else item for item in self.deliverables],
             "criteria": [item.to_dict() if isinstance(item, Criterion) else dict(item)
                          for item in self.criteria],
             "steps": [dict(item) if isinstance(item, dict) else item for item in self.steps],
@@ -152,6 +210,9 @@ class TaskRecord:
             "background": {key: dict(item) if isinstance(item, dict) else item
                            for key, item in self.background.items()},
             "state": self.state,
+            "phase": self.phase if self.phase in PHASES else PHASE_NONE,
+            "stop_code": str(self.stop_code or "")[:64],
+            "next_action": str(self.next_action or "")[:1000],
             "segments": self.segments,
             "no_progress": self.no_progress,
             "created": self.created,
@@ -172,6 +233,8 @@ class TaskRecord:
         state = data.get("state") if data.get("state") in STATES else PREPARING
         work_mode = data.get("work_mode") if data.get("work_mode") in ("analysis", "authoring") else "analysis"
         builtin = data.get("builtin") if data.get("builtin") in ("plan", "goal") else None
+        raw_phase = data.get("phase")
+        phase = raw_phase if raw_phase in PHASES else PHASE_NONE
         criteria = []
         for item in _list(data.get("criteria")):
             criterion = Criterion.from_dict(item)
@@ -179,6 +242,11 @@ class TaskRecord:
                 criteria.append(criterion)
         created = _number(data.get("created"), _now())
         updated = _number(data.get("updated"), created)
+        usage = _dict(data.get("usage"))
+        raw_scope = data.get("scope_version")
+        if isinstance(raw_scope, bool) or not isinstance(raw_scope, int) or raw_scope < 1:
+            usage_scope = usage.get("scope_version")
+            raw_scope = usage_scope if isinstance(usage_scope, int) and not isinstance(usage_scope, bool) and usage_scope >= 1 else 1
         record = cls(
             id=task_id.strip(),
             session_id=data.get("session_id") if isinstance(data.get("session_id"), str) else "",
@@ -186,16 +254,23 @@ class TaskRecord:
             builtin=builtin,
             skills=list(_list(data.get("skills"))),
             goal=data.get("goal") if isinstance(data.get("goal"), str) else "",
+            scope_version=raw_scope,
             constraints=list(_list(data.get("constraints"))),
             decisions=list(_list(data.get("decisions"))),
+            assumptions=list(_list(data.get("assumptions"))),
+            open_questions=list(_list(data.get("open_questions"))),
+            deliverables=list(_list(data.get("deliverables"))),
             criteria=criteria,
             steps=list(_list(data.get("steps"))),
             evidence=list(_list(data.get("evidence"))),
-            usage=_dict(data.get("usage")),
+            usage=usage,
             pending=list(_list(data.get("pending"))),
             errors=list(_list(data.get("errors"))),
             background=_dict(data.get("background")),
             state=state,
+            phase=phase,
+            stop_code=str(data.get("stop_code") or "")[:64] if isinstance(data.get("stop_code"), str) else "",
+            next_action=str(data.get("next_action") or "")[:1000] if isinstance(data.get("next_action"), str) else "",
             segments=_integer(data.get("segments"), 0),
             no_progress=_integer(data.get("no_progress"), 0),
             created=created,
@@ -336,3 +411,107 @@ def is_progress(before, after):
         if _background_progress(old_background.get(task_id), value):
             return True
     return False
+
+
+def bump_scope_version(record):
+    """Increment the task scope version whenever confirmed requirements change."""
+    if not isinstance(record, TaskRecord):
+        raise TypeError("TaskRecord required")
+    current = record.scope_version if isinstance(record.scope_version, int) and record.scope_version >= 1 else 1
+    record.scope_version = current + 1
+    if isinstance(record.usage, dict):
+        record.usage["scope_version"] = record.scope_version
+    record.updated = _now()
+    return record.scope_version
+
+
+def set_phase(record, phase):
+    """Update the active sub-phase on a task record."""
+    if not isinstance(record, TaskRecord):
+        raise TypeError("TaskRecord required")
+    normalized = phase if phase in PHASES else PHASE_NONE
+    if record.phase != normalized:
+        record.phase = normalized
+        record.updated = _now()
+    return record
+
+
+def classify_attention(
+    ui_state="",
+    *,
+    task=None,
+    phase="",
+    unread=False,
+    has_active_jobs=False,
+    session_id="",
+    title="",
+    pending_since=0.0,
+    reason="",
+    next_action="",
+    stop_code="",
+    card_id="",
+    message_id="",
+):
+    """Derive a single normalized attention descriptor from task/controller state."""
+    record = task if isinstance(task, TaskRecord) else (
+        TaskRecord.from_dict(task) if isinstance(task, dict) else None
+    )
+    raw_state = str(ui_state or (record.state if record is not None else "") or "idle").strip().lower()
+    raw_phase = str(phase or (record.phase if record is not None else "") or "").strip().lower()
+    raw_reason = str(reason or (record.reason if record is not None else "") or "")[:400]
+    raw_next = str(next_action or (record.next_action if record is not None else "") or "")[:400]
+    raw_code = str(stop_code or (record.stop_code if record is not None else "") or "")[:64]
+
+    if raw_state in ("error", BLOCKED):
+        kind = ATTENTION_ERROR
+    elif raw_state in ("waiting_permission", "waiting_plan", "waiting_confirm"):
+        kind = ATTENTION_WAITING_CONFIRM
+    elif raw_state in ("waiting_question", WAITING_ANSWER):
+        kind = ATTENTION_WAITING_ANSWER
+    elif raw_state == PAUSED:
+        kind = ATTENTION_PAUSED
+    elif raw_state in ("recovering",) or (
+        raw_state in ("running", "waiting_background") and raw_phase == PHASE_RECOVERING
+    ):
+        kind = ATTENTION_RECOVERING
+    elif raw_state in ("running", "waiting_background", "preparing") or has_active_jobs:
+        kind = ATTENTION_WORKING
+    elif unread:
+        kind = ATTENTION_UNREAD
+    else:
+        kind = ATTENTION_IDLE
+
+    return {
+        "session_id": str(session_id or (record.session_id if record is not None else "") or ""),
+        "title": str(title or "")[:80],
+        "kind": kind,
+        "priority": ATTENTION_PRIORITY[kind],
+        "pet_state": ATTENTION_PET_STATE[kind],
+        "label": ATTENTION_LABELS[kind],
+        "state": raw_state,
+        "phase": raw_phase,
+        "stop_code": raw_code,
+        "reason": raw_reason,
+        "next_action": raw_next,
+        "pending_since": _number(pending_since, 0.0),
+        "card_id": str(card_id or ""),
+        "message_id": str(message_id or ""),
+        "actionable": kind in (
+            ATTENTION_ERROR, ATTENTION_WAITING_CONFIRM, ATTENTION_WAITING_ANSWER, ATTENTION_PAUSED
+        ),
+    }
+
+
+def pick_primary_attention(items):
+    """Pick the highest-priority attention item; oldest wait wins ties."""
+    candidates = [item for item in (items or ()) if isinstance(item, dict)]
+    if not candidates:
+        return classify_attention("idle")
+    return min(
+        candidates,
+        key=lambda item: (
+            int(item.get("priority", ATTENTION_PRIORITY[ATTENTION_IDLE])),
+            float(item.get("pending_since", 0.0) or 0.0) or float("inf"),
+            str(item.get("session_id", "")),
+        ),
+    )

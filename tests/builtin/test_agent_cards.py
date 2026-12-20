@@ -81,6 +81,31 @@ class QuestionCardTests(CardTestCase):
         self.assertEqual([button.text() for button in (card.cancel_button, card.submit_button)],
                          ["取消", "提交回答"])
 
+    def test_question_option_tooltip_uses_opaque_theme_colors(self):
+        from PyQt5.QtCore import QEvent
+        from PyQt5.QtGui import QColor, QHelpEvent, QPalette
+        from bandscope.ui import theme
+
+        self.addCleanup(theme.initialize_theme, theme.current_theme())
+        card, _ = self.make(self.payload())
+        self.show(card)
+        for mode, key in (("light", "avg"), ("dark", "sum")):
+            with self.subTest(mode=mode):
+                theme.initialize_theme(mode)
+                card.apply_theme()
+                option = card.option_widgets["which"][key]
+                point = option.rect().center()
+                self.app.sendEvent(option, QHelpEvent(QEvent.ToolTip, point, option.mapToGlobal(point)))
+                self.app.processEvents()
+                tip = next(w for w in self.app.topLevelWidgets()
+                           if w.windowType() == Qt.ToolTip and w.isVisible())
+                try:
+                    self.assertEqual(tip.text(), option.toolTip())
+                    self.assertEqual(tip.palette().color(QPalette.ToolTipBase), QColor(theme.BG_2))
+                    self.assertEqual(tip.palette().color(QPalette.ToolTipText), QColor(theme.TEXT_1))
+                finally:
+                    tip.close()
+
     def test_empty_submit_is_blocked_then_keyboard_selection_and_submit_dispatch(self):
         card, calls = self.make(self.payload())
         self.show(card)
@@ -134,6 +159,98 @@ class QuestionCardTests(CardTestCase):
         self.assertIsNone(card.submit_button)
         cancelled, _calls = self.make(self.payload(id="q4", status="cancelled"))
         self.assertTrue(any("已取消" in text for text in labels(cancelled)))
+
+    def test_multi_question_stepped_view_navigation_draft_and_validation(self):
+        payload = {
+            "kind": "question", "id": "q-multi", "status": "open",
+            "questions": [
+                {
+                    "id": "q1", "prompt": "第一题：选哪种归一化？", "selection": "single",
+                    "options": [{"id": "avg", "label": "平均"}, {"id": "sum", "label": "总和"}],
+                    "allow_text": False,
+                },
+                {
+                    "id": "q2", "prompt": "第二题：保留哪些帧？", "selection": "multiple",
+                    "options": [{"id": "all", "label": "全部"}, {"id": "early", "label": "前十帧"}],
+                    "allow_text": True,
+                },
+                {
+                    "id": "q3", "prompt": "第三题：补充备注？",
+                    "options": [], "allow_text": True,
+                },
+            ],
+        }
+        card, calls = self.make(payload)
+        self.show(card)
+        self.assertEqual(card.step_label.text(), "1/3")
+        self.assertFalse(card.prev_button.isEnabled())
+        self.assertFalse(card.next_button.isHidden())
+        self.assertTrue(card.submit_button.isHidden())
+        self.assertFalse(card.step_pages[0].isHidden())
+        self.assertTrue(card.step_pages[1].isHidden())
+        self.assertTrue(card.step_pages[2].isHidden())
+
+        # Select q1 and move to step 2.
+        card.option_widgets["q1"]["avg"].setChecked(True)
+        card.next_button.click()
+        self.app.processEvents()
+        self.assertEqual(card.step_label.text(), "2/3")
+        self.assertTrue(card.prev_button.isEnabled())
+        self.assertTrue(card.step_pages[0].isHidden())
+        self.assertFalse(card.step_pages[1].isHidden())
+
+        # Update card with identical question IDs keeps step and draft selections.
+        card.option_widgets["q2"]["early"].setChecked(True)
+        card.update_card(dict(payload))
+        self.app.processEvents()
+        self.assertEqual(card.step_label.text(), "2/3")
+        self.assertTrue(card.option_widgets["q1"]["avg"].isChecked())
+        self.assertTrue(card.option_widgets["q2"]["early"].isChecked())
+
+        # Move to step 3 via Enter in q2's text box.
+        QTest.keyClick(card.text_edits["q2"], Qt.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(card.step_label.text(), "3/3")
+        self.assertTrue(card.next_button.isHidden())
+        self.assertFalse(card.submit_button.isHidden())
+
+        # Submit with q3 missing stays on step 3 and blocks dispatch.
+        card.submit_button.click()
+        self.assertEqual(calls, [])
+        self.assertFalse(card.error.isHidden())
+        self.assertIn("第 3 题", card.error.text())
+
+        # Uncheck q2, fill q3, submit -> jumps back to first unanswered question (step 2).
+        card.option_widgets["q2"]["early"].setChecked(False)
+        card.text_edits["q3"].setText("输出 CSV")
+        card.submit_button.click()
+        self.assertEqual(calls, [])
+        self.assertEqual(card.step_label.text(), "2/3")
+        self.assertIn("第 2 题", card.error.text())
+
+        # Answer q2, go to step 3, submit successfully.
+        card.option_widgets["q2"]["all"].setChecked(True)
+        card.next_button.click()
+        card.submit_button.click()
+        self.assertEqual(calls, [(("answer", "q-multi", {
+            "q1": {"selected": ["avg"], "text": ""},
+            "q2": {"selected": ["all"], "text": ""},
+            "q3": {"selected": [], "text": "输出 CSV"},
+        }), {})])
+
+        # Answered card shows all Q&A records together.
+        card.update_card({
+            **payload, "status": "answered",
+            "answers": {
+                "q1": {"selected": ["avg"], "text": ""},
+                "q2": {"selected": ["all"], "text": ""},
+                "q3": {"selected": [], "text": "输出 CSV"},
+            },
+        })
+        self.assertIsNone(card.step_bar)
+        all_labels = "\n".join(labels(card))
+        for expected in ("第一题", "平均", "第二题", "全部", "第三题", "输出 CSV"):
+            self.assertIn(expected, all_labels)
 
 
 class PlanCardTests(CardTestCase):
@@ -365,6 +482,35 @@ class PluginCardTests(CardTestCase):
             installed_version=""))
         self.assertNotIn("当前试用", not_loaded.install_caption.text())
         self.assertIn("下次启动 v2.0.0", not_loaded.install_caption.text())
+
+    def test_model_outputting_disables_all_buttons_and_shows_hint(self):
+        card, calls = self.make(self.payload())
+        self.show(card)
+        self.assertTrue(card.output_busy_label.isHidden())
+        self.assertTrue(card.open_button.isEnabled())
+        self.assertTrue(card.install_button.isEnabled())
+        self.assertTrue(card.export_button.isEnabled())
+        self.assertTrue(card.more_button.isEnabled())
+
+        card.set_model_outputting(True)
+        self.app.processEvents()
+        self.assertFalse(card.output_busy_label.isHidden())
+        self.assertIn("模型正在输出", card.output_busy_label.text())
+        for btn in (card.open_button, card.install_button, card.export_button, card.more_button):
+            self.assertFalse(btn.isEnabled())
+        for action in card.menu_actions.values():
+            self.assertFalse(action.isEnabled())
+        card._act("install", "install")
+        self.assertEqual(calls, [])
+
+        card.set_model_outputting(False)
+        self.app.processEvents()
+        self.assertTrue(card.output_busy_label.isHidden())
+        self.assertTrue(card.open_button.isEnabled())
+        self.assertTrue(card.install_button.isEnabled())
+        self.assertTrue(card.export_button.isEnabled())
+        self.assertTrue(card.more_button.isEnabled())
+        self.assertTrue(card.menu_actions["source"].isEnabled())
 
 
 class SkillPreviewCardTests(CardTestCase):

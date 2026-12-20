@@ -18,6 +18,7 @@ from bandscope.builtin.shell.plugin_manager import (
     PluginAdminBackend,
     PluginManagerPage,
     catalog_entry_mapping,
+    catalog_snapshot_from_mapping,
 )
 from bandscope.contracts.services import CORE_UPDATES
 from bandscope.contracts.ui import CommandReceipt
@@ -274,6 +275,34 @@ class CatalogInstallBackendTests(unittest.TestCase):
         self.assertEqual(mapping["package"], fetch_row["package"])
         self.assertEqual(mapping["signature"], fetch_row["signature"])
 
+    def test_catalog_snapshot_excludes_not_in_catalog_entries(self):
+        snapshot = catalog_snapshot_from_mapping(
+            {
+                "ok": True,
+                "origin": "cache",
+                "entries": [
+                    {
+                        "plugin_id": "demo.plugin",
+                        "name": "演示插件",
+                        "version": "1.2.0",
+                        "status": "installable",
+                        "can_install": True,
+                        "signed": True,
+                    },
+                    {
+                        "plugin_id": "local.only",
+                        "name": "local.only",
+                        "version": "",
+                        "status": "not_in_catalog",
+                        "can_install": False,
+                        "signed": False,
+                        "status_text": "官方目录中没有此插件（可能是本地安装或历史包）。",
+                    },
+                ],
+            }
+        )
+        self.assertEqual([entry.plugin_id for entry in snapshot.entries], ["demo.plugin"])
+
 
 class _PageBackend(PluginAdminBackend):
     def __init__(self, directory: Path, *, installed=()):
@@ -424,6 +453,47 @@ class _PageTests(unittest.TestCase):
             self.app.processEvents()
         self.assertIn(("open_install_location", "demo.plugin"), backend.calls)
         self.assertEqual(open_url.call_count, 1)
+
+    def test_catalog_tab_excludes_local_only_not_in_catalog_entries(self):
+        local_only = CatalogEntryView(
+            plugin_id="local.only",
+            name="local.only",
+            version="",
+            status="not_in_catalog",
+            status_text="官方目录中没有此插件",
+            can_install=False,
+            signed=False,
+        )
+        installed = (
+            InstalledPluginInfo(
+                plugin_id="local.only",
+                name="本地插件",
+                version="1.0.0",
+                enabled=False,
+            ),
+        )
+        backend = _PageBackend(self.root, installed=installed)
+        backend.catalog_snapshot = lambda *, refresh=False: CatalogSnapshot(
+            ok=True,
+            origin="cache",
+            entries=(local_only, _entry()),
+        )
+        page = self._page(backend)
+        self.assertEqual(page.table.rowCount(), 1)
+        self.assertEqual(page.table.item(0, 0).text(), "本地插件")
+        self.assertEqual(page.catalog_table.rowCount(), 1)
+        self.assertEqual(page.catalog_table.item(0, 0).text(), "演示插件")
+        self.assertEqual([e.plugin_id for e in page.catalog_snapshot.entries], ["demo.plugin"])
+
+        backend.catalog_snapshot = lambda *, refresh=False: CatalogSnapshot(
+            ok=True,
+            origin="cache",
+            entries=(local_only,),
+        )
+        page._refresh_catalog(force=False)
+        self.assertEqual(page.catalog_table.rowCount(), 0)
+        self.assertEqual(page.catalog_snapshot.entries, ())
+        self.assertEqual(page.catalog_status.text(), "官方目录为空。")
 
 
 if __name__ == "__main__":

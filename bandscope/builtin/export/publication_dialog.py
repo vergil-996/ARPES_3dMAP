@@ -439,17 +439,7 @@ class PublicationExportDialog(QDialog):
         self.setWindowTitle("数据导出 · 截图样式")
         self.setModal(False)
         self.resize(1080, 820)
-        self.setStyleSheet(
-            f"QDialog {{ background-color: {theme.BG_0}; }}"
-            f"QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
-            f"QCheckBox {{ color: {theme.TEXT_1}; spacing: 6px; }}"
-            f"QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{"
-            f" color: {theme.TEXT_1}; background-color: {theme.BG_3};"
-            f" border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 2px 6px; }}"
-            "QComboBox { color: palette(text); }"
-            f"QComboBox QAbstractItemView {{ color: palette(text); background-color: {theme.BG_2};"
-            " selection-color: palette(text); }"
-        )
+        self.apply_theme()
 
         self.snapshot = None
         self._draft_style_id: Optional[str] = None
@@ -485,6 +475,19 @@ class PublicationExportDialog(QDialog):
         self._debounce.timeout.connect(self._regenerate_previews)
 
         self._build_ui()
+
+    def apply_theme(self):
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {theme.BG_0}; }}"
+            f"QLabel {{ color: {theme.TEXT_1}; background: transparent; }}"
+            f"QCheckBox {{ color: {theme.TEXT_1}; spacing: 6px; }}"
+            f"QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{"
+            f" color: {theme.TEXT_1}; background-color: {theme.BG_3};"
+            f" border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 2px 6px; }}"
+            "QComboBox { color: palette(text); }"
+            f"QComboBox QAbstractItemView {{ color: palette(text); background-color: {theme.BG_2};"
+            " selection-color: palette(text); }"
+        )
 
     # ------------------------------------------------------- 2.0 宿主契约接口
 

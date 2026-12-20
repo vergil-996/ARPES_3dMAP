@@ -13,43 +13,43 @@ __all__ = ["app_feedback_style", "apply_app_feedback_style"]
 
 _FEEDBACK_TEMPLATE = """
 QMessageBox {
-    background-color: %(BG2)s;
+    background-color: palette(alternate-base);
 }
 QMessageBox QLabel {
-    color: %(T1)s;
+    color: palette(window-text);
     font-family: %(FONT)s;
     font-size: 14px;
 }
 QMessageBox QPushButton {
-    background-color: %(BG4)s;
-    color: %(T1)s;
-    border: 1px solid %(BORD)s;
+    background-color: palette(light);
+    color: palette(window-text);
+    border: 1px solid palette(mid);
     border-radius: 4px;
     padding: 5px 15px;
     min-width: 72px;
 }
 QMessageBox QPushButton:hover {
-    border-color: %(BORD_S)s;
+    border-color: palette(placeholder-text);
 }
 QMessageBox QPushButton:default {
-    background-color: %(ACCENT)s;
-    color: %(ACC_ON)s;
+    background-color: palette(highlight);
+    color: palette(highlighted-text);
 }
 QMessageBox QPushButton:default:hover {
-    background-color: %(ACCENT_H)s;
+    background-color: palette(bright-text);
 }
 QProgressDialog {
-    background-color: %(BG2)s;
+    background-color: palette(alternate-base);
 }
 QProgressDialog QLabel {
-    color: %(T1)s;
+    color: palette(window-text);
     font-family: %(FONT)s;
     font-size: 14px;
 }
 QProgressDialog QPushButton {
-    background-color: %(BG4)s;
-    color: %(T1)s;
-    border: 1px solid %(BORD)s;
+    background-color: palette(light);
+    color: palette(window-text);
+    border: 1px solid palette(mid);
     border-radius: 4px;
     padding: 5px 15px;
     min-width: 72px;
@@ -57,36 +57,53 @@ QProgressDialog QPushButton {
 /* 进度框只有「取消」一颗按钮，且 Qt 把它设为默认按钮；这里刻意不给
    :default 上主色，否则取消键会变成高亮主操作，主次反而颠倒。 */
 QProgressDialog QPushButton:hover {
-    border-color: %(BORD_S)s;
+    border-color: palette(placeholder-text);
 }
 QProgressDialog QProgressBar {
-    background-color: %(BG1)s;
-    color: %(T1)s;
-    border: 1px solid %(BORD)s;
+    background-color: palette(base);
+    color: palette(window-text);
+    border: 1px solid palette(mid);
     border-radius: 4px;
     text-align: center;
 }
 QProgressDialog QProgressBar::chunk {
-    background-color: %(ACCENT)s;
+    background-color: palette(highlight);
 }
 QToolTip {
-    background-color: %(BG2)s;
-    color: %(T1)s;
-    border: 1px solid %(ACC_DIM)s;
+    background-color: palette(alternate-base);
+    color: palette(window-text);
+    border: 1px solid palette(mid);
     padding: 4px 6px;
+}
+QInputDialog, QColorDialog {
+    background-color: palette(window);
+    color: palette(window-text);
+}
+QInputDialog QLabel, QColorDialog QLabel {
+    color: palette(window-text);
+    background: transparent;
 }
 """
 
 
+def _feedback_suffix_qss() -> str:
+    """静态反馈扩展样式：全部基于 palette(...)，深浅切换间逐字节一致。"""
+    return _FEEDBACK_TEMPLATE % {"FONT": theme.FONT_FAMILY}
+
+
 def app_feedback_style() -> str:
-    """当前主题下的反馈样式串（消息框 / 进度框 / 提示 + 原生滚动条）。"""
-    return (_FEEDBACK_TEMPLATE % theme.QSS_TOKENS) + theme.scrollbar_qss()
+    """当前主题下的完整应用样式（全局控件 QSS + 消息框 / 进度框 / 输入框 / 提示）。"""
+    return theme.application_qss() + _feedback_suffix_qss()
 
 
 def apply_app_feedback_style() -> None:
-    """把反馈样式套到当前 ``QApplication``；没有应用实例时什么也不做。"""
+    """把应用样式登记并套到当前 ``QApplication``；没有应用实例时什么也不做。"""
     from PyQt5.QtWidgets import QApplication
 
+    theme.register_application_qss_suffix(_feedback_suffix_qss())
     app = QApplication.instance()
-    if app is not None:
-        app.setStyleSheet(app_feedback_style())
+    if app is None:
+        return
+    style = theme.effective_application_qss()
+    if app.styleSheet() != style:
+        app.setStyleSheet(style)

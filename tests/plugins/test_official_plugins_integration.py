@@ -38,6 +38,7 @@ from tests.plugins._official_support import (
     ensure_app,
     find_widget_by_object_name,
     load_source_via_shell,
+    plugin_version,
     process_events,
     write_synthetic_4d,
 )
@@ -59,7 +60,7 @@ class PackagingAndLegacyTests(unittest.TestCase):
                     self.assertEqual(first.package_sha256, second.package_sha256)
                     self.assertEqual(first.path.read_bytes(), second.path.read_bytes())
                     self.assertEqual(first.plugin_id, plugin_id)
-                    self.assertEqual(first.version, "2.0.0")
+                    self.assertEqual(first.version, plugin_version(plugin_id))
                     files = set(first.files)
                     self.assertTrue(
                         {"plugin.json", "entry.py", "numeric_selftest.py", "tests/selftest.json", "tests/ui_selftest.py"}
@@ -176,7 +177,7 @@ class CleanEnvironmentInstallTests(unittest.TestCase):
                     instance = runtime.active_instance(plugin_id)
                     self.assertIsNotNone(instance, plugin_id)
                     self.assertTrue(instance.active, plugin_id)
-                    self.assertEqual(instance.version, "2.0.0")
+                    self.assertEqual(instance.version, plugin_version(plugin_id))
 
                 pages = runtime.extensions.contributions(EXT_PAGE_TYPES)
                 self.assertTrue(
@@ -292,7 +293,7 @@ class EdcWaterfallPlaceholderFlowTests(unittest.TestCase):
                 self.assertEqual(len(entries1), 1, document1["pages"])
                 original_entry = entries1[0]
                 self.assertEqual(original_entry["owner_plugin_id"], "edc_waterfall")
-                self.assertEqual(original_entry["plugin_version"], "2.0.0")
+                self.assertEqual(original_entry["plugin_version"], plugin_version("edc_waterfall"))
                 self.assertIn("curves", original_entry["payload"])
             finally:
                 runtime1.shutdown()

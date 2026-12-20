@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (
 )
 
 from bandscope.ui import theme
-from bandscope.ui.floating_layer import layer_blocked
+from bandscope.ui.floating_layer import layer_blocked, raise_overlay
 from bandscope.ui.groove_painting import paint_groove
 from bandscope.ui.relief_painting import paint_raised_path
 
@@ -150,7 +150,7 @@ class CoordinatePopup(QFrame):
             self.hide()
             return
         self.show()
-        self.raise_()
+        raise_overlay(self, host)
 
     def reposition(self, global_center):
         """按锚点挪位置；不碰输入框里的内容（用户可能正在输入）。"""

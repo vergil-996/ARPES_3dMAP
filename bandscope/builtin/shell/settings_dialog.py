@@ -112,6 +112,12 @@ class SettingsDialog(QDialog):
 
         self.refresh_pages()
         self.navigation.currentItemChanged.connect(self._on_current_item_changed)
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        from bandscope.ui import theme
+
+        self.setStyleSheet(f"QDialog#ShellSettingsDialog {{ background-color: {theme.BG_0}; }}")
 
     # -- 页面发现与重建 ---------------------------------------------------
 

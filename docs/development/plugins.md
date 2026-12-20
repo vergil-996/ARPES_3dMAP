@@ -294,8 +294,8 @@ class EdcWaterfallPlugin(BandScopePlugin):
 
 - `bandscope.kernel.projects.ProjectStore` 管理可编辑插件工程：默认根由 `default_project_root()` 给出（`%LOCALAPPDATA%\BandScope\plugin-projects`，可用环境变量 `BANDSCOPE_PROJECT_ROOT` 覆盖）；运行中的内核 `PluginManager` 把工程放在 `<data_root>/projects`，`builtin.agent` 制作模式放在其插件数据目录 `projects/` 下。
 - 每次成功创建、导入、写入、删除或恢复在 `.revisions/<plugin_id>/<编号>/` 留下完整快照（最多 50 份），`.index.json` 记录修订与元数据。写入前核对基线摘要，外部改动或并发编辑返回差异而不覆盖。
-- 清单与静态检查不导入 Python：`check_project_directory` 校验清单、入口、路径、语法、链接、大小、依赖与宿主兼容；目录最多 512 个文件、共 64 MiB，不支持符号链接与联接点，忽略 `.git`、`__pycache__` 与字节码。
-- 制作模式可经「插件管理」上方「从文件夹导入」复制已有工程，或使用 Agent 的 `list_projects` / `find_project` / `read_project_file` / `write_project_file` / `delete_project_file` / `diff_project` / `check_project` / `test_project` / `test_plugin_interaction` / `load_project` / `reload_project` / `rollback_project` 工具。
+- 清单与静态检查不导入 Python：`check_project_directory` 校验清单、入口、路径、语法、链接、大小、依赖与宿主兼容，并在单次 AST 扫描中输出结构化 `diagnostics[]`（`rule_id`、`severity`、`path`、`line`、`column`（1 起字符列）、`message`、`suggestion`）。除原有旧接口、进程退出与全局钩子检查外，新增：`private_import`（错误：拦截直接/别名/拆分导入 `bandscope.app`、`bandscope.builtin`、`bandscope.kernel`、`bandscope.rendering.render_core` 或其他插件 `plugins.<id>`，允许 `bandscope.contracts.*`、`bandscope.ui` 与合法包内相对导入）、`blocking_activate`（警告：入口 `activate()` 内直接同步调用 `time.sleep`、`subprocess.run/check_call/check_output`、`urllib.request.urlopen` 或 `QThread.*sleep`）与 `unguarded_slot`（警告：`@pyqtSlot` 或同类信号直连槽中未受匹配异常处理的 `raise`、`open`、`json.loads`/`json.load`，仅 `finally` 不算捕获）。目录最多 512 个文件、共 64 MiB，不支持符号链接与联接点，忽略 `.git`、`__pycache__` 与字节码。
+- 制作模式可经「插件管理」上方「从文件夹导入」复制已有工程，或使用 Agent 的 `list_projects` / `find_project` / `search_project_files` / `read_project_file`（支持 `start_line` / `end_line` 分段读取）/ `edit_project_file` / `write_project_file` / `delete_project_file` / `diff_project` / `check_project` / `test_project` / `test_plugin_interaction` / `load_project` / `reload_project` / `rollback_project` 工具。大文件局部修复优先走搜索 → 分段读取 → `edit_project_file`（基于整文件 SHA-256 基线、原子替换并留存单个可恢复修订）→ 回读 → 静态检查；外部 MCP 不暴露新增搜索与局部编辑能力。
 
 ### 窗口内试用
 

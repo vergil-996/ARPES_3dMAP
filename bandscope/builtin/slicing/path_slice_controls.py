@@ -320,6 +320,9 @@ class PathSegmentBar(QFrame):
         self.update_theme()
         self.setFixedHeight(self.HEIGHT)
 
+    def apply_theme(self):
+        self.update_theme()
+
     def update_theme(self):
         self.setStyleSheet(
             f"QFrame#path_segment_bar {{ background: {theme.BG_2};"

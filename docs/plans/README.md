@@ -5,6 +5,11 @@
 - [独立官方插件发版](independent-plugin-releases.md)（2.0 首发后规划）
 - [BandScope 1.x 业务功能与交互恢复计划](full-pluginization-parity.md)（以 v1.28.0 为基准，附[逐插件清单](full-pluginization-parity-plugins.md)和[跨插件验收流程](full-pluginization-parity-validation.md)）
 - [BandScope 2.0 全面插件化架构改造与实施总计划](full-pluginization.md)（2026-12-16 · 实施中：Gate 0 与 Wave 0–4 已合入，Wave 5 进行中；微内核 + 2.0 统一服务与扩展点协议 + 15 个随附插件 + 全部核心服务显式可替换与崩溃回退 + 2D/3D 原图交互与自定义交互页 + 两级空白视图 + 离屏子进程 GUI/交互自测 + 4 个官方插件 2.0 重写；配套[契约规范](full-pluginization-contracts.md)、[全量核销矩阵](full-pluginization-inventory.md)与[多 Agent 任务书](full-pluginization-workstreams.md)；197 个源码模块的核销状态见[核销台账](full-pluginization-writeoff.md)）
+- [BandScope Agent 第一阶段实施计划](agent-project-editing-and-retry.md)（工程编辑与请求重试已完成离线实施和定向验收，剩余验收见主记录）
+- [BandScope Agent 第二阶段实施计划](agent-analysis-evidence-and-plugin-checks.md)（科研分析自检与插件静态检查已完成离线验收，剩余验收见主记录）
+- [BandScope Agent 第三阶段实施计划](agent-model-capabilities-and-gateways.md)（模型能力配置与兼容网关适配已完成离线实施和定向验收，剩余验收见主记录）
+- [BandScope Agent 第四阶段实施计划](agent-coordination-and-readonly-batches.md)（协调层拆分与同一批次内的只读并行已完成离线实施、定向验收与性能对照，剩余验收见主记录）
+- [BandScope Agent 通用交互与任务恢复优化计划](agent-interaction-and-recovery.md)（Stages 0–5 离线实施与 Stage 6 自动化回归已完成，真实模型盲测与人工验收未执行）
 - [BandScope 助手并行会话与插件制作实施计划](agent-parallel-sessions.md)（实施中：阶段 1、5 宿主侧、6 盘点已有代码与记录，阶段 2 实施中，状态见计划内「实施记录」）
 - [BandScope Agent 总体实施计划](agent-dual-mode.md)（已实施，已随 v1.28.0 发布 GitHub 与 MatElab（2026-12-15）；双模式、Skill、主动澄清、目标执行、热切换授权、标准插件 API 6 与一次性计算；真实模型案例未全部通过，独立安装环境与人工视觉验收未执行，状态见主记录）
 - ~~[Agent 原路线图](agent-roadmap.md)~~ · ~~[产品与架构设计](../architecture/agent-integration.md)~~（历史记录；产品、授权和工具范围以当前主记录为准）

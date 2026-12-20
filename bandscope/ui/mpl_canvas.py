@@ -49,7 +49,10 @@ class BandScopeFigureCanvas(FigureCanvasQTAgg):
         首次显示前）用画布色而不是白色填充。
         """
         color = QColor(theme.CANVAS_BG)
-        palette = QPalette(self.palette())
+        current = self.palette()
+        if current.color(QPalette.Window) == color and current.color(QPalette.Background) == color:
+            return
+        palette = QPalette(current)
         palette.setColor(QPalette.Window, color)
         palette.setColor(QPalette.Background, color)
         self.setPalette(palette)

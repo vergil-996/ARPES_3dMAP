@@ -35,7 +35,16 @@ from bandscope.contracts.services import (
     EXT_PAGE_TYPES,
 )
 
-from . import contracts_introspection, operations, target as target_module
+from . import contracts_introspection, operations, read_batch, target as target_module, tool_dispatch
+from .task_state import (
+    ATTENTION_ERROR,
+    ATTENTION_IDLE,
+    ATTENTION_PAUSED,
+    ATTENTION_WAITING_ANSWER,
+    ATTENTION_WAITING_CONFIRM,
+    classify_attention,
+    pick_primary_attention,
+)
 from .auth import AuthorizationManager
 from .config import AgentConfig
 from .conflicts import (
@@ -60,7 +69,9 @@ from .one_shot import FakeRunner, expected_rank_for, isolation_status, run_onesh
 from .project_groups import ProjectGroupStore
 from .projects import ProjectService, TrialHost
 from .recovery import admit
-from .sessions import Session, SessionStore, auto_title, clean_history, jsonable, tool_entry
+from .sessions import (
+    Session, SessionStore, auto_title, clean_history, jsonable, tool_entry,
+)
 from .target import (
     CURRENT_MISSING_MESSAGE,
     TaskBinding,
@@ -78,7 +89,7 @@ from .tools import TOOLS, Rejected, Tool, classify_op_class, failure, is_write
 
 #: 仅这两个内置工具的 FIRST_LOAD / RELOAD 由工程服务内部按「静态检查 + 离屏自测摘要」裁决；
 #: 任何经 agent.tools 贡献的工具（即使声明 FIRST_LOAD / RELOAD）都必须走统一授权门。
-BUILTIN_PROJECT_GATE_TOOLS = frozenset({"load_project", "reload_project"})
+BUILTIN_PROJECT_GATE_TOOLS = tool_dispatch.BUILTIN_PROJECT_GATE_TOOLS
 
 
 def _receipt_dict(receipt: Any) -> Dict[str, Any]:
@@ -98,18 +109,67 @@ def _receipt_dict(receipt: Any) -> Dict[str, Any]:
     }
 
 
-def _axis_brief(axis: Any) -> Dict[str, Any]:
-    values = np.asarray(getattr(axis, "values", np.asarray([], dtype=float)), dtype=np.float64)
-    unit = str(getattr(axis, "unit", "") or "")
+def _axis_order(values: np.ndarray) -> Tuple[str, bool, bool]:
+    """Classify 1D axis values into (order, is_monotonic, is_uniform)."""
+    if values.size == 0:
+        return "empty", False, False
+    if not bool(np.isfinite(values).all()):
+        return "non_finite", False, False
+    if values.size == 1:
+        return "singleton", True, True
+    diffs = np.diff(values)
+    if np.all(diffs > 0):
+        order, mono = "ascending", True
+    elif np.all(diffs < 0):
+        order, mono = "descending", True
+    elif np.all(diffs == 0):
+        return "constant", False, True
+    else:
+        return "non_monotonic", False, False
+    scale = max(1.0, float(np.max(np.abs(diffs))))
+    uniform = bool(np.allclose(diffs, diffs[0], rtol=1e-4, atol=1e-9 * scale))
+    return order, mono, uniform
+
+
+def _axis_brief(axis: Any, *, expected_size: Optional[int] = None) -> Dict[str, Any]:
+    raw_values = getattr(axis, "values", None)
+    if raw_values is None:
+        values = np.asarray([], dtype=np.float64)
+    else:
+        values = np.asarray(raw_values, dtype=np.float64).reshape(-1)
+    declared_unit = str(getattr(axis, "unit", "") or "").strip()
+    size_ok = (expected_size is None) or (int(values.size) == int(expected_size))
+    all_finite = values.size > 0 and bool(np.isfinite(values).all())
+    order, is_monotonic, is_uniform = _axis_order(values)
+    if raw_values is None:
+        source = "index"
+    elif not size_ok:
+        source = "length_mismatch"
+    elif not all_finite:
+        source = "non_finite"
+    elif declared_unit:
+        source = "axis"
+    else:
+        source = "uncalibrated"
+    physical_selectable = bool(size_ok and all_finite and declared_unit)
+    is_flipped = bool(getattr(axis, "is_flipped_display", False))
     entry: Dict[str, Any] = {
         "role": str(getattr(axis, "role", "") or ""),
         "label": str(getattr(axis, "label", "") or ""),
-        "unit": unit,
-        "calibrated": bool(unit.strip()),
+        "unit": declared_unit if size_ok else "",
+        "declared_unit": declared_unit,
+        "source": source,
+        "calibrated": physical_selectable,
+        "physical_selectable": physical_selectable,
         "size": int(values.size),
+        "expected_size": int(expected_size) if expected_size is not None else int(values.size),
+        "order": order,
+        "is_monotonic": is_monotonic,
+        "is_uniform": is_uniform,
+        "is_flipped_display": is_flipped,
     }
     finite = values[np.isfinite(values)]
-    if finite.size:
+    if finite.size and size_ok:
         entry["minimum"] = float(np.min(finite))
         entry["maximum"] = float(np.max(finite))
     return entry
@@ -119,25 +179,47 @@ def _snapshot_brief(snapshot: Any) -> Dict[str, Any]:
     if snapshot is None:
         return {"available": False}
     array = np.asarray(getattr(snapshot, "array", np.asarray([])))
-    axes = [_axis_brief(axis) for axis in (getattr(snapshot, "axes", ()) or ())]
+    kind_val = str(getattr(getattr(snapshot, "kind", ""), "value", getattr(snapshot, "kind", ""))).lower()
+    raw_axes = list(getattr(snapshot, "axes", ()) or ())
+    axes: List[Dict[str, Any]] = []
+    for idx, axis in enumerate(raw_axes):
+        expected_size: Optional[int] = None
+        if kind_val == "2d" and array.ndim == 2:
+            # Map2D array has shape (ny, nx); axes[0] is X (dim 1), axes[1] is Y (dim 0).
+            expected_size = int(array.shape[1 - idx]) if idx < 2 else None
+        elif idx < array.ndim:
+            expected_size = int(array.shape[idx])
+        axes.append(_axis_brief(axis, expected_size=expected_size))
     info: Dict[str, Any] = {
         "available": True,
-        "kind": str(getattr(getattr(snapshot, "kind", ""), "value", getattr(snapshot, "kind", ""))),
+        "kind": kind_val,
         "scope": str(getattr(getattr(snapshot, "scope", ""), "value", getattr(snapshot, "scope", ""))),
         "source_id": str(getattr(snapshot, "source_id", "") or ""),
+        "data_generation": int(getattr(snapshot, "data_generation", 0) or 0),
         "shape": [int(size) for size in array.shape],
         "dtype": array.dtype.name,
         "finite": int(np.count_nonzero(np.isfinite(array))),
         "total": int(array.size),
         "axes": axes,
     }
+    if getattr(snapshot, "frame_index", None) is not None:
+        info["frame_index"] = int(snapshot.frame_index)
+    if getattr(snapshot, "time_interval", None) is not None:
+        try:
+            info["time_interval"] = [float(v) for v in snapshot.time_interval]
+        except (TypeError, ValueError):
+            pass
     scan = getattr(snapshot, "scan", None)
     if scan is not None:
         scan_values = np.asarray(getattr(scan, "values", []))
+        scan_type = str(getattr(scan, "scan_type", "") or "").strip()
+        scan_unit = str(getattr(scan, "unit", "") or "").strip()
+        if scan_type == "time" and not scan_unit:
+            scan_unit = "fs"
         info["scan"] = {
-            "scan_type": str(getattr(scan, "scan_type", "") or ""),
+            "scan_type": scan_type,
             "label": str(getattr(scan, "label", "") or ""),
-            "unit": str(getattr(scan, "unit", "") or ""),
+            "unit": scan_unit,
             "size": int(scan_values.size),
         }
     if array.size and np.isfinite(array).any():
@@ -226,11 +308,18 @@ class AgentRuntime:
         self._controllers: Dict[str, Any] = {}
         self._measure_results: Dict[str, Dict[str, Any]] = {}
         self._committed_results: Dict[Tuple[str, str], str] = {}
+        self._reviews: Dict[str, Dict[str, Any]] = {}
+        self._unresolved_conflicts: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._dispute_overrides: set = set()
         self._request_cache: Dict[str, Tuple[Any, Dict[str, Any]]] = {}
         self._images: Dict[str, bytes] = {}
         self._plot_refs: Dict[str, Dict[str, Any]] = {}
+        self._current_caller_id: str = "agent"
         self._pet_state: str = "idle"
         self._suppress_tool_record = False
+        self.auth_generation: int = 0
+        self._binding_generations: Dict[str, int] = {}
+        self.read_batch_concurrency: Dict[str, int] = dict(read_batch.DEFAULT_CONCURRENCY)
         self.confirm_callback = confirm_callback
         self.confirm_mcp_image = None
         self.choice_callback = choice_callback
@@ -241,6 +330,8 @@ class AgentRuntime:
         self.mcp_target: str = ""
         self.mcp_handler_unregister: Optional[Any] = None
         self._pet_labels: List[Any] = []
+        self._buoy: Any = None
+        self._morph_overlay: Any = None
         self._panel: Any = None
         self._closed = False
         self._interactions: Dict[str, Dict[str, Any]] = {}
@@ -317,8 +408,25 @@ class AgentRuntime:
             except Exception:
                 pass
 
-    def take_image(self, image_id: str) -> Optional[bytes]:
-        return self._images.pop(str(image_id or ""), None)
+    def take_image(self, image_id: str, *, caller_id: Optional[str] = None,
+                   session_id: Optional[str] = None) -> Optional[bytes]:
+        key = str(image_id or "")
+        if not key:
+            return None
+        if caller_id is not None or session_id is not None:
+            ref = self._plot_refs.get(key)
+            if not isinstance(ref, Mapping):
+                # Missing metadata means expired or unknown ownership: refuse and do not consume.
+                return None
+            if caller_id is not None:
+                expected_caller = str(ref.get("caller_id") or "")
+                if not expected_caller or expected_caller != str(caller_id):
+                    return None
+            if session_id is not None:
+                expected_session = str(ref.get("session_id") or "")
+                if not expected_session or expected_session != str(session_id):
+                    return None
+        return self._images.pop(key, None)
 
     def healthy(self) -> bool:
         return not self._closed
@@ -365,6 +473,12 @@ class AgentRuntime:
         self._session_summaries.clear()
         self._mcp_pairs.clear()
         self._conflict_fork_notices.clear()
+        self._measure_results.clear()
+        self._reviews.clear()
+        self._unresolved_conflicts.clear()
+        self._dispute_overrides.clear()
+        self._images.clear()
+        self._plot_refs.clear()
         self.viewed_session_id = None
 
     def _ensure_default_session(self) -> Session:
@@ -433,6 +547,7 @@ class AgentRuntime:
         self._drafts.pop(str(session_id or ""), None)
         self._session_summaries.pop(str(session_id or ""), None)
         self._session_sources.pop(str(session_id or ""), None)
+        self._clear_session_evidence_refs(str(session_id or ""))
         for grant in self._mcp_pairs.pop(str(session_id or ""), []) or ():
             try:
                 if getattr(grant, "active", True) and hasattr(grant, "revoke"):
@@ -445,30 +560,16 @@ class AgentRuntime:
         return {"ok": session is not None, "session_id": session_id}
 
     def list_sessions_summary(self) -> List[Dict[str, Any]]:
-        sessions: List[Session] = list(self._sessions.values())
-        if self.sessions_store.root.is_dir():
-            for saved in self.sessions_store.list():
-                if saved.id not in self._sessions:
-                    sessions.append(saved)
-        sessions.sort(key=lambda item: float(getattr(item, "updated", 0.0) or 0.0), reverse=True)
-        return [
-            {
-                "session_id": item.id,
-                "title": item.title,
-                "work_mode": item.work_mode,
-                "project_id": item.project_id,
-                "active": item.id == self.active_session_id,
-                "target": item.target,
-                "updated": item.updated,
-                "tokens": int(item.tokens or 0),
-                "context_tokens": int(item.context_tokens or 0),
-                "unread": bool(self._summary(item.id).get("unread")),
-                "state": (self._summary(item.id).get("state")
-                          or (item.task.get("state") if isinstance(item.task, Mapping) else None)),
-                "has_task": bool(isinstance(item.task, Mapping) and item.task.get("state") not in ("done", "stopped", None)),
-            }
-            for item in sessions
-        ]
+        rows = [session.summary() for session in self._sessions.values()]
+        rows.extend(self.sessions_store.disk_summaries(self._sessions))
+        rows.sort(key=lambda row: float(row["updated"] or 0), reverse=True)
+        for row in rows:
+            sid = row["session_id"]
+            live = self._summary(sid)
+            row["active"] = sid == self.active_session_id
+            row["unread"] = bool(live.get("unread"))
+            row["state"] = live.get("state") or row["state"]
+        return rows
 
     # ------------------------------------------------------------------ 会话宿主状态
     def _summary(self, session_id: str) -> Dict[str, Any]:
@@ -611,6 +712,39 @@ class AgentRuntime:
         selected.intersection_update(available)
         return sorted(selected)
 
+    def _clear_session_evidence_refs(self, session_id: str) -> None:
+        sid = str(session_id or "")
+        for store in (self._measure_results, self._reviews, self._plot_refs):
+            for key in [k for k, v in store.items() if isinstance(v, Mapping) and str(v.get("session_id") or "") == sid]:
+                item = store.pop(key, None)
+                if store is self._plot_refs and isinstance(item, Mapping):
+                    self._images.pop(str(key), None)
+        for key in [k for k in list(self._unresolved_conflicts) if k[0] == sid]:
+            self._unresolved_conflicts.pop(key, None)
+        for key in [k for k in list(self._dispute_overrides) if k[0] == sid]:
+            self._dispute_overrides.discard(key)
+
+    def approve_numeric_despite_dispute(self, session_id: Optional[str], result_id: str) -> Dict[str, Any]:
+        """Explicit user decision to keep a disputed result as numeric-only (still goes through normal auth)."""
+        sid = str(session_id or self.active_session_id or "")
+        rid = str(result_id or "").strip()
+        if not rid or (sid, rid) not in self._unresolved_conflicts:
+            return failure("not_found", message="当前会话没有该结果的未解决争议。")
+        self._dispute_overrides.add((sid, rid))
+        return {"ok": True, "session_id": sid, "result_id": rid, "mode": "numeric_only_with_unresolved_dispute"}
+
+    def unresolved_conflicts_for(self, session_id: Optional[str], result_ids: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        sid = str(session_id or self.active_session_id or "")
+        wanted = set(str(r) for r in result_ids) if result_ids is not None else None
+        out: List[Dict[str, Any]] = []
+        for (conflict_sid, rid), record in self._unresolved_conflicts.items():
+            if conflict_sid != sid:
+                continue
+            if wanted is not None and rid not in wanted:
+                continue
+            out.append(dict(record))
+        return out
+
     def toggle_source(self, session_id: Optional[str], source_id: str, on: bool) -> List[str]:
         key = str(session_id or self.active_session_id or "")
         source_id = str(source_id or "")
@@ -622,7 +756,34 @@ class AgentRuntime:
         else:
             selected.discard(source_id)
         self._session_sources[key] = selected
+        self._binding_generations[key] = int(self._binding_generations.get(key, 0)) + 1
         return sorted(selected)
+
+    def binding_generation(self, session_id: Optional[str] = None) -> int:
+        key = str(session_id or self.active_session_id or "")
+        return int(self._binding_generations.get(key, 0))
+
+    def bump_binding_generation(self, session_id: Optional[str] = None) -> int:
+        key = str(session_id or self.active_session_id or "")
+        val = int(self._binding_generations.get(key, 0)) + 1
+        self._binding_generations[key] = val
+        return val
+
+    def set_read_batch_concurrency(
+        self,
+        *,
+        measure: Optional[int] = None,
+        read_project_file: Optional[int] = None,
+    ) -> Dict[str, int]:
+        """Configure per-tool read-batch concurrency (1 or 2) for new batches."""
+        if measure is not None:
+            self.read_batch_concurrency["measure"] = read_batch.normalize_concurrency(measure)
+        if read_project_file is not None:
+            self.read_batch_concurrency["read_project_file"] = read_batch.normalize_concurrency(read_project_file)
+        return dict(self.read_batch_concurrency)
+
+    def get_read_batch_concurrency(self) -> Dict[str, int]:
+        return dict(self.read_batch_concurrency)
 
     def set_export_directory(self, path: Any) -> Dict[str, Any]:
         if path in (None, ""):
@@ -717,6 +878,7 @@ class AgentRuntime:
 
     def _bind_target(self, session: Session, target: Dict[str, Any]) -> Dict[str, Any]:
         session.target = target
+        self.bump_binding_generation(session.id)
         # 显式指定页面时，会话可能已打开。只带入这一个来源，避免改动其他会话。
         if session.id in self._session_sources and target.get("source_id"):
             self._session_sources[session.id].add(target["source_id"])
@@ -1044,11 +1206,33 @@ class AgentRuntime:
             )
         return result
 
+    def mcp_tools(self) -> Dict[str, Tool]:
+        """Legacy MCP tool surface: excludes new Phase 1 tools and keeps 2-arg read_project_file."""
+        tools: Dict[str, Tool] = {}
+        for name, entry in self.catalog().items():
+            if name in ("search_project_files", "edit_project_file"):
+                continue
+            spec: Tool = entry["tool"]
+            if name == "read_project_file":
+                legacy_props = {k: v for k, v in spec.properties.items() if k in ("project_id", "path")}
+                spec = Tool(
+                    "读取工程内单个相对文件及内容摘要（供后续带基线写入）。只读。",
+                    legacy_props,
+                    ("project_id", "path"),
+                    version=spec.version,
+                    scopes=spec.scopes,
+                    interaction=spec.interaction,
+                    op_class=spec.op_class,
+                )
+            tools[name] = spec
+        return tools
+
     def catalog_for_mcp(self) -> Dict[str, Dict[str, Any]]:
         entries = self.catalog()
+        tools = self.mcp_tools()
         result: Dict[str, Dict[str, Any]] = {}
-        for name, entry in entries.items():
-            tool: Tool = entry["tool"]
+        for name, tool in tools.items():
+            entry = entries[name]
             description = tool.description
             contribution = entry.get("contribution")
             if contribution is not None:
@@ -1059,6 +1243,7 @@ class AgentRuntime:
     # ------------------------------------------------------------------ 授权裁决
     def set_authorization_level(self, level: Any) -> Dict[str, Any]:
         value = self.auth.set_level(level)
+        self.auth_generation += 1
         self._publish("builtin.agent.authorization_changed", {"level": value.value})
         self._refresh_pet()
         return {"ok": True, "level": value.value}
@@ -1104,46 +1289,122 @@ class AgentRuntime:
     def pending_confirmations(self) -> List[Dict[str, Any]]:
         return [dict(item) for item in self._pending_confirmations]
 
+    # ------------------------------------------------------------------ 工程访问边界
+    def _is_phase1_project_call(self, name: str, args: Mapping[str, Any]) -> bool:
+        if name in ("search_project_files", "edit_project_file"):
+            return True
+        if name == "read_project_file" and ("start_line" in args or "end_line" in args):
+            return True
+        return False
+
+    def _check_project_boundary(
+        self,
+        session: Optional[Session],
+        name: str,
+        args: Mapping[str, Any],
+        *,
+        caller: str = "agent",
+    ) -> None:
+        is_ranged_read = (name == "read_project_file" and ("start_line" in args or "end_line" in args))
+        if name not in ("search_project_files", "edit_project_file") and not is_ranged_read:
+            return
+        if caller == "mcp":
+            if is_ranged_read:
+                raise Rejected("invalid_arguments", reason="unexpected_field", field="arguments",
+                               executed=False, message="外部 MCP 的读取接口仅接受原参数 project_id 和 path。")
+            raise Rejected("not_authorized", reason="caller_not_allowed", executed=False,
+                           message="外部 MCP 不提供此工程搜索或编辑工具。")
+        if getattr(self.config, "chat_only", False):
+            raise Rejected("not_authorized", reason="chat_only", executed=False,
+                           message="仅问答模式不提供工程工具。")
+        if session is None or getattr(session, "work_mode", "analysis") != "authoring":
+            raise Rejected("not_authorized", reason="wrong_mode", executed=False,
+                           message="仅插件制作模式可使用此工程工具。")
+        ctrl = self._controllers.get(session.id)
+        if name == "edit_project_file" and ctrl is not None:
+            if getattr(ctrl, "builtin", None) == "plan" or bool(getattr(ctrl, "plan_pending", False)):
+                raise Rejected("not_authorized", reason="plan_mode", executed=False,
+                               message="计划模式（含待确认计划）不允许局部编辑工程文件。")
+        bound_pid = str(getattr(session, "project_id", "") or "").strip()
+        if not bound_pid:
+            raise Rejected("not_authorized", reason="project_not_bound", executed=False,
+                           next_action="请先在当前会话选择或创建并绑定一个插件工程。",
+                           message="当前会话尚未绑定插件工程。")
+        target_pid = str(args.get("project_id") or "").strip()
+        if target_pid != bound_pid:
+            raise Rejected("not_authorized", reason="project_mismatch", executed=False,
+                           next_action=f"只能访问当前会话已绑定的工程 {bound_pid}。",
+                           message="不能访问未绑定的其他工程。")
+
+    def check_project_boundary(
+        self,
+        session_id: Optional[str],
+        name: str,
+        args: Mapping[str, Any],
+        *,
+        caller: str = "agent",
+    ) -> Optional[Dict[str, Any]]:
+        """Re-check project binding/mode/plan/auth boundary after async waits."""
+        session = self._session_or_active(session_id)
+        try:
+            self._check_project_boundary(session, name, args, caller=caller)
+        except Rejected as exc:
+            return exc.receipt()
+        if name in ("search_project_files", "edit_project_file") or (
+            name == "read_project_file" and ("start_line" in args or "end_line" in args)
+        ):
+            op_class = AuthorizationClass.PROJECT_EDIT if name == "edit_project_file" else AuthorizationClass.READ
+            decision = self.auth.decide(op_class)
+            if not decision.allowed:
+                return {
+                    "ok": False,
+                    "error_code": "not_authorized",
+                    "reason": "authorization_changed",
+                    "executed": False,
+                    "message": decision.message,
+                }
+        return None
+
     # ------------------------------------------------------------------ 工具执行
     def execute_tool(self, name: str, args: Optional[Mapping[str, Any]] = None, *,
                      session_id: Optional[str] = None, conflict_override: bool = False,
-                     measurement_snapshot: Any = None) -> Dict[str, Any]:
+                     measurement_snapshot: Any = None, caller: str = "agent",
+                     caller_id: Optional[str] = None,
+                     cancel_token: Any = None, search_deadline: Optional[float] = None,
+                     record_call: Optional[bool] = None, call_id: str = "",
+                     task_id: str = "") -> Dict[str, Any]:
         if self._closed:
             return {"ok": False, "error_code": "stale_instance", "message": "Agent 插件实例已停用。"}
-        args = dict(args) if isinstance(args, Mapping) else {}
+        should_record = (
+            (not getattr(self, "_suppress_tool_record", False))
+            if record_call is None
+            else bool(record_call)
+        )
         entries = self.catalog()
-        entry = entries.get(str(name or ""))
-        if entry is None:
-            return {"ok": False, "error_code": "unknown_tool", "message": f"未知工具：{name}"}
-        spec: Tool = entry["tool"]
-        contribution = entry.get("contribution")
-        op_class: AuthorizationClass = entry.get("op_class") or AuthorizationClass.READ
-        try:
-            spec.validate(args)
-        except Rejected as exc:
-            return exc.receipt()
         session = self._session_or_active(session_id)
-        plugin_request = None
-        if name == "run_plugin_action" and contribution is None:
-            # Resolve once, then authorize the actual action, including its source.
-            name, plugin_request, args = args["tool_id"], args["request_id"], dict(args.get("params") or {})
-            entry = entries.get(name)
-            if not entry or not entry.get("contribution"):
-                return failure("not_found", message="插件动作不存在或已停用。")
-            contribution, spec, op_class = entry["contribution"], entry["tool"], entry["op_class"]
-            try:
-                spec.validate(args)
-            except Rejected as exc:
-                return exc.receipt()
+        plan = tool_dispatch.resolve_catalog_entry(entries, name, args or {}, caller=caller)
+        if plan.status != "execute":
+            return dict(plan.receipt or failure("unknown_tool", message=f"未知工具：{name}"))
+        name = plan.name
+        args = plan.args
+        contribution = plan.contribution
+        spec = plan.spec
+        op_class = plan.op_class
+        plugin_request = plan.plugin_request
         try:
+            self._check_project_boundary(session, name, args, caller=caller)
             self._check_tool_sources(session, name, args)
         except Rejected as exc:
             return exc.receipt()
         self._tool_calls += 1
         self._refresh_pet("working")
 
-        # CHOICE 类交互工具：永不自动替用户决定。
-        if spec.interaction or op_class is AuthorizationClass.CHOICE:
+        plan = tool_dispatch.evaluate_authorization(
+            plan,
+            auth_decide=self.auth.decide,
+            auth_level_value=self.auth.level_value,
+        )
+        if plan.status == "interaction":
             interaction_id = "interaction-" + uuid.uuid4().hex[:12]
             self._interactions[interaction_id] = {
                 "interaction_id": interaction_id,
@@ -1160,115 +1421,88 @@ class AgentRuntime:
                 "message": "该操作必须由用户本人选择，模型不能替用户拍板。",
                 "interaction_id": interaction_id,
             }
-            self._record_tool_call(session, name, args, result)
+            self._record_tool_call(session, name, args, result, record_call=should_record)
             return result
 
-        # INSTALL / REPLACE_CORE_PROVIDER：任何档位都强制界面点击，模型永不可自批。
-        if op_class in (AuthorizationClass.INSTALL, AuthorizationClass.REPLACE_CORE_PROVIDER):
-            result = {
-                "ok": False,
-                "error_code": ErrorCode.CONFIRMATION_REQUIRED.value,
-                "requires_ui_confirm": True,
-                "message": "安装插件或在设置中切换核心服务提供者只能由用户在界面上显式确认，模型不能执行。",
-            }
-            self._record_tool_call(session, name, args, result)
-            return result
-
-        # 只有内置 load_project / reload_project 由工程服务内部按「静态检查 + 离屏自测摘要」裁决。
-        # 任何经 agent.tools 贡献的工具（包括声明 FIRST_LOAD / RELOAD 的插件工具）都走统一授权门，
-        # 不得因 op_class 跳过询问或自测门槛。
-        builtin_project_gate = (
-            contribution is None
-            and entry.get("source") == "builtin"
-            and name in BUILTIN_PROJECT_GATE_TOOLS
-        )
-        if not builtin_project_gate:
-            decision = self.auth.decide(op_class)
-            if not decision.allowed:
-                prompt = {
-                    "kind": "tool_confirm",
-                    "op_class": getattr(op_class, "value", str(op_class)),
-                    "tool": name,
-                    "level": self.auth.level_value(),
-                    "decision": decision.to_dict(),
-                    "message": decision.message,
-                }
-                # auto/always 下 FIRST_LOAD/RELOAD 缺少匹配的自测证据时是 selftest_required，
-                # 不能靠一次界面确认绕过自测门槛；只有纯 ask 裁决才进入用户确认。
-                requires_ui_confirm = (
-                    decision.decision is AuthorizationDecision.ASK
-                    and not decision.selftest_required
-                )
+        if plan.status == "ui_confirm_required":
+            if plan.confirm_prompt is not None:
                 confirmed = False
-                if requires_ui_confirm:
-                    confirmed = self._request_confirmation(prompt)
+                if plan.requires_ui_confirm:
+                    confirmed = self._request_confirmation(plan.confirm_prompt)
                 if not confirmed:
-                    result = {
-                        "ok": False,
-                        "error_code": decision.code,
-                        "message": decision.message,
-                        "decision": decision.to_dict(),
-                        "requires_ui_confirm": requires_ui_confirm,
-                    }
-                    self._record_tool_call(session, name, args, result)
+                    result = dict(plan.receipt or {})
+                    self._record_tool_call(session, name, args, result, record_call=should_record)
                     return result
+                # Re-verify binding/mode/plan after interactive confirmation.
+                try:
+                    self._check_project_boundary(session, name, args, caller=caller)
+                except Rejected as exc:
+                    result = exc.receipt()
+                    self._record_tool_call(session, name, args, result, record_call=should_record)
+                    return result
+            else:
+                result = dict(plan.receipt or {})
+                self._record_tool_call(session, name, args, result, record_call=should_record)
+                return result
 
         conflict = self._conflict_gate(session, name, args, force=bool(conflict_override))
         if conflict is not None:
-            self._record_tool_call(session, name, args, conflict)
+            self._record_tool_call(session, name, args, conflict, record_call=should_record)
             self._refresh_pet()
             return conflict
 
-        try:
-            if contribution is not None:
-                def invoke():
-                    call_args = dict(args)
-                    if name == "builtin.crop_selection:add_selection":
-                        if "bounds" not in call_args and "batch_bounds" not in call_args:
-                            return failure(
-                                "invalid_arguments",
-                                reason="missing_bounds",
-                                field="bounds",
-                                expected="显式提供 bounds 或 batch_bounds；三维页须提供 6 边界或显式 full_axes=['E']",
-                                next_action="请提供明确边界坐标，禁止空参数创建默认框。",
-                                executed=False,
-                            )
-                        call_args["allow_default"] = False
-                        if "batch_bounds" in call_args:
-                            if not all(call_args.get(k) for k in ("revision", "view_id", "page_id")):
-                                return failure("invalid_arguments", message="批量框选需要 view_id、page_id、revision。", executed=False)
-                            operations._check_revision(call_args["revision"], self.page_revision(str(call_args["page_id"])))
-                        elif call_args.get("revision"):
-                            target_pid = str(call_args.get("page_id") or self.target_page_id(call_args, session) or "")
-                            if target_pid:
-                                operations._check_revision(call_args["revision"], self.page_revision(target_pid))
-                    elif name == "builtin.crop_selection:commit_draft_selections":
-                        if not all(call_args.get(k) for k in ("revision", "view_id", "page_id")):
-                            return failure("invalid_arguments", message="提交临时选区需要 view_id、page_id、revision。", executed=False)
-                        operations._check_revision(call_args["revision"], self.page_revision(str(call_args["page_id"])))
-                    return self._run_contribution(contribution, call_args)
+        call_ctx = tool_dispatch.CallContext(
+            session_id=session.id if session is not None else str(session_id or ""),
+            task_id=str(task_id or ""),
+            caller=str(caller or "agent"),
+            caller_id=str(caller_id or caller or "agent"),
+            call_id=str(call_id or ""),
+            record_call=should_record,
+            conflict_override=bool(conflict_override),
+            cancel_token=cancel_token,
+            search_deadline=search_deadline,
+        )
+        with tool_dispatch.call_context_scope(call_ctx):
+            try:
+                if contribution is not None:
+                    def invoke():
+                        call_args = dict(args)
+                        blocked = tool_dispatch.validate_crop_contribution_args(
+                            name,
+                            call_args,
+                            page_revision=self.page_revision,
+                            target_page_id=lambda a: self.target_page_id(a, session),
+                            check_revision=operations._check_revision,
+                        )
+                        if blocked is not None:
+                            return blocked
+                        return self._run_contribution(contribution, call_args)
 
-                if plugin_request and op_class != AuthorizationClass.READ:
-                    key = f"plugin:{session.id if session else ''}:{plugin_request}"
-                    result = operations._idempotent(self, key, {"tool": name, "params": args}, invoke)
+                    if plugin_request and op_class != AuthorizationClass.READ:
+                        key = f"plugin:{session.id if session else ''}:{plugin_request}"
+                        result = operations._idempotent(self, key, {"tool": name, "params": args}, invoke)
+                    else:
+                        result = invoke()
                 else:
-                    result = invoke()
-            else:
-                handler = getattr(self, "_tool_" + name, None)
-                if handler is None:
-                    result = failure("unknown_tool", message=f"工具 {name} 未实现。")
-                elif name == "measure" and measurement_snapshot is not None:
-                    result = operations.measure(self, session, args, captured=measurement_snapshot)
-                else:
-                    result = handler(args, session)
-        except Rejected as exc:
-            result = exc.receipt()
-        except Exception as exc:  # noqa: BLE001 - 工具执行错误转为结构化失败回执
-            self._last_error = str(exc)[:300]
-            result = {"ok": False, "error_code": "action_failed", "message": f"工具执行失败：{exc}"[:300]}
+                    handler = getattr(self, "_tool_" + name, None)
+                    if handler is None:
+                        result = failure("unknown_tool", message=f"工具 {name} 未实现。")
+                    elif name == "measure" and measurement_snapshot is not None:
+                        result = operations.measure(self, session, args, captured=measurement_snapshot)
+                    elif name == "search_project_files":
+                        result = self._tool_search_project_files(
+                            args, session, cancel_token=cancel_token, deadline=search_deadline
+                        )
+                    else:
+                        result = handler(args, session)
+            except Rejected as exc:
+                result = exc.receipt()
+            except Exception as exc:  # noqa: BLE001 - 工具执行错误转为结构化失败回执
+                self._last_error = str(exc)[:300]
+                result = {"ok": False, "error_code": "action_failed", "message": f"工具执行失败：{exc}"[:300]}
         result = self._normalize_result(result)
         self._after_tool(session, name, args, result)
-        self._record_tool_call(session, name, args, result)
+        self._record_tool_call(session, name, args, result, record_call=should_record)
         self._refresh_pet()
         return result
 
@@ -1283,8 +1517,16 @@ class AgentRuntime:
         except Exception:
             return {"ok": bool(payload.get("ok")), "error_code": str(payload.get("error_code") or "")}
 
-    def _record_tool_call(self, session: Optional[Session], name: str, args: Mapping[str, Any], result: Mapping[str, Any]) -> None:
-        if session is None or getattr(self, "_suppress_tool_record", False):
+    def _record_tool_call(self, session: Optional[Session], name: str, args: Mapping[str, Any],
+                          result: Mapping[str, Any], *, record_call: Optional[bool] = None) -> None:
+        if session is None:
+            return
+        should_record = (
+            (not getattr(self, "_suppress_tool_record", False))
+            if record_call is None
+            else bool(record_call)
+        )
+        if not should_record:
             return
         try:
             summary = str(result.get("message") or "")
@@ -1379,7 +1621,7 @@ class AgentRuntime:
                     payload = {"control_id": control_id, "value": args.get("value")}
         elif name == "create_result":
             effect = EFFECT_CREATE
-        elif name in ("write_project_file", "delete_project_file"):
+        elif name in ("write_project_file", "edit_project_file", "delete_project_file"):
             effect = EFFECT_PLUGIN_PROJECT
             shared_key = str(args.get("project_id") or "")
         elif name in ("load_project", "reload_project", "rollback_project"):
@@ -1528,7 +1770,14 @@ class AgentRuntime:
             return
         if name == "manage_view" and args.get("page_id"):
             self.note_display_state(str(args.get("page_id")), dict(args), session_id=session.id)
-        if name in ("write_project_file", "delete_project_file", "test_plugin_interaction", "test_project"):
+        if name in ("write_project_file", "edit_project_file", "delete_project_file", "test_plugin_interaction", "test_project"):
+            if (name == "write_project_file" and result.get("created")
+                    and str(args.get("path") or "") == "plugin.json"
+                    and getattr(session, "work_mode", "") == "authoring"
+                    and not str(getattr(session, "project_id", "") or "").strip()):
+                created_pid = str(args.get("project_id") or "").strip()
+                if created_pid:
+                    session.project_id = created_pid
             try:
                 self.sessions_store.save(session)
             except Exception:
@@ -1893,6 +2142,50 @@ class AgentRuntime:
             pass
         return {}
 
+    def installed_project_info(self, project_id: str) -> Dict[str, Any]:
+        """查询单个工程的已安装详情（含来源与是否允许随工程卸载）。"""
+        pid = str(project_id or "").strip()
+        if not pid or self.shell is None:
+            return {"installed": False, "plugin_id": pid}
+        try:
+            reply = self.shell.execute_command("builtin.shell:project_installed_info", project_id=pid)
+            if reply.ok and isinstance(reply.result, Mapping):
+                return dict(reply.result)
+        except (AttributeError, RuntimeError):
+            pass
+        # 兼容仅提供 project_versions 的宿主替身：只能确定版本号，不允许默认联动卸载。
+        version = str(self.installed_project_versions([pid]).get(pid) or "").strip()
+        if not version:
+            return {"installed": False, "plugin_id": pid}
+        return {
+            "installed": True,
+            "plugin_id": pid,
+            "version": version,
+            "origin": "",
+            "source_label": "",
+            "removable": False,
+            "allow_project_uninstall": False,
+        }
+
+    def review_project_uninstall(self, project_id: str) -> Dict[str, Any]:
+        """委托外壳校验来源并弹窗确认后卸载本地制作插件。"""
+        pid = str(project_id or "").strip()
+        if not pid:
+            return {"ok": False, "error_code": "invalid", "message": "工程 ID 不能为空。"}
+        if self.shell is None:
+            return {"ok": False, "error_code": "shell_unavailable", "message": "当前窗口无法卸载已安装插件。"}
+        try:
+            reply = self.shell.execute_command("builtin.shell:review_project_uninstall", project_id=pid)
+        except (AttributeError, RuntimeError) as exc:
+            return {"ok": False, "error_code": "shell_unavailable", "message": f"卸载请求失败：{exc}"}
+        if not reply.ok or not isinstance(reply.result, Mapping):
+            return {"ok": False, "error_code": "uninstall_failed", "message": str(reply.message or "当前窗口无法卸载已安装插件。")}
+        return {
+            "ok": bool(reply.result.get("ok")),
+            "error_code": str(reply.result.get("error_code") or ""),
+            "message": str(reply.result.get("message") or ""),
+        }
+
     def test_plugin_interaction(self, project_id: str, *, timeout: float = 45.0) -> SelfTestReport:
         return self.projects.run_selftest(str(project_id), timeout=timeout)
 
@@ -1920,8 +2213,110 @@ class AgentRuntime:
     def _tool_find_project(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return self.projects.find_project(str(args.get("name") or ""))
 
+    def _tool_search_project_files(
+        self,
+        args: Mapping[str, Any],
+        session: Optional[Session],
+        *,
+        cancel_token: Any = None,
+        deadline: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return self.projects.search_files(
+            str(args.get("project_id") or ""),
+            str(args.get("query") or ""),
+            regex=bool(args.get("regex", False)),
+            path=str(args["path"]) if "path" in args else None,
+            context_lines=int(args.get("context_lines", 1)),
+            max_results=int(args.get("max_results", 20)),
+            offset=int(args.get("offset", 0)),
+            cancel_token=cancel_token,
+            deadline=deadline,
+        )
+
     def _tool_read_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        return self.projects.read_file(str(args.get("project_id") or ""), str(args.get("path") or ""))
+        return self.projects.read_file(
+            str(args.get("project_id") or ""),
+            str(args.get("path") or ""),
+            start_line=args.get("start_line"),
+            end_line=args.get("end_line"),
+        )
+
+    def _tool_edit_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
+        session_id = session.id if session is not None else ""
+        request_id = str(args.get("request_id") or "")
+        pid = str(args.get("project_id") or "")
+        rel = str(args.get("path") or "")
+        baseline = str(args.get("baseline") or "")
+        edits = list(args.get("edits") or ())
+        cache_key = f"edit_project_file:{session_id}:{request_id}"
+        payload = {"project_id": pid, "path": rel, "baseline": baseline, "edits": edits}
+        cached = self._request_cache.get(cache_key)
+        if cached is not None:
+            from .recovery import fingerprint
+
+            prev_fp, prev_receipt = cached
+            if prev_fp != fingerprint(payload):
+                return failure(
+                    "request_conflict",
+                    reason="request_id_reused",
+                    executed=False,
+                    next_action="同一 request_id 不能用于不同参数，请换用新的 request_id。",
+                )
+            replayed = dict(prev_receipt)
+            replayed["replayed"] = True
+            return replayed
+
+        pending_writes = getattr(self, "_pending_project_edits", None)
+        if pending_writes is None:
+            pending_writes = {}
+            self._pending_project_edits = pending_writes
+
+        def _before_commit(target_rel: str, old_digest: str, expected_new_digest: str) -> None:
+            pending_writes[(session_id, request_id)] = {
+                "project_id": pid,
+                "path": target_rel,
+                "old_file_digest": old_digest,
+                "expected_new_digest": expected_new_digest,
+                "request_id": request_id,
+                "tool": "edit_project_file",
+                "status": "pending",
+            }
+            ctrl = self._controllers.get(session_id)
+            if ctrl is not None and hasattr(ctrl, "_note_project_edit_commit"):
+                ctrl._note_project_edit_commit(pid, target_rel, old_digest, expected_new_digest, request_id)
+
+        result = self.projects.edit_file(
+            pid,
+            rel,
+            baseline,
+            edits,
+            request_id=request_id,
+            before_commit=_before_commit,
+        )
+        if result.get("ok"):
+            from .recovery import fingerprint
+
+            pending_writes.pop((session_id, request_id), None)
+            self._request_cache[cache_key] = (fingerprint(payload), dict(result))
+        elif result.get("error_code") == "write_unknown":
+            entry = pending_writes.get((session_id, request_id))
+            if isinstance(entry, dict):
+                entry["status"] = "write_unknown"
+        else:
+            pending_writes.pop((session_id, request_id), None)
+        return result
+
+    def verify_pending_project_edit(
+        self,
+        project_id: str,
+        path: str,
+        expected_new_digest: str,
+        *,
+        revision: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.projects.store.verify_edit_outcome(
+            project_id, path, expected_new_digest, revision=revision
+        )
 
     def _tool_write_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return self.projects.write_file(
@@ -2054,34 +2449,229 @@ class AgentRuntime:
             export_dir=self.export_dir,
         )
 
+    def _can_access_job(self, job: Any, session: Optional[Session]) -> bool:
+        expected_sid = str(getattr(job, "session_id", "") or "")
+        actual_sid = str(session.id if session is not None else "")
+        if expected_sid and expected_sid != actual_sid:
+            return False
+        expected_caller = str(getattr(job, "caller_id", "") or "")
+        actual_caller = tool_dispatch.effective_caller_id(self)
+        if expected_caller and expected_caller != actual_caller:
+            return False
+        return True
+
     def _tool_task_status(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         job = self.jobs.get(str(args.get("task_id") or ""))
         if job is None:
             return failure("not_found", message="找不到任务。")
+        if not self._can_access_job(job, session):
+            return failure("not_authorized", reason="task_owner_mismatch", executed=False,
+                           message="无权查看其他会话或调用方的后台任务。")
         return {"ok": True, "task": job.snapshot()}
 
     def _tool_task_stop(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         job = self.jobs.get(str(args.get("task_id") or ""))
         if job is None:
             return failure("not_found", message="找不到任务。")
+        if not self._can_access_job(job, session):
+            return failure("not_authorized", reason="task_owner_mismatch", executed=False,
+                           message="无权停止其他会话或调用方的后台任务。")
         stopped = self.jobs.cancel(job.id)
         return {"ok": True, "task_id": job.id, "stopped": bool(stopped), "state": job.state}
 
     # ------------------------------------------------------------------ 界面/状态
-    def waiting_sessions(self) -> List[Dict[str, Any]]:
-        items = []
-        for summary in self._session_summaries.values():
-            if summary.get("state") in (
-                    "waiting_permission", "waiting_question", "waiting_plan"):
-                items.append(dict(summary))
+    def attention_items(self) -> List[Dict[str, Any]]:
+        """Collect normalized attention descriptors across all known sessions."""
+        items: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for sid, summary in self._session_summaries.items():
+            seen_ids.add(sid)
+            controller = self._controllers.get(sid)
+            if controller is not None and hasattr(controller, "pending_attention"):
+                item = dict(controller.pending_attention())
+                item["title"] = item.get("title") or str(summary.get("title") or "")
+                if not item.get("actionable") and summary.get("unread") and item.get("kind") == ATTENTION_IDLE:
+                    item = classify_attention("idle", unread=True, session_id=sid, title=item["title"])
+            else:
+                raw_state = str(
+                    (getattr(controller, "state", None) if controller is not None else None)
+                    or summary.get("state")
+                    or "idle"
+                )
+                item = classify_attention(
+                    raw_state,
+                    unread=bool(summary.get("unread")),
+                    session_id=sid,
+                    title=str(summary.get("title") or ""),
+                    pending_since=float(summary.get("updated", 0.0) or 0.0),
+                )
+            items.append(item)
+        for sid, controller in self._controllers.items():
+            if sid in seen_ids or controller is None:
+                continue
+            if hasattr(controller, "pending_attention"):
+                items.append(dict(controller.pending_attention()))
+            else:
+                raw_state = str(getattr(controller, "state", None) or "idle")
+                items.append(classify_attention(raw_state, session_id=sid))
+        if not items and self.jobs.active_count():
+            items.append(classify_attention("working", has_active_jobs=True))
         return items
+
+    def primary_attention(self) -> Dict[str, Any]:
+        """Single highest-priority attention item across all sessions (oldest wait breaks ties)."""
+        items = self.attention_items()
+        primary = pick_primary_attention(items)
+        # Active background jobs keep working state visible if no higher-priority item exists.
+        if self.jobs.active_count() and primary.get("priority", 7) > 5:
+            return classify_attention("working", has_active_jobs=True)
+        return primary
+
+    def waiting_sessions(self) -> List[Dict[str, Any]]:
+        actionable = [
+            item for item in self.attention_items()
+            if item.get("kind") in (
+                ATTENTION_ERROR, ATTENTION_WAITING_CONFIRM, ATTENTION_WAITING_ANSWER, ATTENTION_PAUSED
+            )
+        ]
+        actionable.sort(key=lambda item: (
+            int(item.get("priority", 99)),
+            float(item.get("pending_since", 0.0) or 0.0) or float("inf"),
+            str(item.get("session_id", "")),
+        ))
+        return actionable
 
     def waiting_session_count(self) -> int:
         return len(self.waiting_sessions())
 
+    @property
+    def buoy(self) -> Any:
+        return self._buoy
+
+    def has_active_or_waiting_work(self) -> bool:
+        """后台是否仍有执行中或等待用户确认/恢复的工作。"""
+        if self._closed:
+            return False
+        try:
+            state, _ = self._aggregate_pet_state()
+            return state in ("working", "waiting") or self.waiting_session_count() > 0
+        except Exception:
+            return False
+
+    def _cancel_morph(self) -> None:
+        overlay, self._morph_overlay = self._morph_overlay, None
+        if overlay is not None:
+            try:
+                overlay.cancel()
+            except Exception:
+                pass
+
+    def ensure_buoy(self, *, parent: Any = None) -> Any:
+        try:
+            from PyQt5 import sip
+            from .ui import create_agent_buoy
+        except Exception:
+            return None
+        owner = self._resolve_host_window(parent)
+        existing = self._buoy
+        if existing is not None:
+            try:
+                if not sip.isdeleted(existing):
+                    if owner is not None and hasattr(existing, "set_owner_window"):
+                        existing.set_owner_window(owner)
+                    return existing
+            except Exception:
+                pass
+            self._buoy = None
+        buoy = create_agent_buoy(self, owner=owner)
+        self._buoy = buoy
+        return buoy
+
+    def hide_buoy(self) -> None:
+        self._cancel_morph()
+        buoy = self._buoy
+        if buoy is not None:
+            try:
+                buoy.hide_buoy()
+            except Exception:
+                pass
+
+    def show_buoy_from_collapse(
+        self,
+        start_rect: Any = None,
+        *,
+        pixmap: Any = None,
+        animate: bool = True,
+        parent: Any = None,
+    ) -> Any:
+        self._cancel_morph()
+        buoy = self.ensure_buoy(parent=parent)
+        if buoy is None:
+            return None
+        self._refresh_pet()
+        if not animate or start_rect is None:
+            buoy.show_buoy()
+            return buoy
+        try:
+            from .pet import WindowMorphOverlay
+
+            if not start_rect.isValid():
+                buoy.show_buoy()
+                return buoy
+            target_rect = buoy.target_pill_rect_global()
+
+            def _finish() -> None:
+                self._morph_overlay = None
+                try:
+                    buoy.show_buoy()
+                except Exception:
+                    pass
+
+            overlay = WindowMorphOverlay(
+                getattr(buoy, "_owner_window", None),
+                start_rect,
+                target_rect,
+                collapsing=True,
+                pixmap=pixmap,
+                lamp_color=buoy.lamp_color(),
+                duration_ms=230,
+                on_finished=_finish,
+            )
+            self._morph_overlay = overlay
+            overlay.start()
+        except Exception:
+            buoy.show_buoy()
+        return buoy
+
+    def collapse_panel(self, *, animate: bool = True) -> Any:
+        panel = self._panel
+        if panel is not None and hasattr(panel, "collapse_to_buoy"):
+            try:
+                return panel.collapse_to_buoy(animate=animate)
+            except Exception:
+                pass
+        return self.show_buoy_from_collapse(animate=False)
+
     def close_panel(self) -> None:
+        self._cancel_morph()
+        buoy, self._buoy = self._buoy, None
+        if buoy is not None:
+            try:
+                if buoy in self._pet_labels:
+                    self._pet_labels.remove(buoy)
+            except ValueError:
+                pass
+            try:
+                buoy.dispose()
+                buoy.deleteLater()
+            except Exception:
+                pass
         panel, self._panel = self._panel, None
         if panel is not None:
+            try:
+                panel._force_closing = True
+            except Exception:
+                pass
             try:
                 panel.close()
             except Exception:
@@ -2155,9 +2745,14 @@ class AgentRuntime:
                 top = candidate.window()
             except RuntimeError:
                 return None
-            if not isinstance(top, QtWidgets.QWidget) or top is self._panel:
+            if not isinstance(top, QtWidgets.QWidget) or top is self._panel or top is self._buoy:
                 return None
-            if top.objectName() == "bandscope_agent_dialog":
+            if top.objectName() in (
+                "bandscope_agent_dialog",
+                "bandscope_agent_panel",
+                "bandscope_agent_buoy",
+                "bandscope_agent_morph_overlay",
+            ):
                 return None
             if (top.windowFlags() & QtCore.Qt.WindowType_Mask) == QtCore.Qt.Tool:
                 return None
@@ -2186,12 +2781,32 @@ class AgentRuntime:
                         return owner
         return None
 
-    def open_panel(self, *, parent: Any = None) -> Any:
+    def open_panel(self, *, parent: Any = None, animate: bool = True, focus_attention: bool = False) -> Any:
         try:
             from .ui import create_agent_panel
         except Exception:
             return None
+        self._cancel_morph()
         owner = self._resolve_host_window(parent)
+        # Re-evaluate target right when the user clicks the buoy so resolved items are never re-targeted.
+        attention_target: Optional[Dict[str, Any]] = None
+        if focus_attention:
+            candidate = self.primary_attention()
+            if candidate.get("actionable") and candidate.get("session_id"):
+                attention_target = candidate
+
+        buoy_rect = None
+        buoy_lamp = None
+        buoy = self._buoy
+        if buoy is not None:
+            try:
+                if getattr(buoy, "wanted", False):
+                    buoy_rect = buoy.pill_rect_global()
+                    buoy_lamp = buoy.lamp_color()
+                buoy.hide_buoy()
+            except Exception:
+                buoy_rect = None
+
         if self._panel is not None:
             try:
                 if owner is not None and hasattr(self._panel, "parentWidget") and self._panel.parentWidget() is None:
@@ -2200,89 +2815,92 @@ class AgentRuntime:
                     self._panel.setParent(owner, flags)
                     if geo.isValid():
                         self._panel.setGeometry(geo)
-                if hasattr(self._panel, "expand"):
-                    self._panel.expand()
-                else:
-                    self._panel.show()
-                    self._panel.raise_()
-                    self._panel.activateWindow()
-                return self._panel
             except Exception:
                 self._panel = None
-        self._panel = create_agent_panel(self, parent=owner)
-        try:
-            if hasattr(self._panel, "expand"):
-                self._panel.expand()
-            else:
-                self._panel.show()
-        except Exception:
-            pass
-        return self._panel
+        if self._panel is None:
+            self._panel = create_agent_panel(self, parent=owner)
+
+        panel = self._panel
+
+        def _reveal() -> None:
+            self._morph_overlay = None
+            if panel is None:
+                return
+            try:
+                if hasattr(panel, "expand"):
+                    panel.expand()
+                else:
+                    panel.show()
+                    panel.raise_()
+                    panel.activateWindow()
+                if attention_target is not None and hasattr(panel, "focus_attention"):
+                    panel.focus_attention(attention_target)
+            except Exception:
+                pass
+
+        if animate and buoy_rect is not None and buoy_rect.isValid():
+            try:
+                from .pet import WindowMorphOverlay
+
+                target_rect = (
+                    panel.restore_target_rect()
+                    if hasattr(panel, "restore_target_rect")
+                    else panel.frameGeometry()
+                )
+                if target_rect is not None and target_rect.isValid():
+                    overlay = WindowMorphOverlay(
+                        owner,
+                        buoy_rect,
+                        target_rect,
+                        collapsing=False,
+                        pixmap=getattr(panel, "_last_collapse_pixmap", None),
+                        lamp_color=buoy_lamp,
+                        duration_ms=200,
+                        on_finished=_reveal,
+                    )
+                    self._morph_overlay = overlay
+                    overlay.start()
+                    return panel
+            except Exception:
+                pass
+
+        _reveal()
+        return panel
 
     def attach_pet_label(self, label: Any) -> None:
         if label is not None and label not in self._pet_labels:
             self._pet_labels.append(label)
         self._refresh_pet()
 
-    _PET_STATES = ("idle", "working", "waiting", "unread", "error")
+    _PET_STATES = ("idle", "working", "recovering", "waiting", "unread", "error")
+    _PET_DEFAULT_LABELS = {
+        "idle": "Agent 空闲",
+        "working": "Agent 工作中",
+        "recovering": "Agent 正在恢复",
+        "waiting": "Agent 等待确认",
+        "unread": "Agent 有新消息",
+        "error": "Agent 需要检查",
+    }
+
+    @classmethod
+    def _pet_label_for_state(cls, state: str) -> str:
+        return cls._PET_DEFAULT_LABELS.get(state, cls._PET_DEFAULT_LABELS["idle"])
 
     def _aggregate_pet_state(self) -> Tuple[str, str]:
-        """按优先级汇总全部会话与后台任务的状态，避免低优先级事件覆盖提醒。"""
-        from .pet import label_for_state
-
-        has_error = False
-        has_waiting_confirm = False
-        has_paused = False
-        has_working = bool(self.jobs.active_count())
-        has_unread = False
-
-        seen_ids = set()
-        for sid, summary in self._session_summaries.items():
-            seen_ids.add(sid)
-            controller = self._controllers.get(sid)
-            raw_state = str(
-                (getattr(controller, "state", None) if controller is not None else None)
-                or summary.get("state")
-                or "idle"
-            )
-            if raw_state == "error":
-                has_error = True
-            elif raw_state in ("waiting_permission", "waiting_question", "waiting_plan"):
-                has_waiting_confirm = True
-            elif raw_state == "paused":
-                has_paused = True
-            elif raw_state in ("running", "waiting_background"):
-                has_working = True
-            if summary.get("unread"):
-                has_unread = True
-
-        for sid, controller in self._controllers.items():
-            if sid in seen_ids or controller is None:
-                continue
-            raw_state = str(getattr(controller, "state", None) or "idle")
-            if raw_state == "error":
-                has_error = True
-            elif raw_state in ("waiting_permission", "waiting_question", "waiting_plan"):
-                has_waiting_confirm = True
-            elif raw_state == "paused":
-                has_paused = True
-            elif raw_state in ("running", "waiting_background"):
-                has_working = True
-
-        if has_error:
-            return "error", label_for_state("error")
-        if has_waiting_confirm:
-            return "waiting", label_for_state("waiting")
-        if has_paused:
-            return "waiting", "Agent 待恢复"
-        if has_working:
-            return "working", label_for_state("working")
-        if has_unread:
-            return "unread", label_for_state("unread")
-        return "idle", label_for_state("idle")
+        """Derive buoy color and text directly from the unified primary attention record."""
+        primary = self.primary_attention()
+        pet_state = str(primary.get("pet_state") or "idle")
+        if pet_state not in self._PET_STATES:
+            pet_state = "idle"
+        label = str(primary.get("label") or self._pet_label_for_state(pet_state))
+        if primary.get("kind") == ATTENTION_WAITING_ANSWER:
+            label = "Agent 等待回答"
+        elif primary.get("kind") == ATTENTION_PAUSED:
+            label = "Agent 待恢复"
+        return pet_state, label
 
     def _refresh_pet(self, state: Optional[str] = None, text: Optional[str] = None) -> None:
-        from .pet import label_for_state
+        label_for_state = self._pet_label_for_state
 
         if state is None:
             resolved_state, resolved_text = self._aggregate_pet_state()
