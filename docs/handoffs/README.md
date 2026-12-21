@@ -13,6 +13,7 @@
 | [v2.0.2 发布](v2.0.2-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | Agent 通用分析与插件崩溃保护已交付；签名仍为自签证书且未钉扎；真实模型自主选层盲测、干净环境断网首启、人工视觉、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.2 发布](v2.0.2-release.md) |
 | [v2.0.3 发布](v2.0.3-release.md)（2026-12-20 已发布 GitHub 与 MatElab） | Agent 模型能力与请求恢复、工程编辑、科研分析核对、插件静态检查、任务恢复与同批只读并行已交付；Blender 工程索引分组与主题刷新已交付；签名仍为自签证书且未钉扎；真实模型盲测、真实网关联调、干净环境断网首启、人工视觉、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.3 发布](v2.0.3-release.md) |
 | [v2.0.4 发布](v2.0.4-release.md)（2026-12-20 已发布 GitHub 与 MatElab） | MatElab 更新源安装包信息复用与下载刷新已修复；旧 2.0.0–2.0.3 客户端需通过 GitHub 更新源或手动安装一次本版；签名仍为自签证书且未钉扎；真实模型盲测、真实网关联调、干净环境断网首启、人工视觉、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.4 发布](v2.0.4-release.md) |
+| [v2.0.5 发布](v2.0.5-release.md)（2026-12-21 已发布 GitHub 与 MatElab） | Agent 完成判定、写入操作历史与恢复已交付；二维切片悬浮定标工具与完整数据体导出已交付；签名仍为自签证书且未钉扎；真实模型盲测、真实网关联调、原生窗口定标人工视觉、干净环境断网首启、人工视觉、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.5 发布](v2.0.5-release.md) |
 | [BandScope 1.x 业务功能与交互恢复交接指令](full-pluginization-parity-prompt.md) | 按[六阶段计划](../plans/full-pluginization-parity.md)逐插件恢复和验收 | [全面插件化总计划](../plans/full-pluginization.md) |
 | Wave 5 旧单体删除后失效的 1.x 脚本（86 个，2026-12-16） | 去留待维护者确认：先保留并逐条确认 / 现在全部删除 / 永久保留并标注 1.x 遗留；清单按类别列出旧导入与文档引用 | [Wave 5 失效脚本清单](wave5-legacy-scripts.md) |
 | Agent 通用分析能力优化 | 阶段 0–3 已实施并随 v2.0.2 发布，离线回归/架构守护/目录审查通过；待真实模型盲测、人工视觉与冻结包验收 | [通用分析能力优化实施计划](../plans/agent-general-analysis.md) · [交接背景](agent-general-analysis.md) |

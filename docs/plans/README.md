@@ -2,9 +2,9 @@
 
 本索引只列尚待设计或实施的工作；按任务选择对应计划，不批量读取本目录。
 
-- [BandScope 二维切片悬浮定标工具](slice-calibration-tool.md)
-- [BandScope 通用 Harness 改进计划](agent-harness.md)
-- [BandScope Agent 通用 Harness 第二轮改进计划](agent-harness-followup.md)（首轮复测后的操作范围、受阻恢复与验收纠错）
+- [BandScope 二维切片悬浮定标工具](slice-calibration-tool.md)（已随 v2.0.5 发布；原生窗口人工视觉验收待执行）
+- [BandScope 通用 Harness 改进计划](agent-harness.md)（已随 v2.0.5 发布；真实模型复测与桌面窗口人工验收待执行）
+- [BandScope Agent 通用 Harness 第二轮改进计划](agent-harness-followup.md)（已随 v2.0.5 发布；首轮复测后的操作范围、受阻恢复与验收纠错；真实模型复测与人工验收待执行）
 - [独立官方插件发版](independent-plugin-releases.md)（2.0 首发后规划）
 - [BandScope 1.x 业务功能与交互恢复计划](full-pluginization-parity.md)（以 v1.28.0 为基准，附[逐插件清单](full-pluginization-parity-plugins.md)和[跨插件验收流程](full-pluginization-parity-validation.md)）
 - [BandScope 2.0 全面插件化架构改造与实施总计划](full-pluginization.md)（2026-12-16 · 实施中：Gate 0 与 Wave 0–4 已合入，Wave 5 进行中；微内核 + 2.0 统一服务与扩展点协议 + 15 个随附插件 + 全部核心服务显式可替换与崩溃回退 + 2D/3D 原图交互与自定义交互页 + 两级空白视图 + 离屏子进程 GUI/交互自测 + 4 个官方插件 2.0 重写；配套[契约规范](full-pluginization-contracts.md)、[全量核销矩阵](full-pluginization-inventory.md)与[多 Agent 任务书](full-pluginization-workstreams.md)；197 个源码模块的核销状态见[核销台账](full-pluginization-writeoff.md)）

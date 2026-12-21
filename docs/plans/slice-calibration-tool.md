@@ -1,6 +1,6 @@
 # BandScope 二维切片悬浮定标工具
 
-2026-12-21 · 源码实现与自动化回归已完成，待原生窗口人工视觉验收。本文是状态主记录。
+2026-12-21 · 已随 v2.0.5 发布；源码实现与自动化回归完成，待原生窗口人工视觉验收。本文是状态主记录。
 
 用户在当前二维切片上直接对照谱图完成定标。定标工具从数据体信息卡片的“重新分配轴”窗口移到悬浮工具栏，定标后的完整数据体从卡片导出。
 
@@ -143,7 +143,7 @@ python -m unittest tests.builtin.test_canvas_plot_coordinate_tooltip tests.built
 **交付记录**　2026-12-21 完成源码实现与自动化验收：
 
 - **实现范围**：新增 `builtin.calibration` 的 `slice_geometry.py`（裁剪、翻转、显示轴互换与 XY 绕能量轴旋转后的分数采样反算、可定标轴判定）、`slice_tool.py`（悬浮工具栏入口、三点动量 / 三线能量、定标轴切换、间距与零点浮框、图外零点箭头）和 `slice_popups.py`；`bandscope/ui/vector_icons.py` 提供矢量图标；`builtin.data` 的定标写回按数据代次校验并支持失败整体回滚；`builtin.workspace` 的数据源卡片新增完整数据体导出；原轴分配窗口中的旧定标入口已移除，相关按钮改为矢量图标并随主题换色。
-- **自动化回归**：新增 `tests/builtin/test_slice_calibration_tool.py`（13 项）与 `tests/processing/test_slice_calibration_math.py`（5 项），并更新定标插件、数据源界面、工作区页面树相关测试；相关测试 18 项通过；按目录全量回归 **3,344 项全绿**（含 integration 97 项直接通过），发布结果见 [v2.0.5 发布交接](../handoffs/v2.0.5-release.md)（待发布后补记）。
+- **自动化回归**：新增 `tests/builtin/test_slice_calibration_tool.py`（13 项）与 `tests/processing/test_slice_calibration_math.py`（5 项），并更新定标插件、数据源界面、工作区页面树相关测试；相关测试 18 项通过；按目录全量回归 **3,344 项全绿**（含 integration 97 项直接通过），发布结果见 [v2.0.5 发布交接](../handoffs/v2.0.5-release.md)。
 - **未执行项**：原生窗口下的手工拖动、100% 与 150% 缩放、窄窗口浮框遮挡及录屏证据待维护者人工验收；真实 `WSe2_step.npz` 的窗口导出回读未手工执行（自动化覆盖合成数据流程）。
 
 ## 下一步

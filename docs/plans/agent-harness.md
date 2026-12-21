@@ -2,7 +2,7 @@
 
 BandScope 应在用户要求得到满足时结束任务。证据欠缺时只补缺口，写入结果未知时保护已完成的工作，并继续执行独立且已获授权的步骤。所有改进都适用于通用 Agent 执行流程。
 
-**状态**　阶段 0–6 源码实现与自动化回归已完成（2026-12-21）；真实外部模型复测与桌面窗口人工视觉验收未执行。计划仅覆盖通用机制，禁止针对特定任务、插件、数据集或用户措辞添加特判、专用提示词或执行流程。
+**状态**　已随 v2.0.5 发布；阶段 0–6 源码实现与自动化回归已完成（2026-12-21）；真实外部模型复测与桌面窗口人工视觉验收未执行。计划仅覆盖通用机制，禁止针对特定任务、插件、数据集或用户措辞添加特判、专用提示词或执行流程。
 
 [行为与验收原则](#行为与验收原则) · [技术设计与分阶段实施](#技术设计与分阶段实施) · [回归矩阵与验收命令](#回归矩阵与验收命令)
 
@@ -325,5 +325,5 @@ git status --short
 ## 交付记录（2026-12-21）
 
 - **实现**：新增 `task_completion.py` 统一完成判定与 `operation_history.py` 持久化写入操作、去重和未知写入核对；`controller.py`、`recovery.py`、`requirements.py`、`goal_verification.py`、`tools.py`、`cards.py`、`card_flow.py`、`dialog.py` 与 `runtime.py` 接入同一份完成判定、任务内产物访问、依赖暂停和有界纠错。第二轮补充修复见 [Agent 通用 Harness 第二轮改进计划](agent-harness-followup.md)。
-- **自动化回归**：新增 `tests/builtin/test_agent_task_access.py`、`test_agent_operation_history.py`、`test_agent_harness_repro.py`、`test_agent_harness_followup.py` 等；`test_agent*.py` **292 项**通过；按目录全量回归 **3,344 项全绿**，发布结果见 [v2.0.5 发布交接](../handoffs/v2.0.5-release.md)（待发布后补记）。
+- **自动化回归**：新增 `tests/builtin/test_agent_task_access.py`、`test_agent_operation_history.py`、`test_agent_harness_repro.py`、`test_agent_harness_followup.py` 等；`test_agent*.py` **292 项**通过；按目录全量回归 **3,344 项全绿**，发布结果见 [v2.0.5 发布交接](../handoffs/v2.0.5-release.md)。
 - **未执行项**：真实外部模型端到端复测、隔离桌面窗口下的人工视觉验收与安装器/冻结包验收未执行（本轮未改构建链路）。
