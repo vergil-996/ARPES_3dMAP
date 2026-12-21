@@ -645,7 +645,7 @@ class CalibrationPhase4Tests(unittest.TestCase):
         self.assertIsNone(receipt.result)
         self.assertEqual(list(workspace.list_sources()), [])
 
-    # ------------------------------------------------------------------ G2-015 / G5-033 轴对话框定标入口
+    # ------------------------------------------------------------------ 轴对话框不再承载旧定标入口
     def test_axis_dialog_buttons_open_calibration_dialog_and_cancel_is_harmless(self):
         workspace, data, _canvas, shell = self.boot()
         fixture, source_id = self.load_fixture(data)
@@ -663,7 +663,11 @@ class CalibrationPhase4Tests(unittest.TestCase):
             axes_before = {
                 axis.role: np.array(axis.values, copy=True) for axis in data.list_axes(source_id)
             }
-            dialog.calibration_button.click()
+            self.assertFalse(hasattr(dialog, "calibration_button"))
+            self.assertFalse(hasattr(dialog, "energy_calibration_button"))
+            # 公开定标命令仍可按需打开并安全取消，不改变工作区。
+            receipt_m = shell.execute_command("builtin.calibration:open_momentum_dialog", source_id=source_id)
+            self.assertTrue(receipt_m.ok, receipt_m)
             process_events(self.app)
             momentums = [
                 item for item in self.cal_runtime._dialogs
@@ -672,7 +676,8 @@ class CalibrationPhase4Tests(unittest.TestCase):
             self.assertEqual(len(momentums), 1)
             momentums[0].reject()
             process_events(self.app)
-            dialog.energy_calibration_button.click()
+            receipt_e = shell.execute_command("builtin.calibration:open_energy_dialog", source_id=source_id)
+            self.assertTrue(receipt_e.ok, receipt_e)
             process_events(self.app)
             energies = [
                 item for item in self.cal_runtime._dialogs

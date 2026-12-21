@@ -51,6 +51,17 @@ PATH_CHOICE = (
     "无效选项注明 disabled_reason；目标模式也不能擅自换路、无限重试或默认放弃。"
 )
 
+EXTENSION_FALLBACK_CHOICE = (
+    "扩展点与契约边界：仅在经 inspect_plugin_contracts 核实确认现有扩展点、槽位、锚点或服务契约确实无法满足用户目标时触发"
+    "（已受支持的扩展点与槽位直接实现，不要滥弹卡片）。"
+    "此时禁止静默降级、私自更换挂载位置，也禁止绕过宿主访问私有字段或内部控件；"
+    "先在 check_requirements 的 key_choices 中把该边界决策记为 status=open 且 affects_execution=true，"
+    "再用 ask_user 弹出问题卡，给出 2–3 个当前契约下真实可行的替代方案"
+    "（可另附「暂不实现 / 记录为需宿主新增扩展点」选项），"
+    "标注推荐项并用通俗语言说明各方案与原需求的差异及影响，开启 allow_text=true 允许用户自由补充；"
+    "推荐项不会自动提交，只有在用户明确选择后才编写替代方案代码。"
+)
+
 MODE_NAMES = {"analysis": "处理分析（analysis）", "authoring": "插件制作（authoring）"}
 CAPABILITY_RULE = (
     "用户要做的事 Agent 不能直接做时，先看插件能否请求宿主操作；两者都不行时用白话说明并给替代办法，"
@@ -390,12 +401,17 @@ def _path_section(names, work_mode, builtin, chat_only):
     if chat_only or "ask_user" not in names:
         return ""
     if builtin == "plan":
-        return ("路径选择：计划中如发现现有工具无法覆盖，也先用 ask_user 的 "
+        text = ("路径选择：计划中如发现现有工具无法覆盖，也先用 ask_user 的 "
                 "switch_to_authoring / oneshot_code / manual_input 选项请用户决定；"
                 "计划模式下仍等用户执行计划后才开始制作或计算。")
+        if work_mode == "authoring":
+            return EXTENSION_FALLBACK_CHOICE + "\n" + text
+        return text
     if work_mode == "authoring":
-        return ("路径选择：制作中如发现必须回到分析、改用一次性计算或由用户填写，"
-                "同样先用 ask_user 的 switch_to_authoring / oneshot_code / manual_input 选项请用户决定，不擅自切换。")
+        return (EXTENSION_FALLBACK_CHOICE
+                + "\n路径选择：制作中如发现必须回到分析、改用一次性计算或由用户填写，"
+                "先用 ask_user 请用户决定（可提供返回分析、oneshot_code、manual_input 等选项，开启 allow_text=true），"
+                "不擅自切换。")
     return PATH_CHOICE
 
 
@@ -438,7 +454,7 @@ def _tools_section(names, oneshot, chat_only):
     if "present_plan" in names:
         lines.append("present_plan 由宿主记录并绑定当前版本，只有用户在当前计划卡上的明确动作才启动执行。")
     if "update_goal" in names:
-        lines.append("update_goal 由宿主核对证据与用户条件，拒绝未经同意的缩减，决定继续或结束。")
+        lines.append("update_goal 由宿主核对证据与用户条件，拒绝未经同意的缩减，决定继续或结束；更新状态可用 updates=[{id,state,evidence_refs}] 增量提交，无需重复原文。")
     if "propose_skill" in names:
         lines.append("propose_skill 只展示可编辑预览，由用户点击保存；模型不能直接写入、替换或删除 Skill 文件。"
                      "source_message_id 填任务摘要「用户消息」中对应消息的编号（如 u2）或完整 id；"

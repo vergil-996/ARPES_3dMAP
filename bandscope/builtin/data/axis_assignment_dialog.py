@@ -1,9 +1,7 @@
 """数据源轴分配对话框（由 ``builtin.data`` 界面层承接）。
 
-从旧 ``bandscope.ui.axis_assignment_dialog`` 迁入随附数据插件：保留原始维度 /
-文件坐标 / 扫描轴类型与名称、滑块停靠设置、恢复自动分配与绘制比例入口，以及 1.x 的
-「Kx / Ky 定标」「能量定标」两个按钮与信号（由界面层调用定标插件的公开命令打开对话框，
-插件之间不互相导入）。
+保留原始维度 / 文件坐标 / 扫描轴类型与名称、滑块停靠设置、恢复自动分配与绘制比例入口。
+原「Kx / Ky 定标」「能量定标」入口已迁移到二维切片悬浮工具栏，相关操作按钮改用无文字矢量图标。
 """
 from __future__ import annotations
 
@@ -41,6 +39,7 @@ from bandscope.core.axis_interval import (
     FourthAxisDragSettings,
 )
 from bandscope.ui import theme
+from bandscope.ui.vector_icons import icon_size, set_button_vector_icon
 
 _SINGLETON = -2
 _STATIC = -1
@@ -48,12 +47,9 @@ _UNSET = object()
 
 
 class AxisAssignmentDialog(QDialog):
-    """源级轴分配编辑对话框：定标、绘制比例入口与基类的接受/取消。"""
+    """源级轴分配编辑对话框：绘制比例入口、恢复自动分配与接受/取消（全部无文字矢量图标）。"""
 
-    calibration_requested = pyqtSignal()
-    energy_calibration_requested = pyqtSignal()
     drawing_ratio_requested = pyqtSignal()
-    CALIBRATION_APPLIED = QDialog.Accepted + 1
 
     def __init__(
         self,
@@ -179,40 +175,46 @@ class AxisAssignmentDialog(QDialog):
         root.addStretch(1)
 
         buttons_row = QHBoxLayout()
-        self.restore_button = QPushButton("恢复自动分配", self)
+        buttons_row.setSpacing(6)
+        self.restore_button = QPushButton(self)
+        self.restore_button.setObjectName("axis_restore_button")
+        self.restore_button.setAccessibleName("恢复自动分配")
+        self.restore_button.setToolTip("恢复自动分配")
+        self.restore_button.setFixedSize(34, 30)
+        self.restore_button.setIconSize(icon_size(18))
+        self.restore_button.setCursor(Qt.PointingHandCursor)
         self.restore_button.clicked.connect(self.restore_automatic)
         buttons_row.addWidget(self.restore_button)
-        self.calibration_button = QPushButton("Kx / Ky 定标", self)
-        self.calibration_button.setAccessibleName("Kx / Ky 两点距离定标")
-        self.calibration_button.setToolTip(
-            "在 XY 切片上选择两点并输入实际间距；统一缩放 Kx / Ky，不旋转或平移数据。"
-        )
-        self.calibration_button.clicked.connect(self.calibration_requested.emit)
-        buttons_row.addWidget(self.calibration_button)
-        self.energy_calibration_button = QPushButton("能量定标", self)
-        self.energy_calibration_button.setAccessibleName("能量两点间距定标")
-        self.energy_calibration_button.setToolTip(
-            "在 XZ 或 YZ 切片上选择两条水平线并输入能量间距；重新生成均匀能量坐标。"
-        )
-        self.energy_calibration_button.clicked.connect(self.energy_calibration_requested.emit)
-        buttons_row.addWidget(self.energy_calibration_button)
-        self.drawing_ratio_button = QPushButton("绘制比例…", self)
+        self.drawing_ratio_button = QPushButton(self)
+        self.drawing_ratio_button.setObjectName("axis_drawing_ratio_button")
         self.drawing_ratio_button.setAccessibleName("绘制比例设置")
         self.drawing_ratio_button.setToolTip(
             "按坐标来源与单位推导默认绘制比例，并可手动拉伸；三维、二维与导出共用同一比例。"
         )
+        self.drawing_ratio_button.setFixedSize(34, 30)
+        self.drawing_ratio_button.setIconSize(icon_size(18))
+        self.drawing_ratio_button.setCursor(Qt.PointingHandCursor)
         self.drawing_ratio_button.clicked.connect(self.drawing_ratio_requested.emit)
         buttons_row.addWidget(self.drawing_ratio_button)
         buttons_row.addStretch(1)
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self
         )
-        self.button_box.button(QDialogButtonBox.Ok).setText(
-            "作为新数据源打开" if as_new_source else "应用"
-        )
-        self.button_box.button(QDialogButtonBox.Ok).setAccessibleName(
-            "作为新数据源打开" if as_new_source else "应用轴分配"
-        )
+        ok_button = self.button_box.button(QDialogButtonBox.Ok)
+        ok_button.setText("")
+        ok_button.setFixedSize(34, 30)
+        ok_button.setIconSize(icon_size(18))
+        ok_button.setCursor(Qt.PointingHandCursor)
+        ok_label = "作为新数据源打开" if as_new_source else "应用轴分配"
+        ok_button.setAccessibleName(ok_label)
+        ok_button.setToolTip("作为新数据源打开" if as_new_source else "应用")
+        cancel_button = self.button_box.button(QDialogButtonBox.Cancel)
+        cancel_button.setText("")
+        cancel_button.setFixedSize(34, 30)
+        cancel_button.setIconSize(icon_size(18))
+        cancel_button.setCursor(Qt.PointingHandCursor)
+        cancel_button.setAccessibleName("取消")
+        cancel_button.setToolTip("取消")
         self.button_box.accepted.connect(self.accept)
         self.button_box.rejected.connect(self.reject)
         buttons_row.addWidget(self.button_box)
@@ -234,10 +236,16 @@ class AxisAssignmentDialog(QDialog):
             f"border: 1px solid {theme.BORDER_HEX}; selection-background-color: {theme.BG_4};"
             "selection-color: palette(text); }"
             f"QPushButton {{ background: {theme.BG_3}; color: {theme.TEXT_1};"
-            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 6px 12px; }}"
+            f"border: 1px solid {theme.BORDER_HEX}; border-radius: 5px; padding: 4px; }}"
             f"QPushButton:hover {{ background: {theme.BG_4}; }}"
             f"QPushButton:disabled {{ color: {theme.TEXT_3}; }}"
         )
+        set_button_vector_icon(self.restore_button, "reset_arc", 18, color_role="TEXT_1")
+        set_button_vector_icon(self.drawing_ratio_button, "drawing_ratio", 18, color_role="TEXT_1")
+        cancel_btn = self.button_box.button(QDialogButtonBox.Cancel)
+        if cancel_btn is not None:
+            set_button_vector_icon(cancel_btn, "cancel", 18, color_role="TEXT_2")
+        self._update_ok_button()
 
     # ------------------------------------------------------------------
     # 状态装载与交互
@@ -387,10 +395,17 @@ class AxisAssignmentDialog(QDialog):
             return
         settings_only = self.fourth_axis_drag_changed() and not self._assignment_dirty
         create_new = self._as_new_source and not settings_only
-        text = "作为新数据源打开" if create_new else "应用"
         button = button_box.button(QDialogButtonBox.Ok)
-        button.setText(text)
+        button.setText("")
+        button.setToolTip("作为新数据源打开" if create_new else "应用")
         button.setAccessibleName("作为新数据源打开" if create_new else "应用轴分配")
+        set_button_vector_icon(
+            button,
+            "double_cube_plus" if create_new else "check",
+            18,
+            color_role="ACCENT",
+        )
+        button.setProperty("createNewSource", bool(create_new))
 
     def _on_scan_kind_changed(self):
         if self._loading:

@@ -48,7 +48,7 @@ flowchart LR
 | `registry.py` | `ServiceRegistry`、`ExtensionPointRegistry`、`EventBus`、`ServiceProxy`（`instance_token` 校验与过期拒绝）、`make_disposable`。 |
 | `discovery.py` | 读取 `builtin/product_manifest.json`（`load_product_manifest`）并发现随附插件与外部插件目录（`discover_bundled`、`discover_external_root`、`discover_all`），只做静态清单扫描。 |
 | `manifest.py` | `PluginManifestV2` 读取与静态校验（`validate_manifest_payload`、`load_manifest_file`、`load_manifest_dir`、`require_manifest_payload`、`split_entry_point`），不导入插件源码。 |
-| `compat.py` | 版本与兼容判定（`check_legacy`、`evaluate_compatibility`、`parse_requires_app`、`is_supported_api_version`）；`KERNEL_APP_VERSION="2.0.0"`、`SUPPORTED_API_VERSIONS=("2.0",)`；旧 API 1–7 与 `requires_app` 不满足 2.0.0 统一返回 `legacy_api_unsupported`。 |
+| `compat.py` | 版本与兼容判定（`check_legacy`、`evaluate_compatibility`、`parse_requires_app`、`is_supported_api_version`）；`KERNEL_APP_VERSION="2.0.5"`、`SUPPORTED_API_VERSIONS=("2.0",)`；旧 API 1–7 与 `requires_app` 不满足 2.0.0 统一返回 `legacy_api_unsupported`。 |
 | `packaging.py` | 2.0 确定性 `.bsplugin` 打包（`build_package`）、重开验包（`verify_archive`、`inspect_package`）、安全读取/解压（`read_archive_files`、`extract_archive`）、白名单与禁止依赖校验。 |
 | `trust.py` | Ed25519 签名与来源分级：`TRUSTED_PLUGIN_KEYS`、`signature_payload`、`verify_signature`、`verify_file`、`build_signature`、`write_signature_sidecar`、`inspect_package_source`、`describe_source`。 |
 | `plugin_store.py` | 安装根 `data_root/plugins` 的唯一读写入口：`PluginStore`、`registry.json`（schema `version: 1`，根锁 `lock` + 原子替换）、不可变内容目录 `installed/<id>/<version>/<digest>/`、`staging/`、内容摘要计算、损坏登记表保留诊断。 |
@@ -63,7 +63,7 @@ flowchart LR
 
 ## 随附插件 `bandscope/builtin/`
 
-清单 `product_manifest.json`（`manifest_version: 2`、`contracts_version: "2.0-rc1"`、`target_app_version: "2.0.2"`、`core_services` 默认提供者与 15 个 `bundled_plugins`）声明下列插件；每个插件目录含 `plugin.json`、`entry.py` 与实现模块：
+清单 `product_manifest.json`（`manifest_version: 2`、`contracts_version: "2.0-rc1"`、`target_app_version: "2.0.5"`、`core_services` 默认提供者与 15 个 `bundled_plugins`）声明下列插件；每个插件目录含 `plugin.json`、`entry.py` 与实现模块：
 
 | 插件 ID | 目录 | 职责 |
 |---|---|---|
@@ -78,10 +78,10 @@ flowchart LR
 | `builtin.local_enhancement` | `local_enhancement/` | 局部增强状态、控制器与控件。 |
 | `builtin.slicing` | `slicing/` | 轴切片、路径切片页面/工具/控件与渲染支持。 |
 | `builtin.spectral_analysis` | `spectral_analysis/` | 能谱分析页型、提供者、上下文与导出。 |
-| `builtin.calibration` | `calibration/` | 动量与能量定标对话框、快照、运行时与注册表。 |
+| `builtin.calibration` | `calibration/` | 动量与能量定标对话框、二维切片悬浮定标工具（三点动量 / 三线能量、间距与零点浮框）、数据源卡片导出、快照、运行时与注册表。 |
 | `builtin.persistence` | `persistence/` | `core.persistence` 服务、Schema 8 配方读写与缺失插件占位页型。 |
 | `builtin.export` | `export/` | `core.export` 服务与导出器（表格、出版图、定标数据体、Blender 工程）、导出界面。 |
-| `builtin.agent` | `agent/` | Agent 2.0：`core.agent` 服务、对话窗口（`dialog`）、控制器、任务状态与关注度汇总（`task_state`）、内部需求检查（`requirements`）、卡片流程（`card_flow`）、目标验真（`goal_verification`）、工具分发与调用上下文（`tool_dispatch`）、同批只读调度（`read_batch`）、模型能力与预设（`model_capabilities`）、Chat Completions 适配（`deepseek`）、工具目录（`tools`）、授权（`auth`）、会话（`sessions`）、Skill（`skills`）、制作工程（`projects`）、自测、一次性计算隔离（`sandbox` / `one_shot`）、本地 MCP（`mcp` / `mcp_bridge`）、浮标与导出。 |
+| `builtin.agent` | `agent/` | Agent 2.0：`core.agent` 服务、对话窗口（`dialog`）、控制器、任务状态与关注度汇总（`task_state`）、统一完成判定（`task_completion`）、写入操作历史与去重恢复（`operation_history`）、内部需求检查（`requirements`）、卡片流程（`card_flow`）、目标验真（`goal_verification`）、工具分发与调用上下文（`tool_dispatch`）、同批只读调度（`read_batch`）、依赖暂停与有界纠错（`recovery`）、模型能力与预设（`model_capabilities`）、Chat Completions 适配（`deepseek`）、工具目录（`tools`）、授权（`auth`）、会话（`sessions`）、Skill（`skills`）、制作工程（`projects`）、自测、一次性计算隔离（`sandbox` / `one_shot`）、本地 MCP（`mcp` / `mcp_bridge`）、浮标与导出。 |
 
 ## 外部插件 `plugins/`
 

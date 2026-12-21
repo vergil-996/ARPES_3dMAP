@@ -32,9 +32,13 @@
     }
   ],
   "contributes": {
-    "ui_slots": [],
+    "ui_slots": [
+      "builtin.calibration:slice_calibration"
+    ],
     "page_types": [],
-    "canvas_tools": [],
+    "canvas_tools": [
+      "builtin.calibration:slice_tool"
+    ],
     "exporters": [],
     "agent_tools": [
       "builtin.calibration:momentum_calibration",

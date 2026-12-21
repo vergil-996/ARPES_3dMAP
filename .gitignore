@@ -40,6 +40,9 @@ coverage.xml
 /.local/
 *.log
 
+# User feedback captures (local only)
+/user_fb/
+
 # Temporary plugin downloads, catalog caches, and test settings at repository root
 /bandscope-plugin-*/
 /bandscope-catalog-*/

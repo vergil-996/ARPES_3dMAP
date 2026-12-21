@@ -96,9 +96,26 @@ _DELIVERABLE_ITEM_SCHEMA: Dict[str, Any] = {
         "id": {"type": "string", "minLength": 1, "maxLength": 64},
         "text": {"type": "string", "minLength": 1, "maxLength": 300},
         "kind": {"type": "string", "maxLength": 64},
+        "required": {"type": "boolean"},
+        "target": {"type": "string", "maxLength": 300},
+        "effects": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 8},
+        "evidence_refs": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 16},
+        "verification": {"type": "string", "maxLength": 300},
+        "cancelled": {"type": "boolean"},
     },
     "required": ["id", "text"],
 }
+
+#: Tools that produce persistent external file-export side effects.
+EXPORT_EFFECT_TOOLS = frozenset({"export_1d", "export_map"})
+
+#: Deliverable kinds that explicitly authorize persistent file export effects.
+EXPORT_DELIVERABLE_KINDS = frozenset({"export", "file", "download", "save", "artifact_file"})
+
+_EXPORT_FILE_EXTENSIONS = (
+    ".csv", ".tsv", ".txt", ".json", ".pdf", ".png", ".svg",
+    ".eps", ".ai", ".npz", ".h5", ".hdf5", ".dat", ".xlsx", ".blend",
+)
 
 
 def build_internal_check_tool() -> Tool:
@@ -290,6 +307,22 @@ def validate_check_payload(
                 row: Dict[str, Any] = {"id": did, "text": text}
                 if isinstance(item.get("kind"), str) and item["kind"].strip():
                     row["kind"] = item["kind"].strip()[:64]
+                if isinstance(item.get("required"), bool):
+                    row["required"] = item["required"]
+                if isinstance(item.get("target"), str) and item["target"].strip():
+                    row["target"] = item["target"].strip()[:300]
+                if isinstance(item.get("verification"), str) and item["verification"].strip():
+                    row["verification"] = item["verification"].strip()[:300]
+                if isinstance(item.get("effects"), list):
+                    effects = [str(e).strip().lower()[:64] for e in item["effects"][:8] if isinstance(e, str) and e.strip()]
+                    if effects:
+                        row["effects"] = effects
+                if isinstance(item.get("evidence_refs"), list):
+                    refs = [str(r).strip()[:200] for r in item["evidence_refs"][:16] if isinstance(r, str) and r.strip()]
+                    if refs:
+                        row["evidence_refs"] = refs
+                if item.get("cancelled") is True:
+                    row["cancelled"] = True
                 deliverables.append(row)
     constraints = [
         str(c).strip()[:300]
@@ -320,15 +353,33 @@ def apply_check_record(task: Optional[TaskRecord], record: Mapping[str, Any]) ->
         return
     if not isinstance(task.usage, dict):
         task.usage = {}
-    task.usage["requirement_check"] = dict(record)
-    task.usage["scope_version"] = int(record.get("scope_version") or _task_scope_version(task))
-    task.scope_version = int(record.get("scope_version") or _task_scope_version(task))
+    rec_scope = int(record.get("scope_version") or _task_scope_version(task))
+    prev_check = task.usage.get("requirement_check")
+    already_confirmed_same_scope = bool(
+        isinstance(prev_check, Mapping)
+        and prev_check.get("ready")
+        and int(prev_check.get("scope_version") or 0) == rec_scope
+    )
+    if already_confirmed_same_scope:
+        # Prevent the model from unilaterally expanding scope with new export
+        # deliverables by submitting a second check_requirements on the same scope.
+        prev_delivs = [dict(d) for d in (task.deliverables or ()) if isinstance(d, Mapping)]
+        merged = dict(prev_check)
+        merged["open_choices"] = list(record.get("open_choices") or ())
+        merged["ready"] = bool(record.get("ready")) and not merged["open_choices"]
+        if prev_delivs:
+            merged["deliverables"] = prev_delivs
+        task.usage["requirement_check"] = merged
+    else:
+        task.usage["requirement_check"] = dict(record)
+    task.usage["scope_version"] = rec_scope
+    task.scope_version = rec_scope
     if record.get("goal") and not task.goal:
         task.goal = str(record["goal"])[:2000]
     for c in (record.get("constraints") or ()):
         if c not in task.constraints:
             task.constraints.append(c)
-    if record.get("deliverables"):
+    if record.get("deliverables") and not already_confirmed_same_scope:
         existing_ids = {
             str(d.get("id") or "") for d in (task.deliverables or ()) if isinstance(d, Mapping)
         }
@@ -348,6 +399,88 @@ def apply_check_record(task: Optional[TaskRecord], record: Mapping[str, Any]) ->
             }
             if entry not in task.assumptions:
                 task.assumptions.append(entry)
+
+
+def deliverable_authorizes_effect(
+    deliverable: Mapping[str, Any],
+    effect: str,
+    args: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Return True iff one active required deliverable authorizes ``effect``."""
+    if not isinstance(deliverable, Mapping):
+        return False
+    if deliverable.get("cancelled") is True:
+        return False
+    if str(deliverable.get("status") or "").strip().lower() == "cancelled":
+        return False
+    if deliverable.get("required") is False:
+        return False
+    eff = str(effect or "").strip().lower()
+    if eff == "export":
+        kind = str(deliverable.get("kind") or "").strip().lower()
+        if kind in EXPORT_DELIVERABLE_KINDS:
+            return True
+        effects = deliverable.get("effects")
+        if isinstance(effects, (list, tuple, set)):
+            if any(str(e).strip().lower() == "export" for e in effects):
+                return True
+        target = str(deliverable.get("target") or "").strip().lower()
+        if target:
+            if any(target.endswith(ext) for ext in _EXPORT_FILE_EXTENSIONS):
+                return True
+            if isinstance(args, Mapping):
+                fname = str(args.get("filename") or "").strip().lower()
+                if fname and (fname == target or target.endswith("/" + fname) or target.endswith("\\" + fname)):
+                    return True
+    return False
+
+
+def check_call_necessity(
+    task: Optional[TaskRecord],
+    name: str,
+    args: Optional[Mapping[str, Any]] = None,
+    *,
+    check_record: Optional[Mapping[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return a non-executed skipped receipt when a persistent side effect is out of scope.
+
+    Relies exclusively on structured host-owned task contracts (active required
+    deliverables and host-recorded ``allowed_effects``) — never on model self-assertions,
+    task-name heuristics, or raw user-wording regexes.
+    """
+    tool_name = str(name or "")
+    if tool_name not in EXPORT_EFFECT_TOOLS:
+        return None
+    if task is None and check_record is None:
+        return None
+    scope = _task_scope_version(task)
+    usage = getattr(task, "usage", None) if task is not None else None
+    allowed_effects = usage.get("allowed_effects") if isinstance(usage, Mapping) else None
+    if isinstance(allowed_effects, (list, tuple, set, frozenset)):
+        if any(str(e).strip().lower() == "export" for e in allowed_effects):
+            return None
+    active_check = check_record if isinstance(check_record, Mapping) else _current_valid_check(task, scope)
+    raw_deliverables: List[Mapping[str, Any]] = []
+    if task is not None and isinstance(getattr(task, "deliverables", None), list) and task.deliverables:
+        raw_deliverables = [d for d in task.deliverables if isinstance(d, Mapping)]
+    elif isinstance(active_check, Mapping) and isinstance(active_check.get("deliverables"), list):
+        raw_deliverables = [d for d in active_check["deliverables"] if isinstance(d, Mapping)]
+    # Only enforce when a task contract (requirement check or explicit deliverables) exists.
+    if active_check is None and not raw_deliverables:
+        return None
+    for item in raw_deliverables:
+        if deliverable_authorizes_effect(item, "export", args):
+            return None
+    return failure(
+        "skipped",
+        reason="out_of_scope",
+        executed=False,
+        optional=True,
+        effect="export",
+        tool=tool_name,
+        message=f"操作 {tool_name} 不属于当前已确认的必需交付范围，已跳过且未执行。",
+        next_action="不要重复请求此可选导出，也不必请求用户授权目录；请继续完成已确认的必需交付项。",
+    )
 
 
 def evaluate_batch(
@@ -507,6 +640,8 @@ def build_blocked_receipt(decision: RequirementDecision, name: str) -> Dict[str,
 __all__ = [
     "INTERNAL_CHECK_TOOL_NAME",
     "INTERNAL_CHECK_TOOL",
+    "EXPORT_EFFECT_TOOLS",
+    "EXPORT_DELIVERABLE_KINDS",
     "READ_ONLY_EXPLORE_TOOLS",
     "INTERACTION_ONLY_TOOLS",
     "IMPACT_TOOLS",
@@ -515,6 +650,8 @@ __all__ = [
     "build_internal_check_tool",
     "validate_check_payload",
     "apply_check_record",
+    "deliverable_authorizes_effect",
+    "check_call_necessity",
     "evaluate_batch",
     "build_blocked_receipt",
 ]

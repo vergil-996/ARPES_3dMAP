@@ -1290,6 +1290,30 @@ class ChoiceCard(CardFrame):
                 self._layout.addWidget(_note(context))
             self._layout.addWidget(_note("已选择：" + (self._answer_text() or "已提交。")))
             return
+        if self.card.get("family") == "precondition":
+            title = str(self.card.get("title") or prompt or "需要补齐执行条件")
+            self._layout.addWidget(self._title(title))
+            context = str(self.card.get("context") or "").strip()
+            if context:
+                self._layout.addWidget(_note(context))
+            err_msg = str(self.card.get("error_message") or "").strip()
+            self.error = QLabel(err_msg)
+            self.error.setWordWrap(True)
+            self.error.setStyleSheet(f"color: {theme.DANGER}; font-size: 12px;")
+            self.error.setVisible(bool(err_msg))
+            self._layout.addWidget(self.error)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addStretch(1)
+            options = [opt for opt in (self.card.get("options") or []) if isinstance(opt, dict)]
+            select_label = str(next((o.get("label") for o in options if o.get("id") == "select"), "选择目录…"))
+            skip_label = str(next((o.get("label") for o in options if o.get("id") == "skip"), "跳过本次导出"))
+            self.confirm_button = _button(select_label, lambda: self._send("precondition_select", self.card_id), "primary")
+            self.cancel_button = _button(skip_label, lambda: self._send("precondition_skip", self.card_id))
+            row.addWidget(self.confirm_button)
+            row.addWidget(self.cancel_button)
+            self._layout.addLayout(row)
+            return
         self._layout.addWidget(self._title(prompt or "请选择下一步"))
         context = str(self.card.get("context") or "").strip()
         if context:

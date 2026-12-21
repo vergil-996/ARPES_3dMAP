@@ -16,18 +16,30 @@ from bandscope.contracts.services import (
     CORE_WORKSPACE,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
+    EVENT_WORKSPACE_FOCUS_CHANGED,
+    EVENT_WORKSPACE_PAGE_UPDATED,
     EXT_AGENT_TOOLS,
+    EXT_CANVAS_TOOLS,
     EXT_UI_SLOTS,
 )
 from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
 
 from .registry import register_runtime, runtime_for_context, unregister_runtime
 from .runtime import CalibrationRuntime
+from .slice_geometry import AXIS_SLICE_PAGE_KINDS
+from .slice_tool import (
+    SLOT_SLICE_CALIBRATION,
+    TOOL_SLICE_CALIBRATION,
+    SliceCalibrationToolProvider,
+    create_slice_calibration_button,
+)
 
 __all__ = [
+    "COMMAND_EXPORT_SOURCE",
     "CalibrationPlugin",
     "create_energy_calibration_action",
     "create_momentum_calibration_action",
+    "create_slice_calibration_button",
 ]
 
 SLOT_MOMENTUM_CALIBRATION = "builtin.calibration:momentum_calibration"
@@ -35,6 +47,7 @@ SLOT_ENERGY_CALIBRATION = "builtin.calibration:energy_calibration"
 
 COMMAND_OPEN_MOMENTUM = "builtin.calibration:open_momentum_dialog"
 COMMAND_OPEN_ENERGY = "builtin.calibration:open_energy_dialog"
+COMMAND_EXPORT_SOURCE = "builtin.calibration:export_source"
 
 
 def _action(ctx: Any, text: str, role: str, callback: Any, *, tooltip: str = "") -> Any:
@@ -321,12 +334,15 @@ class CalibrationPlugin(BandScopePlugin):
         )
         self._runtime = runtime
         register_runtime(ctx.instance_token, runtime)
+        ctx.contribute(EXT_CANVAS_TOOLS, SliceCalibrationToolProvider(runtime.slice_controller))
         for contribution in _slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
         self._ensure_commands()
         try:
             ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
             ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
+            ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, runtime.slice_controller.on_workspace_focus_changed)
+            ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, runtime.slice_controller.on_workspace_page_updated)
         except Exception:
             pass
         for tool in make_agent_tools(runtime):
@@ -362,9 +378,17 @@ class CalibrationPlugin(BandScopePlugin):
                 parent=kwargs.get("parent"),
             )
 
+        def _export_source(**kwargs):
+            return runtime.export_source(
+                source_id=kwargs.get("source_id"),
+                path=kwargs.get("path"),
+                parent=kwargs.get("parent"),
+            )
+
         commands = (
             (COMMAND_OPEN_MOMENTUM, "打开 Kx / Ky 两点定标对话框", _open_momentum),
             (COMMAND_OPEN_ENERGY, "打开能量两点定标对话框", _open_energy),
+            (COMMAND_EXPORT_SOURCE, "导出数据源完整定标数据体", _export_source),
         )
         for command_id, title, handler in commands:
             existing = self._command_disposables.pop(command_id, None)
@@ -407,5 +431,17 @@ class CalibrationPlugin(BandScopePlugin):
 
 
 def _slot_contributions():
-    # 1.x：动量/能量两点定标入口位于坐标轴分配对话框与命令/Agent 工具，不在视图右键菜单中。
-    return ()
+    return (
+        SlotContribution(
+            item_id=SLOT_SLICE_CALIBRATION,
+            slot_id="canvas.floating_toolbar",
+            anchor=AnchorSpec(relative_to="anchor:tool.axes", position="after"),
+            order=50.0,
+            when=VisibilityPredicate(
+                view_kinds=("2d",),
+                has_source=True,
+                page_kinds=AXIS_SLICE_PAGE_KINDS,
+            ),
+            widget_factory=create_slice_calibration_button,
+        ),
+    )

@@ -1171,7 +1171,11 @@ class Turn:
     def _request(self, on_delta, transport, *, record=None, cancel_token=None, guard=None):
         self.check()
         if self.recovery.stop or self.pending or self._outstanding:
-            raise Rejected(self.recovery.stop or "unpaired_calls")
+            if self.recovery.stop:
+                stop_info = dict(getattr(self.recovery, "last_stop_details", None) or {})
+                stop_info.pop("code", None)
+                raise Rejected(self.recovery.stop, **stop_info)
+            raise Rejected("unpaired_calls")
         if self.remaining is not None:
             if self.remaining <= 0:
                 raise Rejected("step_limit")
@@ -1267,7 +1271,11 @@ class Turn:
 
     def _receive(self, response):
         if self.pending or self._outstanding or self.recovery.stop:
-            raise Rejected(self.recovery.stop or "unpaired_calls")
+            if self.recovery.stop:
+                stop_info = dict(getattr(self.recovery, "last_stop_details", None) or {})
+                stop_info.pop("code", None)
+                raise Rejected(self.recovery.stop, **stop_info)
+            raise Rejected("unpaired_calls")
         choice = response["choices"][0]
         message = choice["message"]
         usage = response.get("usage") or {}

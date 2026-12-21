@@ -17,12 +17,16 @@ from bandscope.contracts.data import (
 )
 from bandscope.core.axis_mapping import AXIS_MAPPING_VERSION, interpolate_axis
 from bandscope.processing.energy_calibration import (
+    calibrate_axis_by_index,
     calibrate_energy_axis,
     set_energy_zero,
+    shift_axis_zero_by_index,
 )
 from bandscope.processing.momentum_calibration import (
+    calibrate_axes_uniform_by_index,
     calibrate_momentum_axes,
     set_momentum_zero,
+    shift_axes_zero_by_index,
 )
 
 PLUGIN_ID = "builtin.calibration"
@@ -435,6 +439,132 @@ def save_calibrated_payload(path: str, snapshot: Any) -> Dict[str, Any]:
     return {"ok": True, "path": str(target), "format": suffix[1:]}
 
 
+def slice_spacing_three_point(
+    h_values: Any,
+    v_values: Any,
+    point_a: Any,
+    point_b: Any,
+    target_distance: float,
+    *,
+    unit: str = "",
+    h_role: str = "X",
+    v_role: str = "Y",
+    zero_point: Any = None,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Optional[str]], Dict[str, Any]]:
+    """Compute equal-step uniform coordinates for two slice axes without jumping zero."""
+    result = calibrate_axes_uniform_by_index(
+        h_values,
+        v_values,
+        point_a,
+        point_b,
+        target_distance,
+        unit=str(unit or ""),
+        zero_point=zero_point,
+    )
+    hr = str(h_role or "X").upper()
+    vr = str(v_role or "Y").upper()
+    new_unit = str(result.unit or "") or None
+    coords = {hr: np.asarray(result.x, dtype=np.float64), vr: np.asarray(result.y, dtype=np.float64)}
+    units = {hr: new_unit, vr: new_unit}
+    meta = {
+        "kind": "slice_spacing",
+        "mode": "three_point",
+        "roles": [hr, vr],
+        "point_a": [float(v) for v in result.point_a],
+        "point_b": [float(v) for v in result.point_b],
+        "zero_point": None if result.zero_point is None else [float(v) for v in result.zero_point],
+        "grid_distance": float(result.source_distance),
+        "target_distance": float(result.target_distance),
+        "step": float(result.scale),
+        "unit": str(result.unit or ""),
+    }
+    return coords, units, meta
+
+
+def slice_zero_three_point(
+    h_values: Any,
+    v_values: Any,
+    zero_point: Any,
+    *,
+    h_role: str = "X",
+    v_role: str = "Y",
+    h_unit: str = "",
+    v_unit: str = "",
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Optional[str]], Dict[str, Any]]:
+    """Translate two slice axes so ``zero_point`` becomes (0, 0), keeping step and units."""
+    x_shifted, y_shifted = shift_axes_zero_by_index(h_values, v_values, zero_point)
+    hr = str(h_role or "X").upper()
+    vr = str(v_role or "Y").upper()
+    coords = {hr: np.asarray(x_shifted, dtype=np.float64), vr: np.asarray(y_shifted, dtype=np.float64)}
+    units = {hr: str(h_unit or "") or None, vr: str(v_unit or "") or None}
+    meta = {
+        "kind": "slice_zero",
+        "mode": "three_point",
+        "roles": [hr, vr],
+        "zero_point": [float(zero_point[0]), float(zero_point[1])],
+    }
+    return coords, units, meta
+
+
+def slice_spacing_single_axis(
+    values: Any,
+    first_index: float,
+    second_index: float,
+    target_spacing: float,
+    *,
+    unit: str = "",
+    role: str = "E",
+    zero_index: Optional[float] = None,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Optional[str]], Dict[str, Any]]:
+    """Compute uniform coordinates for one selected slice axis without jumping zero."""
+    result = calibrate_axis_by_index(
+        values,
+        first_index,
+        second_index,
+        target_spacing,
+        unit=str(unit or ""),
+        zero_index=zero_index,
+    )
+    r = str(role or "E").upper()
+    new_unit = str(result.unit or "") or None
+    coords = {r: np.asarray(result.energy, dtype=np.float64)}
+    units = {r: new_unit}
+    meta = {
+        "kind": "slice_spacing",
+        "mode": "three_line",
+        "roles": [r],
+        "first_index": float(result.reference_index),
+        "second_index": float(result.second_index),
+        "zero_index": None if result.zero_index is None else float(result.zero_index),
+        "grid_gap": float(result.source_spacing),
+        "target_spacing": float(result.target_spacing),
+        "step": float(result.scale),
+        "unit": str(result.unit or ""),
+    }
+    return coords, units, meta
+
+
+def slice_zero_single_axis(
+    values: Any,
+    zero_index: float,
+    *,
+    role: str = "E",
+    unit: str = "",
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Optional[str]], Dict[str, Any]]:
+    """Translate one selected slice axis so ``zero_index`` becomes zero."""
+    shifted = shift_axis_zero_by_index(values, zero_index)
+    r = str(role or "E").upper()
+    coords = {r: np.asarray(shifted, dtype=np.float64)}
+    units = {r: str(unit or "") or None}
+    meta = {
+        "kind": "slice_zero",
+        "mode": "three_line",
+        "roles": [r],
+        "zero_index": float(zero_index),
+    }
+    return coords, units, meta
+
+
 __all__ = [
     "PLUGIN_ID",
     "SnapshotCalibrationData",
@@ -445,4 +575,8 @@ __all__ = [
     "momentum_zero_result",
     "prepare_snapshot",
     "save_calibrated_payload",
+    "slice_spacing_single_axis",
+    "slice_spacing_three_point",
+    "slice_zero_single_axis",
+    "slice_zero_three_point",
 ]

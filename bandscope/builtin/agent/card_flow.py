@@ -789,12 +789,150 @@ def decide_restore_choice(option: str) -> str:
     return ""
 
 
+# ------------------------------------------------------------------ 前置条件卡
+def build_precondition_card(
+    call_id: str,
+    name: str,
+    args: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    task_id: str = "",
+    scope_version: int = 1,
+    approved_once: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build a host-controlled precondition card (e.g. export directory selection).
+
+    Never exposes raw host filesystem paths in the card payload or receipts.
+    """
+    precondition = str(result.get("precondition") or "export_directory")
+    target_label = str(result.get("target_title") or result.get("target_name") or args.get("page_id") or "结果")
+    filename = str(result.get("filename") or args.get("filename") or "文件")
+    card_id = make_card_id("precond")
+    if precondition == "export_directory":
+        title = "请选择导出目录"
+        body = f"要把「{target_label}」保存为「{filename}」，还需要选择写入位置。文件尚未写出。"
+        select_label = "选择目录…"
+        skip_label = "跳过本次导出"
+    else:
+        title = "需要补齐执行条件"
+        body = str(result.get("message") or "当前步骤尚未执行，请补齐所需条件后再继续。")
+        select_label = "选择…"
+        skip_label = "跳过本次操作"
+    card = {
+        "kind": "choice",
+        "card_id": card_id,
+        "status": "open",
+        "family": "precondition",
+        "precondition": precondition,
+        "title": title,
+        "prompt": title,
+        "context": body,
+        "error_message": "",
+        "options": [
+            {"id": "select", "label": select_label, "reason": "由你选择本机目录后自动继续原调用。",
+             "recommended": True, "enabled": True, "disabled_reason": ""},
+            {"id": "skip", "label": skip_label, "reason": "仅取消这一步，保留已完成结果。",
+             "recommended": False, "enabled": True, "disabled_reason": ""},
+        ],
+        "allow_text": False,
+        "tool": str(name),
+        "filename": filename,
+        "target_label": target_label,
+        "task_id": str(task_id or ""),
+        "scope_version": int(scope_version or 1),
+    }
+    hold = {
+        "card_id": card_id,
+        "call_id": call_id,
+        "name": str(name),
+        "args": dict(args or {}),
+        "precondition": precondition,
+        "task_id": str(task_id or ""),
+        "scope_version": int(scope_version or 1),
+        "approved_once": bool(approved_once),
+        "status": "open",
+    }
+    return card, hold
+
+
+def decide_precondition_action(
+    hold: Optional[Mapping[str, Any]],
+    card: Optional[Mapping[str, Any]],
+    card_id: str,
+    action: str,
+    *,
+    config_valid: bool = True,
+    path_valid: Optional[bool] = None,
+    path_error: str = "",
+) -> Dict[str, Any]:
+    """Decide precondition card transition without executing any side effects."""
+    if not isinstance(hold, Mapping) or str(hold.get("card_id") or "") != str(card_id):
+        return {"ok": False, "receipt": failure("not_found", message="前置条件卡不存在或已处理。")}
+    if hold.get("status") != "open" or (isinstance(card, Mapping) and card.get("status") != "open"):
+        return {"ok": False, "receipt": failure("not_found", message="前置条件卡已处理。")}
+    norm = str(action or "").strip().lower()
+    if norm in ("skip", "cancel", "decline", "跳过", "取消"):
+        precondition = str(hold.get("precondition") or "export_directory")
+        skip_msg = (
+            "已取消本次导出，文件未写出，已有结果已保留。"
+            if precondition == "export_directory"
+            else "已取消本次操作，未执行，已有结果已保留。"
+        )
+        return {
+            "ok": True,
+            "action": "skip",
+            "hold": dict(hold),
+            "card_updates": {
+                "status": "resolved",
+                "error_message": "",
+                "choice": {"option": "skip", "text": skip_msg},
+            },
+            "receipt": failure(
+                "skipped",
+                reason="cancelled_by_user",
+                executed=False,
+                precondition=precondition,
+                message=skip_msg,
+                next_action="该步骤已由用户取消，请不要自动再次发起；保留已有结果并继续其余独立工作。",
+            ),
+            "notice": (skip_msg, "precondition_skipped"),
+        }
+    if norm in ("select", "choose", "apply", "选择"):
+        if not config_valid:
+            return {
+                "ok": False,
+                "action": "revoke",
+                "card_updates": {"status": "cancelled", "resolved": time.time()},
+                "receipt": failure("revoked", message="模型服务或配置已变更，原等待卡片已失效。", executed=False),
+            }
+        if path_valid is False:
+            err = str(path_error or "所选目录不存在或不可写，请重新选择。")[:240]
+            return {
+                "ok": False,
+                "action": "retry",
+                "card_updates": {"error_message": err},
+                "receipt": failure("invalid_directory", executed=False, message=err),
+            }
+        return {
+            "ok": True,
+            "action": "resume",
+            "hold": dict(hold),
+            "card_updates": {
+                "status": "resolved",
+                "error_message": "",
+                "choice": {"option": "select", "text": "已选择有效目录，继续原操作。"},
+            },
+        }
+    return {"ok": False, "receipt": failure("invalid_arguments", field="action", message="未知操作。")}
+
+
 __all__ = [
     "PLUGIN_CARD_ACTIONS",
     "PLUGIN_CARD_TRIGGER_TOOLS",
     "build_conflict_card",
     "build_permission_card",
     "build_plan_card",
+    "build_precondition_card",
     "build_question_card",
     "build_restore_choice_card",
     "build_skill_card",
@@ -806,6 +944,7 @@ __all__ = [
     "decide_decline_question",
     "decide_plan_action",
     "decide_plugin_action",
+    "decide_precondition_action",
     "decide_restore_choice",
     "decide_skill_action",
     "dismiss_plugin_install_updates",

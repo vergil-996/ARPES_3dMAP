@@ -1480,6 +1480,42 @@ class PageTreeHelperTests(unittest.TestCase):
         self.assertFalse(hasattr(panel, "source_settings_button"))
         self.assertFalse(hasattr(panel, "source_settings_menu"))
 
+    def test_source_card_mouse_release_distinguishes_labels_from_export_button(self):
+        panel = PageTreePanel()
+        self.addCleanup(panel.deleteLater)
+        panel.resize(260, 420)
+        panel.set_source_summary(
+            "合成数据",
+            "synthetic.npz",
+            (2, 2, 2, 3),
+            "CPU",
+        )
+        panel.show()
+        self.app.processEvents()
+
+        activated = []
+        panel.source_assignment_requested.connect(lambda: activated.append("assign"))
+
+        label_pos = panel.source_name.mapTo(panel.source_card, panel.source_name.rect().center())
+        QTest.mouseClick(panel.source_card, Qt.LeftButton, Qt.NoModifier, label_pos)
+        self.assertEqual(activated, ["assign"])
+
+        activated.clear()
+        btn_pos = panel.source_export_button.mapTo(
+            panel.source_card, panel.source_export_button.rect().center()
+        )
+        QApplication.sendEvent(
+            panel.source_card,
+            QMouseEvent(
+                QEvent.MouseButtonRelease,
+                btn_pos,
+                Qt.LeftButton,
+                Qt.NoButton,
+                Qt.NoModifier,
+            ),
+        )
+        self.assertEqual(activated, [])
+
     def test_empty_panel_shows_nothing_and_locates_nothing(self):
         panel = PageTreePanel()
         self.addCleanup(panel.deleteLater)

@@ -432,6 +432,8 @@ CRITERION = {
         "text": {"type": "string", "minLength": 1, "maxLength": 1000},
         "state": {"type": "string", "enum": ["pending", "passed", "failed", "blocked"]},
         "evidence": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "deliverable_ids": {"type": "array", "items": STEP_ID, "maxItems": 16},
+        "kind": {"type": "string", "maxLength": 64},
     },
     "required": ("id", "text", "state"),
 }
@@ -749,11 +751,39 @@ _TOOL_DICT: Dict[str, Tool] = {
          "changes", "verification"), interaction=True, op_class=AuthorizationClass.CHOICE,
     ),
     "update_goal": Tool(
-        "报告目标验收条件的状态与依据（pending/passed/failed/blocked）；完成与继续由宿主按证据核对。",
-        {"criteria": {"type": "array", "items": CRITERION, "minItems": 1, "maxItems": 16},
+        "报告目标验收条件的状态与依据（pending/passed/failed/blocked）；完成与继续由宿主按证据核对。"
+        "支持增量更新（仅传 id/state/evidence 或 evidence_refs，或使用 updates 数组），无需重复抄写已登记条件原文。",
+        {"criteria": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "text": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "state": {"type": "string", "enum": ["pending", "passed", "failed", "blocked"]},
+                "evidence": {"type": "string", "maxLength": 4000},
+                "evidence_refs": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 16},
+                "note": {"type": "string", "maxLength": 500},
+                "deliverable_ids": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 16},
+                "kind": {"type": "string", "maxLength": 64},
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+         }, "minItems": 1, "maxItems": 16},
+         "updates": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "state": {"type": "string", "enum": ["pending", "passed", "failed", "blocked"]},
+                "evidence": {"type": "string", "maxLength": 4000},
+                "evidence_refs": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 16},
+                "note": {"type": "string", "maxLength": 500},
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+         }, "minItems": 1, "maxItems": 16},
+         "incremental": {"type": "boolean"},
          "status": {"type": "string", "enum": ["continue", "complete", "blocked"]},
          "reason": {"type": "string", "minLength": 1, "maxLength": 1000}},
-        ("criteria", "status", "reason"), interaction=True, op_class=AuthorizationClass.CHOICE,
+        ("status", "reason"), interaction=True, op_class=AuthorizationClass.CHOICE,
     ),
     "propose_skill": Tool(
         "提议把已验证流程保存为可复用 Skill；宿主只展示可编辑预览卡，模型无权写文件。",

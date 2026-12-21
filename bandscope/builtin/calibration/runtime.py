@@ -85,10 +85,19 @@ class CalibrationRuntime:
         self.events: list = []
         self.notices: list = []
         self.last_error: Optional[str] = None
+        from .slice_tool import SliceCalibrationController
+
+        self.slice_controller = SliceCalibrationController(self)
 
     # ------------------------------------------------------------------ 基础
     def deactivate(self) -> None:
         self._closed = True
+        controller = getattr(self, "slice_controller", None)
+        if controller is not None:
+            try:
+                controller.dispose()
+            except Exception:
+                pass
         for dialog in list(self._dialogs):
             try:
                 dialog.close()
@@ -833,6 +842,145 @@ class CalibrationRuntime:
             as_new_source=as_new_source,
             message="能量零点已应用，原有定标比例保持不变。",
         )
+
+    def _source_snapshot_for_source(self, source_id: str) -> DataSnapshot:
+        """重新抓取指定数据源的完整 source_raw 快照并校验源 ID 与代数。"""
+        sid = str(source_id or "").strip()
+        if not sid:
+            raise ValueError("缺少数据源标识。")
+        workspace = self._workspace
+        expected_generation: Optional[int] = None
+        if workspace is not None:
+            for record in workspace.list_sources() or ():
+                if str(getattr(record, "source_id", "") or "") == sid:
+                    expected_generation = int(getattr(record, "data_generation", 0))
+                    break
+        page = self._context_page(sid)
+        page_id = str(getattr(page, "page_id", "") or "") or None
+        if not page_id and workspace is not None:
+            pages = list(workspace.list_pages(sid) or ())
+            if pages:
+                page_id = str(getattr(pages[0], "page_id", "") or "") or None
+        if not page_id:
+            raise ValueError("无法找到该数据源的可用页面。")
+        snapshot = self._source_snapshot(page_id=page_id, source_id=sid)
+        if str(getattr(snapshot, "source_id", "") or "") != sid:
+            raise ValueError("快照数据源与目标数据源不一致。")
+        if expected_generation is not None and int(getattr(snapshot, "data_generation", -1)) != expected_generation:
+            raise ValueError("数据源版本已变化，请重试。")
+        return snapshot
+
+    def apply_axes_in_place(
+        self,
+        *,
+        source_id: str,
+        page_id: Optional[str] = None,
+        kind: str = "slice_spacing",
+        x: Any = None,
+        y: Any = None,
+        e: Any = None,
+        units: Optional[Mapping[str, Optional[str]]] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+        expected_data_generation: Optional[int] = None,
+        message: str = "定标已应用。",
+    ) -> Dict[str, Any]:
+        """按实际轴提交原位定标（支持任意 X / Y / E 子集与代数校验）。"""
+        if self._closed:
+            return _fail(ErrorCode.STALE_INSTANCE if hasattr(ErrorCode, "STALE_INSTANCE") else "stale_instance", "定标插件已停用。")
+        sid = str(source_id or "").strip()
+        if not sid:
+            return _fail(ErrorCode.INVALID_PARAMS, "缺少目标数据源标识。")
+        kwargs: Dict[str, Any] = {
+            "source_id": sid,
+            "kind": str(kind or "slice_spacing"),
+            "units": dict(units or {}),
+            "metadata": dict(metadata or {}),
+        }
+        if expected_data_generation is not None:
+            kwargs["expected_data_generation"] = int(expected_data_generation)
+        if x is not None:
+            kwargs["x"] = np.asarray(x, dtype=np.float64).reshape(-1).tolist()
+        if y is not None:
+            kwargs["y"] = np.asarray(y, dtype=np.float64).reshape(-1).tolist()
+        if e is not None:
+            kwargs["e"] = np.asarray(e, dtype=np.float64).reshape(-1).tolist()
+        if not any(k in kwargs for k in ("x", "y", "e")):
+            return _fail(ErrorCode.INVALID_PARAMS, "定标至少需要一条新坐标轴。")
+        receipt_payload = self._invoke_data_calibration(kwargs)
+        if receipt_payload is None or not receipt_payload.get("ok"):
+            code = (receipt_payload or {}).get("code", "invalid_params")
+            text = (receipt_payload or {}).get("message", "原位定标失败。")
+            return _fail(code, str(text))
+        resolved_source = str(receipt_payload.get("source_id") or sid)
+        meta = dict(metadata or {})
+        meta.setdefault("kind", str(kind or "slice_spacing"))
+        meta.setdefault("source_id", resolved_source)
+        self._write_page_calibration_state(meta, resolved_source, page_id=page_id)
+        self._refresh_source_views(resolved_source)
+        try:
+            fresh = self._source_snapshot_for_source(resolved_source)
+        except Exception:
+            fresh = None
+        return self._record_applied(
+            source_id=sid,
+            calibrated_source_id=resolved_source,
+            meta=meta,
+            new_snapshot=fresh,
+            message=message,
+            mode="in_place",
+        )
+
+    def export_source(
+        self,
+        source_id: Optional[str] = None,
+        *,
+        path: Optional[str] = None,
+        parent: Any = None,
+    ) -> Dict[str, Any]:
+        """重新抓取指定数据源的完整 source_raw 快照并导出为 NPZ/MAT。
+
+        绝不复用上一次定标留下的 ``last_snapshot``，避免切换数据源后错导其他源。
+        """
+        if self._closed:
+            return _fail("stale_instance", "定标插件已停用。")
+        sid = str(source_id or "").strip()
+        if not sid and self._workspace is not None:
+            try:
+                sid = str(self._workspace.active_source_id() or "").strip()
+            except Exception:
+                sid = ""
+        if not sid:
+            self._notify("warning", "没有可导出的活动数据源。")
+            return _fail(ErrorCode.INVALID_PARAMS, "缺少目标数据源标识。")
+        try:
+            snapshot = self._source_snapshot_for_source(sid)
+        except Exception as exc:
+            self._notify("error", f"导出失败：{exc}")
+            return _fail(ErrorCode.INVALID_PARAMS, str(exc))
+        target_path = str(path or "").strip()
+        if not target_path:
+            from PyQt5.QtWidgets import QFileDialog
+
+            stem = self._safe_stem(self._source_label(sid))
+            default_name = f"{stem}_calibrated.npz"
+            chosen, selected = QFileDialog.getSaveFileName(
+                self._main_window_parent(parent),
+                "导出定标后的完整数据体",
+                default_name,
+                "NumPy Files (*.npz);;MATLAB Files (*.mat)",
+            )
+            if not chosen:
+                return {"ok": False, "code": "cancelled", "message": "已取消导出。", "source_id": sid}
+            lower = str(chosen).lower()
+            if not (lower.endswith(".npz") or lower.endswith(".mat")):
+                chosen = str(chosen) + (".mat" if "mat" in str(selected).lower() else ".npz")
+            target_path = str(chosen)
+        outcome = self.export_calibrated(target_path, snapshot=snapshot)
+        if outcome.get("ok"):
+            self._notify("success", str(outcome.get("message") or "已导出定标数据体。"))
+        else:
+            self._notify("error", str(outcome.get("message") or "导出定标数据体失败。"))
+        return outcome
 
     # ------------------------------------------------------------------ 导出
     def export_calibrated(self, path: str, *, snapshot: Any = None) -> Dict[str, Any]:

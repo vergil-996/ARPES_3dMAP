@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Sequence
 from PyQt5.QtCore import QItemSelectionModel, QMimeData, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QDrag, QIcon
 from PyQt5.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QFrame,
     QHBoxLayout,
@@ -664,8 +665,20 @@ class SourceSummaryCard(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setAccessibleName("重新分配轴")
 
+    def _is_child_button_pos(self, pos) -> bool:
+        child = self.childAt(pos)
+        while child is not None and child is not self:
+            if isinstance(child, QAbstractButton):
+                return True
+            child = child.parentWidget()
+        return False
+
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+        if (
+            event.button() == Qt.LeftButton
+            and self.rect().contains(event.pos())
+            and not self._is_child_button_pos(event.pos())
+        ):
             self.activated.emit()
             event.accept()
             return
@@ -694,6 +707,7 @@ class PageTreePanel(QWidget):
     group_delete_requested = pyqtSignal(str)
     group_copy_page_requested = pyqtSignal(str, str)
     source_assignment_requested = pyqtSignal()
+    source_export_requested = pyqtSignal(str)
 
     MAX_DEPTH = 64
 
@@ -807,6 +821,7 @@ class PageTreePanel(QWidget):
         self.source_card.setObjectName("source_summary_card")
         self.source_card.activated.connect(self.source_assignment_requested)
         self.source_card.setFixedHeight(82)
+        self._source_id: Optional[str] = None
         card_layout = QVBoxLayout(self.source_card)
         card_layout.setContentsMargins(10, 9, 10, 8)
         card_layout.setSpacing(4)
@@ -819,9 +834,25 @@ class PageTreePanel(QWidget):
         self.source_name.setObjectName("source_summary_name")
         self.source_state = QLabel("● 已载入", self.source_card)
         self.source_state.setObjectName("source_summary_state")
+        from bandscope.ui.vector_icons import set_button_vector_icon
+
+        self.source_export_button = QToolButton(self.source_card)
+        self.source_export_button.setObjectName("source_summary_export_button")
+        self.source_export_button.setAutoRaise(True)
+        self.source_export_button.setCursor(Qt.PointingHandCursor)
+        self.source_export_button.setFocusPolicy(Qt.StrongFocus)
+        self.source_export_button.setFixedSize(22, 22)
+        self.source_export_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        set_button_vector_icon(self.source_export_button, "cube_export", 16, color_role="TEXT_2")
+        self.source_export_button.setToolTip("导出定标后的完整数据体")
+        self.source_export_button.setAccessibleName("导出定标后的完整数据体")
+        self.source_export_button.clicked.connect(
+            lambda _checked=False: self.source_export_requested.emit(str(self._source_id or ""))
+        )
         source_header.addWidget(source_icon)
         source_header.addWidget(self.source_name, 1)
         source_header.addWidget(self.source_state)
+        source_header.addWidget(self.source_export_button)
         card_layout.addLayout(source_header)
         self.source_file = QLabel(self.source_card)
         self.source_file.setObjectName("source_summary_file")
@@ -956,7 +987,10 @@ class PageTreePanel(QWidget):
         )
 
     def apply_theme(self):
+        from bandscope.ui.vector_icons import set_button_vector_icon
+
         self.source_icon.apply_theme()
+        set_button_vector_icon(self.source_export_button, "cube_export", 16, color_role="TEXT_2")
         for page_id, item in self._items.items():
             entry = self._entries.get(page_id)
             if entry is not None:
@@ -970,10 +1004,12 @@ class PageTreePanel(QWidget):
         shape,
         backend,
         *,
+        source_id=None,
         assignment_summary="",
         needs_confirmation=False,
         warnings=(),
     ):
+        self._source_id = str(source_id) if source_id else None
         title = str(title or "当前数据源")
         filename = str(filename or "实验数据")
         self.source_name.setText(
@@ -998,6 +1034,7 @@ class PageTreePanel(QWidget):
         self.source_card.show()
 
     def clear_source_summary(self):
+        self._source_id = None
         self.source_card.hide()
 
     def set_pages(

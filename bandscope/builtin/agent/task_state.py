@@ -108,14 +108,24 @@ class Criterion:
     text: str
     state: str = PENDING
     evidence: str = ""
+    deliverable_ids: list = field(default_factory=list)
+    kind: str = ""
 
     def to_dict(self):
-        return {"id": self.id, "text": self.text, "state": self.state, "evidence": self.evidence}
+        out = {"id": self.id, "text": self.text, "state": self.state, "evidence": self.evidence}
+        if self.deliverable_ids:
+            out["deliverable_ids"] = [str(x) for x in self.deliverable_ids if x][:16]
+        if self.kind:
+            out["kind"] = str(self.kind)[:64]
+        return out
 
     @classmethod
     def from_dict(cls, data):
         if isinstance(data, Criterion):
-            return cls(data.id, data.text, data.state, data.evidence)
+            return cls(
+                data.id, data.text, data.state, data.evidence,
+                list(data.deliverable_ids), str(data.kind or ""),
+            )
         if not isinstance(data, dict):
             return None
         cid = data.get("id")
@@ -130,7 +140,15 @@ class Criterion:
             evidence = "；".join(str(item) for item in evidence)
         if not isinstance(evidence, str):
             evidence = ""
-        return cls(cid.strip()[:64], text.strip()[:2000], state, evidence[:4000])
+        raw_dids = data.get("deliverable_ids")
+        dids = (
+            [str(item).strip()[:64] for item in raw_dids[:16] if isinstance(item, str) and item.strip()]
+            if isinstance(raw_dids, (list, tuple))
+            else []
+        )
+        kind = data.get("kind")
+        kind = kind.strip()[:64] if isinstance(kind, str) else ""
+        return cls(cid.strip()[:64], text.strip()[:2000], state, evidence[:4000], dids, kind)
 
 
 def _number(value, default=0.0):
@@ -185,9 +203,12 @@ class TaskRecord:
     created: float = field(default_factory=_now)
     updated: float = field(default_factory=_now)
     reason: str = ""
+    record_version: int = 2
+    operations: list = field(default_factory=list)
+    retry_state: dict = field(default_factory=dict)
 
     def to_dict(self):
-        return {
+        out = {
             "id": self.id,
             "session_id": self.session_id,
             "work_mode": self.work_mode,
@@ -219,6 +240,13 @@ class TaskRecord:
             "updated": self.updated,
             "reason": self.reason,
         }
+        if isinstance(self.record_version, int) and not isinstance(self.record_version, bool) and self.record_version >= 2:
+            out["record_version"] = self.record_version
+        if self.operations:
+            out["operations"] = [dict(item) if isinstance(item, dict) else item for item in self.operations]
+        if self.retry_state:
+            out["retry_state"] = dict(self.retry_state)
+        return out
 
     @classmethod
     def from_dict(cls, data):
@@ -276,6 +304,9 @@ class TaskRecord:
             created=created,
             updated=updated,
             reason=data.get("reason") if isinstance(data.get("reason"), str) else "",
+            record_version=_integer(data.get("record_version"), 1, low=1),
+            operations=list(_list(data.get("operations"))),
+            retry_state=_dict(data.get("retry_state")),
         )
         return record
 

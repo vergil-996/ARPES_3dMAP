@@ -21,7 +21,7 @@ from bandscope.contracts.errors import ErrorCode, LegacyPluginRejected
 from bandscope.contracts.plugin import API_VERSION
 
 #: 内核目标应用版本。Wave 1–4 契约按 2.0.0 判定；Wave 5 由 R0 切换版本号。
-KERNEL_APP_VERSION = "2.0.4"
+KERNEL_APP_VERSION = "2.0.5"
 
 #: 内核支持的插件协议版本集合（首版只支持 2.0）。
 SUPPORTED_API_VERSIONS: Tuple[str, ...] = (API_VERSION,)

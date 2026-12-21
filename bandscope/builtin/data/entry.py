@@ -359,6 +359,7 @@ class DataComputePlugin(BandScopePlugin):
             e=None,
             units=None,
             metadata=None,
+            expected_data_generation=None,
             **_kwargs,
         ):
             return data.apply_calibration(
@@ -369,6 +370,7 @@ class DataComputePlugin(BandScopePlugin):
                 e=e,
                 units=units,
                 metadata=metadata,
+                expected_data_generation=expected_data_generation,
             )
 
         try:

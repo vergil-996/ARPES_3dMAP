@@ -4062,8 +4062,11 @@ class AgentDialog(QtWidgets.QDialog):
             elif action in ("cancel_card", "question_cancel"):
                 card = controller.cards.get(args[0], {})
                 if card.get("kind") == "choice":
-                    decision = "decline" if card.get("family") == "conflict" else "end"
-                    result = controller.choice_action(args[0], decision)
+                    if card.get("family") == "precondition":
+                        result = controller.resolve_precondition(args[0], "skip")
+                    else:
+                        decision = "decline" if card.get("family") == "conflict" else "end"
+                        result = controller.choice_action(args[0], decision)
                 else:
                     result = self._review_handoff(controller.decline_question(args[0]))
             elif action == "locate_artifact":
@@ -4079,6 +4082,18 @@ class AgentDialog(QtWidgets.QDialog):
             elif action == "choice_action":
                 choice: Any = args[1] if len(args) > 1 else kwargs.get("choice")
                 result = controller.choice_action(args[0], choice)
+            elif action == "precondition_select":
+                card_id = args[0]
+                current = getattr(getattr(self.runtime, "config", None), "directory", None) or getattr(self.runtime, "export_dir", None) or ""
+                chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "选择导出目录", str(current or ""))
+                if chosen:
+                    result = controller.resolve_precondition(card_id, "select", path=chosen)
+                else:
+                    result = controller.resolve_precondition(card_id, "cancel")
+                self.refresh_target()
+            elif action == "precondition_skip":
+                result = controller.resolve_precondition(args[0], "skip")
+                self.refresh_target()
             else:
                 result = {"ok": False, "error_code": "unknown_action", "action": action}
         except Exception as exc:  # noqa: BLE001

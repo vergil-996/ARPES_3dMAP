@@ -16,6 +16,7 @@
 - 发布工具放 `scripts/release/`；视觉验收放 `scripts/validation/`；排查工具放 `scripts/diagnostics/`。
 - 当前计划放 `docs/plans/`，未完成交接放 `docs/handoffs/`，已结束的记录连同附件放 `docs/archive/<主题>/`。
 - 实验数据放 `.local/data/`，临时输出放 `.local/outputs/`，日志放 `.local/logs/`。这些内容不提交。
+- 用户反馈材料（会话记录、笔记、截图等）放 `user_fb/`；该目录仅本地留存，不提交。
 - 默认真实验证数据：`.local/data/WSe2_step.npz`（WSe₂ 时间分辨 ARPES，150×150×200×25，kx/ky 物理轴齐全、E 轴为索引坐标；源自 `D:\ARPES数据\npz_files\WSe2_step.npz`）。`scripts/validation/` 下需要真实数据的手动与视觉验收脚本默认使用它；自动化测试仍一律使用合成数据，不得依赖该文件。
 - 根目录不新增功能源码或日期命名的 Markdown。启动入口只有 `start.py`（转发到 `bandscope.kernel.bootstrap` 与 `bandscope.builtin.agent.mcp_bridge`）；旧根目录兼容导入模块已删除，代码与文档统一使用 `bandscope.*` 路径。
 
@@ -45,4 +46,4 @@
 - 代码改动运行受影响模块测试；集成前按[开发与测试](docs/development/testing.md)运行严格模式架构守护（`BANDSCOPE_INVARIANTS_STRICT=1`）并按目录分段回归；仅文档改动检查差异、文件引用和状态依据，除非用户要求，不运行无关自动化测试。
 - 修改构建、插件加载或资源路径后，补做相应打包和启动检查。
 - 交接只写当前目标、关键约束、相关文件、已验证内容和下一步，不复制整段聊天或历史日志。明确哪些检查未执行及原因；不要把未完成视觉验收写成已通过。
-- 提交前检查 `git status --short`，只包含本任务范围的代码、测试和说明；不提交 `.local/`、虚拟环境和构建产物。
+- 提交前检查 `git status --short`，只包含本任务范围的代码、测试和说明；不提交 `.local/`、`user_fb/`、虚拟环境和构建产物。

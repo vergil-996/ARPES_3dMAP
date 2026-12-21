@@ -490,7 +490,7 @@ def _target(value):
 
 
 def _task(value):
-    """A bounded JSON-safe task record, or None when absent or unusable."""
+    """A bounded JSON-safe task record, compacting settled records before dropping anything."""
     if not isinstance(value, dict):
         return None
     try:
@@ -499,6 +499,31 @@ def _task(value):
         return None
     if not isinstance(clean, dict):
         return None
+    if len(json.dumps(clean, ensure_ascii=False).encode()) <= _MAX_RESULT:
+        return clean
+    # Compact settled operations and older verbose evidence first; NEVER drop
+    # unresolved intents, unknown/in_progress/partial operations, or open questions.
+    ops = clean.get("operations")
+    if isinstance(ops, list):
+        protected = [
+            o for o in ops
+            if isinstance(o, dict) and str(o.get("state") or "") in ("in_progress", "unknown", "partial")
+        ]
+        settled = [
+            o for o in ops
+            if isinstance(o, dict) and str(o.get("state") or "") not in ("in_progress", "unknown", "partial")
+        ]
+        for o in settled:
+            o.pop("before_pages", None)
+        while settled and len(json.dumps({**clean, "operations": protected + settled}, ensure_ascii=False).encode()) > _MAX_RESULT:
+            settled.pop(0)
+        clean["operations"] = protected + settled
+    evidence = clean.get("evidence")
+    while isinstance(evidence, list) and len(evidence) > 16 and len(json.dumps(clean, ensure_ascii=False).encode()) > _MAX_RESULT:
+        evidence.pop(0)
+    errors = clean.get("errors")
+    while isinstance(errors, list) and len(errors) > 8 and len(json.dumps(clean, ensure_ascii=False).encode()) > _MAX_RESULT:
+        errors.pop(0)
     if len(json.dumps(clean, ensure_ascii=False).encode()) > _MAX_RESULT:
         return None
     return clean

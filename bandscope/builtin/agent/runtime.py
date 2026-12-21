@@ -299,6 +299,10 @@ class AgentRuntime:
         self._drafts: Dict[str, str] = {}
         self._session_summaries: Dict[str, Dict[str, Any]] = {}
         self._session_sources: Dict[str, set] = {}
+        # Task-scoped artifact grants: (session_id, task_id, recipient_key) -> {"pages": set, "sources": set, "lineage": dict}
+        # Kept strictly separate from manual user source selection (_session_sources).
+        self._task_artifacts: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._task_artifact_revoked: set = set()  # (session_id, source_id) explicitly revoked by user
         self.viewed_session_id: Optional[str] = None
         self._mcp_pairs: Dict[str, List[Any]] = {}
         self._conflict_fork_notices: List[Dict[str, Any]] = []
@@ -753,11 +757,179 @@ class AgentRuntime:
         selected = set(self._session_sources.get(key) or set())
         if on:
             selected.add(source_id)
+            self._task_artifact_revoked.discard((key, source_id))
         else:
             selected.discard(source_id)
+            # Manual revocation immediately invalidates task-scoped grants derived from this source.
+            self._task_artifact_revoked.add((key, source_id))
+            self._revoke_task_artifacts_for_source(key, source_id)
         self._session_sources[key] = selected
         self._binding_generations[key] = int(self._binding_generations.get(key, 0)) + 1
         return sorted(selected)
+
+    def _task_grant_key(
+        self,
+        session: Optional[Session],
+        *,
+        task_id: str = "",
+        recipient_key: str = "",
+    ) -> Optional[Tuple[str, str, str]]:
+        if session is None:
+            return None
+        ctx = tool_dispatch.current_call_context()
+        eff_task = str(task_id or (ctx.task_id if ctx is not None else "") or "")
+        if not eff_task:
+            task_snap = getattr(session, "task", None)
+            if isinstance(task_snap, Mapping):
+                if str(task_snap.get("state") or "") in ("done", "stopped"):
+                    return None
+                eff_task = str(task_snap.get("id") or "")
+        if not eff_task:
+            return None
+        eff_recipient = str(recipient_key or getattr(session, "recipient_key", "") or "")
+        return (str(session.id), eff_task, eff_recipient)
+
+    def register_task_artifact(
+        self,
+        session: Optional[Session],
+        *,
+        task_id: str,
+        page_id: str,
+        source_id: str = "",
+        parent_page_id: str = "",
+        recipient_key: str = "",
+        existed_before: bool = False,
+        caller: str = "agent",
+    ) -> bool:
+        """Grant task-scoped access to a host-confirmed newly created artifact.
+
+        Never alters manual user source selection, never grants access to
+        pre-existing/unattributed IDs, and never leaks across tasks/sessions/
+        recipients/MCP callers.
+        """
+        if session is None or caller != "agent" or existed_before:
+            return False
+        pid = str(page_id or "").strip()
+        sid = str(source_id or "").strip()
+        parent_pid = str(parent_page_id or "").strip()
+        if not pid or not task_id:
+            return False
+        if sid and (str(session.id), sid) in self._task_artifact_revoked:
+            return False
+        # Verify lineage: either parent_page_id was authorized for this task/session,
+        # or source_id is authorized for this session (or derived from a task artifact).
+        key = self._task_grant_key(session, task_id=str(task_id), recipient_key=recipient_key)
+        if key is None:
+            return False
+        if sid and session.id in self._session_sources:
+            parent_allowed = bool(parent_pid and self.can_access_page(
+                session, parent_pid, caller=caller, task_id=task_id, recipient_key=recipient_key
+            ))
+            source_allowed = self.source_selected(session, sid)
+            if not source_allowed and not parent_allowed:
+                return False
+        grant = self._task_artifacts.setdefault(
+            key, {"pages": set(), "page_sources": {}, "lineage": {}}
+        )
+        grant["pages"].add(pid)
+        if sid:
+            # Record parent source strictly for revocation tracking — NEVER grant
+            # whole-source access, which would expose unrelated pages Q in the same source!
+            grant["page_sources"][pid] = sid
+        if parent_pid:
+            grant["lineage"][pid] = parent_pid
+        return True
+
+    def clear_task_artifacts(self, session_id: str, task_id: str = "") -> None:
+        """Immediately clear task-scoped artifact grants when a task ends or switches."""
+        sid = str(session_id or "")
+        tid = str(task_id or "")
+        for k in list(self._task_artifacts):
+            if k[0] == sid and (not tid or k[1] == tid):
+                self._task_artifacts.pop(k, None)
+
+    def _revoke_task_artifacts_for_source(self, session_id: str, source_id: str) -> None:
+        sid = str(session_id or "")
+        src = str(source_id or "")
+        for k, grant in list(self._task_artifacts.items()):
+            if k[0] != sid:
+                continue
+            page_sources = grant.get("page_sources", {})
+            revoked_pages = [pid for pid, psid in page_sources.items() if psid == src]
+            for pid in revoked_pages:
+                grant["pages"].discard(pid)
+                page_sources.pop(pid, None)
+            if not grant.get("pages"):
+                self._task_artifacts.pop(k, None)
+
+    def _task_grant_for(
+        self,
+        session: Optional[Session],
+        *,
+        caller: str = "agent",
+        task_id: str = "",
+        recipient_key: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        if session is None or caller != "agent":
+            return None
+        ctx = tool_dispatch.current_call_context()
+        if ctx is not None and ctx.caller != "agent":
+            return None
+        key = self._task_grant_key(session, task_id=task_id, recipient_key=recipient_key)
+        if key is None:
+            return None
+        # Do not grant after task has reached a terminal state.
+        task_snap = getattr(session, "task", None)
+        if isinstance(task_snap, Mapping) and str(task_snap.get("id") or "") == key[1]:
+            if str(task_snap.get("state") or "") in ("done", "stopped"):
+                return None
+        return self._task_artifacts.get(key)
+
+    def can_access_source(
+        self,
+        session: Optional[Session],
+        source_id: Optional[str],
+        *,
+        caller: str = "agent",
+        task_id: str = "",
+        recipient_key: str = "",
+    ) -> bool:
+        """Shared access check for sources: manual selection OR active task-scoped creation."""
+        if not source_id:
+            return True
+        sid = str(source_id).strip()
+        if session is not None and (str(session.id), sid) in self._task_artifact_revoked:
+            return False
+        if self.source_selected(session, sid):
+            return True
+        return False
+
+    def can_access_page(
+        self,
+        session: Optional[Session],
+        page_id: Optional[str],
+        *,
+        caller: str = "agent",
+        task_id: str = "",
+        recipient_key: str = "",
+    ) -> bool:
+        """Shared access check for pages: manual source selection OR active task-scoped artifact."""
+        if not page_id:
+            return True
+        pid = str(page_id).strip()
+        if session is None or session.id not in self._session_sources or self.workspace is None:
+            return True
+        grant = self._task_grant_for(session, caller=caller, task_id=task_id, recipient_key=recipient_key)
+        if grant and pid in grant.get("pages", ()):
+            # Double-check its source wasn't explicitly revoked.
+            page = self.workspace.get_page(pid)
+            src = str(getattr(page, "source_id", "") or "") if page is not None else ""
+            if src and (str(session.id), src) in self._task_artifact_revoked:
+                return False
+            return True
+        page = self.workspace.get_page(pid)
+        src = str(getattr(page, "source_id", "") or "") if page is not None else ""
+        return self.can_access_source(session, src, caller=caller, task_id=task_id, recipient_key=recipient_key)
 
     def binding_generation(self, session_id: Optional[str] = None) -> int:
         key = str(session_id or self.active_session_id or "")
@@ -991,17 +1163,30 @@ class AgentRuntime:
         selected = self._session_sources.get(session.id) if session is not None else None
         return selected is None or not source_id or str(source_id).strip() in selected
 
-    def _check_tool_sources(self, session: Optional[Session], name: str, args: Mapping[str, Any]) -> None:
+    def _check_tool_sources(
+        self,
+        session: Optional[Session],
+        name: str,
+        args: Mapping[str, Any],
+        *,
+        caller: str = "agent",
+        task_id: str = "",
+    ) -> None:
         if not session or session.id not in self._session_sources or self.workspace is None:
             return
 
-        def require(source_id: Any) -> None:
-            if not self.source_selected(session, source_id):
+        def require_source(source_id: Any) -> None:
+            if not self.can_access_source(session, source_id, caller=caller, task_id=task_id):
                 raise Rejected("not_authorized", message="请先在对话窗的「数据源」中勾选目标数据源。")
 
-        require(args.get("source_id"))
+        def require_page(page_id: Any) -> None:
+            if page_id and not self.can_access_page(session, str(page_id).strip(), caller=caller, task_id=task_id):
+                raise Rejected("not_authorized", message="请先在对话窗的「数据源」中勾选目标数据源。")
+
+        require_source(args.get("source_id"))
         if name.startswith("builtin.crop_selection:") and not args.get("view_id"):
-            require(getattr(self.workspace.active_view(), "source_id", None))
+            require_page(getattr(self.workspace.active_view(), "page_id", None)
+                         or getattr(self.workspace.active_view(), "source_id", None))
         pages = {str(args[key]).strip() for key in ("page_id", "parent_page_id", "other_page_id", "source_page_id") if args.get(key)}
         if name in ("describe_page", "observe_plot", "measure", "preview", "commit_result",
                     "inspect_controls", "operate_control", "run_selection_edc", "export_1d", "export_map",
@@ -1013,17 +1198,30 @@ class AgentRuntime:
             if action in ("duplicate", "new", "open", "bind", "activate_page", "delete_page", "rename"):
                 pages.add(self.target_page_id(args, session))
             if action in ("close", "swap", "bind", "activate_view", "zoom", "unzoom", "refresh") and not args.get("view_id"):
-                require(getattr(self.workspace.active_view(), "source_id", None))
+                active_v = self.workspace.active_view()
+                active_pid = getattr(active_v, "page_id", None)
+                if active_pid:
+                    require_page(active_pid)
+                else:
+                    require_source(getattr(active_v, "source_id", None))
         if name == "create_result" and not args.get("source_id") and not args.get("parent_page_id"):
-            require(getattr(self.workspace.active_page(), "source_id", None))
+            active_p = self.workspace.active_page()
+            active_pid = getattr(active_p, "page_id", None)
+            if active_pid:
+                require_page(active_pid)
+            else:
+                require_source(getattr(active_p, "source_id", None))
         for page_id in pages:
             if page_id:
-                require(getattr(self.workspace.get_page(str(page_id).strip()), "source_id", None))
+                require_page(page_id)
         views = {str(args[key]).strip() for key in ("view_id", "other_view_id", "target_view_id") if args.get(key)}
         if views:
             for view in self.workspace.list_views():
                 if view.view_id in views:
-                    require(view.source_id)
+                    if getattr(view, "page_id", None):
+                        require_page(view.page_id)
+                    else:
+                        require_source(view.source_id)
 
     def _session_or_active(self, session_id: Optional[str] = None) -> Optional[Session]:
         if session_id:
@@ -1393,7 +1591,7 @@ class AgentRuntime:
         plugin_request = plan.plugin_request
         try:
             self._check_project_boundary(session, name, args, caller=caller)
-            self._check_tool_sources(session, name, args)
+            self._check_tool_sources(session, name, args, caller=caller, task_id=task_id)
         except Rejected as exc:
             return exc.receipt()
         self._tool_calls += 1
@@ -1501,7 +1699,7 @@ class AgentRuntime:
                 self._last_error = str(exc)[:300]
                 result = {"ok": False, "error_code": "action_failed", "message": f"工具执行失败：{exc}"[:300]}
         result = self._normalize_result(result)
-        self._after_tool(session, name, args, result)
+        self._after_tool(session, name, args, result, caller=caller, task_id=task_id)
         self._record_tool_call(session, name, args, result, record_call=should_record)
         self._refresh_pet()
         return result
@@ -1765,8 +1963,42 @@ class AgentRuntime:
         except Exception:
             pass
 
-    def _after_tool(self, session: Optional[Session], name: str, args: Mapping[str, Any], result: Mapping[str, Any]) -> None:
-        if not result.get("ok") or session is None:
+    def _after_tool(
+        self,
+        session: Optional[Session],
+        name: str,
+        args: Mapping[str, Any],
+        result: Mapping[str, Any],
+        *,
+        caller: str = "agent",
+        task_id: str = "",
+    ) -> None:
+        if session is None:
+            return
+        # Register host-confirmed newly created pages/results for this task ONLY
+        # (including partial success where page_registered=True even if ok=False).
+        is_creation_receipt = bool(
+            (result.get("ok") or result.get("page_registered") is True)
+            and name in ("create_result", "run_selection_edc", "commit_result")
+            and caller == "agent"
+        )
+        if is_creation_receipt:
+            created_pid = str(result.get("result_page_id") or result.get("page_id") or "").strip()
+            created_sid = str(result.get("source_id") or args.get("source_id") or "").strip()
+            parent_pid = str(args.get("parent_page_id") or args.get("page_id") or "").strip()
+            eff_task_id = str(task_id or (session.task.get("id") if isinstance(session.task, Mapping) else "") or "")
+            if created_pid and eff_task_id:
+                existed_before = (created_pid == parent_pid) or bool(result.get("reused"))
+                self.register_task_artifact(
+                    session,
+                    task_id=eff_task_id,
+                    page_id=created_pid,
+                    source_id=created_sid,
+                    parent_page_id=parent_pid,
+                    existed_before=existed_before,
+                    caller=caller,
+                )
+        if not result.get("ok"):
             return
         if name == "manage_view" and args.get("page_id"):
             self.note_display_state(str(args.get("page_id")), dict(args), session_id=session.id)
@@ -1821,12 +2053,24 @@ class AgentRuntime:
     def _tool_get_workspace(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         if self.workspace is None:
             return failure("input_unavailable", message="工作区服务不可用。")
-        def selected(item):
-            return self.source_selected(session, getattr(item, "source_id", None))
+        ctx = tool_dispatch.current_call_context()
+        caller = ctx.caller if ctx is not None else "agent"
+        task_id = ctx.task_id if ctx is not None else ""
 
-        sources = [_record(item) for item in (self.workspace.list_sources() or ()) if selected(item)]
-        pages = [_record(item) for item in (self.workspace.list_pages() or ()) if selected(item)]
-        views = [_record(item) for item in (self.workspace.list_views() or ()) if selected(item)]
+        def source_allowed(item):
+            return self.can_access_source(session, getattr(item, "source_id", None), caller=caller, task_id=task_id)
+
+        def page_allowed(item):
+            if item is None:
+                return False
+            pid = getattr(item, "page_id", None)
+            if pid:
+                return self.can_access_page(session, pid, caller=caller, task_id=task_id)
+            return source_allowed(item)
+
+        sources = [_record(item) for item in (self.workspace.list_sources() or ()) if source_allowed(item)]
+        pages = [_record(item) for item in (self.workspace.list_pages() or ()) if page_allowed(item)]
+        views = [_record(item) for item in (self.workspace.list_views() or ()) if page_allowed(item)]
         active_view = self.workspace.active_view()
         active_page = self.workspace.active_page()
         return {
@@ -1834,8 +2078,8 @@ class AgentRuntime:
             "sources": sources,
             "pages": pages,
             "views": views,
-            "active_view": _record(active_view) if selected(active_view) else None,
-            "active_page": _record(active_page) if selected(active_page) else None,
+            "active_view": _record(active_view) if page_allowed(active_view) else None,
+            "active_page": _record(active_page) if page_allowed(active_page) else None,
             "view_count": len(views),
             "empty_view_count": sum(1 for item in views if str(item.get("view_state")) in ("empty", "ViewState.EMPTY")),
         }
@@ -2042,23 +2286,58 @@ class AgentRuntime:
             return None, {
                 "ok": False,
                 "error_code": ErrorCode.NOT_AUTHORIZED.value,
-                "message": "尚未授权导出目录，不能写出文件。",
+                "reason": "directory_not_selected",
+                "precondition": "export_directory",
+                "executed": False,
+                "recoverable_by_user": True,
+                "filename": str(args.get("filename") or "").strip(),
+                "target_name": str(args.get("page_id") or "").strip(),
+                "message": "尚未选择导出目录，文件尚未写出。",
+                "next_action": "请先选择有效的导出目录，或跳过本次导出。",
             }
         filename = str(args.get("filename") or "").strip()
         if not filename or os.path.basename(filename) != filename or any(sep in filename for sep in ("/", "\\")):
             return None, {"ok": False, "error_code": "invalid_arguments", "field": "filename",
-                          "message": "filename 必须是简单文件名，不能包含目录。"}
+                          "executed": False, "message": "filename 必须是简单文件名，不能包含目录。"}
         base = self.export_dir.resolve()
         target = (self.export_dir / filename).resolve()
         try:
             target.relative_to(base)
         except ValueError:
             return None, {"ok": False, "error_code": ErrorCode.NOT_AUTHORIZED.value,
+                          "reason": "path_outside_directory", "executed": False,
+                          "recoverable_by_user": False,
                           "message": "目标路径超出已授权导出目录。"}
         if target.exists():
             return None, {"ok": False, "error_code": ErrorCode.FILE_EXISTS.value,
+                          "executed": False,
                           "message": f"目标文件已存在，不覆盖：{target.name}", "path": str(target)}
         return target, None
+
+    def check_export_precondition(self, args: Mapping[str, Any], session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Side-effect-free precondition check for export calls before background dispatch."""
+        session = self._session_or_active(session_id)
+        if self.export is None:
+            return failure("input_unavailable", executed=False, message="导出服务不可用。")
+        page_id = self.target_page_id(args, session)
+        if not page_id:
+            return failure("page_not_found", executed=False, message="没有要导出的页面。")
+        _target, problem = self._export_target(args)
+        if problem is not None:
+            if not problem.get("target_name"):
+                problem = dict(problem)
+                problem["target_name"] = str(page_id)
+            if self.workspace is not None:
+                try:
+                    page = self.workspace.get_page(page_id)
+                    title = getattr(page, "title", "") if page is not None else ""
+                    if title:
+                        problem = dict(problem)
+                        problem["target_title"] = str(title)
+                except Exception:
+                    pass
+            return problem
+        return None
 
     def _do_export(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         if self.export is None:
@@ -2068,6 +2347,15 @@ class AgentRuntime:
             return failure("page_not_found", message="没有要导出的页面。")
         target, problem = self._export_target(args)
         if problem is not None:
+            if problem.get("reason") == "directory_not_selected" and self.workspace is not None:
+                try:
+                    page = self.workspace.get_page(page_id)
+                    title = getattr(page, "title", "") if page is not None else ""
+                    if title:
+                        problem = dict(problem)
+                        problem["target_title"] = str(title)
+                except Exception:
+                    pass
             return problem
         fmt = str(args.get("fmt") or "").strip()
         try:

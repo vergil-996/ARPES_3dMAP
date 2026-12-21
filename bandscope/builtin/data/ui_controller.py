@@ -1075,62 +1075,7 @@ class DataUiController:
         dialog.drawing_ratio_requested.connect(
             lambda s=sid, d=dialog: self.open_drawing_ratio_dialog(d, source_id=s)
         )
-        dialog.calibration_requested.connect(
-            lambda s=sid, d=dialog: self._request_axis_calibration("momentum", s, d)
-        )
-        dialog.energy_calibration_requested.connect(
-            lambda s=sid, d=dialog: self._request_axis_calibration("energy", s, d)
-        )
         return dialog
-
-    def _request_axis_calibration(self, kind: str, source_id: str, dialog: Any) -> None:
-        """轴对话框的定标按钮：模态运行时先关闭轴对话框再打开非模态定标框。"""
-        visible = modal = False
-        try:
-            visible = bool(dialog.isVisible())
-            modal = bool(dialog.isModal())
-        except Exception:
-            visible = modal = False
-        if visible and modal:
-            try:
-                dialog._pending_calibration = str(kind)
-                dialog.done(int(getattr(dialog, "CALIBRATION_APPLIED", 2)))
-            except Exception:
-                pass
-            return
-        self._open_calibration_command(kind, source_id)
-
-    def _open_calibration_command(self, kind: str, source_id: Optional[str] = None) -> Any:
-        shell = self._shell()
-        if shell is None:
-            self.notify("error", "无法打开定标对话框：外壳服务不可用。")
-            return None
-        command_id = (
-            "builtin.calibration:open_momentum_dialog"
-            if str(kind) == "momentum"
-            else "builtin.calibration:open_energy_dialog"
-        )
-        kwargs: Dict[str, Any] = {}
-        if source_id:
-            kwargs["source_id"] = str(source_id)
-        try:
-            receipt = shell.execute_command(command_id, **kwargs)
-        except Exception as exc:
-            self.notify("error", f"无法打开定标对话框：{exc}")
-            return None
-        if not bool(getattr(receipt, "ok", False)):
-            code = str(getattr(receipt, "code", "") or "")
-            message = str(getattr(receipt, "message", "") or "").strip()
-            if code == "unknown_command":
-                message = "定标插件未激活，无法打开定标对话框。"
-            elif not message:
-                message = "定标命令未成功执行。"
-            self.notify("error", f"无法打开定标对话框：{message}")
-            return None
-        result = getattr(receipt, "result", None)
-        if result is None:
-            self.notify("error", "无法打开定标对话框：当前没有可定标的数据源。")
-        return result
 
     def _persist_fourth_axis_drag(self) -> None:
         store = self._settings_store()
@@ -1239,13 +1184,6 @@ class DataUiController:
             return None
         try:
             result = self._run_dialog(dialog)
-            pending_kind = getattr(dialog, "_pending_calibration", None)
-            if pending_kind:
-                self._open_calibration_command(
-                    str(pending_kind),
-                    source_id or getattr(dialog, "source_id", None) or self.active_source_id(),
-                )
-                return None
             if result == int(QDialog.Accepted):
                 return self.apply_axis_dialog(dialog, source_id=source_id)
             return None

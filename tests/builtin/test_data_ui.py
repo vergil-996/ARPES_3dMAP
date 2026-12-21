@@ -305,28 +305,18 @@ class DataUiFixture(unittest.TestCase):
         self.assertIsNotNone(dialog)
         try:
             buttons = list(dialog.findChildren(QPushButton))
-            texts = [button.text() for button in buttons]
-            self.assertIn("Kx / Ky 定标", texts)
-            self.assertIn("能量定标", texts)
-            self.assertLess(texts.index("恢复自动分配"), texts.index("Kx / Ky 定标"))
-            self.assertLess(texts.index("Kx / Ky 定标"), texts.index("能量定标"))
-            self.assertLess(texts.index("能量定标"), texts.index("绘制比例…"))
-            self.assertEqual(dialog.calibration_button.accessibleName(), "Kx / Ky 两点距离定标")
-            self.assertEqual(dialog.energy_calibration_button.accessibleName(), "能量两点间距定标")
-            self.assertIn("XY", dialog.calibration_button.toolTip())
-            self.assertIn("XZ", dialog.energy_calibration_button.toolTip())
-            self.assertTrue(hasattr(dialog, "calibration_requested"))
-            self.assertTrue(hasattr(dialog, "energy_calibration_requested"))
-            self.assertEqual(dialog.CALIBRATION_APPLIED, QDialog.Accepted + 1)
-            fired = []
-            dialog.calibration_requested.connect(lambda: fired.append("momentum"))
-            dialog.energy_calibration_requested.connect(lambda: fired.append("energy"))
-            dialog.calibration_button.click()
-            dialog.energy_calibration_button.click()
-            self.assertEqual(fired, ["momentum", "energy"])
-            # 最小数据运行时不加载定标插件：触发给出明确失败提示且不修改工作区。
-            self.assertEqual(controller.notices[-1][0], "error")
-            self.assertIn("定标", controller.notices[-1][1])
+            names = [button.accessibleName() for button in buttons]
+            # 旧定标按钮已迁移至二维切片悬浮工具栏，轴分配窗口仅保留图标按钮。
+            self.assertFalse(hasattr(dialog, "calibration_button"))
+            self.assertFalse(hasattr(dialog, "energy_calibration_button"))
+            self.assertFalse(hasattr(dialog, "calibration_requested"))
+            self.assertFalse(hasattr(dialog, "energy_calibration_requested"))
+            self.assertIn("恢复自动分配", names)
+            self.assertIn("绘制比例设置", names)
+            self.assertLess(names.index("恢复自动分配"), names.index("绘制比例设置"))
+            for button in buttons:
+                self.assertEqual(button.text(), "")
+                self.assertFalse(button.icon().isNull())
             dialog.reject()
             self.assertFalse(dialog.result() == QDialog.Accepted)
             self.assertEqual(list(self.workspace.list_sources()), sources_before)
@@ -352,7 +342,7 @@ class DataUiFixture(unittest.TestCase):
 
         def runner(dialog):
             captured["dialog"] = dialog
-            captured["texts"] = [button.text() for button in dialog.findChildren(QPushButton)]
+            captured["names"] = [button.accessibleName() for button in dialog.findChildren(QPushButton)]
             dialog.scan_kind.setCurrentIndex(dialog.scan_kind.findData("temperature"))
             dialog.scan_unit.setText("K")
             self.assertTrue(dialog.assignment_changed())
@@ -364,8 +354,8 @@ class DataUiFixture(unittest.TestCase):
         self.assertTrue(cmd_receipt.ok, cmd_receipt)
         process_events(self.app)
         self.assertIn("dialog", captured)
-        self.assertIn("Kx / Ky 定标", captured["texts"])
-        self.assertIn("能量定标", captured["texts"])
+        self.assertIn("恢复自动分配", captured["names"])
+        self.assertIn("绘制比例设置", captured["names"])
         updated = self.data.get_assignment(source_id)
         self.assertEqual(updated.scan_kind, "temperature")
         self.assertEqual(updated.scan_name, "温度")
@@ -448,8 +438,9 @@ class DataUiFixture(unittest.TestCase):
         try:
             self.assertTrue(dialog.is_new_source_target())
             self.assertEqual(
-                dialog.button_box.button(dialog.button_box.Ok).text(), "作为新数据源打开"
+                dialog.button_box.button(dialog.button_box.Ok).accessibleName(), "作为新数据源打开"
             )
+            self.assertEqual(dialog.button_box.button(dialog.button_box.Ok).text(), "")
             dialog.scan_kind.setCurrentIndex(dialog.scan_kind.findData("temperature"))
             receipt = controller.apply_axis_dialog(dialog, source_id=source_id)
             self.assertTrue(receipt.ok, receipt)
@@ -664,11 +655,12 @@ class DataUiFixture(unittest.TestCase):
         try:
             self.assertTrue(dialog.is_new_source_target())
             ok = dialog.button_box.button(QDialogButtonBox.Ok)
-            self.assertEqual(ok.text(), "作为新数据源打开")
+            self.assertEqual(ok.text(), "")
+            self.assertEqual(ok.accessibleName(), "作为新数据源打开")
             dialog.pan_combo.setCurrentIndex(dialog.pan_combo.findData(PAN_FRAMES))
-            self.assertEqual(ok.text(), "应用")
+            self.assertEqual(ok.accessibleName(), "应用轴分配")
             dialog.scan_kind.setCurrentIndex(dialog.scan_kind.findData("temperature"))
-            self.assertEqual(ok.text(), "作为新数据源打开")
+            self.assertEqual(ok.accessibleName(), "作为新数据源打开")
         finally:
             dialog.deleteLater()
             process_events(self.app)

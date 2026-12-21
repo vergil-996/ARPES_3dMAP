@@ -81,15 +81,32 @@ def current_evidence(task: Optional[TaskRecord], scope: Optional[int] = None) ->
     ]
 
 
+def evidence_ref_id(item: Mapping[str, Any]) -> str:
+    """Stable host-issued reference ID for one accepted evidence receipt."""
+    existing = item.get("ev_id")
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()[:32]
+    basis = {
+        k: item.get(k)
+        for k in ("scope", "tool", "refs", "facts", "digest", "partial")
+        if item.get(k) is not None
+    }
+    return "ev-" + hashlib.sha256(digest_value(basis).encode("utf-8", errors="replace")).hexdigest()[:10]
+
+
 def add_evidence(task: Optional[TaskRecord], item: Dict[str, Any]) -> bool:
     if task is None or not isinstance(item, dict):
         return False
     safe = _safe_json(item)
-    signature = digest_value({k: v for k, v in safe.items() if k not in ("time", "call_id", "request_id")})
+    if not safe.get("ev_id"):
+        safe["ev_id"] = evidence_ref_id(safe)
+    signature = digest_value({k: v for k, v in safe.items() if k not in ("time", "call_id", "request_id", "ev_id")})
     for existing in task.evidence:
         if not isinstance(existing, dict):
             continue
-        if digest_value({k: v for k, v in existing.items() if k not in ("time", "call_id", "request_id")}) == signature:
+        if digest_value({k: v for k, v in existing.items() if k not in ("time", "call_id", "request_id", "ev_id")}) == signature:
+            if not existing.get("ev_id"):
+                existing["ev_id"] = safe["ev_id"]
             return False
     task.evidence.append(safe)
     if len(task.evidence) > 96:
@@ -126,6 +143,8 @@ def receipt_facts(raw: Any) -> Dict[str, Any]:
         "result_page_id", "page_id", "result_id", "review_id", "image_id", "filename", "kind",
         "fmt", "verified", "view_count", "curve_count", "zoomed", "status",
         "verification_status", "version", "digest", "content_digest", "installed_version",
+        "page_registered", "view_opened", "focused", "executed", "partial", "source_id",
+        "view_id",
     ):
         value = raw.get(key)
         if isinstance(value, (str, int, float, bool)):
@@ -203,26 +222,166 @@ def receipt_refs(raw: Any, args: Any) -> List[str]:
     return refs[:32]
 
 
-def evidence_supported(
+def _item_refs(item: Mapping[str, Any]) -> List[str]:
+    refs: List[str] = []
+    ev_id = item.get("ev_id")
+    if isinstance(ev_id, str) and ev_id.strip():
+        refs.append(ev_id.strip())
+    if item.get("ref"):
+        val = str(item["ref"]).strip()
+        if val and val not in refs:
+            refs.append(val)
+    for r in (item.get("refs") or ()):
+        val = str(r).strip()
+        if val and val not in refs:
+            refs.append(val)
+    facts = item.get("facts")
+    if isinstance(facts, Mapping):
+        for key in ("result_page_id", "page_id", "result_id", "review_id", "image_id", "filename", "project_id", "view_id"):
+            val = facts.get(key)
+            if isinstance(val, str) and val.strip() and val.strip() not in refs:
+                refs.append(val.strip())
+    return refs
+
+
+def _available_evidence_refs(items: Sequence[Mapping[str, Any]]) -> List[str]:
+    out: List[str] = []
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        for ref in _item_refs(item):
+            if ref not in out:
+                out.append(ref)
+    return out[:16]
+
+
+def diagnose_evidence(
     evidence: Any,
     items: Sequence[Mapping[str, Any]],
     *,
+    evidence_refs: Sequence[str] = (),
     session_id: str = "",
     measure_store: Optional[Mapping[str, Any]] = None,
     review_store: Optional[Mapping[str, Any]] = None,
     conflicts: Optional[Mapping[Any, Any]] = None,
     page_revision: Optional[Callable[[str], Any]] = None,
-) -> bool:
-    """Return True only when a criterion evidence string is backed by attributed receipts."""
+) -> Dict[str, Any]:
+    """Return structured diagnosis explaining whether and why evidence is supported.
+
+    Reasons:
+    - ``missing_evidence``: neither text nor evidence_refs provided
+    - ``forbidden_claim``: bare status words ("done", "已完成", "background started")
+    - ``ref_not_found``: cited ref does not exist in current task scope/stores
+    - ``object_mismatch``: claim cites object/ref belonging to a different receipt or session
+    - ``stale_version``: underlying page revision changed since receipt
+    - ``evidence_conflict``: unresolved dispute or negative review status
+    - ``missing_fact``: ref exists, but asserted numbers/facts are missing from its receipt
+    """
     text = str(evidence or "").strip()
-    if not text:
-        return False
-    normalized = re.sub(r"[\s，。,.；;：:！!、\-–—()（）\[\]【】\"'“”‘’]+", "", text).lower()
-    if normalized in FORBIDDEN_EVIDENCE:
-        return False
-    pieces = [p for p in re.split(r"[，。,.；;、\s]+", text) if p.strip()]
-    if pieces and all(re.sub(r"\s+", "", p).lower() in FORBIDDEN_EVIDENCE for p in pieces):
-        return False
+    cited_ev_refs = [str(r).strip() for r in (evidence_refs or ()) if isinstance(r, str) and str(r).strip()]
+    avail = _available_evidence_refs(items)
+    if not text and not cited_ev_refs:
+        return {"supported": False, "reason": "missing_evidence", "missing": ["evidence_refs"], "available_refs": avail}
+    if text and not cited_ev_refs:
+        normalized = re.sub(r"[\s，。,.；;：:！!、\-–—()（）\[\]【】\"'“”‘’]+", "", text).lower()
+        if normalized in FORBIDDEN_EVIDENCE:
+            return {"supported": False, "reason": "forbidden_claim", "missing": ["attributed_receipt"], "available_refs": avail}
+        pieces = [p for p in re.split(r"[，。,.；;、\s]+", text) if p.strip()]
+        if pieces and all(re.sub(r"\s+", "", p).lower() in FORBIDDEN_EVIDENCE for p in pieces):
+            return {"supported": False, "reason": "forbidden_claim", "missing": ["attributed_receipt"], "available_refs": avail}
+
+    # Check explicit host-issued evidence_refs first (attributed per-item, no cross-object mixing).
+    matched_items: List[Mapping[str, Any]] = []
+    if cited_ev_refs:
+        by_ref: Dict[str, List[Mapping[str, Any]]] = {}
+        for item in items or ():
+            if not isinstance(item, Mapping):
+                continue
+            for r in _item_refs(item):
+                by_ref.setdefault(r.lower(), []).append(item)
+        missing_refs = [r for r in cited_ev_refs if r.lower() not in by_ref]
+        if missing_refs:
+            return {
+                "supported": False,
+                "reason": "ref_not_found",
+                "missing": missing_refs[:8],
+                "available_refs": avail,
+            }
+        # Ensure all cited refs resolve cleanly without cross-object conflict.
+        for r in cited_ev_refs:
+            matched_items.extend(by_ref[r.lower()])
+        # Deduplicate matched items by id() preserving order.
+        seen_ids = set()
+        dedup_items: List[Mapping[str, Any]] = []
+        for it in matched_items:
+            if id(it) not in seen_ids:
+                seen_ids.add(id(it))
+                dedup_items.append(it)
+        matched_items = dedup_items
+        # Verify cited result/review IDs inside matched_items / cited_ev_refs.
+        m_store = measure_store or {}
+        r_store = review_store or {}
+        c_store = conflicts or {}
+        my_sid = str(session_id or "")
+        for r in cited_ev_refs:
+            if _RESULT_ID_RE.fullmatch(r):
+                rec = m_store.get(r)
+                if rec is not None:
+                    if rec.get("session_id") and str(rec.get("session_id")) != my_sid:
+                        return {"supported": False, "reason": "object_mismatch", "missing": [r], "available_refs": avail}
+                    if (my_sid, r) in c_store:
+                        return {"supported": False, "reason": "evidence_conflict", "missing": [r], "available_refs": avail}
+                    if callable(page_revision) and rec.get("page_id"):
+                        try:
+                            live_rev = page_revision(str(rec["page_id"]))
+                            if live_rev and str(rec.get("revision") or "") != str(live_rev):
+                                return {"supported": False, "reason": "stale_version", "missing": [str(rec["page_id"])], "available_refs": avail}
+                        except Exception:
+                            pass
+            elif _REVIEW_ID_RE.fullmatch(r):
+                rev = r_store.get(r)
+                if rev is not None:
+                    if rev.get("session_id") and str(rev.get("session_id")) != my_sid:
+                        return {"supported": False, "reason": "object_mismatch", "missing": [r], "available_refs": avail}
+                    if rev.get("status") != "supports":
+                        return {"supported": False, "reason": "evidence_conflict", "missing": [r], "available_refs": avail}
+                    if callable(page_revision) and rev.get("page_id"):
+                        try:
+                            live_rev = page_revision(str(rev["page_id"]))
+                            if live_rev and str(rev.get("revision") or "") != str(live_rev):
+                                return {"supported": False, "reason": "stale_version", "missing": [str(rev["page_id"])], "available_refs": avail}
+                        except Exception:
+                            pass
+        if not text:
+            return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+        # Reject cross-object mixing: if text explicitly mentions an object/ref that
+        # belongs to another receipt NOT in matched_items, report object_mismatch.
+        matched_set = {id(it) for it in matched_items}
+        matched_refs_lower = {r.lower() for it in matched_items for r in _item_refs(it)}
+        other_refs = {
+            r.lower()
+            for it in (items or ())
+            if isinstance(it, Mapping) and id(it) not in matched_set
+            for r in _item_refs(it)
+            if r.lower() not in matched_refs_lower
+        }
+        text_lower = text.lower()
+        conflicting = sorted(
+            r for r in other_refs
+            if len(r) >= 3 and re.search(r"(?<![a-z0-9_])" + re.escape(r) + r"(?![a-z0-9_])", text_lower)
+        )
+        if conflicting:
+            return {
+                "supported": False,
+                "reason": "object_mismatch",
+                "missing": conflicting[:8],
+                "available_refs": avail,
+            }
+        # If text is also provided alongside evidence_refs, verify against those exact matched receipts!
+        items_to_check: Sequence[Mapping[str, Any]] = matched_items
+    else:
+        items_to_check = items or ()
+
     facts_corpus: List[Any] = []
     refs_all: List[str] = []
     summaries: List[str] = []
@@ -245,19 +404,15 @@ def evidence_supported(
                 for number in _NUMBER_RE.findall(stripped):
                     numbers.add(number)
 
-    for item in items or ():
+    for item in items_to_check:
         if not isinstance(item, Mapping):
             continue
         facts = item.get("facts")
         if isinstance(facts, Mapping):
             facts_corpus.append(facts)
             collect(facts)
-        refs = item.get("refs")
-        if isinstance(refs, (list, tuple)):
-            for ref in refs:
-                refs_all.append(str(ref))
-        if item.get("ref"):
-            refs_all.append(str(item.get("ref")))
+        for ref in _item_refs(item):
+            refs_all.append(ref)
         if item.get("digest"):
             facts_corpus.append({"digest": item.get("digest")})
             collect(item.get("digest"))
@@ -273,16 +428,20 @@ def evidence_supported(
         my_sid = str(session_id or "")
         for rid in cited_results:
             rec = m_store.get(rid)
-            if rec is None or (rec.get("session_id") and str(rec.get("session_id")) != my_sid):
-                return False
+            if rec is None:
+                return {"supported": False, "reason": "ref_not_found", "missing": [rid], "available_refs": avail}
+            if rec.get("session_id") and str(rec.get("session_id")) != my_sid:
+                return {"supported": False, "reason": "object_mismatch", "missing": [rid], "available_refs": avail}
             if (my_sid, rid) in c_store:
-                return False
+                return {"supported": False, "reason": "evidence_conflict", "missing": [rid], "available_refs": avail}
         for rev_id in cited_reviews:
             rev = r_store.get(rev_id)
-            if rev is None or (rev.get("session_id") and str(rev.get("session_id")) != my_sid):
-                return False
+            if rev is None:
+                return {"supported": False, "reason": "ref_not_found", "missing": [rev_id], "available_refs": avail}
+            if rev.get("session_id") and str(rev.get("session_id")) != my_sid:
+                return {"supported": False, "reason": "object_mismatch", "missing": [rev_id], "available_refs": avail}
             if rev.get("status") != "supports":
-                return False
+                return {"supported": False, "reason": "evidence_conflict", "missing": [rev_id], "available_refs": avail}
         if callable(page_revision):
             for rid in cited_results:
                 rec = m_store.get(rid) or {}
@@ -291,7 +450,7 @@ def evidence_supported(
                     try:
                         live_rev = page_revision(pid)
                         if live_rev and str(rec.get("revision") or "") != str(live_rev):
-                            return False
+                            return {"supported": False, "reason": "stale_version", "missing": [pid], "available_refs": avail}
                     except Exception:
                         pass
             for rev_id in cited_reviews:
@@ -301,35 +460,136 @@ def evidence_supported(
                     try:
                         live_rev = page_revision(pid)
                         if live_rev and str(rev.get("revision") or "") != str(live_rev):
-                            return False
+                            return {"supported": False, "reason": "stale_version", "missing": [pid], "available_refs": avail}
                     except Exception:
                         pass
+        if not facts_corpus and not refs_all and not summaries:
+            return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
 
     if not facts_corpus and not refs_all and not summaries:
-        return True
+        return {"supported": False, "reason": "ref_not_found", "missing": ["attributed_receipt"], "available_refs": avail}
+
     corpus = {"facts": facts_corpus, "refs": refs_all, "summaries": summaries}
     corpus_text = json.dumps(corpus, ensure_ascii=False, sort_keys=True, default=str).lower()
     ref_tokens = _REF_TOKEN_RE.findall(text)
     if ref_tokens:
         known = [ref.lower() for ref in refs_all]
-        matched = [
-            (tok.lower() in corpus_text or any(tok.lower() in k or k in tok.lower() for k in known))
-            for tok in ref_tokens
+        missing_tokens = [
+            tok for tok in ref_tokens
+            if not (tok.lower() in corpus_text or any(tok.lower() in k or k in tok.lower() for k in known))
         ]
-        if any(matched) and all(matched):
-            return True
-        if not any(matched):
-            return False
+        if missing_tokens:
+            return {
+                "supported": False,
+                "reason": "object_mismatch" if cited_ev_refs else "ref_not_found",
+                "missing": missing_tokens[:8],
+                "available_refs": avail,
+            }
+        # If ref tokens matched specific item(s), also verify any asserted numbers
+        # belong to those exact item(s) — never mix A's success with B's id!
+        claim_numbers = _NUMBER_RE.findall(text)
+        if claim_numbers:
+            tok_lower = {t.lower() for t in ref_tokens}
+            scoped_items = [
+                it for it in items_to_check
+                if isinstance(it, Mapping)
+                and any(r.lower() in tok_lower for r in _item_refs(it))
+            ]
+            if scoped_items:
+                scoped_nums: set = set()
+                def _collect_scoped(v: Any) -> None:
+                    if isinstance(v, Mapping):
+                        for x in v.values():
+                            _collect_scoped(x)
+                    elif isinstance(v, (list, tuple)):
+                        for x in v:
+                            _collect_scoped(x)
+                    elif isinstance(v, bool):
+                        return
+                    elif isinstance(v, (int, float)):
+                        scoped_nums.add(str(v))
+                    elif isinstance(v, str):
+                        for n in _NUMBER_RE.findall(v):
+                            scoped_nums.add(n)
+                for sit in scoped_items:
+                    _collect_scoped(sit.get("facts") or {})
+                    _collect_scoped(sit.get("summary") or "")
+                missing_nums = [n for n in claim_numbers if n not in scoped_nums]
+                if missing_nums:
+                    return {
+                        "supported": False,
+                        "reason": "missing_fact",
+                        "missing": missing_nums[:8],
+                        "available_refs": avail,
+                    }
+        return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+
     claim_numbers = _NUMBER_RE.findall(text)
     if claim_numbers:
-        for number in claim_numbers:
-            if number in numbers or any(number in known for known in numbers):
-                return True
-        return False
-    for word in _WORD_RE.findall(text):
-        if word.lower() in corpus_text:
-            return True
-    return False
+        missing_nums = [number for number in claim_numbers if number not in numbers]
+        if missing_nums:
+            return {"supported": False, "reason": "missing_fact", "missing": missing_nums[:8], "available_refs": avail}
+        return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+
+    identity_values = set()
+    for ref in refs_all:
+        norm_ref = ref.strip().lower()
+        if norm_ref:
+            identity_values.add(norm_ref)
+            if ":" in norm_ref:
+                identity_values.add(norm_ref.rsplit(":", 1)[-1])
+    for fact_map in facts_corpus:
+        if not isinstance(fact_map, Mapping):
+            continue
+        for key in (
+            "result_page_id", "page_id", "result_id", "review_id", "image_id",
+            "filename", "project_id", "kind", "fmt", "source_id", "view_id",
+        ):
+            val = fact_map.get(key)
+            if isinstance(val, str) and val.strip():
+                norm_val = val.strip().lower()
+                identity_values.add(norm_val)
+                if key == "kind" and ":" in norm_val:
+                    identity_values.add(norm_val.rsplit(":", 1)[-1])
+    norm_claim = text.lower()
+    if norm_claim in identity_values:
+        return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+    claim_words = {w.lower() for w in _WORD_RE.findall(text)}
+    matched_words = {w for w in claim_words if w in corpus_text}
+    if len(matched_words) >= 2:
+        return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+    if any(w in identity_values for w in claim_words):
+        return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+    if cited_ev_refs:
+        # Caller explicitly provided valid host-issued evidence_refs; preserve text as note.
+        return {"supported": True, "reason": "", "missing": [], "available_refs": avail}
+    return {"supported": False, "reason": "missing_fact", "missing": ["attributed_fact"], "available_refs": avail}
+
+
+def evidence_supported(
+    evidence: Any,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    evidence_refs: Sequence[str] = (),
+    session_id: str = "",
+    measure_store: Optional[Mapping[str, Any]] = None,
+    review_store: Optional[Mapping[str, Any]] = None,
+    conflicts: Optional[Mapping[Any, Any]] = None,
+    page_revision: Optional[Callable[[str], Any]] = None,
+) -> bool:
+    """Return True only when a criterion evidence string or ref is backed by attributed receipts."""
+    return bool(
+        diagnose_evidence(
+            evidence,
+            items,
+            evidence_refs=evidence_refs,
+            session_id=session_id,
+            measure_store=measure_store,
+            review_store=review_store,
+            conflicts=conflicts,
+            page_revision=page_revision,
+        )["supported"]
+    )
 
 
 def verify_turn_outcomes(
@@ -455,22 +715,97 @@ def evaluate_update_goal(
     args: Mapping[str, Any],
     current_items: Sequence[Mapping[str, Any]],
     *,
+    scope_version: int = 1,
     session_id: str = "",
     measure_store: Optional[Mapping[str, Any]] = None,
     review_store: Optional[Mapping[str, Any]] = None,
     conflicts: Optional[Mapping[Any, Any]] = None,
     page_revision: Optional[Callable[[str], Any]] = None,
 ) -> Dict[str, Any]:
-    """Validate an ``update_goal`` tool call without mutating controller state."""
+    """Validate an ``update_goal`` tool call without mutating controller state.
+
+    Supports both:
+    - Incremental updates via ``updates=[{id, state, evidence, evidence_refs}]``
+      or ``incremental=True`` or omitting ``text`` on existing IDs (omitted
+      criteria remain untouched with their host-stored definitions).
+    - Legacy full ``criteria`` submissions (strictly preserving anti-narrowing
+      rejection when any existing criterion is omitted or rewritten).
+    """
     old = [item for item in existing_criteria if isinstance(item, Criterion)]
-    specs = [item for item in (args.get("criteria") or ()) if isinstance(item, Mapping)]
-    spec_by_id = {str(item.get("id")): item for item in specs}
+    old_by_id = {item.id: item for item in old}
+    has_updates_field = isinstance(args.get("updates"), list) and bool(args.get("updates"))
+    raw_specs = args.get("updates") if has_updates_field else (args.get("criteria") or ())
+    specs = [item for item in raw_specs if isinstance(item, Mapping)]
+    incremental = bool(
+        has_updates_field
+        or args.get("incremental") is True
+        or (specs and any(str(s.get("id") or "").strip() in old_by_id and not str(s.get("text") or "").strip() for s in specs))
+    )
+    # Reject duplicate IDs in the same update.
+    seen_ids: set = set()
+    dup_ids: List[str] = []
+    for item in specs:
+        cid = str(item.get("id") or "").strip()
+        if cid:
+            if cid in seen_ids:
+                dup_ids.append(cid)
+            seen_ids.add(cid)
+    if dup_ids:
+        return {
+            "ok": False,
+            "error_code": "invalid_arguments",
+            "narrowing": sorted(set(dup_ids)),
+            "receipt": failure(
+                "invalid_arguments",
+                reason="duplicate_criterion_id",
+                executed=False,
+                criteria_ids=sorted(set(dup_ids)),
+                next_action="同一提交内不要重复相同的条件 ID。",
+            ),
+        }
+
+    spec_by_id = {str(item.get("id") or "").strip(): item for item in specs if str(item.get("id") or "").strip()}
+    avail_refs = _available_evidence_refs(current_items)
     narrowing: List[str] = []
-    for criterion in old:
-        spec = spec_by_id.get(criterion.id)
-        if spec is None or str(spec.get("text") or "").strip() != criterion.text:
-            narrowing.append(criterion.id)
+    unknown_ids: List[str] = []
+    if incremental:
+        for cid, spec in spec_by_id.items():
+            existing = old_by_id.get(cid)
+            if existing is None:
+                if not str(spec.get("text") or "").strip():
+                    unknown_ids.append(cid)
+                continue
+            provided_text = str(spec.get("text") or "").strip()
+            if provided_text and provided_text != existing.text:
+                narrowing.append(cid)
+    else:
+        for criterion in old:
+            spec = spec_by_id.get(criterion.id)
+            if spec is None or str(spec.get("text") or "").strip() != criterion.text:
+                narrowing.append(criterion.id)
+
+    if unknown_ids:
+        return {
+            "ok": False,
+            "error_code": "invalid_arguments",
+            "narrowing": unknown_ids,
+            "receipt": failure(
+                "invalid_arguments",
+                reason="unknown_criterion_id",
+                executed=False,
+                scope_version=int(scope_version or 1),
+                criteria_ids=unknown_ids,
+                known_ids=[c.id for c in old],
+                next_action="请仅提交已登记的条件 ID，或为新条件提供完整 text。",
+            ),
+        }
     if narrowing:
+        example_id = narrowing[0]
+        example: Dict[str, Any] = {
+            "id": example_id,
+            "state": "passed",
+            "evidence_refs": avail_refs[:2],
+        }
         return {
             "ok": False,
             "error_code": "criteria_narrowed",
@@ -478,34 +813,84 @@ def evaluate_update_goal(
             "receipt": failure(
                 "criteria_narrowed",
                 executed=False,
+                scope_version=int(scope_version or 1),
                 criteria_ids=narrowing,
-                next_action="不得删除或改写原有验收条件；未经用户同意不得缩减范围。",
+                available_refs=avail_refs[:8],
+                minimal_example={"updates": [example], "status": "continue", "reason": "按 id 增量更新状态"},
+                next_action=(
+                    "不得删除或改写原有验收条件。更新状态时无需重复抄写原文，请改用 "
+                    "updates=[{id, state, evidence_refs}] 仅提交变更项。"
+                ),
             ),
         }
-    new_criteria: List[Criterion] = []
+
+    new_by_id: Dict[str, Criterion] = {
+        c.id: Criterion(c.id, c.text, c.state, c.evidence, list(c.deliverable_ids), str(c.kind or ""))
+        for c in old
+    } if incremental else {}
+    order_ids: List[str] = [c.id for c in old] if incremental else []
     rejected: List[Dict[str, Any]] = []
+    progressed_ids: List[str] = []
+
     for spec in specs:
         cid = str(spec.get("id") or "").strip()
-        text = str(spec.get("text") or "").strip()
+        existing = old_by_id.get(cid)
+        text = str(spec.get("text") or "").strip() or (existing.text if existing is not None else "")
         if not cid or not text:
             continue
-        state = str(spec.get("state") or PENDING)
+        state = str(spec.get("state") or (existing.state if existing is not None else PENDING))
         if state not in (PENDING, PASSED, "failed", BLOCKED_CRITERION):
             state = PENDING
         evidence = str(spec.get("evidence") or "").strip()
-        if state == PASSED and not evidence_supported(
-            evidence,
-            current_items,
-            session_id=session_id,
-            measure_store=measure_store,
-            review_store=review_store,
-            conflicts=conflicts,
-            page_revision=page_revision,
-        ):
-            rejected.append({"id": cid, "reason": "unsupported_evidence" if evidence else "missing_evidence"})
-            state = PENDING
-            evidence = ""
-        new_criteria.append(Criterion(cid, text, state, evidence))
+        raw_ev_refs = spec.get("evidence_refs")
+        ev_refs = (
+            [str(r).strip()[:200] for r in raw_ev_refs[:16] if isinstance(r, str) and r.strip()]
+            if isinstance(raw_ev_refs, (list, tuple))
+            else []
+        )
+        if not evidence and ev_refs:
+            evidence = "；".join(ev_refs)
+        if state == PASSED:
+            diag = diagnose_evidence(
+                str(spec.get("evidence") or "").strip(),
+                current_items,
+                evidence_refs=ev_refs,
+                session_id=session_id,
+                measure_store=measure_store,
+                review_store=review_store,
+                conflicts=conflicts,
+                page_revision=page_revision,
+            )
+            if not diag["supported"]:
+                detail_reason = str(diag.get("reason") or "unsupported_evidence")
+                rejected.append({
+                    "id": cid,
+                    "reason": "missing_evidence" if detail_reason == "missing_evidence" else "unsupported_evidence",
+                    "detail_reason": detail_reason,
+                    "missing": list(diag.get("missing") or ()),
+                    "available_refs": list(diag.get("available_refs") or ())[:8],
+                })
+                state = PENDING
+                evidence = ""
+            elif existing is None or existing.state != PASSED:
+                progressed_ids.append(cid)
+        raw_dids = spec.get("deliverable_ids")
+        dids = (
+            [str(x).strip()[:64] for x in raw_dids[:16] if isinstance(x, str) and x.strip()]
+            if isinstance(raw_dids, (list, tuple))
+            else (list(existing.deliverable_ids) if existing is not None else [])
+        )
+        ckind = str(spec.get("kind") or (existing.kind if existing is not None else "") or "").strip()[:64]
+        crit = Criterion(cid, text, state, evidence, dids, ckind)
+        if incremental:
+            if cid not in new_by_id:
+                order_ids.append(cid)
+            new_by_id[cid] = crit
+        else:
+            new_by_id[cid] = crit
+            order_ids.append(cid)
+
+    new_criteria: List[Criterion] = [new_by_id[cid] for cid in order_ids if cid in new_by_id]
     status = str(args.get("status") or "continue")
     reason = str(args.get("reason") or "").strip()
     all_passed = bool(new_criteria) and all(item.state == PASSED for item in new_criteria)
@@ -520,12 +905,18 @@ def evaluate_update_goal(
         "accepted": True,
         "status": host_status,
         "requested_status": status,
+        "scope_version": int(scope_version or 1),
+        "affected_ids": [str(s.get("id") or "").strip() for s in specs if str(s.get("id") or "").strip()],
         "criteria": [item.to_dict() for item in new_criteria],
         "rejected": rejected,
+        "available_refs": avail_refs[:8],
         "reason": reason,
     }
     if rejected:
-        receipt["host_note"] = "部分条件因依据不足保留为 pending；请补充可核验回执，不能把文字总结当作通过。"
+        receipt["host_note"] = (
+            "部分条件因依据不足保留为 pending；请仅补齐 rejected 中列出的 missing 项或引用 available_refs，"
+            "无需重写条件原文。"
+        )
         receipt["summary"] = "部分验收条件缺少可核验依据"
     else:
         receipt["summary"] = "已记录目标条件：通过 %d/%d" % (
@@ -536,6 +927,8 @@ def evaluate_update_goal(
         "ok": True,
         "criteria": new_criteria,
         "rejected": rejected,
+        "progressed_ids": progressed_ids,
+        "affected_ids": receipt["affected_ids"],
         "host_status": host_status,
         "all_passed": all_passed,
         "reason": reason,
@@ -609,9 +1002,11 @@ __all__ = [
     "NO_RECORD_ERROR_CODES",
     "add_evidence",
     "current_evidence",
+    "diagnose_evidence",
     "digest_value",
     "evaluate_goal_reply_criteria",
     "evaluate_update_goal",
+    "evidence_ref_id",
     "evidence_supported",
     "format_dispute_notice",
     "goal_artifacts",

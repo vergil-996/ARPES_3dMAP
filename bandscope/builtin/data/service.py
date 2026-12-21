@@ -849,10 +849,11 @@ class DataService:
         e: Any = None,
         units: Optional[Mapping[str, Optional[str]]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
+        expected_data_generation: Optional[int] = None,
     ) -> SourceReceipt:
         """原位定标事务：保留源 id/原始强度/页面树，重映射受影响页面的几何参数。
 
-        失败（坐标非法、页面参数换算或写入失败）整体回滚到定标前状态。
+        失败（坐标非法、版本过期、页面参数换算或写入失败）整体回滚到定标前状态。
         """
         with self._lock:
             if self._closed:
@@ -864,6 +865,10 @@ class DataService:
             sid = entry.source_id
             old_core = entry.core
             old_generation = int(entry.generation)
+            if expected_data_generation is not None and int(expected_data_generation) != old_generation:
+                return SourceReceipt(
+                    False, "invalid_params", "数据源已变化，请重新打开定标。", source_id=sid
+                )
         try:
             new_core = old_core.copy_with_calibrated_coordinates(x=x, y=y, e=e, units=units)
         except Exception as exc:
@@ -945,6 +950,10 @@ class DataService:
             "momentum_zero": "动量零点",
             "energy": "能量",
             "energy_zero": "能量零点",
+            "axis_spacing": "坐标间距",
+            "axis_zero": "坐标零点",
+            "slice_spacing": "间距",
+            "slice_zero": "零点",
         }.get(str(kind), "坐标")
         message = f"已原位应用{label}定标"
         if remapped_pages:

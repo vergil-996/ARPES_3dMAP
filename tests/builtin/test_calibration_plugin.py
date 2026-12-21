@@ -162,8 +162,15 @@ class CalibrationPluginTests(unittest.TestCase):
             for item in self.ctx.contributions(EXT_UI_SLOTS)
             if str(getattr(item, "item_id", "")).startswith("builtin.calibration:")
         }
-        # 1.x 对齐：动量/能量定标入口在轴分配对话框、命令与 Agent 工具，不注入视图右键菜单。
-        self.assertEqual(slots, {})
+        # 新架构：切片定标入口位于画布悬浮工具栏，仅在 XY/XZ/YZ 轴切片视图显示。
+        self.assertEqual(set(slots), {"builtin.calibration:slice_calibration"})
+        slot_item = slots["builtin.calibration:slice_calibration"]
+        self.assertEqual(slot_item.slot_id, "canvas.floating_toolbar")
+        self.assertEqual(slot_item.when.view_kinds, ("2d",))
+        self.assertEqual(
+            set(slot_item.when.page_kinds),
+            {"builtin:axis_integral", "builtin:axis_integral_crop"},
+        )
         tools = {
             getattr(item, "tool_id", ""): item
             for item in self.ctx.contributions(EXT_AGENT_TOOLS)

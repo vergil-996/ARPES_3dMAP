@@ -25,15 +25,18 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from bandscope.contracts.agent import AuthorizationClass
 from bandscope.contracts.plugin import PLUGIN_ID_PATTERN
 
 from . import card_flow
 from . import goal_verification
 from . import intent as intent_module
+from . import operation_history
 from . import operations
 from . import prompts
 from . import read_batch
 from . import requirements
+from . import task_completion
 from . import tool_dispatch
 from .deepseek import MAX_CONTEXT, MIN_CONTEXT, Turn, strip_tool_history
 from .jobs import CancelToken
@@ -220,6 +223,8 @@ class ChatController:
         self._view_switch_consented = False
         self._conflict_hold: Optional[Dict[str, Any]] = None
         self._conflict_wait: Optional[Dict[str, Any]] = None
+        self._precondition_hold: Optional[Dict[str, Any]] = None
+        self._approved_once_call_id: str = ""
         self._deferred: Optional[Dict[str, Any]] = None
         self._read_batch: Optional[read_batch.ReadBatch] = None
         self._read_batch_verify_job: Any = None
@@ -289,6 +294,14 @@ class ChatController:
             self.runtime.sessions_store.save(self.session)
         except Exception:
             pass
+
+    def _save_session_strict(self) -> Tuple[bool, str]:
+        """Persist session atomically without swallowing failures (required for write intents)."""
+        try:
+            self.runtime.sessions_store.save(self.session)
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)[:300]
 
     def _record_entry(self, entry: Mapping[str, Any]) -> None:
         session = self.session
@@ -362,7 +375,7 @@ class ChatController:
         if self.task is not None:
             try:
                 target = {
-                    "idle": DONE if previous == "running" and self.task.state == TASK_RUNNING else self.task.state,
+                    "idle": self.task.state,
                     "running": TASK_RUNNING,
                     "waiting_permission": WAITING_PERMISSION,
                     "waiting_question": WAITING_ANSWER,
@@ -375,6 +388,12 @@ class ChatController:
                         else PAUSED
                     ),
                 }.get(state)
+                if state == "idle" and previous == "running" and self.task.state == TASK_RUNNING:
+                    assessment = self._assess_completion(
+                        reply_text="" if self._assistant_explained_turn != self._turn_index else "delivered",
+                        verification=getattr(self, "last_verification", None),
+                    )
+                    target = assessment.target_state if assessment.target_state != TASK_RUNNING else self.task.state
                 if target and target != self.task.state:
                     transition(self.task, target)
                 if state in ("idle", "error", "paused"):
@@ -1086,9 +1105,21 @@ class ChatController:
             self._update_card(card_id, status="resolved" if consent else "declined", resolved=time.time())
         return True
 
-    def _before_side_effect(self, name: str, args: Mapping[str, Any]) -> Optional[str]:
+    def _before_side_effect(
+        self,
+        name: str,
+        args: Mapping[str, Any],
+        *,
+        strict: bool = False,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Persist write intent and durable operation entry before a side effect.
+
+        Returns ``(intent_id, op_id, persist_error)``.  When ``strict=True`` and
+        durable persistence fails, the caller MUST abort the write.
+        """
         if self.task is None or not is_write(name, args) or not isinstance(args, Mapping):
-            return None
+            return None, None, None
+        before_pages: List[str] = []
         intent = {
             "kind": "intent", "id": "intent-" + uuid.uuid4().hex[:8], "tool": str(name),
             "digest": self._digest_value(dict(args)), "time": time.time(),
@@ -1108,6 +1139,8 @@ class ChatController:
         if name in ("create_result", "run_selection_edc", "manage_view", "operate_control", "commit_result"):
             intent["source_id"] = str(args.get("source_id") or "")
             intent["page_id"] = str(args.get("page_id") or "")
+            if args.get("title"):
+                intent["title"] = str(args.get("title") or "")[:200]
             workspace = getattr(self.runtime, "workspace", None)
             if workspace is not None:
                 try:
@@ -1117,9 +1150,16 @@ class ChatController:
                         pages = [str(getattr(item, "page_id", "") or "")
                                  for item in (workspace.list_pages() or ())
                                  if str(getattr(item, "source_id", "") or "") == intent["source_id"]]
-                    intent["before_pages"] = pages[:256]
+                    before_pages = pages[:256]
+                    intent["before_pages"] = before_pages
                 except Exception:
                     pass
+        op_entry = operation_history.record_intent(
+            self.task, name, args, before_pages=before_pages
+        )
+        op_id = str(op_entry["op_id"]) if op_entry is not None else None
+        if op_id:
+            intent["op_id"] = op_id
         self.task.pending.append(intent)
         if len(self.task.pending) > 32:
             keep = [item for item in self.task.pending
@@ -1129,8 +1169,21 @@ class ChatController:
                        if isinstance(item, Mapping) and item.get("kind") == "intent"]
             self.task.pending = keep + intents[-16:]
         self.session.task = self.task.to_dict()
+        if strict:
+            saved_ok, save_err = self._save_session_strict()
+            if not saved_ok:
+                # Roll back in-memory pending entries since nothing executed.
+                try:
+                    self.task.pending.remove(intent)
+                except ValueError:
+                    pass
+                if op_id and isinstance(self.task.operations, list):
+                    self.task.operations = [o for o in self.task.operations if o.get("op_id") != op_id]
+                self.session.task = self.task.to_dict()
+                return None, None, save_err
+            return str(intent["id"]), op_id, None
         self._save_session()
-        return str(intent["id"])
+        return str(intent["id"]), op_id, None
 
     def _note_project_edit_commit(
         self,
@@ -1155,8 +1208,12 @@ class ChatController:
                 return
 
     def _clear_intent(self, intent_id: Optional[str], result: Any, name: str,
-                      args: Mapping[str, Any]) -> bool:
-        if self.task is None or not intent_id:
+                      args: Mapping[str, Any], *, op_id: Optional[str] = None) -> bool:
+        if self.task is None:
+            return True
+        if op_id:
+            operation_history.settle_operation(self.task, op_id, result, tool=name, args=args)
+        if not intent_id:
             return True
         item = next((entry for entry in self.task.pending
                      if isinstance(entry, dict) and entry.get("id") == intent_id), None)
@@ -1168,14 +1225,18 @@ class ChatController:
             return True
         code = str(result.get("error_code") or "") if isinstance(result, Mapping) else ""
         executed = result.get("executed") if isinstance(result, Mapping) else None
-        no_side_effect = {
-            "declined", "repeated_operation", "request_conflict", "not_authorized",
-            "not_executed", "invalid_arguments", "file_exists", "invalid_destination",
-            "source_not_found", "stale_target", "revoked", "unsupported_format",
-            "unsupported_page_kind", "no_selections", "invalid_selection", "view_limit",
-            "protected_page", "image_declined", "invalid_value", "stale_source",
-        }
-        if code in no_side_effect or executed is False:
+        has_partial_effect = isinstance(result, Mapping) and bool(
+            result.get("page_registered") is True
+            or result.get("view_opened") is True
+            or result.get("focused") is True
+            or result.get("partial") is True
+        )
+        if has_partial_effect:
+            # Partial effect is confirmed — clear unknown intent so we never re-create!
+            self.task.pending.remove(item)
+            self.session.task = self.task.to_dict()
+            return True
+        if code in operation_history.NO_SIDE_EFFECT_CODES or executed is False:
             self.task.pending.remove(item)
             self.session.task = self.task.to_dict()
             return True
@@ -1268,6 +1329,8 @@ class ChatController:
             return False, None
         if tool in ("create_result", "run_selection_edc", "manage_view", "operate_control", "commit_result"):
             source_id = str(item.get("source_id") or "")
+            expected_page_id = str(item.get("page_id") or "")
+            expected_title = str(item.get("title") or "")
             before = {str(value) for value in (item.get("before_pages") or ())}
             workspace = getattr(self.runtime, "workspace", None)
             if workspace is None:
@@ -1283,8 +1346,20 @@ class ChatController:
                     continue
                 if source_id and str(getattr(page, "source_id", "") or "") != source_id:
                     continue
-                new.append(page_id)
-            if new:
+                # Never misclaim an unrelated concurrent page merely because it is new:
+                # require at least one positive attribute match (explicit source_id,
+                # matching parent_page_id provenance, or matching title).
+                prov = getattr(page, "provenance", None)
+                prov_parent = str(prov.get("parent_page_id") or "") if isinstance(prov, Mapping) else ""
+                page_title_val = str(getattr(page, "title", "") or "")
+                has_match = bool(
+                    (expected_page_id and prov_parent == expected_page_id)
+                    or (expected_title and page_title_val == expected_title)
+                    or (source_id and str(getattr(page, "source_id", "") or "") == source_id and len(pages) - len(before) == 1)
+                )
+                if has_match:
+                    new.append(page_id)
+            if len(new) == 1:
                 return True, {
                     "tool": tool, "refs": new,
                     "facts": {"new_page_ids": new[:8], "source_id": source_id},
@@ -1304,7 +1379,20 @@ class ChatController:
             if not (isinstance(item, Mapping) and item.get("kind") == "intent"):
                 continue
             ok, evidence = self._check_intent(item)
+            op_id = str(item.get("op_id") or "")
             if ok:
+                if op_id:
+                    operation_history.reconcile_operation(
+                        task, op_id, confirmed=True,
+                        artifacts=list((evidence or {}).get("refs") or ()),
+                        summary=str((evidence or {}).get("summary") or ""),
+                    )
+                # Lift dependency blocks for this confirmed resource so dependent B/D can resume.
+                if isinstance(task.retry_state, dict) and task.retry_state:
+                    from .recovery import Recovery as _Recovery, resource_keys as _rkeys
+                    _tmp_rec = _Recovery(task.retry_state)
+                    _tmp_rec.clear_resource_block(_rkeys(str(item.get("tool") or ""), item))
+                    task.retry_state = _tmp_rec.export_state()
                 try:
                     task.pending.remove(item)
                 except ValueError:
@@ -1315,6 +1403,8 @@ class ChatController:
                 else:
                     recovered.append(str(item.get("tool")))
             else:
+                if op_id:
+                    operation_history.reconcile_operation(task, op_id, confirmed=False)
                 label = item.get("filename") or item.get("path") or item.get("page_id") or item.get("tool")
                 unresolved.append(str(item.get("tool") or "") + "：" + str(label or "") + " 待核对")
         self.session.task = task.to_dict()
@@ -1333,6 +1423,8 @@ class ChatController:
             return
         returning = key in session.recipient_contexts
         session.select_recipient(key)
+        if self.task is not None and hasattr(self.runtime, "clear_task_artifacts"):
+            self.runtime.clear_task_artifacts(self.session_id, self.task.id)
         self.task = None
         self._pending_intent_directives.clear()
         self._queued_appends.clear()
@@ -1424,6 +1516,21 @@ class ChatController:
                     payload.setdefault(key, value)
                 return _BoolDict(payload)
         continuing = intent_module.is_resume_command(prompt_text)
+        precond = self._precondition_hold
+        if (isinstance(precond, dict) and precond.get("status") == "open"
+                and self.task is not None and self.task.state not in _FINAL_TASK_STATES):
+            if continuing:
+                card_id = str(precond.get("card_id") or "")
+                card = self.cards.get(card_id) or {}
+                self._notice(
+                    str(card.get("context") or "当前仍有待补齐的执行条件，请在卡片中选择目录或跳过。"),
+                    "precondition_pending",
+                )
+                return _BoolDict(
+                    ok=True, handled="precondition_pending",
+                    card_id=card_id, task_id=self.task.id,
+                    state=self.state, session_id=self.session_id,
+                )
         if self.restored_question:
             if self._is_plain_cancel_phrase(prompt_text):
                 return self.restore_end()
@@ -1436,7 +1543,7 @@ class ChatController:
             self._supplement_open_question(prompt_text)
             return _BoolDict(ok=True, handled="question_supplement", state=self.state)
         if continuing and self._turn is None and (self._restorable_pending or
-                (self.task is not None and self.task.state == PAUSED and not self.paused)):
+                (self.task is not None and self.task.state in (PAUSED, BLOCKED) and not self.paused)):
             self._restorable_pending = True
             result = self.restore_continue()
             if wait and result.get("ok"):
@@ -1654,25 +1761,41 @@ class ChatController:
         self._last_response = None
         self._deferred = None
         if not resume or self.task is None:
-            prior = session.task if intent_module.is_resume_command(prompt_text) and session.task else {}
-            self.task = TaskRecord(
-                session_id=session.id,
-                work_mode=session.work_mode,
-                builtin=self.builtin,
-                skills=list(self.skills),
-                goal=str(prior.get("goal") or prompt_text),
-                constraints=list(prior.get("constraints") or []),
-                decisions=list(prior.get("decisions") or []),
-            )
+            prior = session.task if intent_module.is_resume_command(prompt_text) and isinstance(session.task, Mapping) else {}
+            prior_state = str(prior.get("state") or "") if prior else ""
+            if prior and prior_state not in _FINAL_TASK_STATES:
+                self.task = TaskRecord.from_dict(dict(prior))
+                self.task.session_id = session.id
+                self.task.work_mode = session.work_mode
+            else:
+                self.task = TaskRecord(
+                    session_id=session.id,
+                    work_mode=session.work_mode,
+                    builtin=self.builtin,
+                    skills=list(self.skills),
+                    goal=str(prior.get("goal") or prompt_text) if prior else prompt_text,
+                    constraints=list(prior.get("constraints") or []) if prior else [],
+                    decisions=list(prior.get("decisions") or []) if prior else [],
+                )
+            if self.task.retry_state:
+                try:
+                    turn.recovery.load_state(self.task.retry_state)
+                except Exception:
+                    pass
             try:
-                transition(self.task, TASK_RUNNING, "开始任务")
+                transition(self.task, TASK_RUNNING, "开始任务" if not prior else "继续原任务")
             except Exception:
                 pass
         else:
+            if isinstance(getattr(self.task, "retry_state", None), Mapping) and self.task.retry_state:
+                try:
+                    turn.recovery.load_state(self.task.retry_state)
+                except Exception:
+                    pass
             self.task.work_mode = session.work_mode
             self.task.builtin = self.builtin
             self.task.skills = list(self.skills)
-            if self.task.state == PAUSED:
+            if self.task.state in (PAUSED, BLOCKED):
                 try:
                     transition(self.task, TASK_RUNNING, "继续未完成的任务")
                 except Exception:
@@ -1814,8 +1937,26 @@ class ChatController:
         self._pending_batch = [(str(cid), str(name), dict(args)) for cid, name, args in batch]
         if not self._pending_batch:
             self._req_decision = None
+            if (self.task is not None
+                    and self.task.stop_code == "verification_protocol_limit"
+                    and self._turn is not None):
+                assessment = self._assess_completion(verification=getattr(self, "last_verification", None))
+                if assessment.satisfied:
+                    self.task.stop_code = ""
+                    self._close_turn(assistant_text="已核对可信证据满足全部要求，任务完成。", state="idle")
+                    self._set_state("idle")
+                    return
+                self._close_turn(assistant_text=None, state="paused")
+                self._set_state("paused")
+                return
             if self._pause_after_batch:
                 self._pause_after_batch = False
+                if self.task is not None and self.task.state == TASK_RUNNING:
+                    try:
+                        transition(self.task, DONE, "已提交确认卡，本轮结束")
+                    except Exception:
+                        pass
+                    self.session.task = self.task.to_dict()
                 self._close_turn(assistant_text=None, state="idle")
                 self._set_state("idle")
                 return
@@ -1934,13 +2075,14 @@ class ChatController:
                 pass
         # Persist the terminal state before notifying observers or starting queued work.
         if self.task is not None and self.task.state not in _FINAL_TASK_STATES:
-            has_open_wait = bool(
-                self._held_call is not None
-                or self._read_batch is not None
-                or self._deferred is not None
-                or getattr(self.task, "open_questions", None)
-                or (isinstance(getattr(self, "last_verification", None), Mapping)
-                    and bool(self.last_verification.get("mismatches")))
+            assessment = self._assess_completion(
+                reply_text=str(assistant_text or "") or (
+                    "delivered" if self._assistant_explained_turn == self._turn_index and state == "idle" else ""
+                ),
+                verification=getattr(self, "last_verification", None),
+                cancelled=bool(self._cancelled),
+                paused=(state == "paused" or bool(self.paused)),
+                error_code=(str(self.task.stop_code or self.last_error or "error") if state == "error" else ""),
             )
             if self._cancelled:
                 self.task.stop_code = self.task.stop_code or "user_stopped"
@@ -1951,12 +2093,22 @@ class ChatController:
                 )
                 target_error_state = BLOCKED if hard_block else PAUSED
                 transition(self.task, target_error_state, self.last_error or "请求中断")
-            elif has_open_wait:
+            elif assessment.target_state in (WAITING_ANSWER, WAITING_PERMISSION, WAITING_PLAN, WAITING_BACKGROUND):
                 if self.task.state == TASK_RUNNING:
-                    transition(self.task, PAUSED, self.task.reason or "仍有待处理事项")
-            elif self.task.state == TASK_RUNNING:
-                transition(self.task, DONE, "本轮任务完成")
+                    transition(self.task, PAUSED, assessment.reason or "仍有待处理事项")
+            elif assessment.target_state == BLOCKED:
+                transition(self.task, BLOCKED, assessment.reason or "存在受阻或待核实操作")
+            elif assessment.target_state == DONE and self.task.state == TASK_RUNNING:
+                transition(self.task, DONE, assessment.reason or "本轮任务完成")
+            elif not assessment.satisfied and self.task.state == TASK_RUNNING:
+                # Never silently convert an unsatisfied task with remaining gaps to DONE on idle close.
+                if assessment.executable_gaps or assessment.pending_waits or assessment.unverified_items:
+                    transition(self.task, PAUSED, assessment.reason or "仍有待处理事项")
+                elif assistant_text and not assessment.blocked_items:
+                    transition(self.task, DONE, "本轮任务完成")
             set_phase(self.task, PHASE_NONE)
+            if self.task.state in _FINAL_TASK_STATES and hasattr(self.runtime, "clear_task_artifacts"):
+                self.runtime.clear_task_artifacts(self.session_id, self.task.id)
             self.session.task = self.task.to_dict()
         self._save_session()
         self._turn = None
@@ -2009,39 +2161,57 @@ class ChatController:
             self._notice(goal_verification.format_dispute_notice(report["disputes"]), "review_dispute")
         return report
 
-    def _remaining_deliverable_gaps(self, verification: Optional[Mapping[str, Any]] = None) -> List[str]:
-        """Identify concrete uncompleted action items without matching phrasing or punctuation."""
-        gaps: List[str] = []
-        if isinstance(verification, Mapping):
-            for mismatch in (verification.get("mismatches") or ()):
-                gaps.append(f"产物核对不一致：{mismatch}")
-        task = self.task
-        if task is None:
-            return gaps
-        for item in list(getattr(task, "deliverables", None) or ()):
-            if not isinstance(item, Mapping):
-                continue
-            status = str(item.get("status") or "pending")
-            if status in ("done", "passed", "completed", "cancelled"):
-                continue
-            did = str(item.get("id") or "")
-            text = str(item.get("text") or "").strip()
-            # Only require continuation when task has explicit evidence/check tracking for deliverables.
-            if did and text and not item.get("evidence"):
-                gaps.append(f"交付项未完成：{did} {text}")
-        for crit in list(getattr(task, "criteria", None) or ()):
-            cstate = getattr(crit, "state", None) if hasattr(crit, "state") else (
-                crit.get("state") if isinstance(crit, Mapping) else None
-            )
-            ctext = getattr(crit, "text", None) if hasattr(crit, "text") else (
-                crit.get("text") if isinstance(crit, Mapping) else ""
-            )
-            cid = getattr(crit, "id", None) if hasattr(crit, "id") else (
-                crit.get("id") if isinstance(crit, Mapping) else ""
-            )
-            if cstate in (PENDING, "failed") and ctext and getattr(task, "builtin", None) == "goal":
-                gaps.append(f"验收条件未通过：{cid} {ctext}")
-        return gaps
+    def _assess_completion(
+        self,
+        *,
+        reply_text: str = "",
+        verification: Optional[Mapping[str, Any]] = None,
+        cancelled: bool = False,
+        paused: bool = False,
+        error_code: str = "",
+        has_executable_independent_work: bool = False,
+    ) -> task_completion.CompletionAssessment:
+        """Single authoritative completion judgment shared across cards, loop, and state."""
+        held = self._held_call if isinstance(self._held_call, Mapping) else None
+        held_name = str(held.get("name") or "") if held else ""
+        precond_open = isinstance(self._precondition_hold, Mapping) and self._precondition_hold.get("status") == "open"
+        waiting_question = (self.state == "waiting_question" or held_name == "ask_user" or precond_open)
+        waiting_permission = (self.state == "waiting_permission" or held_name == "permission")
+        waiting_plan = (self.state == "waiting_plan" or bool(getattr(self, "plan_pending", False)))
+        waiting_background = (
+            self.state == "waiting_background"
+            or self._deferred is not None
+            or self._read_batch is not None
+        )
+        return task_completion.assess_completion(
+            self.task,
+            evidence=self._current_evidence(),
+            reply_text=reply_text,
+            verification=verification,
+            waiting_question=waiting_question,
+            waiting_permission=waiting_permission,
+            waiting_plan=waiting_plan,
+            waiting_background=waiting_background,
+            cancelled=cancelled,
+            paused=paused,
+            error_code=error_code,
+            session_id=self.session_id,
+            measure_store=getattr(self.runtime, "_measure_results", {}) or {},
+            review_store=getattr(self.runtime, "_reviews", {}) or {},
+            conflicts=getattr(self.runtime, "_unresolved_conflicts", {}) or {},
+            page_revision=(self.runtime.page_revision if hasattr(self.runtime, "page_revision") else None),
+            has_executable_independent_work=has_executable_independent_work,
+        )
+
+    def _remaining_deliverable_gaps(
+        self,
+        verification: Optional[Mapping[str, Any]] = None,
+        *,
+        reply_text: str = "",
+    ) -> List[str]:
+        """Delegate gap calculation to the unified task completion assessment."""
+        assessment = self._assess_completion(reply_text=reply_text, verification=verification)
+        return list(assessment.executable_gaps)
 
     def _finish_reply(self, text: str) -> None:
         reasoning = (self._stream_reasoning or self._reasoning_from_response()).strip()
@@ -2065,7 +2235,7 @@ class ChatController:
             and self.task.builtin is None
             and not getattr(self.task, "open_questions", None)
         ):
-            gaps = self._remaining_deliverable_gaps(verification)
+            gaps = self._remaining_deliverable_gaps(verification, reply_text=str(text))
             if gaps:
                 if self._continuation_snapshot is not None:
                     if is_progress(self._continuation_snapshot, self.task):
@@ -2106,14 +2276,42 @@ class ChatController:
 
     # ------------------------------------------------------------------ 批处理
     def _execute_tool(self, name: str, args: Mapping[str, Any], *, override_conflict: bool = False) -> Dict[str, Any]:
-        """顶层工具调用：由控制器记录带 call_id/耗时的条目，避免运行时重复写。"""
-        intent_id = self._before_side_effect(name, args)
+        """顶层工具调用：写前持久化意图与逻辑去重，写后记录实际效果。"""
+        if self.task is not None and is_write(name, args) and isinstance(args, Mapping):
+            dup_action, existing_op = operation_history.check_duplicate(self.task, name, args)
+            if dup_action == "conflict":
+                return failure(
+                    "request_conflict",
+                    executed=False,
+                    message="request_id 已用于参数不同的另一次操作；请换用新的 request_id。",
+                )
+            if dup_action == "reuse" and existing_op is not None:
+                same_req = bool(
+                    args.get("request_id")
+                    and str(existing_op.get("request_id") or "").strip() == str(args.get("request_id") or "").strip()
+                )
+                return operation_history.build_reuse_receipt(existing_op, exact=same_req)
+            if dup_action == "unknown" and existing_op is not None:
+                return failure(
+                    "write_unknown",
+                    executed=False,
+                    op_id=str(existing_op.get("op_id") or ""),
+                    message="相同写入操作结果尚未核实，请先只读核对，禁止重做。",
+                )
+        intent_id, op_id, persist_err = self._before_side_effect(name, args, strict=is_write(name, args))
+        if persist_err is not None:
+            return failure(
+                "intent_persist_failed",
+                executed=False,
+                message=f"无法可靠保存写入意图，已取消执行：{persist_err}",
+            )
         result: Any = None
         try:
             result = self.runtime.execute_tool(
                 name, args, session_id=self.session_id,
                 conflict_override=bool(override_conflict),
                 record_call=False,
+                task_id=(str(self.task.id) if self.task is not None else ""),
             )
         except Rejected as exc:
             result = exc.receipt()
@@ -2121,7 +2319,12 @@ class ChatController:
             result = failure("action_failed", message=str(exc)[:300], executed=False)
         finally:
             try:
-                self._clear_intent(intent_id, result, name, args)
+                self._clear_intent(intent_id, result, name, args, op_id=op_id)
+                if intent_id or op_id:
+                    # Save settled outcome strictly; if saving fails after execution,
+                    # the previously-persisted in_progress intent on disk remains intact
+                    # so recovery will treat it as unknown and never re-execute.
+                    self._save_session_strict()
             except Exception:
                 pass
         return dict(result) if isinstance(result, Mapping) else {}
@@ -2133,8 +2336,26 @@ class ChatController:
             return
         if not self._pending_batch:
             self._req_decision = None
+            if (self.task is not None
+                    and self.task.stop_code == "verification_protocol_limit"
+                    and self._turn is not None):
+                assessment = self._assess_completion(verification=getattr(self, "last_verification", None))
+                if assessment.satisfied:
+                    self.task.stop_code = ""
+                    self._close_turn(assistant_text="已核对可信证据满足全部要求，任务完成。", state="idle")
+                    self._set_state("idle")
+                    return
+                self._close_turn(assistant_text=None, state="paused")
+                self._set_state("paused")
+                return
             if self._pause_after_batch:
                 self._pause_after_batch = False
+                if self.task is not None and self.task.state == TASK_RUNNING:
+                    try:
+                        transition(self.task, DONE, "已提交确认卡，本轮结束")
+                    except Exception:
+                        pass
+                    self.session.task = self.task.to_dict()
                 self._close_turn(assistant_text=None, state="idle")
                 self._set_state("idle")
                 return
@@ -2214,7 +2435,53 @@ class ChatController:
             blocked = requirements.build_blocked_receipt(self._req_decision, name)
             self._finish_call(call_id, name, args, blocked)
             return
+        # Stage 1: per-call necessity check BEFORE authorization card, directory card,
+        # recovery blocking, deferred dispatch, or actual write.
+        unnecessary = requirements.check_call_necessity(
+            self.task,
+            name,
+            args if isinstance(args, Mapping) else {},
+            check_record=(self._req_decision.checked_record if self._req_decision is not None else None),
+        )
+        if unnecessary is not None:
+            self._notice(str(unnecessary.get("message") or f"已跳过非必需操作 {name}。"), "skipped_out_of_scope")
+            self._finish_call(call_id, name, args, unnecessary)
+            return
+        # Stage 4: bounded verification protocol check BEFORE evaluating update_goal.
+        if name == "update_goal" and self._turn is not None and self.task is not None:
+            raw_items = args.get("updates") if isinstance(args.get("updates"), list) and args.get("updates") else (args.get("criteria") or ())
+            target_ids = [
+                str(item.get("id") or "").strip()
+                for item in (raw_items if isinstance(raw_items, (list, tuple)) else ())
+                if isinstance(item, Mapping) and str(item.get("id") or "").strip()
+            ]
+            scope = int(getattr(self.task, "scope_version", 1) or 1)
+            goal_block = self._turn.recovery.check_goal_gap(self.task.id, scope, target_ids, args)
+            if goal_block is not None:
+                self.task.retry_state = self._turn.recovery.export_state()
+                self.session.task = self.task.to_dict()
+                self._finish_call(call_id, name, args, goal_block)
+                return
+        if (self._turn is not None
+                and name not in requirements.INTERACTION_ONLY_TOOLS
+                and name != "request_install_project"):
+            rec_block = self._turn.recovery.before(call_id, name, args)
+            if rec_block is not None:
+                if self.task is not None:
+                    self.task.retry_state = self._turn.recovery.export_state()
+                    self.session.task = self.task.to_dict()
+                self._finish_call(call_id, name, args, rec_block)
+                return
         if name in _DEFERRED_TOOLS and getattr(self.runtime, "jobs", None) is not None:
+            if name in requirements.EXPORT_EFFECT_TOOLS and hasattr(self.runtime, "check_export_precondition"):
+                auth_decision = self.runtime.auth.decide(AuthorizationClass.EXPORT)
+                if auth_decision.allowed:
+                    pre_err = self.runtime.check_export_precondition(args, self.session_id)
+                    if (isinstance(pre_err, Mapping)
+                            and pre_err.get("reason") == "directory_not_selected"
+                            and pre_err.get("recoverable_by_user") is True):
+                        self._process_tool_result(call_id, name, args, pre_err)
+                        return
             if self._begin_deferred_call(call_id, name, args):
                 return
         result = self._execute_tool(name, args)
@@ -2225,6 +2492,16 @@ class ChatController:
         result = dict(result) if isinstance(result, Mapping) else {}
         if not isinstance(result.get("ok"), bool):
             result["ok"] = not bool(result.get("error_code"))
+        if (str(result.get("error_code") or "") == "not_authorized"
+                and str(result.get("reason") or "") == "directory_not_selected"
+                and result.get("recoverable_by_user") is True
+                and result.get("executed") is False
+                and name in requirements.EXPORT_EFFECT_TOOLS):
+            self._open_precondition_card(
+                call_id, name, args, result,
+                approved_once=(self._approved_once_call_id == call_id),
+            )
+            return
         if (str(result.get("error_code") or "") in ("conflict", "conflict_hold")
                 and str(result.get("conflict_action") or result.get("action") or "")
                 in ("pause_ask", "ask", "fork_draft")):
@@ -2284,6 +2561,9 @@ class ChatController:
             return False, settlement_error
         if turn is not None:
             try:
+                if self.task is not None:
+                    self.task.retry_state = turn.recovery.export_state()
+                    session.task = self.task.to_dict()
                 session.messages = clean_history(list(turn.messages[1:]))
                 session.tokens = self._turn_base_tokens + int(turn.tokens or 0)
                 session.context_tokens = int(turn.used or 0)
@@ -2363,17 +2643,27 @@ class ChatController:
         if task is None or not isinstance(result, Mapping):
             return
         scope = int((task.usage or {}).get("scope_version", 1) or 1)
-        if result.get("ok"):
+        # Record partial effects (e.g., WorkspaceReceipt ok=False with page_registered=True)
+        # so confirmed side effects are never lost or re-executed.
+        has_partial_effect = bool(
+            result.get("page_registered") is True
+            or result.get("view_opened") is True
+            or result.get("focused") is True
+            or result.get("partial") is True
+        )
+        if result.get("ok") or has_partial_effect:
             facts = self._receipt_facts(result)
             refs = self._receipt_refs(result, args)
             item: Dict[str, Any] = {
                 "tool": str(name), "facts": facts, "refs": refs, "scope": scope,
             }
+            if not result.get("ok") and has_partial_effect:
+                item["partial"] = True
             summary = result.get("summary")
             if isinstance(summary, str) and summary.strip():
                 item["summary"] = summary.strip()[:200]
             filename = result.get("filename")
-            if isinstance(filename, str) and filename and name in ("export_1d", "export_map"):
+            if isinstance(filename, str) and filename and result.get("ok") and name in ("export_1d", "export_map"):
                 directory = self._export_directory()
                 if directory is not None:
                     path = directory / filename
@@ -2390,7 +2680,7 @@ class ChatController:
                                 item["refs"].append(filename)
                     except OSError:
                         pass
-            if name in ("write_project_file", "edit_project_file", "delete_project_file", "test_project",
+            if result.get("ok") and name in ("write_project_file", "edit_project_file", "delete_project_file", "test_project",
                         "load_project", "reload_project") and isinstance(args, Mapping):
                 if name == "edit_project_file" and result.get("replayed"):
                     self.session.task = task.to_dict()
@@ -2410,11 +2700,12 @@ class ChatController:
                             item["refs"].append(path_value)
             self._add_evidence(item)
             # Recovery succeeded: clear recovering phase so buoy transitions orange -> blue.
-            if task.phase == PHASE_RECOVERING:
+            if result.get("ok") and task.phase == PHASE_RECOVERING:
                 set_phase(task, PHASE_NONE)
                 self._pet()
             self.session.task = task.to_dict()
-            return
+            if result.get("ok"):
+                return
         code = str(result.get("error_code") or "")
         if code in _NO_RECORD_ERROR_CODES:
             return
@@ -2458,6 +2749,7 @@ class ChatController:
         existing = next((card for card in self.cards.values()
                          if isinstance(card, Mapping) and card.get("kind") == "goal"), None)
         card_id = str(existing.get("card_id")) if existing else _card_id("goal")
+        assessment = self._assess_completion(verification=getattr(self, "last_verification", None))
         data = {
             "kind": "goal",
             "card_id": card_id,
@@ -2468,6 +2760,12 @@ class ChatController:
             "rejected": list(rejected or []),
             "usage": usage,
             "artifacts": self._goal_artifacts(),
+            "deliverables": [d.to_dict() for d in assessment.deliverables],
+            "pending_waits": list(assessment.pending_waits),
+            "blocked_items": list(assessment.blocked_items),
+            "unverified_items": list(assessment.unverified_items),
+            "executable_gaps": list(assessment.executable_gaps),
+            "next_action": assessment.next_action,
         }
         if existing is not None:
             return self._update_card(card_id, **{k: v for k, v in data.items() if k != "card_id"}) or data
@@ -2484,10 +2782,12 @@ class ChatController:
                                    builtin=self.builtin or "goal")
             self.task.goal = self.task.goal or self._user_text or ""
         task = self.task
+        scope = int(getattr(task, "scope_version", 1) or 1)
         outcome = goal_verification.evaluate_update_goal(
             task.criteria,
             args,
             self._current_evidence(),
+            scope_version=scope,
             session_id=self.session_id,
             measure_store=getattr(self.runtime, "_measure_results", {}) or {},
             review_store=getattr(self.runtime, "_reviews", {}) or {},
@@ -2495,14 +2795,52 @@ class ChatController:
             page_revision=(self.runtime.page_revision if hasattr(self.runtime, "page_revision") else None),
         )
         if not outcome.get("ok"):
+            affected = list(outcome.get("narrowing") or ())
             self._record_error("update_goal", {"error_code": outcome["error_code"],
-                                               "criteria": outcome["narrowing"][:8]})
+                                               "criteria": affected[:8]})
+            if self._turn is not None:
+                gstat = self._turn.recovery.record_goal_outcome(
+                    task.id, scope, affected, rejected=True, args=args,
+                )
+                task.retry_state = self._turn.recovery.export_state()
+                if gstat.get("paused"):
+                    task.stop_code = "verification_protocol_limit"
+                    task.reason = "验收条件连续 3 次无效更新，已暂停自动纠错。"
+                    task.next_action = "请补齐缺失证据或修改验收条件后再继续。"
+                    self._notice(
+                        "验收条件连续 3 次无进展，已暂停对该缺口的自动纠错。",
+                        "verification_protocol_limit",
+                    )
+                self.session.task = task.to_dict()
             self._finish_goal_call(call_id, name, args, outcome["receipt"])
             return
         new_criteria = outcome["criteria"]
         rejected = outcome["rejected"]
         for rej in rejected:
-            self._record_error("update_goal", {"error_code": "evidence_rejected", "criterion": rej["id"]})
+            self._record_error("update_goal", {
+                "error_code": "evidence_rejected",
+                "criterion": rej["id"],
+                "reason": rej.get("reason", ""),
+                "missing": list(rej.get("missing") or ()),
+            })
+        if self._turn is not None:
+            gstat = self._turn.recovery.record_goal_outcome(
+                task.id,
+                scope,
+                [r["id"] for r in rejected],
+                rejected=bool(rejected),
+                progressed_ids=outcome.get("progressed_ids") or (),
+                args=args if rejected else None,
+            )
+            task.retry_state = self._turn.recovery.export_state()
+            if gstat.get("paused"):
+                task.stop_code = "verification_protocol_limit"
+                task.reason = "验收条件连续 3 次缺少可核验依据，已暂停自动纠错。"
+                task.next_action = "请补齐缺失的引用或对象证据后再继续。"
+                self._notice(
+                    "验收条件连续 3 次缺少可核验依据，已暂停对该缺口的自动纠错。",
+                    "verification_protocol_limit",
+                )
         task.criteria = new_criteria
         host_status = outcome["host_status"]
         reason = outcome["reason"]
@@ -2516,7 +2854,10 @@ class ChatController:
                 pass
         self.session.task = task.to_dict()
         if rejected:
-            self._notice("部分验收条件缺少可核验依据，已保留为待处理。", "evidence_rejected")
+            details_txt = "；".join(
+                f"{r['id']}:{r.get('reason', 'unsupported_evidence')}" for r in rejected[:4]
+            )
+            self._notice(f"部分验收条件缺少可核验依据，已保留为待处理（{details_txt}）。", "evidence_rejected")
         self._update_goal_card(host_status, new_criteria, reason, rejected)
         self._finish_goal_call(call_id, name, args, outcome["receipt"])
 
@@ -2593,6 +2934,135 @@ class ChatController:
             return
         self._finish_call(call_id, name, args, failure("declined", message="该交互必须由用户本人决定。"))
 
+    def _open_precondition_card(
+        self,
+        call_id: str,
+        name: str,
+        args: Mapping[str, Any],
+        result: Mapping[str, Any],
+        *,
+        approved_once: bool = False,
+    ) -> None:
+        task_id = str(self.task.id) if self.task is not None else ""
+        scope = int(getattr(self.task, "scope_version", 1) or 1) if self.task is not None else 1
+        card, hold = card_flow.build_precondition_card(
+            call_id, name, args, result,
+            task_id=task_id, scope_version=scope, approved_once=approved_once,
+        )
+        recorded = self._record_card(card)
+        self._precondition_hold = hold
+        self._held_call = {"call_id": call_id, "name": name, "args": dict(args), "card_id": recorded["card_id"]}
+        self._ensure_fallback_notice(
+            f"precondition:{recorded['card_id']}",
+            str(recorded.get("context") or "需要补齐执行条件后才能继续。"),
+            "waiting_question",
+            "请在卡片中选择目录或跳过本次操作。",
+        )
+        self._set_state("waiting_question")
+        self._save_session()
+
+    def resolve_precondition(self, card_id: str, action: str, *, path: Any = None) -> Dict[str, Any]:
+        """Resolve an open precondition card (select directory / invalid retry / cancel / skip)."""
+        hold = self._precondition_hold
+        card = self.cards.get(card_id)
+        norm = str(action or "").strip().lower()
+        if norm in ("select", "choose", "apply", "选择"):
+            config_valid = bool(self._turn is not None and self._active_config_matches_turn())
+            if not config_valid:
+                dec = card_flow.decide_precondition_action(hold, card, card_id, "select", config_valid=False)
+                if dec.get("action") == "revoke":
+                    self._precondition_hold = None
+                    self._held_call = None
+                    self._update_card(card_id, **dec["card_updates"])
+                return dec["receipt"]
+            # Check card/hold validity BEFORE mutating directory so duplicate clicks never mutate state.
+            pre_check = card_flow.decide_precondition_action(hold, card, card_id, "select", config_valid=True, path_valid=None)
+            if not pre_check.get("ok"):
+                return pre_check["receipt"]
+            dir_res = self.set_directory(path)
+            if not dir_res.get("ok"):
+                retry_dec = card_flow.decide_precondition_action(
+                    hold, card, card_id, "select",
+                    config_valid=True,
+                    path_valid=False,
+                    path_error=str(dir_res.get("message") or "所选目录无效或不可写，请重新选择。"),
+                )
+                self._update_card(card_id, **retry_dec["card_updates"])
+                return retry_dec["receipt"]
+            dec = card_flow.decide_precondition_action(hold, card, card_id, "select", config_valid=True, path_valid=True)
+            if not dec.get("ok"):
+                return dec["receipt"]
+            resolved_hold = dec["hold"]
+            # Mark resolved BEFORE executing so duplicate/re-entrant clicks can never run twice.
+            self._precondition_hold = None
+            self._held_call = None
+            self._update_card(card_id, **dec["card_updates"])
+            self._set_state("running")
+            previous = self.runtime.confirm_callback
+            if resolved_hold.get("approved_once"):
+                self.runtime.confirm_callback = lambda _prompt: True
+            try:
+                result = self._execute_tool(resolved_hold["name"], resolved_hold["args"])
+            finally:
+                self.runtime.confirm_callback = previous
+            result = dict(result)
+            self._process_tool_result(resolved_hold["call_id"], resolved_hold["name"], resolved_hold["args"], result)
+            return result
+        dec = card_flow.decide_precondition_action(hold, card, card_id, action)
+        if not dec.get("ok"):
+            return dec["receipt"]
+        resolved_hold = dec["hold"]
+        self._precondition_hold = None
+        self._held_call = None
+        self._mark_cancelled_precondition_deliverable(resolved_hold)
+        self._update_card(card_id, **dec["card_updates"])
+        if dec.get("notice"):
+            self._notice(*dec["notice"])
+        self._set_state("running")
+        self._finish_call(resolved_hold["call_id"], resolved_hold["name"], resolved_hold["args"], dec["receipt"])
+        return dict(dec["receipt"])
+
+    def _mark_cancelled_precondition_deliverable(self, hold: Mapping[str, Any]) -> None:
+        """Persist user cancellation on matching active export deliverable(s)."""
+        task = self.task
+        if task is None or str(hold.get("precondition") or "") != "export_directory":
+            return
+        args = hold.get("args") if isinstance(hold.get("args"), Mapping) else {}
+        fname = str(args.get("filename") or "").strip().lower()
+        target_id = str(args.get("page_id") or "").strip().lower()
+
+        def _cancel_in(items: Any) -> bool:
+            if not isinstance(items, list):
+                return False
+            changed = False
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("cancelled") is True or str(item.get("status") or "").strip().lower() == "cancelled":
+                    continue
+                if not requirements.deliverable_authorizes_effect(item, "export", args):
+                    continue
+                d_target = str(item.get("target") or "").strip().lower()
+                if d_target:
+                    matched = False
+                    if fname and (d_target == fname or d_target.endswith("/" + fname) or d_target.endswith("\\" + fname)):
+                        matched = True
+                    elif target_id and d_target == target_id:
+                        matched = True
+                    if not matched:
+                        continue
+                item["cancelled"] = True
+                item["status"] = "cancelled"
+                changed = True
+            return changed
+
+        changed = _cancel_in(task.deliverables)
+        req_check = task.usage.get("requirement_check") if isinstance(task.usage, dict) else None
+        if isinstance(req_check, dict):
+            changed = _cancel_in(req_check.get("deliverables")) or changed
+        if changed:
+            self.session.task = task.to_dict()
+
     # ------------------------------------------------------------------ 权限卡
     def _open_permission_card(self, call_id: str, name: str, args: Mapping[str, Any],
                               result: Mapping[str, Any]) -> None:
@@ -2621,6 +3091,7 @@ class ChatController:
         held = decision["held"]
         previous = self.runtime.confirm_callback
         self.runtime.confirm_callback = lambda _prompt: True
+        self._approved_once_call_id = str(held.get("call_id") or "")
         try:
             result = self._execute_tool(held["name"], held["args"])
         finally:
@@ -2632,6 +3103,17 @@ class ChatController:
             "approved": True, "actor": "agent", "time": time.time(), "turn": self._turn_index,
         })
         self._set_state(decision["state"])
+        if (str(result.get("error_code") or "") == "not_authorized"
+                and str(result.get("reason") or "") == "directory_not_selected"
+                and result.get("recoverable_by_user") is True
+                and result.get("executed") is False
+                and held["name"] in requirements.EXPORT_EFFECT_TOOLS):
+            self._open_precondition_card(
+                held["call_id"], held["name"], held["args"], result, approved_once=True,
+            )
+            self._approved_once_call_id = ""
+            return result
+        self._approved_once_call_id = ""
         self._finish_call(held["call_id"], held["name"], held["args"], result)
         return result
 
@@ -2672,7 +3154,19 @@ class ChatController:
             if receipt.get("supplement"):
                 self.task.decisions.append(str(receipt["supplement"])[:1000])
             self.task.open_questions = []
-            bump_scope_version(self.task)
+            prev_scope = int((self.task.usage or {}).get("scope_version", getattr(self.task, "scope_version", 1)) or 1)
+            new_scope = bump_scope_version(self.task)
+            # Answering a user question advances scope_version while preserving
+            # still-applicable evidence items from the prior scope (unless stale/conflicted).
+            for ev in list(self.task.evidence or ()):
+                if not isinstance(ev, dict) or int(ev.get("scope", 0) or 0) != prev_scope:
+                    continue
+                if ev.get("stale") or ev.get("invalidated"):
+                    continue
+                carried = dict(ev)
+                carried["scope"] = new_scope
+                carried["carried_from_scope"] = prev_scope
+                self._add_evidence(carried)
             self.session.task = self.task.to_dict()
         self._question_supplement.pop(card_id, None)
         held = decision["held"]
@@ -3145,14 +3639,22 @@ class ChatController:
     def restore_continue(self, instruction: str = "") -> _BoolDict:
         if self._closed:
             return _BoolDict(ok=False, error_code="stale_instance")
+        precond = self._precondition_hold
+        if isinstance(precond, dict) and precond.get("status") == "open":
+            card_id = str(precond.get("card_id") or "")
+            return _BoolDict(ok=True, handled="precondition_pending", card_id=card_id,
+                             task_id=(self.task.id if self.task else ""), state=self.state)
         if self.restored_question:
             return _BoolDict(ok=False, error_code="waiting_question", message="请先回答提问卡，或取消本次询问。")
         self._ambiguous_pending = None
         if not self._restorable_pending:
-            if self.task is not None and self.task.state == PAUSED:
-                self.resume()
-                return _BoolDict(ok=True, resumed=True, state=self.state)
-            return _BoolDict(ok=False, error_code="not_restorable")
+            if self.task is not None and self.task.state in (PAUSED, BLOCKED):
+                if self.task.state == PAUSED and self.paused:
+                    self.resume()
+                    return _BoolDict(ok=True, resumed=True, state=self.state)
+                self._restorable_pending = True
+            else:
+                return _BoolDict(ok=False, error_code="not_restorable")
         task = self.task
         if task is None:
             return _BoolDict(ok=False, error_code="not_restorable")
@@ -3526,6 +4028,20 @@ class ChatController:
                 handle.clear_payload()
             except Exception:
                 pass
+            # Re-verify source/page authorization on late background delivery.
+            checker_src = getattr(self.runtime, "_check_tool_sources", None)
+            if result.get("ok") and callable(checker_src):
+                try:
+                    rec_task_id = str(self.task.id) if self.task is not None else ""
+                    checker_src(
+                        self.session,
+                        str(rec.get("name") or ""),
+                        dict(rec.get("args") or {}),
+                        caller="agent",
+                        task_id=rec_task_id,
+                    )
+                except Rejected as exc:
+                    result = exc.receipt()
             if rec.get("name") == "search_project_files" and result.get("ok"):
                 checker = getattr(self.runtime, "check_project_boundary", None)
                 if callable(checker):
@@ -3679,6 +4195,8 @@ class ChatController:
             if intent_module.cancelled_step_for_tool(self._cancelled_steps, name, args):
                 return False
             if turn.admission_result(call_id) is not None:
+                return False
+            if getattr(turn, "recovery", None) is not None and turn.recovery._dependency_overlap(name, args):
                 return False
             plan = tool_dispatch.preflight_read_only(
                 catalog,

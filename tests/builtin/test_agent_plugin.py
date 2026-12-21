@@ -343,6 +343,42 @@ class AgentPluginContractTests(_RuntimeCase):
         self.assertIn("INSTALL", authoring.upper()) if "INSTALL" in authoring else None
         self.assertNotIn("没有空白视图", authoring)
 
+    def test_authoring_prompt_requires_question_card_on_extension_boundary(self):
+        authoring_with_ask = compose(
+            "authoring",
+            tool_names=["inspect_plugin_contracts", "ask_user", "write_project_file"],
+        )
+        self.assertIn("扩展点与契约边界", authoring_with_ask)
+        self.assertIn("inspect_plugin_contracts", authoring_with_ask)
+        self.assertIn("ask_user", authoring_with_ask)
+        self.assertIn("check_requirements", authoring_with_ask)
+        self.assertIn("status=open", authoring_with_ask)
+        self.assertIn("affects_execution=true", authoring_with_ask)
+        self.assertIn("allow_text=true", authoring_with_ask)
+        self.assertIn("禁止静默降级", authoring_with_ask)
+        self.assertIn("不要滥弹卡片", authoring_with_ask)
+
+        authoring_plan = compose(
+            "authoring",
+            builtin="plan",
+            tool_names=["inspect_plugin_contracts", "ask_user", "present_plan"],
+        )
+        self.assertIn("扩展点与契约边界", authoring_plan)
+        self.assertIn("计划模式下仍等用户执行计划后才开始制作或计算", authoring_plan)
+
+        authoring_no_ask = compose(
+            "authoring",
+            tool_names=["inspect_plugin_contracts", "write_project_file"],
+        )
+        self.assertNotIn("扩展点与契约边界", authoring_no_ask)
+
+        analysis_with_ask = compose(
+            "analysis",
+            tool_names=["get_workspace", "ask_user"],
+        )
+        self.assertNotIn("扩展点与契约边界", analysis_with_ask)
+        self.assertIn("switch_to_authoring", analysis_with_ask)
+
 
 class AuthorizationAndToolTests(_RuntimeCase):
     def test_three_level_authorization_matrix_and_selftest_binding(self):

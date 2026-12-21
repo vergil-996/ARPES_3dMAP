@@ -438,14 +438,21 @@ class ChatOrchestrationTests(AgentParityCase):
         self.assertEqual(plan_card["status"], "approved")
         self.assertEqual(len(plan_requests), 2)
 
-        # --- 目标卡：验收条件与证据写入任务记录 ---
+        # --- 目标卡：无真实回执时拒绝自报 passed；有真实回执后才写入 passed ---
         goal_ctrl, _ = self.controller([
-            {"calls": [("g1", "update_goal", {
+            {"calls": [("g0", "update_goal", {
                 "criteria": [
                     {"id": "c1", "text": "条件一", "state": "passed", "evidence": "工具回执"},
                     {"id": "c2", "text": "条件二", "state": "pending"},
                 ],
-                "status": "continue", "reason": "继续核验"})]},
+                "status": "continue", "reason": "空证据反例"})]},
+            {"calls": [("ws1", "get_workspace", {})]},
+            {"calls": [("g1", "update_goal", {
+                "criteria": [
+                    {"id": "c1", "text": "条件一", "state": "passed", "evidence": "view_count=0 empty_view_count=0"},
+                    {"id": "c2", "text": "条件二", "state": "pending"},
+                ],
+                "status": "continue", "reason": "有真实回执正例"})]},
             {"content": "目标已更新。"},
         ])
         self.assertTrue(goal_ctrl.set_builtin("goal")["ok"])
@@ -454,6 +461,10 @@ class ChatOrchestrationTests(AgentParityCase):
         goal_card = next(c for c in goal_ctrl.cards.values() if c["kind"] == "goal")
         self.assertEqual(goal_card["status"], "continue")
         self.assertEqual([item["state"] for item in goal_card["criteria"]], ["passed", "pending"])
+        goal_entries = [e for e in goal_ctrl.session.entries if e.get("kind") == "tool" and e.get("name") == "update_goal"]
+        self.assertEqual(len(goal_entries), 2)
+        self.assertEqual(goal_entries[0]["result"]["rejected"][0]["id"], "c1")
+        self.assertEqual(goal_entries[1]["result"]["rejected"], [])
         self.assertIsNotNone(goal_ctrl.session.task)
         self.assertEqual(len(goal_ctrl.session.task["criteria"]), 2)
 

@@ -2838,6 +2838,7 @@ class WorkspaceService:
         panel.page_tree.group_delete_requested.connect(self._on_ui_group_delete_requested)
         panel.page_tree.group_copy_page_requested.connect(self._on_ui_group_copy_page_requested)
         panel.page_tree.source_assignment_requested.connect(self._on_ui_source_assignment_requested)
+        panel.page_tree.source_export_requested.connect(self._on_ui_source_export_requested)
         # 契约槽位 page_tree.context_menu：把外部贡献并入页面树右键菜单，避免静默丢失。
         try:
             shell_service = (
@@ -3110,6 +3111,21 @@ class WorkspaceService:
         finally:
             # 原地改轴没有单独的数据事件：模态对话框返回后立即重读轴分配刷新摘要卡。
             self._sync_widgets()
+
+    def _on_ui_source_export_requested(self, source_id: str = "") -> None:
+        if self._disposed:
+            return
+        target = str(source_id or self._active_source_id or "").strip()
+        if not target:
+            return
+        try:
+            shell = self._ctx.get_service(CORE_SHELL, required=False) if self._ctx is not None else None
+            if shell is not None:
+                shell.execute_command(
+                    "builtin.calibration:export_source", source_id=target
+                )
+        except Exception:
+            pass
 
     def _on_ui_source_selected(self, source_id: str) -> None:
         if self._disposed:
@@ -3458,6 +3474,7 @@ class WorkspaceService:
                     file_name,
                     active_state.shape,
                     backend,
+                    source_id=active_state.source_id,
                     assignment_summary=assignment_summary,
                     needs_confirmation=needs_confirmation,
                     warnings=warnings,

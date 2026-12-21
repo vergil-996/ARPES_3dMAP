@@ -1188,6 +1188,13 @@ def apply_widget_theme(root, *, from_theme=None, force_repolish=False):
                 ACCENT_ON if widget.property("fluentIconOnAccent") else TEXT_2,
                 relief=bool(widget.property("fluentIconRelief")),
             ))
+        vec_name = widget.property("vectorIconName") if hasattr(widget, "property") else None
+        if vec_name and hasattr(widget, "setIcon"):
+            from bandscope.ui.vector_icons import vector_icon
+
+            role = str(widget.property("vectorIconColorRole") or "TEXT_2")
+            vec_color = ACCENT_ON if widget.property("vectorIconOnAccent") else PALETTES[_CURRENT_THEME].get(role, TEXT_2)
+            widget.setIcon(vector_icon(str(vec_name), color=vec_color))
         if needs_repolish:
             qt_style = QWidget.style(widget)
             qt_style.unpolish(widget)

@@ -435,6 +435,7 @@ def compute_axis_slice_model(
         r for r in page_regions if _view_of(r) != "3d"
     ]
 
+    original_full_shape = tuple(int(size) for size in volume.shape[:3]) if volume.ndim == 3 else (1, 1, 1)
     source_bounds = (
         0, int(volume.shape[0]) - 1,
         0, int(volume.shape[1]) - 1,
@@ -503,18 +504,20 @@ def compute_axis_slice_model(
             coords["X"] = coords["X"][x0:x1 + 1]
             coords["Y"] = coords["Y"][y0:y1 + 1]
             coords["E"] = coords["E"][e0:e1 + 1]
-        source_bounds = (
-            0, int(volume.shape[0]) - 1,
-            0, int(volume.shape[1]) - 1,
-            0, int(volume.shape[2]) - 1,
-        ) if volume.ndim == 3 else (0, 0, 0, 0, 0, 0)
+            source_bounds = (int(x0), int(x1), int(y0), int(y1), int(e0), int(e1))
+        else:
+            source_bounds = (
+                0, int(volume.shape[0]) - 1,
+                0, int(volume.shape[1]) - 1,
+                0, int(volume.shape[2]) - 1,
+            ) if volume.ndim == 3 else (0, 0, 0, 0, 0, 0)
         effective_coords = {role: coords[role].copy() for role in ("X", "Y", "E")}
 
     axis_key = AXIS_KEYS[axis_index]
     low_full, up_full, mid_full, locked, interval_dict, axis_domain = _resolve_axis_range(
         params, coords[axis_key], axis_key
     )
-    offset = int(source_bounds[2 * axis_index])
+    offset = 0 if (not regions_3d and crop is not None) else int(source_bounds[2 * axis_index])
     local_dim = int(volume.shape[axis_index]) if volume.ndim == 3 else 1
     low = max(0, min(local_dim - 1, int(low_full) - offset))
     up = max(0, min(local_dim - 1, int(up_full) - offset))
@@ -542,6 +545,10 @@ def compute_axis_slice_model(
     result = np.sum(slab, axis=axis_index, dtype=np.float32)
     remaining = [AXIS_KEYS[i] for i in range(3) if i != axis_index]
     result_coords = {role: np.array(effective_coords[role], dtype=np.float64, copy=True) for role in remaining}
+    role_ranges: Dict[str, Tuple[int, int]] = {
+        role: (int(source_bounds[2 * ("X", "Y", "E").index(role)]), int(source_bounds[2 * ("X", "Y", "E").index(role) + 1]))
+        for role in ("X", "Y", "E")
+    }
     rect = _rect_tuple(params.get("crop_rect"), result.shape)
     if rect is None and crop_page:
         rect = _rect_tuple(params.get("crop_base_rect"), result.shape)
@@ -550,6 +557,10 @@ def compute_axis_slice_model(
         result = result[x_low:x_up + 1, y_low:y_up + 1]
         result_coords[remaining[0]] = result_coords[remaining[0]][x_low:x_up + 1]
         result_coords[remaining[1]] = result_coords[remaining[1]][y_low:y_up + 1]
+        r0_base = role_ranges[remaining[0]][0]
+        r1_base = role_ranges[remaining[1]][0]
+        role_ranges[remaining[0]] = (r0_base + int(x_low), r0_base + int(x_up))
+        role_ranges[remaining[1]] = (r1_base + int(y_low), r1_base + int(y_up))
     e_flipped = bool(params.get("e_flipped", False))
     rotation_deg = float(rotation_effective)
     z_rotated = bool(params.get("z_rotated", False))
@@ -611,6 +622,10 @@ def compute_axis_slice_model(
             x_key: np.array(context_coords[x_key][x_lo: x_hi + 1], dtype=np.float64, copy=True),
             y_key: np.array(context_coords[y_key][y_lo: y_hi + 1], dtype=np.float64, copy=True),
         }
+        r_x_base = role_ranges[x_key][0]
+        r_y_base = role_ranges[y_key][0]
+        role_ranges[x_key] = (r_x_base + int(x_lo), r_x_base + int(x_hi))
+        role_ranges[y_key] = (r_y_base + int(y_lo), r_y_base + int(y_hi))
         remaining = [x_key, y_key]
         # 2D 裁剪后的渲染上下文使用当前显示域的紧凑坐标与逻辑边界，与交互工具快照一致。
         normalized_coords = dict(context_2d.get("coords") or context_coords)
@@ -662,6 +677,11 @@ def compute_axis_slice_model(
         "frame_index": info["frame_index"],
         "time_range": list(info["time_range"]) if info["time_range"] is not None else None,
         "crop_regions_applied": len(regions_3d) + len(regions_2d),
+        "slice_full_shape": list(original_full_shape),
+        "slice_axis_roles": [remaining[0], remaining[1]],
+        "slice_role_ranges": {k: [int(v[0]), int(v[1])] for k, v in role_ranges.items()},
+        "slice_crop_bounds": [int(v) for v in source_bounds],
+        "slice_rotation_shape": [int(original_full_shape[0]), int(original_full_shape[1])],
     }
     snapshot_probe = build_map_snapshot(
         result, x_axis, y_axis,
