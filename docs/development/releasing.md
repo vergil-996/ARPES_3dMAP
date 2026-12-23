@@ -37,7 +37,7 @@ Windows 上用 `.\.venv\Scripts\python.exe`；完整日志写入 `.local/logs/`�
 
 插件目录的内容冲突（同一 id/version 换了内容）只能在 CI 发现：本机重打包的摘要与线上目录不同（见下文「本机与线上的摘要口径」），在本机做 `--merge` 比对会把未改动的插件误判成内容被替换。插件源码改了就提升插件版本。
 
-开发阶段的本机全量回归不能替代 CI：本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（现行对话框交互测试见 `tests/builtin/test_calibration_plugin.py`，旧 `tests/ui/test_momentum_calibration_dialog.py` 已随 Wave 5 删除，不再作为入口），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
+开发阶段的本机全量回归不能替代 CI：本机 `.venv` 的依赖版本可能落后于 CI：CI 每次按 `requirements.txt` 解析最新版（2026-11-26 实测 matplotlib 3.11.2、scipy 1.18.1、numpy 2.5.5、vtk 9.7.2、PyQt5 5.15.11；2026-12-23 实测 PyQt5 5.15.12 在 CI 中导致多个目录的 Qt 用例访问违例，已在 `requirements.txt` 限制 `<5.15.12`，待验证后再放开），而本机可能仍是旧版本。依赖内部实现变化足以让“本机全绿”的断言在 CI 失败（v1.23.0 首次 tag 就因此失败过：matplotlib 3.11 改用画布级 `_load_blit_background`、scipy 1.18 的 Savitzky-Golay 两条路径差 1 ULP）；此外本机高 DPI 缩放会让按屏幕像素取样的断言与 CI 的 100% 结果不一致。像素取样统一走 `tests/support/pixels.py` 的 1:1 逻辑像素渲染，浮点比较用 `assert_allclose`，不要写死跨版本会变的属性名或绝对色值。鼠标点击类断言不要写死数据坐标容差：整数像素量化本身就有半像素误差，新增控件行或字体度量变化都会移动 axes；按当前布局把半像素换算成逻辑坐标（现行对话框交互测试见 `tests/builtin/test_calibration_plugin.py`，旧 `tests/ui/test_momentum_calibration_dialog.py` 已随 Wave 5 删除，不再作为入口），否则 matplotlib 小版本升级后会出现假失败（v1.24.0 首次 tag 即因此失败）。
 
 ## 插件签名密钥
 
@@ -160,6 +160,28 @@ python scripts/release/publish_matelab.py --version 2.0.0 `
 - 客户端按记录标题或关键词识别发布记录，标题固定为 `BandScope vX.Y.Z`。
 
 用户侧：从右上角齿轮进入「设置 → 应用管理 → 更新设置」，选中左侧二级页即显示内嵌面板，不再打开独立更新窗口；在同一页选择 MatElab，并可设置、更换或清除本机账号。「保存」生效后留在当前页，「取消」恢复已保存值；「检查更新」先保存当前设置再启动手动检查，主设置窗口保持打开。未设置 MatElab 账号时，手动检查会先弹出 MatElab 登录对话框；取消登录会在页内状态行与非模态提示给出明确回执（不会静默启动检查），自动检查在未配置账号时静默跳过；切换到 GitHub 会保留已保存的 MatElab 账号（除非主动清除并保存）。凭证仅存本机（密码基本混淆），token 不落盘；检查或下载更新期间禁止编辑更新源和账号，页面重新打开时也会保持禁用直到任务结束。更新源同时决定官方插件目录的来源：源为 MatElab 时，目录与插件包都从 MatElab 记录的「插件」模块按文件名取；取不到（未登录、记录里没有插件模块、网络失败）时插件页显示原因并指向更新设置，不回退 GitHub，本机缓存目录仍可浏览。
+
+## v2.0.7 发布实测记录（2026-12-23）
+
+- **范围**：插件扩展能力改进（受控扩展点、跨插件依赖、共享扩展目录与受控调用、15 个随附插件开放能力）
+  与 Agent Harness 精简。详细改动与验收见 [v2.0.7 发布交接](../handoffs/v2.0.7-release.md)。
+- **本机验证**：严格模式架构守护 53 项；按目录全量回归 3,371 项（architecture 53、builtin 1857、core 284、
+  exporting 230、integration 104、kernel 139、plugins 213、processing 172、release 20、rendering 214、ui 85）；
+  发布预检 135 项、插件发布预检 57 项与 Agent 工具目录审查（19 插件、101 工具、0 缺失）通过；
+  `integration` 未加 `BANDSCOPE_SMOKE` 直接通过；`git diff --check` 干净。
+- **CI**：首次标签 run 51294674309 的 test 作业在安装 PyQt5 5.15.12 后出现多个目录的 Qt 访问违例；
+  固定 `PyQt5>=5.15,<5.15.12`（提交 `f874449`）并在 Release 创建前移动标签。重跑 run 51299702548
+  六个作业全部成功（09:37:04Z–10:07:07Z，约 30 分 03 秒）；Release「BandScope v2.0.7」共 19 个资产。
+  CPU 安装器 157,803,304 B（sha256 `82e6cbc6…`）、NVIDIA 1,153,751,544 B（`b35e706a…`）；
+  两个安装器 `Get-AuthenticodeSignature` 为 `Valid`，公开证书 SHA-256 为 `995ac08b…`。
+  官方插件包内容不变（`edc_waterfall` 2.0.1，其余三个 2.0.0）；目录修订号 7 → 8、宿主 2.0.7。
+- **GitHub 后校验**：19 个资产与 API 摘要、6 个 `.sha256` 边车一致；4 个插件包与目录验签通过；
+  客户端从 2.0.5 发现 2.0.7（两种构型文件集一致）；隔离环境经客户端目录下载安装 `flat_band_opacity 2.0.0`
+  并在重启后复核。MatElab 发布命令 `--dry-run` 通过。
+- **MatElab**：记录「BandScope v2.0.7」（uid `bandscope-release-2.0.7`）；规则代理开启时 TCP 与 HTTP 均直连可用，
+  未切换代理。CPU 48.2 s、NVIDIA 443.5 s，服务器回传整包 hash 与 CI 边车一致；插件模块 10 个文件摘要逐个一致；
+  只读核对从 2.0.5 检查到 2.0.7（两种构型文件名/大小/SHA-256 一致）；按 2026-10-20 约定未做安装包回传下载复验。
+  `git` 标签推送与资产下载在直连失败时显式使用 `127.0.0.1:7897`。
 
 ## v2.0.5 发布实测记录（2026-12-21）
 

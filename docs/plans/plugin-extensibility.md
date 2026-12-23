@@ -5,6 +5,8 @@
 > 本文收录主计划与六阶段任务书的完整离线副本。范围与决策以在线主计划为准。
 >
 > 在线原文　[BandScope 插件扩展能力改进计划](https://chatgpt.com/space/page_adcaed6671548191ab9033684b906f26) · [BandScope 六阶段实施任务与验收](https://chatgpt.com/space/page_902b7c6cdd4481919f1725e7f62d4d19)
+>
+> **状态**：已实施并随 v2.0.7 发布（2026-12-23）；真实窗口与人工视觉验收待执行，实况见 [v2.0.7 发布交接](../handoffs/v2.0.7-release.md)。
 
 ## 规划范围
 

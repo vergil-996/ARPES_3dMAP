@@ -1,7 +1,7 @@
 # 精简 BandScope Agent 的 Harness
 
 - **日期**：2026-12-23
-- **状态**：设计已确认，待实施
+- **状态**：已实施并随 v2.0.7 发布（2026-12-23）
 - **目标**：让 BandScope Agent 在用户批准计划后继续工作，遇到可修正的工具错误时能自行调整，减少重复确认和意外停机；同时保持宿主授权、工程路径/基线安全边界与会话历史完整可追溯。
 
 ---
@@ -244,13 +244,13 @@
   1. **直接精简现有实现**：不保留新旧两套并存的 Harness。
   2. **`commit_result` 复核分歧放开为参考元数据**：遇到非 `supports` 复核结论或未解决分歧时允许直接写入，并在回执和结果页参数中保留 `verification_status`、`review` 与 `unresolved_dispute` 供模型与用户参考，不再返回 `decision_required` 阻塞提交。
   3. **直接删除废弃模块**：删除 `requirements.py`、`task_completion.py` 及其他模块中的废弃封锁代码，不留空壳导出；仅在 `sessions.py` / `task_state.py` 保持历史会话 JSON 兼容加载。
-- **实施与自动化验证记录（2026-12-23，改动未提交）**：
+- **实施与自动化验证记录（2026-12-23，已随 v2.0.7 发布）**：
   - 阶段 1–5 已全部完成：已删除 `bandscope/builtin/agent/requirements.py` 与 `bandscope/builtin/agent/task_completion.py`，精简 `runtime.py`、`projects.py`、`sessions.py`、`operation_history.py`、`recovery.py`、`deepseek.py`、`goal_verification.py`、`operations.py`、`tools.py`、`mcp.py`、`prompts.py`、`controller.py`，同步 `docs/development/agent.md`，迁移既有 Agent 测试并补齐 A1–A9 自动化验收用例。
   - 编译检查：`.\.venv\Scripts\python.exe -m compileall -q bandscope plugins scripts tests start.py` 通过。
   - 严格架构守护：`BANDSCOPE_INVARIANTS_STRICT=1` 下 `tests.architecture.test_pluginization_invariants` 53/53 通过。
   - 工具目录审查：`python -m scripts.validation.audit_agent_tools` 通过（`19 plugins, 101 tools, missing: []`）。
   - Agent 定向与集成回归：`tests/builtin/test_agent*.py` 284/284 通过；`tests.integration.test_parity_flow_6_agent_sessions` 3/3 通过。
-  - 按目录分段全量回归：`tests/architecture`（53）、`tests/builtin`（1852）、`tests/core`（284）、`tests/exporting`（230）、`tests/kernel`（138）、`tests/plugins`（213）、`tests/processing`（172）、`tests/release`（20）、`tests/rendering`（214）、`tests/ui`（85）全部通过；`tests/integration` 21/22 模块通过，仅 `tests.integration.test_parity_flow_2_slices_and_views` 在离屏环境下触发了 `bandscope/builtin/updates/controller.py:_show_message` 的 Windows 访问冲突（与本次 Agent 改动无关，工作区同时存在另一条插件扩展性改动线）。
+  - 按目录分段全量回归：**3,371 项全部通过**（architecture 53、builtin 1857、core 284、exporting 230、integration 104、kernel 139、plugins 213、processing 172、release 20、rendering 214、ui 85）；`integration` 直接通过，未设置 `BANDSCOPE_SMOKE=1`。首次标签 CI 因 PyQt5 5.15.12 的 Qt 访问违例失败，固定 `PyQt5<5.15.12` 后 CI 全绿；发布与校验实况见 [v2.0.7 发布交接](../handoffs/v2.0.7-release.md)。
 - **未执行项**：
   - 真实大模型（如 `deepseek-flash`）端到端插件制作与数据分析复测未执行。
   - 桌面原生窗口人工视觉与交互验收未执行。
