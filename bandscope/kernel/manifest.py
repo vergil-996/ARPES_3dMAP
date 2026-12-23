@@ -16,31 +16,39 @@ from packaging.version import InvalidVersion, Version
 from bandscope.contracts.errors import ErrorCode, LegacyPluginRejected, ManifestError
 from bandscope.contracts.plugin import (
     API_VERSION,
+    DependencyDeclaration,
+    DependencyTargetKind,
+    ExtensionContributionDeclaration,
+    ExtensionPointDefinition,
     MANIFEST_VERSION,
     PluginContributions,
+    PluginExtensionsDeclaration,
     PluginManifestV2,
     PluginOrigin,
     RESERVED_ID_PREFIX,
     SelfTestDeclaration,
     ServiceDeclaration,
     ServiceRole,
+    validate_contribution_id,
+    validate_extension_point_id,
     validate_plugin_id,
 )
-from bandscope.contracts.services import SERVICE_CONTRACT_VERSION
+from bandscope.contracts.services import (
+    CONTRIBUTION_FIELD_TO_EXTENSION_POINT,
+    OFFICIAL_EXTENSION_POINT_OWNERS,
+    PUBLIC_EXTENSION_POINT_SPECS,
+    SERVICE_CONTRACT_VERSION,
+)
 from bandscope.kernel import compat as compat_module
 
 MANIFEST_FILENAME = "plugin.json"
 
-_CONTRIBUTION_FIELDS: Tuple[str, ...] = (
-    "ui_slots",
-    "page_types",
-    "canvas_tools",
-    "exporters",
-    "agent_tools",
-    "settings_pages",
-    "volume_display_hooks",
-    "shell_regions",
-    "canvas_test_surfaces",
+#: 唯一来源：直接从公共契约映射生成，含 ``source_transforms`` 等全部 10 项。
+_CONTRIBUTION_FIELDS: Tuple[str, ...] = tuple(CONTRIBUTION_FIELD_TO_EXTENSION_POINT.keys())
+
+#: 2.0.5 旧宿主仅识别这 9 项 contributes 字段；使用 ``source_transforms`` 或 ``extensions`` 需排除 2.0.5。
+_LEGACY_205_CONTRIBUTION_FIELDS = frozenset(
+    field for field in _CONTRIBUTION_FIELDS if field != "source_transforms"
 )
 
 #: 2.0 自测文件白名单（打包与清单校验共用）。
@@ -179,6 +187,254 @@ def _parse_contributions(raw: Any, problems: List[str]) -> PluginContributions:
     return PluginContributions(**values)
 
 
+def _parse_extensions(
+    raw: Any,
+    problems: List[str],
+    *,
+    plugin_id: str,
+    consumes_services: Sequence[ServiceDeclaration],
+) -> PluginExtensionsDeclaration:
+    if raw is None:
+        return PluginExtensionsDeclaration()
+    if not isinstance(raw, Mapping):
+        problems.append("extensions 必须是对象")
+        return PluginExtensionsDeclaration()
+    allowed_keys = ("defines", "contributes", "dependencies")
+    unknown = [key for key in raw if key not in allowed_keys]
+    if unknown:
+        problems.append(f"extensions 含未知字段：{', '.join(sorted(str(k) for k in unknown))}")
+
+    defines: List[ExtensionPointDefinition] = []
+    seen_defines: set[str] = set()
+    raw_defines = raw.get("defines")
+    if raw_defines is not None:
+        if not isinstance(raw_defines, list):
+            problems.append("extensions.defines 必须是数组")
+        else:
+            for index, entry in enumerate(raw_defines):
+                where = f"extensions.defines[{index}]"
+                if not isinstance(entry, Mapping):
+                    problems.append(f"{where} 必须是对象")
+                    continue
+                point_id = entry.get("id")
+                id_probs = validate_extension_point_id(
+                    point_id if isinstance(point_id, str) else "",
+                    owner_plugin_id=plugin_id,
+                    official_owners=OFFICIAL_EXTENSION_POINT_OWNERS,
+                )
+                if id_probs:
+                    for item in id_probs:
+                        problems.append(f"{where}.id：{item}")
+                    continue
+                point_id = str(point_id).strip()
+                if point_id in seen_defines:
+                    problems.append(f"{where}.id 重复定义：{point_id}")
+                    continue
+                seen_defines.add(point_id)
+                version = entry.get("version")
+                if not isinstance(version, str) or not version.strip():
+                    problems.append(f"{where}.version 必须是非空字符串")
+                    continue
+                if compat_module.sortable_version(version) is None:
+                    problems.append(f"{where}.version 不是有效的 PEP 440 版本号：{version!r}")
+                    continue
+                description = entry.get("description", "")
+                if not isinstance(description, str):
+                    problems.append(f"{where}.description 必须是字符串")
+                    continue
+                invocation = entry.get("invocation", "controlled")
+                if invocation not in ("controlled", "legacy"):
+                    problems.append(f"{where}.invocation 必须是 controlled 或 legacy")
+                    continue
+                input_schema = entry.get("input_schema", {})
+                output_schema = entry.get("output_schema", {})
+                if not isinstance(input_schema, Mapping):
+                    problems.append(f"{where}.input_schema 必须是对象")
+                    continue
+                if not isinstance(output_schema, Mapping):
+                    problems.append(f"{where}.output_schema 必须是对象")
+                    continue
+                defines.append(
+                    ExtensionPointDefinition(
+                        id=point_id,
+                        version=version.strip(),
+                        description=description,
+                        input_schema=dict(input_schema),
+                        output_schema=dict(output_schema),
+                        invocation=invocation,
+                        owner_plugin_id=plugin_id,
+                    )
+                )
+
+    contributes: List[ExtensionContributionDeclaration] = []
+    seen_contributes: set[Tuple[str, str]] = set()
+    raw_contributes = raw.get("contributes")
+    if raw_contributes is not None:
+        if not isinstance(raw_contributes, list):
+            problems.append("extensions.contributes 必须是数组")
+        else:
+            for index, entry in enumerate(raw_contributes):
+                where = f"extensions.contributes[{index}]"
+                if not isinstance(entry, Mapping):
+                    problems.append(f"{where} 必须是对象")
+                    continue
+                point_id = entry.get("point")
+                point_probs = validate_extension_point_id(
+                    point_id if isinstance(point_id, str) else "",
+                    owner_plugin_id="",
+                    official_owners=OFFICIAL_EXTENSION_POINT_OWNERS,
+                )
+                if point_probs:
+                    for item in point_probs:
+                        problems.append(f"{where}.point：{item}")
+                    continue
+                point_id = str(point_id).strip()
+                contrib_id = entry.get("id")
+                cid_probs = validate_contribution_id(
+                    contrib_id if isinstance(contrib_id, str) else "",
+                    owner_plugin_id=plugin_id,
+                )
+                if cid_probs:
+                    for item in cid_probs:
+                        problems.append(f"{where}.id：{item}")
+                    continue
+                contrib_id = str(contrib_id).strip()
+                if (point_id, contrib_id) in seen_contributes:
+                    problems.append(f"{where} 重复贡献：({point_id}, {contrib_id})")
+                    continue
+                seen_contributes.add((point_id, contrib_id))
+                accepts = entry.get("accepts")
+                if not isinstance(accepts, str) or not accepts.strip():
+                    problems.append(f"{where}.accepts 必须是非空版本范围字符串")
+                    continue
+                parsed_accepts = compat_module.parse_requires_app(accepts)
+                if not parsed_accepts.valid:
+                    problems.append(f"{where}.accepts 无法解析：{parsed_accepts.error}")
+                    continue
+                version = entry.get("version")
+                if not isinstance(version, str) or not version.strip():
+                    problems.append(f"{where}.version 必须是非空字符串")
+                    continue
+                if compat_module.sortable_version(version) is None:
+                    problems.append(f"{where}.version 不是有效的 PEP 440 版本号：{version!r}")
+                    continue
+                entry_key = entry.get("entry")
+                if not isinstance(entry_key, str) or not entry_key.strip():
+                    problems.append(f"{where}.entry 必须是非空字符串")
+                    continue
+                entry_key = entry_key.strip()
+                if ":" in entry_key or "/" in entry_key or "\\" in entry_key:
+                    problems.append(f"{where}.entry 只能是插件内注册键，不得包含模块或路径分隔符：{entry_key!r}")
+                    continue
+                param_version = str(entry.get("param_version", "1")).strip() or "1"
+                description = entry.get("description", "")
+                if not isinstance(description, str):
+                    problems.append(f"{where}.description 必须是字符串")
+                    continue
+                raw_dims = entry.get("applicable_dims", ())
+                if raw_dims is None:
+                    raw_dims = ()
+                if not isinstance(raw_dims, (list, tuple)) or any(
+                    not isinstance(item, str) or not item.strip() for item in raw_dims
+                ):
+                    problems.append(f"{where}.applicable_dims 必须是非空字符串数组")
+                    continue
+                metadata = entry.get("metadata", {})
+                if metadata is None:
+                    metadata = {}
+                if not isinstance(metadata, Mapping):
+                    problems.append(f"{where}.metadata 必须是对象")
+                    continue
+                contributes.append(
+                    ExtensionContributionDeclaration(
+                        point=point_id,
+                        accepts=accepts.strip(),
+                        id=contrib_id,
+                        version=version.strip(),
+                        entry=entry_key,
+                        param_version=param_version,
+                        description=description,
+                        applicable_dims=tuple(item.strip() for item in raw_dims),
+                        metadata=dict(metadata),
+                    )
+                )
+
+    dependencies: List[DependencyDeclaration] = []
+    seen_deps: set[Tuple[str, str]] = set()
+    consumes_by_id = {item.service_id: item for item in consumes_services}
+    raw_deps = raw.get("dependencies")
+    if raw_deps is not None:
+        if not isinstance(raw_deps, list):
+            problems.append("extensions.dependencies 必须是数组")
+        else:
+            for index, entry in enumerate(raw_deps):
+                where = f"extensions.dependencies[{index}]"
+                if not isinstance(entry, Mapping):
+                    problems.append(f"{where} 必须是对象")
+                    continue
+                kind_raw = entry.get("kind")
+                try:
+                    kind = DependencyTargetKind(str(kind_raw))
+                except ValueError:
+                    problems.append(f"{where}.kind 必须是 plugin、service 或 extension_point")
+                    continue
+                target = entry.get("target")
+                if not isinstance(target, str) or not target.strip():
+                    problems.append(f"{where}.target 必须是非空字符串")
+                    continue
+                target = target.strip()
+                if (kind.value, target) in seen_deps:
+                    problems.append(f"{where} 重复依赖声明：{kind.value}:{target}")
+                    continue
+                seen_deps.add((kind.value, target))
+                version = entry.get("version", "")
+                if version is None:
+                    version = ""
+                if not isinstance(version, str):
+                    problems.append(f"{where}.version 必须是字符串")
+                    continue
+                version = version.strip()
+                if version:
+                    parsed_ver = compat_module.parse_requires_app(version)
+                    if not parsed_ver.valid:
+                        problems.append(f"{where}.version 无法解析：{parsed_ver.error}")
+                        continue
+                required = entry.get("required", False)
+                if not isinstance(required, bool):
+                    problems.append(f"{where}.required 必须是布尔值")
+                    continue
+                reason = entry.get("reason", "")
+                if not isinstance(reason, str):
+                    problems.append(f"{where}.reason 必须是字符串")
+                    continue
+                if kind is DependencyTargetKind.SERVICE and target in consumes_by_id:
+                    legacy = consumes_by_id[target]
+                    legacy_required = not legacy.optional
+                    version_conflict = bool(version) and version != legacy.version
+                    if required != legacy_required or version_conflict:
+                        problems.append(
+                            f"consumes_services 与 {where} 对服务 {target} 的声明冲突："
+                            f"consumes_services(optional={legacy.optional}, version={legacy.version!r}) vs "
+                            f"extensions.dependencies(required={required}, version={version!r})"
+                        )
+                        continue
+                dependencies.append(
+                    DependencyDeclaration(
+                        kind=kind,
+                        target=target,
+                        version=version,
+                        required=required,
+                        reason=reason,
+                    )
+                )
+
+    return PluginExtensionsDeclaration(
+        defines=tuple(defines),
+        contributes=tuple(contributes),
+        dependencies=tuple(dependencies),
+    )
+
+
 def _parse_selftest(raw: Any, problems: List[str], *, source_dir: Optional[Path]) -> SelfTestDeclaration:
     if raw is None:
         return SelfTestDeclaration()
@@ -314,7 +570,24 @@ def validate_manifest_payload(
         payload.get("consumes_services"), field_name="consumes_services", problems=problems, is_provides=False
     )
     contributions = _parse_contributions(payload.get("contributes"), problems)
+    extensions = _parse_extensions(
+        payload.get("extensions"),
+        problems,
+        plugin_id=plugin_id,
+        consumes_services=consumes,
+    )
     selftest = _parse_selftest(payload.get("selftest"), problems, source_dir=source_dir)
+
+    uses_new_manifest_features = (not extensions.is_empty) or bool(contributions.source_transforms)
+    if uses_new_manifest_features and origin is not PluginOrigin.BUNDLED:
+        if isinstance(requires_app, str) and requires_app.strip():
+            if not compat_module.requires_app_at_least(
+                requires_app, compat_module.EXTENSIONS_MIN_APP_VERSION
+            ):
+                problems.append(
+                    f"使用 extensions 或 contributes.source_transforms 的插件必须在 requires_app 中排除旧版宿主 "
+                    f"{compat_module.PRE_EXTENSIONS_APP_VERSION} 及更早版本（例如 >=2.0.6,<3.0.0），当前为 {requires_app!r}"
+                )
 
     permissions_raw = payload.get("permissions", [])
     permissions: List[str] = []
@@ -351,6 +624,7 @@ def validate_manifest_payload(
         provides_services=provides,
         consumes_services=consumes,
         contributes=contributions,
+        extensions=extensions,
         permissions=tuple(permissions),
         selftest=selftest,
         origin=origin,
@@ -443,3 +717,348 @@ def split_entry_point(manifest: PluginManifestV2) -> Tuple[str, str]:
     """返回 (entry_module, entry_symbol)。"""
     module_part, symbol_part = manifest.entry_point.split(":", 1)
     return module_part.strip(), symbol_part.strip()
+
+
+# --------------------------------------------------------------------------- 静态跨清单扩展兼容检查
+
+
+@dataclass(frozen=True)
+class StaticExtensionCheckIssue:
+    """跨清单静态检查发现的单条问题或告警。"""
+
+    code: str
+    severity: str  # "error" | "warning"
+    plugin_id: str
+    message: str
+    target: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "plugin_id": self.plugin_id,
+            "target": self.target,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class StaticContributionStatus:
+    """静态检查解析出的单条扩展贡献状态。"""
+
+    plugin_id: str
+    point_id: str
+    contribution_id: str
+    version: str
+    accepts: str
+    entry: str
+    owner_plugin_id: str
+    point_version: str
+    compatible: bool
+    reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "plugin_id": self.plugin_id,
+            "point_id": self.point_id,
+            "contribution_id": self.contribution_id,
+            "version": self.version,
+            "accepts": self.accepts,
+            "entry": self.entry,
+            "owner_plugin_id": self.owner_plugin_id,
+            "point_version": self.point_version,
+            "compatible": self.compatible,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class ExtensionCompatibilityReport:
+    """只读清单即可生成的跨插件扩展点、贡献与依赖兼容报告（绝不导入源码）。"""
+
+    ok: bool
+    points: Tuple[ExtensionPointDefinition, ...] = ()
+    contributions: Tuple[StaticContributionStatus, ...] = ()
+    issues: Tuple[StaticExtensionCheckIssue, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "points": [item.to_dict() for item in self.points],
+            "contributions": [item.to_dict() for item in self.contributions],
+            "issues": [item.to_dict() for item in self.issues],
+        }
+
+
+def inspect_manifest_extensions(
+    sources: Sequence[PluginManifestV2 | Path | str],
+    *,
+    app_version: str = compat_module.KERNEL_APP_VERSION,
+    include_builtin_specs: bool = True,
+) -> ExtensionCompatibilityReport:
+    """静态读取一组清单或目录，核对扩展点定义、贡献版本兼容与必需依赖。
+
+    绝不导入任何插件 Python 源码。
+    """
+    manifests: List[PluginManifestV2] = []
+    issues: List[StaticExtensionCheckIssue] = []
+
+    for item in sources:
+        if isinstance(item, PluginManifestV2):
+            manifests.append(item)
+            continue
+        path = Path(item)
+        if path.is_dir():
+            loaded = load_manifest_dir(path, app_version=app_version)
+        else:
+            loaded = load_manifest_file(path, app_version=app_version)
+        if not loaded.ok or loaded.manifest is None:
+            issues.append(
+                StaticExtensionCheckIssue(
+                    code=loaded.code,
+                    severity="error",
+                    plugin_id=path.name,
+                    message=loaded.message,
+                )
+            )
+            continue
+        manifests.append(loaded.manifest)
+
+    manifests_by_id: Dict[str, PluginManifestV2] = {}
+    for manifest in manifests:
+        if manifest.id in manifests_by_id:
+            issues.append(
+                StaticExtensionCheckIssue(
+                    code=ErrorCode.PROVIDER_CONFLICT.value,
+                    severity="error",
+                    plugin_id=manifest.id,
+                    target=manifest.id,
+                    message=f"发现重复的插件 ID：{manifest.id}",
+                )
+            )
+            continue
+        manifests_by_id[manifest.id] = manifest
+
+    points_by_id: Dict[str, ExtensionPointDefinition] = {}
+    if include_builtin_specs:
+        for spec in PUBLIC_EXTENSION_POINT_SPECS:
+            points_by_id[spec.point_id] = ExtensionPointDefinition(
+                id=spec.point_id,
+                version=spec.default_version,
+                description=spec.description,
+                invocation=spec.invocation,
+                owner_plugin_id=spec.owner_plugin_id,
+            )
+
+    for manifest in manifests_by_id.values():
+        for definition in manifest.extensions.defines:
+            existing = points_by_id.get(definition.id)
+            if existing is not None and existing.owner_plugin_id and existing.owner_plugin_id != manifest.id:
+                issues.append(
+                    StaticExtensionCheckIssue(
+                        code=ErrorCode.CONTRIBUTION_CONFLICT.value,
+                        severity="error",
+                        plugin_id=manifest.id,
+                        target=definition.id,
+                        message=(
+                            f"扩展点 {definition.id} 已被 {existing.owner_plugin_id} 定义，"
+                            f"插件 {manifest.id} 不可重复定义"
+                        ),
+                    )
+                )
+                continue
+            points_by_id[definition.id] = ExtensionPointDefinition(
+                id=definition.id,
+                version=definition.version,
+                description=definition.description,
+                input_schema=definition.input_schema,
+                output_schema=definition.output_schema,
+                invocation=definition.invocation,
+                owner_plugin_id=manifest.id,
+            )
+
+    services_by_id: Dict[str, List[Tuple[str, ServiceDeclaration]]] = {}
+    for manifest in manifests_by_id.values():
+        for svc in manifest.provides_services:
+            services_by_id.setdefault(svc.service_id, []).append((manifest.id, svc))
+
+    contrib_statuses: List[StaticContributionStatus] = []
+    seen_global_contribs: Dict[Tuple[str, str], str] = {}
+    for manifest in manifests_by_id.values():
+        for contrib in manifest.extensions.contributes:
+            key = (contrib.point, contrib.id)
+            if key in seen_global_contribs:
+                other = seen_global_contribs[key]
+                msg = f"贡献 {contrib.id} 在扩展点 {contrib.point} 上与插件 {other} 重复"
+                issues.append(
+                    StaticExtensionCheckIssue(
+                        code=ErrorCode.CONTRIBUTION_CONFLICT.value,
+                        severity="error",
+                        plugin_id=manifest.id,
+                        target=contrib.id,
+                        message=msg,
+                    )
+                )
+                contrib_statuses.append(
+                    StaticContributionStatus(
+                        plugin_id=manifest.id,
+                        point_id=contrib.point,
+                        contribution_id=contrib.id,
+                        version=contrib.version,
+                        accepts=contrib.accepts,
+                        entry=contrib.entry,
+                        owner_plugin_id=other,
+                        point_version="",
+                        compatible=False,
+                        reason=msg,
+                    )
+                )
+                continue
+            seen_global_contribs[key] = manifest.id
+
+            target_def = points_by_id.get(contrib.point)
+            if target_def is None:
+                msg = f"目标扩展点 {contrib.point} 未定义"
+                issues.append(
+                    StaticExtensionCheckIssue(
+                        code=ErrorCode.EXTENSION_POINT_NOT_FOUND.value,
+                        severity="warning",
+                        plugin_id=manifest.id,
+                        target=contrib.point,
+                        message=msg,
+                    )
+                )
+                contrib_statuses.append(
+                    StaticContributionStatus(
+                        plugin_id=manifest.id,
+                        point_id=contrib.point,
+                        contribution_id=contrib.id,
+                        version=contrib.version,
+                        accepts=contrib.accepts,
+                        entry=contrib.entry,
+                        owner_plugin_id="",
+                        point_version="",
+                        compatible=False,
+                        reason=msg,
+                    )
+                )
+                continue
+
+            compat_ok, reason = compat_module.evaluate_extension_version_compat(
+                contrib.accepts, target_def.version
+            )
+            if not compat_ok:
+                issues.append(
+                    StaticExtensionCheckIssue(
+                        code=ErrorCode.VERSION_INCOMPATIBLE.value,
+                        severity="warning",
+                        plugin_id=manifest.id,
+                        target=contrib.point,
+                        message=f"贡献 {contrib.id} 与 {contrib.point} 不兼容：{reason}",
+                    )
+                )
+            contrib_statuses.append(
+                StaticContributionStatus(
+                    plugin_id=manifest.id,
+                    point_id=contrib.point,
+                    contribution_id=contrib.id,
+                    version=contrib.version,
+                    accepts=contrib.accepts,
+                    entry=contrib.entry,
+                    owner_plugin_id=target_def.owner_plugin_id,
+                    point_version=target_def.version,
+                    compatible=compat_ok,
+                    reason=reason,
+                )
+            )
+
+    # 校验依赖声明（必需依赖缺失/版本不符为 error；可选依赖为 warning）
+    for manifest in manifests_by_id.values():
+        for dep in manifest.extensions.dependencies:
+            severity = "error" if dep.required else "warning"
+            if dep.kind is DependencyTargetKind.PLUGIN:
+                target_manifest = manifests_by_id.get(dep.target)
+                if target_manifest is None:
+                    issues.append(
+                        StaticExtensionCheckIssue(
+                            code=ErrorCode.MISSING_DEPENDENCY.value,
+                            severity=severity,
+                            plugin_id=manifest.id,
+                            target=dep.target,
+                            message=f"插件 {manifest.id} 依赖的插件 {dep.target} 未安装",
+                        )
+                    )
+                elif dep.version and not compat_module.version_declaration_accepts(
+                    dep.version, target_manifest.version
+                ):
+                    issues.append(
+                        StaticExtensionCheckIssue(
+                            code=ErrorCode.VERSION_INCOMPATIBLE.value,
+                            severity=severity,
+                            plugin_id=manifest.id,
+                            target=dep.target,
+                            message=(
+                                f"插件 {manifest.id} 要求插件 {dep.target} 版本 {dep.version}，"
+                                f"当前为 {target_manifest.version}"
+                            ),
+                        )
+                    )
+            elif dep.kind is DependencyTargetKind.EXTENSION_POINT:
+                point_def = points_by_id.get(dep.target)
+                if point_def is None:
+                    issues.append(
+                        StaticExtensionCheckIssue(
+                            code=ErrorCode.MISSING_DEPENDENCY.value,
+                            severity=severity,
+                            plugin_id=manifest.id,
+                            target=dep.target,
+                            message=f"插件 {manifest.id} 依赖的扩展点 {dep.target} 未定义",
+                        )
+                    )
+                elif dep.version:
+                    ok_ver, ver_reason = compat_module.evaluate_extension_version_compat(
+                        dep.version, point_def.version
+                    )
+                    if not ok_ver:
+                        issues.append(
+                            StaticExtensionCheckIssue(
+                                code=ErrorCode.VERSION_INCOMPATIBLE.value,
+                                severity=severity,
+                                plugin_id=manifest.id,
+                                target=dep.target,
+                                message=f"插件 {manifest.id} 依赖的扩展点 {dep.target} 版本不兼容：{ver_reason}",
+                            )
+                        )
+            elif dep.kind is DependencyTargetKind.SERVICE:
+                providers = services_by_id.get(dep.target, [])
+                if not providers:
+                    issues.append(
+                        StaticExtensionCheckIssue(
+                            code=ErrorCode.MISSING_DEPENDENCY.value,
+                            severity=severity,
+                            plugin_id=manifest.id,
+                            target=dep.target,
+                            message=f"插件 {manifest.id} 依赖的服务 {dep.target} 无提供者",
+                        )
+                    )
+                elif dep.version and not any(
+                    compat_module.version_declaration_accepts(dep.version, decl.version)
+                    for _, decl in providers
+                ):
+                    issues.append(
+                        StaticExtensionCheckIssue(
+                            code=ErrorCode.VERSION_INCOMPATIBLE.value,
+                            severity=severity,
+                            plugin_id=manifest.id,
+                            target=dep.target,
+                            message=f"插件 {manifest.id} 要求服务 {dep.target} 版本 {dep.version}，无兼容提供者",
+                        )
+                    )
+
+    has_errors = any(issue.severity == "error" for issue in issues)
+    return ExtensionCompatibilityReport(
+        ok=not has_errors,
+        points=tuple(sorted(points_by_id.values(), key=lambda item: item.id)),
+        contributions=tuple(contrib_statuses),
+        issues=tuple(issues),
+    )

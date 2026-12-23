@@ -25,6 +25,11 @@
       "service_id": "core.workspace",
       "version": ">=2.0,<3.0",
       "optional": true
+    },
+    {
+      "service_id": "core.shell",
+      "version": ">=2.0,<3.0",
+      "optional": true
     }
   ],
   "contributes": {
@@ -33,6 +38,15 @@
     ],
     "settings_pages": [
       "builtin.data:settings"
+    ]
+  },
+  "extensions": {
+    "defines": [
+      {
+        "id": "ext.data_readers",
+        "version": "1.0",
+        "description": "数据文件格式探测、多数据集枚举与只读数据源准备"
+      }
     ]
   },
   "permissions": [

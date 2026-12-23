@@ -754,6 +754,92 @@ class SlicingAxisTests(unittest.TestCase):
             self.assertAlmostEqual(scene.interval.up, binding.interval.up)
         self.assertIsNone(self.plugin.axis_provider.slice_locator_scene(page, None))
 
+    def test_square_xy_slice_levels_and_zero_calibration_keep_orientation(self):
+        """方形 XY 切片（nx == ny）在零点定标与色阶调整后不得因形状相等跳过转置。"""
+        from bandscope.builtin.calibration.snapshot import slice_zero_three_point
+        from bandscope.builtin.display_controls.render_support import (
+            integrate_metadata as display_integrate_metadata,
+        )
+        from bandscope.builtin.slicing.axis_pages import compute_axis_slice_model
+        from bandscope.builtin.slicing.render_support import orient_fields as slicing_orient_fields
+        from bandscope.builtin.spectral_analysis.render_support import (
+            orient_fields as spectral_orient_fields,
+        )
+        from bandscope.core.display_style import new_display_style
+
+        workspace, data, _canvas, _shell = self.boot()
+        fixture, source_id = self.load_source(data, shape=(6, 6, 4, 2), name="square_xy_orient.npz")
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 0})
+        receipt = self.plugin.runtime.create_axis_slice((2,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page_id = receipt.page_id
+
+        # 先做一次原位动量零点平移，再写入 display_style（模拟色阶控件调整）。
+        shifted_coords, shifted_units, _meta = slice_zero_three_point(
+            fixture["kx"], fixture["ky"], (1.5, 4.2), h_role="X", v_role="Y"
+        )
+        cal_receipt = data.apply_calibration(
+            source_id,
+            kind="slice_zero",
+            x=shifted_coords["X"],
+            y=shifted_coords["Y"],
+            units=shifted_units,
+        )
+        self.assertTrue(cal_receipt.ok, cal_receipt.message)
+
+        before_page = workspace.get_page(page_id)
+        before_snap, _ = compute_axis_slice_model(before_page, data, workspace=workspace)
+        self.assertIsNone(before_snap.metadata.get("enhancement"))
+
+        style = new_display_style(levels=(0.0, 50.0, 100.0))
+        workspace.update_page_params(page_id, {"display_style": style}, recompute=False)
+        after_page = workspace.get_page(page_id)
+        after_snap, _ = compute_axis_slice_model(after_page, data, workspace=workspace)
+        np.testing.assert_array_equal(after_snap.array, before_snap.array)
+
+        enhancement = after_snap.metadata.get("enhancement")
+        self.assertIsNotNone(enhancement)
+        color = np.asarray(enhancement["color"], dtype=np.float64)
+        alpha = np.asarray(enhancement["alpha"], dtype=np.float64)
+        arr = np.asarray(after_snap.array, dtype=np.float64)
+        expected = (arr - np.min(arr)) / (np.max(arr) - np.min(arr))
+        np.testing.assert_allclose(color, expected, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(alpha, np.ones_like(expected), rtol=1e-5, atol=1e-5)
+        self.assertFalse(np.allclose(color, expected.T, atol=1e-3))
+
+        # 显式 transpose 语义覆盖 slicing / spectral_analysis / display_controls。
+        raw = np.arange(16, dtype=np.float32).reshape(4, 4)
+        fields = {"color": raw, "alpha": raw, "owners": np.arange(16, dtype=np.int32).reshape(4, 4)}
+        for orient_fn in (slicing_orient_fields, spectral_orient_fields):
+            transposed = orient_fn(fields, (4, 4), transpose=True)
+            np.testing.assert_array_equal(transposed["color"], raw.T)
+            np.testing.assert_array_equal(transposed["owners"], fields["owners"].T)
+            unchanged = orient_fn(fields, (4, 4), transpose=False)
+            np.testing.assert_array_equal(unchanged["color"], raw)
+
+        ctx_2d = {
+            "view": "2d",
+            "data": raw,
+            "coords": {
+                "X": np.arange(4, dtype=np.float64),
+                "Y": np.arange(4, dtype=np.float64),
+                "E": np.arange(2, dtype=np.float64),
+            },
+            "full_shape": (4, 4, 2),
+            "data_bounds": (0, 3, 0, 3, 0, 1),
+            "plot_axes": {"x_key": "X", "y_key": "Y", "x_label": "kx", "y_label": "ky"},
+            "plot_logical_bounds": {"x_low": 0, "x_up": 3, "y_low": 0, "y_up": 3},
+            "slice_info": {"axis": 2, "index": 0, "mode": "integral", "range": (0, 1)},
+            "rotation_angle": 0.0,
+            "e_flip": False,
+            "crop_empty": False,
+        }
+        disp_meta = display_integrate_metadata(
+            {"display_style": style}, (4, 4), context=ctx_2d, transpose_fields=True
+        )
+        raw_norm = (raw - raw.min()) / (raw.max() - raw.min())
+        np.testing.assert_allclose(disp_meta["enhancement"]["color"], raw_norm.T, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

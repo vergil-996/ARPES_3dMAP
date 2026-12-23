@@ -339,7 +339,14 @@ def _calibration_from_info(coords, axis_specs) -> MomentumCalibration:
     )
 
 
-def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = None):
+def compute_path_model(
+    page,
+    data,
+    sampler: PathSliceSampler,
+    *,
+    cancel: Any = None,
+    sampler_catalog: Any = None,
+):
     """按页面参数采样路径切片；返回 (snapshot, sample, model, meta)。"""
     params = page_params(page)
     model = PathSliceModel.from_params(params)
@@ -454,10 +461,30 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
         e0,
         e1,
     )
-    sample = sampler.sample(
-        volume, energy, model, calibration,
-        source_key=source_key, valid_mask=valid,
-    )
+    requested_sampler_id = str(params.get("sampler_id") or "").strip()
+    if requested_sampler_id and requested_sampler_id != "builtin.slicing:linear" and sampler_catalog is not None:
+        units_map = {
+            role: str(getattr(axis_specs.get(role), "unit", "") or "")
+            for role in ("X", "Y", "E")
+        }
+        req = sampler_catalog.build_request(
+            volume,
+            {"X": coords["X"], "Y": coords["Y"], "E": energy},
+            units_map,
+            model.nodes,
+            thickness=float(params.get("thickness", 0.0) or 0.0),
+            interval=params.get("axis_interval") if isinstance(params.get("axis_interval"), Mapping) else None,
+            frame_index=info.get("frame_index"),
+            time_interval=params.get("time_interval") if isinstance(params.get("time_interval"), Mapping) else None,
+            params=params.get("sampler_params") if isinstance(params.get("sampler_params"), Mapping) else {},
+            sampler_id=requested_sampler_id,
+        )
+        sample = sampler_catalog.sample(req, sampler_id=requested_sampler_id, cancel=cancel)
+    else:
+        sample = sampler.sample(
+            volume, energy, model, calibration,
+            source_key=source_key, valid_mask=valid,
+        )
     intensity = np.asarray(sample.intensity, dtype=np.float64)
     base_k = np.asarray(sample.k, dtype=np.float64)
     base_e = np.asarray(sample.energy, dtype=np.float64)
@@ -638,7 +665,13 @@ def compute_path_model(page, data, sampler: PathSliceSampler, *, cancel: Any = N
         "time_range": list(info["time_range"]) if info["time_range"] is not None else None,
         "crop_regions_applied": len(regions_3d) + len(regions_2d),
     }
-    metadata = integrate_metadata(params, array.shape, context=context_2d, base=base_metadata)
+    metadata = integrate_metadata(
+        params,
+        array.shape,
+        context=context_2d,
+        base=base_metadata,
+        transpose_fields=True,
+    )
     _apply_segment_display_fields(metadata, model, sample, tuple(array.shape), k_trim, e_trim)
     metadata.setdefault("rotation_deg", float(rotation_deg))
     metadata["rotation_applied"] = bool(source_rotation)
@@ -772,8 +805,9 @@ class PathSliceProvider:
     owner_plugin_id = "builtin.slicing"
     context_menu_anchors = ("anchor:ctx.selection",)
 
-    def __init__(self) -> None:
+    def __init__(self, *, sampler_catalog: Any = None) -> None:
         self.sampler = PathSliceSampler()
+        self.sampler_catalog = sampler_catalog
         self.compute_calls = []
         self._samples: Dict[str, Tuple[Any, Any]] = {}
         self._controllers: Dict[str, PathPageController] = {}
@@ -792,7 +826,9 @@ class PathSliceProvider:
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         page_id = str(getattr(page, "page_id", "") or "")
         self.compute_calls.append(page_id)
-        snapshot, sample, model, _meta = compute_path_model(page, data, self.sampler, cancel=cancel)
+        snapshot, sample, model, _meta = compute_path_model(
+            page, data, self.sampler, cancel=cancel, sampler_catalog=self.sampler_catalog
+        )
         self._samples[page_id] = (sample, model)
         for controller in list(self._controllers.values()):
             if getattr(controller, "page_id", "") == page_id:

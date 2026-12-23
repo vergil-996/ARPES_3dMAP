@@ -420,6 +420,83 @@ class TrialManager:
             return self._status_for(self._records.get(plugin_id), plugin_id)
         return [self._status_for(record, pid) for pid, record in self._records.items()]
 
+    def load_many(
+        self,
+        project_dirs: Sequence[str | Path],
+        *,
+        allow_unresolved_optional: bool = True,
+    ) -> Dict[str, Any]:
+        """隔离装入显式指定的多个协作工程（如双工程相互扩展），按依赖拓扑激活，各包可独立卸载。"""
+        dirs = [Path(d) for d in project_dirs]
+        if not dirs:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "未提供任何工程目录。", "results": {}}
+        manifests = []
+        by_pid: Dict[str, Path] = {}
+        for directory in dirs:
+            check = projects_module.check_project_directory(directory, app_version=self.app_version)
+            if not check.ok or check.manifest is None:
+                return {
+                    "ok": False,
+                    "code": ErrorCode.MANIFEST_INVALID.value,
+                    "message": f"工程 {directory.name} 未通过静态检查：{'；'.join(check.problems[:3])}",
+                    "results": {},
+                }
+            manifests.append(check.manifest)
+            by_pid[check.manifest.id] = directory
+
+        static_report = manifest_module.inspect_manifest_extensions(manifests)
+        static_errors = [
+            str(item.get("message") or item) if isinstance(item, Mapping) else str(item)
+            for item in (getattr(static_report, "errors", ()) or getattr(static_report, "problems", ()) or ())
+        ]
+        if not getattr(static_report, "ok", True) and static_errors:
+            return {
+                "ok": False,
+                "code": ErrorCode.DEPENDENCY_MISSING.value,
+                "message": "；".join(static_errors[:3]),
+                "static_report": static_report.to_dict() if hasattr(static_report, "to_dict") else static_report,
+                "results": {},
+            }
+
+        # 按必需依赖顺序排序（支持任意传入顺序）
+        from bandscope.kernel.lifecycle import resolve_activation_order
+
+        active_manifests = [inst.manifest for inst in self.kernel.instances() if inst.manifest is not None]
+        order = resolve_activation_order(active_manifests + manifests)
+        if not order.ok:
+            return {
+                "ok": False,
+                "code": ErrorCode.DEPENDENCY_MISSING.value,
+                "message": str(order.message or "多工程依赖排序失败。"),
+                "results": {},
+            }
+
+        results: Dict[str, TrialResult] = {}
+        loaded_pids: List[str] = []
+        for pid in order.order:
+            if pid not in by_pid:
+                continue
+            res = self.load(by_pid[pid])
+            results[pid] = res
+            if not res.ok:
+                for prev in reversed(loaded_pids):
+                    self.end(prev)
+                return {
+                    "ok": False,
+                    "code": res.code,
+                    "message": f"多工程试用加载 {pid} 失败：{res.message}",
+                    "results": {k: v.to_dict() for k, v in results.items()},
+                }
+            loaded_pids.append(pid)
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "message": f"已隔离加载 {len(loaded_pids)} 个工程。",
+            "order": loaded_pids,
+            "static_report": static_report,
+            "results": {k: v.to_dict() for k, v in results.items()},
+        }
+
     def end_all(self) -> None:
         for plugin_id in list(self._records):
             self.end(plugin_id)

@@ -128,6 +128,7 @@ class CanvasStateFacadeTests(unittest.TestCase):
             "capture_camera_snapshot",
             "view_camera_lens",
             "set_view_camera_pose",
+            "viewport_snapshot",
         }
         public = {name for name in dir(self.facade) if not name.startswith("_")}
         self.assertEqual(public, expected)

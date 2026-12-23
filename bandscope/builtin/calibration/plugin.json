@@ -29,6 +29,11 @@
       "service_id": "core.canvas",
       "version": ">=2.0,<3.0",
       "optional": false
+    },
+    {
+      "service_id": "builtin.crop_selection.service",
+      "version": ">=2.0,<3.0",
+      "optional": true
     }
   ],
   "contributes": {
@@ -56,5 +61,14 @@
     "read_data",
     "workspace_write"
   ],
+  "extensions": {
+    "defines": [
+      {
+        "id": "ext.calibration_solvers",
+        "version": "1.0",
+        "description": "外部动量/能量定标求解器"
+      }
+    ]
+  },
   "selftest": {}
 }

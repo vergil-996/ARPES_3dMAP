@@ -32,6 +32,7 @@ from bandscope.contracts.errors import (
 )
 from bandscope.contracts.plugin import (
     BandScopePlugin,
+    DependencyTargetKind,
     Disposable,
     PluginContext,
     PluginManifestV2,
@@ -47,9 +48,12 @@ from bandscope.contracts.services import (
     CORE_SHELL,
     CORE_UPDATES,
     CORE_WORKSPACE,
+    EVENT_KERNEL_EXTENSIONS_CHANGED,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
+    EVENT_KERNEL_PLUGIN_RESUMED,
+    EVENT_KERNEL_PLUGIN_SUSPENDED,
     EXT_UI_SLOTS,
     IAgentService,
     ICanvasService,
@@ -59,6 +63,7 @@ from bandscope.contracts.services import (
     IPersistenceService,
     IUpdateService,
     IWorkspaceService,
+    OFFICIAL_EXTENSION_POINT_OWNERS,
 )
 from bandscope.kernel import compat as compat_module
 from bandscope.kernel import discovery as discovery_module
@@ -242,6 +247,11 @@ def _KernelPluginContext(instance: "PluginInstance") -> PluginContext:
 
         def contribute(self, extension_point: str, item: Any) -> Disposable:
             ensure_active("contribute")
+            if instance.kernel.extensions_catalog.has_point(extension_point):
+                raise registry_module.RegistryError(
+                    ErrorCode.CONTRIBUTION_CONFLICT,
+                    f"扩展点 {extension_point} 为受控扩展点，请通过 ctx.extensions.register() 注册，禁止经旧 contribute 注入原始对象。",
+                )
             registry = instance.kernel.extensions
             disposable = registry.add(
                 extension_point,
@@ -253,6 +263,8 @@ def _KernelPluginContext(instance: "PluginInstance") -> PluginContext:
 
         def contributions(self, extension_point: str) -> Sequence[Any]:
             ensure_active("contributions")
+            if instance.kernel.extensions_catalog.has_point(extension_point):
+                return ()
             return tuple(instance.kernel.extensions.contributions(extension_point))
 
         def subscribe(self, event_topic: str, handler: Callable[..., None]) -> Disposable:
@@ -301,6 +313,11 @@ def _KernelPluginContext(instance: "PluginInstance") -> PluginContext:
             ensure_active("settings_store")
             store = instance.kernel._settings_for(instance.plugin_id)
             return registry_module.make_settings_store_proxy(store, instance)
+
+        @property
+        def extensions(self) -> Any:
+            ensure_active("extensions")
+            return registry_module.make_extension_hub_proxy(instance.kernel.extensions_catalog, instance)
 
     _BoundPluginContext.__name__ = "_KernelPluginContext"
     _BoundPluginContext.__qualname__ = "_KernelPluginContext"
@@ -591,6 +608,11 @@ def resolve_activation_order(
     included = tuple(sorted(included_manifests))
 
     provided: Dict[str, List[str]] = {}
+    provided_versions: Dict[Tuple[str, str], str] = {}
+    defined_points: Dict[str, Tuple[str, str]] = {}
+    for point_id, owner_id in OFFICIAL_EXTENSION_POINT_OWNERS.items():
+        if owner_id in included_manifests:
+            defined_points[point_id] = (owner_id, "1.0")
     for plugin_id in included:
         manifest = included_manifests[plugin_id]
         for decl in manifest.provides_services:
@@ -598,6 +620,9 @@ def resolve_activation_order(
             if service_id.startswith("core.") and service_id in chosen and chosen[service_id] != plugin_id:
                 continue
             provided.setdefault(service_id, []).append(plugin_id)
+            provided_versions[(service_id, plugin_id)] = decl.version
+        for pdef in manifest.extensions.defines:
+            defined_points[pdef.id] = (plugin_id, pdef.version)
     conflicts: List[Tuple[str, str]] = []
     for service_id, owners in provided.items():
         if len(owners) > 1:
@@ -610,6 +635,7 @@ def resolve_activation_order(
     available = set(available_services_extra) | set(provided)
 
     missing: List[Tuple[str, str]] = []
+    version_mismatches: List[Tuple[str, str]] = []
     dependencies: Dict[str, List[str]] = {plugin_id: [] for plugin_id in included}
     for plugin_id in included:
         manifest = included_manifests[plugin_id]
@@ -624,8 +650,57 @@ def resolve_activation_order(
                     dependencies[plugin_id].append(provider_id)
                 elif provider_id in included_manifests:
                     dependencies[plugin_id].append(provider_id)
+        for dep in manifest.extensions.dependencies:
+            if not dep.required:
+                continue
+            if dep.kind is DependencyTargetKind.PLUGIN:
+                target_manifest = included_manifests.get(dep.target)
+                if target_manifest is None:
+                    missing.append((plugin_id, f"plugin:{dep.target}"))
+                    continue
+                if dep.version and not compat_module.version_declaration_accepts(dep.version, target_manifest.version):
+                    version_mismatches.append((plugin_id, f"plugin:{dep.target}({dep.version})"))
+                    continue
+                dependencies[plugin_id].append(dep.target)
+            elif dep.kind is DependencyTargetKind.SERVICE:
+                if dep.target not in available:
+                    missing.append((plugin_id, f"service:{dep.target}"))
+                    continue
+                owners = provided.get(dep.target, ())
+                if dep.version and owners:
+                    compat_owners = [
+                        owner_id
+                        for owner_id in owners
+                        if compat_module.version_declaration_accepts(
+                            dep.version, provided_versions.get((dep.target, owner_id), "")
+                        )
+                    ]
+                    if not compat_owners:
+                        version_mismatches.append((plugin_id, f"service:{dep.target}({dep.version})"))
+                        continue
+                    owners = compat_owners
+                for provider_id in owners:
+                    if provider_id in included_manifests:
+                        dependencies[plugin_id].append(provider_id)
+            elif dep.kind is DependencyTargetKind.EXTENSION_POINT:
+                point_entry = defined_points.get(dep.target)
+                if point_entry is None:
+                    missing.append((plugin_id, f"extension_point:{dep.target}"))
+                    continue
+                owner_id, point_ver = point_entry
+                if dep.version:
+                    ok_ver, _ = compat_module.evaluate_extension_version_compat(dep.version, point_ver)
+                    if not ok_ver:
+                        version_mismatches.append((plugin_id, f"extension_point:{dep.target}({dep.version})"))
+                        continue
+                if owner_id in included_manifests:
+                    dependencies[plugin_id].append(owner_id)
 
-    blame = sorted({item[0] for item in missing} | {owner for owner, _ in conflicts})
+    blame = sorted(
+        {item[0] for item in missing}
+        | {item[0] for item in version_mismatches}
+        | {owner for owner, _ in conflicts}
+    )
 
     cycles: List[Tuple[str, ...]] = []
     color: Dict[str, int] = {plugin_id: 0 for plugin_id in included}
@@ -675,9 +750,20 @@ def resolve_activation_order(
         return PlanResult(
             ok=False,
             code=ErrorCode.MISSING_DEPENDENCY.value,
-            message=f"缺少依赖服务：{detail}。",
+            message=f"缺少依赖：{detail}。",
             included=included,
             missing=tuple(missing),
+            cycles=tuple(cycles),
+            blame=tuple(sorted(set(blame))),
+        )
+    if version_mismatches:
+        detail = "；".join(f"{pid} 要求 {spec}" for pid, spec in version_mismatches[:5])
+        return PlanResult(
+            ok=False,
+            code=ErrorCode.VERSION_INCOMPATIBLE.value,
+            message=f"依赖版本不兼容：{detail}。",
+            included=included,
+            missing=tuple(version_mismatches),
             cycles=tuple(cycles),
             blame=tuple(sorted(set(blame))),
         )
@@ -1059,6 +1145,9 @@ SHELL_CONTRACT_METHODS: Tuple[str, ...] = (
     "build_context_menu",
     "register_command",
     "execute_command",
+    "list_commands",
+    "describe_command",
+    "is_command_available",
     "show_toast",
     "current_theme",
     "set_theme",
@@ -1102,13 +1191,27 @@ def _protocol_contract_methods(protocol_cls: Any) -> Tuple[str, ...]:
 #: 各核心服务的冻结契约方法白名单（默认拒绝：未列出的方法对非当前提供者不可调用）。
 CORE_SERVICE_CONTRACT_METHODS: Dict[str, Tuple[str, ...]] = {
     CORE_SHELL: SHELL_CONTRACT_METHODS,
-    CORE_WORKSPACE: _protocol_contract_methods(IWorkspaceService),
-    CORE_DATA: _protocol_contract_methods(IDataService),
+    CORE_WORKSPACE: tuple(sorted(set(_protocol_contract_methods(IWorkspaceService)) | {"describe_page_semantics"})),
+    CORE_DATA: tuple(
+        sorted(
+            set(_protocol_contract_methods(IDataService))
+            | {
+                "file_dialog_filters",
+                "probe_file",
+                "list_datasets",
+                "load_datasets",
+                "source_provenance",
+                "reopen_source_from_provenance",
+            }
+        )
+    ),
     CORE_COMPUTE: _protocol_contract_methods(IComputeService),
-    CORE_CANVAS: _protocol_contract_methods(ICanvasService),
+    CORE_CANVAS: tuple(sorted(set(_protocol_contract_methods(ICanvasService)) | {"viewport_snapshot"})),
     CORE_UPDATES: _protocol_contract_methods(IUpdateService),
     "core.persistence": _protocol_contract_methods(IPersistenceService),
-    "core.export": _protocol_contract_methods(IExportService),
+    "core.export": tuple(
+        sorted(set(_protocol_contract_methods(IExportService)) | {"describe_formats", "pre_export_summary"})
+    ),
     "core.agent": _protocol_contract_methods(IAgentService),
 }
 
@@ -1179,6 +1282,58 @@ KERNEL_PROVIDER_STATUS_SERVICE = "kernel.provider_status"
 KERNEL_PROVIDER_ADMIN_SERVICE = "kernel.provider_admin"
 #: 内核只读扩展点归属查询服务 ID。
 KERNEL_EXTENSION_OWNERS_SERVICE = "kernel.extension_owners"
+#: 内核只读扩展点/贡献共享目录查询服务 ID（所有插件与 Agent 可只读查询）。
+KERNEL_EXTENSION_CATALOG_SERVICE = "kernel.extension_catalog"
+
+
+class KernelExtensionCatalogService:
+    """``kernel.extension_catalog`` 只读查询服务：对外展示定义、贡献、服务与依赖状态。"""
+
+    def __init__(self, runtime: "KernelRuntime") -> None:
+        self._runtime = runtime
+
+    def list_points(self, *, available_only: bool = False) -> Tuple[Dict[str, Any], ...]:
+        return tuple(
+            item.to_dict() for item in self._runtime.extensions_catalog.list_points(available_only=available_only)
+        )
+
+    def list_contributions(
+        self, point_id: Optional[str] = None, *, available_only: bool = False
+    ) -> Tuple[Dict[str, Any], ...]:
+        return tuple(
+            item.to_dict()
+            for item in self._runtime.extensions_catalog.list_contributions(
+                point_id, available_only=available_only
+            )
+        )
+
+    def list_services(self) -> Tuple[Dict[str, Any], ...]:
+        result: List[Dict[str, Any]] = []
+        for entry in self._runtime.services.entries():
+            if entry.service_id.startswith("kernel."):
+                continue
+            methods = sorted(
+                name
+                for name in dir(entry.impl)
+                if not name.startswith("_") and callable(getattr(entry.impl, name, None))
+            )
+            result.append(
+                {
+                    "service_id": entry.service_id,
+                    "version": entry.version,
+                    "owner_plugin_id": entry.owner_plugin_id,
+                    "role": entry.role,
+                    "methods": methods,
+                }
+            )
+        return tuple(result)
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "points": list(self.list_points(available_only=False)),
+            "contributions": list(self.list_contributions(None, available_only=False)),
+            "services": list(self.list_services()),
+        }
 
 class KernelRuntime:
     """微内核运行时：注册表、生命周期、核心提供者回退与热重载。"""
@@ -1224,6 +1379,9 @@ class KernelRuntime:
         self.services = registry_module.ServiceRegistry()
         self.extensions = registry_module.ExtensionPointRegistry()
         self.events = registry_module.EventBus()
+        self.extensions_catalog = registry_module.ManagedExtensionCatalog(
+            on_change=self._publish_extensions_changed
+        )
         self.services.set_fatal_handler(self._handle_core_fatal_error)
         self.recovery = recovery_module.RecoveryManager(self.state_dir)
 
@@ -1299,6 +1457,15 @@ class KernelRuntime:
             )
             self.services.set_call_authorizer(
                 KERNEL_PROVIDER_ADMIN_SERVICE, self._authorize_provider_admin
+            )
+        if not self.services.has(KERNEL_EXTENSION_CATALOG_SERVICE):
+            self.services.register(
+                KERNEL_EXTENSION_CATALOG_SERVICE,
+                KernelExtensionCatalogService(self),
+                version="2.0",
+                owner_plugin_id="kernel",
+                owner_token="",
+                role="extension",
             )
         if not self.services.has(plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE):
             self.services.register(
@@ -1614,16 +1781,19 @@ class KernelRuntime:
         with self._lock:
             self._instances.append(instance)
         try:
-            with caller_scope(pid, context=instance.context):
-                plugin.activate(instance.context)
+            with self.extensions_catalog.batch_notifications():
+                try:
+                    with caller_scope(pid, context=instance.context):
+                        plugin.activate(instance.context)
+                except BaseException:
+                    instance.abort_activation()
+                    raise
         except KeyboardInterrupt:
-            instance.abort_activation()
             with self._lock:
                 if instance in self._instances:
                     self._instances.remove(instance)
             raise
         except BaseException:
-            instance.abort_activation()
             with self._lock:
                 if instance in self._instances:
                     self._instances.remove(instance)
@@ -1721,10 +1891,64 @@ class KernelRuntime:
         )
         return instance
 
+    def _publish_extensions_changed(self, payload: Mapping[str, Any]) -> None:
+        try:
+            self.events.publish(EVENT_KERNEL_EXTENSIONS_CHANGED, dict(payload or {}))
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("发布扩展目录变更事件失败")
+
+    def drain_plugin(
+        self,
+        plugin_id: str,
+        *,
+        task_mode: str = "wait",
+        timeout: float = 5.0,
+    ) -> Tuple[bool, str]:
+        """先暂停接收新调用，再等待涉及该插件的在途调用与后台任务真正退出。"""
+        pid = str(plugin_id or "").strip()
+        if not pid:
+            return True, ""
+        cancel = str(task_mode or "wait").strip().lower() == "cancel"
+        self.extensions_catalog.pause_plugin(pid)
+        compute = self.services.lookup(CORE_COMPUTE)
+        if compute is not None and hasattr(compute, "pause_owner"):
+            try:
+                compute.pause_owner(pid)
+            except Exception:  # noqa: BLE001
+                pass
+        ext_ok = self.extensions_catalog.wait_for_owner_exit(pid, timeout=timeout)
+        if not ext_ok:
+            return False, f"插件 {pid} 仍有受控扩展调用尚未退出，已停止切换版本。"
+        if compute is not None and hasattr(compute, "wait_for_owner_exit"):
+            try:
+                comp_ok = bool(compute.wait_for_owner_exit(pid, timeout=timeout, cancel=cancel))
+            except Exception:  # noqa: BLE001
+                comp_ok = True
+            if not comp_ok:
+                return False, f"插件 {pid} 的后台计算任务尚未退出，禁止强卸载；可等待或撤回本次操作。"
+        return True, ""
+
+    def resume_drained_plugin(self, plugin_id: str) -> None:
+        """恢复此前为排空而暂停的插件调用与计算任务接收。"""
+        pid = str(plugin_id or "").strip()
+        if not pid:
+            return
+        self.extensions_catalog.resume_plugin(pid)
+        compute = self.services.lookup(CORE_COMPUTE)
+        if compute is not None:
+            for method_name in ("resume_owner", "unseal_owner"):
+                method = getattr(compute, method_name, None)
+                if callable(method):
+                    try:
+                        method(pid)
+                    except Exception:  # noqa: BLE001
+                        pass
+
     def _cleanup_owner(self, instance: PluginInstance) -> None:
         token = instance.instance_token
         self.services.unregister_owner(token)
         self.extensions.clear_owner(token)
+        self.extensions_catalog.clear_owner(token)
         self.events.clear_owner(token)
 
     def _on_instance_deactivated(self, instance: PluginInstance) -> None:
@@ -1776,6 +2000,7 @@ class KernelRuntime:
         with self._lock:
             self._instances.clear()
             self._active_by_id.clear()
+        self.extensions_catalog.clear()
         self.recovery.clear_boot_sentinel()
         self.services.set_call_authorizer(KERNEL_PROVIDER_ADMIN_SERVICE, None)
         self.services.set_call_authorizer(plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE, None)
@@ -1785,6 +2010,7 @@ class KernelRuntime:
             KERNEL_PROVIDER_STATUS_SERVICE,
             KERNEL_PROVIDER_ADMIN_SERVICE,
             KERNEL_EXTENSION_OWNERS_SERVICE,
+            KERNEL_EXTENSION_CATALOG_SERVICE,
             plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE,
         ):
             self.services.unregister(service_id, force=True)
@@ -1924,8 +2150,10 @@ class KernelRuntime:
         plugin: Any = None,
         directory: Optional[str | Path] = None,
         manifest: Optional[PluginManifestV2] = None,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
     ) -> ReloadReceipt:
-        """热重载：导出旧状态 → 激活新实例 → restore_state；失败回退上一版。"""
+        """热重载：排空运行中调用 → 导出旧状态 → 激活新实例 → restore_state；失败回退上一版。"""
         old = self.active_instance(plugin_id)
         if old is None:
             return ReloadReceipt(
@@ -1934,6 +2162,38 @@ class KernelRuntime:
                 message=f"插件 {plugin_id} 当前没有活动实例，无法重载。",
                 plugin_id=plugin_id,
             )
+        drained, drain_reason = self.drain_plugin(plugin_id, task_mode=task_mode, timeout=drain_timeout)
+        if not drained:
+            self.resume_drained_plugin(plugin_id)
+            return ReloadReceipt(
+                ok=False,
+                code=ErrorCode.TASK_BUSY.value,
+                message=drain_reason,
+                plugin_id=plugin_id,
+                old_instance_token=old.instance_token,
+                new_instance_token=old.instance_token,
+                rolled_back=True,
+            )
+        try:
+            return self._reload_plugin_after_drain(
+                old,
+                plugin_id=plugin_id,
+                plugin=plugin,
+                directory=directory,
+                manifest=manifest,
+            )
+        finally:
+            self.resume_drained_plugin(plugin_id)
+
+    def _reload_plugin_after_drain(
+        self,
+        old: PluginInstance,
+        *,
+        plugin_id: str,
+        plugin: Any = None,
+        directory: Optional[str | Path] = None,
+        manifest: Optional[PluginManifestV2] = None,
+    ) -> ReloadReceipt:
         state, export_warning = self._capture_plugin_state(old)
         old_token = old.instance_token
         previous_source = self._sources.get(plugin_id)

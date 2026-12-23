@@ -133,50 +133,43 @@ class CardFlowUnitTests(unittest.TestCase):
 
 
 class GoalVerificationUnitTests(unittest.TestCase):
-    """A2: pure goal_verification rules including disputes and kept values."""
+    """A2: simplified goal progress recording without host evidence rejection."""
 
-    def test_a2_artifact_verification_and_dispute_downgrade(self):
-        entries = [{
-            "kind": "tool",
-            "turn": 1,
-            "name": "commit_result",
-            "result": {"ok": True, "result_page_id": "p-missing", "result_id": "res-abcdef123456"},
-        }]
-        report = goal_verification.verify_turn_outcomes(
-            entries,
-            turn_id=1,
-            session_id="s1",
-            get_page=lambda _pid: None,
-            unresolved_conflicts_for=lambda _sid, rids: [
-                {"result_id": rids[0], "review_id": "rev-111122223333", "status": "inconclusive",
-                 "signal_mean": 1.0, "control_mean": 0.9, "delta_mean": 0.1}
-            ],
-        )
-        self.assertFalse(report["verified"])
-        self.assertEqual(report["mismatches"][0]["kind"], "page_missing")
-        self.assertEqual(len(report["disputes"]), 1)
-
-        # Self-asserted text rejected
-        items = [{"tool": "measure", "facts": {"result_id": "res-abcdef123456"}, "refs": ["res-abcdef123456"]}]
-        self.assertFalse(goal_verification.evidence_supported("已完成", items))
-        # Disputed result_id rejected even when present in measure_store (kept numeric value)
-        c_list = [Criterion("k1", "check", PASSED, "res-abcdef123456")]
-        updated, downgraded = goal_verification.evaluate_goal_reply_criteria(
-            c_list,
-            items,
-            verification={"mismatches": [], "disputes": report["disputes"]},
-            session_id="s1",
-            measure_store={"res-abcdef123456": {"session_id": "s1", "page_id": "p1", "revision": "r1"}},
-            conflicts={("s1", "res-abcdef123456"): {"status": "inconclusive"}},
-        )
-        self.assertEqual(updated[0].state, PENDING)
-        self.assertEqual(downgraded[0]["reason"], "review_dispute")
-
-    def test_a2_update_goal_rejects_narrowing(self):
+    def test_a2_update_goal_accepts_model_conclusion_and_preserves_artifacts(self):
         old = [Criterion("k1", "must measure peak", PENDING, "")]
-        res = goal_verification.evaluate_update_goal(old, {"criteria": []}, [])
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["error_code"], "criteria_narrowed")
+        res = goal_verification.apply_update_goal(
+            old,
+            {
+                "updates": [{"id": "k1", "state": "passed", "evidence": "模型结论：峰值已定位"}],
+                "status": "complete",
+                "reason": "目标已完成",
+            },
+            scope_version=1,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "complete")
+        self.assertEqual(res["criteria"][0].state, PASSED)
+        self.assertEqual(res["criteria"][0].evidence, "模型结论：峰值已定位")
+
+        task = TaskRecord(session_id="s1")
+        goal_verification.add_evidence(task, {
+            "tool": "commit_result",
+            "refs": ["page-123"],
+            "facts": {"result_page_id": "page-123"},
+            "scope": 1,
+        })
+        artifacts = goal_verification.goal_artifacts(task)
+        self.assertTrue(any(a["ref"] == "page-123" for a in artifacts))
+
+    def test_a2_update_goal_does_not_reject_empty_or_revised_criteria(self):
+        old = [Criterion("k1", "must measure peak", PENDING, "")]
+        res = goal_verification.apply_update_goal(
+            old,
+            {"criteria": [], "status": "complete", "reason": "由模型收尾"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "complete")
+        self.assertEqual(len(res["criteria"]), 1)
 
 
 class ToolDispatchIsolationTests(unittest.TestCase):

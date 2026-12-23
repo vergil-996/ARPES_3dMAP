@@ -216,6 +216,7 @@ def integrate_metadata(
     *,
     base: Optional[Mapping[str, Any]] = None,
     previous=None,
+    transpose_fields: Optional[bool] = None,
 ) -> Dict[str, Any]:
     params = params if isinstance(params, Mapping) else {}
     style = resolved_style(params)
@@ -244,6 +245,12 @@ def integrate_metadata(
             try:
                 arr = np.asarray(value)
             except Exception:
+                continue
+            if transpose_fields is True:
+                if arr.ndim == 2 and (int(arr.shape[1]), int(arr.shape[0])) == shape:
+                    result[key] = np.ascontiguousarray(arr.T)
+                continue
+            if transpose_fields is False:
                 continue
             if arr.shape == shape:
                 continue

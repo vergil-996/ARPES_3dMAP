@@ -114,6 +114,109 @@ class WindowLayoutSessionTests(Phase5AgentCase):
         self.assertFalse(hasattr(dialog, "rename"))
         self.assertFalse(hasattr(dialog, "remove"))
 
+    def test_sidebar_collapse_expand_shortcut_and_focus(self):
+        dialog = self.make_dialog()
+        dialog.resize(1180, 760)
+        self.app.processEvents()
+        sidebar = dialog.findChild(QtWidgets.QFrame, "agentSidebar")
+        center = dialog.composer.parentWidget()
+        self.assertIsNotNone(sidebar)
+        self.assertFalse(dialog.is_sidebar_collapsed())
+        self.assertTrue(sidebar.isVisible())
+        self.assertEqual(sidebar.width(), 236)
+        self.assertTrue(dialog.sidebar_toggle.isVisible())
+        self.assertFalse(dialog.sidebar_toggle.icon().isNull())
+        self.assertFalse(dialog.sidebar_toggle.has_badge())
+        self.assertIn("收起侧边栏", dialog.sidebar_toggle.toolTip())
+        expanded_center_width = center.width()
+
+        # 聚焦搜索框后点击折叠：侧边栏隐藏、对话列扩宽、焦点转回输入框。
+        dialog.search.setFocus()
+        self.app.processEvents()
+        dialog.sidebar_toggle.click()
+        self.app.processEvents()
+        self.assertTrue(dialog.is_sidebar_collapsed())
+        self.assertFalse(sidebar.isVisible())
+        self.assertGreaterEqual(center.width(), expanded_center_width + 200)
+        self.assertIn("展开侧边栏", dialog.sidebar_toggle.toolTip())
+        self.assertEqual(dialog.sidebar_toggle.accessibleName(), "展开侧边栏")
+        self.assertIs(QtWidgets.QApplication.focusWidget(), dialog.input)
+
+        # Ctrl+B 快捷键可展开与再次收起。
+        dialog._sidebar_shortcut.activated.emit()
+        self.app.processEvents()
+        self.assertFalse(dialog.is_sidebar_collapsed())
+        self.assertTrue(sidebar.isVisible())
+        self.assertEqual(sidebar.width(), 236)
+        self.assertIn("收起侧边栏", dialog.sidebar_toggle.toolTip())
+
+        dialog._sidebar_shortcut.activated.emit()
+        self.app.processEvents()
+        self.assertTrue(dialog.is_sidebar_collapsed())
+        self.assertFalse(sidebar.isVisible())
+
+    def test_sidebar_collapse_persistence_and_narrow_geometry_restore(self):
+        dialog = self.make_dialog()
+        dialog.sidebar_toggle.click()
+        self.app.processEvents()
+        dialog.resize(420, 700)
+        self.app.processEvents()
+        dialog._save_geometry()
+        self.assertTrue(self.ar.settings.get("agent/sidebar_collapsed", False))
+        dialog.close()
+        self.app.processEvents()
+
+        reopened = self.make_dialog()
+        reopened.show()
+        self.app.processEvents()
+        sidebar = reopened.findChild(QtWidgets.QFrame, "agentSidebar")
+        self.assertTrue(reopened.is_sidebar_collapsed())
+        self.assertFalse(sidebar.isVisible())
+        self.assertLessEqual(reopened.width(), 440)
+
+    def test_sidebar_collapse_attention_badge_and_theme(self):
+        from bandscope.ui import theme
+
+        current, background = self.seed_sessions(["当前会话", "后台会话"])
+        dialog = self.make_dialog()
+        self.assertTrue(dialog._select_session(current.id))
+        self.app.processEvents()
+
+        # 标记后台会话未读：展开态下不亮角标，折叠态下亮角标。
+        self.ar.mark_unread(background.id)
+        dialog.refresh_sessions()
+        self.app.processEvents()
+        self.assertFalse(dialog.sidebar_toggle.has_badge())
+
+        dialog.sidebar_toggle.click()
+        self.app.processEvents()
+        self.assertTrue(dialog.sidebar_toggle.has_badge())
+        self.assertIn("未读", dialog.sidebar_toggle.toolTip())
+
+        # 清除后台未读后角标自动消失。
+        self.ar.clear_unread(background.id)
+        dialog.refresh_sessions()
+        self.app.processEvents()
+        self.assertFalse(dialog.sidebar_toggle.has_badge())
+
+        # 后台存在未完成任务时同样提示。
+        background.task = {"state": "running", "goal": "运行中"}
+        self.ar.sessions_store.save(background)
+        dialog.refresh_sessions()
+        self.app.processEvents()
+        self.assertTrue(dialog.sidebar_toggle.has_badge())
+
+        # 亮/暗主题切换后图标保持有效且折叠状态不变。
+        original_theme = theme.current_theme()
+        other_theme = "light" if original_theme == "dark" else "dark"
+        self.addCleanup(theme.set_theme, original_theme)
+        theme.set_theme(other_theme)
+        dialog.apply_theme()
+        self.app.processEvents()
+        self.assertFalse(dialog.sidebar_toggle.icon().isNull())
+        self.assertTrue(dialog.is_sidebar_collapsed())
+        self.assertTrue(dialog.sidebar_toggle.has_badge())
+
     def test_g6_002_search_filters_keeps_order_and_current_row(self):
         titles = ["最新", "第二", "第三", "最旧"]
         self.seed_sessions(titles, entries=lambda title, i: [

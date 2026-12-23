@@ -73,6 +73,7 @@ POLICY_WARNING = (
 )
 _WORK_MODE_LOCK_MESSAGE = "任务运行中，请先暂停或结束任务再切换工作模式。"
 _GEOMETRY_KEY = "agent/window_geometry"
+_SIDEBAR_COLLAPSED_KEY = "agent/sidebar_collapsed"
 _POLICY_WARNING_DISMISSED_KEY = "agent/hide_authoring_always_warning"
 _CHIP_PUNCTUATION = "，。；：、（(【[「『"
 _CARD_KINDS = frozenset(ENTRY_CARD_KINDS)
@@ -451,6 +452,33 @@ class _ProjectTree(QtWidgets.QTreeWidget):
         event.acceptProposedAction()
 
 
+class _SidebarToggleButton(QtWidgets.QPushButton):
+    """侧边栏折叠/展开图标按钮，折叠态下支持右上角未读/待处理提醒圆点。"""
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self._has_badge = False
+
+    def has_badge(self) -> bool:
+        return self._has_badge
+
+    def set_badge(self, active: bool) -> None:
+        flag = bool(active)
+        if flag != self._has_badge:
+            self._has_badge = flag
+            self.update()
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        super().paintEvent(event)
+        if not self._has_badge:
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor(theme.ACCENT))
+        painter.drawEllipse(QtCore.QPointF(self.width() - 5.5, 5.5), 3.0, 3.0)
+
+
 class AgentDialog(QtWidgets.QDialog):
     models_ready = QtCore.pyqtSignal(str, str, list)
     config_changed = QtCore.pyqtSignal()
@@ -507,6 +535,8 @@ class AgentDialog(QtWidgets.QDialog):
         self._mcp_text = "外部 MCP：未启用"
         self._collapsing = False
         self._force_closing = False
+        self._sidebar_collapsed = False
+        self._other_session_attention = False
         self._last_normal_geometry: Optional[QtCore.QRect] = None
         self._last_collapse_pixmap: Optional[QtGui.QPixmap] = None
         self.setObjectName(AGENT_DIALOG_OBJECT)
@@ -515,6 +545,7 @@ class AgentDialog(QtWidgets.QDialog):
         self.setWindowTitle("BandScope Agent")
         self.setWindowFlag(QtCore.Qt.WindowMinMaxButtonsHint, True)
         self._build_ui()
+        self._restore_sidebar_state()
         self._restore_geometry()
         if hasattr(self.controller, "add_listener"):
             self.controller.add_listener(self._on_controller_event)
@@ -606,6 +637,8 @@ class AgentDialog(QtWidgets.QDialog):
                 f"QFrame#agentSidebar {{ background: {theme.BG_2};"
                 f" border-right: 1px solid {theme.BORDER_HEX}; }}"
             )
+        if hasattr(self, "sidebar_toggle"):
+            self._sync_sidebar_toggle()
         if hasattr(self, "search"):
             self.search.setStyleSheet(theme.value_input_qss())
         if hasattr(self, "sessions"):
@@ -851,6 +884,23 @@ class AgentDialog(QtWidgets.QDialog):
         layout.setContentsMargins(12, 8, 12, 12)
         layout.setSpacing(8)
         head = QtWidgets.QHBoxLayout()
+        self.sidebar_toggle = _SidebarToggleButton(page)
+        self.sidebar_toggle.setObjectName("agent_sidebar_toggle")
+        self.sidebar_toggle.setProperty("compactIconButton", True)
+        self.sidebar_toggle.setAutoDefault(False)
+        self.sidebar_toggle.setDefault(False)
+        self.sidebar_toggle.setCursor(QtCore.Qt.PointingHandCursor)
+        theme.style_push_button(self.sidebar_toggle, "quiet")
+        self.sidebar_toggle.setIconSize(QtCore.QSize(16, 16))
+        self.sidebar_toggle.clicked.connect(self.toggle_sidebar)
+        self._sync_sidebar_toggle()
+        self._sidebar_shortcut = QtWidgets.QShortcut(
+            QtGui.QKeySequence("Ctrl+B"),
+            self,
+            context=QtCore.Qt.WindowShortcut,
+        )
+        self._sidebar_shortcut.activated.connect(self.toggle_sidebar)
+        head.addWidget(self.sidebar_toggle)
         head.addStretch(1)
         self.tools_toggle = _button("工具调用", self._toggle_tools, "quiet")
         self.gear = _icon_button("ic_fluent_settings_regular", "Agent 设置", self._open_settings)
@@ -1168,6 +1218,66 @@ class AgentDialog(QtWidgets.QDialog):
         panel.hide()
         return panel
 
+    # ------------------------------------------------------------------ 侧边栏折叠
+    def is_sidebar_collapsed(self) -> bool:
+        return bool(getattr(self, "_sidebar_collapsed", False))
+
+    def toggle_sidebar(self) -> None:
+        self.set_sidebar_collapsed(not self.is_sidebar_collapsed())
+
+    def set_sidebar_collapsed(self, collapsed: bool, *, persist: bool = True) -> None:
+        flag = bool(collapsed)
+        self._sidebar_collapsed = flag
+        side = getattr(self, "_sidebar_frame", None)
+        if side is not None:
+            if flag:
+                focus = QtWidgets.QApplication.focusWidget()
+                if focus is not None and (focus is side or side.isAncestorOf(focus)):
+                    target = getattr(self, "input", None)
+                    if target is not None:
+                        target.setFocus()
+            side.setVisible(not flag)
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+        self._sync_sidebar_toggle()
+        if persist:
+            store = getattr(self.runtime, "settings", None)
+            _setting_set(store, _SIDEBAR_COLLAPSED_KEY, flag)
+        if hasattr(self, "suggest") and self._suggest_open():
+            QtCore.QTimer.singleShot(0, self._reposition_suggest)
+
+    def _restore_sidebar_state(self) -> None:
+        store = getattr(self.runtime, "settings", None)
+        raw = _setting_get(store, _SIDEBAR_COLLAPSED_KEY, False)
+        if isinstance(raw, bool):
+            collapsed = raw
+        else:
+            collapsed = str(raw).strip().lower() in ("true", "1", "yes")
+        self.set_sidebar_collapsed(collapsed, persist=False)
+
+    def _sync_sidebar_toggle(self) -> None:
+        button = getattr(self, "sidebar_toggle", None)
+        if button is None:
+            return
+        collapsed = bool(getattr(self, "_sidebar_collapsed", False))
+        badge = collapsed and bool(getattr(self, "_other_session_attention", False))
+        icon_name = (
+            "ic_fluent_panel_left_expand_regular"
+            if collapsed
+            else "ic_fluent_panel_left_contract_regular"
+        )
+        tip = "展开侧边栏 (Ctrl+B)" if collapsed else "收起侧边栏 (Ctrl+B)"
+        name = "展开侧边栏" if collapsed else "收起侧边栏"
+        if badge:
+            tip += " · 其他会话有未读消息或未完成任务"
+            name += "（其他会话有未读消息或未完成任务）"
+        theme.set_button_icon(button, icon_name, 16)
+        button.setToolTip(tip)
+        button.setAccessibleName(name)
+        button.set_badge(badge)
+
     # ------------------------------------------------------------------ 几何记忆
     def _restore_geometry(self) -> None:
         store = getattr(self.runtime, "settings", None)
@@ -1322,6 +1432,8 @@ class AgentDialog(QtWidgets.QDialog):
     def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         super().resizeEvent(event)
         self._update_dock_max_height()
+        if hasattr(self, "suggest") and self._suggest_open():
+            self._reposition_suggest()
         if self.isVisible() and not self.isMinimized():
             self._record_normal_geometry()
 
@@ -2869,6 +2981,15 @@ class AgentDialog(QtWidgets.QDialog):
             active_id = self._session_id()
             needle = self.search.text().strip().lower()
             items = list(self.runtime.list_sessions_summary() or [])
+            other_attention = any(
+                not bool(item.get("archived"))
+                and str(item.get("session_id") or "") != active_id
+                and (bool(item.get("unread")) or bool(item.get("has_task")))
+                for item in items
+            )
+            if other_attention != getattr(self, "_other_session_attention", False):
+                self._other_session_attention = other_attention
+                self._sync_sidebar_toggle()
             filtered = [item for item in items
                         if bool(item.get("archived")) == self.archive_filter.isChecked()
                         and self._session_matches(str(item.get("session_id") or ""),
@@ -4320,13 +4441,21 @@ class AgentDialog(QtWidgets.QDialog):
                 entry.setToolTip(summary)
             self.suggest.addItem(entry)
         self.suggest.setCurrentRow(0)
+        self._reposition_suggest()
+        self.suggest.show()
+        self.suggest.raise_()
+
+    def _reposition_suggest(self) -> None:
+        if not hasattr(self, "suggest") or not hasattr(self, "input"):
+            return
+        count = self.suggest.count()
+        if count <= 0:
+            return
         width = min(420, max(220, self.input.width()))
-        height = min(200, max(28, len(items) * 26 + 6))
+        height = min(200, max(28, count * 26 + 6))
         self.suggest.setFixedSize(width, height)
         anchor = self.input.mapTo(self, QtCore.QPoint(0, 0))
         self.suggest.move(anchor.x(), max(0, anchor.y() - height))
-        self.suggest.show()
-        self.suggest.raise_()
 
     def _close_suggest(self) -> None:
         self.suggest.hide()

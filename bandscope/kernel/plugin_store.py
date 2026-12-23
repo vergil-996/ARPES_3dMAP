@@ -229,6 +229,12 @@ class InstalledEntry:
     source: Mapping[str, Any] = field(default_factory=dict)
     installed_at: str = ""
     previous_good: Optional[Mapping[str, Any]] = None
+    suspended_reason: str = ""
+    suspended_by: Tuple[str, ...] = ()
+
+    @property
+    def is_suspended(self) -> bool:
+        return bool(self.suspended_reason)
 
     @property
     def previous_version(self) -> str:
@@ -237,7 +243,7 @@ class InstalledEntry:
         return str(self.previous_good.get("version") or "")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data: Dict[str, Any] = {
             "plugin_id": self.plugin_id,
             "version": self.version,
             "digest": self.digest,
@@ -250,6 +256,10 @@ class InstalledEntry:
             "installed_at": self.installed_at,
             "previous_good": dict(self.previous_good) if self.previous_good else None,
         }
+        if self.suspended_reason or self.suspended_by:
+            data["suspended_reason"] = str(self.suspended_reason or "")
+            data["suspended_by"] = list(self.suspended_by)
+        return data
 
 
 def _current_ref(entry: InstalledEntry) -> Dict[str, Any]:
@@ -323,6 +333,13 @@ def _parse_entry(plugin_id: str, raw: Any) -> InstalledEntry:
     source = dict(source_raw) if isinstance(source_raw, Mapping) else {}
     previous_raw = raw.get("previous_good", raw.get("previous"))
     previous_good = _normalize_good_ref(str(plugin_id), previous_raw)
+    suspended_reason = str(raw.get("suspended_reason") or "")
+    raw_susp_by = raw.get("suspended_by", ())
+    suspended_by = (
+        tuple(str(item).strip() for item in raw_susp_by if str(item).strip())
+        if isinstance(raw_susp_by, (list, tuple))
+        else ()
+    )
     return InstalledEntry(
         plugin_id=str(plugin_id),
         version=version,
@@ -335,6 +352,8 @@ def _parse_entry(plugin_id: str, raw: Any) -> InstalledEntry:
         source=source,
         installed_at=str(raw.get("installed_at") or ""),
         previous_good=previous_good,
+        suspended_reason=suspended_reason,
+        suspended_by=suspended_by,
     )
 
 
@@ -833,6 +852,43 @@ class PluginStore:
             if not isinstance(raw, dict):
                 raise PluginStoreError(ErrorCode.INVALID_PARAMS, f"插件 {pid} 的登记记录无法确认。")
             raw["enabled"] = bool(enabled)
+            if not enabled:
+                # 用户手动停用时清除临时暂停标记，确保依赖恢复时不会擅自重新启用
+                raw.pop("suspended_reason", None)
+                raw.pop("suspended_by", None)
+            payload["revision"] = int(state.revision or 0) + 1
+            self._write_registry(payload)
+            return _parse_entry(pid, raw)
+
+    def set_suspended(
+        self,
+        plugin_id: str,
+        reason: str,
+        *,
+        suspended_by: Iterable[str] = (),
+    ) -> InstalledEntry:
+        """记录或清除依赖联动暂停原因（绝不改写用户的 enabled 启用意愿）。"""
+        pid = str(plugin_id or "").strip()
+        if not PLUGIN_ID_PATTERN.match(pid):
+            raise PluginStoreError(ErrorCode.INVALID_PARAMS, f"非法插件 ID：{plugin_id!r}")
+        with self.lock():
+            payload, state = self._read_for_update()
+            entry = state.entries.get(pid)
+            if entry is None:
+                if pid in state.invalid:
+                    raise PluginStoreError(ErrorCode.INVALID_PARAMS, f"插件 {pid} 的登记记录无法确认：{state.invalid[pid]}")
+                raise PluginStoreError(ErrorCode.PLUGIN_NOT_LOADED, f"未安装插件：{pid}")
+            raw = payload["plugins"].get(pid)
+            if not isinstance(raw, dict):
+                raise PluginStoreError(ErrorCode.INVALID_PARAMS, f"插件 {pid} 的登记记录无法确认。")
+            clean_reason = str(reason or "").strip()
+            clean_by = sorted({str(item).strip() for item in suspended_by if str(item).strip()})
+            if clean_reason:
+                raw["suspended_reason"] = clean_reason
+                raw["suspended_by"] = clean_by
+            else:
+                raw.pop("suspended_reason", None)
+                raw.pop("suspended_by", None)
             payload["revision"] = int(state.revision or 0) + 1
             self._write_registry(payload)
             return _parse_entry(pid, raw)

@@ -111,5 +111,8 @@ class CanvasStateFacade:
     ) -> Optional[Dict[str, float]]:
         return self._service.set_view_camera_pose(view_id, pose)
 
+    def viewport_snapshot(self, view_id: str) -> Optional[Dict[str, Any]]:
+        return self._service.viewport_snapshot(view_id)
+
 
 __all__ = ["CANVAS_STATE_SERVICE", "CanvasStateFacade"]

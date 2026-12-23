@@ -363,14 +363,12 @@ class RestoreTests(Parity2Case):
         self.assertEqual(restored.wait_idle(5), "idle")
         self.assertEqual(restored.task.id, task_id)
         self.assertTrue(any(e.get("code") == "restore_continue" for e in restored.session.entries))
-        self.assertTrue(any(e.get("code") == "intent_recovered" for e in restored.session.entries))
-        self.assertFalse(any(isinstance(item, Mapping) and item.get("kind") == "intent"
-                             for item in (restored.task.pending or [])))
+        self.assertTrue(any(e.get("code") == "write_unknown_history" for e in restored.session.entries))
         self.assertEqual(restored.session.entries[-1]["kind"], "assistant")
         self.assertEqual(restored.session.entries[-1]["text"], "继续完成。")
         prompt_texts = [str(m.get("content") or "") for m in requests[0]["messages"]]
         self.assertTrue(any("继续上次未完成的任务" in text for text in prompt_texts), prompt_texts)
-        self.assertTrue(any("核对未发现差异" in text for text in prompt_texts), prompt_texts)
+        self.assertTrue(any("export_1d" in text and "recovered.csv" in text for text in prompt_texts), prompt_texts)
 
     def test_restore_diff_card_redo_missing_and_end(self):
         session, ctrl, task_id, page_id, _sid, _vid = self._unfinished_session()
@@ -466,10 +464,6 @@ class DeferredBackgroundTests(Parity2Case):
                     params={"view_id": view_id}, request_id="check")
         ctrl, _ = self.controller([
             {"calls": [
-                ("chk-six", "check_requirements", {
-                    "scope_version": 1, "goal": "框出六个区域并核对",
-                    "completion_basis": "六个选区范围回读一致", "key_choices": [], "ready": True,
-                }),
                 ("write", "run_plugin_action", create),
             ]},
             {"calls": [("retry", "run_plugin_action", create), ("read", "run_plugin_action", read)]},
@@ -641,10 +635,6 @@ class ConflictInteractionTests(Parity2Case):
 
         ctrl_b.transport, _ = self.scripted([
             {"calls": [
-                ("chk-skip", "check_requirements", {
-                    "scope_version": 1, "goal": "修改去噪参数",
-                    "completion_basis": "控件回执确认或冲突跳过", "key_choices": [], "ready": True,
-                }),
                 ("op-skip", "operate_control", {
                     "page_id": page_id, "control_id": "param:denoise_method", "value": "boxcar",
                     "request_id": "denoise-b-skip"}),
@@ -667,10 +657,6 @@ class ConflictInteractionTests(Parity2Case):
         # 等待另一个会话完成：释放 A 后 tick 自动继续执行。
         ctrl_b.transport, _ = self.scripted([
             {"calls": [
-                ("chk-wait", "check_requirements", {
-                    "scope_version": 1, "goal": "等待冲突解除后修改去噪",
-                    "completion_basis": "控件回执确认", "key_choices": [], "ready": True,
-                }),
                 ("op-wait", "operate_control", {
                     "page_id": page_id, "control_id": "param:denoise_method", "value": "boxcar2",
                     "request_id": "denoise-b-wait"}),
@@ -706,10 +692,6 @@ class ConflictInteractionTests(Parity2Case):
         ctrl.set_work_mode("authoring")
         ctrl.transport, _ = self.scripted([
             {"calls": [
-                ("chk-cd", "check_requirements", {
-                    "scope_version": 1, "goal": "写入额外文件",
-                    "completion_basis": "文件写入回执确认或冲突拒绝", "key_choices": [], "ready": True,
-                }),
                 ("w1", "write_project_file", {
                     "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
                     "baseline": current_digest(), "request_id": "conflict-decline-1"}),
@@ -729,10 +711,6 @@ class ConflictInteractionTests(Parity2Case):
         # 应用中：使用一次性冲突覆盖写入，后续步骤继续。
         ctrl.transport, _ = self.scripted([
             {"calls": [
-                ("chk-ca", "check_requirements", {
-                    "scope_version": 1, "goal": "再次写入额外文件",
-                    "completion_basis": "覆盖冲突后文件写入成功", "key_choices": [], "ready": True,
-                }),
                 ("w2", "write_project_file", {
                     "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
                     "baseline": current_digest(), "request_id": "conflict-apply-1"}),
@@ -753,10 +731,6 @@ class ConflictInteractionTests(Parity2Case):
         # 卡片文本选项（send 文本直接答复冲突卡）。
         ctrl.transport, _ = self.scripted([
             {"calls": [
-                ("chk-ct", "check_requirements", {
-                    "scope_version": 1, "goal": "写入第三个文件",
-                    "completion_basis": "覆盖冲突或用户拒绝", "key_choices": [], "ready": True,
-                }),
                 ("w3", "write_project_file", {
                     "project_id": "probe.conflict", "path": "extra2.txt", "content": "second",
                     "baseline": current_digest(), "request_id": "conflict-text-1"}),
@@ -798,13 +772,13 @@ class GoalEvidenceTests(Parity2Case):
         self.assertEqual(ctrl.wait_idle(), "idle")
         self.assertEqual(ctrl.task.state, "done")
 
-    def test_update_goal_evidence_verification_rejection_narrowing_and_reply_downgrade(self):
+    def test_update_goal_accepts_model_progress_and_preserves_artifacts(self):
         source_id, page_id, view_id = self.load_home_data()
         ctrl, _ = self.controller([
             {"calls": [("d1", "describe_page", {"page_id": page_id})]},
             {"calls": [("g1", "update_goal", {
                 "criteria": [
-                    {"id": "c1", "text": "已完成检查", "state": "passed", "evidence": "已完成"},
+                    {"id": "c1", "text": "已完成检查", "state": "passed", "evidence": "主页已核对"},
                     {"id": "c2", "text": "待核对", "state": "pending"},
                 ],
                 "status": "continue", "reason": "汇报进度",
@@ -816,19 +790,15 @@ class GoalEvidenceTests(Parity2Case):
         self.assertEqual(ctrl.wait_idle(5), "idle")
         card = next(c for c in ctrl.cards.values() if c["kind"] == "goal")
         states = {item["id"]: item for item in card["criteria"]}
-        self.assertEqual(states["c1"]["state"], "pending")
-        self.assertEqual(states["c1"]["evidence"], "")
-        goal_entry = next(e for e in ctrl.session.entries
-                          if e.get("kind") == "tool" and e.get("name") == "update_goal")
-        self.assertEqual(goal_entry["result"]["rejected"][0]["id"], "c1")
-        self.assertEqual(goal_entry["result"]["rejected"][0]["reason"], "unsupported_evidence")
-        self.assertTrue(any(e.get("code") == "evidence_rejected" for e in ctrl.session.entries))
-        self.assertTrue(any(err.get("error_code") == "evidence_rejected"
-                            for err in (ctrl.task.errors or [])))
+        self.assertEqual(states["c1"]["state"], "passed")
+        self.assertEqual(states["c1"]["evidence"], "主页已核对")
+        self.assertEqual(states["c2"]["state"], "pending")
+        self.assertTrue(card.get("artifacts"))
+        self.assertFalse(any(e.get("code") == "evidence_rejected" for e in ctrl.session.entries))
 
-        # 有效证据（来自 describe_page 回执文字）+ 条件收窄拒绝。
-        session2 = self.ar.create_session("目标证据", activate=True)
-        ctrl2, requests2 = self.controller([
+        # 增量 updates 与完成状态直接生效，不触发条件收窄拒绝或回复降级。
+        session2 = self.ar.create_session("目标更新", activate=True)
+        ctrl2, _ = self.controller([
             {"calls": [("d1", "describe_page", {"page_id": page_id})]},
             {"calls": [
                 ("g1", "update_goal", {
@@ -836,47 +806,23 @@ class GoalEvidenceTests(Parity2Case):
                         {"id": "c1", "text": "主页已核对", "state": "passed", "evidence": "home"},
                         {"id": "c2", "text": "待核对", "state": "pending"},
                     ],
-                    "status": "continue", "reason": "证据充分",
+                    "status": "continue", "reason": "首轮汇报",
                 }),
                 ("g2", "update_goal", {
-                    "criteria": [{"id": "c1", "text": "改写条件", "state": "pending"}],
-                    "status": "continue", "reason": "尝试缩窄",
+                    "updates": [{"id": "c2", "state": "passed", "evidence": "已确认"}],
+                    "status": "complete", "reason": "全部完成",
                 }),
             ]},
-            {"content": "已核对。"},
+            {"content": "全部完成。"},
         ], session_id=session2.id)
         self.assertTrue(ctrl2.set_builtin("goal")["ok"])
         ctrl2.send("核对主页")
         self.assertEqual(ctrl2.wait_idle(5), "idle")
-        goal_entries = [e for e in ctrl2.session.entries
-                        if e.get("kind") == "tool" and e.get("name") == "update_goal"]
-        self.assertEqual(len(goal_entries), 2)
-        self.assertTrue(goal_entries[0]["result"]["ok"])
-        self.assertEqual(goal_entries[0]["result"]["rejected"], [])
-        self.assertEqual(goal_entries[0]["result"]["criteria"][0]["state"], "passed")
-        self.assertEqual(goal_entries[0]["result"]["criteria"][0]["evidence"], "home")
-        self.assertFalse(goal_entries[1]["result"]["ok"])
-        self.assertEqual(goal_entries[1]["result"]["error_code"], "criteria_narrowed")
-        self.assertEqual(ctrl2.task.criteria[0].id, "c1")
-        self.assertEqual(ctrl2.task.criteria[0].text, "主页已核对")
-
-        # 回复复核：无回执时通过的声明，在后续出现回执后降级为待处理。
-        session3 = self.ar.create_session("目标复核", activate=True)
-        ctrl3, _ = self.controller([
-            {"calls": [("g1", "update_goal", {
-                "criteria": [{"id": "c1", "text": "一致性", "state": "passed", "evidence": "工具回执"}],
-                "status": "continue", "reason": "先声明",
-            })]},
-            {"calls": [("w1", "get_workspace", {})]},
-            {"content": "全部完成。"},
-        ], session_id=session3.id)
-        self.assertTrue(ctrl3.set_builtin("goal")["ok"])
-        ctrl3.send("声明完成")
-        self.assertEqual(ctrl3.wait_idle(5), "idle")
-        self.assertTrue(any(e.get("code") == "evidence_rejected" for e in ctrl3.session.entries))
-        card3 = next(c for c in ctrl3.cards.values() if c["kind"] == "goal")
-        self.assertEqual(card3["criteria"][0]["state"], "pending")
-        self.assertEqual(card3["criteria"][0]["evidence"], "")
+        self.assertEqual(ctrl2.task.state, "done")
+        card2 = next(c for c in ctrl2.cards.values() if c["kind"] == "goal")
+        self.assertEqual(card2["status"], "complete")
+        self.assertEqual([item["state"] for item in card2["criteria"]], ["passed", "passed"])
+        self.assertFalse(any(e.get("code") == "evidence_rejected" for e in ctrl2.session.entries))
 
 
 class AnalysisReplay2DTests(Parity2Case):

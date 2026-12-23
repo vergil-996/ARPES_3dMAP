@@ -24,11 +24,18 @@ API_VERSION = "2.0"
 #: 2.0 插件统一声明的应用版本范围。
 REQUIRES_APP = ">=2.0.0,<3.0.0"
 
+#: 使用新扩展点 / 依赖声明段时要求的最低宿主版本（排除 2.0.5 及更旧宿主）。
+EXTENSIONS_MIN_APP_VERSION = "2.0.6"
+EXTENSIONS_REQUIRES_APP = ">=2.0.6,<3.0.0"
+
 #: 仅 ``origin == "bundled"`` 可用的插件 ID 前缀。
 RESERVED_ID_PREFIX = "builtin."
 
 #: 插件 ID 命名规则。
 PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
+
+#: 扩展点 / 贡献后缀命名规则。
+EXTENSION_SUFFIX_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
 
 class PluginOrigin(str, Enum):
@@ -45,6 +52,14 @@ class ServiceRole(str, Enum):
 
     EXTENSION = "extension"
     CORE_PROVIDER = "core_provider"
+
+
+class DependencyTargetKind(str, Enum):
+    """``extensions.dependencies`` 的目标类型。"""
+
+    PLUGIN = "plugin"
+    SERVICE = "service"
+    EXTENSION_POINT = "extension_point"
 
 
 class Disposable:
@@ -94,7 +109,7 @@ class ServiceDeclaration:
 
 @dataclass(frozen=True)
 class PluginContributions:
-    """``contributes`` 段：插件向各扩展点声明的贡献 ID。"""
+    """``contributes`` 段：插件向 10 个公共扩展点声明的贡献 ID。"""
 
     ui_slots: Tuple[str, ...] = ()
     page_types: Tuple[str, ...] = ()
@@ -105,6 +120,267 @@ class PluginContributions:
     volume_display_hooks: Tuple[str, ...] = ()
     shell_regions: Tuple[str, ...] = ()
     canvas_test_surfaces: Tuple[str, ...] = ()
+    source_transforms: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExtensionPointDefinition:
+    """``extensions.defines`` 的单条扩展点静态定义。"""
+
+    id: str
+    version: str
+    description: str = ""
+    input_schema: Mapping[str, Any] = field(default_factory=dict)
+    output_schema: Mapping[str, Any] = field(default_factory=dict)
+    invocation: str = "controlled"
+    owner_plugin_id: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "version": self.version,
+            "description": self.description,
+            "input_schema": dict(self.input_schema),
+            "output_schema": dict(self.output_schema),
+            "invocation": self.invocation,
+            "owner_plugin_id": self.owner_plugin_id,
+        }
+
+
+@dataclass(frozen=True)
+class ExtensionContributionDeclaration:
+    """``extensions.contributes`` 的单条静态贡献声明。"""
+
+    point: str
+    accepts: str
+    id: str
+    version: str
+    entry: str
+    param_version: str = "1"
+    description: str = ""
+    applicable_dims: Tuple[str, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "point": self.point,
+            "accepts": self.accepts,
+            "id": self.id,
+            "version": self.version,
+            "entry": self.entry,
+            "param_version": self.param_version,
+            "description": self.description,
+            "applicable_dims": list(self.applicable_dims),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class DependencyDeclaration:
+    """``extensions.dependencies`` 的单条依赖声明；默认可选（``required=False``）。"""
+
+    kind: DependencyTargetKind
+    target: str
+    version: str = ""
+    required: bool = False
+    reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind.value,
+            "target": self.target,
+            "version": self.version,
+            "required": self.required,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class PluginExtensionsDeclaration:
+    """``extensions`` 段：自定义/具名扩展点定义、受控贡献与统一依赖声明。"""
+
+    defines: Tuple[ExtensionPointDefinition, ...] = ()
+    contributes: Tuple[ExtensionContributionDeclaration, ...] = ()
+    dependencies: Tuple[DependencyDeclaration, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.defines or self.contributes or self.dependencies)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "defines": [item.to_dict() for item in self.defines],
+            "contributes": [item.to_dict() for item in self.contributes],
+            "dependencies": [item.to_dict() for item in self.dependencies],
+        }
+
+
+@dataclass(frozen=True)
+class ExtensionPointDescriptor:
+    """运行期扩展点目录的只读描述。"""
+
+    point_id: str
+    version: str
+    owner_plugin_id: str
+    description: str = ""
+    input_schema: Mapping[str, Any] = field(default_factory=dict)
+    output_schema: Mapping[str, Any] = field(default_factory=dict)
+    invocation: str = "controlled"
+    available: bool = True
+    unavailable_reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "point_id": self.point_id,
+            "version": self.version,
+            "owner_plugin_id": self.owner_plugin_id,
+            "description": self.description,
+            "input_schema": dict(self.input_schema),
+            "output_schema": dict(self.output_schema),
+            "invocation": self.invocation,
+            "available": self.available,
+            "unavailable_reason": self.unavailable_reason,
+        }
+
+
+@dataclass(frozen=True)
+class ExtensionContributionDescriptor:
+    """运行期扩展贡献目录的只读描述。"""
+
+    point_id: str
+    contribution_id: str
+    version: str
+    owner_plugin_id: str
+    display_name: str = ""
+    description: str = ""
+    param_version: str = "1"
+    accepts: str = ""
+    entry: str = ""
+    owner_version: str = ""
+    point_version: str = ""
+    available: bool = True
+    unavailable_reason: str = ""
+    applicable_dims: Tuple[str, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "point_id": self.point_id,
+            "contribution_id": self.contribution_id,
+            "display_name": self.display_name or self.contribution_id,
+            "description": self.description,
+            "version": self.version,
+            "param_version": self.param_version,
+            "accepts": self.accepts,
+            "entry": self.entry,
+            "owner_plugin_id": self.owner_plugin_id,
+            "owner_version": self.owner_version,
+            "point_version": self.point_version,
+            "available": self.available,
+            "unavailable_reason": self.unavailable_reason,
+            "applicable_dims": list(self.applicable_dims),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class ExtensionInvocationContext:
+    """受控贡献调用时传给实现方的最小上下文（不含其他插件的 PluginContext）。"""
+
+    caller_plugin_id: str
+    point_id: str
+    contribution_id: str
+    cancel: Any = None
+    progress: Any = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class ExtensionContributionHandle(Protocol):
+    """绑定到当前实例代次的受控扩展调用句柄。"""
+
+    @property
+    def descriptor(self) -> ExtensionContributionDescriptor:
+        ...
+
+    @property
+    def point_id(self) -> str:
+        ...
+
+    @property
+    def contribution_id(self) -> str:
+        ...
+
+    @property
+    def owner_plugin_id(self) -> str:
+        ...
+
+    @property
+    def owner_token(self) -> str:
+        ...
+
+    def is_valid(self) -> bool:
+        ...
+
+    def invoke(
+        self,
+        request: Any = None,
+        *,
+        cancel: Any = None,
+        progress: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        ...
+
+
+@runtime_checkable
+class IExtensionHub(Protocol):
+    """``PluginContext.extensions``：扩展点定义、受控注册、目录查询、解析与变更订阅。"""
+
+    def define_point(
+        self,
+        point_id: str,
+        *,
+        version: str,
+        description: str = "",
+        input_validator: Optional[Callable[[Any], Any]] = None,
+        output_validator: Optional[Callable[[Any], Any]] = None,
+        input_schema: Optional[Mapping[str, Any]] = None,
+        output_schema: Optional[Mapping[str, Any]] = None,
+    ) -> Disposable:
+        ...
+
+    def register(
+        self,
+        point_id: str,
+        contribution_id: str,
+        handler: Callable[..., Any],
+        *,
+        version: str = "1.0",
+        accepts: str = "",
+        entry: str = "",
+        param_version: str = "1",
+        display_name: str = "",
+        description: str = "",
+        applicable_dims: Sequence[str] = (),
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> Disposable:
+        ...
+
+    def list_points(self, *, available_only: bool = False) -> Sequence[ExtensionPointDescriptor]:
+        ...
+
+    def get_point(self, point_id: str) -> Optional[ExtensionPointDescriptor]:
+        ...
+
+    def list(self, point_id: str, *, available_only: bool = True) -> Sequence[ExtensionContributionDescriptor]:
+        ...
+
+    def resolve(self, point_id: str, contribution_id: str) -> ExtensionContributionHandle:
+        ...
+
+    def subscribe(self, point_id: str, handler: Callable[[Mapping[str, Any]], None]) -> Disposable:
+        ...
 
 
 @dataclass(frozen=True)
@@ -136,6 +412,7 @@ class PluginManifestV2:
     provides_services: Tuple[ServiceDeclaration, ...] = ()
     consumes_services: Tuple[ServiceDeclaration, ...] = ()
     contributes: PluginContributions = field(default_factory=PluginContributions)
+    extensions: PluginExtensionsDeclaration = field(default_factory=PluginExtensionsDeclaration)
     permissions: Tuple[str, ...] = ()
     selftest: SelfTestDeclaration = field(default_factory=SelfTestDeclaration)
     #: 由内核按发现路径与验签结果赋值，不取自 ``plugin.json``。
@@ -231,6 +508,10 @@ class PluginContext(Protocol):
     def settings_store(self) -> PluginSettingsStore:
         ...
 
+    @property
+    def extensions(self) -> IExtensionHub:
+        ...
+
 
 class BandScopePlugin(abc.ABC):
     """所有随附插件与外部插件的唯一公共基类。不强制任何 UI 面板方法。"""
@@ -273,4 +554,57 @@ def validate_plugin_id(plugin_id: str, *, origin: Optional[PluginOrigin] = None)
         return problems
     if plugin_id.startswith(RESERVED_ID_PREFIX) and origin is not PluginOrigin.BUNDLED:
         problems.append("builtin.* 前缀仅允许出现在 origin == bundled 的随附插件中")
+    return problems
+
+
+def validate_extension_point_id(
+    point_id: str,
+    *,
+    owner_plugin_id: str = "",
+    official_owners: Optional[Mapping[str, str]] = None,
+) -> List[str]:
+    """校验扩展点 ID 的命名与所有权。"""
+    problems: List[str] = []
+    if not isinstance(point_id, str) or not point_id.strip():
+        return ["扩展点 id 必须是非空字符串"]
+    text = point_id.strip()
+    owners = dict(official_owners or {})
+    if text in owners:
+        expected_owner = owners[text]
+        if owner_plugin_id and owner_plugin_id != expected_owner:
+            problems.append(
+                f"公共扩展点 {text} 归属 {expected_owner}，插件 {owner_plugin_id} 无权定义"
+            )
+        return problems
+    if text.startswith(("ext.", "ui.", "agent.", "core.", "kernel.")):
+        problems.append(f"扩展点 {text} 使用了保留前缀，未登记为公共扩展点")
+        return problems
+    if ":" not in text:
+        problems.append(f"插件自定义扩展点必须使用 <plugin_id>:<name> 形式：{text}")
+        return problems
+    prefix, suffix = text.split(":", 1)
+    if not PLUGIN_ID_PATTERN.match(prefix) or not EXTENSION_SUFFIX_PATTERN.match(suffix):
+        problems.append(f"扩展点 id 格式非法：{text}")
+        return problems
+    if owner_plugin_id and prefix != owner_plugin_id:
+        problems.append(f"扩展点 {text} 命名空间必须与定义插件 {owner_plugin_id} 一致")
+    return problems
+
+
+def validate_contribution_id(contribution_id: str, *, owner_plugin_id: str = "") -> List[str]:
+    """校验贡献 ID 的命名与所有权（必须归属插件自身命名空间）。"""
+    problems: List[str] = []
+    if not isinstance(contribution_id, str) or not contribution_id.strip():
+        return ["贡献 id 必须是非空字符串"]
+    text = contribution_id.strip()
+    if ":" in text:
+        prefix, suffix = text.split(":", 1)
+    elif "." in text:
+        prefix, suffix = text.split(".", 1)
+    else:
+        return [f"贡献 id 必须包含插件命名空间前缀（<plugin_id>:<name>）：{text}"]
+    if not suffix or not EXTENSION_SUFFIX_PATTERN.match(suffix):
+        problems.append(f"贡献 id 后缀格式非法：{text}")
+    if owner_plugin_id and not (text.startswith(f"{owner_plugin_id}:") or text.startswith(f"{owner_plugin_id}.")):
+        problems.append(f"贡献 {text} 必须位于插件 {owner_plugin_id} 的命名空间下")
     return problems

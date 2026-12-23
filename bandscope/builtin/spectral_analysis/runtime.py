@@ -28,6 +28,7 @@ from bandscope.processing.edc_operation import (
 )
 
 from . import contexts
+from .analyses import SpectralAnalysisCatalog
 from .intervals import EDC_SOURCE_PASSTHROUGH_KEYS
 from .common import (
     AXIS_INDEX_BY_KEY,
@@ -1847,6 +1848,62 @@ class SpectralRuntime:
                 except Exception:
                     pass
             return _fail(ErrorCode.ACTIVATION_FAILED, f"创建页面失败：{exc}")
+
+    # ------------------------------------------------------------------ 外部能谱分析扩展目录
+    def discover_external_analyses(self, page_id: Optional[str] = None) -> tuple:
+        catalog = getattr(self, "analysis_catalog", None)
+        if catalog is None:
+            return ()
+        pid = str(page_id or "")
+        if not pid and self._workspace is not None:
+            try:
+                active = self._workspace.active_page()
+                pid = str(getattr(active, "page_id", "") or "")
+            except Exception:
+                pid = ""
+        return catalog.discover_for_page(pid, workspace=self._workspace)
+
+    def run_external_analysis(
+        self,
+        analysis_id: str,
+        page_id: Optional[str] = None,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        open_view: bool = True,
+        activate: bool = True,
+    ) -> Dict[str, Any]:
+        catalog = getattr(self, "analysis_catalog", None)
+        if catalog is None:
+            return {"ok": False, "code": ErrorCode.PLUGIN_PROVIDER_MISSING.value, "message": "外部能谱分析目录未初始化。"}
+        pid = str(page_id or "")
+        if not pid and self._workspace is not None:
+            active = self._workspace.active_page()
+            pid = str(getattr(active, "page_id", "") or "")
+        return catalog.run_analysis(
+            analysis_id,
+            pid,
+            params=params,
+            workspace=self._workspace,
+            data=self._data,
+            open_view=open_view,
+            activate=activate,
+        )
+
+    def recompute_external_analysis(
+        self,
+        result_page_id: str,
+        *,
+        params_override: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        catalog = getattr(self, "analysis_catalog", None)
+        if catalog is None:
+            return {"ok": False, "code": ErrorCode.PLUGIN_PROVIDER_MISSING.value, "message": "外部能谱分析目录未初始化。"}
+        return catalog.recompute_analysis_page(
+            result_page_id,
+            params_override=params_override,
+            workspace=self._workspace,
+            data=self._data,
+        )
 
 
 __all__ = ["SpectralRuntime"]

@@ -39,11 +39,17 @@ from PyQt5.QtWidgets import (
 import bandscope.ui.theme as theme
 from bandscope.builtin.shell.topics import EVENT_UPDATES_SOURCE_CHANGED
 from bandscope.contracts.errors import ErrorCode
-from bandscope.contracts.services import CORE_UPDATES
+from bandscope.contracts.services import (
+    CORE_UPDATES,
+    EVENT_KERNEL_EXTENSIONS_CHANGED,
+    EVENT_KERNEL_PLUGIN_RESUMED,
+    EVENT_KERNEL_PLUGIN_SUSPENDED,
+)
 from bandscope.contracts.ui import CommandReceipt
 
 #: 内核可选的插件管理服务 ID（R1 内核就绪后注册即可被自动发现）。
 KERNEL_PLUGIN_ADMIN_SERVICE = "kernel.plugin_admin"
+KERNEL_EXTENSION_CATALOG_SERVICE = "kernel.extension_catalog"
 
 #: 更新服务切换官方目录来源时发布的事件主题（由 builtin.updates 发布）。
 UPDATE_SOURCE_CHANGED_TOPIC = EVENT_UPDATES_SOURCE_CHANGED
@@ -222,6 +228,21 @@ class PluginAdminBackend:
 
     def uninstall(self, plugin_id: str) -> CommandReceipt:
         return self._unsupported("卸载插件")
+
+    def preview_impact(self, plugin_id: str, *, action: str = "disable") -> Dict[str, Any]:
+        return {
+            "plugin_id": str(plugin_id),
+            "action": str(action),
+            "direct_dependents": [],
+            "indirect_dependents": [],
+            "suspend_order": [],
+            "degraded_contributions": [],
+            "running_tasks": [],
+            "requires_confirmation": False,
+        }
+
+    def extension_catalog_snapshot(self) -> Dict[str, Any]:
+        return {"points": [], "contributions": []}
 
     def import_project_folder(self, directory: str) -> CommandReceipt:
         return self._unsupported("从文件夹导入插件工程")
@@ -539,17 +560,59 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
             return self._unsupported("安装插件包")
         return _coerce_receipt(result)
 
-    def set_enabled(self, plugin_id: str, enabled: bool) -> CommandReceipt:
-        result = self._delegate(("set_enabled", "set_plugin_enabled"), str(plugin_id), bool(enabled))
-        if result is None:
-            return self._unsupported("启用 / 停用插件")
-        return _coerce_receipt(result)
+    def set_enabled(self, plugin_id: str, enabled: bool, *, confirmed: bool = False) -> CommandReceipt:
+        admin = self._kernel_admin()
+        if admin is not None:
+            for name in ("set_enabled", "set_plugin_enabled"):
+                fn = getattr(admin, name, None)
+                if callable(fn):
+                    try:
+                        sig = inspect.signature(fn)
+                        if "confirmed" in sig.parameters:
+                            return _coerce_receipt(fn(str(plugin_id), bool(enabled), confirmed=bool(confirmed)))
+                    except Exception:
+                        pass
+                    return _coerce_receipt(fn(str(plugin_id), bool(enabled)))
+        return self._unsupported("启用 / 停用插件")
 
-    def uninstall(self, plugin_id: str) -> CommandReceipt:
-        result = self._delegate(("uninstall", "remove_plugin"), str(plugin_id))
-        if result is None:
-            return self._unsupported("卸载插件")
-        return _coerce_receipt(result)
+    def uninstall(self, plugin_id: str, *, confirmed: bool = False) -> CommandReceipt:
+        admin = self._kernel_admin()
+        if admin is not None:
+            for name in ("uninstall", "remove_plugin"):
+                fn = getattr(admin, name, None)
+                if callable(fn):
+                    try:
+                        sig = inspect.signature(fn)
+                        if "confirmed" in sig.parameters:
+                            return _coerce_receipt(fn(str(plugin_id), confirmed=bool(confirmed)))
+                    except Exception:
+                        pass
+                    return _coerce_receipt(fn(str(plugin_id)))
+        return self._unsupported("卸载插件")
+
+    def preview_impact(self, plugin_id: str, *, action: str = "disable") -> Dict[str, Any]:
+        admin = self._kernel_admin()
+        if admin is not None:
+            fn = getattr(admin, "preview_impact", None)
+            if callable(fn):
+                try:
+                    raw = fn(str(plugin_id), action=str(action))
+                    if isinstance(raw, Mapping):
+                        return dict(raw)
+                except Exception:
+                    pass
+        return super().preview_impact(plugin_id, action=action)
+
+    def extension_catalog_snapshot(self) -> Dict[str, Any]:
+        cat = self._service(KERNEL_EXTENSION_CATALOG_SERVICE)
+        if cat is not None and hasattr(cat, "snapshot"):
+            try:
+                raw = cat.snapshot()
+                if isinstance(raw, Mapping):
+                    return dict(raw)
+            except Exception:
+                pass
+        return super().extension_catalog_snapshot()
 
     def import_project_folder(self, directory: str) -> CommandReceipt:
         result = self._delegate(("import_project_folder", "import_project"), str(directory))
@@ -737,13 +800,32 @@ class PluginManagerPage(QWidget):
         if self._subscriptions:
             return
         handler = self._on_update_source_changed
+        self_ref = weakref.ref(self)
         for subscribe in self._catalog_source_subscribers():
+            subscribed_any = False
             try:
                 disposable = subscribe(UPDATE_SOURCE_CHANGED_TOPIC, handler)
+                if disposable is not None:
+                    self._subscriptions.append(disposable)
+                    subscribed_any = True
             except Exception:
-                continue
-            if disposable is not None:
-                self._subscriptions.append(disposable)
+                pass
+            for topic in (
+                EVENT_KERNEL_EXTENSIONS_CHANGED,
+                EVENT_KERNEL_PLUGIN_SUSPENDED,
+                EVENT_KERNEL_PLUGIN_RESUMED,
+            ):
+                try:
+                    disp = subscribe(
+                        topic,
+                        lambda _payload=None, _self=self_ref: _self()._refresh() if _self() is not None else None,
+                    )
+                    if disp is not None:
+                        self._subscriptions.append(disp)
+                        subscribed_any = True
+                except Exception:
+                    pass
+            if subscribed_any:
                 return
 
     def _release_catalog_source_subscription(self) -> None:
@@ -879,11 +961,103 @@ class PluginManagerPage(QWidget):
         self.details.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
         layout.addWidget(self.details)
 
+        self.installed_extension_details = QLabel("", self)
+        self.installed_extension_details.setObjectName("InstalledPluginExtensionDetails")
+        self.installed_extension_details.setWordWrap(True)
+        self.installed_extension_details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.installed_extension_details.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        layout.addWidget(self.installed_extension_details)
+        self.table.itemSelectionChanged.connect(self._update_installed_extension_details)
+
         self.hint = QLabel("", self)
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
         layout.addWidget(self.hint)
         return page
+
+    def extension_details_for(self, plugin_id: str) -> Dict[str, Any]:
+        """汇总指定插件的「定义的扩展点」「提供的功能」「需要的依赖」与恢复操作提示。"""
+        pid = str(plugin_id or "").strip()
+        try:
+            snap = self._backend.extension_catalog_snapshot()
+        except Exception:
+            snap = {}
+        points = [
+            p for p in (snap.get("points") or ())
+            if isinstance(p, Mapping) and str(p.get("owner_plugin_id") or "") == pid
+        ]
+        contribs = [
+            c for c in (snap.get("contributions") or ())
+            if isinstance(c, Mapping) and str(c.get("owner_plugin_id") or "") == pid
+        ]
+        deps: List[str] = []
+        recovery_hint = ""
+        for info in self._installed:
+            if info.plugin_id == pid:
+                if "暂停" in info.resolved_status():
+                    recovery_hint = "恢复其所需的依赖插件后，本插件会自动恢复运行。"
+                break
+        for c in contribs:
+            if not c.get("available", True) and c.get("unavailable_reason"):
+                deps.append(f"{c.get('point_id')}（{c.get('unavailable_reason')}）")
+            elif c.get("point_id"):
+                deps.append(str(c.get("point_id")))
+        return {
+            "plugin_id": pid,
+            "defined_points": points,
+            "provided_contributions": contribs,
+            "dependencies": deps,
+            "recovery_hint": recovery_hint,
+        }
+
+    def _update_installed_extension_details(self) -> None:
+        if not hasattr(self, "installed_extension_details"):
+            return
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self._installed):
+            self.installed_extension_details.setText("")
+            return
+        info = self._installed[row]
+        details = self.extension_details_for(info.plugin_id)
+        defined_text = "、".join(
+            f"{p.get('point_id')} v{p.get('version', '1.0')}" for p in details["defined_points"]
+        ) or "无"
+        provided_text = "、".join(
+            f"{c.get('contribution_id')}（{'可用' if c.get('available', True) else c.get('unavailable_reason', '不可用')}）"
+            for c in details["provided_contributions"]
+        ) or "无"
+        deps_text = "、".join(details["dependencies"]) or "无"
+        lines = [
+            f"定义的扩展点：{defined_text}",
+            f"提供的功能：{provided_text}",
+            f"需要的依赖：{deps_text}",
+        ]
+        if details["recovery_hint"]:
+            lines.append(f"恢复操作：{details['recovery_hint']}")
+        self.installed_extension_details.setText("\n".join(lines))
+
+    @staticmethod
+    def format_impact_confirmation(plugin_id: str, action_label: str, impact: Mapping[str, Any]) -> str:
+        """把内核预检结果格式化为区分「整体暂停」「单项不可用」和「运行中任务」的确认文案。"""
+        lines = [f"确定{action_label}插件「{plugin_id}」？"]
+        suspend_all = list(impact.get("suspend_order") or ())
+        if not suspend_all:
+            suspend_all = list(impact.get("direct_dependents") or ()) + list(impact.get("indirect_dependents") or ())
+        degraded = list(impact.get("degraded_contributions") or ())
+        tasks = list(impact.get("running_tasks") or ())
+        if suspend_all:
+            lines.append("将整体暂停以下依赖插件：" + "、".join(str(p) for p in suspend_all))
+        if degraded:
+            labels = [
+                f"{item.get('contribution_id') or item.get('point_id')}（{item.get('owner_plugin_id', '')}）"
+                if isinstance(item, Mapping)
+                else str(item)
+                for item in degraded
+            ]
+            lines.append("以下可选功能将变为单项不可用：" + "、".join(labels))
+        if tasks:
+            lines.append(f"当前有 {len(tasks)} 个关联计算任务正在运行，切换前将安全等待或按选择取消。")
+        return "\n".join(lines)
 
     def _build_catalog_tab(self) -> QWidget:
         page = QWidget(self)
@@ -1387,22 +1561,47 @@ class PluginManagerPage(QWidget):
         self._refresh_catalog(force=False)
         return receipt
 
+    def _call_backend_with_optional_confirmed(self, fn: Callable[..., Any], *args: Any, confirmed: bool) -> Any:
+        try:
+            sig = inspect.signature(fn)
+            if "confirmed" in sig.parameters:
+                return fn(*args, confirmed=bool(confirmed))
+        except Exception:
+            pass
+        return fn(*args)
+
     def _on_toggle(self, plugin_id: str, enabled: bool) -> None:
         action = "停用" if enabled else "启用"
-        if not self._confirm("停用插件" if enabled else "启用插件", f"确定{action}插件「{plugin_id}」？"):
+        impact: Dict[str, Any] = {}
+        if enabled:
+            try:
+                impact = self._backend.preview_impact(plugin_id, action="disable") or {}
+            except Exception:
+                impact = {}
+        prompt = self.format_impact_confirmation(plugin_id, action, impact) if enabled else f"确定{action}插件「{plugin_id}」？"
+        if not self._confirm("停用插件" if enabled else "启用插件", prompt):
             return
         try:
-            receipt = self._backend.set_enabled(plugin_id, not enabled)
+            receipt = self._call_backend_with_optional_confirmed(
+                self._backend.set_enabled, plugin_id, not enabled, confirmed=True
+            )
         except Exception as exc:  # noqa: BLE001
             receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
         self._report_receipt("停用插件" if enabled else "启用插件", receipt)
         self._refresh()
 
     def _on_uninstall(self, plugin_id: str, name: str) -> None:
-        if not self._confirm("卸载插件", f"确定卸载插件「{name}」（{plugin_id}）？"):
+        try:
+            impact = self._backend.preview_impact(plugin_id, action="uninstall") or {}
+        except Exception:
+            impact = {}
+        prompt = self.format_impact_confirmation(f"{name}（{plugin_id}）", "卸载", impact)
+        if not self._confirm("卸载插件", prompt):
             return
         try:
-            receipt = self._backend.uninstall(plugin_id)
+            receipt = self._call_backend_with_optional_confirmed(
+                self._backend.uninstall, plugin_id, confirmed=True
+            )
         except Exception as exc:  # noqa: BLE001
             receipt = CommandReceipt(False, "plugin_admin_failed", str(exc))
         self._report_receipt("卸载插件", receipt)

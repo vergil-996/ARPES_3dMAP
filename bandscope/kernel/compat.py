@@ -20,8 +20,13 @@ from packaging.version import InvalidVersion, Version
 from bandscope.contracts.errors import ErrorCode, LegacyPluginRejected
 from bandscope.contracts.plugin import API_VERSION
 
-#: 内核目标应用版本。Wave 1–4 契约按 2.0.0 判定；Wave 5 由 R0 切换版本号。
-KERNEL_APP_VERSION = "2.0.5"
+#: 内核目标应用版本。
+KERNEL_APP_VERSION = "2.0.7"
+
+#: 引入 ``extensions`` 扩展声明段与 ``contributes.source_transforms`` 的最低宿主版本。
+EXTENSIONS_MIN_APP_VERSION = "2.0.6"
+#: 最后一个不支持 ``extensions`` 段与 ``contributes.source_transforms`` 的旧版宿主。
+PRE_EXTENSIONS_APP_VERSION = "2.0.5"
 
 #: 内核支持的插件协议版本集合（首版只支持 2.0）。
 SUPPORTED_API_VERSIONS: Tuple[str, ...] = (API_VERSION,)
@@ -89,6 +94,72 @@ def parse_requires_app(value: Any) -> AppRequirement:
 def version_declaration_accepts(declared: Any, target: str) -> bool:
     """判断一条版本声明（裸版本或范围）是否接受 ``target``。"""
     return parse_requires_app(declared).accepts(str(target))
+
+
+def requires_app_excludes_version(requires_app: Any, excluded_version: str) -> bool:
+    """判断 ``requires_app`` 是否合法且明确排除指定旧宿主版本。"""
+    req = parse_requires_app(requires_app)
+    if not req.valid:
+        return False
+    return not req.accepts(str(excluded_version))
+
+
+def requires_app_at_least(requires_app: Any, min_version: str) -> bool:
+    """判断 ``requires_app`` 是否合法且要求宿主版本不低于 ``min_version``（防止绕过如 ``>=2.0.0,!=2.0.5``）。"""
+    req = parse_requires_app(requires_app)
+    if not req.valid:
+        return False
+    target = sortable_version(min_version)
+    if target is None:
+        return False
+    if req.exact:
+        return req.version is not None and req.version >= target
+    assert req.specifier is not None
+    has_lower_bound = False
+    for spec in req.specifier:
+        op = spec.operator
+        raw_v = spec.version
+        if op in (">=", "~="):
+            v = sortable_version(raw_v)
+            if v is not None and v >= target:
+                has_lower_bound = True
+        elif op == ">":
+            v = sortable_version(raw_v)
+            if v is not None and (
+                v >= target
+                or (
+                    len(target.release) >= 3
+                    and len(v.release) >= 3
+                    and v.release[:2] == target.release[:2]
+                    and v.release[2] >= target.release[2] - 1
+                )
+            ):
+                has_lower_bound = True
+        elif op in ("==", "===") and not raw_v.endswith(".*"):
+            v = sortable_version(raw_v)
+            if v is not None and v >= target:
+                has_lower_bound = True
+    if not has_lower_bound:
+        return False
+    probes = ["0.0.1", "1.0.0"]
+    if len(target.release) >= 3:
+        major, minor, patch = target.release[0], target.release[1], target.release[2]
+        for p in range(0, patch):
+            probes.append(f"{major}.{minor}.{p}")
+    return all(not req.accepts(p) for p in probes)
+
+
+def evaluate_extension_version_compat(accepts: Any, point_version: Any) -> Tuple[bool, str]:
+    """检查贡献声明的 ``accepts`` 范围是否兼容扩展点定义版本。"""
+    req = parse_requires_app(accepts)
+    if not req.valid:
+        return False, f"无效的版本范围 {accepts!r}：{req.error}"
+    pv = sortable_version(point_version)
+    if pv is None:
+        return False, f"无效的扩展点版本 {point_version!r}"
+    if not req.accepts(str(pv)):
+        return False, f"扩展点版本 {pv} 不满足贡献要求的 {req.describe()}"
+    return True, ""
 
 
 def is_supported_api_version(value: Any) -> bool:
@@ -160,8 +231,10 @@ def check_legacy(
     requires_app = payload.get("requires_app")
     if isinstance(requires_app, str) and requires_app.strip():
         requirement = parse_requires_app(requires_app)
-        if not requirement.accepts(str(app_version)):
-            return LegacyPluginRejected(legacy_message(api_version))
+        if requirement.valid and not requirement.accepts(str(app_version)):
+            return LegacyPluginRejected(
+                f"该插件需要主程序 {requirement.describe()}，当前为 {app_version}。"
+            )
     return None
 
 

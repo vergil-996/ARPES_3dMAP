@@ -252,18 +252,104 @@ class _HarnessContext:
     def settings_store(self) -> PluginSettingsStore:
         return self._instance._kernel._settings_for(self.plugin_id)
 
+    @property
+    def extensions(self) -> Any:
+        if not self._instance.active:
+            raise StalePluginInstanceError(f"插件实例 {self.plugin_id} 已停用")
+        return self._instance._kernel._extensions_hub(self._instance)
+
 
 class HarnessKernel:
     """最小内核替身：服务注册表、扩展点、事件总线与插件实例生命周期。"""
 
     def __init__(self, *, data_root: Optional[Path] = None) -> None:
         self._services: Dict[str, Tuple[Any, HarnessPluginInstance]] = {}
+        self._defined_points: Dict[str, Any] = {}
+        self._managed_contribs: Dict[str, Dict[str, Any]] = {}
+        self._ext_subscribers: Dict[str, List[Tuple[Callable[..., None], HarnessPluginInstance]]] = {}
         self._contributions: Dict[str, List[Tuple[Any, HarnessPluginInstance]]] = {}
         self._subscribers: Dict[str, List[Tuple[Callable[..., None], HarnessPluginInstance]]] = {}
         self._events: List[Tuple[str, Mapping[str, Any]]] = []
         self._settings: Dict[str, HarnessSettingsStore] = {}
         self._instances: List[HarnessPluginInstance] = []
         self._data_root = Path(data_root) if data_root else Path(".local") / "harness-data"
+
+    def _extensions_hub(self, instance: HarnessPluginInstance) -> Any:
+        kernel = self
+
+        class _Hub:
+            def define_point(self, point_id: str, *, version: str, description: str = "", **kwargs: Any) -> Disposable:
+                from bandscope.contracts.plugin import ExtensionPointDescriptor
+                desc = ExtensionPointDescriptor(
+                    point_id=point_id, version=version, owner_plugin_id=instance.plugin_id, description=description
+                )
+                kernel._defined_points[point_id] = desc
+                def _rel() -> None:
+                    if kernel._defined_points.get(point_id) is desc:
+                        kernel._defined_points.pop(point_id, None)
+                return instance._track(Disposable(_rel, label=f"define_point:{point_id}"))
+
+            def register(self, point_id: str, contribution_id: str, handler: Callable[..., Any], **kwargs: Any) -> Disposable:
+                from bandscope.contracts.plugin import ExtensionContributionDescriptor
+                desc = ExtensionContributionDescriptor(
+                    point_id=point_id,
+                    contribution_id=contribution_id,
+                    version=str(kwargs.get("version", "1.0")),
+                    owner_plugin_id=instance.plugin_id,
+                    display_name=str(kwargs.get("display_name", "")),
+                    description=str(kwargs.get("description", "")),
+                    param_version=str(kwargs.get("param_version", "1")),
+                    accepts=str(kwargs.get("accepts", "")),
+                    entry=str(kwargs.get("entry", "")),
+                    applicable_dims=tuple(kwargs.get("applicable_dims", ()) or ()),
+                    metadata=dict(kwargs.get("metadata") or {}),
+                )
+                bucket = kernel._managed_contribs.setdefault(point_id, {})
+                bucket[contribution_id] = (desc, handler, instance)
+                def _rel() -> None:
+                    cur = kernel._managed_contribs.get(point_id, {})
+                    if cur.get(contribution_id) and cur[contribution_id][2] is instance:
+                        cur.pop(contribution_id, None)
+                return instance._track(Disposable(_rel, label=f"ext:{point_id}:{contribution_id}"))
+
+            def list_points(self, *, available_only: bool = False) -> Sequence[Any]:
+                return tuple(kernel._defined_points.values())
+
+            def get_point(self, point_id: str) -> Any:
+                return kernel._defined_points.get(point_id)
+
+            def list(self, point_id: str, *, available_only: bool = True) -> Sequence[Any]:
+                return tuple(rec[0] for rec in kernel._managed_contribs.get(point_id, {}).values())
+
+            def resolve(self, point_id: str, contribution_id: str) -> Any:
+                rec = kernel._managed_contribs.get(point_id, {}).get(contribution_id)
+                if rec is None:
+                    raise KeyError(f"{point_id}/{contribution_id}")
+                desc, handler, owner = rec
+                class _Handle:
+                    descriptor = desc
+                    def is_valid(self) -> bool:
+                        return owner.active and kernel._managed_contribs.get(point_id, {}).get(contribution_id) is rec
+                    def invoke(self, request: Any = None, *, cancel: Any = None, progress: Any = None, **kw: Any) -> Any:
+                        if not self.is_valid():
+                            raise StalePluginInstanceError("句柄已失效")
+                        return handler(request, cancel=cancel, progress=progress, **kw)
+                _Handle.point_id = point_id
+                _Handle.contribution_id = contribution_id
+                _Handle.owner_plugin_id = owner.plugin_id
+                _Handle.owner_token = owner.instance_token
+                return _Handle()
+
+            def subscribe(self, point_id: str, handler: Callable[[Mapping[str, Any]], None]) -> Disposable:
+                bucket = kernel._ext_subscribers.setdefault(point_id, [])
+                pair = (handler, instance)
+                bucket.append(pair)
+                def _rel() -> None:
+                    if pair in bucket:
+                        bucket.remove(pair)
+                return instance._track(Disposable(_rel, label=f"ext_sub:{point_id}"))
+
+        return _Hub()
 
     # -- 生命周期 -----------------------------------------------------
     def activate(

@@ -13,6 +13,7 @@ from bandscope.contracts.services import (
     CORE_CANVAS,
     CORE_WORKSPACE,
     EVENT_DATA_SOURCE_LOADED,
+    EVENT_KERNEL_EXTENSIONS_CHANGED,
     EVENT_WORKSPACE_FOCUS_CHANGED,
     EVENT_WORKSPACE_PAGE_DELETED,
     EVENT_WORKSPACE_PAGE_UPDATED,
@@ -399,7 +400,9 @@ class DisplayControlsPlugin(BandScopePlugin):
         self._state = state
         self._ctx = ctx
         state.set_preview_scheduler(self._schedule_preview_refresh)
+        state.colormap_catalog.register_with_kernel(ctx)
         ctx.register_service(STATE_SERVICE_ID, state, version="2.0")
+        ctx.subscribe(EVENT_KERNEL_EXTENSIONS_CHANGED, self._on_extensions_changed)
         ctx.contribute(EXT_PAGE_TYPES, HomePageProvider())
         for contribution in build_slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
@@ -420,6 +423,14 @@ class DisplayControlsPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, binder._on_page_deleted)
         self._seed_focus(ctx, state)
         state.attach_interval_binder(binder)
+
+    def _on_extensions_changed(self, payload: Optional[Mapping[str, Any]] = None) -> None:
+        if self._state is None:
+            return
+        try:
+            self._state.refresh_colormaps()
+        except Exception:
+            pass
 
     def _seed_focus(self, ctx: PluginContext, state: DisplayControlsService) -> None:
         workspace = None

@@ -1352,6 +1352,73 @@ class UpdateService:
             "signature_path": signature_result,
         }
 
+    # -- 插件升级影响预览与安全切换（阶段 4D） ----------------------------------
+
+    def preview_plugin_upgrade_impact(
+        self,
+        plugin_id: str,
+        *,
+        plugin_manager: Any = None,
+        target_version: str = "",
+        target_manifest: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """组合官方目录兼容性与内核依赖/运行任务预检，供更新前向用户展示完整影响。"""
+        pid = str(plugin_id or "").strip()
+        if not pid:
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "plugin_id 不能为空。"}
+        impact: Dict[str, Any] = {
+            "ok": True,
+            "plugin_id": pid,
+            "target_version": str(target_version or ""),
+            "direct_dependents": [],
+            "indirect_dependents": [],
+            "suspend_order": [],
+            "degraded_contributions": [],
+            "running_tasks": [],
+            "requires_confirmation": False,
+        }
+        if plugin_manager is not None and hasattr(plugin_manager, "preview_impact"):
+            try:
+                raw = plugin_manager.preview_impact(pid, action="upgrade")
+                if isinstance(raw, Mapping):
+                    impact.update(dict(raw))
+                    impact["ok"] = True
+            except Exception as exc:
+                impact["ok"] = False
+                impact["code"] = ErrorCode.INVALID_PARAMS.value
+                impact["message"] = f"无法计算更新影响：{exc}"
+                return impact
+        if isinstance(target_manifest, Mapping):
+            impact["target_requires_app"] = str(target_manifest.get("requires_app") or "")
+        return impact
+
+    def upgrade_plugin_package(
+        self,
+        package_path: Any,
+        *,
+        plugin_manager: Any,
+        signature_path: Any = None,
+        task_mode: str = "wait",
+        drain_timeout: float = 10.0,
+        confirmed: bool = False,
+    ) -> Any:
+        """在保留来源/验签/防降级规则的前提下，经安全排空协议执行插件包升级（失败自动回滚）。"""
+        if plugin_manager is None or not hasattr(plugin_manager, "install_package"):
+            return {
+                "ok": False,
+                "code": ErrorCode.INPUT_UNAVAILABLE.value,
+                "message": "内核插件管理器不可用。",
+            }
+        kwargs: Dict[str, Any] = {
+            "replace": True,
+            "task_mode": str(task_mode or "wait"),
+            "drain_timeout": float(drain_timeout),
+            "confirmed": bool(confirmed),
+        }
+        if signature_path is not None:
+            kwargs["signature_path"] = signature_path
+        return plugin_manager.install_package(package_path, **kwargs)
+
     # -- 健康与关闭 -------------------------------------------------------
 
     def create_settings_page(self, parent: Any = None, _ctx: Any = None) -> Any:

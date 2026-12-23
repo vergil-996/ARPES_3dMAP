@@ -80,5 +80,14 @@
     "read_data",
     "workspace_write"
   ],
+  "extensions": {
+    "defines": [
+      {
+        "id": "ext.spectral_analyses",
+        "version": "1.0",
+        "description": "按页面语义、选区和维度发现的外部能谱分析动作"
+      }
+    ]
+  },
   "selftest": {}
 }

@@ -75,7 +75,12 @@ class DenoiseManifestTests(unittest.TestCase):
         self.assertEqual(contributes["ui_slots"], ["anchor:card.denoise"])
         self.assertEqual(
             set(contributes["agent_tools"]),
-            {"builtin.denoise.apply_pipeline", "builtin.denoise.pipeline_state", "builtin.denoise.update_node"},
+            {
+                "builtin.denoise.apply_pipeline",
+                "builtin.denoise.list_methods",
+                "builtin.denoise.pipeline_state",
+                "builtin.denoise.update_node",
+            },
         )
 
     def test_entry_symbol_exists(self):
@@ -127,7 +132,12 @@ class DenoiseActivationTests(unittest.TestCase):
         tools = {tool.tool_id: tool for tool in kernel.contributions(EXT_AGENT_TOOLS)}
         self.assertEqual(
             set(tools),
-            {"builtin.denoise.apply_pipeline", "builtin.denoise.pipeline_state", "builtin.denoise.update_node"},
+            {
+                "builtin.denoise.apply_pipeline",
+                "builtin.denoise.list_methods",
+                "builtin.denoise.pipeline_state",
+                "builtin.denoise.update_node",
+            },
         )
         for tool in tools.values():
             self.assertTrue((tool.handler is None) != (tool.command_id is None))

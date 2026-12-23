@@ -30,6 +30,10 @@ from bandscope.builtin.crop_selection.model import (
     SELECTION_ANCHOR_ID,
     SELECTION_TOOL_ID,
 )
+from bandscope.builtin.crop_selection.service import (
+    CROP_SELECTION_SERVICE,
+    CropSelectionService,
+)
 from bandscope.builtin.crop_selection.tools import (
     CropToolProvider,
     SelectionToolProvider,
@@ -228,6 +232,8 @@ class CropSelectionPlugin(BandScopePlugin):
         self._ctx = ctx
         manager = CropSelectionManager(ctx, plugin_id=ctx.plugin_id)
         self._manager = manager
+        self._service = CropSelectionService(manager, ctx)
+        ctx.register_service(CROP_SELECTION_SERVICE, self._service, version="2.0")
         crop_provider = CropToolProvider(manager)
         selection_provider = SelectionToolProvider(manager)
         self._providers = [crop_provider, selection_provider]
@@ -533,6 +539,10 @@ class CropSelectionPlugin(BandScopePlugin):
             ctx.contribute(EXT_AGENT_TOOLS, contribution)
 
     def deactivate(self) -> None:
+        service = getattr(self, "_service", None)
+        self._service = None
+        if service is not None:
+            service.close()
         manager = self._manager
         self._manager = None
         self._ctx = None

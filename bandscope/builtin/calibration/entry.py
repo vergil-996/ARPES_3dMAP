@@ -332,6 +332,7 @@ class CalibrationPlugin(BandScopePlugin):
         runtime = CalibrationRuntime(
             ctx, workspace=workspace, data=data, canvas=canvas, shell=shell
         )
+        runtime.solver_catalog.register_with_kernel(ctx)
         self._runtime = runtime
         register_runtime(ctx.instance_token, runtime)
         ctx.contribute(EXT_CANVAS_TOOLS, SliceCalibrationToolProvider(runtime.slice_controller))

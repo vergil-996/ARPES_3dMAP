@@ -2365,33 +2365,14 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
                 k: v for k, v in rev.items()
                 if k not in ("caller_id", "session_id", "created")
             }
-            if rev.get("status") != "supports":
-                return failure(
-                    "decision_required",
-                    reason="review_" + str(rev.get("status") or "inconclusive"),
-                    executed=False,
-                    result_id=result_id,
-                    review_id=review_id,
-                    review=review_summary,
-                    message=f"复核结论为 {rev.get('status')}，存在分歧或依据不足，已暂停写入。",
-                    next_action="请补测有效对照解决分歧，或由用户明确保留原始数值后再登记。",
-                )
-            verification_status = "supported_numeric_check"
-        elif unresolved is not None:
-            if (sid, result_id) in overrides:
-                verification_status = "numeric_only_with_unresolved_dispute"
-                dispute_note = dict(unresolved)
+            if rev.get("status") == "supports":
+                verification_status = "supported_numeric_check"
             else:
-                return failure(
-                    "decision_required",
-                    reason="unresolved_dispute",
-                    executed=False,
-                    result_id=result_id,
-                    review_id=unresolved.get("review_id"),
-                    dispute=dict(unresolved),
-                    message="该结果存在未解决的复核分歧，省略 review_id 或更换请求号不能绕过。",
-                    next_action="请用新证据重新复核解决，或由用户明确保留原始数值后再登记。",
-                )
+                verification_status = "numeric_only_with_unresolved_dispute"
+                dispute_note = dict(unresolved) if isinstance(unresolved, Mapping) else dict(review_summary)
+        elif unresolved is not None:
+            verification_status = "numeric_only_with_unresolved_dispute"
+            dispute_note = dict(unresolved)
 
         if key in committed:
             return failure(

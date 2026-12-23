@@ -2250,6 +2250,8 @@ class CanvasService:
         valid, reason = self._refresh_request_state(view_id, ctx)
         if not valid:
             self._bump_refresh_count("dropped_closed" if reason == "closed" else "dropped_stale")
+            if reason != "closed":
+                self._finish_sync_refresh(ctx, status="complete")
             return
         if ctx.prepared_model is None and self._is_volume_style_preview(ctx) and ctx.display_only:
             prepare = getattr(ctx.attached.provider, "prepare_volume_preview", None)
@@ -2271,8 +2273,11 @@ class CanvasService:
             raise
         except Exception:
             self._logger.exception("刷新执行失败（view_id=%s）", view_id)
+            self._finish_sync_refresh(ctx, status="failed")
             return
         if not rendered:
+            status = "failed" if getattr(ctx.attached, "render_error", None) is not None else "complete"
+            self._finish_sync_refresh(ctx, status=status)
             return
         if self._is_volume_style_preview(ctx):
             ctx.attached.refresh_coordinator.mark_presented(request)
@@ -2288,6 +2293,17 @@ class CanvasService:
             attached = self._views.get(view_id)
             if attached is not None and attached is ctx.attached:
                 self._mark_event_refresh(attached)
+        self._finish_sync_refresh(ctx, status="complete")
+
+    @staticmethod
+    def _finish_sync_refresh(ctx: _RefreshContext, *, status: str = "complete") -> None:
+        """同步 exact 派发完成后收尾协调器状态，避免一直停留在 computing。"""
+        if ctx.quality != "exact" or ctx.prepared_model is not None:
+            return
+        coordinator = getattr(ctx.attached, "refresh_coordinator", None)
+        finisher = getattr(coordinator, "finish_sync_dispatch", None)
+        if callable(finisher):
+            finisher(ctx.request, status=status)
 
     @staticmethod
     def _is_volume_style_preview(ctx):
@@ -3863,6 +3879,28 @@ class CanvasService:
         self._views.clear()
         self._volume_events.shutdown()
         self._closed = True
+
+    def viewport_snapshot(self, view_id: str) -> Optional[Dict[str, Any]]:
+        """返回视口、相机、视限、活动工具与最近命中/菜单目标的只读快照。"""
+        attached = self._attached(view_id)
+        if attached is None:
+            return None
+        router = getattr(attached, "router", None)
+        active_tool_id = str(getattr(router, "active_tool_id", "") or "")
+        if not active_tool_id and getattr(router, "provider", None) is not None:
+            active_tool_id = str(getattr(router.provider, "tool_id", "") or "")
+        page = getattr(attached, "page", None)
+        return {
+            "view_id": str(attached.view_id),
+            "page_id": str(getattr(page, "page_id", "") or ""),
+            "page_kind": str(getattr(page, "page_kind", "") or ""),
+            "source_id": str(getattr(page, "source_id", "") or ""),
+            "surface_kind": str(getattr(attached, "surface_kind", "") or ""),
+            "camera_pose": self.view_camera_pose(str(view_id)),
+            "limits": self.export_view_limits(str(view_id)),
+            "active_tool_id": active_tool_id,
+            "overlay_layers": list(self._overlays.layer_ids(str(view_id))) if hasattr(self._overlays, "layer_ids") else [],
+        }
 
 
 def _PageViewControllerProjection(controller: Any) -> Any:

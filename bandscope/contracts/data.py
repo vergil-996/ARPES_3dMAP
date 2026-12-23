@@ -240,6 +240,95 @@ class NumericVolumeResult:
 
 
 @dataclass(frozen=True)
+class DatasetCandidate:
+    """数据文件中的一个独立数据集候选（一个文件可包含多组独立数据集）。"""
+
+    dataset_key: str
+    display_name: str
+    shape: Tuple[int, ...] = ()
+    dims: Tuple[str, ...] = ()
+    axes_preview: Tuple[str, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "dataset_key": self.dataset_key,
+            "display_name": self.display_name,
+            "shape": list(self.shape),
+            "dims": list(self.dims),
+            "axes_preview": list(self.axes_preview),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class ReaderProbeResult:
+    """文件格式探测结果（支持多个读取器同时匹配时由用户显式选择）。"""
+
+    reader_id: str
+    display_name: str
+    can_read: bool
+    priority: int = 0
+    datasets: Tuple[DatasetCandidate, ...] = ()
+    reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "reader_id": self.reader_id,
+            "display_name": self.display_name,
+            "can_read": bool(self.can_read),
+            "priority": int(self.priority),
+            "datasets": [item.to_dict() for item in self.datasets],
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class PreparedDatasetResult:
+    """外部数据读取器解析出的单组只读数据结果（由宿主统一走登记与轴分配）。"""
+
+    array: np.ndarray
+    axes: Tuple[AxisSpec, ...] = ()
+    scan: Optional[ScanAxisSpec] = None
+    dataset_key: str = ""
+    display_name: str = ""
+    reader_id: str = ""
+    reader_version: str = ""
+    reader_params: Mapping[str, Any] = field(default_factory=dict)
+    file_digest: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "array", as_readonly(self.array))
+
+
+@dataclass(frozen=True)
+class SourceProvenanceSpec:
+    """数据源的稳定读取身份（配方复现按文件内容、读取器、数据集键与轴签名校验）。"""
+
+    reader_id: str
+    reader_version: str
+    dataset_key: str = ""
+    reader_params: Mapping[str, Any] = field(default_factory=dict)
+    file_path: str = ""
+    file_digest: str = ""
+    shape: Tuple[int, ...] = ()
+    axis_signatures: Tuple[Mapping[str, Any], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "reader_id": self.reader_id,
+            "reader_version": self.reader_version,
+            "dataset_key": self.dataset_key,
+            "reader_params": dict(self.reader_params),
+            "file_path": self.file_path,
+            "file_digest": self.file_digest,
+            "shape": list(self.shape),
+            "axis_signatures": [dict(item) for item in self.axis_signatures],
+        }
+
+
+@dataclass(frozen=True)
 class SourceReceipt:
     """数据源操作的结构化回执。"""
 

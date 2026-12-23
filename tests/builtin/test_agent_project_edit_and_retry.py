@@ -143,17 +143,23 @@ class ProjectEditingAcceptanceTests(unittest.TestCase):
             self.assertNotIn("search_project_files", pool)
             self.assertNotIn("edit_project_file", pool)
 
-        # Analysis session rejected
+        # Analysis session rejects authoring search/edit, while read-only read_project_file is allowed
         s_ana = h.agent.create_session("ana", work_mode="analysis", activate=False)
         for name, args in [
             ("search_project_files", {"project_id": pid_a, "query": "refresh"}),
-            ("read_project_file", {"project_id": pid_a, "path": "entry.py", "start_line": 1, "end_line": 1}),
             ("edit_project_file", {"project_id": pid_a, "path": "entry.py", "baseline": digest_a,
                                    "request_id": "r1", "edits": [{"old_text": "slot_a", "new_text": "slot_x"}]}),
         ]:
             res = h.agent.execute_tool(name, args, session_id=s_ana.id)
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "not_authorized")
+        ana_read = h.agent.execute_tool(
+            "read_project_file",
+            {"project_id": pid_a, "path": "entry.py", "start_line": 1, "end_line": 1},
+            session_id=s_ana.id,
+        )
+        self.assertTrue(ana_read["ok"], ana_read)
+        self.assertEqual(s_ana.project_id, "")
 
         # Chat-only rejected
         s_chat, _ = h.new_authoring_session(pid_a)
@@ -162,18 +168,40 @@ class ProjectEditingAcceptanceTests(unittest.TestCase):
             res = h.agent.execute_tool("search_project_files", {"project_id": pid_a, "query": "refresh"}, session_id=s_chat.id)
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "not_authorized")
+            res_read = h.agent.execute_tool(
+                "read_project_file",
+                {"project_id": pid_a, "path": "entry.py", "start_line": 1, "end_line": 1},
+                session_id=s_chat.id,
+            )
+            self.assertFalse(res_read["ok"])
+            self.assertEqual(res_read["error_code"], "not_authorized")
         finally:
             h.agent.config.chat_only = False
 
-        # Unbound authoring session rejected (cannot infer from cards/args)
+        # Unbound authoring session allows read-only reference search/read without binding,
+        # while edit_project_file is strictly rejected.
         s_unbound, ctrl_unbound = h.new_authoring_session("")
         res = h.agent.execute_tool("search_project_files", {"project_id": pid_a, "query": "refresh"}, session_id=s_unbound.id)
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["error_code"], "not_authorized")
-        self.assertEqual(res["reason"], "project_not_bound")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(s_unbound.project_id, "")
+        res_edit_unbound = h.agent.execute_tool("edit_project_file", {
+            "project_id": pid_a, "path": "entry.py", "baseline": digest_a, "request_id": "r-unbound",
+            "edits": [{"old_text": "slot_a", "new_text": "slot_x"}],
+        }, session_id=s_unbound.id)
+        self.assertFalse(res_edit_unbound["ok"])
+        self.assertEqual(res_edit_unbound["error_code"], "not_authorized")
+        self.assertEqual(res_edit_unbound["reason"], "project_not_bound")
 
-        # Cross-project call rejected
+        # Cross-project read/search allowed without switching target; cross-project edit rejected
         s_auth, ctrl_auth = h.new_authoring_session(pid_a)
+        self.assertTrue(h.agent.execute_tool(
+            "search_project_files", {"project_id": pid_b, "query": "refresh"}, session_id=s_auth.id
+        )["ok"])
+        self.assertTrue(h.agent.execute_tool(
+            "read_project_file", {"project_id": pid_b, "path": "entry.py", "start_line": 1, "end_line": 2},
+            session_id=s_auth.id,
+        )["ok"])
+        self.assertEqual(s_auth.project_id, pid_a)
         res = h.agent.execute_tool("edit_project_file", {
             "project_id": pid_b, "path": "entry.py", "baseline": digest_b, "request_id": "r-cross",
             "edits": [{"old_text": "slot_b", "new_text": "hacked"}],
@@ -547,10 +575,6 @@ class ProjectEditingAcceptanceTests(unittest.TestCase):
                 # Ambiguous single-line edit -> multiple_matches
                 tool_calls_seen.append("edit_ambiguous")
                 return _reply(calls=[
-                    _call("chk-a5", "check_requirements", {
-                        "scope_version": 1, "goal": "修复 entry.py 中的两处问题",
-                        "completion_basis": "精确替换后静态检查通过", "key_choices": [], "ready": True,
-                    }),
                     _call("t3", "edit_project_file", {
                         "project_id": pid, "path": "entry.py", "baseline": state["digest"], "request_id": "e-amb",
                         "edits": [{"old_text": "self.refresh()", "new_text": "self.refresh(force=True)"}],
@@ -939,10 +963,6 @@ class ModelRetryAcceptanceTests(unittest.TestCase):
                     req_calls[0] += 1
                     if req_calls[0] == 1:
                         return _reply(calls=[
-                            _call("chk-n3", "check_requirements", {
-                                "scope_version": 1, "goal": "修改 fn 返回值",
-                                "completion_basis": "文件修改为 return 2", "key_choices": [], "ready": True,
-                            }),
                             _call("e1", "edit_project_file", {
                                 "project_id": pid, "path": "entry.py", "baseline": digest, "request_id": "n3-edit",
                                 "edits": [{"old_text": "return 1", "new_text": "return 2"}],

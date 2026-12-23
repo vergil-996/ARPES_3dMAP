@@ -146,10 +146,39 @@ def _run_interaction(config: Mapping[str, Any]) -> Dict[str, Any]:
         else:
             runtime.configure_policy({})
             boot_summary = {"ok": True, "healthy": True, "safe_mode": False, "activated": []}
-        runtime.register_catalog_entry(
-            discovery_module.DiscoveredPlugin(manifest=manifest, directory=project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
-        )
-        instance = runtime.activate_manifest(manifest, project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+        # 支持双工程/多工程离屏联测：先登记并按依赖顺序激活全部伴随工程与主工程
+        companion_entries = []
+        for raw_cdir in config.get("companion_dirs") or ():
+            cdir = Path(str(raw_cdir))
+            cloaded = manifest_module.load_manifest_dir(cdir, origin=PluginOrigin.LOCAL_UNSIGNED)
+            if not cloaded.ok or cloaded.manifest is None:
+                return {"ok": False, "passed": False, "error": f"加载伴随工程清单失败：{cloaded.message}"}
+            companion_entries.append((cloaded.manifest, cdir))
+            runtime.register_catalog_entry(
+                discovery_module.DiscoveredPlugin(manifest=cloaded.manifest, directory=cdir, origin=PluginOrigin.LOCAL_UNSIGNED)
+            )
+        if not companion_entries:
+            runtime.register_catalog_entry(
+                discovery_module.DiscoveredPlugin(manifest=manifest, directory=project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+            )
+            instance = runtime.activate_manifest(manifest, project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+        else:
+            runtime.register_catalog_entry(
+                discovery_module.DiscoveredPlugin(manifest=manifest, directory=project_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+            )
+            all_items = {m.id: (m, d) for m, d in companion_entries}
+            all_items[manifest.id] = (manifest, project_dir)
+            from bandscope.kernel.lifecycle import resolve_activation_order
+
+            active_manifests = [inst.manifest for inst in runtime.instances() if inst.manifest is not None]
+            order = resolve_activation_order(active_manifests + [m for m, _d in all_items.values()])
+            if not order.ok:
+                return {"ok": False, "passed": False, "error": f"多工程依赖排序失败：{order.message}"}
+            for item_id in order.order:
+                if item_id in all_items and runtime.active_instance(item_id) is None:
+                    item_manifest, item_dir = all_items[item_id]
+                    runtime.activate_manifest(item_manifest, item_dir, origin=PluginOrigin.LOCAL_UNSIGNED)
+            instance = runtime.active_instance(manifest.id)
         driver = SelftestDriver(runtime, plugin_id=plugin_id, plugin_manifest=manifest, plugin_dir=project_dir)
         script_path = project_dir / ui_selftest_rel
         if not script_path.is_file():

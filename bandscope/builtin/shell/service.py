@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import Qt
@@ -154,6 +154,9 @@ class _Command:
     handler: Callable[..., Any]
     shortcut: str = ""
     when: Optional[VisibilityPredicate] = None
+    owner_plugin_id: str = ""
+    description: str = ""
+    params_schema: Mapping[str, Any] = field(default_factory=dict)
 
 
 class ShellService:
@@ -185,6 +188,7 @@ class ShellService:
         self._render_status_phase = "complete"
         self._render_status_backend = ""
         self._status_subscriptions: Dict[str, Any] = {}
+        self._status_view_id = ""
         self._page_order_restore_signatures: set = set()
         self._restoring_page_order = False
         self._closing_main_window = False
@@ -287,8 +291,23 @@ class ShellService:
             except Exception:
                 continue
 
-    def _on_kernel_plugin_event(self, _payload: Any = None) -> None:
+    def _on_kernel_plugin_event(self, payload: Any = None) -> None:
+        if isinstance(payload, Mapping) and payload.get("reason"):
+            pid = str(payload.get("plugin_id") or "").strip()
+            if pid:
+                self._unregister_owner_commands(pid)
         self.refresh_slots()
+
+    def _unregister_owner_commands(self, owner_plugin_id: str) -> int:
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return 0
+        removed = 0
+        for cid in [k for k, cmd in list(self._commands.items()) if cmd.owner_plugin_id == owner]:
+            self._commands.pop(cid, None)
+            self._remove_shortcut(cid)
+            removed += 1
+        return removed
 
     # -- 主题 -------------------------------------------------------------
 
@@ -567,6 +586,8 @@ class ShellService:
         *,
         shortcut: str = "",
         when: Optional[VisibilityPredicate] = None,
+        description: str = "",
+        params_schema: Optional[Mapping[str, Any]] = None,
     ) -> Disposable:
         cid = str(command_id or "").strip()
         if not cid:
@@ -575,21 +596,62 @@ class ShellService:
             raise ValueError(f"命令已注册：{cid}")
         if not callable(handler):
             raise TypeError("命令处理器必须可调用")
+        owner = str(current_caller_plugin_id() or "")
         entry = _Command(
             command_id=cid,
             title=str(title or cid),
             handler=handler,
             shortcut=str(shortcut or ""),
             when=when,
+            owner_plugin_id=owner,
+            description=str(description or ""),
+            params_schema=dict(params_schema or {}),
         )
         self._commands[cid] = entry
         self._install_shortcut(entry)
 
         def release() -> None:
-            if self._commands.pop(cid, None) is not None:
+            if self._commands.get(cid) is entry:
+                self._commands.pop(cid, None)
                 self._remove_shortcut(cid)
 
         return Disposable(release, label=f"shell.command:{cid}")
+
+    def is_command_available(self, command_id: str) -> Tuple[bool, str]:
+        entry = self._commands.get(str(command_id or ""))
+        if entry is None:
+            return False, f"未注册的命令：{command_id}"
+        if entry.when is not None and not entry.when.matches(self.workspace_context()):
+            return False, f"当前界面状态下命令不可用：{entry.title}"
+        return True, ""
+
+    def describe_command(self, command_id: str) -> Optional[Dict[str, Any]]:
+        entry = self._commands.get(str(command_id or ""))
+        if entry is None:
+            return None
+        available, reason = self.is_command_available(entry.command_id)
+        return {
+            "command_id": entry.command_id,
+            "title": entry.title,
+            "description": entry.description,
+            "shortcut": entry.shortcut,
+            "owner_plugin_id": entry.owner_plugin_id,
+            "params_schema": dict(entry.params_schema),
+            "available": available,
+            "unavailable_reason": reason,
+        }
+
+    def list_commands(self, *, available_only: bool = False) -> Tuple[Dict[str, Any], ...]:
+        """公开业务命令目录（含所属插件、快捷键、可用状态与不可用原因）。"""
+        items: List[Dict[str, Any]] = []
+        for cid in sorted(self._commands):
+            desc = self.describe_command(cid)
+            if desc is None:
+                continue
+            if available_only and not desc["available"]:
+                continue
+            items.append(desc)
+        return tuple(items)
 
     def _install_shortcut(self, entry: _Command) -> None:
         if not entry.shortcut or self._window is None:
@@ -1198,26 +1260,56 @@ class ShellService:
     def _on_coordinator_failed(self, _request: Any = None, _message: str = "") -> None:
         self.set_render_status("failed")
 
+    def _release_stale_status_subscriptions(self, keep_view_id: str = "") -> None:
+        for subscribed_id in list(self._status_subscriptions):
+            if keep_view_id and subscribed_id == keep_view_id:
+                continue
+            disposable = self._status_subscriptions.pop(subscribed_id, None)
+            if disposable is None:
+                continue
+            release = getattr(disposable, "release", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception:
+                    pass
+
     def _ensure_status_monitor(self, ctx: WorkspaceContext) -> None:
         canvas = self._get_service(CORE_CANVAS)
         view_id = str(getattr(ctx, "view_id", "") or "")
+        prev_view_id = self._status_view_id
+        if prev_view_id and prev_view_id != view_id:
+            self._release_stale_status_subscriptions(keep_view_id=view_id)
+            self._status_view_id = view_id
+            if self._render_status_phase != "complete":
+                self._render_status_phase = "complete"
         if canvas is None or not view_id:
             return
         subscriber = getattr(canvas, "subscribe_refresh_status", None)
         if not callable(subscriber):
             return
         if view_id in self._status_subscriptions:
+            self._status_view_id = view_id
             return
         try:
             disposable = subscriber(
                 view_id,
-                self._on_coordinator_status_changed,
-                self._on_coordinator_failed,
+                lambda phase, backend="", vid=view_id: (
+                    self._on_coordinator_status_changed(phase, backend)
+                    if self._status_view_id in ("", vid)
+                    else None
+                ),
+                lambda request=None, message="", vid=view_id: (
+                    self._on_coordinator_failed(request, message)
+                    if self._status_view_id in ("", vid)
+                    else None
+                ),
             )
         except Exception:
             return
         if disposable is None:
             return
+        self._status_view_id = view_id
         self._status_subscriptions[view_id] = disposable
 
     def _refresh_status_window(self) -> None:

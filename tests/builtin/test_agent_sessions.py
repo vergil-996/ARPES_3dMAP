@@ -36,6 +36,22 @@ from bandscope.builtin.agent.sessions import (
 
 
 class SessionStoreTests(unittest.TestCase):
+    def test_execution_plan_requires_current_task_recipient_and_settled_card(self):
+        session = Session(recipient_key="a" * 32)
+        session.task = {"session_id": session.id, "id": "task1", "state": "paused"}
+        plan = {"goal": "核对数据", "steps": [{"text": "查看工作区"}]}
+        receipt = {"kind": "tool", "name": "present_plan", "origin": "agent",
+                   "recipient_key": session.recipient_key, "task_id": "task1",
+                   "result": {"ok": True, "approved": True, "plan": plan}}
+        session.entries = [receipt]
+        self.assertEqual(session.task_execution_plan(), plan)
+        for newer in ({"kind": "plan", "status": "open"}, dict(receipt, task_id="task2"),
+                      dict(receipt, recipient_key="b" * 32), dict(receipt, origin="mcp"),
+                      dict(receipt, result={"ok": True, "decision": "revise"})):
+            with self.subTest(newer=newer):
+                session.entries = [receipt, newer]
+                self.assertIsNone(session.task_execution_plan())
+
     def test_disk_list_reuses_only_unchanged_unloaded_session_summaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, writer = SessionStore(tmp), SessionStore(tmp)

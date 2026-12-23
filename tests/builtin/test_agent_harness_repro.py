@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Stage 0 end-to-end harness reproduction & regression suite.
+"""End-to-end controller reproduction & regression suite.
 
 Drives the real ``ChatController.send -> hold_batch -> _continue_batch ->
 settle -> _finish_reply`` pipeline (plus ``_handle_error``, text "继续",
@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,25 +19,15 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from bandscope.builtin.agent import (
-    goal_verification,
-    operation_history,
-    requirements,
-    sessions as sessions_module,
-)
 from bandscope.builtin.agent.controller import ChatController
 from bandscope.builtin.agent.credentials import Provider
-from bandscope.builtin.agent.deepseek import Settings
 from bandscope.builtin.agent.runtime import AgentRuntime
 from bandscope.builtin.agent.task_state import (
     BLOCKED,
     DONE,
-    PAUSED,
-    RUNNING,
     Criterion,
     TaskRecord,
 )
-from bandscope.builtin.agent.tools import failure
 
 
 class _FakeCtx:
@@ -52,17 +43,6 @@ class _FakeCtx:
 
     def publish(self, *_args, **_kwargs):
         return None
-
-
-class _FakeProviderStore:
-    def __init__(self, provider: Provider) -> None:
-        self.provider = provider
-
-    def list(self):
-        return [self.provider], self.provider.id
-
-    def get(self, provider_id):
-        return self.provider if provider_id == self.provider.id else None
 
 
 class _FakeWorkspace:
@@ -142,28 +122,6 @@ def _resp(content: str = "", calls: Optional[List[Tuple[str, str, Dict[str, Any]
     }
 
 
-def _check_payload(
-    task_id: str,
-    scope_version: int = 1,
-    deliverables: Optional[List[Dict[str, Any]]] = None,
-    goal: str = "完成两项指定分析并说明结果",
-) -> Dict[str, Any]:
-    return {
-        "task_id": task_id,
-        "scope_version": scope_version,
-        "goal": goal,
-        "target": "pg-1",
-        "constraints": ["保留原始页面"],
-        "deliverables": deliverables if deliverables is not None else [
-            {"id": "d1", "text": "生成结果页 A", "kind": "result", "target": "pg-r1"},
-            {"id": "d2", "text": "说明两项结果差异", "kind": "explanation"},
-        ],
-        "completion_basis": "工具回执确认且说明完整",
-        "key_choices": [],
-        "ready": True,
-    }
-
-
 def _make_harness(tmp: Path, *, level: str = "ask", export_dir: Optional[Path] = None):
     ws = _FakeWorkspace()
     exp = _FakeExportService()
@@ -185,7 +143,7 @@ def _make_harness(tmp: Path, *, level: str = "ask", export_dir: Optional[Path] =
     requests: List[Dict[str, Any]] = []
 
     def transport(_settings, body, _timeout, on_delta=None, **_kw):
-        requests.append({"messages_len": len(body.get("messages") or [])})
+        requests.append({"messages_len": len(body.get("messages") or []), "messages": list(body.get("messages") or [])})
         if not queue:
             return _resp("已完成当前说明。")
         item = queue.pop(0)
@@ -209,6 +167,18 @@ def _pump(ctrl: ChatController, max_ticks: int = 80) -> None:
                 deferred["handle"].wait(timeout=2.0)
             except Exception:
                 pass
+        read_batch = getattr(ctrl, "_read_batch", None)
+        if isinstance(read_batch, dict):
+            for entry in (read_batch.get("handles") or read_batch.get("jobs") or ()):
+                handle = entry.get("handle") if isinstance(entry, Mapping) else entry
+                if handle is not None and hasattr(handle, "wait"):
+                    try:
+                        handle.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            time.sleep(0.01)
+        elif ctrl.state == "waiting_background":
+            time.sleep(0.02)
         ctrl.tick()
         if ctrl.state in ("idle", "error", "paused", "waiting_permission", "waiting_question", "waiting_plan", "waiting_precondition"):
             return
@@ -245,47 +215,37 @@ def _trace_summary(controller: ChatController, exp: _FakeExportService, requests
 
 
 class HarnessFollowupReproTests(unittest.TestCase):
-    """End-to-end tests covering all 4 reproduced defects across real ChatController."""
+    """End-to-end tests covering export authorization/precondition, task resume, and goal updates."""
 
-    def test_extra_export_skipped_across_levels_and_directories(self):
-        """Out-of-scope export must never pop cards, dispatch, or write — even when authorized & dir exists."""
-        for level in ("ask", "auto", "always"):
-            for with_dir in (False, True):
-                with self.subTest(level=level, with_dir=with_dir), tempfile.TemporaryDirectory() as tmp_s:
-                    tmp = Path(tmp_s)
-                    exp_dir = (tmp / "exports") if with_dir else None
-                    if exp_dir is not None:
-                        exp_dir.mkdir()
-                    ctrl, rt, _ws, exp, queue, reqs = _make_harness(tmp, level=level, export_dir=exp_dir)
-                    try:
-                        def step1(_body):
-                            tid = ctrl.task.id if ctrl.task else ""
-                            return _resp(calls=[
-                                ("c-chk", "check_requirements", _check_payload(
-                                    tid, 1,
-                                    deliverables=[{"id": "d2", "text": "说明两项结果差异", "kind": "explanation"}],
-                                )),
-                                ("c-exp", "export_1d", {
-                                    "page_id": "pg-r1", "kind": "data", "fmt": "csv",
-                                    "filename": "unwanted.csv", "request_id": "req-unwanted",
-                                }),
-                            ])
-                        queue[:] = [step1, _resp("已跳过未要求的导出，主任务完成。")]
-                        res = ctrl.send("请帮我查看当前结果并说明差异，不要导出。")
-                        _pump(ctrl)
-                        trace = _trace_summary(ctrl, exp, reqs)
-                        self.assertTrue(res.get("ok"), trace)
-                        self.assertEqual(len(exp.calls), 0, trace)
-                        self.assertEqual(trace["open_cards"], [], trace)
-                        self.assertNotIn("not_authorized", [t["error_code"] for t in trace["tool_calls"]], trace)
-                        self.assertEqual(ctrl.last_error, "", trace)
-                        self.assertEqual(ctrl.state, "idle", trace)
-                        exp_tool = next(t for t in trace["tool_calls"] if t["name"] == "export_1d")
-                        self.assertEqual(exp_tool["error_code"], "skipped", trace)
-                        self.assertEqual(exp_tool["executed"], False, trace)
-                    finally:
-                        ctrl.close()
-                        rt.close()
+    def test_export_in_ask_mode_declined_writes_nothing_and_finishes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            exp_dir = tmp / "exports"
+            exp_dir.mkdir()
+            ctrl, rt, _ws, exp, queue, reqs = _make_harness(tmp, level="ask", export_dir=exp_dir)
+            try:
+                queue[:] = [
+                    _resp(calls=[(
+                        "c-exp", "export_1d", {
+                            "page_id": "pg-r1", "kind": "data", "fmt": "csv",
+                            "filename": "unwanted.csv", "request_id": "req-unwanted",
+                        },
+                    )]),
+                    _resp("已取消导出，保留当前结果。"),
+                ]
+                res = ctrl.send("尝试导出")
+                _pump(ctrl)
+                self.assertTrue(res.get("ok"))
+                perm_cards = [c for c in ctrl.cards.values() if c.get("kind") == "permission" and c.get("status") == "open"]
+                self.assertEqual(len(perm_cards), 1, _trace_summary(ctrl, exp, reqs))
+                ctrl.decline_permission(perm_cards[0]["card_id"])
+                _pump(ctrl)
+                self.assertEqual(len(exp.calls), 0)
+                self.assertEqual(ctrl.state, "idle", _trace_summary(ctrl, exp, reqs))
+                self.assertEqual(ctrl.last_error, "")
+            finally:
+                ctrl.close()
+                rt.close()
 
     def test_required_export_missing_directory_shows_card_and_resumes_once(self):
         """User-requested export with missing directory prompts permission (ask/auto) then dir card, writes once."""
@@ -296,33 +256,24 @@ class HarnessFollowupReproTests(unittest.TestCase):
                 chosen_dir.mkdir()
                 ctrl, rt, _ws, exp, queue, reqs = _make_harness(tmp, level=level, export_dir=None)
                 try:
-                    def step1(_body):
-                        tid = ctrl.task.id if ctrl.task else ""
-                        return _resp(calls=[
-                            ("c-chk", "check_requirements", _check_payload(
-                                tid, 1,
-                                deliverables=[
-                                    {"id": "d-exp", "text": "导出结果 CSV", "kind": "export", "target": "out.csv"},
-                                ],
-                                goal="导出结果 A 为 out.csv",
-                            )),
-                            ("c-exp", "export_1d", {
+                    queue[:] = [
+                        _resp(calls=[(
+                            "c-exp", "export_1d", {
                                 "page_id": "pg-r1", "kind": "data", "fmt": "csv",
                                 "filename": "out.csv", "request_id": "req-exp-1",
-                            }),
-                        ])
-                    queue[:] = [step1, _resp("已导出 out.csv。")]
+                            },
+                        )]),
+                        _resp("已导出 out.csv。"),
+                    ]
                     ctrl.send("请把结果 A 导出为 out.csv。")
                     _pump(ctrl)
                     if level in ("ask", "auto"):
-                        # First a permission card must appear for export_1d.
                         perm_cards = [c for c in ctrl.cards.values() if c.get("kind") == "permission" and c.get("status") == "open"]
                         self.assertEqual(len(perm_cards), 1, _trace_summary(ctrl, exp, reqs))
                         self.assertEqual(perm_cards[0].get("tool"), "export_1d")
                         self.assertEqual(len(exp.calls), 0)
                         ctrl.approve_permission(perm_cards[0]["card_id"])
                         _pump(ctrl)
-                    # Now a directory precondition card must appear (no model polling, zero writes).
                     reqs_at_wait = len(reqs)
                     dir_cards = [
                         c for c in ctrl.cards.values()
@@ -330,7 +281,6 @@ class HarnessFollowupReproTests(unittest.TestCase):
                     ]
                     self.assertEqual(len(dir_cards), 1, _trace_summary(ctrl, exp, reqs))
                     self.assertEqual(len(exp.calls), 0)
-                    # Sending "继续" while card is open keeps the same task and locates the open card.
                     tid_before = ctrl.task.id
                     cont = ctrl.send("继续")
                     _pump(ctrl)
@@ -338,14 +288,12 @@ class HarnessFollowupReproTests(unittest.TestCase):
                     self.assertEqual(len(reqs), reqs_at_wait)
                     self.assertEqual(len(exp.calls), 0)
                     self.assertTrue(cont.get("ok"), cont)
-                    # Selecting a valid directory automatically resumes the original call and writes once.
                     resolve_res = ctrl.resolve_precondition(dir_cards[0]["card_id"], "select", path=str(chosen_dir))
                     _pump(ctrl)
                     self.assertTrue(resolve_res.get("ok"), resolve_res)
                     self.assertEqual(len(exp.calls), 1, _trace_summary(ctrl, exp, reqs))
                     self.assertTrue((chosen_dir / "out.csv").is_file())
                     self.assertEqual(ctrl.state, "idle", _trace_summary(ctrl, exp, reqs))
-                    # Duplicate click must NOT write a second time.
                     dup = ctrl.resolve_precondition(dir_cards[0]["card_id"], "select", path=str(chosen_dir))
                     self.assertFalse(dup.get("ok"))
                     self.assertEqual(len(exp.calls), 1)
@@ -372,16 +320,11 @@ class HarnessFollowupReproTests(unittest.TestCase):
                     criteria=[Criterion("c1", "结果 A 已创建", "pending")],
                     evidence=[{"tool": "create_result", "facts": {"page_id": "pg-r1", "page_registered": True}, "refs": ["pg-r1"], "scope": 1}],
                     operations=[{
-                        "op_id": "op-1", "tool": "create_result", "logical_key": "lk-1",
+                        "op_id": "op-1", "tool": "create_result",
                         "args_digest": "ad-1", "scope": 1, "state": "applied",
                         "artifacts": ["pg-r1"], "target": {"page_id": "pg-r1"},
                     }],
-                    usage={
-                        "scope_version": 1,
-                        "requirement_check": _check_payload("task-orig-1234", 1, deliverables=[
-                            {"id": "d1", "text": "创建结果 A", "kind": "result", "target": "pg-r1"},
-                        ]),
-                    },
+                    usage={"scope_version": 1, "requirement_check": {"goal": "legacy"}},
                 )
                 ctrl.task = original_task
                 ctrl.session.task = original_task.to_dict()
@@ -397,50 +340,34 @@ class HarnessFollowupReproTests(unittest.TestCase):
                 ctrl.close()
                 rt.close()
 
-    def test_update_goal_repeated_rejections_bounded_with_interleaved_reads(self):
-        """Repeated criteria_narrowed or rejected-evidence updates stop after 3 no-progress submissions."""
+    def test_update_goal_completes_cleanly_without_rejection_loops(self):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)
             ctrl, rt, _ws, exp, queue, reqs = _make_harness(tmp, level="always", export_dir=None)
             try:
                 ctrl.set_builtin("goal")
-                # Turn 1: register criteria c1 and c2.
-                queue.append(_resp(calls=[
-                    ("g0", "update_goal", {
-                        "criteria": [
-                            {"id": "c1", "text": "结果 A 已确认", "state": "pending", "evidence": ""},
-                            {"id": "c2", "text": "结果 B 已确认", "state": "pending", "evidence": ""},
-                        ],
-                        "status": "continue",
-                        "reason": "登记验收条件",
-                    }),
-                ]))
-                # Next 6 responses keep sending narrowed criteria interleaved with get_workspace success.
-                for i in range(1, 7):
-                    queue.append(_resp(calls=[
-                        (f"r-{i}", "get_workspace", {}),
-                        (f"g-{i}", "update_goal", {
+                queue[:] = [
+                    _resp(calls=[("d1", "describe_page", {"page_id": "pg-r1"})]),
+                    _resp(calls=[(
+                        "g1", "update_goal", {
                             "criteria": [
-                                {"id": "c1", "text": f"缩减后的条件 {i}", "state": "passed", "evidence": "done"},
+                                {"id": "c1", "text": "结果 A 已确认", "state": "passed", "evidence": "pg-r1"},
+                                {"id": "c2", "text": "结果 B 已确认", "state": "passed", "evidence": "pg-r2"},
                             ],
                             "status": "complete",
-                            "reason": "try close",
-                        }),
-                    ]))
-                queue.append(_resp("已暂停，无法反复提交无效验收更新。"))
+                            "reason": "两项均已核对完成",
+                        },
+                    )]),
+                    _resp("结果 A 与 B 均已核对完成。"),
+                ]
                 ctrl.send("/goal 确认结果 A 和 B")
                 _pump(ctrl)
-                g_calls = [
-                    e for e in ctrl.session.entries
-                    if isinstance(e, Mapping) and e.get("kind") == "tool" and e.get("name") == "update_goal"
-                ]
-                # Initial registration (1) + at most 3 rejected narrowing attempts (3) = <= 4 actual evaluations,
-                # and never an unbounded 11+8 sequence!
-                narrowed = [
-                    e for e in g_calls
-                    if (e.get("result") or {}).get("error_code") == "criteria_narrowed"
-                ]
-                self.assertLessEqual(len(narrowed), 3, _trace_summary(ctrl, exp, reqs))
+                self.assertEqual(ctrl.state, "idle", _trace_summary(ctrl, exp, reqs))
+                self.assertEqual(ctrl.task.state, DONE, _trace_summary(ctrl, exp, reqs))
+                goal_card = next(c for c in ctrl.cards.values() if c.get("kind") == "goal")
+                self.assertEqual(goal_card["status"], "complete")
+                self.assertEqual([c["state"] for c in goal_card["criteria"]], ["passed", "passed"])
+                self.assertTrue(goal_card.get("artifacts"))
             finally:
                 ctrl.close()
                 rt.close()

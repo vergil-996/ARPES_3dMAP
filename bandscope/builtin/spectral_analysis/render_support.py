@@ -120,7 +120,10 @@ def enhancement_fields(
 
 
 def orient_fields(
-    fields: Optional[Mapping[str, Any]], array_shape: Sequence[int]
+    fields: Optional[Mapping[str, Any]],
+    array_shape: Sequence[int],
+    *,
+    transpose: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(fields, Mapping):
         return None
@@ -133,6 +136,12 @@ def orient_fields(
         try:
             arr = np.asarray(value)
         except Exception:
+            continue
+        if transpose is True:
+            if arr.ndim == 2 and (int(arr.shape[1]), int(arr.shape[0])) == shape:
+                result[key] = np.ascontiguousarray(arr.T)
+            continue
+        if transpose is False:
             continue
         if arr.shape == shape:
             continue
@@ -147,12 +156,13 @@ def integrate_metadata(
     context: Optional[Mapping[str, Any]] = None,
     *,
     base: Optional[Mapping[str, Any]] = None,
+    transpose_fields: Optional[bool] = None,
 ) -> Dict[str, Any]:
     style = resolved_style(params)
     meta = build_display_metadata(params, base=base)
     fields = enhancement_fields(context, params, style)
     if fields is not None:
-        oriented = orient_fields(fields, array_shape)
+        oriented = orient_fields(fields, array_shape, transpose=transpose_fields)
         meta["enhancement"] = oriented
         meta["local_enhancement"] = oriented
     return meta

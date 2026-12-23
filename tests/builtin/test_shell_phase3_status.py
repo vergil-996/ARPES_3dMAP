@@ -404,6 +404,41 @@ class StatusMonitorSubscriptionTests(_StatusCase):
         self.shell.shutdown()
         self.assertEqual(self.canvas.handle.releases, 1)
 
+    def test_status_monitor_resets_stale_computing_and_releases_on_view_switch(self):
+        self.shell.status_snapshot()
+        old_view_id, old_on_status, _old_on_failed = self.canvas.calls[0]
+        self.assertEqual(old_view_id, "v-mon")
+        old_on_status("computing", "")
+        self.assertEqual(self.shell.status_snapshot()["state_phase"], "computing")
+
+        # 切换到新视图：释放旧订阅、复位遗留 computing，且旧回调不再污染新视图。
+        new_view = SimpleNamespace(
+            view_id="v-other",
+            page_id="p-mon",
+            source_id="s1",
+            view_state=SimpleNamespace(value="bound"),
+            is_focused=True,
+        )
+        self.workspace.view = new_view
+        self.workspace.views = [new_view]
+        snapshot = self.shell.status_snapshot()
+        self.assertEqual(snapshot["state_phase"], "complete")
+        self.assertEqual(self.canvas.handle.releases, 1)
+        self.assertEqual(len(self.canvas.calls), 2)
+        self.assertEqual(self.canvas.calls[1][0], "v-other")
+
+        old_on_status("computing", "")
+        self.assertEqual(self.shell.status_snapshot()["state_phase"], "complete")
+
+        # 关闭所有视图：释放当前订阅并复位状态。
+        _new_vid, new_on_status, _new_on_failed = self.canvas.calls[1]
+        new_on_status("computing", "")
+        self.assertEqual(self.shell.status_snapshot()["state_phase"], "computing")
+        self.workspace.view = None
+        self.workspace.views = []
+        self.assertEqual(self.shell.status_snapshot()["state_phase"], "complete")
+        self.assertEqual(self.canvas.handle.releases, 2)
+
 
 class SplitterPersistenceTests(_StatusCase):
     def test_splitter_sizes_persist_and_restore_with_1x_right_limits(self):

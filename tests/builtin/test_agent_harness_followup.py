@@ -1,132 +1,35 @@
 # -*- coding: utf-8 -*-
-"""Comprehensive regression tests for Agent Harness Follow-up (Stages 1-4)."""
+"""Regression tests for precondition cards and simplified Agent Harness acceptance (A1-A9)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, List
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5 import QtWidgets
 
-from bandscope.builtin.agent import (
-    card_flow,
-    goal_verification,
-    operation_history,
-    requirements,
-)
+from bandscope.builtin.agent import operation_history
 from bandscope.builtin.agent.cards import make_card
 from bandscope.builtin.agent.controller import ChatController
+from bandscope.builtin.agent.credentials import Provider
 from bandscope.builtin.agent.deepseek import Settings, Turn
-from bandscope.builtin.agent.recovery import Recovery
-from bandscope.builtin.agent.task_state import (
-    BLOCKED,
-    DONE,
-    PASSED,
-    PAUSED,
-    PENDING,
-    RUNNING,
-    STOPPED,
-    Criterion,
-    TaskRecord,
-)
-from bandscope.builtin.agent.tools import Rejected, Tool, failure
+from bandscope.builtin.agent.runtime import AgentRuntime
+from bandscope.builtin.agent.task_state import DONE, PAUSED, RUNNING, TaskRecord
+from bandscope.builtin.agent.tools import Rejected, Tool
 
 from tests.builtin.test_agent_harness_repro import (
-    _check_payload,
+    _FakeCtx,
     _make_harness,
     _pump,
     _resp,
 )
-
-
-class Stage1NecessityAndErrorPropagationTests(unittest.TestCase):
-    def test_model_cannot_self_expand_export_deliverable_on_same_scope(self):
-        task = TaskRecord(id="t1", session_id="s1", scope_version=1, state=RUNNING)
-        ok1, rec1, _ = requirements.validate_check_payload(
-            task,
-            _check_payload("t1", 1, deliverables=[{"id": "d1", "text": "说明结果", "kind": "explanation"}]),
-        )
-        self.assertTrue(ok1)
-        requirements.apply_check_record(task, rec1)
-        # Model tries to sneak in an export deliverable on the SAME scope_version.
-        ok2, rec2, _ = requirements.validate_check_payload(
-            task,
-            _check_payload("t1", 1, deliverables=[
-                {"id": "d1", "text": "说明结果", "kind": "explanation"},
-                {"id": "d-sneak", "text": "偷偷导出", "kind": "export", "target": "sneak.csv"},
-            ]),
-        )
-        self.assertTrue(ok2)
-        requirements.apply_check_record(task, rec2)
-        # Still blocked!
-        blocked = requirements.check_call_necessity(task, "export_1d", {"filename": "sneak.csv"})
-        self.assertIsNotNone(blocked)
-        self.assertEqual(blocked["error_code"], "skipped")
-        self.assertEqual(blocked["reason"], "out_of_scope")
-        self.assertIs(blocked["executed"], False)
-
-    def test_recovery_preserves_stop_details_in_rejected_exception(self):
-        rec = Recovery()
-        rec.after(
-            "export_1d",
-            {"filename": "a.csv"},
-            failure(
-                "not_authorized",
-                reason="path_outside_directory",
-                message="目标路径超出已授权目录",
-                next_action="请换用目录内的简单文件名。",
-                executed=False,
-            ),
-        )
-        self.assertEqual(rec.stop, "not_authorized")
-        self.assertEqual(rec.last_stop_details["reason"], "path_outside_directory")
-        self.assertEqual(rec.last_stop_details["message"], "目标路径超出已授权目录")
-        self.assertEqual(rec.last_stop_details["tool"], "export_1d")
-        self.assertIs(rec.last_stop_details["executed"], False)
-
-        settings = Settings("sk-test", "http://localhost", "deepseek-chat")
-        turn = Turn(settings, {"t": Tool("t", {}, ())}, "go")
-        turn.recovery = rec
-        with self.assertRaises(Rejected) as ctx:
-            turn._request(None, lambda *a, **kw: None)
-        self.assertEqual(ctx.exception.code, "not_authorized")
-        self.assertEqual(ctx.exception.details.get("reason"), "path_outside_directory")
-        self.assertEqual(ctx.exception.details.get("message"), "目标路径超出已授权目录")
-
-    def test_local_skipped_and_recoverable_precondition_never_stop_turn(self):
-        rec = Recovery()
-        rec.after("export_1d", {}, failure("skipped", reason="out_of_scope", executed=False))
-        self.assertEqual(rec.stop, "")
-        self.assertFalse(rec.failed)
-        rec.after(
-            "export_1d",
-            {},
-            failure(
-                "not_authorized",
-                reason="directory_not_selected",
-                recoverable_by_user=True,
-                executed=False,
-            ),
-        )
-        self.assertEqual(rec.stop, "")
-        self.assertFalse(rec.failed)
-        # Non-recoverable path escape STILL stops the turn.
-        rec.after(
-            "export_1d",
-            {},
-            failure(
-                "not_authorized",
-                reason="path_outside_directory",
-                recoverable_by_user=False,
-                executed=False,
-            ),
-        )
-        self.assertEqual(rec.stop, "not_authorized")
+from tests.builtin.test_agent_support import probe_manifest
 
 
 class Stage1APreconditionCardTests(unittest.TestCase):
@@ -139,42 +42,33 @@ class Stage1APreconditionCardTests(unittest.TestCase):
             tmp = Path(tmp_s)
             ctrl, rt, _ws, exp, queue, _reqs = _make_harness(tmp, level="always", export_dir=None)
             try:
-                def step1(_body):
-                    tid = ctrl.task.id if ctrl.task else ""
-                    return _resp(calls=[
-                        ("c-chk", "check_requirements", _check_payload(
-                            tid, 1,
-                            deliverables=[{"id": "d-exp", "text": "导出结果 CSV", "kind": "export", "target": "out.csv"}],
-                            goal="导出结果 A 为 out.csv",
-                        )),
-                        ("c-exp", "export_1d", {
+                queue[:] = [
+                    _resp(calls=[(
+                        "c-exp", "export_1d", {
                             "page_id": "pg-r1", "kind": "data", "fmt": "csv",
                             "filename": "out.csv", "request_id": "req-exp-1",
-                        }),
-                    ])
-                queue[:] = [step1, _resp("已取消导出并保留结果。")]
+                        },
+                    )]),
+                    _resp("已取消导出并保留结果。"),
+                ]
                 ctrl.send("请把结果 A 导出为 out.csv。")
                 _pump(ctrl)
                 cards = [c for c in ctrl.cards.values() if c.get("family") == "precondition" and c.get("status") == "open"]
                 self.assertEqual(len(cards), 1)
                 card_id = cards[0]["card_id"]
-                # Raw host path never appears in card payload.
                 self.assertNotIn(str(tmp), json.dumps(cards[0], ensure_ascii=False))
-                # Invalid path keeps card open with inline error_message.
                 bad = ctrl.resolve_precondition(card_id, "select", path=str(tmp / "does-not-exist"))
                 self.assertFalse(bad.get("ok"))
                 self.assertEqual(bad.get("error_code"), "invalid_directory")
                 self.assertEqual(ctrl.cards[card_id]["status"], "open")
                 self.assertTrue(ctrl.cards[card_id].get("error_message"))
                 self.assertEqual(len(exp.calls), 0)
-                # Render widget and confirm title/error/buttons.
                 events = []
                 w = make_card(ctrl.cards[card_id], lambda *a, **kw: events.append((a, kw)))
                 self.assertEqual(w.confirm_button.text(), "选择目录…")
                 self.assertEqual(w.cancel_button.text(), "跳过本次导出")
                 self.assertTrue(w.error.text())
                 w.deleteLater()
-                # Skip cancels ONLY this export, writes 0 files, emits exact notice.
                 skip_res = ctrl.resolve_precondition(card_id, "skip")
                 _pump(ctrl)
                 self.assertEqual(skip_res.get("error_code"), "skipped")
@@ -182,16 +76,6 @@ class Stage1APreconditionCardTests(unittest.TestCase):
                 self.assertEqual(len(exp.calls), 0)
                 notices = [e.get("text", "") for e in ctrl.session.entries if e.get("kind") == "notice"]
                 self.assertTrue(any("已取消本次导出，文件未写出，已有结果已保留" in n for n in notices), notices)
-                # Cancellation persists on the matching deliverable so a silent retry is blocked.
-                retry_blocked = requirements.check_call_necessity(
-                    ctrl.task,
-                    "export_1d",
-                    {"page_id": "pg-r1", "kind": "data", "fmt": "csv", "filename": "out.csv"},
-                )
-                self.assertIsNotNone(retry_blocked)
-                self.assertEqual(retry_blocked["error_code"], "skipped")
-                self.assertEqual(retry_blocked["reason"], "out_of_scope")
-                self.assertIs(retry_blocked["executed"], False)
             finally:
                 ctrl.close()
                 rt.close()
@@ -203,27 +87,21 @@ class Stage1APreconditionCardTests(unittest.TestCase):
             chosen.mkdir()
             ctrl, rt, _ws, exp, queue, _reqs = _make_harness(tmp, level="always", export_dir=None)
             try:
-                def step1(_body):
-                    tid = ctrl.task.id if ctrl.task else ""
-                    return _resp(calls=[
-                        ("c-chk", "check_requirements", _check_payload(
-                            tid, 1,
-                            deliverables=[{"id": "d-exp", "text": "导出", "kind": "export", "target": "out.csv"}],
-                            goal="导出 out.csv",
-                        )),
-                        ("c-exp", "export_1d", {
+                queue[:] = [
+                    _resp(calls=[(
+                        "c-exp", "export_1d", {
                             "page_id": "pg-r1", "kind": "data", "fmt": "csv",
                             "filename": "out.csv", "request_id": "req-exp-1",
-                        }),
-                    ])
-                queue[:] = [step1, _resp("已完成。")]
+                        },
+                    )]),
+                    _resp("已完成。"),
+                ]
                 ctrl.send("导出 out.csv")
                 _pump(ctrl)
                 dir_card = next(
                     c for c in ctrl.cards.values()
                     if c.get("family") == "precondition" and c.get("status") == "open"
                 )
-                # User downgrades authorization while waiting on directory card.
                 rt.auth.set_level("ask")
                 res = ctrl.resolve_precondition(dir_card["card_id"], "select", path=str(chosen))
                 self.assertTrue(res.get("requires_ui_confirm"), res)
@@ -234,7 +112,6 @@ class Stage1APreconditionCardTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(perm_cards), 1)
                 self.assertEqual(ctrl.state, "waiting_permission")
-                # Approving the new permission card executes the export exactly once.
                 ctrl.approve_permission(perm_cards[0]["card_id"])
                 _pump(ctrl)
                 self.assertEqual(len(exp.calls), 1)
@@ -250,20 +127,14 @@ class Stage1APreconditionCardTests(unittest.TestCase):
             chosen.mkdir()
             ctrl, rt, _ws, exp, queue, _reqs = _make_harness(tmp, level="always", export_dir=None)
             try:
-                def step1(_body):
-                    tid = ctrl.task.id if ctrl.task else ""
-                    return _resp(calls=[
-                        ("c-chk", "check_requirements", _check_payload(
-                            tid, 1,
-                            deliverables=[{"id": "d-exp", "text": "导出", "kind": "export", "target": "out.csv"}],
-                            goal="导出 out.csv",
-                        )),
-                        ("c-exp", "export_1d", {
+                queue[:] = [
+                    _resp(calls=[(
+                        "c-exp", "export_1d", {
                             "page_id": "pg-r1", "kind": "data", "fmt": "csv",
                             "filename": "out.csv", "request_id": "req-exp-1",
-                        }),
-                    ])
-                queue[:] = [step1]
+                        },
+                    )]),
+                ]
                 ctrl.send("导出 out.csv")
                 _pump(ctrl)
                 card = next(c for c in ctrl.cards.values() if c.get("family") == "precondition")
@@ -278,148 +149,286 @@ class Stage1APreconditionCardTests(unittest.TestCase):
                 rt.close()
 
 
-class Stage3EvidenceAndIncrementalCriteriaTests(unittest.TestCase):
-    def test_incremental_updates_keep_omitted_criteria_and_reject_narrowing(self):
-        c1 = Criterion("c1", "结果 A 已生成", PENDING)
-        c2 = Criterion("c2", "结果 B 已说明", PENDING)
-        task = TaskRecord(id="t-goal", session_id="s1", state=RUNNING, scope_version=1)
-        goal_verification.add_evidence(task, {
-            "tool": "create_result",
-            "facts": {"page_id": "pg-a", "page_registered": True, "count": 42},
-            "refs": ["pg-a"],
-            "scope": 1,
-        })
-        ev_id = task.evidence[0]["ev_id"]
-        self.assertTrue(ev_id.startswith("ev-"))
+class HarnessSimplificationAcceptanceTests(unittest.TestCase):
+    """Acceptance tests covering scenarios A1-A8 of docs/plans/agent-harness-simplification.md."""
 
-        # Incremental update only touches c1 using host-issued ev_id; c2 stays intact.
-        out = goal_verification.evaluate_update_goal(
-            [c1, c2],
-            {
-                "updates": [{"id": "c1", "state": "passed", "evidence_refs": [ev_id]}],
-                "status": "continue",
-                "reason": "更新 c1",
-            },
-            task.evidence,
-            scope_version=1,
-        )
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["rejected"], [])
-        by_id = {c.id: c for c in out["criteria"]}
-        self.assertEqual(by_id["c1"].state, PASSED)
-        self.assertEqual(by_id["c1"].text, "结果 A 已生成")
-        self.assertEqual(by_id["c2"].state, PENDING)
-        self.assertEqual(by_id["c2"].text, "结果 B 已说明")
+    def _authoring_env(self, tmp: Path):
+        rt = AgentRuntime(_FakeCtx(tmp / "agent-data"), session_root=tmp / "sessions")
+        rt.auth.set_level("always")
+        provider = Provider("1" * 16, "offline", "http://localhost", "deepseek-chat", "sk-test")
+        rt.config.save(provider)
+        rt.config.set_active(provider.id)
+        queue: List[Any] = []
+        requests: List[Dict[str, Any]] = []
 
-        # Legacy full submission omitting c2 STILL triggers criteria_narrowed with minimal_example.
-        bad = goal_verification.evaluate_update_goal(
-            [c1, c2],
-            {
-                "criteria": [{"id": "c1", "text": "结果 A 已生成", "state": "passed", "evidence": ev_id}],
-                "status": "complete",
-                "reason": "try shrink",
-            },
-            task.evidence,
-            scope_version=1,
-        )
-        self.assertFalse(bad["ok"])
-        self.assertEqual(bad["error_code"], "criteria_narrowed")
-        self.assertIn("minimal_example", bad["receipt"])
-        self.assertIn("available_refs", bad["receipt"])
+        def transport(_settings, body, _timeout, on_delta=None, **_kw):
+            requests.append({"messages": list(body.get("messages") or []), "tools": list(body.get("tools") or [])})
+            item = queue.pop(0) if queue else _resp("完成。")
+            return item(body) if callable(item) else item
 
-    def test_diagnose_evidence_specific_reasons_and_no_cross_object_mixing(self):
-        items = [
-            {
-                "ev_id": "ev-a",
-                "tool": "create_result",
-                "facts": {"page_id": "pg-a", "page_registered": True, "count": 5},
-                "refs": ["pg-a"],
-                "scope": 1,
-            },
-            {
-                "ev_id": "ev-b",
-                "tool": "describe_page",
-                "facts": {"page_id": "pg-b", "page_registered": False},
-                "refs": ["pg-b"],
-                "scope": 1,
-            },
+        ctrl = ChatController(rt, config=rt.config, transport=transport)
+        ctrl.set_work_mode("authoring")
+        return ctrl, rt, queue, requests
+
+    def _seed_project(self, rt: AgentRuntime, project_id: str, entry_code: str = "def hello():\n    return 1\n"):
+        manifest = probe_manifest(project_id)
+        r1 = rt.projects.write_file(project_id, "plugin.json", json.dumps(manifest), "")
+        self.assertTrue(r1["ok"], r1)
+        r2 = rt.projects.write_file(project_id, "entry.py", entry_code, r1["project_digest"])
+        self.assertTrue(r2["ok"], r2)
+        return rt.projects.project_dir(project_id)
+
+    def test_a1_reference_project_read_and_search_never_binds_write_target(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            ctrl, rt, queue, _reqs = self._authoring_env(Path(tmp_s))
+            try:
+                self._seed_project(rt, "ref.demo", "def reference_fn():\n    return 42\n")
+                new_pid = "new.plugin"
+                queue[:] = [
+                    _resp(calls=[
+                        ("r-full", "read_project_file", {"project_id": "ref.demo", "path": "plugin.json"}),
+                        ("r-range", "read_project_file", {"project_id": "ref.demo", "path": "entry.py", "start_line": 1, "end_line": 2}),
+                        ("s-ref", "search_project_files", {"project_id": "ref.demo", "query": "reference_fn"}),
+                    ]),
+                    _resp(calls=[(
+                        "w-new", "write_project_file", {
+                            "project_id": new_pid, "path": "plugin.json",
+                            "content": json.dumps(probe_manifest(new_pid)), "baseline": "", "request_id": "create-new",
+                        },
+                    )]),
+                    _resp("已参考 ref.demo 创建 new.plugin。"),
+                ]
+                ctrl.send("参考 ref.demo 创建新插件 new.plugin")
+                _pump(ctrl)
+                self.assertEqual(ctrl.state, "idle", ctrl.last_error)
+                self.assertEqual(ctrl.session.project_id, new_pid)
+                self.assertTrue((rt.projects.project_dir(new_pid) / "plugin.json").is_file())
+                tool_results = {e["name"]: e["result"] for e in ctrl.session.entries if e.get("kind") == "tool"}
+                self.assertTrue(tool_results["read_project_file"]["ok"])
+                self.assertTrue(tool_results["search_project_files"]["ok"])
+                self.assertTrue(tool_results["write_project_file"]["ok"])
+            finally:
+                ctrl.close()
+                rt.close()
+
+    def test_a2_manifest_invalid_records_not_executed_and_allows_same_turn_retry(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            ctrl, rt, queue, _reqs = self._authoring_env(Path(tmp_s))
+            try:
+                pid = "probe.fix_manifest"
+                bad_manifest = json.dumps({"id": pid})  # missing required fields
+                good_manifest = json.dumps(probe_manifest(pid))
+                queue[:] = [
+                    _resp(calls=[(
+                        "w-bad", "write_project_file", {
+                            "project_id": pid, "path": "plugin.json",
+                            "content": bad_manifest, "baseline": "", "request_id": "m-bad",
+                        },
+                    )]),
+                    _resp(calls=[(
+                        "w-good", "write_project_file", {
+                            "project_id": pid, "path": "plugin.json",
+                            "content": good_manifest, "baseline": "", "request_id": "m-good",
+                        },
+                    )]),
+                    _resp("已修复清单并创建工程。"),
+                ]
+                ctrl.send("创建插件工程")
+                _pump(ctrl)
+                self.assertEqual(ctrl.state, "idle", ctrl.last_error)
+                self.assertEqual(ctrl.task.state, DONE)
+                self.assertTrue((rt.projects.project_dir(pid) / "plugin.json").is_file())
+                writes = [e for e in ctrl.session.entries if e.get("kind") == "tool" and e.get("name") == "write_project_file"]
+                self.assertEqual(len(writes), 2)
+                self.assertEqual(writes[0]["result"]["error_code"], "manifest_invalid")
+                self.assertIs(writes[0]["result"]["executed"], False)
+                self.assertTrue(writes[1]["result"]["ok"])
+                op_states = [op["state"] for op in ctrl.task.operations]
+                self.assertIn(operation_history.NOT_EXECUTED, op_states)
+                self.assertIn(operation_history.APPLIED, op_states)
+                self.assertNotIn(operation_history.UNKNOWN, op_states)
+                self.assertFalse(any(p.get("status") == "unverified" for p in (ctrl.task.pending or [])))
+            finally:
+                ctrl.close()
+                rt.close()
+
+    def test_a4_harness_forwards_repeated_calls_to_tool_idempotency(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            ctrl, rt, queue, _reqs = self._authoring_env(Path(tmp_s))
+            try:
+                pid = "probe.idemp"
+                pdir = self._seed_project(rt, pid, "x = 1\n")
+                ctrl.session.project_id = pid
+                digest = hashlib.sha256((pdir / "entry.py").read_bytes()).hexdigest()
+                edit_args = {
+                    "project_id": pid, "path": "entry.py", "baseline": digest, "request_id": "same-req",
+                    "edits": [{"old_text": "x = 1", "new_text": "x = 2"}],
+                }
+                queue[:] = [
+                    _resp(calls=[("e1", "edit_project_file", edit_args)]),
+                    # Same request_id -> tool layer replays cached receipt!
+                    _resp(calls=[("e2", "edit_project_file", edit_args)]),
+                    # New request_id with old baseline -> tool layer directly sees stale_baseline (NOT harness reuse)!
+                    _resp(calls=[("e3", "edit_project_file", dict(edit_args, request_id="new-req"))]),
+                    _resp("完成。"),
+                ]
+                ctrl.send("修改 entry.py")
+                _pump(ctrl)
+                self.assertEqual(ctrl.state, "idle", ctrl.last_error)
+                edits = [e["result"] for e in ctrl.session.entries if e.get("kind") == "tool" and e.get("name") == "edit_project_file"]
+                self.assertEqual(len(edits), 3)
+                self.assertTrue(edits[0]["ok"])
+                self.assertTrue(edits[1]["ok"])
+                self.assertTrue(edits[1].get("replayed"))
+                self.assertFalse(edits[2]["ok"])
+                self.assertEqual(edits[2]["error_code"], "conflict")
+            finally:
+                ctrl.close()
+                rt.close()
+
+    def test_a5_unknown_write_history_reported_without_blocking_restore_or_retry(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            ctrl, rt, queue, reqs = self._authoring_env(Path(tmp_s))
+            try:
+                pid = "probe.restore_unknown"
+                task = TaskRecord(
+                    id="task-unk-1",
+                    session_id=ctrl.session_id,
+                    work_mode="authoring",
+                    goal="继续创建插件",
+                    state=PAUSED,
+                    pending=[{
+                        "kind": "intent", "id": "intent-u1", "tool": "write_project_file",
+                        "project_id": pid, "path": "plugin.json", "status": "unverified",
+                    }],
+                    operations=[{
+                        "op_id": "op-u1", "tool": "write_project_file",
+                        "state": operation_history.UNKNOWN,
+                        "target": {"project_id": pid, "path": "plugin.json"},
+                    }],
+                )
+                ctrl.session.task = task.to_dict()
+                ctrl._save_session()
+                ctrl.close()
+
+                restored = ChatController(rt, session_id=ctrl.session_id, config=rt.config, transport=ctrl.transport)
+                queue[:] = [
+                    _resp(calls=[(
+                        "w-retry", "write_project_file", {
+                            "project_id": pid, "path": "plugin.json",
+                            "content": json.dumps(probe_manifest(pid)), "baseline": "", "request_id": "retry-after-unk",
+                        },
+                    )]),
+                    _resp("已核对并重新写入 plugin.json。"),
+                ]
+                res = restored.restore_continue()
+                self.assertTrue(res.get("ok"), res)
+                _pump(restored)
+                self.assertEqual(restored.state, "idle", restored.last_error)
+                self.assertTrue((rt.projects.project_dir(pid) / "plugin.json").is_file())
+                self.assertTrue(any(e.get("code") == "write_unknown_history" for e in restored.session.entries))
+                prompt_text = "\n".join(str(m.get("content") or "") for m in reqs[0]["messages"])
+                self.assertIn("write_project_file", prompt_text)
+                self.assertIn("plugin.json", prompt_text)
+                restored.close()
+            finally:
+                rt.close()
+
+    def test_a7_repeated_tool_errors_do_not_abort_turn_before_user_step_limit(self):
+        settings = Settings("sk-test", "http://localhost", "deepseek-chat")
+        tool = Tool("echo", {"text": {"type": "string"}}, ("text",))
+        turn = Turn(settings, {"echo": tool}, "go", steps=12)
+        responses = [
+            _resp(calls=[(f"bad-{i}", "echo", {})]) for i in range(8)
+        ] + [
+            _resp(calls=[("ok-1", "echo", {"text": "recovered"})]),
+            _resp("8 次错误后仍然成功恢复。"),
         ]
-        self.assertEqual(goal_verification.diagnose_evidence("", items)["reason"], "missing_evidence")
-        self.assertEqual(goal_verification.diagnose_evidence("已完成", items)["reason"], "forbidden_claim")
-        self.assertEqual(goal_verification.diagnose_evidence("", items, evidence_refs=["ev-missing"])["reason"], "ref_not_found")
-        self.assertEqual(
-            goal_verification.diagnose_evidence("pg-b", items, evidence_refs=["ev-a"])["reason"],
-            "object_mismatch",
-        )
-        # Claiming pg-b has count=5 (which belongs to pg-a!) must fail with missing_fact.
-        m_store = {"res-000001": {"session_id": "s1", "page_id": "pg-b", "revision": "r1"}}
-        self.assertEqual(
-            goal_verification.diagnose_evidence(
-                "res-000001", items, session_id="s1", measure_store=m_store,
-                page_revision=lambda _pid: "r2",
-            )["reason"],
-            "stale_version",
-        )
-        self.assertEqual(
-            goal_verification.diagnose_evidence(
-                "res-000001", items, session_id="s1", measure_store=m_store,
-                conflicts={("s1", "res-000001"): {"status": "disputed"}},
-            )["reason"],
-            "evidence_conflict",
-        )
 
-    def test_duplicate_and_unknown_ids_rejected(self):
-        c1 = Criterion("c1", "原条件", PENDING)
-        dup = goal_verification.evaluate_update_goal(
-            [c1],
-            {
-                "updates": [
-                    {"id": "c1", "state": "pending"},
-                    {"id": "c1", "state": "passed", "evidence": "x"},
-                ],
-                "status": "continue",
-                "reason": "dup",
-            },
-            [],
-        )
-        self.assertFalse(dup["ok"])
-        self.assertEqual(dup["receipt"]["reason"], "duplicate_criterion_id")
-        unk = goal_verification.evaluate_update_goal(
-            [c1],
-            {"updates": [{"id": "c999", "state": "pending"}], "status": "continue", "reason": "unk"},
-            [],
-        )
-        self.assertFalse(unk["ok"])
-        self.assertEqual(unk["receipt"]["reason"], "unknown_criterion_id")
+        def transport(_s, _b, _t, _cb=None):
+            return responses.pop(0)
 
+        class _Sess:
+            def __init__(self):
+                self.calls = []
 
-class Stage4BoundedVerificationRecoveryTests(unittest.TestCase):
-    def test_goal_gap_counter_not_reset_by_ok_true_or_unrelated_success_and_persists(self):
-        rec = Recovery()
-        # 1st rejected update (ok=True with rejected)
-        r1 = rec.record_goal_outcome("t1", 1, ["c1"], rejected=True, args={"updates": [{"id": "c1", "state": "passed", "evidence": "bad1"}]})
-        self.assertFalse(r1["paused"])
-        # Unrelated successful tool call must NOT reset goal gap counter!
-        rec.after("get_workspace", {}, {"ok": True})
-        rec.after("update_goal", {}, {"ok": True})
-        # 2nd rejected update (different wording)
-        r2 = rec.record_goal_outcome("t1", 1, ["c1"], rejected=True, args={"updates": [{"id": "c1", "state": "passed", "evidence": "bad2"}]})
-        self.assertFalse(r2["paused"])
-        # Persist & reload into a fresh Recovery instance (simulates restart / resume)
-        saved = rec.export_state()
-        rec2 = Recovery(saved)
-        # 3rd rejected update pauses the gap!
-        r3 = rec2.record_goal_outcome("t1", 1, ["c1"], rejected=True, args={"updates": [{"id": "c1", "state": "passed", "evidence": "bad3"}]})
-        self.assertTrue(r3["paused"])
-        blocked = rec2.check_goal_gap("t1", 1, ["c1"], {"updates": [{"id": "c1", "state": "passed", "evidence": "bad4"}]})
-        self.assertIsNotNone(blocked)
-        self.assertEqual(blocked["error_code"], "not_executed")
-        self.assertEqual(blocked["reason"], "verification_gap_paused")
-        # Independent criterion c2 stays allowed!
-        self.assertIsNone(rec2.check_goal_gap("t1", 1, ["c2"], {"updates": [{"id": "c2", "state": "passed", "evidence_refs": ["ev-1"]}]}))
-        # Real progress on c1 resets c1!
-        rec2.record_goal_outcome("t1", 1, (), rejected=False, progressed_ids=["c1"])
-        self.assertIsNone(rec2.check_goal_gap("t1", 1, ["c1"], {"updates": [{"id": "c1", "state": "passed", "evidence_refs": ["ev-1"]}]}))
+            def call(self, name, args):
+                self.calls.append((name, dict(args)))
+                return {"ok": True, "text": args.get("text")}
+
+        sess = _Sess()
+        reply_text = None
+        for _ in range(12):
+            reply_text = turn.receive(turn.request(transport=transport))
+            if reply_text is not None:
+                break
+            while turn.pending:
+                turn.execute_next(sess)
+        self.assertEqual(reply_text, "8 次错误后仍然成功恢复。")
+        self.assertEqual(sess.calls, [("echo", {"text": "recovered"})])
+
+        # Configured steps limit still enforces a hard bound.
+        turn_limited = Turn(settings, {"echo": tool}, "go", steps=2)
+        with self.assertRaises(Rejected) as caught:
+            for i in range(5):
+                turn_limited.receive(turn_limited.request(transport=lambda *a, **kw: _resp(calls=[(f"c-{i}", "echo", {})])))
+                while turn_limited.pending:
+                    turn_limited.execute_next(sess)
+        self.assertEqual(caught.exception.code, "step_limit")
+
+    def test_a8_legacy_session_with_old_fields_loads_without_locks(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            ctrl, rt, queue, _reqs = self._authoring_env(tmp)
+            try:
+                pid = "probe.legacy_reload"
+                sid = ctrl.session_id
+                ctrl.session.messages = [
+                    {"role": "user", "content": "旧会话"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "chk-old",
+                            "type": "function",
+                            "function": {"name": "check_requirements", "arguments": json.dumps({"goal": "旧任务", "ready": True})},
+                        }],
+                    },
+                    {"role": "tool", "tool_call_id": "chk-old", "content": json.dumps({"ok": True})},
+                    {"role": "assistant", "content": "旧回复"},
+                ]
+                ctrl.session.task = {
+                    "id": "old-task-id",
+                    "session_id": sid,
+                    "work_mode": "authoring",
+                    "goal": "旧任务",
+                    "state": "done",
+                    "retry_state": {
+                        "unknown_write_resources": [f"project:{pid}:plugin.json"],
+                        "goal_paused_gaps": ["old-task-id:1:c1"],
+                    },
+                    "operations": [{"op_id": "op-old", "tool": "write_project_file", "state": "applied"}],
+                }
+                ctrl._save_session()
+                ctrl.close()
+
+                reloaded = ChatController(rt, session_id=sid, config=rt.config, transport=ctrl.transport)
+                queue[:] = [
+                    _resp(calls=[(
+                        "w-after", "write_project_file", {
+                            "project_id": pid, "path": "plugin.json",
+                            "content": json.dumps(probe_manifest(pid)), "baseline": "", "request_id": "after-legacy",
+                        },
+                    )]),
+                    _resp("旧会话加载后可直接写入。"),
+                ]
+                reloaded.send("继续新建插件")
+                _pump(reloaded)
+                self.assertEqual(reloaded.state, "idle", reloaded.last_error)
+                self.assertTrue((rt.projects.project_dir(pid) / "plugin.json").is_file())
+                reloaded.close()
+            finally:
+                rt.close()
 
 
 if __name__ == "__main__":

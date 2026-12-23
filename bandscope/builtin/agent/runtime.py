@@ -34,6 +34,7 @@ from bandscope.contracts.services import (
     EXT_AGENT_TOOLS,
     EXT_PAGE_TYPES,
 )
+from bandscope.kernel import compat as compat_module
 
 from . import contracts_introspection, operations, read_batch, target as target_module, tool_dispatch
 from .task_state import (
@@ -286,7 +287,7 @@ class AgentRuntime:
             authorization=self.auth,
             trial_host=trial_host,
             selftest_runner=selftest_runner,
-            app_version=app_version or "2.0.0",
+            app_version=app_version or compat_module.KERNEL_APP_VERSION,
             bundled_root=Path(bundled_root) if bundled_root is not None else None,
             product_manifest_path=Path(product_manifest_path) if product_manifest_path is not None else None,
         )
@@ -1504,12 +1505,21 @@ class AgentRuntime:
         caller: str = "agent",
     ) -> None:
         is_ranged_read = (name == "read_project_file" and ("start_line" in args or "end_line" in args))
-        if name not in ("search_project_files", "edit_project_file") and not is_ranged_read:
+        is_read_tool = name in ("read_project_file", "search_project_files")
+        if name != "edit_project_file" and not is_read_tool:
+            return
+        if name == "read_project_file":
+            if caller == "mcp":
+                if is_ranged_read:
+                    raise Rejected("invalid_arguments", reason="unexpected_field", field="arguments",
+                                   executed=False, message="外部 MCP 的读取接口仅接受原参数 project_id 和 path。")
+                return
+            if getattr(self.config, "chat_only", False):
+                raise Rejected("not_authorized", reason="chat_only", executed=False,
+                               message="仅问答模式不提供工程工具。")
+            # 整文件与分段读取采用一致的只读规则：允许读取已有参考工程，不要求绑定也不切换写入目标。
             return
         if caller == "mcp":
-            if is_ranged_read:
-                raise Rejected("invalid_arguments", reason="unexpected_field", field="arguments",
-                               executed=False, message="外部 MCP 的读取接口仅接受原参数 project_id 和 path。")
             raise Rejected("not_authorized", reason="caller_not_allowed", executed=False,
                            message="外部 MCP 不提供此工程搜索或编辑工具。")
         if getattr(self.config, "chat_only", False):
@@ -1518,6 +1528,9 @@ class AgentRuntime:
         if session is None or getattr(session, "work_mode", "analysis") != "authoring":
             raise Rejected("not_authorized", reason="wrong_mode", executed=False,
                            message="仅插件制作模式可使用此工程工具。")
+        if is_read_tool:
+            # 工程搜索与读取一致，允许在制作模式下只读检索已有参考工程，不要求绑定也不切换写入目标。
+            return
         ctrl = self._controllers.get(session.id)
         if name == "edit_project_file" and ctrl is not None:
             if getattr(ctrl, "builtin", None) == "plan" or bool(getattr(ctrl, "plan_pending", False)):
@@ -1548,9 +1561,7 @@ class AgentRuntime:
             self._check_project_boundary(session, name, args, caller=caller)
         except Rejected as exc:
             return exc.receipt()
-        if name in ("search_project_files", "edit_project_file") or (
-            name == "read_project_file" and ("start_line" in args or "end_line" in args)
-        ):
+        if name in ("search_project_files", "edit_project_file", "read_project_file"):
             op_class = AuthorizationClass.PROJECT_EDIT if name == "edit_project_file" else AuthorizationClass.READ
             decision = self.auth.decide(op_class)
             if not decision.allowed:
@@ -2409,12 +2420,12 @@ class AgentRuntime:
         return failure("not_found", message=f"找不到工具 {tool_id}。")
 
     def _tool_inspect_plugin_contracts(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        text = contracts_introspection.inspect_plugin_contracts(str(args.get("topic") or ""))
+        text = contracts_introspection.inspect_plugin_contracts(str(args.get("topic") or ""), ctx=self.ctx)
         return {"ok": True, "text": text}
 
     def _tool_query_plugin_api(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         topic = str(args.get("section") or args.get("query") or "")
-        text = contracts_introspection.inspect_plugin_contracts(topic.strip())
+        text = contracts_introspection.inspect_plugin_contracts(topic.strip(), ctx=self.ctx)
         return {"ok": True, "text": text}
 
     def installed_project_versions(self, project_ids: Iterable[str]) -> Dict[str, str]:
@@ -2478,7 +2489,7 @@ class AgentRuntime:
         return self.projects.run_selftest(str(project_id), timeout=timeout)
 
     def inspect_contracts(self, topic: str = "") -> str:
-        return contracts_introspection.inspect_plugin_contracts(topic)
+        return contracts_introspection.inspect_plugin_contracts(topic, ctx=self.ctx)
 
     def _tool_test_plugin_interaction(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         pid = str(args.get("project_id") or "").strip()

@@ -897,5 +897,113 @@ class WorkspaceAutoTitleTests(WorkspaceFixture):
         self.assertFalse(self.ws.page_title_overridden(root.page_id))
 
 
+class WorkspaceMountReentrancyTests(WorkspaceFixture):
+    """attach_view 期间重入 update_page_params 不得二次挂载并覆盖待销毁句柄。"""
+
+    def test_update_page_params_during_attach_view_does_not_remount(self):
+        self.add_source("A")
+        attach_calls = []
+        detach_calls = []
+
+        class _FakeGrid:
+            def __init__(self):
+                self.surfaces = {}
+
+            def set_views(self, entries, active_view_id):
+                pass
+
+            def attach_surface(self, view_id, widget):
+                if widget is None:
+                    self.surfaces.pop(str(view_id), None)
+                else:
+                    self.surfaces[str(view_id)] = widget
+
+            def set_zoomed(self, zoomed):
+                pass
+
+            def update(self):
+                pass
+
+        fake_grid = _FakeGrid()
+        self.service._view_grid = fake_grid
+
+        class _ReentrantCanvas(FakeCanvasService):
+            def __init__(self, ws_service):
+                super().__init__()
+                self._ws_service = ws_service
+
+            def attach_view(self, view_id, page, parent_widget):
+                attach_calls.append(str(view_id))
+                ctrl = super().attach_view(view_id, page, parent_widget)
+                if len(attach_calls) == 1:
+                    self._ws_service.update_page_params(
+                        page.page_id, {"crop_rect": {"x_low": 1, "x_up": 4}}, recompute=False
+                    )
+                return ctrl
+
+            def detach_view(self, view_id, *, reason=""):
+                detach_calls.append((str(view_id), reason))
+                return super().detach_view(view_id, reason=reason)
+
+        canvas = _ReentrantCanvas(self.service)
+        orig_resolve = self.service._resolve_canvas
+        self.service._resolve_canvas = lambda allow_cached=False: canvas
+        try:
+            receipt = self.ws.create_page(
+                "test:child",
+                source_id="A",
+                title="切片页",
+                open_view=True,
+                activate=True,
+            )
+            self.assertTrue(receipt.ok, receipt.message)
+            self.assertEqual(attach_calls, [receipt.view_id])
+            self.assertEqual(detach_calls, [])
+            self.assertIn(receipt.view_id, self.service._controllers)
+            self.assertEqual(
+                self.service.get_page(receipt.page_id).provenance["params"]["crop_rect"],
+                {"x_low": 1, "x_up": 4},
+            )
+            self.assertTrue(self.ws.close_view(receipt.view_id).ok)
+            self.assertEqual(detach_calls, [(receipt.view_id, "view_closed")])
+        finally:
+            self.service._resolve_canvas = orig_resolve
+
+    def test_closing_view_during_attach_view_detaches_new_controller(self):
+        self.add_source("A")
+        detach_calls = []
+
+        class _ClosingCanvas(FakeCanvasService):
+            def __init__(self, ws_service):
+                super().__init__()
+                self._ws_service = ws_service
+
+            def attach_view(self, view_id, page, parent_widget):
+                ctrl = super().attach_view(view_id, page, parent_widget)
+                self._ws_service._views.pop(str(view_id), None)
+                return ctrl
+
+            def detach_view(self, view_id, *, reason=""):
+                detach_calls.append((str(view_id), reason))
+                return super().detach_view(view_id, reason=reason)
+
+        canvas = _ClosingCanvas(self.service)
+        orig_resolve = self.service._resolve_canvas
+        self.service._resolve_canvas = lambda allow_cached=False: canvas
+        try:
+            page = self.make_page("test:child", title="短命页")
+            self.service._views[page.page_id] = type(
+                "_DummyView", (), {"view_id": "v_gone", "page_id": page.page_id, "source_id": "A"}
+            )()
+            self.service._views["v_gone"] = self.service._views.pop(page.page_id)
+            result = self.service._mount_view("v_gone", self.service.get_page(page.page_id))
+            self.assertIsNone(result)
+            self.assertNotIn("v_gone", self.service._controllers)
+            self.assertNotIn("v_gone", self.service._view_widgets)
+            self.assertEqual(detach_calls, [("v_gone", "view_closed")])
+        finally:
+            self.service._resolve_canvas = orig_resolve
+
+
 if __name__ == "__main__":
     unittest.main()

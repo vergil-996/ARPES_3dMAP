@@ -29,6 +29,13 @@ class ErrorCode(str, Enum):
     PLUGIN_NOT_LOADED = "plugin_not_loaded"
     ACTIVATION_FAILED = "activation_failed"
     RELOAD_ROLLED_BACK = "reload_rolled_back"
+    EXTENSION_POINT_NOT_FOUND = "extension_point_not_found"
+    CONTRIBUTION_NOT_FOUND = "contribution_not_found"
+    CONTRIBUTION_CONFLICT = "contribution_conflict"
+    VERSION_INCOMPATIBLE = "version_incompatible"
+    PLUGIN_SUSPENDED = "plugin_suspended"
+    REVISION_CONFLICT = "revision_conflict"
+    MISSING_STEP_CONFIRMATION = "missing_step_confirmation"
 
     # 工作区与视图
     VIEW_LIMIT = "view_limit"
@@ -169,3 +176,27 @@ class SelftestFailedError(_FixedCodeError):
     """离屏自测未通过。"""
 
     _CODE = ErrorCode.SELFTEST_FAILED
+
+
+class ExtensionPointNotFoundError(_FixedCodeError):
+    """请求的扩展点不存在或尚未定义。"""
+
+    _CODE = ErrorCode.EXTENSION_POINT_NOT_FOUND
+
+
+class ContributionNotFoundError(_FixedCodeError):
+    """请求的扩展贡献不存在或已失效。"""
+
+    _CODE = ErrorCode.CONTRIBUTION_NOT_FOUND
+
+
+class VersionIncompatibleError(_FixedCodeError):
+    """扩展点、贡献或依赖的版本不兼容。"""
+
+    _CODE = ErrorCode.VERSION_INCOMPATIBLE
+
+
+class RevisionConflictError(_FixedCodeError):
+    """写入目标的修订号已过期。"""
+
+    _CODE = ErrorCode.REVISION_CONFLICT

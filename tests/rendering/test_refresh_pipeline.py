@@ -423,6 +423,35 @@ class RefreshCoordinatorTargetTests(unittest.TestCase):
         self.assertEqual(record["delivered"], [])
         coordinator.shutdown()
 
+    def test_finish_sync_dispatch_settles_status_only_when_idle_and_current(self):
+        coordinator = RefreshCoordinator(preview_interval_ms=10_000, exact_idle_ms=10_000)
+        record = self._recorder(coordinator)
+        req = coordinator.make_request(
+            "p1", RefreshCause.DATA_SOURCE, RenderQuality.EXACT, view_id="v1"
+        )
+        coordinator.dispatch_requested.connect(
+            lambda request: coordinator.finish_sync_dispatch(request, status="complete")
+        )
+        coordinator.schedule_exact(req, immediate=True)
+        self.assertEqual(record["statuses"], ["computing", "complete"])
+
+        # 存在待派发请求时不得提前收尾为 complete。
+        record["statuses"].clear()
+        first = coordinator.make_request(
+            "p1", RefreshCause.ANALYSIS, RenderQuality.EXACT, view_id="v1"
+        )
+        pending = coordinator.make_request(
+            "p1", RefreshCause.ANALYSIS, RenderQuality.PREVIEW, view_id="v1"
+        )
+        coordinator.schedule_preview(pending)
+        self.assertFalse(coordinator.finish_sync_dispatch(first, status="complete"))
+        self.assertNotIn("complete", record["statuses"])
+
+        # 过期请求不得收尾状态。
+        coordinator.cancel_view("v1")
+        self.assertFalse(coordinator.finish_sync_dispatch(first, status="complete"))
+        coordinator.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

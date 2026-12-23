@@ -1298,3 +1298,33 @@ class ViewNativeWindowOwnershipTests(_GridFixture):
         self.assertFalse(self.grid._is_view_event(orphan))
 
 
+class ViewGridDeletedSurfaceTests(_GridFixture):
+    """已销毁的渲染面控件在布局、隐藏与重挂时应被安全摘除而非抛 RuntimeError。"""
+
+    def test_deleted_surface_is_pruned_during_relayout_and_attach(self):
+        from PyQt5 import sip
+        from PyQt5.QtCore import QCoreApplication
+
+        self.grid.set_views(entries(2), "v1")
+        dead = QWidget(self.grid)
+        live = QWidget(self.grid)
+        self.addCleanup(live.deleteLater)
+        self.grid.attach_surface("v1", dead)
+        self.grid.attach_surface("v2", live)
+
+        dead.setParent(None)
+        dead.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QApplication.processEvents()
+        self.assertTrue(sip.isdeleted(dead))
+
+        # 触发 resize / relayout / attach：不得抛 RuntimeError，且死引用应被清理。
+        self.grid.resize(self.grid.width() + 20, self.grid.height() + 10)
+        self.grid._relayout()
+        self.grid._hide_cells_outside(set())
+        self.grid.attach_surface("v1", dead)
+
+        self.assertNotIn("v1", self.grid._surfaces)
+        self.assertIn("v2", self.grid._surfaces)
+
+

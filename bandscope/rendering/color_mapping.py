@@ -1,8 +1,242 @@
 """Colormaps that evaluate the display curve before palette quantization."""
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from matplotlib import colormaps
-from matplotlib.colors import Colormap, to_rgba
+from matplotlib.colors import Colormap, ListedColormap, to_rgba
+
+
+def _normalize_rgba_tuple(value: Any) -> Optional[Tuple[float, float, float, float]]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        r, g, b, a = to_rgba(value)
+        return (float(r), float(g), float(b), float(a))
+    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    if arr.size == 3:
+        arr = np.concatenate([arr, [255.0 if np.max(arr) > 1.0 else 1.0]])
+    if arr.size != 4 or not np.all(np.isfinite(arr)):
+        raise ValueError("RGBA color must have 3 or 4 finite numeric components.")
+    if np.max(arr) > 1.0:
+        arr = arr / 255.0
+    arr = np.clip(arr, 0.0, 1.0)
+    return (float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3]))
+
+
+def _normalize_lut_array(lut: Any) -> np.ndarray:
+    arr = np.asarray(lut, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] not in (3, 4):
+        raise ValueError("Colormap LUT must be an (N, 3) or (N, 4) array with N >= 2.")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Colormap LUT must contain only finite values.")
+    if np.max(arr) > 1.0:
+        arr = arr / 255.0
+    arr = np.clip(arr, 0.0, 1.0)
+    if arr.shape[1] == 3:
+        alpha = np.ones((arr.shape[0], 1), dtype=np.float64)
+        arr = np.concatenate([arr, alpha], axis=1)
+    return arr
+
+
+@dataclass(frozen=True)
+class ColormapSpec:
+    """可序列化的具名色带定义（采样表 + 特殊值规则）。"""
+
+    name: str
+    lut: Tuple[Tuple[float, float, float, float], ...]
+    under: Optional[Tuple[float, float, float, float]] = None
+    over: Optional[Tuple[float, float, float, float]] = None
+    bad: Optional[Tuple[float, float, float, float]] = None
+    display_name: str = ""
+    provider_plugin_id: str = ""
+    version: str = "1.0"
+    frozen_snapshot: bool = False
+
+    def __post_init__(self) -> None:
+        if not str(self.name or "").strip():
+            raise ValueError("ColormapSpec.name must not be empty.")
+        arr = _normalize_lut_array(self.lut)
+        object.__setattr__(self, "name", str(self.name).strip())
+        object.__setattr__(
+            self,
+            "lut",
+            tuple(tuple(float(v) for v in row) for row in arr),
+        )
+        if self.under is not None:
+            object.__setattr__(self, "under", _normalize_rgba_tuple(self.under))
+        if self.over is not None:
+            object.__setattr__(self, "over", _normalize_rgba_tuple(self.over))
+        if self.bad is not None:
+            object.__setattr__(self, "bad", _normalize_rgba_tuple(self.bad))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "name": self.name,
+            "display_name": self.display_name or self.name,
+            "provider_plugin_id": self.provider_plugin_id,
+            "version": self.version,
+            "lut": [list(row) for row in self.lut],
+            "under": list(self.under) if self.under is not None else None,
+            "over": list(self.over) if self.over is not None else None,
+            "bad": list(self.bad) if self.bad is not None else None,
+            "frozen_snapshot": bool(self.frozen_snapshot),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, frozen_snapshot: Optional[bool] = None) -> "ColormapSpec":
+        name = str(raw.get("name") or "").strip()
+        lut = _normalize_lut_array(raw.get("lut"))
+        return cls(
+            name=name,
+            lut=tuple(tuple(float(v) for v in row) for row in lut),
+            under=_normalize_rgba_tuple(raw.get("under")),
+            over=_normalize_rgba_tuple(raw.get("over")),
+            bad=_normalize_rgba_tuple(raw.get("bad")),
+            display_name=str(raw.get("display_name") or name),
+            provider_plugin_id=str(raw.get("provider_plugin_id") or ""),
+            version=str(raw.get("version") or "1.0"),
+            frozen_snapshot=bool(raw.get("frozen_snapshot", False)) if frozen_snapshot is None else bool(frozen_snapshot),
+        )
+
+
+def build_matplotlib_colormap(spec: ColormapSpec) -> ListedColormap:
+    """根据 ``ColormapSpec`` 构造带特殊值规则（under/over/bad）的 Matplotlib 色带。"""
+    arr = _normalize_lut_array(spec.lut)
+    cmap = ListedColormap(arr, name=spec.name)
+    extremes: Dict[str, Any] = {}
+    if spec.under is not None:
+        extremes["under"] = spec.under
+    if spec.over is not None:
+        extremes["over"] = spec.over
+    if spec.bad is not None:
+        extremes["bad"] = spec.bad
+    if extremes:
+        cmap.set_extremes(**extremes)
+    return cmap
+
+
+_CUSTOM_LOCK = threading.RLock()
+_CUSTOM_COLORMAPS: Dict[str, ColormapSpec] = {}
+_FROZEN_COLORMAPS: Dict[str, ColormapSpec] = {}
+
+
+def register_custom_colormap(spec: ColormapSpec) -> ColormapSpec:
+    """注册一个运行时具名色带（供选择器、画布渲染、局部增强和出版图共享）。"""
+    with _CUSTOM_LOCK:
+        _CUSTOM_COLORMAPS[spec.name] = spec
+    return spec
+
+
+def unregister_custom_colormap(name: str) -> bool:
+    with _CUSTOM_LOCK:
+        return _CUSTOM_COLORMAPS.pop(str(name or "").strip(), None) is not None
+
+
+def register_frozen_colormap(spec: ColormapSpec) -> ColormapSpec:
+    """登记配方携带的冻结色带快照（仅当活动提供者缺失时作为回退呈现）。"""
+    frozen = ColormapSpec(
+        name=spec.name,
+        lut=spec.lut,
+        under=spec.under,
+        over=spec.over,
+        bad=spec.bad,
+        display_name=spec.display_name,
+        provider_plugin_id=spec.provider_plugin_id,
+        version=spec.version,
+        frozen_snapshot=True,
+    )
+    with _CUSTOM_LOCK:
+        _FROZEN_COLORMAPS[frozen.name] = frozen
+    return frozen
+
+
+def clear_custom_colormaps(*, include_frozen: bool = False) -> None:
+    with _CUSTOM_LOCK:
+        _CUSTOM_COLORMAPS.clear()
+        if include_frozen:
+            _FROZEN_COLORMAPS.clear()
+
+
+def list_custom_colormaps() -> Tuple[ColormapSpec, ...]:
+    with _CUSTOM_LOCK:
+        return tuple(_CUSTOM_COLORMAPS.values())
+
+
+def get_custom_colormap_spec(name: str, *, include_frozen: bool = True) -> Optional[ColormapSpec]:
+    key = str(name or "").strip()
+    with _CUSTOM_LOCK:
+        spec = _CUSTOM_COLORMAPS.get(key)
+        if spec is not None:
+            return spec
+        if include_frozen:
+            return _FROZEN_COLORMAPS.get(key)
+    return None
+
+
+def list_colormap_options() -> List[str]:
+    """返回完整可用色带名称列表（内置顺序不变，外部具名色带追加在后）。"""
+    result = list(COLORMAP_OPTIONS)
+    with _CUSTOM_LOCK:
+        for name in _CUSTOM_COLORMAPS:
+            if name not in result:
+                result.append(name)
+    return result
+
+
+def get_colormap(
+    name: Any,
+    *,
+    fallback_snapshot: Optional[Mapping[str, Any]] = None,
+) -> Colormap:
+    """统一解析内置、外部贡献或配方冻结快照色带。"""
+    if isinstance(name, Colormap):
+        return name
+    key = str(name or DEFAULT_COLORMAP).strip() or DEFAULT_COLORMAP
+    with _CUSTOM_LOCK:
+        spec = _CUSTOM_COLORMAPS.get(key)
+        frozen = _FROZEN_COLORMAPS.get(key)
+    if spec is not None:
+        return build_matplotlib_colormap(spec)
+    try:
+        return colormaps.get_cmap(key)
+    except Exception:
+        if isinstance(fallback_snapshot, Mapping):
+            try:
+                return build_matplotlib_colormap(ColormapSpec.from_dict(fallback_snapshot, frozen_snapshot=True))
+            except Exception:
+                pass
+        if frozen is not None:
+            return build_matplotlib_colormap(frozen)
+        raise
+
+
+def snapshot_colormap(name: str, *, samples: int = 256) -> Optional[Dict[str, Any]]:
+    """把指定色带序列化为含采样值与 under/over/bad 规则的快照字典（便于配方保存）。"""
+    key = str(name or "").strip()
+    if not key:
+        return None
+    spec = get_custom_colormap_spec(key, include_frozen=True)
+    if spec is not None:
+        return spec.to_dict()
+    try:
+        cmap = get_colormap(key)
+    except Exception:
+        return None
+    n = max(2, int(samples))
+    lut = np.asarray(cmap(np.linspace(0.0, 1.0, n)), dtype=np.float64)
+    return ColormapSpec(
+        name=key,
+        lut=tuple(tuple(float(v) for v in row) for row in lut),
+        under=_normalize_rgba_tuple(cmap.get_under()),
+        over=_normalize_rgba_tuple(cmap.get_over()),
+        bad=_normalize_rgba_tuple(cmap.get_bad()),
+        display_name=key,
+    ).to_dict()
 
 
 class LeveledColormap(Colormap):
@@ -15,7 +249,7 @@ class LeveledColormap(Colormap):
     """
 
     def __init__(self, base_cmap, level_info, *, name=None):
-        palette = colormaps.get_cmap(base_cmap) if isinstance(base_cmap, str) else base_cmap
+        palette = get_colormap(base_cmap) if isinstance(base_cmap, str) else base_cmap
         if not isinstance(palette, Colormap):
             raise TypeError("base_cmap must be a Matplotlib colormap or its name.")
         power = float(level_info["gamma_power"])

@@ -29,6 +29,16 @@ def page_params_for_recipe(page: Any) -> Dict[str, Any]:
 
 #: 出版图格式必须由页型提供者通过 export_payload 产出，禁止绕过提供者回退通用渲染通道。
 _FIGURE_FORMATS = frozenset({"png", "pdf", "svg"})
+#: 全部支持的导出数据口径（与阶段 4D 联合验收口径一一对应）。
+ALL_EXPORT_SCOPES: Tuple[str, ...] = (
+    "displayed_current",
+    "page_raw",
+    "source_processed",
+    "source_raw",
+)
+#: 内置保留格式名（禁止外部导出器按同名覆盖内置格式）。
+_BUILTIN_RESERVED_FORMATS = frozenset({"png", "pdf", "svg", "csv", "txt", "npz", "mat", "blender_project"})
+SERVICE_DENOISE_PIPELINE = "builtin.denoise.pipeline"
 
 
 class ExportService:
@@ -110,12 +120,292 @@ class ExportService:
         except Exception:
             return ()
 
+    @staticmethod
+    def _is_builtin_exporter(exporter: Any) -> bool:
+        eid = str(getattr(exporter, "exporter_id", "") or "")
+        return eid.startswith("builtin.")
+
     def _find_exporter(self, format_id: str) -> Any:
+        # 优先内置导出器，禁止外部导出器覆盖内置保留格式名。
+        external_match = None
         for exporter in self._exporters():
             formats = tuple(getattr(exporter, "supported_formats", ()) or ())
-            if format_id in formats:
+            if format_id not in formats:
+                continue
+            if self._is_builtin_exporter(exporter):
                 return exporter
-        return None
+            if format_id in _BUILTIN_RESERVED_FORMATS:
+                continue
+            if external_match is None:
+                external_match = exporter
+        return external_match
+
+    def _page_semantics(self, page: Any, provider: Any) -> Dict[str, Any]:
+        workspace = self._workspace()
+        pid = str(getattr(page, "page_id", "") or "")
+        if workspace is not None and pid and hasattr(workspace, "describe_page_semantics"):
+            try:
+                sem = workspace.describe_page_semantics(pid)
+                if isinstance(sem, Mapping):
+                    return dict(sem)
+            except Exception:
+                pass
+        surface_kind = str(getattr(provider, "surface_kind", "2d") or "2d")
+        default_kinds = {"1d": ["1d"], "2d": ["2d"], "3d": ["3d", "4d"]}.get(surface_kind, ["2d"])
+        has_source = bool(getattr(page, "source_id", None))
+        return {
+            "page_id": pid,
+            "page_kind": str(getattr(page, "page_kind", "") or ""),
+            "data_kinds": default_kinds,
+            "export_scopes": list(ALL_EXPORT_SCOPES) if has_source else ["displayed_current", "page_raw"],
+            "allow_external_exporters": True,
+        }
+
+    @staticmethod
+    def _exporter_scopes(exporter: Any) -> Tuple[str, ...]:
+        raw = getattr(exporter, "supported_scopes", None)
+        if raw is None:
+            return ("displayed_current", "page_raw")
+        scopes = [str(s) for s in raw if str(s) in ALL_EXPORT_SCOPES]
+        return tuple(scopes)
+
+    @staticmethod
+    def _exporter_data_kinds(exporter: Any) -> Tuple[str, ...]:
+        raw = getattr(exporter, "applicable_data_kinds", None)
+        if not raw:
+            return ()
+        return tuple(str(k).lower() for k in raw if str(k).strip())
+
+    def _resolve_format_entries(self, page: Any, provider: Any) -> Tuple[Dict[str, Any], ...]:
+        """统一解析当前页可用的全部导出格式与各自允许的导出口径（供 list/dialog/export/Agent 共用）。"""
+        semantics = self._page_semantics(page, provider)
+        page_scopes = [s for s in (semantics.get("export_scopes") or ALL_EXPORT_SCOPES) if s in ALL_EXPORT_SCOPES]
+        if not page_scopes:
+            page_scopes = ["displayed_current", "page_raw"]
+        page_kinds = {str(k).lower() for k in (semantics.get("data_kinds") or ())}
+        allow_external = bool(semantics.get("allow_external_exporters", True))
+
+        entries: List[Dict[str, Any]] = []
+        seen: set = set()
+        # 1) 页型与轴积分内置声明格式
+        base_formats = list(self._provider_formats(provider, page))
+        try:
+            from . import axis_integral
+
+            for item in axis_integral.supported_formats(page):
+                if item not in base_formats:
+                    base_formats.append(item)
+        except Exception:
+            pass
+        for fmt in base_formats:
+            if fmt in seen:
+                continue
+            seen.add(fmt)
+            exporter = self._find_exporter(fmt)
+            if fmt in _FIGURE_FORMATS:
+                allowed_scopes = ["displayed_current"]
+            elif exporter is not None and getattr(exporter, "supported_scopes", None) is not None:
+                exp_scopes = self._exporter_scopes(exporter)
+                allowed_scopes = [s for s in page_scopes if s in exp_scopes]
+            else:
+                allowed_scopes = list(page_scopes)
+            entries.append(
+                {
+                    "format_id": fmt,
+                    "display_name": str(getattr(exporter, "display_name", "") or fmt) if exporter is not None else fmt,
+                    "exporter_id": str(getattr(exporter, "exporter_id", "") or "") if exporter is not None else "",
+                    "is_builtin": True,
+                    "supported_scopes": allowed_scopes,
+                }
+            )
+
+        # 2) 外部扩展导出器（与页面数据维度和口径求交集，禁止覆盖内置保留格式）
+        if allow_external:
+            page_kind_str = str(getattr(page, "page_kind", "") or "")
+            for exporter in self._exporters():
+                if self._is_builtin_exporter(exporter):
+                    continue
+                req_pages = tuple(getattr(exporter, "applicable_page_kinds", ()) or ())
+                if req_pages and page_kind_str not in req_pages:
+                    continue
+                req_kinds = self._exporter_data_kinds(exporter)
+                if req_kinds and page_kinds and not any(k in page_kinds for k in req_kinds):
+                    continue
+                exp_scopes = self._exporter_scopes(exporter)
+                intersect_scopes = [s for s in page_scopes if s in exp_scopes]
+                if not intersect_scopes:
+                    continue
+                for raw_fmt in tuple(getattr(exporter, "supported_formats", ()) or ()):
+                    fmt = str(raw_fmt or "").strip()
+                    if not fmt or fmt in seen or fmt in _BUILTIN_RESERVED_FORMATS:
+                        continue
+                    seen.add(fmt)
+                    entries.append(
+                        {
+                            "format_id": fmt,
+                            "display_name": str(getattr(exporter, "display_name", "") or fmt),
+                            "exporter_id": str(getattr(exporter, "exporter_id", "") or ""),
+                            "is_builtin": False,
+                            "supported_scopes": intersect_scopes,
+                        }
+                    )
+        return tuple(entries)
+
+    def _formats_for_page(self, page: Any, provider: Any) -> Tuple[str, ...]:
+        return tuple(item["format_id"] for item in self._resolve_format_entries(page, provider))
+
+    def describe_formats(self, page_id: str) -> Tuple[Dict[str, Any], ...]:
+        """返回当前页所有可用导出格式及各自允许的导出范围（界面、服务与 Agent 共用）。"""
+        if self._disposed:
+            return ()
+        page, provider, failure = self._page_and_provider(page_id)
+        if failure is not None or provider is None or page is None:
+            return ()
+        return self._resolve_format_entries(page, provider)
+
+    def _capture_snapshot_for_scope(
+        self,
+        page: Any,
+        provider: Any,
+        data_service: Any,
+        scope: Optional[str],
+    ) -> DataSnapshot:
+        """按四大用户导出口径抓取一致快照：displayed_current / page_raw / source_processed / source_raw。"""
+        if scope is None:
+            return self._snapshot_for_page(page, provider, data_service)
+        pid = str(getattr(page, "page_id", "") or "")
+        scope_key = str(scope).strip()
+        if scope_key not in ALL_EXPORT_SCOPES:
+            raise BandScopeError(
+                ErrorCode.INVALID_PARAMS,
+                f"不支持的导出范围：{scope_key!r}（应为 {', '.join(ALL_EXPORT_SCOPES)}）。",
+            )
+        if data_service is None:
+            raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "数据服务不可用，无法抓取导出数据。")
+        if scope_key == "displayed_current":
+            try:
+                return data_service.capture_view_data(
+                    page_id=pid, scope="displayed_current", include_source_transforms=True
+                )
+            except Exception:
+                return self._snapshot_for_page(page, provider, data_service)
+        if scope_key == "page_raw":
+            try:
+                return data_service.capture_view_data(
+                    page_id=pid, scope="page_raw", include_source_transforms=True
+                )
+            except Exception:
+                return self._snapshot_for_page(page, provider, data_service)
+        if scope_key == "source_processed":
+            return data_service.capture_view_data(
+                page_id=pid, scope="source_raw", include_source_transforms=True
+            )
+        # source_raw: 明确关闭源级变换（原始强度数据）
+        return data_service.capture_view_data(
+            page_id=pid, scope="source_raw", include_source_transforms=False
+        )
+
+    def _missing_denoise_steps_for_scope(self, scope: Optional[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """检查当前去噪管线是否存在未确认跳过的缺失启用步骤。"""
+        if scope == "source_raw":
+            return [], []
+        pipeline = self._get_service(SERVICE_DENOISE_PIPELINE)
+        if pipeline is None:
+            return [], []
+        missing_enabled: List[Dict[str, Any]] = []
+        skipped_steps: List[Dict[str, Any]] = []
+        try:
+            exec_fn = getattr(pipeline, "execution_record", None)
+            exec_rec = exec_fn() if callable(exec_fn) else None
+            if isinstance(exec_rec, Mapping):
+                skipped_steps = list(exec_rec.get("skipped_steps") or ())
+            unconfirmed_fn = getattr(pipeline, "has_unconfirmed_missing_steps", None)
+            missing_fn = getattr(pipeline, "missing_enabled_nodes", None)
+            if callable(unconfirmed_fn) and callable(missing_fn):
+                if unconfirmed_fn():
+                    missing_enabled = list(missing_fn() or ())
+                return missing_enabled, skipped_steps
+            snap = pipeline.state_snapshot()
+        except Exception:
+            return [], []
+        if not isinstance(snap, Mapping):
+            return [], []
+        exec_rec = snap.get("execution_record")
+        if isinstance(exec_rec, Mapping):
+            skipped_steps = list(exec_rec.get("skipped_steps") or ())
+        for node in snap.get("nodes") or ():
+            if not isinstance(node, Mapping):
+                continue
+            if bool(node.get("enabled", True)) and bool(node.get("missing", False)):
+                missing_enabled.append(
+                    {
+                        "id": str(node.get("id") or ""),
+                        "method": str(node.get("method_id") or node.get("method") or ""),
+                    }
+                )
+        return missing_enabled, skipped_steps
+
+    def pre_export_summary(
+        self,
+        page_id: str,
+        format_id: str,
+        *,
+        scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """导出前摘要：展示实际形状、帧区间、已应用处理步骤与跳过/缺失步骤。"""
+        if self._disposed:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "导出服务已停用。"}
+        page, provider, failure = self._page_and_provider(page_id)
+        if failure is not None or provider is None or page is None:
+            return {
+                "ok": False,
+                "code": failure.code if failure is not None else ErrorCode.PAGE_NOT_FOUND.value,
+                "message": failure.message if failure is not None else "页面不存在。",
+            }
+        entries = {item["format_id"]: item for item in self._resolve_format_entries(page, provider)}
+        fmt = str(format_id or "").strip()
+        if fmt not in entries:
+            return {
+                "ok": False,
+                "code": ErrorCode.UNSUPPORTED_FORMAT.value,
+                "message": f"页面不支持导出格式：{fmt!r}",
+            }
+        allowed_scopes = list(entries[fmt]["supported_scopes"])
+        resolved_scope = str(scope) if scope is not None else (allowed_scopes[0] if allowed_scopes else "displayed_current")
+        if resolved_scope not in allowed_scopes:
+            return {
+                "ok": False,
+                "code": ErrorCode.UNSUPPORTED_FORMAT.value,
+                "message": f"格式 {fmt!r} 在当前页面不支持导出范围 {resolved_scope!r}（仅支持：{', '.join(allowed_scopes)}）。",
+                "allowed_scopes": allowed_scopes,
+            }
+        data_service = self._get_service(CORE_DATA)
+        try:
+            snap = self._capture_snapshot_for_scope(page, provider, data_service, resolved_scope)
+        except Exception as exc:
+            code = exc.code.value if isinstance(exc, BandScopeError) else ErrorCode.INPUT_UNAVAILABLE.value
+            return {"ok": False, "code": code, "message": str(exc)}
+        meta = dict(getattr(snap, "metadata", None) or {})
+        missing_enabled, skipped_steps = self._missing_denoise_steps_for_scope(resolved_scope)
+        return {
+            "ok": True,
+            "code": ErrorCode.OK.value,
+            "page_id": str(page_id),
+            "format_id": fmt,
+            "scope": resolved_scope,
+            "allowed_scopes": allowed_scopes,
+            "shape": [int(v) for v in np.asarray(snap.array).shape],
+            "axes": [
+                {"role": str(a.role), "label": str(a.label), "unit": str(a.unit), "length": int(len(a.values))}
+                for a in (getattr(snap, "axes", ()) or ())
+            ],
+            "frame_index": meta.get("frame_index"),
+            "time_range": meta.get("time_range"),
+            "applied_transforms": list(meta.get("applied_transforms") or ()),
+            "skipped_steps": skipped_steps,
+            "missing_denoise_steps": missing_enabled,
+            "requires_confirmation": bool(missing_enabled),
+        }
 
     def _page_and_provider(self, page_id: str) -> Tuple[Any, Any, Optional[ExportReceipt]]:
         workspace = self._workspace()
@@ -158,18 +448,6 @@ class ExportService:
             str(item) for item in (getattr(provider, "export_formats", ()) or ())
             if str(item or "").strip()
         )
-
-    def _formats_for_page(self, page: Any, provider: Any) -> Tuple[str, ...]:
-        formats = list(self._provider_formats(provider, page))
-        try:
-            from . import axis_integral
-
-            for item in axis_integral.supported_formats(page):
-                if item not in formats:
-                    formats.append(item)
-        except Exception:
-            pass
-        return tuple(formats)
 
     def list_formats(self, page_id: str) -> Sequence[str]:
         if self._disposed:
@@ -387,6 +665,8 @@ class ExportService:
         target_path: str,
         *,
         overwrite: bool = False,
+        scope: Optional[str] = None,
+        allow_skip_missing: bool = False,
     ) -> ExportReceipt:
         if self._disposed:
             return self._fail(ErrorCode.STALE_INSTANCE, "导出服务已停用（stale_instance）。", format_id=format_id)
@@ -402,11 +682,33 @@ class ExportService:
                 bytes_written=0,
             )
         assert page is not None and provider is not None
-        supported = self._formats_for_page(page, provider)
-        if fmt not in supported:
+        # 执行前复查当前页与导出格式/范围的交集，禁止静默换范围
+        format_entries = {item["format_id"]: item for item in self._resolve_format_entries(page, provider)}
+        if fmt not in format_entries:
             return self._fail(
                 ErrorCode.UNSUPPORTED_FORMAT,
                 f"页面类型 {page.page_kind} 未声明导出格式：{fmt!r}",
+                format_id=fmt,
+                path=str(target_path) if target_path else None,
+            )
+        entry_info = format_entries[fmt]
+        allowed_scopes = list(entry_info["supported_scopes"])
+        if scope is not None:
+            scope_str = str(scope).strip()
+            if scope_str not in ALL_EXPORT_SCOPES or scope_str not in allowed_scopes:
+                return self._fail(
+                    ErrorCode.UNSUPPORTED_FORMAT,
+                    f"格式 {fmt!r} 不支持导出范围 {scope_str!r}（当前页允许：{', '.join(allowed_scopes)}）。",
+                    format_id=fmt,
+                    path=str(target_path) if target_path else None,
+                )
+        # 存在启用的缺失去噪步骤时，在用户明确确认跳过前阻止导出
+        effective_scope = str(scope).strip() if scope is not None else None
+        missing_steps, _skipped = self._missing_denoise_steps_for_scope(effective_scope)
+        if missing_steps and not allow_skip_missing:
+            return self._fail(
+                ErrorCode.MISSING_STEP_CONFIRMATION,
+                f"当前去噪管线包含 {len(missing_steps)} 个缺失算法的启用步骤，需用户确认跳过后才能导出。",
                 format_id=fmt,
                 path=str(target_path) if target_path else None,
             )
@@ -416,6 +718,41 @@ class ExportService:
         if os.path.exists(target) and not overwrite:
             return self._fail(ErrorCode.FILE_EXISTS, f"目标文件已存在：{target}", format_id=fmt, path=target)
         data_service = self._get_service(CORE_DATA)
+        # 若显式指定了导出范围或命中外部导出器，走统一范围抓取 + 导出器通道
+        if effective_scope is not None or not entry_info["is_builtin"]:
+            exporter = self._find_exporter(fmt)
+            if exporter is None:
+                return self._fail(
+                    ErrorCode.UNSUPPORTED_FORMAT,
+                    f"没有可处理格式 {fmt!r} 的导出器。",
+                    format_id=fmt,
+                    path=target,
+                )
+            chosen_scope = effective_scope or (allowed_scopes[0] if allowed_scopes else "displayed_current")
+            try:
+                snapshot = self._capture_snapshot_for_scope(page, provider, data_service, chosen_scope)
+            except BandScopeError as exc:
+                return self._fail(exc.code, exc.message, format_id=fmt, path=target)
+            except Exception as exc:
+                return self._fail(ErrorCode.INPUT_UNAVAILABLE, f"构建导出快照失败：{exc}", format_id=fmt, path=target)
+            try:
+                receipt = exporter.export(page, fmt, snapshot, target, overwrite=overwrite)
+            except BandScopeError as exc:
+                return self._fail(exc.code, exc.message, format_id=fmt, path=target)
+            except Exception as exc:
+                return self._fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"导出失败：{exc}", format_id=fmt, path=target)
+            if isinstance(receipt, ExportReceipt):
+                return receipt
+            if isinstance(receipt, Mapping):
+                return ExportReceipt(
+                    ok=bool(receipt.get("ok", False)),
+                    code=str(receipt.get("code", "") or (ErrorCode.OK.value if receipt.get("ok") else ErrorCode.OUTPUT_VALIDATION_FAILED.value)),
+                    message=str(receipt.get("message", "") or ""),
+                    path=receipt.get("path"),
+                    format_id=str(receipt.get("format_id", fmt)),
+                    bytes_written=int(receipt.get("bytes_written", 0) or 0),
+                )
+            return self._fail(ErrorCode.OUTPUT_VALIDATION_FAILED, "导出器未返回有效回执。", format_id=fmt, path=target)
         try:
             from . import axis_integral
 
@@ -851,8 +1188,12 @@ class ExportService:
                 info = {}
         if axis_info:
             info = {**info, **axis_info}
-        formats = self._formats_for_page(page, provider)
+        entries = self._resolve_format_entries(page, provider)
+        formats = tuple(item["format_id"] for item in entries)
         data_formats = [fmt for fmt in ("mat", "npz", "txt", "csv") if fmt in formats]
+        for item in entries:
+            if not item["is_builtin"] and item["format_id"] not in data_formats:
+                data_formats.append(item["format_id"])
         allow_tabular = bool(info.get("allow_tabular", any(fmt in data_formats for fmt in ("txt", "csv"))))
         if not allow_tabular:
             data_formats = [fmt for fmt in data_formats if fmt not in ("txt", "csv")]
@@ -872,6 +1213,7 @@ class ExportService:
             "title": title,
             "default_name": default_name,
             "formats": tuple(formats),
+            "format_details": [copy.deepcopy(item) for item in entries],
             "data_formats": tuple(data_formats),
             "allow_tabular": allow_tabular,
         }

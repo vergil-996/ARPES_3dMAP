@@ -351,9 +351,7 @@ class AgentPluginContractTests(_RuntimeCase):
         self.assertIn("扩展点与契约边界", authoring_with_ask)
         self.assertIn("inspect_plugin_contracts", authoring_with_ask)
         self.assertIn("ask_user", authoring_with_ask)
-        self.assertIn("check_requirements", authoring_with_ask)
-        self.assertIn("status=open", authoring_with_ask)
-        self.assertIn("affects_execution=true", authoring_with_ask)
+        self.assertNotIn("check_requirements", authoring_with_ask)
         self.assertIn("allow_text=true", authoring_with_ask)
         self.assertIn("禁止静默降级", authoring_with_ask)
         self.assertIn("不要滥弹卡片", authoring_with_ask)
@@ -1099,6 +1097,62 @@ class OffscreenHostTests(_RuntimeCase):
             driver.close()
         finally:
             self.runtime.deactivate_plugin("probe.host")
+
+    def test_agent_runtime_defaults_to_kernel_app_version_for_206_extensions_and_introspection(self):
+        from bandscope.kernel import compat as compat_module
+
+        # 回归：AgentRuntime 未显式传 app_version 时必须跟随 KERNEL_APP_VERSION（2.0.6+），
+        # 不能硬编码 "2.0.0" 导致 requires_app=">=2.0.6,<3.0.0" 的扩展插件死循环被拒。
+        self.assertEqual(self.agent_runtime.projects.app_version, compat_module.KERNEL_APP_VERSION)
+        self.assertEqual(self.agent_runtime.projects.store.app_version, compat_module.KERNEL_APP_VERSION)
+
+        manifest_text = json.dumps({
+            "manifest_version": 2,
+            "id": "ext_denoise_probe",
+            "name": "去噪探针",
+            "version": "1.0.0",
+            "api_version": "2.0",
+            "requires_app": ">=2.0.6,<3.0.0",
+            "entry_point": "entry:Plugin",
+            "description": "验证 Agent 工程宿主支持 2.0.6 受控去噪扩展点。",
+            "provides_services": [],
+            "consumes_services": [],
+            "contributes": {},
+            "extensions": {
+                "contributes": [
+                    {
+                        "point": "ext.denoise_methods",
+                        "id": "ext_denoise_probe:zero",
+                        "version": "1.0",
+                        "accepts": ">=1,<2",
+                        "entry": "zero",
+                        "display_name": "探针置零",
+                    }
+                ]
+            },
+            "permissions": ["read_data"],
+        }, ensure_ascii=False, indent=2)
+        created = self.agent_runtime.projects.write_file("ext_denoise_probe", "plugin.json", manifest_text, baseline="")
+        self.assertTrue(created.get("ok"), created)
+        checked = self.agent_runtime.projects.check("ext_denoise_probe")
+        self.assertTrue(checked.get("ok"), checked)
+
+        # 契约自省：索引列出 extensions/params，查询 ext.denoise_methods / denoise / 多词中文都能命中协议与模板。
+        overview = self.agent_runtime.inspect_contracts("")
+        self.assertIn("extensions", overview)
+        self.assertIn("params", overview)
+        self.assertIn(">=2.0.6,<3.0.0", overview)
+
+        for query in ("ext.denoise_methods", "EXT_DENOISE_METHODS", "denoise", "去噪步骤 扩展点 denoise"):
+            doc = self.agent_runtime.inspect_contracts(query)
+            self.assertIn("ext.denoise_methods", doc, msg=query)
+            self.assertIn("DenoiseStepRequest", doc, msg=query)
+            self.assertIn("ctx.extensions.register", doc, msg=query)
+            self.assertIn(">=2.0.6,<3.0.0", doc, msg=query)
+
+        ext_doc = self.agent_runtime.inspect_contracts("extensions")
+        self.assertIn("ext.denoise_methods", ext_doc)
+        self.assertIn("ctx.extensions.register", ext_doc)
 
 
 if __name__ == "__main__":

@@ -36,10 +36,23 @@
     "ui_slots": [
       "anchor:card.denoise"
     ],
+    "source_transforms": [
+      "builtin.denoise:source"
+    ],
     "agent_tools": [
       "builtin.denoise.apply_pipeline",
+      "builtin.denoise.list_methods",
       "builtin.denoise.pipeline_state",
       "builtin.denoise.update_node"
+    ]
+  },
+  "extensions": {
+    "defines": [
+      {
+        "id": "ext.denoise_methods",
+        "version": "1.0",
+        "description": "去噪管线算法步骤（内置与外部算法同权接入）"
+      }
     ]
   },
   "permissions": [

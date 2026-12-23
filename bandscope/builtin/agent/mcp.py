@@ -102,7 +102,7 @@ class McpSession:
     def call(self, name, args):
         if not self.active or not isinstance(args, dict):
             return {"ok": False, "error_code": "invalid_arguments", "executed": False}
-        if name in ("search_project_files", "edit_project_file", "check_requirements"):
+        if name in ("search_project_files", "edit_project_file"):
             return {"ok": False, "error_code": "not_authorized", "reason": "caller_not_allowed", "executed": False}
         if name == "read_project_file" and ("start_line" in args or "end_line" in args):
             return {"ok": False, "error_code": "invalid_arguments", "reason": "unexpected_field",

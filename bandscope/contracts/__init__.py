@@ -28,4 +28,5 @@ __all__ = [
     "canvas",
     "persistence",
     "agent",
+    "params",
 ]

@@ -138,6 +138,7 @@ class DataComputePlugin(BandScopePlugin):
             transforms_provider=lambda: ctx.contributions(EXT_SOURCE_TRANSFORMS),
             command_executor=_execute_plugin_command,
         )
+        data.register_readers_with_kernel(ctx)
         compute.set_generation_checker(data.is_generation_current)
         compute.set_backend_change_listener(self._on_backend_changed)
         try:

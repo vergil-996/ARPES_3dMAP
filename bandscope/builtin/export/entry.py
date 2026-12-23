@@ -120,6 +120,15 @@ class ExportPlugin(BandScopePlugin):
                         "format_id": {"type": "string", "description": "导出格式 ID"},
                         "target_path": {"type": "string", "description": "输出文件路径"},
                         "overwrite": {"type": "boolean", "description": "是否覆盖已有文件"},
+                        "scope": {
+                            "type": "string",
+                            "enum": ["displayed_current", "page_raw", "source_processed", "source_raw"],
+                            "description": "可选导出口径（必须属于该格式与当前页允许的交集）",
+                        },
+                        "allow_skip_missing": {
+                            "type": "boolean",
+                            "description": "用户确认跳过缺失去噪步骤时设为 true",
+                        },
                     },
                     "required": ["page_id", "format_id", "target_path"],
                     "additionalProperties": False,
@@ -184,7 +193,15 @@ class ExportPlugin(BandScopePlugin):
         if shell is None:
             return
 
-        def _export_page(page_id=None, format_id=None, target_path=None, overwrite=False, **_kwargs):
+        def _export_page(
+            page_id=None,
+            format_id=None,
+            target_path=None,
+            overwrite=False,
+            scope=None,
+            allow_skip_missing=False,
+            **_kwargs,
+        ):
             if not page_id or not format_id or not target_path:
                 return ExportReceipt(
                     ok=False,
@@ -192,12 +209,19 @@ class ExportPlugin(BandScopePlugin):
                     message="export_page 需要 page_id、format_id 与 target_path。",
                 )
             return service.export_page(
-                str(page_id), str(format_id), str(target_path), overwrite=bool(overwrite)
+                str(page_id),
+                str(format_id),
+                str(target_path),
+                overwrite=bool(overwrite),
+                scope=str(scope) if scope is not None else None,
+                allow_skip_missing=bool(allow_skip_missing),
             )
 
-        def _list_formats(page_id=None, **_kwargs):
+        def _list_formats(page_id=None, include_details=False, **_kwargs):
             if not page_id:
                 return ()
+            if include_details:
+                return service.describe_formats(str(page_id))
             return service.list_formats(str(page_id))
 
         def _export_blender_recipe(page_id=None, target_path=None, overwrite=False, **_kwargs):

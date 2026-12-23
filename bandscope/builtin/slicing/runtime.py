@@ -44,6 +44,7 @@ from .common import (
 )
 from .path_pages import PathSliceProvider, compute_path_model
 from .path_tool import PathSliceTool
+from .samplers import PathSamplerCatalog
 
 _LOGGER = logging.getLogger("bandscope.slicing")
 
@@ -79,7 +80,8 @@ class SlicingRuntime:
             workspace=lambda: self._workspace,
             snapshot_resolver=self._source_result_snapshot,
         )
-        self.path_provider = PathSliceProvider()
+        self.sampler_catalog = PathSamplerCatalog(ctx)
+        self.path_provider = PathSliceProvider(sampler_catalog=self.sampler_catalog)
         self.providers = [self.axis_provider, self.axis_crop_provider, self.path_provider]
         self.tool = PathSliceTool(self)
         self._preview_layers: Dict[str, Any] = {}

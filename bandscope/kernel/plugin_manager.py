@@ -25,7 +25,18 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from bandscope.contracts.agent import AuthorizationClass
 from bandscope.contracts.errors import BandScopeError, ErrorCode, NotAuthorizedError
-from bandscope.contracts.plugin import PLUGIN_ID_PATTERN, PluginManifestV2, PluginOrigin
+from bandscope.contracts.plugin import (
+    DependencyTargetKind,
+    PLUGIN_ID_PATTERN,
+    PluginManifestV2,
+    PluginOrigin,
+)
+from bandscope.contracts.services import (
+    CORE_COMPUTE,
+    EVENT_KERNEL_PLUGIN_RESUMED,
+    EVENT_KERNEL_PLUGIN_SUSPENDED,
+    OFFICIAL_EXTENSION_POINT_OWNERS,
+)
 from bandscope.kernel import compat as compat_module
 from bandscope.kernel import manifest as manifest_module
 from bandscope.kernel import packaging as packaging_module
@@ -290,16 +301,344 @@ class PluginManager:
                 provided.add(str(decl.service_id))
         return provided
 
-    def _missing_dependencies(self, manifest: PluginManifestV2) -> Tuple[str, ...]:
+    def _available_manifests(
+        self,
+        *,
+        exclude_plugin_ids: Sequence[str] = (),
+        extra_manifest: Optional[PluginManifestV2] = None,
+        only_active_external: bool = False,
+    ) -> Dict[str, PluginManifestV2]:
+        excluded = {str(pid) for pid in exclude_plugin_ids}
+        result: Dict[str, PluginManifestV2] = {}
+        catalog_getter = getattr(self._runtime, "_catalog_manifests", None)
+        if callable(catalog_getter):
+            try:
+                for pid, manifest in catalog_getter().items():
+                    if pid in excluded:
+                        continue
+                    if only_active_external and not pid.startswith("builtin."):
+                        if self._runtime.active_instance(pid) is None:
+                            continue
+                    result[pid] = manifest
+            except Exception:  # noqa: BLE001
+                pass
+        # 已激活但未登记到 catalog 的内存插件
+        active_instances = getattr(self._runtime, "active_instances", None)
+        if callable(active_instances):
+            try:
+                for inst in active_instances():
+                    if inst.plugin_id in excluded:
+                        continue
+                    if inst.manifest is not None and inst.plugin_id not in result:
+                        result[inst.plugin_id] = inst.manifest
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            entries = self._store.list_installed()
+        except Exception:  # noqa: BLE001
+            entries = ()
+        for entry in entries:
+            if entry.plugin_id in excluded or not entry.enabled or entry.is_suspended:
+                continue
+            if only_active_external and self._runtime.active_instance(entry.plugin_id) is None:
+                continue
+            if entry.plugin_id in result:
+                continue
+            loaded = manifest_module.load_manifest_dir(
+                self._store.entry_path(entry),
+                origin=PluginOrigin(entry.origin),
+                app_version=self.app_version,
+            )
+            if loaded.ok and loaded.manifest is not None:
+                result[entry.plugin_id] = loaded.manifest
+        if extra_manifest is not None and extra_manifest.id not in excluded:
+            result[extra_manifest.id] = extra_manifest
+        return result
+
+    def _missing_dependencies(
+        self,
+        manifest: PluginManifestV2,
+        *,
+        exclude_plugin_ids: Sequence[str] = (),
+    ) -> Tuple[str, ...]:
         provided = self._available_service_ids(extra_manifest=manifest)
+        available_manifests = self._available_manifests(
+            exclude_plugin_ids=exclude_plugin_ids,
+            extra_manifest=manifest,
+        )
+        # 汇总所有可用插件提供的服务版本与扩展点定义版本
+        service_providers: Dict[str, List[Tuple[str, str]]] = {}
+        point_defs: Dict[str, Tuple[str, str]] = {}
+        for point_id, owner_id in OFFICIAL_EXTENSION_POINT_OWNERS.items():
+            if owner_id in available_manifests:
+                point_defs[point_id] = (owner_id, "1.0")
+        ext_catalog = getattr(self._runtime, "extensions_catalog", None)
+        if ext_catalog is not None and hasattr(ext_catalog, "list_points"):
+            try:
+                for pdesc in ext_catalog.list_points(available_only=True):
+                    if pdesc.owner_plugin_id not in set(exclude_plugin_ids):
+                        point_defs[pdesc.point_id] = (pdesc.owner_plugin_id, pdesc.version)
+            except Exception:  # noqa: BLE001
+                pass
+        for pid, m in available_manifests.items():
+            for svc in m.provides_services:
+                service_providers.setdefault(str(svc.service_id), []).append((pid, str(svc.version)))
+            for pdef in m.extensions.defines:
+                point_defs[pdef.id] = (pid, pdef.version)
+
         missing: List[str] = []
         for decl in manifest.consumes_services:
             if decl.optional:
                 continue
             service_id = str(decl.service_id)
-            if service_id not in provided and service_id not in missing:
-                missing.append(service_id)
-        return tuple(sorted(missing))
+            if service_id not in provided and service_id not in service_providers:
+                if service_id not in missing:
+                    missing.append(service_id)
+        for dep in manifest.extensions.dependencies:
+            if not dep.required:
+                continue
+            if dep.kind is DependencyTargetKind.PLUGIN:
+                target_m = available_manifests.get(dep.target)
+                if target_m is None:
+                    missing.append(f"插件 {dep.target}")
+                elif dep.version and not compat_module.version_declaration_accepts(dep.version, target_m.version):
+                    missing.append(f"插件 {dep.target}({dep.version}，当前 {target_m.version})")
+            elif dep.kind is DependencyTargetKind.SERVICE:
+                owners = service_providers.get(dep.target, [])
+                if not owners and dep.target not in provided:
+                    missing.append(f"服务 {dep.target}")
+                elif dep.version and owners and not any(
+                    compat_module.version_declaration_accepts(dep.version, ver) for _, ver in owners
+                ):
+                    missing.append(f"服务 {dep.target}({dep.version})")
+            elif dep.kind is DependencyTargetKind.EXTENSION_POINT:
+                pinfo = point_defs.get(dep.target)
+                if pinfo is None:
+                    missing.append(f"扩展点 {dep.target}")
+                elif dep.version:
+                    ok_ver, _ = compat_module.evaluate_extension_version_compat(dep.version, pinfo[1])
+                    if not ok_ver:
+                        missing.append(f"扩展点 {dep.target}({dep.version}，当前 {pinfo[1]})")
+        return tuple(sorted(set(missing)))
+
+    def preview_impact(
+        self,
+        plugin_id: str,
+        *,
+        action: str = "disable",
+        candidate_manifest: Optional[PluginManifestV2] = None,
+    ) -> Dict[str, Any]:
+        """预检停用、卸载或升级某插件对直接/间接依赖插件、可选贡献与运行中任务的影响。"""
+        pid = str(plugin_id or "").strip()
+        active_manifests = self._available_manifests()
+        target_manifest = active_manifests.get(pid)
+        # 确定操作后会消失或版本变化的能力
+        removed_ids = {pid} if action in ("disable", "uninstall") else set()
+
+        def _post_manifests(dropped: set) -> Dict[str, PluginManifestV2]:
+            after = {k: v for k, v in active_manifests.items() if k not in dropped}
+            if candidate_manifest is not None and action == "upgrade":
+                after[candidate_manifest.id] = candidate_manifest
+            return after
+
+        def _unsatisfied_for(manifest: PluginManifestV2, pool: Dict[str, PluginManifestV2]) -> List[str]:
+            reasons: List[str] = []
+            svc_map: Dict[str, List[Tuple[str, str]]] = {}
+            pt_map: Dict[str, Tuple[str, str]] = {}
+            for opid, owner_id in OFFICIAL_EXTENSION_POINT_OWNERS.items():
+                if owner_id in pool:
+                    pt_map[opid] = (owner_id, "1.0")
+            for m_id, m_obj in pool.items():
+                for s in m_obj.provides_services:
+                    svc_map.setdefault(s.service_id, []).append((m_id, s.version))
+                for pd in m_obj.extensions.defines:
+                    pt_map[pd.id] = (m_id, pd.version)
+            for decl in manifest.consumes_services:
+                if decl.optional:
+                    continue
+                if decl.service_id not in svc_map:
+                    reasons.append(f"缺少必需服务 {decl.service_id}")
+            for dep in manifest.extensions.dependencies:
+                if not dep.required:
+                    continue
+                if dep.kind is DependencyTargetKind.PLUGIN:
+                    tm = pool.get(dep.target)
+                    if tm is None:
+                        reasons.append(f"缺少必需插件 {dep.target}")
+                    elif dep.version and not compat_module.version_declaration_accepts(dep.version, tm.version):
+                        reasons.append(f"插件 {dep.target} 版本 {tm.version} 不满足 {dep.version}")
+                elif dep.kind is DependencyTargetKind.SERVICE:
+                    owners = svc_map.get(dep.target, [])
+                    if not owners:
+                        reasons.append(f"缺少必需服务 {dep.target}")
+                    elif dep.version and not any(
+                        compat_module.version_declaration_accepts(dep.version, ver) for _, ver in owners
+                    ):
+                        reasons.append(f"服务 {dep.target} 无满足 {dep.version} 的替代提供者")
+                elif dep.kind is DependencyTargetKind.EXTENSION_POINT:
+                    pinfo = pt_map.get(dep.target)
+                    if pinfo is None:
+                        reasons.append(f"缺少必需扩展点 {dep.target}")
+                    elif dep.version:
+                        ok_ver, _ = compat_module.evaluate_extension_version_compat(dep.version, pinfo[1])
+                        if not ok_ver:
+                            reasons.append(f"扩展点 {dep.target} 版本 {pinfo[1]} 不满足 {dep.version}")
+            return reasons
+
+        # 计算直接受影响与传递受影响的依赖插件（保留层级顺序，供逆序暂停）
+        dropped = set(removed_ids)
+        direct_dependents: List[Dict[str, Any]] = []
+        indirect_dependents: List[Dict[str, Any]] = []
+        cascade_order: List[str] = []  # 靠近根→叶子的波次顺序；暂停时取逆序
+        wave = 0
+        while True:
+            pool = _post_manifests(dropped)
+            newly_broken: List[Tuple[str, List[str]]] = []
+            for other_id in sorted(pool):
+                if other_id == pid or other_id.startswith("builtin."):
+                    continue
+                reasons = _unsatisfied_for(pool[other_id], pool)
+                if reasons:
+                    newly_broken.append((other_id, reasons))
+            if not newly_broken:
+                break
+            for other_id, reasons in newly_broken:
+                dropped.add(other_id)
+                cascade_order.append(other_id)
+                entry_info = {
+                    "plugin_id": other_id,
+                    "name": pool[other_id].name,
+                    "reasons": reasons,
+                }
+                if wave == 0:
+                    direct_dependents.append(entry_info)
+                else:
+                    indirect_dependents.append(entry_info)
+            wave += 1
+
+        # 可选贡献/可选依赖降级（所在插件仍继续运行，仅单项功能不可用）
+        final_pool = _post_manifests(dropped)
+        final_points: Dict[str, Tuple[str, str]] = {}
+        for m_id, m_obj in final_pool.items():
+            for pd in m_obj.extensions.defines:
+                final_points[pd.id] = (m_id, pd.version)
+        target_points = {
+            pd.id for pd in (target_manifest.extensions.defines if target_manifest is not None else ())
+        }
+        affected_contributions: List[Dict[str, Any]] = []
+        for other_id, other_m in sorted(final_pool.items()):
+            if other_id == pid:
+                continue
+            for contrib in other_m.extensions.contributes:
+                if contrib.point not in target_points:
+                    continue
+                pinfo = final_points.get(contrib.point)
+                if pinfo is None:
+                    affected_contributions.append(
+                        {
+                            "plugin_id": other_id,
+                            "point_id": contrib.point,
+                            "contribution_id": contrib.id,
+                            "reason": f"目标扩展点 {contrib.point} 将不可用",
+                        }
+                    )
+                else:
+                    ok_ver, ver_reason = compat_module.evaluate_extension_version_compat(
+                        contrib.accepts, pinfo[1]
+                    )
+                    if not ok_ver:
+                        affected_contributions.append(
+                            {
+                                "plugin_id": other_id,
+                                "point_id": contrib.point,
+                                "contribution_id": contrib.id,
+                                "reason": ver_reason,
+                            }
+                        )
+
+        # 运行中的后台任务
+        running_tasks: List[Dict[str, Any]] = []
+        compute = self._runtime.services.lookup(CORE_COMPUTE) if getattr(self._runtime, "services", None) else None
+        if compute is not None and hasattr(compute, "active_tasks_for_owner"):
+            check_ids = [pid] + list(cascade_order)
+            seen_tasks: set = set()
+            for check_pid in check_ids:
+                try:
+                    for task in compute.active_tasks_for_owner(check_pid):
+                        tid = str(task.get("task_id") or "")
+                        if tid and tid not in seen_tasks:
+                            seen_tasks.add(tid)
+                            running_tasks.append(dict(task))
+                except Exception:  # noqa: BLE001
+                    pass
+
+        return {
+            "plugin_id": pid,
+            "action": str(action),
+            "direct_dependents": direct_dependents,
+            "indirect_dependents": indirect_dependents,
+            # 逆依赖顺序（叶子先暂停，最后停用目标）
+            "suspend_order": list(reversed(cascade_order)),
+            "affected_contributions": affected_contributions,
+            "running_tasks": running_tasks,
+            "requires_confirmation": bool(direct_dependents or indirect_dependents or running_tasks),
+        }
+
+    def reconcile_suspended_plugins(self) -> List[str]:
+        """重新检查所有因依赖暂停的已启用插件，在必需依赖全部满足且未隔离时按正序恢复。"""
+        state = self._store.read_state()
+        if state.error:
+            return []
+        recovery = getattr(self._runtime, "recovery", None)
+        candidates: Dict[str, Tuple[store_module.InstalledEntry, PluginManifestV2]] = {}
+        for pid, entry in state.entries.items():
+            if not entry.enabled or not entry.is_suspended:
+                continue
+            if self._runtime.active_instance(pid) is not None:
+                continue
+            if recovery is not None and hasattr(recovery, "quarantined_entries"):
+                if any(q.plugin_id == pid for q in recovery.quarantined_entries()):
+                    continue
+            manifest, err = self._load_entry_manifest(entry)
+            if err is None and manifest is not None:
+                candidates[pid] = (entry, manifest)
+        if not candidates:
+            return []
+
+        resumed: List[str] = []
+        # 迭代正序恢复：每轮激活全部必需依赖已就绪的暂停插件
+        while True:
+            progressed = False
+            for pid in sorted(list(candidates)):
+                entry, manifest = candidates[pid]
+                missing = self._missing_dependencies(manifest)
+                if missing:
+                    continue
+                directory = self._store.entry_path(entry)
+                origin = manifest.origin or PluginOrigin(entry.origin)
+                try:
+                    self._store.set_suspended(pid, "", suspended_by=())
+                    self._register_catalog(manifest, directory, origin)
+                    self._runtime.activate_manifest(manifest, directory, origin=origin)
+                except Exception as exc:  # noqa: BLE001
+                    self._errors[pid] = str(exc)
+                    _LOGGER.warning("恢复暂停插件 %s 失败：%s", pid, exc)
+                    candidates.pop(pid, None)
+                    continue
+                self._errors.pop(pid, None)
+                candidates.pop(pid, None)
+                resumed.append(pid)
+                progressed = True
+                try:
+                    self._runtime.events.publish(
+                        EVENT_KERNEL_PLUGIN_RESUMED,
+                        {"plugin_id": pid, "version": manifest.version},
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if not progressed:
+                break
+        return resumed
 
     # ------------------------------------------------------------------ 安装
     def _check_duplicate_id(self, plugin_id: str) -> Optional[Dict[str, Any]]:
@@ -405,6 +744,8 @@ class PluginManager:
         old_manifest: PluginManifestV2,
         old_was_active: bool,
         origin: PluginOrigin,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
     ) -> Dict[str, Any]:
         """升级已写入登记后切换运行期；失败时自动回滚登记、内容与旧实例。"""
         pid = manifest.id
@@ -449,13 +790,21 @@ class PluginManager:
         if old_was_active:
             reload_ok = False
             reload_message = ""
+            reload_code = ErrorCode.RELOAD_ROLLED_BACK.value
             try:
-                reload = self._runtime.reload_plugin(pid, manifest=manifest, directory=directory)
+                reload = self._runtime.reload_plugin(
+                    pid,
+                    manifest=manifest,
+                    directory=directory,
+                    task_mode=task_mode,
+                    drain_timeout=drain_timeout,
+                )
             except Exception as exc:  # noqa: BLE001
                 reload_message = str(exc)
             else:
                 reload_ok = bool(reload.ok)
                 reload_message = str(reload.message or "")
+                reload_code = str(reload.code or ErrorCode.RELOAD_ROLLED_BACK.value)
                 if not reload_ok:
                     reload_message = reload_message or reload.code
             if reload_ok:
@@ -464,6 +813,7 @@ class PluginManager:
                     self._store.prune_unreferenced(pid)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("升级后清理未引用插件内容失败（plugin_id=%s）", pid)
+                resumed = self.reconcile_suspended_plugins()
                 return ok_receipt(
                     f"已升级插件 {pid}：{old_entry.version} → {manifest.version}。",
                     result=self._entry_view(entry, manifest=manifest, active=True),
@@ -472,14 +822,21 @@ class PluginManager:
                         "upgraded_from": old_entry.version,
                         "previous_version": old_entry.version,
                         "rolled_back": False,
+                        "resumed_plugins": resumed,
                     },
                 )
             restored_entry = _rollback_store()
             active_old = _ensure_old_runtime()
             restored_manifest, _load_error = self._load_entry_manifest(restored_entry)
+            self.reconcile_suspended_plugins()
+            is_busy = reload_code == ErrorCode.TASK_BUSY.value
             return failure_receipt(
-                ErrorCode.RELOAD_ROLLED_BACK,
-                f"升级插件 {pid} 激活失败，已自动回滚到上一可用版本 {old_entry.version}：{reload_message}",
+                ErrorCode.TASK_BUSY.value if is_busy else ErrorCode.RELOAD_ROLLED_BACK.value,
+                (
+                    f"升级插件 {pid} 已取消或等待超时，旧版本 {old_entry.version} 保持运行：{reload_message}"
+                    if is_busy
+                    else f"升级插件 {pid} 激活失败，已自动回滚到上一可用版本 {old_entry.version}：{reload_message}"
+                ),
                 result=self._entry_view(
                     restored_entry,
                     manifest=restored_manifest or old_manifest,
@@ -560,6 +917,8 @@ class PluginManager:
         expected_plugin_id: Optional[str] = None,
         expected_version: Optional[str] = None,
         replace: bool = False,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
     ) -> Dict[str, Any]:
         """校验并安装 2.0 `.bsplugin` 包；``replace=True`` 且同 ID 已安装时走升级。"""
         denied = self._authorize_mutation(
@@ -750,6 +1109,8 @@ class PluginManager:
                 old_manifest=old_manifest,
                 old_was_active=old_was_active,
                 origin=origin,
+                task_mode=task_mode,
+                drain_timeout=drain_timeout,
             )
 
         # 5. 全新安装按策略激活（授权已在入口通过纯 UI 确认路径判定）。
@@ -771,9 +1132,11 @@ class PluginManager:
                 result=self._entry_view(entry, manifest=manifest, active=False),
                 details={"plugin_id": manifest.id, "installed": True},
             )
+        resumed = self.reconcile_suspended_plugins()
         return ok_receipt(
             f"已安装并激活插件 {manifest.name}（{manifest.id} {manifest.version}）。",
             result=self._entry_view(entry, manifest=manifest, active=True),
+            details={"resumed_plugins": resumed} if resumed else None,
         )
 
     def restore_previous(self, plugin_id: str, *, ui_confirmed: bool = False) -> Dict[str, Any]:
@@ -935,6 +1298,7 @@ class PluginManager:
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("回滚后清理旧版本内容失败（plugin_id=%s）", pid)
             self._errors.pop(pid, None)
+            self.reconcile_suspended_plugins()
             return ok_receipt(
                 f"已将插件 {pid} 回滚到上一可用版本 {previous_manifest.version}。",
                 result=self._entry_view(new_entry, manifest=previous_manifest, active=True),
@@ -1003,8 +1367,42 @@ class PluginManager:
             )
         return manifest, None
 
-    def set_enabled(self, plugin_id: str, enabled: bool, *, ui_confirmed: bool = False) -> Dict[str, Any]:
-        """启用/停用插件：持久化启用状态并立即生效。"""
+    def _suspend_dependents(self, suspend_order: Sequence[str], *, cause_plugin_id: str, action: str) -> List[str]:
+        """按逆依赖顺序联动暂停依赖方插件，保留用户 enabled 意愿与配置。"""
+        suspended: List[str] = []
+        reason = f"必需依赖 {cause_plugin_id} 已{'卸载' if action == 'uninstall' else '停用'}"
+        for dep_pid in suspend_order:
+            try:
+                if self._runtime.active_instance(dep_pid) is not None:
+                    self._runtime.deactivate_plugin(dep_pid)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("联动暂停插件 %s 时停用实例失败", dep_pid)
+            self._unregister_catalog(dep_pid)
+            try:
+                self._store.set_suspended(dep_pid, reason, suspended_by=(cause_plugin_id,))
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("写入插件 %s 暂停原因失败", dep_pid)
+            suspended.append(dep_pid)
+            try:
+                self._runtime.events.publish(
+                    EVENT_KERNEL_PLUGIN_SUSPENDED,
+                    {"plugin_id": dep_pid, "reason": reason, "suspended_by": [cause_plugin_id]},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return suspended
+
+    def set_enabled(
+        self,
+        plugin_id: str,
+        enabled: bool,
+        *,
+        ui_confirmed: bool = False,
+        cascade_confirmed: bool = False,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """启用/停用插件：持久化启用状态并立即生效；停用必需依赖时先确认再联动暂停。"""
         pid = str(plugin_id or "").strip()
         denied = self._authorize_mutation(
             AuthorizationClass.SENSITIVE,
@@ -1026,7 +1424,7 @@ class PluginManager:
 
         want_enabled = bool(enabled)
         active = self._runtime.active_instance(pid)
-        if want_enabled and entry.enabled and active is not None:
+        if want_enabled and entry.enabled and not entry.is_suspended and active is not None:
             return ok_receipt(
                 f"插件 {pid} 已处于启用状态。",
                 result=self._entry_view(entry, manifest=active.manifest, active=True),
@@ -1042,11 +1440,13 @@ class PluginManager:
             if missing:
                 return failure_receipt(
                     ErrorCode.MISSING_DEPENDENCY,
-                    f"缺少依赖服务：{'；'.join(missing)}。",
+                    f"缺少依赖：{'；'.join(missing)}。",
                     details={"plugin_id": pid, "missing": list(missing)},
                 )
             try:
                 entry = self._store.set_enabled(pid, True)
+                if entry.is_suspended:
+                    entry = self._store.set_suspended(pid, "", suspended_by=())
             except store_module.PluginStoreError as exc:
                 return failure_receipt(exc.code, exc.message)
             self._errors.pop(pid, None)
@@ -1067,21 +1467,62 @@ class PluginManager:
                     f"启用插件 {pid} 失败：{exc}",
                     details={"plugin_id": pid},
                 )
-            return ok_receipt(f"已启用插件 {pid}。", result=self._entry_view(entry, manifest=manifest, active=True))
+            resumed = self.reconcile_suspended_plugins()
+            return ok_receipt(
+                f"已启用插件 {pid}。",
+                result=self._entry_view(entry, manifest=manifest, active=True),
+                details={"resumed_plugins": resumed} if resumed else None,
+            )
 
+        # 停用路径：先预检直接/间接依赖与在途任务影响，确认前绝不修改状态
+        impact = self.preview_impact(pid, action="disable")
+        if impact["suspend_order"] and not cascade_confirmed:
+            affected_names = [
+                item["plugin_id"]
+                for item in (impact["direct_dependents"] + impact["indirect_dependents"])
+            ]
+            return failure_receipt(
+                ErrorCode.CONFIRMATION_REQUIRED,
+                f"停用插件 {pid} 将联动暂停依赖它的插件：{'、'.join(affected_names)}，请确认后再执行。",
+                details={"plugin_id": pid, "impact": impact, "requires_cascade_confirm": True},
+            )
+        drain_targets = list(impact["suspend_order"]) + [pid]
+        for target_pid in drain_targets:
+            drained, reason = self._runtime.drain_plugin(
+                target_pid, task_mode=task_mode, timeout=drain_timeout
+            )
+            if not drained:
+                for already in drain_targets:
+                    self._runtime.resume_drained_plugin(already)
+                return failure_receipt(
+                    ErrorCode.TASK_BUSY,
+                    reason,
+                    details={"plugin_id": pid, "busy_plugin_id": target_pid, "impact": impact},
+                )
         try:
-            self._runtime.deactivate_plugin(pid)
-        except Exception as exc:  # noqa: BLE001
-            return failure_receipt(ErrorCode.ACTIVATION_FAILED, f"停用插件 {pid} 失败：{exc}")
-        if self._runtime.active_instance(pid) is not None:
-            return failure_receipt(ErrorCode.ACTIVATION_FAILED, f"停用插件 {pid} 失败：活动实例未能释放。")
-        self._unregister_catalog(pid)
-        try:
-            entry = self._store.set_enabled(pid, False)
-        except store_module.PluginStoreError as exc:
-            return failure_receipt(exc.code, exc.message)
-        self._errors.pop(pid, None)
-        return ok_receipt(f"已停用插件 {pid}。", result=self._entry_view(entry, manifest=None, active=False))
+            suspended_ids = self._suspend_dependents(
+                impact["suspend_order"], cause_plugin_id=pid, action="disable"
+            )
+            try:
+                self._runtime.deactivate_plugin(pid)
+            except Exception as exc:  # noqa: BLE001
+                return failure_receipt(ErrorCode.ACTIVATION_FAILED, f"停用插件 {pid} 失败：{exc}")
+            if self._runtime.active_instance(pid) is not None:
+                return failure_receipt(ErrorCode.ACTIVATION_FAILED, f"停用插件 {pid} 失败：活动实例未能释放。")
+            self._unregister_catalog(pid)
+            try:
+                entry = self._store.set_enabled(pid, False)
+            except store_module.PluginStoreError as exc:
+                return failure_receipt(exc.code, exc.message)
+            self._errors.pop(pid, None)
+            return ok_receipt(
+                f"已停用插件 {pid}。",
+                result=self._entry_view(entry, manifest=None, active=False),
+                details={"suspended_plugins": suspended_ids, "impact": impact},
+            )
+        finally:
+            for target_pid in drain_targets:
+                self._runtime.resume_drained_plugin(target_pid)
 
     def _remove_path(self, path: Path) -> str:
         """删除运行期残留文件/目录；成功返回空串，失败返回错误说明。"""
@@ -1096,8 +1537,16 @@ class PluginManager:
             return f"{path}：目标仍然存在"
         return ""
 
-    def uninstall(self, plugin_id: str, *, ui_confirmed: bool = False) -> Dict[str, Any]:
-        """停用 + 删除安装内容/登记/运行数据，保证零残留。"""
+    def uninstall(
+        self,
+        plugin_id: str,
+        *,
+        ui_confirmed: bool = False,
+        cascade_confirmed: bool = False,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """停用 + 删除安装内容/登记/运行数据，保证零残留；有必需依赖方时先确认再联动暂停。"""
         pid = str(plugin_id or "").strip()
         denied = self._authorize_mutation(
             AuthorizationClass.SENSITIVE,
@@ -1117,47 +1566,79 @@ class PluginManager:
                 return failure_receipt(ErrorCode.INVALID_PARAMS, f"插件 {pid} 的登记记录无法确认：{state.invalid[pid]}")
             return failure_receipt(ErrorCode.PLUGIN_NOT_LOADED, f"未安装插件：{pid}")
 
-        try:
-            self._runtime.deactivate_plugin(pid)
-        except Exception as exc:  # noqa: BLE001
-            return failure_receipt(ErrorCode.ACTIVATION_FAILED, f"停用插件 {pid} 失败：{exc}")
-        if self._runtime.active_instance(pid) is not None:
+        impact = self.preview_impact(pid, action="uninstall")
+        if impact["suspend_order"] and not cascade_confirmed:
+            affected_names = [
+                item["plugin_id"]
+                for item in (impact["direct_dependents"] + impact["indirect_dependents"])
+            ]
             return failure_receipt(
-                ErrorCode.ACTIVATION_FAILED,
-                f"卸载插件 {pid} 前未能停用其活动实例。",
-                details={"plugin_id": pid},
+                ErrorCode.CONFIRMATION_REQUIRED,
+                f"卸载插件 {pid} 将联动暂停依赖它的插件：{'、'.join(affected_names)}，请确认后再执行。",
+                details={"plugin_id": pid, "impact": impact, "requires_cascade_confirm": True},
             )
-        self._unregister_catalog(pid)
+        drain_targets = list(impact["suspend_order"]) + [pid]
+        for target_pid in drain_targets:
+            drained, reason = self._runtime.drain_plugin(
+                target_pid, task_mode=task_mode, timeout=drain_timeout
+            )
+            if not drained:
+                for already in drain_targets:
+                    self._runtime.resume_drained_plugin(already)
+                return failure_receipt(
+                    ErrorCode.TASK_BUSY,
+                    reason,
+                    details={"plugin_id": pid, "busy_plugin_id": target_pid, "impact": impact},
+                )
         try:
-            removed = self._store.remove(pid)
-        except store_module.PluginStoreError as exc:
-            return failure_receipt(exc.code, exc.message, details=dict(exc.details or {}))
-        except OSError as exc:
-            return failure_receipt(ErrorCode.INPUT_UNAVAILABLE, f"删除插件 {pid} 的安装目录失败：{exc}")
-
-        forget = getattr(self._runtime, "forget_plugin_remnants", None)
-        if callable(forget):
+            suspended_ids = self._suspend_dependents(
+                impact["suspend_order"], cause_plugin_id=pid, action="uninstall"
+            )
             try:
-                forget(pid)
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("清理插件 %s 的运行期缓存失败", pid)
-        data_root = Path(self._runtime.data_root)
-        cleanup_errors: List[str] = []
-        for target in (data_root / "plugin-data" / pid, data_root / "settings" / f"{pid}.json"):
-            message = self._remove_path(target)
-            if message:
-                cleanup_errors.append(message)
-        self._errors.pop(pid, None)
-        if cleanup_errors:
-            return failure_receipt(
-                ErrorCode.INPUT_UNAVAILABLE,
-                f"插件 {pid} 已卸载，但清理运行数据残留失败：{'；'.join(cleanup_errors)}",
-                details={"plugin_id": pid, "removed": True, "cleanup_errors": cleanup_errors},
+                self._runtime.deactivate_plugin(pid)
+            except Exception as exc:  # noqa: BLE001
+                return failure_receipt(ErrorCode.ACTIVATION_FAILED, f"停用插件 {pid} 失败：{exc}")
+            if self._runtime.active_instance(pid) is not None:
+                return failure_receipt(
+                    ErrorCode.ACTIVATION_FAILED,
+                    f"卸载插件 {pid} 前未能停用其活动实例。",
+                    details={"plugin_id": pid},
+                )
+            self._unregister_catalog(pid)
+            try:
+                removed = self._store.remove(pid)
+            except store_module.PluginStoreError as exc:
+                return failure_receipt(exc.code, exc.message, details=dict(exc.details or {}))
+            except OSError as exc:
+                return failure_receipt(ErrorCode.INPUT_UNAVAILABLE, f"删除插件 {pid} 的安装目录失败：{exc}")
+
+            forget = getattr(self._runtime, "forget_plugin_remnants", None)
+            if callable(forget):
+                try:
+                    forget(pid)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("清理插件 %s 的运行期缓存失败", pid)
+            data_root = Path(self._runtime.data_root)
+            cleanup_errors: List[str] = []
+            for target in (data_root / "plugin-data" / pid, data_root / "settings" / f"{pid}.json"):
+                message = self._remove_path(target)
+                if message:
+                    cleanup_errors.append(message)
+            self._errors.pop(pid, None)
+            if cleanup_errors:
+                return failure_receipt(
+                    ErrorCode.INPUT_UNAVAILABLE,
+                    f"插件 {pid} 已卸载，但清理运行数据残留失败：{'；'.join(cleanup_errors)}",
+                    details={"plugin_id": pid, "removed": True, "cleanup_errors": cleanup_errors},
+                )
+            return ok_receipt(
+                f"已卸载插件 {removed.plugin_id}（{removed.version}）。",
+                result={"plugin_id": pid, "version": removed.version},
+                details={"suspended_plugins": suspended_ids, "impact": impact},
             )
-        return ok_receipt(
-            f"已卸载插件 {removed.plugin_id}（{removed.version}）。",
-            result={"plugin_id": pid, "version": removed.version},
-        )
+        finally:
+            for target_pid in drain_targets:
+                self._runtime.resume_drained_plugin(target_pid)
 
     # ------------------------------------------------------------------ 查询与启动发现
     def _entry_view(
@@ -1172,6 +1653,8 @@ class PluginManager:
             status_text = ""
         elif active:
             status_text = "运行中"
+        elif entry.is_suspended:
+            status_text = f"已暂停（{entry.suspended_reason}）"
         elif entry.enabled:
             status_text = "已启用（未激活）"
         else:
@@ -1200,6 +1683,12 @@ class PluginManager:
             "removable": True,
             "active": bool(active),
             "previous_version": entry.previous_version,
+            "suspended": bool(entry.is_suspended),
+            "suspended_reason": entry.suspended_reason,
+            "suspended_by": list(entry.suspended_by),
+            "defines_points": [item.to_dict() for item in manifest.extensions.defines] if manifest is not None else [],
+            "extension_contributes": [item.to_dict() for item in manifest.extensions.contributes] if manifest is not None else [],
+            "extension_dependencies": [item.to_dict() for item in manifest.extensions.dependencies] if manifest is not None else [],
         }
 
     def list_installed(self) -> List[Dict[str, Any]]:
@@ -1460,24 +1949,82 @@ class KernelPluginAdminService:
         return self._manager().projects_directory()
 
     def install_package(
-        self, path: str, *, replace: bool = False, ui_confirmed: bool = True
+        self,
+        path: str,
+        *,
+        replace: bool = False,
+        ui_confirmed: bool = True,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
     ) -> Dict[str, Any]:
         self._ensure_authorized()
         return self._manager().install_package(
-            str(path), ui_confirmed=bool(ui_confirmed), replace=bool(replace)
+            str(path),
+            ui_confirmed=bool(ui_confirmed),
+            replace=bool(replace),
+            task_mode=str(task_mode or "wait"),
+            drain_timeout=float(drain_timeout),
         )
 
     def restore_previous(self, plugin_id: str, *, ui_confirmed: bool = True) -> Dict[str, Any]:
         self._ensure_authorized()
         return self._manager().restore_previous(str(plugin_id), ui_confirmed=bool(ui_confirmed))
 
-    def set_enabled(self, plugin_id: str, enabled: bool, *, ui_confirmed: bool = True) -> Dict[str, Any]:
+    def set_enabled(
+        self,
+        plugin_id: str,
+        enabled: bool,
+        *,
+        ui_confirmed: bool = True,
+        cascade_confirmed: bool = False,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
+    ) -> Dict[str, Any]:
         self._ensure_authorized()
-        return self._manager().set_enabled(str(plugin_id), bool(enabled), ui_confirmed=bool(ui_confirmed))
+        return self._manager().set_enabled(
+            str(plugin_id),
+            bool(enabled),
+            ui_confirmed=bool(ui_confirmed),
+            cascade_confirmed=bool(cascade_confirmed),
+            task_mode=str(task_mode or "wait"),
+            drain_timeout=float(drain_timeout),
+        )
 
-    def uninstall(self, plugin_id: str, *, ui_confirmed: bool = True) -> Dict[str, Any]:
+    def uninstall(
+        self,
+        plugin_id: str,
+        *,
+        ui_confirmed: bool = True,
+        cascade_confirmed: bool = False,
+        task_mode: str = "wait",
+        drain_timeout: float = 5.0,
+    ) -> Dict[str, Any]:
         self._ensure_authorized()
-        return self._manager().uninstall(str(plugin_id), ui_confirmed=bool(ui_confirmed))
+        return self._manager().uninstall(
+            str(plugin_id),
+            ui_confirmed=bool(ui_confirmed),
+            cascade_confirmed=bool(cascade_confirmed),
+            task_mode=str(task_mode or "wait"),
+            drain_timeout=float(drain_timeout),
+        )
+
+    def preview_impact(self, plugin_id: str, *, action: str = "disable") -> Dict[str, Any]:
+        self._ensure_authorized()
+        return self._manager().preview_impact(str(plugin_id), action=str(action or "disable"))
+
+    def reconcile_suspended_plugins(self) -> List[str]:
+        self._ensure_authorized()
+        return self._manager().reconcile_suspended_plugins()
+
+    def extension_catalog_snapshot(self) -> Dict[str, Any]:
+        self._ensure_authorized()
+        ext_catalog = getattr(self._runtime, "extensions_catalog", None)
+        if ext_catalog is None:
+            return {"points": [], "contributions": []}
+        return {
+            "points": [item.to_dict() for item in ext_catalog.list_points(available_only=False)],
+            "contributions": [item.to_dict() for item in ext_catalog.list_contributions(None, available_only=False)],
+        }
 
     def import_project_folder(self, directory: str) -> Dict[str, Any]:
         self._ensure_authorized()

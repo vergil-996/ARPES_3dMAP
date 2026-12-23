@@ -294,7 +294,7 @@ class Stage0RuntimeIntegrationTests(Parity2Case):
         self.assertEqual(meta["labels"], ["K1", "K2"])
         self.assertEqual([p["x"] for p in meta["peaks"]], [0.0, 100.0])
 
-        # 5. Normal chat outcome verification catches missing selection after commit.
+        # 5. Normal chat completes cleanly on model reply without host outcome-verification blocking.
         rev2 = self.ar.execute_tool("describe_page", {"page_id": page_id})["revision"]
         ctrl, _ = self.controller([
             {"calls": [("c1", "run_plugin_action", {
@@ -306,13 +306,9 @@ class Stage0RuntimeIntegrationTests(Parity2Case):
         ])
         ctrl.send("添加一个选区")
         self.assertEqual(ctrl.wait_idle(5), "idle")
-        self.assertTrue(ctrl.last_verification["verified"])
-        # Now simulate external removal and verify mismatch detection.
-        crop_plugin = self.runtime.active_instance("builtin.crop_selection").plugin
-        crop_plugin._manager.selection_controller.page_selections.clear_page(page_id)
-        recheck = ctrl._verify_turn_outcomes()
-        self.assertFalse(recheck["verified"])
-        self.assertEqual(recheck["mismatches"][0]["kind"], "selection_missing")
+        self.assertEqual(ctrl.task.state, "done")
+        tool_entries = [e for e in ctrl.session.entries if e.get("kind") == "tool" and e.get("name") == "run_plugin_action"]
+        self.assertTrue(tool_entries and tool_entries[-1]["result"]["ok"])
 
     def test_stage2_selection_crud_slicing_path_denoise_patch_and_scan_curve_overlay(self):
         _, page_id, view_id = self.load_home_data()

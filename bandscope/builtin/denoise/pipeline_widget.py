@@ -11,6 +11,7 @@ from PyQt5.QtGui import QColor, QDrag, QFontMetrics, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -18,6 +19,7 @@ from PyQt5.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -28,6 +30,13 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from bandscope.builtin.denoise.catalog import (
+    BUILTIN_METHOD_DETAILS,
+    BUILTIN_METHOD_ORDER,
+    DenoiseMethodCatalog,
+    DenoiseMethodEntry,
+)
+from bandscope.contracts.ui import ParameterEditorContext
 from bandscope.processing import denoise_config as config
 import bandscope.ui.theme as theme
 
@@ -86,7 +95,28 @@ def _default_params(name):
     return deepcopy(defaults[canonical])
 
 
-def _new_node(name, params=None, node_id=None, enabled=True):
+def _default_catalog():
+    return DenoiseMethodCatalog()
+
+
+def _new_node(name, params=None, node_id=None, enabled=True, catalog=None):
+    cat = catalog if catalog is not None else _default_catalog()
+    entry = cat.get_method(name) if isinstance(name, str) else None
+    if entry is not None:
+        merged = entry.schema.defaults()
+        if isinstance(params, Mapping):
+            merged.update(deepcopy(dict(params)))
+        node = {
+            "id": str(node_id or uuid.uuid4().hex),
+            "label": entry.legacy_name if entry.is_builtin else entry.display_name,
+            "method_id": entry.method_id,
+            "provider_plugin_id": entry.owner_plugin_id,
+            "method_version": entry.version,
+            "param_version": entry.param_version,
+            "params": merged,
+            "enabled": bool(enabled),
+        }
+        return node
     canonical = _canonical_name(name)
     factory = getattr(config, "make_denoise_node", None)
     if callable(factory):
@@ -147,33 +177,83 @@ def _fallback_normalize(nodes, legacy_controls=None):
     return normalized
 
 
-def _normalize_nodes(nodes, legacy_controls=None):
-    normalizer = getattr(config, "normalize_denoise_nodes", None)
-    if callable(normalizer):
-        normalized = normalizer(nodes, legacy_controls=deepcopy(legacy_controls))
-    else:
-        normalized = _fallback_normalize(nodes, legacy_controls)
+def _normalize_nodes(nodes, legacy_controls=None, catalog=None):
+    cat = catalog if catalog is not None else _default_catalog()
+    if legacy_controls is None:
+        legacy_controls = {}
+    if not isinstance(legacy_controls, Mapping):
+        raise ValueError("legacy_controls 必须是键值映射。")
     result = []
     used_ids = set()
-    for item in normalized or ():
+    for index, item in enumerate(nodes or (), start=1):
         if item is None:
             continue
-        canonical = _canonical_name(item.get("label") or item.get("method") or item.get("name"))
-        if canonical is None:
+        supplied_id = None
+        enabled = True
+        params = None
+        method_id = ""
+        provider_plugin_id = ""
+        method_version = ""
+        param_version = "1"
+        if isinstance(item, Mapping):
+            method_id = str(item.get("method_id") or "").strip()
+            name = item.get("label") or item.get("method") or item.get("name") or method_id
+            supplied_id = item.get("id", item.get("node_id"))
+            enabled = bool(item.get("enabled", True))
+            params = item.get("params")
+            provider_plugin_id = str(item.get("provider_plugin_id") or "").strip()
+            method_version = str(item.get("method_version") or "").strip()
+            param_version = str(item.get("param_version") or "1").strip() or "1"
+        else:
+            if not isinstance(item, str):
+                raise ValueError(f"第 {index} 个去噪节点无效：去噪方法名称必须是字符串，收到 {type(item).__name__}。")
+            name = item
+        if name is None:
             continue
-        node_id = str(item.get("id") or uuid.uuid4().hex)
+        if not isinstance(name, str):
+            raise ValueError(f"第 {index} 个去噪节点无效：去噪方法名称必须是字符串，收到 {type(name).__name__}。")
+        name = name.strip()
+        if not name or name == "None":
+            continue
+        entry = cat.get_method(method_id) if method_id else None
+        if entry is None:
+            entry = cat.get_method(name)
+        node_id = str(supplied_id or uuid.uuid4().hex)
         if node_id in used_ids:
             node_id = uuid.uuid4().hex
         used_ids.add(node_id)
-        params = _default_params(canonical)
-        if isinstance(item.get("params"), Mapping):
-            params.update(deepcopy(dict(item["params"])))
-        result.append({
-            "id": node_id,
-            "label": canonical,
-            "params": params,
-            "enabled": bool(item.get("enabled", True)),
-        })
+        if entry is not None:
+            merged = entry.schema.defaults()
+            if entry.is_builtin:
+                legacy_key = _LEGACY_KEYS.get(entry.legacy_name)
+                if legacy_key and isinstance(legacy_controls.get(legacy_key), Mapping):
+                    merged.update(deepcopy(dict(legacy_controls[legacy_key])))
+            if isinstance(params, Mapping):
+                merged.update(deepcopy(dict(params)))
+            result.append({
+                "id": node_id,
+                "label": entry.legacy_name if entry.is_builtin else entry.display_name,
+                "method_id": entry.method_id,
+                "provider_plugin_id": entry.owner_plugin_id,
+                "method_version": entry.version,
+                "param_version": entry.param_version,
+                "params": merged,
+                "enabled": enabled,
+            })
+        elif method_id or provider_plugin_id or ":" in name:
+            # 缺失/未安装的外部算法：保留位置、开关与原始参数
+            result.append({
+                "id": node_id,
+                "label": name,
+                "method_id": method_id or name,
+                "provider_plugin_id": provider_plugin_id or (name.split(":", 1)[0] if ":" in name else ""),
+                "method_version": method_version,
+                "param_version": param_version,
+                "params": deepcopy(dict(params)) if isinstance(params, Mapping) else {},
+                "enabled": enabled,
+            })
+        else:
+            raise ValueError(f"第 {index} 个去噪节点无效：未知去噪方法：{name!r}。")
     return result
 
 
@@ -221,23 +301,19 @@ def _number_text(value):
     return str(value)
 
 
-def _parameter_summary(node):
-    params = node["params"]
-    name = node["label"]
-    if name == config.GAUSSIAN_METHOD_NAME:
-        return " · ".join(f"{axis} σ{_number_text(params[key])}" for axis, key in (("Kx", "sigma_kx"), ("Ky", "sigma_ky"), ("E", "sigma_e")))
-    if name == config.MEDIAN_METHOD_NAME:
-        return " · ".join(f"{axis} {_number_text(params[key])}" for axis, key in (("Kx", "size_kx"), ("Ky", "size_ky"), ("E", "size_e")))
-    if name == config.SG_METHOD_NAME:
-        axis = {"e": "E", "kx": "Kx", "ky": "Ky"}.get(params["smoothing_axis"], str(params["smoothing_axis"]))
-        return f"窗口 {params['window_length']}  ·  {params['polyorder']} 阶  ·  {axis} 轴"
-    if name == config.WAVELET_METHOD_NAME:
-        noise = "自动噪声" if float(params["noise_sigma"]) == 0 else f"噪声 σ {_number_text(params['noise_sigma'])}"
-        return f"{params['wavelet']}  ·  {params['level']} 层  ·  {params['threshold_rule']} / {params['threshold_mode']}\n强度 {_number_text(params['strength'])}  ·  {noise}"
-    if name == config.NLM_METHOD_NAME:
-        noise = "自动噪声" if float(params["noise_sigma"]) == 0 else f"噪声 σ {_number_text(params['noise_sigma'])}"
-        return f"块 {params['patch_size']}  ·  半径 {params['patch_distance']}  ·  h × {_number_text(params['h_scale'])}\n{noise}"
-    return f"保留秩 {params['rank']}  ·  每帧独立重构"
+def _parameter_summary(node, catalog=None):
+    cat = catalog if catalog is not None else _default_catalog()
+    mid = str(node.get("method_id") or "").strip()
+    entry = cat.get_method(mid) if mid else None
+    if entry is None:
+        entry = cat.get_method(node.get("label"))
+    if entry is not None:
+        return entry.summary_text(node.get("params") or {})
+    params = node.get("params") or {}
+    if params:
+        preview = " · ".join(f"{k}={_number_text(v)}" for k, v in list(params.items())[:3])
+        return f"算法缺失 · {preview}"
+    return "算法缺失 · 原始参数已保留"
 
 
 class _PrecisionDoubleSpinBox(QDoubleSpinBox):
@@ -478,16 +554,25 @@ class _NodeCard(QFrame):
         header.addWidget(self.more, 0, Qt.AlignTop)
         layout.addLayout(header)
 
-        self.summary = QLabel(_parameter_summary(node))
+        self.summary = QLabel(_parameter_summary(node, catalog=getattr(pipeline, "_catalog", None)))
         self.summary.setObjectName("denoise_node_summary")
         self.summary.setWordWrap(True)
         self.summary.setTextInteractionFlags(Qt.NoTextInteraction)
         self.summary.setCursor(Qt.PointingHandCursor)
         self.summary.setAccessibleName("参数摘要，点击打开参数设置")
         layout.addWidget(self.summary)
-        self.hint = QLabel("" if node["enabled"] else "已停用 · 仍可点击调参")
+        entry = pipeline._entry_for_node(node) if hasattr(pipeline, "_entry_for_node") else None
+        is_missing = entry is None or not entry.available
+        if is_missing:
+            reason = entry.unavailable_reason if entry is not None and entry.unavailable_reason else "算法缺失 · 原始参数已保留"
+            hint_text = f"不可用：{reason}" if node["enabled"] else "已停用 · 算法缺失"
+            show_hint = True
+        else:
+            hint_text = "" if node["enabled"] else "已停用 · 仍可点击调参"
+            show_hint = not node["enabled"]
+        self.hint = QLabel(hint_text)
         self.hint.setObjectName("denoise_node_hint")
-        self.hint.setVisible(not node["enabled"])
+        self.hint.setVisible(show_hint)
         layout.addWidget(self.hint)
 
     def set_drop_edge(self, edge):
@@ -604,17 +689,38 @@ class _EmptyState(QWidget):
 class _MethodChoice(QFrame):
     activated = pyqtSignal(str)
 
-    def __init__(self, name, parent=None):
+    def __init__(self, entry, parent=None):
         super().__init__(parent)
-        self.name = name
+        if isinstance(entry, DenoiseMethodEntry):
+            self.entry = entry
+            self.name = entry.legacy_name if entry.is_builtin else entry.method_id
+            display_title = entry.display_name
+            badge = entry.badge
+            if entry.is_builtin:
+                description = entry.description
+            else:
+                dims_text = "/".join(entry.applicable_dims) if entry.applicable_dims else "3D/4D"
+                if entry.available:
+                    desc_head = entry.description or "外部去噪算法"
+                    description = f"{desc_head} · {entry.owner_plugin_id} ({dims_text})"
+                else:
+                    description = f"不可用：{entry.unavailable_reason or '扩展未就绪'} · {entry.owner_plugin_id}"
+            self._available = bool(entry.available)
+        else:
+            self.entry = None
+            self.name = str(entry)
+            display_title = self.name
+            badge, _english, description = _METHOD_DETAILS[self.name]
+            self._available = True
         self._pressed = False
         self.setObjectName("denoise_method_choice")
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("methodAvailable", self._available)
+        self.setEnabled(self._available)
+        self.setCursor(Qt.PointingHandCursor if self._available else Qt.ForbiddenCursor)
+        self.setFocusPolicy(Qt.StrongFocus if self._available else Qt.NoFocus)
         self.setMinimumHeight(64)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setAccessibleName(f"添加 {name}")
-        badge, _english, description = _METHOD_DETAILS[name]
+        self.setAccessibleName(f"添加 {display_title}")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(11, 9, 11, 9)
         layout.setSpacing(10)
@@ -625,7 +731,7 @@ class _MethodChoice(QFrame):
         layout.addWidget(badge_label, 0, Qt.AlignVCenter)
         text_layout = QVBoxLayout()
         text_layout.setSpacing(3)
-        title = QLabel(name)
+        title = QLabel(display_title)
         title.setObjectName("denoise_method_title")
         text_layout.addWidget(title)
         subtitle = QLabel(description)
@@ -635,14 +741,14 @@ class _MethodChoice(QFrame):
         layout.addLayout(text_layout, 1)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and self._available:
             self._pressed = True
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self._pressed:
+        if event.button() == Qt.LeftButton and self._pressed and self._available:
             self._pressed = False
             if self.rect().contains(event.pos()):
                 self.activated.emit(self.name)
@@ -651,7 +757,7 @@ class _MethodChoice(QFrame):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        if self._available and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             self.activated.emit(self.name)
             event.accept()
             return
@@ -661,8 +767,9 @@ class _MethodChoice(QFrame):
 class _MethodPopup(QFrame):
     method_selected = pyqtSignal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, catalog=None):
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        self._catalog = catalog if catalog is not None else _default_catalog()
         self.setObjectName("denoise_method_popup")
         self.setAccessibleName("添加去噪步骤")
         outer = QVBoxLayout(self)
@@ -686,15 +793,25 @@ class _MethodPopup(QFrame):
         self.grid.setHorizontalSpacing(8)
         self.grid.setVerticalSpacing(8)
         self.choices = []
-        for name in _METHOD_ORDER:
-            choice = _MethodChoice(name)
-            choice.activated.connect(self._select)
-            self.choices.append(choice)
+        self._columns = 0
+        self.refresh_methods()
         self.scroll.setWidget(self.content)
         outer.addWidget(self.scroll, 1)
-        self._columns = 0
-        self._set_columns(2)
         self.apply_theme()
+
+    def refresh_methods(self):
+        for old in self.choices:
+            self.grid.removeWidget(old)
+            old.setParent(None)
+            old.deleteLater()
+        self.choices = []
+        for entry in self._catalog.list_methods(available_only=False):
+            choice = _MethodChoice(entry)
+            choice.activated.connect(self._select)
+            self.choices.append(choice)
+        cols = self._columns or 2
+        self._columns = 0
+        self._set_columns(cols)
 
     def _set_columns(self, columns):
         if columns == self._columns:
@@ -712,6 +829,7 @@ class _MethodPopup(QFrame):
         self.method_selected.emit(name)
 
     def present(self, anchor):
+        self.refresh_methods()
         self.apply_theme()
         origin = anchor.mapToGlobal(QPoint(0, 0))
         screen = QApplication.screenAt(origin) or anchor.screen()
@@ -719,7 +837,7 @@ class _MethodPopup(QFrame):
         width = min(462, max(300, available.width() - 16))
         columns = 2 if width >= 410 else 1
         self._set_columns(columns)
-        rows = math.ceil(len(self.choices) / columns)
+        rows = max(1, math.ceil(len(self.choices) / columns))
         content_height = rows * 72 + 102
         height = min(content_height, max(240, available.height() - 24), 430)
         x = max(available.left() + 8, min(origin.x(), available.right() - width - 7))
@@ -760,19 +878,29 @@ class _ParameterDialog(QDialog):
     edited = pyqtSignal(str)
     committed = pyqtSignal(str, object)
 
-    def __init__(self, node, position, parent=None):
+    def __init__(self, node, position, parent=None, *, entry=None, revision=0):
         super().__init__(parent, Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowTitleHint)
         self.node_id = node["id"]
+        self.entry = entry
+        self.method_id = entry.method_id if entry is not None else str(node.get("method_id") or node.get("label") or "")
+        self.param_version = entry.param_version if entry is not None else str(node.get("param_version") or "1")
+        self.provider_plugin_id = entry.owner_plugin_id if entry is not None else str(node.get("provider_plugin_id") or "")
+        self.editor_revision = int(revision)
+        self._stale = False
         self._loading = False
         self._dirty = False
         self._controls = {}
         self._specs = {}
+        self._custom_editor = None
+        self._custom_fallback_error = ""
+        self._last_draft = deepcopy(dict(node.get("params") or {}))
         self.setModal(False)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         self.setMinimumSize(360, 210)
         self.resize(430, 240)
-        self.setWindowTitle(f"{node['label']} · 去噪参数")
-        self.setAccessibleName(f"{node['label']} 参数")
+        display_label = entry.display_name if entry is not None else str(node.get("label") or self.method_id)
+        self.setWindowTitle(f"{display_label} · 去噪参数")
+        self.setAccessibleName(f"{display_label} 参数")
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 14)
@@ -780,7 +908,13 @@ class _ParameterDialog(QDialog):
         header = QHBoxLayout()
         self._header_layout = header
         header.setSpacing(10)
-        badge, english, _description = _METHOD_DETAILS[node["label"]]
+        if entry is not None:
+            badge, english = entry.badge, entry.english_name
+        elif node["label"] in _METHOD_DETAILS:
+            badge, english, _desc = _METHOD_DETAILS[node["label"]]
+        else:
+            badge, english = "EXT", self.provider_plugin_id or "Missing"
+        self._english_label = english
         badge_label = QLabel(badge)
         badge_label.setObjectName("denoise_dialog_badge")
         badge_label.setAlignment(Qt.AlignCenter)
@@ -788,7 +922,7 @@ class _ParameterDialog(QDialog):
         header.addWidget(badge_label)
         title_layout = QVBoxLayout()
         title_layout.setSpacing(2)
-        self.title = QLabel(node["label"])
+        self.title = QLabel(display_label)
         self.title.setObjectName("denoise_dialog_title")
         title_layout.addWidget(self.title)
         self.subtitle = QLabel(f"节点 {position + 1:02d} · {english}")
@@ -806,8 +940,47 @@ class _ParameterDialog(QDialog):
         self.form = QVBoxLayout(content)
         self.form.setContentsMargins(0, 3, 3, 3)
         self.form.setSpacing(12)
-        for spec in _parameter_specs(node["label"]):
-            self._add_parameter(spec, node["params"].get(spec["key"]))
+
+        # 1) 优先尝试插件自定义编辑器；初始化失败时若有字段定义则回退自动表单，否则保留原参数提示修复
+        used_custom = False
+        if entry is not None and callable(entry.custom_editor_factory):
+            try:
+                editor_ctx = ParameterEditorContext(
+                    node_id=self.node_id,
+                    method_id=self.method_id,
+                    revision=self.editor_revision,
+                    params=deepcopy(dict(node.get("params") or {})),
+                    schema=entry.schema,
+                    on_draft_changed=self._on_custom_draft_changed,
+                    on_commit=self._on_custom_commit,
+                )
+                custom = entry.custom_editor_factory(content, editor_ctx)
+                widget = custom.widget() if custom is not None and hasattr(custom, "widget") else None
+                if widget is None:
+                    raise RuntimeError("自定义编辑器未返回有效控件")
+                self._custom_editor = custom
+                self.form.addWidget(widget)
+                used_custom = True
+            except Exception as exc:
+                self._custom_editor = None
+                self._custom_fallback_error = str(exc)
+
+        if not used_custom:
+            if self._custom_fallback_error:
+                warn = QLabel(f"自定义编辑器初始化失败（{self._custom_fallback_error}），已回退到通用参数表单。")
+                warn.setObjectName("denoise_field_hint")
+                warn.setWordWrap(True)
+                self.form.addWidget(warn)
+            field_specs = self._resolve_field_specs(node)
+            if field_specs:
+                for spec in field_specs:
+                    self._add_parameter(spec, (node.get("params") or {}).get(spec["key"], spec.get("default")))
+            else:
+                placeholder = QLabel("该算法的提供插件当前未加载或未声明可编辑字段，已保留原始参数以供复现。")
+                placeholder.setObjectName("denoise_field_hint")
+                placeholder.setWordWrap(True)
+                self.form.addWidget(placeholder)
+
         self.form.addStretch(1)
         self.scroll.setWidget(content)
         outer.addWidget(self.scroll, 1)
@@ -836,6 +1009,75 @@ class _ParameterDialog(QDialog):
         self._sync_constraints()
         self.apply_theme()
         self.resize(430, self.sizeHint().height())
+
+    def _resolve_field_specs(self, node):
+        if self.entry is not None and self.entry.schema.fields:
+            return [field.to_dict() for field in self.entry.schema.fields]
+        label = node.get("label")
+        if label in _METHOD_DETAILS:
+            return _parameter_specs(label)
+        return []
+
+    def _on_custom_draft_changed(self, draft):
+        if self._stale or self._loading:
+            return
+        if isinstance(draft, Mapping):
+            self._last_draft = deepcopy(dict(draft))
+        self._dirty = True
+        self.set_auto_status("pending", "正在等待输入完成…")
+        self.edited.emit(self.node_id)
+
+    def _on_custom_commit(self, params):
+        if self._stale or self._loading:
+            return
+        if not isinstance(params, Mapping):
+            return
+        raw = deepcopy(dict(params))
+        if self.entry is not None:
+            checked = self.entry.schema.validate(raw)
+            if not checked.ok:
+                self.set_auto_status("error", checked.error_message)
+                return
+            raw = checked.params
+        self._last_draft = deepcopy(raw)
+        self._dirty = False
+        self._debounce.stop()
+        self.set_auto_status("pending", "参数已更新 · 等待重新计算")
+        self.committed.emit(self.node_id, raw)
+
+    def collect_draft(self):
+        if self._custom_editor is not None:
+            try:
+                draft = self._custom_editor.draft_params()
+                if isinstance(draft, Mapping):
+                    return deepcopy(dict(draft))
+            except Exception:
+                pass
+            return deepcopy(self._last_draft)
+        if self._controls:
+            return deepcopy(self._values())
+        return deepcopy(self._last_draft)
+
+    def dispose_for_reload(self):
+        """插件重载/停用前销毁旧编辑器：收集可恢复草稿、断开信号并封口，拒绝任何迟到提交。"""
+        draft = self.collect_draft()
+        self._stale = True
+        self._dirty = False
+        self._debounce.stop()
+        if self._custom_editor is not None:
+            try:
+                self._custom_editor.dispose()
+            except Exception:
+                pass
+            self._custom_editor = None
+        self.close()
+        self.deleteLater()
+        return {
+            "node_id": self.node_id,
+            "method_id": self.method_id,
+            "param_version": self.param_version,
+            "params": draft,
+        }
 
     def _preferred_height(self):
         self.form.activate()
@@ -877,18 +1119,31 @@ class _ParameterDialog(QDialog):
                 index = control.findText(str(value))
             control.setCurrentIndex(max(0, index))
             control.currentIndexChanged.connect(self._option_edited)
+        elif spec["kind"] == "bool":
+            control = QCheckBox()
+            control.setObjectName("denoise_parameter_input")
+            control.setChecked(bool(value))
+            control.stateChanged.connect(self._option_edited)
+        elif spec["kind"] == "string":
+            control = QLineEdit()
+            control.setObjectName("denoise_parameter_input")
+            control.setText(str(value if value is not None else ""))
+            control.setMinimumHeight(32)
+            control.setFixedWidth(152)
+            control.textEdited.connect(self._numeric_edited)
+            control.editingFinished.connect(self._commit_now)
         elif spec["kind"] == "float":
             control = _PrecisionDoubleSpinBox()
             control.setDecimals(6)
-            control.setRange(float(spec["min"]), float(spec["max"]))
-            control.setSingleStep(float(spec["step"]))
-            control.setValue(float(value))
+            control.setRange(float(spec.get("min", -1e9)), float(spec.get("max", 1e9)))
+            control.setSingleStep(float(spec.get("step") or 0.1))
+            control.setValue(float(value if value is not None else 0.0))
         else:
             control = QSpinBox()
-            control.setRange(int(spec["min"]), int(spec["max"]))
-            control.setSingleStep(int(spec["step"]))
-            control.setValue(int(value))
-        if spec["kind"] != "choice":
+            control.setRange(int(spec.get("min", -1000000)), int(spec.get("max", 1000000)))
+            control.setSingleStep(int(spec.get("step") or 1))
+            control.setValue(int(value if value is not None else 0))
+        if spec["kind"] in ("float", "int"):
             control.setObjectName("denoise_parameter_input")
             control.setButtonSymbols(QAbstractSpinBox.NoButtons)
             control.setKeyboardTracking(True)
@@ -942,6 +1197,10 @@ class _ParameterDialog(QDialog):
             spec = self._specs[key]
             if spec["kind"] == "choice":
                 values[key] = control.currentData()
+            elif spec["kind"] == "bool":
+                values[key] = bool(control.isChecked())
+            elif spec["kind"] == "string":
+                values[key] = str(control.text())
             elif spec["kind"] == "float":
                 values[key] = float(control.value())
             else:
@@ -958,12 +1217,22 @@ class _ParameterDialog(QDialog):
         return values
 
     def _commit_now(self):
-        if self._loading or not self._dirty:
+        if self._stale or self._loading or not self._dirty:
             self._debounce.stop()
             return
         self._debounce.stop()
         self._sync_constraints()
-        values = self._values()
+        if self._custom_editor is not None:
+            values = self.collect_draft()
+        else:
+            values = self._values()
+        if self.entry is not None and not self.entry.is_builtin:
+            checked = self.entry.schema.validate(values)
+            if not checked.ok:
+                self.set_auto_status("error", checked.error_message)
+                return
+            values = checked.params
+        self._last_draft = deepcopy(values)
         self._dirty = False
         self.set_auto_status("pending", "参数已更新 · 等待重新计算")
         self.committed.emit(self.node_id, deepcopy(values))
@@ -972,17 +1241,30 @@ class _ParameterDialog(QDialog):
         self._debounce.stop()
         self._loading = True
         try:
-            self.subtitle.setText(f"节点 {position + 1:02d} · {_METHOD_DETAILS[node['label']][1]}")
-            for key, control in self._controls.items():
-                value = node["params"].get(key)
-                with QSignalBlocker(control):
-                    if isinstance(control, QComboBox):
-                        index = control.findData(value)
-                        if index < 0:
-                            index = control.findText(str(value))
-                        control.setCurrentIndex(max(0, index))
-                    else:
-                        control.setValue(value)
+            self.subtitle.setText(f"节点 {position + 1:02d} · {self._english_label}")
+            if self._custom_editor is not None:
+                try:
+                    self._custom_editor.load_params(
+                        deepcopy(dict(node.get("params") or {})), revision=self.editor_revision
+                    )
+                except Exception:
+                    pass
+            else:
+                for key, control in self._controls.items():
+                    value = (node.get("params") or {}).get(key)
+                    with QSignalBlocker(control):
+                        if isinstance(control, QComboBox):
+                            index = control.findData(value)
+                            if index < 0:
+                                index = control.findText(str(value))
+                            control.setCurrentIndex(max(0, index))
+                        elif isinstance(control, QCheckBox):
+                            control.setChecked(bool(value))
+                        elif isinstance(control, QLineEdit):
+                            control.setText(str(value if value is not None else ""))
+                        elif value is not None:
+                            control.setValue(value)
+            self._last_draft = deepcopy(dict(node.get("params") or {}))
             self._dirty = False
         finally:
             self._loading = False
@@ -1028,7 +1310,8 @@ class _ParameterDialog(QDialog):
         theme.set_stylesheet_if_changed(self.auto_dot, f"color: {accent};")
 
     def closeEvent(self, event):
-        self._commit_now()
+        if not self._stale:
+            self._commit_now()
         super().closeEvent(event)
 
 
@@ -1050,8 +1333,11 @@ class DenoisePipelineWidget(QWidget):
     pipeline_edited = pyqtSignal()
     pipeline_committed = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, catalog=None):
         super().__init__(parent)
+        self._catalog = catalog if catalog is not None else _default_catalog()
+        self._saved_reload_drafts = {}
+        self._editor_revision = 0
         self.setObjectName("denoise_pipeline")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setMinimumWidth(0)
@@ -1120,7 +1406,7 @@ class DenoisePipelineWidget(QWidget):
         error_layout.addWidget(self.error_label, 1)
         layout.addWidget(self.error_panel)
 
-        self.method_popup = _MethodPopup(self)
+        self.method_popup = _MethodPopup(self, catalog=self._catalog)
         self.method_popup.method_selected.connect(self._add_node)
         listener = _PipelineThemeListener(self)
         self._theme_listener = listener.apply
@@ -1132,9 +1418,63 @@ class DenoisePipelineWidget(QWidget):
     def _disconnect_theme(self, *_args):
         theme.changed.disconnect(self._theme_listener)
 
+    def _entry_for_node(self, node):
+        if not isinstance(node, Mapping):
+            return None
+        mid = str(node.get("method_id") or "").strip()
+        if mid:
+            entry = self._catalog.get_method(mid)
+            if entry is not None:
+                return entry
+        return self._catalog.get_method(node.get("label"))
+
+    def handle_catalog_changed(self, event=None):
+        """扩展算法目录变化（安装/重载/停用）时，安全释放旧编辑器并按兼容版本恢复草稿。"""
+        self._editor_revision += 1
+        event = dict(event or {}) if isinstance(event, Mapping) else {}
+        action = str(event.get("action") or "")
+        changed_cid = str(event.get("contribution_id") or "")
+        for node_id in list(self._parameter_dialogs):
+            dialog = self._parameter_dialogs.get(node_id)
+            if dialog is None:
+                continue
+            entry = self._entry_for_node(self._node(node_id))
+            affected = (
+                (changed_cid and dialog.method_id == changed_cid)
+                or (entry is None)
+                or (not entry.available)
+                or (dialog.entry is not None and not dialog.entry.is_builtin)
+            )
+            if affected:
+                self._parameter_dialogs.pop(node_id, None)
+                saved = dialog.dispose_for_reload()
+                if saved.get("node_id"):
+                    self._saved_reload_drafts[saved["node_id"]] = saved
+        # 若重载后算法重新可用且参数版本兼容，恢复收集的草稿
+        if action in ("contribution_registered", "point_defined") and self._saved_reload_drafts:
+            for node_id in list(self._saved_reload_drafts):
+                draft_info = self._saved_reload_drafts[node_id]
+                node = self._node(node_id)
+                if node is None:
+                    self._saved_reload_drafts.pop(node_id, None)
+                    continue
+                entry = self._entry_for_node(node)
+                if entry is not None and entry.available and entry.param_version == draft_info.get("param_version"):
+                    checked = entry.schema.validate(draft_info.get("params") or {})
+                    if checked.ok:
+                        node["params"] = deepcopy(checked.params)
+                    self._saved_reload_drafts.pop(node_id, None)
+        self.method_popup.refresh_methods()
+        self._rebuild()
+
     def get_denoise_settings(self):
         return [
-            {"id": node["id"], "label": node["label"], "params": deepcopy(node["params"])}
+            {
+                "id": node["id"],
+                "label": node["label"],
+                "method_id": node.get("method_id", ""),
+                "params": deepcopy(node["params"]),
+            }
             for node in self._nodes if node["enabled"]
         ]
 
@@ -1150,7 +1490,7 @@ class DenoisePipelineWidget(QWidget):
             source = state.get("methods") or []
         else:
             source = [state.get(f"combo_n{index}") for index in range(1, 4)]
-        nodes = _normalize_nodes(source, legacy_controls=legacy_controls)
+        nodes = _normalize_nodes(source, legacy_controls=legacy_controls, catalog=self._catalog)
         self._suspend_signals = bool(block_signals)
         try:
             self._close_all_dialogs()
@@ -1308,7 +1648,7 @@ class DenoisePipelineWidget(QWidget):
         self.method_popup.present(self.add_button)
 
     def _add_node(self, name):
-        node = _new_node(name)
+        node = _new_node(name, catalog=self._catalog)
         self._nodes.append(node)
         self._rebuild()
         self._emit_structure_change()
@@ -1327,7 +1667,8 @@ class DenoisePipelineWidget(QWidget):
         if position < 0:
             return
         source = self._nodes[position]
-        duplicate = _new_node(source["label"], source["params"], enabled=source["enabled"])
+        target_name = source.get("method_id") or source["label"]
+        duplicate = _new_node(target_name, source["params"], enabled=source["enabled"], catalog=self._catalog)
         self._nodes.insert(position + 1, duplicate)
         self._rebuild()
         self._emit_structure_change()
@@ -1336,11 +1677,15 @@ class DenoisePipelineWidget(QWidget):
         node = self._node(node_id)
         if node is None:
             return
-        node["params"] = _default_params(node["label"])
+        entry = self._entry_for_node(node)
+        if entry is not None:
+            node["params"] = entry.schema.defaults()
+        else:
+            node["params"] = _default_params(node["label"])
         self._sync_dialog(node)
         card = self._node_cards.get(node_id)
         if card is not None:
-            card.summary.setText(_parameter_summary(node))
+            card.summary.setText(_parameter_summary(node, catalog=self._catalog))
         self._emit_structure_change()
 
     def _remove_node(self, node_id):
@@ -1433,7 +1778,14 @@ class DenoisePipelineWidget(QWidget):
             return None
         dialog = self._parameter_dialogs.get(node_id)
         if dialog is None:
-            dialog = _ParameterDialog(node, self._position(node_id), self)
+            entry = self._entry_for_node(node)
+            dialog = _ParameterDialog(
+                node,
+                self._position(node_id),
+                self,
+                entry=entry,
+                revision=self._editor_revision,
+            )
             dialog.edited.connect(self._on_parameter_edited)
             dialog.committed.connect(self._on_parameter_committed)
             self._parameter_dialogs[node_id] = dialog
@@ -1470,13 +1822,17 @@ class DenoisePipelineWidget(QWidget):
             self.pipeline_edited.emit()
 
     def _on_parameter_committed(self, node_id, params):
+        sender = self.sender()
+        if isinstance(sender, _ParameterDialog):
+            if sender._stale or self._parameter_dialogs.get(node_id) is not sender:
+                return
         node = self._node(node_id)
         if node is None:
             return
         node["params"] = deepcopy(params)
         card = self._node_cards.get(node_id)
         if card is not None:
-            card.summary.setText(_parameter_summary(node))
+            card.summary.setText(_parameter_summary(node, catalog=self._catalog))
         self._mark_pending()
         if not self._suspend_signals:
             self.pipeline_edited.emit()
@@ -1491,14 +1847,21 @@ class DenoisePipelineWidget(QWidget):
         for node_id, dialog in self._parameter_dialogs.items():
             position = self._position(node_id)
             if position >= 0:
-                dialog.subtitle.setText(f"节点 {position + 1:02d} · {_METHOD_DETAILS[self._node(node_id)['label']][1]}")
+                dialog.subtitle.setText(f"节点 {position + 1:02d} · {dialog._english_label}")
 
     def _close_all_dialogs(self):
         dialogs = list(self._parameter_dialogs.values())
         self._parameter_dialogs.clear()
         for dialog in dialogs:
+            dialog._stale = True
             dialog._debounce.stop()
             dialog._dirty = False
+            if dialog._custom_editor is not None:
+                try:
+                    dialog._custom_editor.dispose()
+                except Exception:
+                    pass
+                dialog._custom_editor = None
             dialog.close()
             dialog.deleteLater()
 

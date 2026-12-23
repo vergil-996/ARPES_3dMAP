@@ -35,7 +35,8 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 | `entry_point` | 形如 `module:Symbol`；相对插件目录的入口模块文件必须存在。 |
 | `description` / `author` | 可选字符串。 |
 | `provides_services` / `consumes_services` | 数组；每项含 `service_id`、`version`、可选 `role`（`extension` / `core_provider`，默认 `extension`）、可选 `optional`（布尔，默认 `false`）。`provides_services` 中的 `core.*` 必须以 `role: "core_provider"` 声明，且版本满足 `SERVICE_CONTRACT_VERSION = "2.0"`。 |
-| `contributes` | 可选对象，只允许 `ui_slots`、`page_types`、`canvas_tools`、`exporters`、`agent_tools`、`settings_pages`、`volume_display_hooks`、`shell_regions`、`canvas_test_surfaces` 九个键，值为字符串数组。 |
+| `contributes` | 可选对象，只允许 `ui_slots`、`page_types`、`canvas_tools`、`exporters`、`agent_tools`、`settings_pages`、`volume_display_hooks`、`shell_regions`、`canvas_test_surfaces`、`source_transforms` 十个键，值为字符串数组。外部插件使用 `source_transforms` 时 `requires_app` 必须排除 `2.0.5`（如 `>=2.0.6,<3.0.0`）。 |
+| `extensions` | 可选对象（自宿主 `2.0.6` 起支持；外部插件使用时 `requires_app` 必须排除 `2.0.5`）：`defines`（自定义扩展点，须归属 `<plugin_id>:*` 或随附 `ext.*`）、`contributes`（目标点、稳定 ID、版本、接受范围）、`dependencies`（默认 `required: false` 的可选依赖，可指向 `plugin` / `service` / `extension_point`）。 |
 | `permissions` | 字符串数组（声明式权限标签）。 |
 | `selftest` | 可选对象 `{ "numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py" }`；只接受这两个白名单相对路径，文件必须存在。 |
 
@@ -78,7 +79,7 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 
 兼容判定统一由 `bandscope/kernel/compat.py` 提供，安装、启动发现、打包与目录筛选共用同一套规则：
 
-- `KERNEL_APP_VERSION = "2.0.0"`，`SUPPORTED_API_VERSIONS = ("2.0",)`，`LEGACY_API_VERSIONS = (1, 2, 3, 4, 5, 6, 7)`。
+- `KERNEL_APP_VERSION = "2.0.7"`，`EXTENSIONS_MIN_APP_VERSION = "2.0.6"`，`SUPPORTED_API_VERSIONS = ("2.0",)`，`LEGACY_API_VERSIONS = (1, 2, 3, 4, 5, 6, 7)`。
 - 旧 1.x 清单（缺少 `manifest_version: 2`、`api_version` 为整数 1–7 或等价数字字符串、`requires_app` 不接受 2.0.0）由 `check_legacy` / `evaluate_compatibility` 返回 `LegacyPluginRejected`，错误码为 `legacy_api_unsupported`，文案统一为「该插件面向 BandScope 1.x 旧接口（API X），BandScope 2.0 需要 2.0 协议的新版插件。」；绝不尝试加载旧插件源码。
 - 2.0 不提供 1.x 插件协议兼容层；根目录旧兼容导入模块已删除。旧 `.bsplugin` 包在 `bandscope.kernel.packaging.verify_archive` 与安装事务中同样被 `legacy_api_unsupported` 拦截；`scripts/release/build_plugin.py` 只构建 `manifest_version >= 2` 的清单。
 - 同一 `id/version` 的内容一经安装或发布不可替换：`bandscope.kernel.plugin_store` 按内容摘要不可变保存，同 id/version 不同摘要会被拒绝；插件代码、资源、入口或兼容声明有任何变化都要提升 `version`。
@@ -146,6 +147,47 @@ class Plugin(BandScopePlugin):
 | `ext.settings_pages` | `SettingsPageSpec` | 设置窗口页面；`category` 为 `settings.categories` 下的锚点（如 `anchor:settings.plugins`）。 |
 | `ext.canvas_test_surfaces` | `CanvasTestSurfaceProvider` | 离屏自测画布测试面（`builtin.canvas` 提供 2D/3D 实现）。 |
 | `ext.source_transforms` | `SourceTransformProvider` | 源级共享变换（如去噪）；由数据服务抓取快照时应用。 |
+
+#### 托管公共业务扩展点（`ctx.extensions`，自 2.0.6 起）
+
+除上述 10 个经典扩展点外，随附业务插件与第三方插件平等使用 `ctx.extensions`（`define_point` / `register` / `list` / `resolve` / `subscribe`）发布与消费受控扩展点（不允许经旧 `contributions()` 取回原始回调）：
+
+| 扩展点 ID | 定义插件 | 版本 | 职责 |
+|---|---|---|---|
+| `ext.denoise_methods` | `builtin.denoise` | `1.0` | 去噪管线步骤算法（内置 6 种 + 第三方；支持通用参数表单与自定义编辑器） |
+| `ext.data_readers` | `builtin.data` | `1.0` | 数据文件探测、多数据集枚举与只读读取器（含 provenance 校验复现） |
+| `ext.colormaps` | `builtin.display_controls` | `1.0` | 具名色带（序列化 LUT 采样表与 `under`/`over`/`bad` 特殊值规则，支持冻结回退快照） |
+| `ext.path_samplers` | `builtin.slicing` | `1.0` | 路径切片采样器（接收只读体数据、反向/非均匀轴、单位、厚度与帧信息） |
+| `ext.spectral_analyses` | `builtin.spectral_analysis` | `1.0` | 按页面语义、选区和维度发现的外部曲线/二维能谱分析（复用通用结果页与重算） |
+| `ext.calibration_solvers` | `builtin.calibration` | `1.0` | 外部定标求解器（仅输出候选坐标、单位与依据，由宿主核对代次与轴长后确认提交） |
+
+新增业务服务与错误码：
+- `builtin.crop_selection.service`：公开按页选区快照、修订号校验、预览/提交分离事件（`builtin.crop_selection.preview_changed` / `builtin.crop_selection.committed`）与坐标换算。
+- `builtin.local_enhancement.service`：公开局部增强区域快照、单区域/全局锁定、尊重锁定的批量更新回执与从选区显式创建。
+- `kernel.extension_catalog`：所有插件与 Agent 只读查询实时扩展点定义、贡献者、版本、可用性与不可用原因。
+- 新增 `ErrorCode`：`extension_point_not_found`、`contribution_not_found`、`contribution_conflict`、`version_incompatible`、`plugin_suspended`、`revision_conflict`、`missing_step_confirmation`。
+
+#### 第三方相互扩展与双工程联测示例
+
+```python
+# 提供方插件（定义点 lab_fit:models）
+ctx.extensions.define_point("lab_fit:models", version="1.0", description="拟合模型")
+models = ctx.extensions.list("lab_fit:models", available_only=True)
+handle = ctx.extensions.resolve("lab_fit:models", "lab_lines:lorentz")
+result = handle.invoke(request, cancel=cancel, progress=progress)
+
+# 贡献方插件（默认可选依赖，定义方未装时仅该贡献不可用，不阻断启动）
+ctx.extensions.register(
+    "lab_fit:models",
+    "lab_lines:lorentz",
+    handler,
+    version="1.0",
+    accepts=">=1,<2",
+    display_name="洛伦兹线型",
+)
+```
+
+开发工具支持四种最小扩展模板（`bandscope.kernel.projects.scaffold_extension_project`：`define_point`、`denoise_method`、`data_reader`、`exporter`），以及双工程隔离试用（`TrialManager.load_many`）与双工程离屏自测（`run_selftest(host_dir, companion_dirs=[contrib_dir])`，双方摘要与依赖版本共同绑定，任一工程改动立即作废旧通过状态）。
 
 ### 稳定槽位与锚点
 

@@ -385,6 +385,155 @@ class ChatOrchestrationTests(AgentParityCase):
         self.assertEqual(ctrl.state, "idle")
         self.assertEqual(ctrl.session.entries[-1]["text"], "重试成功。")
 
+    @staticmethod
+    def plan_offer(goal):
+        return {"calls": [("p1", "present_plan", {
+            "goal": goal, "deliverables": [goal], "scope": "当前会话", "excluded": [],
+            "choices": [], "assumptions": [], "steps": [{"id": "s1", "text": goal, "milestone": True}],
+            "changes": [goal], "verification": "核对工具回执",
+        })]}
+
+    def test_execute_plan_continues_authoring_in_same_turn(self):
+        pid = "probe.planned"
+        goal = "创建置零插件工程"
+        ctrl, requests = self.controller([
+            self.plan_offer(goal),
+            {"calls": [
+                ("write", "write_project_file", {
+                    "project_id": pid, "path": "plugin.json", "baseline": "", "request_id": "create",
+                    "content": json.dumps(probe_manifest(pid)),
+                }),
+            ]},
+            "已写入清单。",
+        ])
+        ctrl.set_work_mode("authoring")
+        ctrl.set_builtin("plan")
+        ctrl.send("做一个插件")
+        self.assertEqual(ctrl.wait_idle(5), "waiting_plan")
+        task_id = ctrl.task.id
+        card = next(c for c in ctrl.cards.values() if c["kind"] == "plan")
+        self.assertNotIn("write_project_file", {t["function"]["name"] for t in requests[0]["tools"]})
+        self.assertTrue(ctrl.plan_action(card["card_id"], 1, "execute")["ok"])
+        self.assertEqual(ctrl.wait_idle(5), "idle", ctrl.last_error)
+        self.assertIsNone(ctrl.builtin)
+        self.assertIsNone(ctrl.session.task["builtin"])
+        self.assertEqual(ctrl.task.id, task_id)
+        self.assertEqual(ctrl.task.goal, goal)
+        self.assertEqual(ctrl.task.steps, card["plan"]["steps"])
+        self.assertEqual(len(requests), 3)
+        execution = requests[1]
+        offered = {t["function"]["name"] for t in execution["tools"]}
+        self.assertTrue({"write_project_file", "edit_project_file"} <= offered)
+        self.assertNotIn("check_requirements", offered)
+        self.assertNotIn("present_plan", offered)
+        self.assertNotIn("必须先调用 present_plan", execution["messages"][0]["content"])
+        self.assertIn(goal, execution["messages"][0]["content"])
+        self.assertTrue(json.loads(execution["messages"][-1]["content"])["approved"])
+        self.assertTrue((self.ar.projects.project_dir(pid) / "plugin.json").is_file())
+        self.assertEqual([e["name"] for e in ctrl.session.entries if e["kind"] == "tool"],
+                         ["present_plan", "write_project_file"])
+        self.assertEqual(len(ctrl.session.turns), 1)
+        report = ctrl.session.turns[0]
+        self.assertEqual(report["tools"], sorted(offered))
+        self.assertEqual(len(report["requests"]), 3)
+        self.assertEqual(report["tokens"], 3 * 28)
+        self.assertTrue(execution["messages"][0]["content"].startswith(report["instruction"]))
+        self.assertIn(report["prompt_fingerprint"], ctrl.session.prompts)
+
+    def test_plan_to_goal_restores_analysis_tools_but_still_checks_permission(self):
+        self.ar.set_authorization_level("ask")
+        self.ar.confirm_callback = None
+        goal = "新建空白视图"
+        ctrl, requests = self.controller([
+            self.plan_offer(goal),
+            {"calls": [
+                ("view", "manage_view", {"action": "new_blank", "request_id": "planned-view"}),
+            ]},
+            "未获得授权。",
+        ])
+        ctrl.set_builtin("plan")
+        ctrl.send(goal)
+        self.assertEqual(ctrl.wait_idle(5), "waiting_plan")
+        card = next(c for c in ctrl.cards.values() if c["kind"] == "plan")
+        self.assertTrue(ctrl.plan_action(card["card_id"], 1, "goal")["ok"])
+        self.assertEqual(ctrl.wait_idle(5), "waiting_permission", ctrl.last_error)
+        self.assertEqual(ctrl.builtin, "goal")
+        self.assertEqual(ctrl.session.task["builtin"], "goal")
+        self.assertIn("目标模式（goal）", requests[1]["messages"][0]["content"])
+        self.assertNotIn("manage_view", {t["function"]["name"] for t in requests[0]["tools"]})
+        offered = {t["function"]["name"] for t in requests[1]["tools"]}
+        self.assertIn("manage_view", offered)
+        self.assertNotIn("present_plan", offered)
+        self.assertNotIn("write_project_file", offered)
+        self.assertNotIn("observe_plot", offered)
+        permission = next(c for c in ctrl.cards.values() if c["kind"] == "permission")
+        self.assertEqual(permission["tool"], "manage_view")
+        ctrl.decline_permission(permission["card_id"])
+        self.assertEqual(ctrl.wait_idle(5), "idle")
+
+    def test_exit_plan_stops_without_execution(self):
+        ctrl, requests = self.controller([self.plan_offer("新建空白视图")])
+        ctrl.set_builtin("plan")
+        ctrl.send("制定计划")
+        self.assertEqual(ctrl.wait_idle(5), "waiting_plan")
+        card = next(c for c in ctrl.cards.values() if c["kind"] == "plan")
+        self.assertTrue(ctrl.plan_action(card["card_id"], 1, "exit")["ok"])
+        self.assertEqual(ctrl.wait_idle(5), "idle")
+        self.assertFalse(ctrl.plan_pending)
+        self.assertIsNone(ctrl.builtin)
+        self.assertFalse(ctrl.plan_action(card["card_id"], 1, "execute")["ok"])
+        self.assertEqual(len(requests), 1)
+
+    def test_approved_plan_text_reply_finishes_cleanly_without_forced_pause(self):
+        ctrl, requests = self.controller([self.plan_offer("创建工程"), "已确认，说明如下。"])
+        ctrl.set_work_mode("authoring")
+        ctrl.set_builtin("plan")
+        ctrl.send("创建工程")
+        self.assertEqual(ctrl.wait_idle(5), "waiting_plan")
+        card = next(c for c in ctrl.cards.values() if c["kind"] == "plan")
+        ctrl.plan_action(card["card_id"], 1, "execute")
+        self.assertEqual(ctrl.wait_idle(5), "idle")
+        self.assertEqual(ctrl.session.task["state"], "done")
+        self.assertEqual(ctrl.session.task.get("stop_code") or "", "")
+        self.assertEqual(len(requests), 2)
+
+    def test_resume_legacy_question_after_approved_plan_recovers_goal_without_reapproval(self):
+        goal = "创建置零插件工程"
+        question = {"id": "path", "prompt": "如何写入？", "context": "创建工程",
+                    "selection": "single", "allow_text": False,
+                    "options": [{"id": "write", "label": "直接写入", "reason": "创建文件", "recommended": True},
+                                {"id": "show", "label": "只展示", "reason": "自行保存", "recommended": False}]}
+        transport, _ = self.scripted([self.plan_offer(goal),
+                                      {"calls": [("q", "ask_user", {"questions": [question]})]}])
+        old = ChatController(self.ar, transport=transport)
+        self.addCleanup(old.close)
+        old.set_work_mode("authoring")
+        old.set_builtin("plan")
+        old.send("开始啊")
+        self.assertEqual(old.wait_idle(5), "waiting_plan")
+        plan = next(c for c in old.cards.values() if c["kind"] == "plan")
+        old.plan_action(plan["card_id"], 1, "execute")
+        self.assertEqual(old.wait_idle(5), "waiting_question")
+        cid = next(c["card_id"] for c in old.cards.values() if c["kind"] == "question")
+        session = old.session
+        old.close()
+        # A pre-fix session recorded the approval, but never changed the task mode or goal.
+        session.task.update(builtin="plan", goal="开始啊", steps=[])
+        ctrl, requests = self.controller(["收到回答。"])
+        self.assertTrue(ctrl.restored_question)
+        self.assertFalse(requests)
+        self.assertTrue(ctrl.answer_question(cid, {"path": ["write"]})["ok"])
+        self.assertEqual(ctrl.wait_idle(5), "idle")
+        self.assertEqual(ctrl.task.goal, goal)
+        self.assertIsNone(ctrl.builtin)
+        self.assertEqual(len(requests), 1)
+        offered = {t["function"]["name"] for t in requests[0]["tools"]}
+        self.assertIn("write_project_file", offered)
+        self.assertNotIn("present_plan", offered)
+        self.assertIn("直接写入", requests[0]["messages"][0]["content"])
+        self.assertIn("核对工具回执", requests[0]["messages"][-1]["content"])
+        self.assertFalse(any(m["role"] == "tool" for m in requests[0]["messages"]))
+
     def test_question_plan_goal_skill_and_permission_cards(self):
         # --- 提问卡：单选校验与真实回答回填 ---
         ctrl, requests = self.controller([
@@ -431,28 +580,27 @@ class ChatOrchestrationTests(AgentParityCase):
         stale = plan_ctrl.plan_action(plan_card["card_id"], 1, "approve")
         self.assertFalse(stale["ok"])
         self.assertEqual(stale["error_code"], "stale_plan")
+        self.assertEqual(plan_ctrl.builtin, "plan")
+        self.assertTrue(plan_ctrl.plan_pending)
+        self.assertEqual(len(plan_requests), 1)
         approved = plan_ctrl.plan_action(plan_card["card_id"], 2, "approve")
         self.assertTrue(approved["ok"], approved)
         self.assertEqual(plan_ctrl.wait_idle(5), "idle")
         self.assertFalse(plan_ctrl.plan_pending)
         self.assertEqual(plan_card["status"], "approved")
         self.assertEqual(len(plan_requests), 2)
+        self.assertEqual(plan_ctrl.task.goal, "修改后的目标")
+        self.assertIn("修改后的目标", plan_requests[1]["messages"][0]["content"])
 
-        # --- 目标卡：无真实回执时拒绝自报 passed；有真实回执后才写入 passed ---
+        # --- 目标卡：直接采纳模型汇报的验收条件与状态，并保留真实工具回执 ---
         goal_ctrl, _ = self.controller([
-            {"calls": [("g0", "update_goal", {
-                "criteria": [
-                    {"id": "c1", "text": "条件一", "state": "passed", "evidence": "工具回执"},
-                    {"id": "c2", "text": "条件二", "state": "pending"},
-                ],
-                "status": "continue", "reason": "空证据反例"})]},
             {"calls": [("ws1", "get_workspace", {})]},
             {"calls": [("g1", "update_goal", {
                 "criteria": [
                     {"id": "c1", "text": "条件一", "state": "passed", "evidence": "view_count=0 empty_view_count=0"},
                     {"id": "c2", "text": "条件二", "state": "pending"},
                 ],
-                "status": "continue", "reason": "有真实回执正例"})]},
+                "status": "continue", "reason": "按模型汇报更新进度"})]},
             {"content": "目标已更新。"},
         ])
         self.assertTrue(goal_ctrl.set_builtin("goal")["ok"])
@@ -462,9 +610,8 @@ class ChatOrchestrationTests(AgentParityCase):
         self.assertEqual(goal_card["status"], "continue")
         self.assertEqual([item["state"] for item in goal_card["criteria"]], ["passed", "pending"])
         goal_entries = [e for e in goal_ctrl.session.entries if e.get("kind") == "tool" and e.get("name") == "update_goal"]
-        self.assertEqual(len(goal_entries), 2)
-        self.assertEqual(goal_entries[0]["result"]["rejected"][0]["id"], "c1")
-        self.assertEqual(goal_entries[1]["result"]["rejected"], [])
+        self.assertEqual(len(goal_entries), 1)
+        self.assertTrue(goal_entries[0]["result"]["ok"])
         self.assertIsNotNone(goal_ctrl.session.task)
         self.assertEqual(len(goal_ctrl.session.task["criteria"]), 2)
 
@@ -488,10 +635,6 @@ class ChatOrchestrationTests(AgentParityCase):
         self.ar.confirm_callback = None
         perm_ctrl, _ = self.controller([
             {"calls": [
-                ("chk-mv1", "check_requirements", {
-                    "scope_version": 1, "goal": "新建空白视图",
-                    "completion_basis": "视图数增加且回执成功", "key_choices": [], "ready": True,
-                }),
                 ("m1", "manage_view", {"action": "new_blank", "request_id": "mv-ask"}),
             ]},
             {"content": "已新建空白视图。"},
@@ -512,10 +655,6 @@ class ChatOrchestrationTests(AgentParityCase):
 
         perm_ctrl.transport, _ = self.scripted([
             {"calls": [
-                ("chk-mv2", "check_requirements", {
-                    "scope_version": 1, "goal": "再次新建空白视图",
-                    "completion_basis": "视图数增加且回执成功", "key_choices": [], "ready": True,
-                }),
                 ("m2", "manage_view", {"action": "new_blank", "request_id": "mv-ask-2"}),
             ]},
             {"content": "已新建空白视图。"},
@@ -892,10 +1031,6 @@ class RichInterfaceTests(AgentParityCase):
         self.ar.confirm_callback = None
         transport, _ = self.scripted([
             {"calls": [
-                ("chk-ui-mv", "check_requirements", {
-                    "scope_version": 1, "goal": "界面新建空白视图",
-                    "completion_basis": "视图数增加", "key_choices": [], "ready": True,
-                }),
                 ("mv-ui", "manage_view", {"action": "new_blank", "request_id": "ui-blank-1"}),
             ]},
             {"content": "界面已批准执行。"},

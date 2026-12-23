@@ -15,8 +15,15 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from bandscope.builtin.display_controls.colormaps import ColormapCatalog
 from bandscope.contracts.errors import StalePluginInstanceError
-from bandscope.contracts.services import CORE_CANVAS, CORE_DATA, CORE_WORKSPACE, EXT_PAGE_TYPES
+from bandscope.contracts.services import (
+    CORE_CANVAS,
+    CORE_DATA,
+    CORE_WORKSPACE,
+    EXT_COLORMAPS,
+    EXT_PAGE_TYPES,
+)
 from bandscope.core.axis_interval import AxisInterval, AxisSpace, nearest_index
 from bandscope.core.display_target import DisplayTarget
 from bandscope.core.drawing_ratio import DrawingRatio, rotation_allowed
@@ -313,6 +320,8 @@ class DisplayControlsService:
         self._listeners: List[Listener] = []
         self._styles: Dict[str, Dict[str, Any]] = {}
         self._colormaps: Dict[str, str] = {}
+        self._colormap_catalog = ColormapCatalog(ctx)
+        self._style_revisions: Dict[str, int] = {}
         self._histograms: Dict[str, Dict[str, Any]] = {}
         self._histogram_signatures: Dict[str, Any] = {}
         self._histogram_pending_signature: Dict[str, Any] = {}
@@ -365,6 +374,9 @@ class DisplayControlsService:
             self._listeners.clear()
             self._styles.clear()
             self._colormaps.clear()
+            self._style_revisions.clear()
+        self._colormap_catalog.dispose()
+        with self._lock:
             self._histograms.clear()
             self._histogram_signatures.clear()
             self._histogram_pending_signature.clear()
@@ -654,6 +666,8 @@ class DisplayControlsService:
                         self._styles[key] = copy.deepcopy(canonical)
                 except Exception:
                     pass
+            if "colormap_snapshot" in params and isinstance(params.get("colormap_snapshot"), Mapping):
+                self._colormap_catalog.register_frozen_snapshot(params["colormap_snapshot"])
             if "colormap" in params:
                 name = str(params.get("colormap") or "").strip() or DEFAULT_COLORMAP
                 with self._lock:
@@ -1310,6 +1324,10 @@ class DisplayControlsService:
         self._guard()
         key = self._page_key(page_id)
         value = str(name or "").strip() or DEFAULT_COLORMAP
+        snap = self._colormap_catalog.snapshot(value) if value not in set(self._builtin_colormap_names()) else None
+        params_payload: Dict[str, Any] = {"colormap": value}
+        if snap is not None:
+            params_payload["colormap_snapshot"] = snap
         external = self._external_target_for_key(key)
         if external is not None:
             with self._lock:
@@ -1325,7 +1343,7 @@ class DisplayControlsService:
                     )
             self._write_page_params(
                 key,
-                {"colormap": value},
+                params_payload,
                 quality=quality,
                 cause=cause,
                 display_only=display_only,
@@ -1342,7 +1360,7 @@ class DisplayControlsService:
             self._target_write(
                 key,
                 target,
-                {"colormap": value},
+                params_payload,
                 quality=quality,
                 cause=cause,
                 display_only=display_only,
@@ -1352,13 +1370,109 @@ class DisplayControlsService:
             self._colormaps[key] = value
         self._write_page_params(
             key,
-            {"colormap": value},
+            params_payload,
             quality=quality,
             cause=cause,
             display_only=display_only,
         )
         self._notify("style_changed", {"page_id": key, "colormap": value})
         return value
+
+    # ------------------------------------------------------------------ 具名色带与按页样式读写
+    @staticmethod
+    def _builtin_colormap_names() -> Tuple[str, ...]:
+        from bandscope.rendering.color_mapping import COLORMAP_OPTIONS
+
+        return tuple(COLORMAP_OPTIONS)
+
+    @property
+    def colormap_catalog(self) -> ColormapCatalog:
+        return self._colormap_catalog
+
+    def refresh_colormaps(self) -> Tuple[str, ...]:
+        self._guard()
+        names = self._colormap_catalog.refresh()
+        self._notify("colormaps_changed", {"colormaps": list(names)})
+        return names
+
+    def list_colormaps(self) -> Tuple[Dict[str, Any], ...]:
+        self._guard()
+        return self._colormap_catalog.list_entries()
+
+    def colormap_snapshot(self, name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        self._guard()
+        resolved = str(name or self.colormap(None) or DEFAULT_COLORMAP).strip()
+        return self._colormap_catalog.snapshot(resolved)
+
+    def restore_colormap_snapshot(self, snapshot: Mapping[str, Any]) -> bool:
+        self._guard()
+        return self._colormap_catalog.register_frozen_snapshot(snapshot) is not None
+
+    def read_page_display_style(self, page_id: Optional[str] = None) -> Dict[str, Any]:
+        """按页读取规范显示样式、具名色带与快照（供外部插件与持久化只读使用）。"""
+        self._guard()
+        key = self._page_key(page_id)
+        cmap = self.colormap(key)
+        style = self.display_style(key)
+        with self._lock:
+            rev = int(self._style_revisions.get(key, 0))
+        return {
+            "page_id": key,
+            "colormap": cmap,
+            "colormap_snapshot": self._colormap_catalog.snapshot(cmap),
+            "display_style": copy.deepcopy(style),
+            "revision": rev,
+        }
+
+    def commit_page_display_style(
+        self,
+        page_id: Optional[str],
+        updates: Mapping[str, Any],
+        *,
+        preview: bool = False,
+    ) -> Dict[str, Any]:
+        """按页提交（或预览）显示样式与具名色带，同步广播 ``builtin.display_controls.style_changed``。"""
+        self._guard()
+        key = self._page_key(page_id)
+        payload = dict(updates or {})
+        quality = "preview" if preview else "exact"
+        if "colormap_snapshot" in payload and isinstance(payload["colormap_snapshot"], Mapping):
+            self._colormap_catalog.register_frozen_snapshot(payload["colormap_snapshot"])
+        if "colormap" in payload and payload["colormap"] is not None:
+            self.set_colormap(
+                key,
+                payload["colormap"],
+                quality=quality,
+                cause="display_style_preview" if preview else "display_style_commit",
+                display_only=bool(preview),
+            )
+        style_fields = {
+            k: v
+            for k, v in payload.items()
+            if k in ("levels", "colormap_range", "intensity_map", "opacity_points", "opacity_interpolation", "display_style")
+        }
+        if "display_style" in style_fields and isinstance(style_fields["display_style"], Mapping):
+            raw_ds = dict(style_fields.pop("display_style"))
+            for sub_k, sub_v in raw_ds.items():
+                if sub_k in ("levels", "colormap_range", "intensity_map", "opacity_points", "opacity_interpolation"):
+                    style_fields.setdefault(sub_k, sub_v)
+        if style_fields:
+            self.update_display_style(
+                key,
+                quality=quality,
+                cause="display_style_preview" if preview else "display_style_commit",
+                display_only=bool(preview),
+                **style_fields,
+            )
+        with self._lock:
+            if not preview:
+                self._style_revisions[key] = int(self._style_revisions.get(key, 0)) + 1
+            rev = int(self._style_revisions.get(key, 0))
+        snapshot = self.read_page_display_style(key)
+        snapshot["preview"] = bool(preview)
+        snapshot["revision"] = rev
+        self._notify("style_changed", {"page_id": key, "preview": bool(preview), "revision": rev, "colormap": snapshot["colormap"]})
+        return snapshot
 
     # ------------------------------------------------------------------ 累计直方图
     @staticmethod

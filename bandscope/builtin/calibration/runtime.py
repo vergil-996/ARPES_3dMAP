@@ -19,6 +19,7 @@ from bandscope.contracts.errors import ErrorCode
 from bandscope.contracts.services import CORE_SHELL
 
 from . import snapshot as snapshot_lib
+from .solvers import CalibrationSolverCatalog
 
 COMMAND_APPLY_CALIBRATION = "builtin.data.apply_calibration"
 _ROLES = ("X", "Y", "E")
@@ -88,6 +89,7 @@ class CalibrationRuntime:
         from .slice_tool import SliceCalibrationController
 
         self.slice_controller = SliceCalibrationController(self)
+        self.solver_catalog = CalibrationSolverCatalog(ctx)
 
     # ------------------------------------------------------------------ 基础
     def deactivate(self) -> None:
@@ -1279,6 +1281,35 @@ class CalibrationRuntime:
         dialog.show()
         dialog.raise_()
         return dialog
+
+    # ------------------------------------------------------------------ 外部定标求解器扩展点
+    def list_calibration_solvers(self, *, available_only: bool = False) -> tuple:
+        return self.solver_catalog.list_solvers(available_only=available_only)
+
+    def solve_with_solver(
+        self,
+        solver_id: str,
+        *,
+        source_id: Optional[str] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ):
+        sid = str(source_id or "")
+        if not sid and self._data is not None:
+            sid = str(self._data.active_source_id() or "")
+        return self.solver_catalog.solve_candidate(
+            solver_id, source_id=sid, data=self._data, params=params
+        )
+
+    def commit_solver_candidate(
+        self,
+        candidate: Any,
+        *,
+        confirmed: bool,
+        page_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self.solver_catalog.commit_candidate(
+            candidate, confirmed=confirmed, runtime=self, page_id=page_id
+        )
 
 
 __all__ = ["CalibrationRuntime"]

@@ -30,8 +30,8 @@ from .model_capabilities import (
     resolve_capabilities,
     validate_endpoint,
 )
-from .recovery import Recovery, _arguments, admit, fingerprint, measurement_receipt, operation_key
-from .tools import Rejected, failure, is_write
+from .recovery import _arguments, admit, fingerprint, measurement_receipt
+from .tools import Rejected, failure
 
 ENDPOINT = "https://api.deepseek.com"
 MODEL = DEEPSEEK_DEFAULT_MODEL
@@ -45,8 +45,6 @@ MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_CONTINUATIONS = 8
 #: Total continuations allowed in one turn across chains, bounding cost.
 MAX_TURN_CONTINUATIONS = 24
-#: Consecutive schema-validation failures fed back before the turn stops.
-MAX_VALIDATION_FAILURES = 6
 #: Bounded retry policy for the main POST /chat/completions transport only.
 MAX_RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_S = (0.5, 1.0)
@@ -70,7 +68,7 @@ SYSTEM = (
     "CSV 和 PDF 分别调用 export_1d，先 describe_page 获取结果页版本。"
     "不同写入使用不同 request_id。依赖前一步的调用必须分批，先拿到实际页面、版本或引用再用，严禁占位符。"
     "工具出错按 next_action 仅修正失败步骤；保留已成功的回执，不要重建、重导出。"
-    "目标不明、写入未知、拒绝或无权限时停止对应操作。拒绝图片则只用数值继续，明确本轮未读图。"
+    "工具出错或写入结果未知时根据回执自行决定核实、修正重试或继续其他步骤；拒绝图片则只用数值继续，明确本轮未读图。"
     "只调用本次 tools 列出的工具。"
     "报告实际成功的步骤与未完成项，不臆造文件或数值。不要求用户提供任何密钥。"
 )
@@ -712,14 +710,9 @@ class Turn:
         self._sleep_wait = sleep_wait
         self._cancel_token = cancel_token
         self._guard = guard
-        if not self.capabilities.tool_calling:
-            self.tools = {}
-        else:
-            self.tools = dict(tools)
-            if not self.capabilities.vision:
-                self.tools.pop("observe_plot", None)
         self._images = {}
         self._image_declined = False
+        self._set_tools(tools)
         self._recipient = settings.recipient_identity()
         self._config_identity = (
             self._recipient,
@@ -750,17 +743,8 @@ class Turn:
                 if {"preview", "commit_result", "describe_page"} <= self.tools.keys():
                     system_text += DELIVERY
             system_text += VISION if ("observe_plot" in self.tools and self.capabilities.vision) else "本轮未读图，不能请求图片。"
-        if not self.capabilities.tool_calling:
-            self.messages = [{"role": "system", "content": system_text},
-                             *prepared_history, {"role": "user", "content": prompt}]
-        else:
-            self.messages = [{"role": "system", "content": system_text + " 初始目标 " + json.dumps(focus)},
-                             *prepared_history, {"role": "user", "content": prompt}]
-        # Observation only: what the model was told and offered, for the session record.
-        self.instruction = system_text
-        self.prompt_fingerprint = fingerprint(self.instruction)[:16]
-        self.tool_names = sorted(self.tools)
-        self.tool_fingerprint = fingerprint([[name, self.tools[name].schema()] for name in self.tool_names])[:16]
+        self._focus_suffix = " 初始目标 " + json.dumps(focus) if self.capabilities.tool_calling else ""
+        self.messages = [self._system_message(system_text), *prepared_history, {"role": "user", "content": prompt}]
         self.requests = []
         self.compactions = []
         self._open = None
@@ -775,8 +759,7 @@ class Turn:
         self._synced = len(self.messages)
         self.on_compact = on_compact
         self.deadline = (self._clock() + seconds) if seconds > 0 else None
-        self.seen = {}
-        self.recovery = Recovery()
+        self._admission_errors = {}
         self.continuations = 0
         self.turn_continuations = 0
         self._work_mode = ""
@@ -786,7 +769,6 @@ class Turn:
             if isinstance(mode, str):
                 self._work_mode = mode
             self._active_project_id = _project_id(focus.get("project_id"))
-        self._validation_failures = 0
         self._continuation_pending = False
         self._calls = {}
         self.pending = []
@@ -795,6 +777,27 @@ class Turn:
         self._last_sent_messages = None
         self._last_tools_payload = None
         self.summary = []
+
+    def _set_tools(self, tools):
+        self.tools = dict(tools) if self.capabilities.tool_calling else {}
+        if not self.capabilities.vision or self._image_declined:
+            self.tools.pop("observe_plot", None)
+        self.tool_names = sorted(self.tools)
+        self.tool_fingerprint = fingerprint([[name, self.tools[name].schema()] for name in self.tool_names])[:16]
+
+    def _system_message(self, instruction):
+        self.instruction = instruction
+        self.prompt_fingerprint = fingerprint(instruction)[:16]
+        return {"role": "system", "content": instruction + self._focus_suffix}
+
+    def reconfigure(self, instruction, tools):
+        """Change phase without losing pending tool receipts, usage, limits or recovery state."""
+        self._set_tools(tools)
+        previous = self.messages[0]
+        self.messages[0] = self._system_message(instruction)
+        # Keep the provider's count for the history and estimate only the changed prefix.
+        if self.used:
+            self.used = max(0, self.used + estimate_tokens(self.messages[0]) - estimate_tokens(previous))
 
     def check(self):
         if ((self.budget is not None and self.tokens >= self.budget)
@@ -917,7 +920,7 @@ class Turn:
 
     def admission_result(self, call_id):
         """The schema-validation receipt for one admitted call, without executing it."""
-        receipt = self.recovery.errors.get(call_id)
+        receipt = self._admission_errors.get(call_id)
         return dict(receipt) if isinstance(receipt, dict) else None
 
     def _admission_context(self):
@@ -950,22 +953,13 @@ class Turn:
         return kept
 
     def _accept_calls(self, clean, pending, errors, message, prompt_tokens, completion_tokens):
-        if errors:
-            self._validation_failures += 1
-            if self._validation_failures > MAX_VALIDATION_FAILURES:
-                raise Rejected(
-                    "invalid_arguments",
-                    reason="retry_limit",
-                    attempts=MAX_VALIDATION_FAILURES,
-                    message=f"工具参数校验连续失败超过 {MAX_VALIDATION_FAILURES} 次，本回合已终止。",
-                )
-        else:
-            self._validation_failures = 0
         self._calls = {call["id"]: call["function"] for call in clean}
         self._outstanding = {call["id"]: call["function"]["name"] for call in clean}
-        self.recovery.begin(errors)
-        for call_id, _name, call_args in pending:
+        self._admission_errors = dict(errors)
+        for call_id, name, call_args in pending:
             if call_id in errors or not isinstance(call_args, dict):
+                continue
+            if name in ("read_project_file", "search_project_files", "diff_project", "check_project"):
                 continue
             project_id = _project_id(call_args.get("project_id"))
             if project_id:
@@ -1170,11 +1164,7 @@ class Turn:
 
     def _request(self, on_delta, transport, *, record=None, cancel_token=None, guard=None):
         self.check()
-        if self.recovery.stop or self.pending or self._outstanding:
-            if self.recovery.stop:
-                stop_info = dict(getattr(self.recovery, "last_stop_details", None) or {})
-                stop_info.pop("code", None)
-                raise Rejected(self.recovery.stop, **stop_info)
+        if self.pending or self._outstanding:
             raise Rejected("unpaired_calls")
         if self.remaining is not None:
             if self.remaining <= 0:
@@ -1270,11 +1260,7 @@ class Turn:
         return answer
 
     def _receive(self, response):
-        if self.pending or self._outstanding or self.recovery.stop:
-            if self.recovery.stop:
-                stop_info = dict(getattr(self.recovery, "last_stop_details", None) or {})
-                stop_info.pop("code", None)
-                raise Rejected(self.recovery.stop, **stop_info)
+        if self.pending or self._outstanding:
             raise Rejected("unpaired_calls")
         choice = response["choices"][0]
         message = choice["message"]
@@ -1349,9 +1335,8 @@ class Turn:
         call_id, name, args = self.pending.pop(0)
         self.last_call_id = call_id
         self._last_session = session
-        result = self.recovery.before(call_id, name, args)
+        result = self.admission_result(call_id)
         if result is None:
-            key = operation_key(name, args)
             if name not in self.tools or (name == "preview" and args.get("image")
                                           and (not self.capabilities.vision or "observe_plot" not in self.tools)):
                 result = failure("image_declined", executed=False)
@@ -1361,20 +1346,13 @@ class Turn:
             elif name == "observe_plot" and self._image_declined:
                 result = failure("image_declined", executed=False,
                                  next_action="本轮已拒绝发图，请只使用数值证据继续。")
-            elif (is_write(name, args) and name not in ("operate_control", "manage_view")
-                  and key in self.seen and self.seen[key] != args.get("request_id")):
-                result = failure("repeated_operation", executed=False,
-                                 next_action="此写入已成功，请核对原回执并继续后续步骤。")
             else:
                 result = session.call(name, args)
                 if name == "describe_page" and result.get("actions"):
                     result = dict(result, actions=[a for a in result["actions"] if a in self.tools])
-                if result["ok"] and is_write(name, args):
-                    self.seen[key] = args.get("request_id")
         return self._commit(call_id, name, args, result, session)
 
     def _commit(self, call_id, name, args, result, session=None):
-        self.recovery.after(name, args, result)
         if not result["ok"]:
             if call_id in self._calls:
                 self._calls[call_id]["arguments"] = "{}"
@@ -1436,7 +1414,7 @@ class Turn:
             "budget": self.budget or 0,
             "requests": [dict(item) for item in self.requests],
             "compactions": [dict(item) for item in self.compactions],
-            "recovery_rounds": self.recovery.rounds,
+            "recovery_rounds": 0,
             "tokens": self.tokens,
             "context_tokens": self.used,
         }

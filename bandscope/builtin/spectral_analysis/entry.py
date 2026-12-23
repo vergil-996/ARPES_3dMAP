@@ -568,6 +568,10 @@ class SpectralAnalysisPlugin(BandScopePlugin):
         runtime = SpectralRuntime(
             ctx, workspace=workspace, data=data, canvas=canvas, shell=shell
         )
+        from .analyses import SpectralAnalysisCatalog
+
+        runtime.analysis_catalog = SpectralAnalysisCatalog(ctx)
+        runtime.analysis_catalog.register_with_kernel(ctx)
         self._runtime = runtime
         register_runtime(ctx.instance_token, runtime)
         providers = (

@@ -1313,7 +1313,11 @@ def render_map_from_context(
         metadata=base_metadata,
     )
     metadata = integrate_metadata(
-        params, probe.array.shape, context=meta_context, base=base_metadata
+        params,
+        probe.array.shape,
+        context=meta_context,
+        base=base_metadata,
+        transpose_fields=True,
     )
     metadata.setdefault("source_plot_axes", {"x_key": x_key, "y_key": y_key})
     return common.build_map_snapshot(

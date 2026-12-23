@@ -100,7 +100,7 @@ class DrawingRatioSourceAdapter:
     default_ratio: Any = None
 
 
-def choose_open_path(parent: Any = None) -> str:
+def choose_open_path(parent: Any = None, *, file_filter: Optional[str] = None) -> str:
     """弹出共享文件选择框（记住上次目录），返回所选路径；取消返回空串。"""
 
     from bandscope.ui.file_dialogs import RememberingFileDialog
@@ -109,7 +109,7 @@ def choose_open_path(parent: Any = None) -> str:
         parent,
         "打开数据文件",
         "",
-        OPEN_FILE_FILTER,
+        str(file_filter or OPEN_FILE_FILTER),
     )
     return str(path or "")
 
@@ -991,13 +991,38 @@ class DataUiController:
             self.notify("error", message)
         return OpenSourceOutcome(cancelled=False, path=text, receipt=receipt, message=message)
 
+    def open_file_filter(self) -> str:
+        """动态拼装打开对话框过滤器，自动包含所有可用外部数据读取器与视图复现文件。"""
+        data = self._data
+        getter = getattr(data, "file_dialog_filters", None) if data is not None else None
+        if not callable(getter):
+            return OPEN_FILE_FILTER
+        try:
+            raw = str(getter() or "").strip()
+        except Exception:
+            return OPEN_FILE_FILTER
+        if not raw:
+            return OPEN_FILE_FILTER
+        if "*.bsview.json" in raw:
+            return raw
+        parts = [p for p in raw.split(";;") if p]
+        if parts and parts[0].endswith(")"):
+            parts[0] = parts[0][:-1] + " *.bsview.json)"
+        insert_at = len(parts) - 1 if parts and "(*" in parts[-1] else len(parts)
+        parts.insert(insert_at, "BandScope 视图复现文件 (*.bsview.json)")
+        return ";;".join(parts)
+
     def pick_and_open_source(
         self,
         parent: Any = None,
         *,
         picker: Optional[Callable[[Any], str]] = None,
     ) -> OpenSourceOutcome:
-        chooser = picker or choose_open_path
+        if picker is not None:
+            chooser = picker
+        else:
+            flt = self.open_file_filter()
+            chooser = lambda p: choose_open_path(p, file_filter=flt)
         try:
             path = chooser(parent)
         except Exception as exc:

@@ -64,5 +64,14 @@
     "workspace_read",
     "canvas_interact"
   ],
+  "extensions": {
+    "defines": [
+      {
+        "id": "ext.colormaps",
+        "version": "1.0",
+        "description": "具名色带（含 LUT 采样值与 under/over/bad 特殊值规则）"
+      }
+    ]
+  },
   "selftest": {}
 }

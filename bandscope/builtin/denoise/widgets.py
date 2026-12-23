@@ -30,7 +30,8 @@ class DenoiseCard(QFrame):
         layout.setSpacing(0)
         self.card_group = CardGroup("去噪", self)
         layout.addWidget(self.card_group)
-        self.pipeline_widget = DenoisePipelineWidget(self.card_group)
+        catalog = getattr(pipeline, "catalog", None) if pipeline is not None else None
+        self.pipeline_widget = DenoisePipelineWidget(self.card_group, catalog=catalog)
         self.card_group.body.addWidget(self.pipeline_widget)
         self._bridge = _PipelineBridge(self)
         self._bridge.state_changed.connect(self._apply_state)
@@ -122,6 +123,12 @@ class DenoiseCard(QFrame):
 
     def _apply_state(self, payload: Mapping[str, Any]) -> None:
         if self._disposed or not isinstance(payload, Mapping):
+            return
+        if str(payload.get("event") or "") == "catalog_changed":
+            try:
+                self.pipeline_widget.handle_catalog_changed(payload.get("catalog_event"))
+            except RuntimeError:
+                pass
             return
         state = str(payload.get("state") or "")
         if state not in ("idle", "pending", "running", "applied", "error"):

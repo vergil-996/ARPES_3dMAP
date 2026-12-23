@@ -506,8 +506,8 @@ _TOOL_DICT: Dict[str, Tool] = {
         op_class=AuthorizationClass.READ,
     ),
     "commit_result": Tool(
-        "把已核验的临时结果登记为结果页：scan 曲线提交为 slice_dos，X/Y/E 法向二维投影提交为 slice_yz/slice_xz/slice_xy。"
-        "必须给出判据 criterion；自主定位复核时附带 review_id；存在未解决争议时会暂停写入。不改变当前焦点视图。",
+        "把临时测量结果登记为结果页：scan 曲线提交为 slice_dos，X/Y/E 法向二维投影提交为 slice_yz/slice_xz/slice_xy。"
+        "必须给出判据 criterion；可选附带 review_id，复核与分歧信息作为参考元数据随结果保存。不改变当前焦点视图。",
         {**RESULT_REF, "request_id": REQUEST,
          "artifact": {"type": "string", "enum": ["slice_xy", "slice_xz", "slice_yz", "slice_dos"]},
          "criterion": TEXT,
@@ -751,8 +751,9 @@ _TOOL_DICT: Dict[str, Tool] = {
          "changes", "verification"), interaction=True, op_class=AuthorizationClass.CHOICE,
     ),
     "update_goal": Tool(
-        "报告目标验收条件的状态与依据（pending/passed/failed/blocked）；完成与继续由宿主按证据核对。"
-        "支持增量更新（仅传 id/state/evidence 或 evidence_refs，或使用 updates 数组），无需重复抄写已登记条件原文。",
+        "在目标进度卡上报告目标进度、条件状态（pending/passed/failed/blocked）与依据；"
+        "进度卡展示模型结论与工具实际产物，由模型自行判断是否继续执行或补充验证。"
+        "支持增量更新（仅传 id/state/evidence 或使用 updates 数组）。",
         {"criteria": {"type": "array", "items": {
             "type": "object",
             "properties": {
@@ -887,18 +888,13 @@ def chat_toolset(work_mode: str, builtin: Optional[str] = None, *, oneshot: bool
                  plugin_actions: Any = (), chat_only: bool = False,
                  extra_tools: Optional[Mapping[str, Tool]] = None,
                  tool_calling: bool = True,
-                 vision: bool = True,
-                 include_internal_check: bool = True) -> Dict[str, Tool]:
-    """Built-in chat tool composition; adds the private requirement-check tool without mutating TOOLS."""
-    chosen = toolset(
+                 vision: bool = True) -> Dict[str, Tool]:
+    """Built-in chat tool composition."""
+    return toolset(
         work_mode, builtin, oneshot=oneshot, plugin_actions=plugin_actions,
         chat_only=chat_only, extra_tools=extra_tools,
         tool_calling=tool_calling, vision=vision,
     )
-    if include_internal_check and tool_calling and not chat_only:
-        from .requirements import INTERNAL_CHECK_TOOL, INTERNAL_CHECK_TOOL_NAME
-        chosen[INTERNAL_CHECK_TOOL_NAME] = INTERNAL_CHECK_TOOL
-    return chosen
 
 
 def catalog_digest(tools: Optional[Mapping[str, Tool]] = None) -> str:

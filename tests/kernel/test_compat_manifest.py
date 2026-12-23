@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,6 +50,23 @@ class CompatLegacyRejectionTests(unittest.TestCase):
             result = manifest.validate_manifest_payload(payload, origin=PluginOrigin.LOCAL_UNSIGNED)
             self.assertFalse(result.ok)
             self.assertEqual(result.code, ErrorCode.LEGACY_API_UNSUPPORTED.value, msg=requires_app)
+            self.assertIn("需要主程序", result.message, msg=requires_app)
+            self.assertIn(compat.KERNEL_APP_VERSION, result.message, msg=requires_app)
+            self.assertNotIn("1.x 旧接口（API 2.0）", result.message, msg=requires_app)
+
+    def test_invalid_requires_app_syntax_is_manifest_invalid_not_legacy(self):
+        payload = {
+            "manifest_version": 2,
+            "id": "bad.req",
+            "name": "bad",
+            "version": "1.0.0",
+            "api_version": "2.0",
+            "requires_app": ">>>not-a-version",
+            "entry_point": "entry:Plugin",
+        }
+        result = manifest.validate_manifest_payload(payload, origin=PluginOrigin.LOCAL_UNSIGNED)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, ErrorCode.MANIFEST_INVALID.value)
 
     def test_check_legacy_returns_structured_exception(self):
         rejected = compat.check_legacy({
@@ -246,7 +264,277 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(len(product.bundled_plugins), 15)
 
 
-import sys
+class ExtensionManifestAndStaticCompatTests(unittest.TestCase):
+    """阶段一验收：自定义扩展点定义、贡献、依赖声明、冲突校验与静态跨包兼容检查。"""
+
+    def _base(self, plugin_id: str, **overrides):
+        payload = {
+            "manifest_version": 2,
+            "id": plugin_id,
+            "name": plugin_id,
+            "version": "1.0.0",
+            "api_version": "2.0",
+            "requires_app": ">=2.0.6,<3.0.0",
+            "entry_point": "entry:Plugin",
+            "provides_services": [],
+            "consumes_services": [],
+            "contributes": {},
+            "permissions": [],
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_two_third_party_manifests_static_compat_without_importing_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "imported.marker"
+            poison = (
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('imported', encoding='utf-8')\n"
+                "raise RuntimeError('static check must never import plugin code')\n"
+            )
+            fit_dir = write_plugin(
+                tmp,
+                "lab_fit",
+                entry_source=poison,
+                manifest_extra={
+                    "requires_app": ">=2.0.6,<3.0.0",
+                    "extensions": {
+                        "defines": [
+                            {"id": "lab_fit:models", "version": "1.0", "description": "拟合模型"}
+                        ]
+                    },
+                },
+            )
+            lines_dir = write_plugin(
+                tmp,
+                "lab_lines",
+                entry_source=poison,
+                manifest_extra={
+                    "requires_app": ">=2.0.6,<3.0.0",
+                    "extensions": {
+                        "contributes": [
+                            {
+                                "point": "lab_fit:models",
+                                "accepts": ">=1,<2",
+                                "id": "lab_lines:asymmetric",
+                                "version": "1.0",
+                                "entry": "asymmetric",
+                            }
+                        ]
+                    },
+                },
+            )
+            report = manifest.inspect_manifest_extensions([fit_dir, lines_dir])
+            self.assertTrue(report.ok, report.issues)
+            self.assertFalse(marker.exists(), "静态读取清单绝不能执行入口代码")
+            point_map = {item.id: item for item in report.points}
+            self.assertIn("lab_fit:models", point_map)
+            self.assertEqual(point_map["lab_fit:models"].owner_plugin_id, "lab_fit")
+            self.assertEqual(len(report.contributions), 1)
+            contrib = report.contributions[0]
+            self.assertEqual(contrib.contribution_id, "lab_lines:asymmetric")
+            self.assertEqual(contrib.owner_plugin_id, "lab_fit")
+            self.assertTrue(contrib.compatible)
+
+    def test_static_compat_detects_version_mismatch(self):
+        fit = manifest.require_manifest_payload(
+            self._base(
+                "lab_fit",
+                extensions={"defines": [{"id": "lab_fit:models", "version": "2.0"}]},
+            ),
+            origin=PluginOrigin.LOCAL_UNSIGNED,
+        )
+        lines = manifest.require_manifest_payload(
+            self._base(
+                "lab_lines",
+                extensions={
+                    "contributes": [
+                        {
+                            "point": "lab_fit:models",
+                            "accepts": ">=1,<2",
+                            "id": "lab_lines:asymmetric",
+                            "version": "1.0",
+                            "entry": "asymmetric",
+                        }
+                    ]
+                },
+            ),
+            origin=PluginOrigin.LOCAL_UNSIGNED,
+        )
+        report = manifest.inspect_manifest_extensions([fit, lines])
+        self.assertEqual(len(report.contributions), 1)
+        self.assertFalse(report.contributions[0].compatible)
+        self.assertIn("2.0", report.contributions[0].reason)
+        codes = {issue.code for issue in report.issues}
+        self.assertIn(ErrorCode.VERSION_INCOMPATIBLE.value, codes)
+
+    def test_namespace_duplicate_and_invalid_version_rejected(self):
+        cases = [
+            # 错误命名空间：定义他人点或官方点
+            self._base("lab_bad", extensions={"defines": [{"id": "other_plugin:models", "version": "1.0"}]}),
+            self._base("lab_bad", extensions={"defines": [{"id": "ext.denoise_methods", "version": "1.0"}]}),
+            self._base("lab_bad", extensions={"defines": [{"id": "no_colon_point", "version": "1.0"}]}),
+            # 重复定义
+            self._base(
+                "lab_bad",
+                extensions={
+                    "defines": [
+                        {"id": "lab_bad:p", "version": "1.0"},
+                        {"id": "lab_bad:p", "version": "1.1"},
+                    ]
+                },
+            ),
+            # 错误贡献命名空间
+            self._base(
+                "lab_bad",
+                extensions={
+                    "contributes": [
+                        {"point": "lab_fit:models", "accepts": ">=1,<2", "id": "other:c1", "version": "1.0", "entry": "fn"}
+                    ]
+                },
+            ),
+            # 重复贡献 ID
+            self._base(
+                "lab_bad",
+                extensions={
+                    "contributes": [
+                        {"point": "lab_fit:models", "accepts": ">=1,<2", "id": "lab_bad:c1", "version": "1.0", "entry": "fn"},
+                        {"point": "lab_fit:models", "accepts": ">=1,<2", "id": "lab_bad:c1", "version": "1.1", "entry": "fn2"},
+                    ]
+                },
+            ),
+            # 非法版本范围
+            self._base(
+                "lab_bad",
+                extensions={
+                    "contributes": [
+                        {"point": "lab_fit:models", "accepts": ">>>bad", "id": "lab_bad:c1", "version": "1.0", "entry": "fn"}
+                    ]
+                },
+            ),
+            # entry 不得包含模块分隔符
+            self._base(
+                "lab_bad",
+                extensions={
+                    "contributes": [
+                        {"point": "lab_fit:models", "accepts": ">=1,<2", "id": "lab_bad:c1", "version": "1.0", "entry": "mod:fn"}
+                    ]
+                },
+            ),
+            # 非法依赖版本范围
+            self._base(
+                "lab_bad",
+                extensions={"dependencies": [{"kind": "plugin", "target": "lab_fit", "version": ">>>bad"}]},
+            ),
+        ]
+        for payload in cases:
+            result = manifest.validate_manifest_payload(payload, origin=PluginOrigin.LOCAL_UNSIGNED)
+            self.assertFalse(result.ok, msg=payload)
+            self.assertEqual(result.code, ErrorCode.MANIFEST_INVALID.value, msg=payload)
+
+    def test_dependencies_default_optional_and_legacy_consumes_conflict_detected(self):
+        # extensions.dependencies 省略 required 时默认为可选 (False)
+        parsed = manifest.require_manifest_payload(
+            self._base(
+                "lab_consumer",
+                consumes_services=[{"service_id": "core.data", "version": ">=2.0,<3.0"}],
+                extensions={
+                    "dependencies": [
+                        {"kind": "extension_point", "target": "lab_fit:models", "version": ">=1,<2"},
+                        {"kind": "service", "target": "core.data", "version": ">=2.0,<3.0", "required": True},
+                    ]
+                },
+            ),
+            origin=PluginOrigin.LOCAL_UNSIGNED,
+        )
+        # 旧 consumes_services 省略 optional 时按必需处理 (optional=False)
+        self.assertFalse(parsed.consumes_services[0].optional)
+        ep_dep = next(d for d in parsed.extensions.dependencies if d.target == "lab_fit:models")
+        self.assertFalse(ep_dep.required)
+
+        # 两套声明对同一服务 required/optional 冲突时报错并指出字段
+        conflict = manifest.validate_manifest_payload(
+            self._base(
+                "lab_conflict",
+                consumes_services=[{"service_id": "core.data", "version": ">=2.0,<3.0", "optional": False}],
+                extensions={
+                    "dependencies": [
+                        {"kind": "service", "target": "core.data", "version": ">=2.0,<3.0", "required": False},
+                    ]
+                },
+            ),
+            origin=PluginOrigin.LOCAL_UNSIGNED,
+        )
+        self.assertFalse(conflict.ok)
+        self.assertEqual(conflict.code, ErrorCode.MANIFEST_INVALID.value)
+        joined = " ".join(conflict.problems)
+        self.assertIn("consumes_services", joined)
+        self.assertIn("extensions.dependencies", joined)
+
+    def test_new_fields_require_excluding_2_0_5_and_2_0_5_rejects_them(self):
+        # 外部插件使用 extensions 但 requires_app 仍接受 2.0.5 -> manifest_invalid
+        bad_range = manifest.validate_manifest_payload(
+            self._base(
+                "lab_fit",
+                requires_app=">=2.0.0,<3.0.0",
+                extensions={"defines": [{"id": "lab_fit:models", "version": "1.0"}]},
+            ),
+            origin=PluginOrigin.LOCAL_UNSIGNED,
+        )
+        self.assertFalse(bad_range.ok)
+        self.assertEqual(bad_range.code, ErrorCode.MANIFEST_INVALID.value)
+
+        # 使用 >=2.0.6,<3.0.0：2.0.6 接受，2.0.5 拒绝
+        good_payload = self._base(
+            "lab_fit",
+            requires_app=">=2.0.6,<3.0.0",
+            contributes={"source_transforms": ["lab_fit:tx"]},
+            extensions={"defines": [{"id": "lab_fit:models", "version": "1.0"}]},
+        )
+        ok_new = manifest.validate_manifest_payload(
+            good_payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version="2.0.6"
+        )
+        self.assertTrue(ok_new.ok, ok_new.problems)
+        self.assertEqual(ok_new.manifest.contributes.source_transforms, ("lab_fit:tx",))
+
+        rejected_205 = manifest.validate_manifest_payload(
+            good_payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version="2.0.5"
+        )
+        self.assertFalse(rejected_205.ok)
+        self.assertEqual(rejected_205.code, ErrorCode.LEGACY_API_UNSUPPORTED.value)
+        self.assertIn("需要主程序", rejected_205.message)
+        self.assertIn("2.0.5", rejected_205.message)
+        self.assertNotIn("1.x 旧接口（API 2.0）", rejected_205.message)
+
+        # 仅排除 2.0.5 单点（仍接受 2.0.0–2.0.4）的绕过写法必须被拒绝
+        bypass_range = manifest.validate_manifest_payload(
+            self._base(
+                "lab_bypass",
+                requires_app=">=2.0.0,!=2.0.5,<3.0.0",
+                extensions={"defines": [{"id": "lab_bypass:models", "version": "1.0"}]},
+            ),
+            origin=PluginOrigin.LOCAL_UNSIGNED,
+            app_version="2.0.6",
+        )
+        self.assertFalse(bypass_range.ok)
+        self.assertEqual(bypass_range.code, ErrorCode.MANIFEST_INVALID.value)
+        self.assertTrue(compat.requires_app_at_least(">=2.0.6,<3.0.0", "2.0.6"))
+        self.assertTrue(compat.requires_app_at_least(">2.0.5,<3.0.0", "2.0.6"))
+        self.assertFalse(compat.requires_app_at_least(">=2.0.0,!=2.0.5,<3.0.0", "2.0.6"))
+
+    def test_all_15_bundled_and_4_official_manifests_parse_cleanly(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        bundled = discovery.discover_bundled()
+        self.assertEqual(len(bundled.plugins), 15)
+        self.assertEqual(bundled.issues, ())
+        official_dirs = sorted(
+            p for p in (repo_root / "plugins").iterdir() if p.is_dir() and (p / "plugin.json").is_file()
+        )
+        self.assertEqual(len(official_dirs), 4)
+        for plugin_dir in official_dirs:
+            res = manifest.load_manifest_dir(plugin_dir, origin=PluginOrigin.OFFICIAL_SIGNED)
+            self.assertTrue(res.ok, f"{plugin_dir.name}: {res.problems}")
+
 
 if __name__ == "__main__":
     unittest.main()

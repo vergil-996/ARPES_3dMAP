@@ -318,3 +318,41 @@ class IShellService(Protocol):
 
     def health_check(self) -> bool:
         """启动健康自检；内核要求全部核心服务返回 True 才算进入健康态。"""
+
+
+# --------------------------------------------------------------------------- 通用参数编辑器协议
+
+
+@dataclass(frozen=True)
+class ParameterEditorContext:
+    """宿主传给插件自定义参数编辑器的受限上下文（不含其他插件的 PluginContext）。"""
+
+    node_id: str
+    method_id: str
+    revision: int
+    params: Mapping[str, Any]
+    schema: Optional[Any] = None
+    data_shape: Optional[Tuple[int, ...]] = None
+    axes: Tuple[Any, ...] = ()
+    on_draft_changed: Optional[Callable[[Mapping[str, Any]], None]] = None
+    on_commit: Optional[Callable[[Mapping[str, Any]], None]] = None
+    on_preview: Optional[Callable[[Mapping[str, Any]], None]] = None
+
+
+class CustomParameterEditor(Protocol):
+    """插件提供的完整自定义参数编辑器（与自动表单共用草稿、提交校验、预览及释放协议）。"""
+
+    def widget(self) -> Any:
+        ...
+
+    def load_params(self, params: Mapping[str, Any], *, revision: int) -> None:
+        ...
+
+    def draft_params(self) -> Mapping[str, Any]:
+        ...
+
+    def dispose(self) -> None:
+        """重载或销毁前断开信号、停止计时器与预览任务，绝不触发迟到提交。"""
+
+
+CustomParameterEditorFactory = Callable[[Any, ParameterEditorContext], CustomParameterEditor]

@@ -179,6 +179,7 @@ class WorkspaceService:
         # 渲染面挂载句柄：view_id -> controller / widget
         self._controllers: Dict[str, Any] = {}
         self._view_widgets: Dict[str, Any] = {}
+        self._mounting_views: set = set()
         self._slot_guides: Dict[str, Any] = {}
         self._left_panel: Any = None
         self._view_grid: Any = None
@@ -424,7 +425,11 @@ class WorkspaceService:
         if self._disposed:
             return
         for view_id in list(self._view_order):
-            if view_id in self._controllers or view_id in self._view_widgets:
+            if (
+                view_id in self._controllers
+                or view_id in self._view_widgets
+                or view_id in self._mounting_views
+            ):
                 continue
             view = self._views.get(view_id)
             if view is None or view.page_id is None:
@@ -2690,41 +2695,56 @@ class WorkspaceService:
             self._log_warning(f"set_view_focused 失败 {view_id}: {exc}")
 
     def _mount_view(self, view_id: str, page: PageRecord) -> Any:
-        if self._disposed:
+        vid = str(view_id)
+        if self._disposed or vid in self._mounting_views:
             return None
         if self._provider_for(page.page_kind) is None:
             # 页型提供者已不存在（插件停用/重载中）：不重挂载该视图。
             return None
+        self._mounting_views.add(vid)
         try:
-            canvas = self._resolve_canvas()
-            if canvas is None or not hasattr(canvas, "attach_view"):
-                return None
-            parent_widget = self._view_grid if self._view_grid is not None else None
-            controller = canvas.attach_view(view_id, page, parent_widget)
-        except Exception as exc:
-            self._log_warning(f"attach_view 失败 {view_id}: {exc}")
-            return None
-        self._controllers[view_id] = controller
-        widget = None
-        getter = getattr(controller, "widget", None)
-        if callable(getter):
             try:
-                widget = getter()
+                canvas = self._resolve_canvas()
+                if canvas is None or not hasattr(canvas, "attach_view"):
+                    return None
+                parent_widget = self._view_grid if self._view_grid is not None else None
+                controller = canvas.attach_view(vid, page, parent_widget)
             except Exception as exc:
-                self._log_warning(f"controller.widget() 失败 {view_id}: {exc}")
-                widget = None
-        if widget is not None:
-            self._view_widgets[view_id] = widget
-            grid = self._view_grid
-            if grid is not None:
+                self._log_warning(f"attach_view 失败 {vid}: {exc}")
+                return None
+            # attach_view 期间（如 compute_render_model 触发 update_page_params）视图可能已被关闭或服务已停用。
+            if self._disposed or vid not in self._views:
                 try:
-                    grid.attach_surface(view_id, widget)
-                    widget.show()
-                except RuntimeError:
+                    canvas = self._resolve_canvas(allow_cached=True)
+                    detach = getattr(canvas, "detach_view", None) if canvas is not None else None
+                    if callable(detach):
+                        detach(vid, reason="view_closed")
+                except Exception:
                     pass
-        if self._active_view_id == view_id:
-            self._notify_canvas_focus(view_id, True)
-        return controller
+                return None
+            self._controllers[vid] = controller
+            widget = None
+            getter = getattr(controller, "widget", None)
+            if callable(getter):
+                try:
+                    widget = getter()
+                except Exception as exc:
+                    self._log_warning(f"controller.widget() 失败 {vid}: {exc}")
+                    widget = None
+            if widget is not None:
+                self._view_widgets[vid] = widget
+                grid = self._view_grid
+                if grid is not None:
+                    try:
+                        grid.attach_surface(vid, widget)
+                        widget.show()
+                    except RuntimeError:
+                        pass
+            if self._active_view_id == vid:
+                self._notify_canvas_focus(vid, True)
+            return controller
+        finally:
+            self._mounting_views.discard(vid)
 
     def _unmount_view(self, view_id: str, *, reason: str) -> None:
         vid = str(view_id)
@@ -3605,6 +3625,8 @@ class WorkspaceService:
             self._log_warning(f"同步视图网格失败：{exc}")
 
     def _ensure_bound_surface(self, view_id: str, page: PageRecord) -> None:
+        if view_id in self._mounting_views:
+            return
         if view_id not in self._controllers and view_id not in self._view_widgets:
             self._mount_view(view_id, page)
         widget = self._view_widgets.get(view_id)
@@ -3739,3 +3761,104 @@ class WorkspaceService:
         self._last_rendered.clear()
         self._pending_timer = None
         self._last_limit_notice = None
+
+    def describe_page_semantics(self, page_id: str) -> Optional[Dict[str, Any]]:
+        """按页 ID 返回只读页面数据语义、轴角色与可用能力（不依赖主窗口私有字段）。"""
+        page = self._pages.get(str(page_id or ""))
+        if page is None:
+            return None
+        provider = self._provider_for(page.page_kind)
+        surface_kind = "custom_widget"
+        requires_source = False
+        export_formats: Tuple[str, ...] = ()
+        if provider is not None:
+            resolver = getattr(provider, "surface_kind_for", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(page)
+                except Exception:
+                    resolved = None
+                surface_kind = str(resolved or getattr(provider, "surface_kind", "custom_widget") or "custom_widget")
+            else:
+                surface_kind = str(getattr(provider, "surface_kind", "custom_widget") or "custom_widget")
+            requires_source = bool(getattr(provider, "requires_source", False))
+            export_formats = tuple(str(fmt) for fmt in (getattr(provider, "export_formats", ()) or ()))
+
+        # 读取页型显式声明的 PageCapabilitySpec（可选）
+        cap_spec = None
+        cap_fn = getattr(provider, "page_capabilities", None) if provider is not None else None
+        if callable(cap_fn):
+            try:
+                cap_spec = cap_fn(page)
+            except Exception:
+                cap_spec = None
+        elif provider is not None and getattr(provider, "capabilities", None) is not None:
+            cap_spec = getattr(provider, "capabilities")
+
+        axes_info: List[Dict[str, Any]] = []
+        axis_roles: List[str] = []
+        if page.source_id:
+            data = self._data_service()
+            if data is not None and hasattr(data, "list_axes"):
+                try:
+                    for ax in data.list_axes(page.source_id) or ():
+                        role = str(getattr(ax, "role", "") or "").lower()
+                        vals = getattr(ax, "values", None)
+                        axes_info.append(
+                            {
+                                "role": role,
+                                "label": str(getattr(ax, "label", "") or ""),
+                                "unit": str(getattr(ax, "unit", "") or ""),
+                                "length": int(len(vals)) if vals is not None else 0,
+                            }
+                        )
+                        if role and role not in axis_roles:
+                            axis_roles.append(role)
+                except Exception:
+                    pass
+
+        if cap_spec is not None and hasattr(cap_spec, "to_dict"):
+            cap = cap_spec.to_dict()
+            data_kinds = list(cap.get("data_kinds") or ())
+            declared_roles = [str(r).lower() for r in (cap.get("axis_roles") or ())]
+            supports_selection = bool(cap.get("supports_selection", False))
+            export_scopes = list(cap.get("export_scopes") or ("displayed_current", "page_raw"))
+            allow_external_exporters = bool(cap.get("allow_external_exporters", True))
+        else:
+            default_kinds = {
+                "1d": ["1d"],
+                "2d": ["2d"],
+                "3d": ["3d", "4d"] if page.source_id else ["3d"],
+                "custom_widget": ["1d"],
+            }.get(surface_kind, ["2d"])
+            data_kinds = list(default_kinds)
+            declared_roles = list(axis_roles)
+            supports_selection = surface_kind in ("2d", "3d")
+            export_scopes = (
+                ["displayed_current", "page_raw", "source_processed", "source_raw"]
+                if page.source_id
+                else ["displayed_current", "page_raw"]
+            )
+            allow_external_exporters = True
+
+        merged_roles = sorted(set(declared_roles) | set(axis_roles))
+        missing_axes = [role for role in declared_roles if axis_roles and role not in axis_roles]
+        return {
+            "page_id": page.page_id,
+            "page_kind": page.page_kind,
+            "owner_plugin_id": page.owner_plugin_id,
+            "title": page.title,
+            "source_id": page.source_id,
+            "has_source": bool(page.source_id),
+            "requires_source": requires_source,
+            "surface_kind": surface_kind,
+            "data_kinds": data_kinds,
+            "axis_roles": merged_roles,
+            "axes": axes_info,
+            "missing_axes": missing_axes,
+            "supports_selection": supports_selection,
+            "export_formats": list(export_formats),
+            "export_scopes": export_scopes,
+            "allow_external_exporters": allow_external_exporters,
+            "provider_available": provider is not None,
+        }

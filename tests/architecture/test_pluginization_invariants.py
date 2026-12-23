@@ -222,6 +222,8 @@ EXPECTED_ERROR_CODES: Tuple[str, ...] = (
     "legacy_api_unsupported", "manifest_invalid", "reserved_plugin_id", "missing_dependency",
     "cyclic_dependency", "signature_invalid", "provider_conflict", "provider_quarantined",
     "stale_instance", "plugin_not_loaded", "activation_failed", "reload_rolled_back",
+    "extension_point_not_found", "contribution_not_found", "contribution_conflict",
+    "version_incompatible", "plugin_suspended", "revision_conflict", "missing_step_confirmation",
     "view_limit", "source_not_found", "inactive_source", "page_not_found", "view_not_found",
     "no_source_page", "protected_page", "unsupported_page_kind", "view_not_open",
     "input_unavailable", "data_generation_stale", "resource_limit", "invalid_params",
@@ -881,6 +883,7 @@ class ContractFreezeTests(unittest.TestCase):
                 "data.source_loaded", "data.source_unloaded",
                 "kernel.plugin_deactivated", "kernel.plugin_reloaded",
                 "kernel.plugin_activated",
+                "kernel.extensions_changed", "kernel.plugin_suspended", "kernel.plugin_resumed",
             },
         )
 
@@ -893,6 +896,7 @@ class ContractFreezeTests(unittest.TestCase):
             {
                 "ui_slots", "page_types", "canvas_tools", "exporters", "agent_tools",
                 "settings_pages", "volume_display_hooks", "shell_regions", "canvas_test_surfaces",
+                "source_transforms",
             },
         )
 

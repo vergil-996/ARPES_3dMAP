@@ -358,8 +358,7 @@ class ProjectService:
             rel, raw, digest = self.read_file_raw_checked(project_id, path, ranged=ranged)
             project_digest = self.store.digest(project_id)
         except projects_module.ProjectError as exc:
-            extra = {"executed": False} if ranged else {}
-            return _error(exc.code, exc.message, **extra, **exc.details)
+            return _error(exc.code, exc.message, executed=False, **exc.details)
         version = getattr(getattr(info, "manifest", None), "version", "")
         return self.format_read_receipt(
             project_id,
@@ -615,7 +614,8 @@ class ProjectService:
         exists = self.exists(pid)
         if not exists:
             if rel != "plugin.json" or str(baseline or "") != "":
-                return _error("not_found", f"找不到插件工程「{pid}」。创建新工程时只能写 plugin.json 且 baseline 为空串。")
+                return _error("not_found", f"找不到插件工程「{pid}」。创建新工程时只能写 plugin.json 且 baseline 为空串。",
+                              executed=False)
             return self._create_project(pid, content)
         try:
             result = self.store.write_file(
@@ -623,7 +623,9 @@ class ProjectService:
                 summary=("fix:" + str(fix_of)) if fix_of else "write",
             )
         except projects_module.ProjectError as exc:
-            return _error(exc.code, exc.message, **exc.details)
+            if exc.code == "write_unknown":
+                return _error("write_unknown", exc.message, **exc.details)
+            return _error(exc.code, exc.message, executed=False, **exc.details)
         return {
             "ok": True,
             "project_id": pid,
@@ -639,10 +641,11 @@ class ProjectService:
         try:
             payload = json.loads(str(content or ""))
         except (TypeError, ValueError) as exc:
-            return _error(ErrorCode.MANIFEST_INVALID.value, f"plugin.json 不是有效 JSON：{exc}")
+            return _error(ErrorCode.MANIFEST_INVALID.value, f"plugin.json 不是有效 JSON：{exc}", executed=False)
         if isinstance(payload, Mapping) and payload.get("id") != project_id:
             return _error(ErrorCode.MANIFEST_INVALID.value,
-                          f"plugin.json 的 id 必须等于 {project_id!r}。")
+                          f"plugin.json 的 id 必须等于 {project_id!r}。",
+                          executed=False)
         validated = manifest_module.validate_manifest_payload(
             payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version=self.app_version
         )
@@ -650,7 +653,9 @@ class ProjectService:
             problems = list(validated.problems or ()) or [validated.message]
             return _error(ErrorCode.MANIFEST_INVALID.value,
                           "插件清单未通过静态校验：" + "；".join(problems[:4]),
-                          problems=problems[:8])
+                          problems=problems[:8],
+                          executed=False,
+                          next_action="请根据 problems 修正 plugin.json 后重新写入，当前尚未创建工程或写入文件。")
         try:
             self.store.create(project_id, name=str(payload.get("name") or project_id))
             base_digest = self.store.digest(project_id)
@@ -676,7 +681,9 @@ class ProjectService:
                     baseline_digest=self.store.digest(project_id), summary="create-entry",
                 )
         except projects_module.ProjectError as exc:
-            return _error(exc.code, exc.message, **exc.details)
+            if exc.code == "write_unknown":
+                return _error("write_unknown", exc.message, **exc.details)
+            return _error(exc.code, exc.message, executed=False, **exc.details)
         return {
             "ok": True,
             "project_id": project_id,
@@ -693,7 +700,9 @@ class ProjectService:
         try:
             result = self.store.delete_file(project_id, path, baseline_digest=baseline if baseline else None)
         except projects_module.ProjectError as exc:
-            return _error(exc.code, exc.message, **exc.details)
+            if exc.code == "write_unknown":
+                return _error("write_unknown", exc.message, **exc.details)
+            return _error(exc.code, exc.message, executed=False, **exc.details)
         return {
             "ok": True,
             "project_id": project_id,

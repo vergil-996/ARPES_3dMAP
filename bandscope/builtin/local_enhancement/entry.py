@@ -28,6 +28,7 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 
 from .controller import LocalEnhancementRuntime
 from .registry import register_runtime, unregister_runtime
+from .service import LOCAL_ENHANCEMENT_SERVICE, LocalEnhancementService
 from .state import DISPLAY_TARGET_ITEM_ID
 from .tool import RegionToolProvider
 from .widgets import (
@@ -186,6 +187,8 @@ class LocalEnhancementPlugin(BandScopePlugin):
             shell=shell,
         )
         self._runtime = runtime
+        self._service = LocalEnhancementService(runtime, ctx)
+        ctx.register_service(LOCAL_ENHANCEMENT_SERVICE, self._service, version="2.0")
         register_runtime(ctx.instance_token, runtime)
         ctx.contribute(
             EXT_UI_SLOTS,
@@ -258,6 +261,10 @@ class LocalEnhancementPlugin(BandScopePlugin):
         )
 
     def deactivate(self) -> None:
+        service = getattr(self, "_service", None)
+        self._service = None
+        if service is not None:
+            service.close()
         runtime = self._runtime
         self._runtime = None
         ctx = self._ctx

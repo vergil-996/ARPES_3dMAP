@@ -419,10 +419,6 @@ class ContributedAuthorizationGateTests(unittest.TestCase):
         ctrl = self.agent_runtime.controller()
         transport, _requests = self._scripted([
             {"calls": [
-                ("chk-auth", "check_requirements", {
-                    "scope_version": 1, "goal": "尝试首次加载插件",
-                    "completion_basis": "工具回执确认成功", "key_choices": [], "ready": True,
-                }),
                 ("c1", "run_plugin_action", {"tool_id": "probe.auth.first_load", "request_id": "req-ask"}),
             ]},
             {"content": "已取消该操作。"},
@@ -437,9 +433,7 @@ class ContributedAuthorizationGateTests(unittest.TestCase):
         self.assertEqual(declined["error_code"], "declined")
         self.assertEqual(ctrl.wait_idle(5), "idle")
         self.assertEqual(ctrl.state, "idle")
-        # 拒绝码被记录为停止原因，但回合仍按正常收尾，不进入 error 红态。
-        # 未查看的会话会产生“有新消息”提醒，灯珠可不空闲但不应为错误态。
-        self.assertEqual(ctrl.last_error, "declined")
+        # 拒绝回执交给模型由其正常回复收尾，不进入 error 红态。
         self.assertIn(self.agent_runtime._pet_state, ("idle", "unread"))
         self.assertEqual(self.handler_calls, [])
         self.assertEqual(self.command_calls, [])

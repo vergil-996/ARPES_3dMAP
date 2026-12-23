@@ -410,6 +410,7 @@ class SlicingPlugin(BandScopePlugin):
             compute=compute,
         )
         self._runtime = runtime
+        runtime.sampler_catalog.register_with_kernel(ctx)
         register_runtime(ctx.instance_token, runtime)
         for provider in (runtime.axis_provider, runtime.axis_crop_provider, runtime.path_provider):
             ctx.contribute(EXT_PAGE_TYPES, provider)

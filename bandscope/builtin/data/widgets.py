@@ -81,7 +81,13 @@ class OpenDataButton(QPushButton):
             return str(chooser(self) or "")
         from bandscope.builtin.data.ui_controller import choose_open_path
 
-        return choose_open_path(self)
+        flt = None
+        if self._controller is not None and hasattr(self._controller, "open_file_filter"):
+            try:
+                flt = self._controller.open_file_filter()
+            except Exception:
+                flt = None
+        return choose_open_path(self, file_filter=flt)
 
     @property
     def is_loading(self) -> bool:

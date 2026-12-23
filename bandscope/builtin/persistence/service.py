@@ -1110,6 +1110,7 @@ class PersistenceService:
                         "kind": str(getattr(snapshot, "kind", "") or ""),
                         "shape": shape,
                         "data_generation": int(getattr(snapshot, "data_generation", 0) or 0),
+                        "has_verifiable_numeric_snapshot": False,
                     }
                     entry = results.get(doc_id)
                     if isinstance(entry, dict):
@@ -1232,7 +1233,7 @@ class PersistenceService:
                 f"无法读取数据源文件以计算 SHA-256 摘要：{getattr(source, 'display_name', '')}",
             )
         content_id = recipe_digest({"sha256": sha, "layout": layout})
-        return plain({
+        record_dict: Dict[str, Any] = {
             "source_id": str(doc_source_id or getattr(source, "source_id", "") or ""),
             "display_name": str(getattr(source, "display_name", "") or ""),
             "file_name": file_name,
@@ -1244,7 +1245,22 @@ class PersistenceService:
             "dims": dims,
             "is_active": bool(include_active and getattr(source, "is_active", False)),
             "data_generation": int(getattr(source, "data_generation", 0) or 0),
-        })
+        }
+        data_service = self._get_service(CORE_DATA)
+        runtime_sid = str(getattr(source, "source_id", "") or "")
+        if data_service is not None and runtime_sid and hasattr(data_service, "source_provenance"):
+            try:
+                prov = data_service.source_provenance(runtime_sid)
+                if isinstance(prov, Mapping):
+                    clean_prov = {
+                        k: copy.deepcopy(v)
+                        for k, v in prov.items()
+                        if k not in ("file_path", "path")
+                    }
+                    record_dict["source_provenance"] = clean_prov
+            except Exception:
+                pass
+        return plain(record_dict)
 
     def save_recipe_sidecar(
         self, image_path: str, *, page_id: Optional[str] = None
@@ -1517,6 +1533,12 @@ class PersistenceService:
                 dims = []
             is_active = bool(item.get("is_active"))
             content_id = str(item.get("content_id") or "").strip()
+            expected_prov = (
+                dict(item.get("source_provenance"))
+                if isinstance(item.get("source_provenance"), Mapping)
+                else None
+            )
+            data_service = self._get_service(CORE_DATA)
             match = None
             if expected_sha:
                 for source in existing:
@@ -1526,6 +1548,22 @@ class PersistenceService:
                     source_shape = [int(value) for value in (getattr(source, "shape", ()) or ())]
                     if shape and source_shape and source_shape != shape:
                         continue
+                    # 校验 reader_id / dataset_key / axis_signatures，禁止同文件同形状跨数据集串用
+                    if expected_prov is not None and data_service is not None and hasattr(data_service, "source_provenance"):
+                        try:
+                            cur_prov = data_service.source_provenance(str(source.source_id))
+                        except Exception:
+                            cur_prov = None
+                        if isinstance(cur_prov, Mapping):
+                            exp_rid = str(expected_prov.get("reader_id") or "")
+                            exp_dk = str(expected_prov.get("dataset_key") or "")
+                            if exp_rid and str(cur_prov.get("reader_id") or "") != exp_rid:
+                                continue
+                            if exp_dk and str(cur_prov.get("dataset_key") or "") != exp_dk:
+                                continue
+                            exp_axes = expected_prov.get("axis_signatures")
+                            if exp_axes and list(cur_prov.get("axis_signatures") or ()) != list(exp_axes):
+                                continue
                     match = source
                     break
             if match is not None:
@@ -1538,6 +1576,7 @@ class PersistenceService:
                     "is_active": is_active,
                     "sha256": expected_sha,
                     "file_name": file_name,
+                    "source_provenance": expected_prov,
                 }
                 continue
             candidate_paths: List[str] = []
@@ -1651,6 +1690,7 @@ class PersistenceService:
                 "is_active": is_active,
                 "sha256": expected_sha,
                 "file_name": file_name,
+                "source_provenance": expected_prov,
             }
         return resolved, None
 
@@ -2251,15 +2291,42 @@ class PersistenceService:
         # 3. 原子登记来源
         source_map: Dict[str, Optional[str]] = {}
         newly_loaded: List[str] = []
-        loaded_by_path: Dict[str, str] = {}
+        loaded_by_key: Dict[Tuple[str, str, str], str] = {}
+        data_service = self._get_service(CORE_DATA)
         try:
             for old_id, info in resolved.items():
                 if info.get("source_id"):
                     source_map[old_id] = str(info["source_id"])
                     continue
                 path = str(info.get("path") or "")
-                if path in loaded_by_path:
-                    source_map[old_id] = loaded_by_path[path]
+                prov = info.get("source_provenance") if isinstance(info.get("source_provenance"), Mapping) else None
+                rid = str(prov.get("reader_id") or "") if prov else ""
+                dkey = str(prov.get("dataset_key") or "") if prov else ""
+                cache_key = (path, rid, dkey)
+                if cache_key in loaded_by_key:
+                    source_map[old_id] = loaded_by_key[cache_key]
+                    continue
+                # 当配方携带数据读取器 provenance 时，走带摘要/读取器/数据集键/轴校验的统一重开通道
+                if prov is not None and rid and data_service is not None and hasattr(data_service, "reopen_source_from_provenance"):
+                    reopen_payload = dict(prov)
+                    reopen_payload["file_path"] = path
+                    if info.get("sha256") and not reopen_payload.get("file_digest"):
+                        reopen_payload["file_digest"] = info["sha256"]
+                    reopen_rec = data_service.reopen_source_from_provenance(
+                        reopen_payload, activate=False, auto_open=False
+                    )
+                    if not bool(getattr(reopen_rec, "ok", False)) or not getattr(reopen_rec, "source_id", None):
+                        self._unload_source_ids(shell, newly_loaded)
+                        return self._fail(
+                            str(getattr(reopen_rec, "code", "") or ErrorCode.INPUT_UNAVAILABLE.value),
+                            str(getattr(reopen_rec, "message", "") or "按配方来源校验重开数据源失败。"),
+                            path=str(source_path),
+                            migrated_from=migrated_from,
+                        )
+                    new_id = str(reopen_rec.source_id)
+                    newly_loaded.append(new_id)
+                    source_map[old_id] = new_id
+                    loaded_by_key[cache_key] = new_id
                     continue
                 if shell is None:
                     self._unload_source_ids(shell, newly_loaded)
@@ -2330,7 +2397,7 @@ class PersistenceService:
                             migrated_from=migrated_from,
                         )
                 source_map[old_id] = new_id
-                loaded_by_path[path] = new_id
+                loaded_by_key[cache_key] = new_id
         except Exception as exc:
             self._unload_source_ids(shell, newly_loaded)
             return self._fail(

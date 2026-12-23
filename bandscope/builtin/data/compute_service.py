@@ -345,6 +345,16 @@ class ComputeTaskHandle:
         self._progress_message = ""
         self._cancel_token = CooperativeCancelToken()
         self._done_event = threading.Event()
+        self._exited_event = threading.Event()
+        self._worker_started = False
+        raw_involved = params.get("__involved_plugins__") if isinstance(params, Mapping) else None
+        involved = {str(owner_plugin_id)}
+        if isinstance(raw_involved, (list, tuple, set)):
+            for item in raw_involved:
+                text = str(item or "").strip()
+                if text:
+                    involved.add(text)
+        self.involved_plugins: Tuple[str, ...] = tuple(sorted(involved))
         self._callback_fired = False
         self._heavy_held = False
         self.created_at = service._clock()
@@ -450,6 +460,7 @@ class LocalComputeService:
         self._active_ids: List[str] = []
         self._invalidated_generations: set = set()
         self._sealed_owners: set = set()
+        self._paused_owners: set = set()
         self._generation_checker = generation_checker
         self._backend_change_listener: Optional[Callable[[Mapping[str, Any]], None]] = None
         self._closed = False
@@ -611,6 +622,19 @@ class LocalComputeService:
                 raise StalePluginInstanceError("计算服务已停用，无法提交新任务。")
             if owner in self._sealed_owners:
                 raise StalePluginInstanceError(f"插件实例 {owner} 已封口，不能继续提交任务。")
+            involved_check = {owner}
+            raw_inv = params_dict.get("__involved_plugins__")
+            if isinstance(raw_inv, (list, tuple, set)):
+                for item in raw_inv:
+                    text = str(item or "").strip()
+                    if text:
+                        involved_check.add(text)
+            paused_hit = sorted(involved_check & self._paused_owners)
+            if paused_hit:
+                raise BandScopeError(
+                    ErrorCode.TASK_BUSY,
+                    f"插件 {', '.join(paused_hit)} 正在等待版本切换，暂不接收新计算任务。",
+                )
             task_id = "compute-" + uuid.uuid4().hex[:12]
             handle = ComputeTaskHandle(
                 self,
@@ -630,6 +654,7 @@ class LocalComputeService:
         try:
             check_inputs_budget(inputs_dict, params_dict, self._budget)
         except ResourceLimitError as exc:
+            handle._exited_event.set()
             self._finalize(
                 handle,
                 TaskState.FAILED,
@@ -641,6 +666,7 @@ class LocalComputeService:
 
         with self._lock:
             if self._closed:
+                handle._exited_event.set()
                 self._finalize(
                     handle,
                     TaskState.CANCELLED,
@@ -650,6 +676,7 @@ class LocalComputeService:
                 )
                 return handle
             if owner in self._sealed_owners:
+                handle._exited_event.set()
                 self._finalize(
                     handle,
                     TaskState.CANCELLED,
@@ -659,6 +686,7 @@ class LocalComputeService:
                 )
                 return handle
             if self._is_generation_stale(generation):
+                handle._exited_event.set()
                 self._finalize(
                     handle,
                     TaskState.CANCELLED,
@@ -675,6 +703,7 @@ class LocalComputeService:
                 self._executor.submit(self._run_task, handle)
             except RuntimeError as exc:
                 self._active_ids.remove(task_id)
+                handle._exited_event.set()
                 self._finalize(
                     handle,
                     TaskState.CANCELLED,
@@ -720,6 +749,7 @@ class LocalComputeService:
                     return
                 handle.started_at = self._clock()
                 handle._state = TaskState.RUNNING
+                handle._worker_started = True
             token = handle.cancel_token
             progress = lambda fraction, message="": self._report_progress(handle, fraction, message)
             try:
@@ -806,6 +836,7 @@ class LocalComputeService:
                 return
             self._finalize(handle, TaskState.SUCCEEDED, value=value)
         finally:
+            handle._exited_event.set()
             if handle._heavy_held:
                 handle._heavy_held = False
                 try:
@@ -1002,6 +1033,93 @@ class LocalComputeService:
                 message="插件实例已停用，任务被取消，迟到结果已丢弃。",
                 error=StalePluginInstanceError("插件实例已停用，任务被取消。"),
             )
+
+    def unseal_owner(self, owner_plugin_id: str) -> None:
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return
+        with self._lock:
+            self._sealed_owners.discard(owner)
+
+    def pause_owner(self, owner_plugin_id: str) -> None:
+        """暂停接收涉及该插件的新任务，不中断已在运行中的旧任务。"""
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return
+        with self._lock:
+            self._paused_owners.add(owner)
+
+    def resume_owner(self, owner_plugin_id: str) -> None:
+        """恢复接收涉及该插件的新任务。"""
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return
+        with self._lock:
+            self._paused_owners.discard(owner)
+
+    def active_tasks_for_owner(self, owner_plugin_id: str) -> Tuple[Dict[str, Any], ...]:
+        """列出仍在运行或尚未实际退出的后台任务摘要（含通过 involved_plugins 关联的任务）。"""
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return ()
+        with self._lock:
+            handles = [
+                h
+                for h in self._tasks.values()
+                if owner in h.involved_plugins and not h._exited_event.is_set()
+            ]
+        return tuple(
+            {
+                "task_id": h.task_id,
+                "title": h.title,
+                "owner_plugin_id": h.owner_plugin_id,
+                "state": h.state.value,
+                "involved_plugins": list(h.involved_plugins),
+            }
+            for h in handles
+        )
+
+    def wait_for_owner_exit(
+        self,
+        owner_plugin_id: str,
+        *,
+        timeout: float = 5.0,
+        cancel: bool = False,
+    ) -> bool:
+        """等待涉及该插件的后台函数真正退出线程。
+
+        ``cancel=False`` 时等待旧版本任务正常算完并提交结果；
+        ``cancel=True`` 时发送协作取消并作废结果，但仍必须等待底层函数退出。
+        超时未退出返回 False（绝不强杀或强卸载）。
+        """
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return True
+        self.pause_owner(owner)
+        with self._lock:
+            targets = [
+                h
+                for h in self._tasks.values()
+                if owner in h.involved_plugins and not h._exited_event.is_set()
+            ]
+        if cancel:
+            for handle in targets:
+                self._cancel_handle(
+                    handle,
+                    code=ErrorCode.CANCELLED.value,
+                    message=f"因更新或停用插件 {owner}，任务已取消。",
+                    error=TaskCancelledError(f"因更新或停用插件 {owner}，任务已取消。"),
+                )
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for handle in targets:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                if not handle._exited_event.is_set():
+                    return False
+                continue
+            if not handle._exited_event.wait(timeout=remaining):
+                return False
+        return True
 
     def _watchdog_loop(self) -> None:
         while not self._stop_event.wait(0.02):

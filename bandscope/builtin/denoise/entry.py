@@ -70,7 +70,9 @@ def make_agent_tools(pipeline: Any) -> Tuple[AgentToolContribution, ...]:
                 return {"ok": False, "code": "stale_instance", "message": str(exc)}
         if bool(body.get("apply", True)):
             try:
-                return pipeline.apply_async()
+                return pipeline.apply_async(
+                    allow_skip_missing=bool(body.get("allow_skip_missing", False))
+                )
             except Exception as exc:
                 return {"ok": False, "code": "stale_instance", "message": str(exc)}
         try:
@@ -79,9 +81,20 @@ def make_agent_tools(pipeline: Any) -> Tuple[AgentToolContribution, ...]:
                 "code": "ok",
                 "status": pipeline.status(),
                 "signature": pipeline.signature(),
+                "execution_record": pipeline.execution_record() if hasattr(pipeline, "execution_record") else None,
             }
         except Exception as exc:
             return {"ok": False, "code": "stale_instance", "message": str(exc)}
+
+    def list_methods_handler(payload: Optional[Mapping[str, Any]] = None) -> Any:
+        if not _healthy():
+            return {"ok": False, "code": "stale_instance", "message": "去噪管线服务已停用。"}
+        avail_only = bool(payload.get("available_only", False)) if isinstance(payload, Mapping) else False
+        try:
+            methods = list(pipeline.list_methods(available_only=avail_only))
+        except Exception as exc:
+            return {"ok": False, "code": "stale_instance", "message": str(exc)}
+        return {"ok": True, "code": "ok", "methods": methods, "count": len(methods)}
 
     def state_handler(_payload: Optional[Mapping[str, Any]] = None) -> Any:
         if not _healthy():
@@ -169,20 +182,40 @@ def make_agent_tools(pipeline: Any) -> Tuple[AgentToolContribution, ...]:
                         "type": "array",
                         "items": {"type": "object", "properties": {
                             "id": {"type": "string"}, "label": {"type": "string"},
-                            "method": {"type": "string"}, "enabled": {"type": "boolean"},
+                            "method": {"type": "string"}, "method_id": {"type": "string"},
+                            "enabled": {"type": "boolean"},
                             "params": {"type": "object", "free": True},
                         }},
-                        "description": "去噪节点列表（label/method 与 params，可选 enabled/id）。",
+                        "description": "去噪节点列表（method_id/label/method 与 params，可选 enabled/id）。",
                     },
                     "apply": {
                         "type": "boolean",
                         "description": "是否立即提交异步计算，默认 true。",
+                    },
+                    "allow_skip_missing": {
+                        "type": "boolean",
+                        "description": "存在缺失算法时是否按用户确认跳过该步骤并记录差异，默认 false。",
                     },
                 },
                 "required": [],
             },
             op_class=AuthorizationClass.PROJECT_EDIT,
             examples=("把高斯平滑节点加入源级去噪流水线并应用",),
+        ),
+        AgentToolContribution(
+            tool_id="builtin.denoise.list_methods",
+            title="查询可用去噪算法目录",
+            description_plain="返回内置六种算法与外部插件贡献的全部去噪方法、提供者、适用维度、参数定义与不可用原因。",
+            handler=list_methods_handler,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "available_only": {"type": "boolean", "description": "是否只列出当前可用算法，默认 false。"},
+                },
+                "required": [],
+            },
+            op_class=AuthorizationClass.READ,
+            examples=("列出当前可用的内置和外部去噪算法及其参数",),
         ),
         AgentToolContribution(
             tool_id="builtin.denoise.pipeline_state",
@@ -248,6 +281,7 @@ class DenoisePlugin(BandScopePlugin):
 
     def activate(self, ctx: PluginContext) -> None:
         pipeline = SourceDenoisePipeline(ctx, plugin_id=ctx.plugin_id)
+        pipeline.register_catalog()
         self._pipeline = pipeline
         self._ctx = ctx
         ctx.register_service(PIPELINE_SERVICE_ID, pipeline, version="2.0")

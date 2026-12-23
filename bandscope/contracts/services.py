@@ -94,6 +94,7 @@ EXT_CANVAS_TEST_SURFACES = "ext.canvas_test_surfaces"
 #: 源级共享变换（如去噪）：数据服务在抓取快照时按注册顺序应用。
 EXT_SOURCE_TRANSFORMS = "ext.source_transforms"
 
+#: 10 个 2.0 经典公共扩展点（与 ``PluginContributions`` 字段一一对应）。
 ALL_EXTENSION_POINTS: Tuple[str, ...] = (
     EXT_UI_SLOTS,
     EXT_PAGE_TYPES,
@@ -106,6 +107,193 @@ ALL_EXTENSION_POINTS: Tuple[str, ...] = (
     EXT_CANVAS_TEST_SURFACES,
     EXT_SOURCE_TRANSFORMS,
 )
+
+#: 2.0.6+ 受控具名公共扩展点（由对应随附插件经 ``ctx.extensions.define_point`` 发布）。
+EXT_DENOISE_METHODS = "ext.denoise_methods"
+EXT_DATA_READERS = "ext.data_readers"
+EXT_COLORMAPS = "ext.colormaps"
+EXT_PATH_SAMPLERS = "ext.path_samplers"
+EXT_SPECTRAL_ANALYSES = "ext.spectral_analyses"
+EXT_CALIBRATION_SOLVERS = "ext.calibration_solvers"
+
+MANAGED_PUBLIC_EXTENSION_POINTS: Tuple[str, ...] = (
+    EXT_DENOISE_METHODS,
+    EXT_DATA_READERS,
+    EXT_COLORMAPS,
+    EXT_PATH_SAMPLERS,
+    EXT_SPECTRAL_ANALYSES,
+    EXT_CALIBRATION_SOLVERS,
+)
+
+
+@dataclass(frozen=True)
+class ExtensionPointContractSpec:
+    """公共扩展点的唯一契约元信息（供清单校验、Agent 自省、模板与文档共享）。"""
+
+    point_id: str
+    owner_plugin_id: str
+    manifest_field: Optional[str] = None
+    entry_kind: str = "contribution"  # slot | anchor | region | dynamic | contribution | controlled
+    invocation: str = "legacy"  # legacy | controlled
+    default_version: str = "1.0"
+    description: str = ""
+
+
+PUBLIC_EXTENSION_POINT_SPECS: Tuple[ExtensionPointContractSpec, ...] = (
+    ExtensionPointContractSpec(
+        point_id=EXT_UI_SLOTS,
+        owner_plugin_id="builtin.shell",
+        manifest_field="ui_slots",
+        entry_kind="slot",
+        invocation="legacy",
+        description="向外壳稳定槽位与锚点贡献控件或动作（可含槽位、锚点或动态条目 ID）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_PAGE_TYPES,
+        owner_plugin_id="builtin.workspace",
+        manifest_field="page_types",
+        entry_kind="contribution",
+        invocation="legacy",
+        description="可持久化的页面类型提供者（含数据语义、渲染模型、控制器与序列化）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_CANVAS_TOOLS,
+        owner_plugin_id="builtin.canvas",
+        manifest_field="canvas_tools",
+        entry_kind="contribution",
+        invocation="legacy",
+        description="2D/3D 画布交互工具。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_EXPORTERS,
+        owner_plugin_id="builtin.export",
+        manifest_field="exporters",
+        entry_kind="contribution",
+        invocation="legacy",
+        description="导出格式提供者（声明适用页型与数据范围）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_AGENT_TOOLS,
+        owner_plugin_id="builtin.agent",
+        manifest_field="agent_tools",
+        entry_kind="dynamic",
+        invocation="legacy",
+        description="Agent 动态工具目录贡献。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_SETTINGS_PAGES,
+        owner_plugin_id="builtin.shell",
+        manifest_field="settings_pages",
+        entry_kind="anchor",
+        invocation="legacy",
+        description="设置窗口中的分类与插件设置页。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_VOLUME_DISPLAY_HOOKS,
+        owner_plugin_id="builtin.canvas",
+        manifest_field="volume_display_hooks",
+        entry_kind="contribution",
+        invocation="legacy",
+        description="只读体渲染显示倍率钩子。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_SHELL_REGIONS,
+        owner_plugin_id="builtin.shell",
+        manifest_field="shell_regions",
+        entry_kind="region",
+        invocation="legacy",
+        description="外壳结构性区域（左侧页面树、中央视图区）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_CANVAS_TEST_SURFACES,
+        owner_plugin_id="builtin.canvas",
+        manifest_field="canvas_test_surfaces",
+        entry_kind="contribution",
+        invocation="legacy",
+        description="离屏交互自测使用的 2D/3D 画布测试面。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_SOURCE_TRANSFORMS,
+        owner_plugin_id="builtin.data",
+        manifest_field="source_transforms",
+        entry_kind="contribution",
+        invocation="legacy",
+        description="数据快照抓取时应用的源级共享变换（如已提交去噪管线）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_DENOISE_METHODS,
+        owner_plugin_id="builtin.denoise",
+        manifest_field=None,
+        entry_kind="controlled",
+        invocation="controlled",
+        default_version="1.0",
+        description="去噪管线算法步骤（内置与第三方算法同权接入“添加去噪步骤”）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_DATA_READERS,
+        owner_plugin_id="builtin.data",
+        manifest_field=None,
+        entry_kind="controlled",
+        invocation="controlled",
+        default_version="1.0",
+        description="数据文件格式探测、多数据集枚举与只读数据源准备。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_COLORMAPS,
+        owner_plugin_id="builtin.display_controls",
+        manifest_field=None,
+        entry_kind="controlled",
+        invocation="controlled",
+        default_version="1.0",
+        description="具名色带（含可序列化采样表与特殊值策略）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_PATH_SAMPLERS,
+        owner_plugin_id="builtin.slicing",
+        manifest_field=None,
+        entry_kind="controlled",
+        invocation="controlled",
+        default_version="1.0",
+        description="路径切片采样器（复用原路径编辑器与坐标体系）。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_SPECTRAL_ANALYSES,
+        owner_plugin_id="builtin.spectral_analysis",
+        manifest_field=None,
+        entry_kind="controlled",
+        invocation="controlled",
+        default_version="1.0",
+        description="按页面数据语义与选区发现的能谱分析动作。",
+    ),
+    ExtensionPointContractSpec(
+        point_id=EXT_CALIBRATION_SOLVERS,
+        owner_plugin_id="builtin.calibration",
+        manifest_field=None,
+        entry_kind="controlled",
+        invocation="controlled",
+        default_version="1.0",
+        description="定标坐标求解器（返回候选坐标与依据，由宿主统一提交）。",
+    ),
+)
+
+#: 清单 ``contributes`` 字段名 → 公共扩展点 ID（唯一权威映射）。
+CONTRIBUTION_FIELD_TO_EXTENSION_POINT: Mapping[str, str] = {
+    spec.manifest_field: spec.point_id
+    for spec in PUBLIC_EXTENSION_POINT_SPECS
+    if spec.manifest_field is not None
+}
+
+#: 公共扩展点 ID → 清单 ``contributes`` 字段名。
+EXTENSION_POINT_TO_CONTRIBUTION_FIELD: Mapping[str, str] = {
+    point_id: field_name
+    for field_name, point_id in CONTRIBUTION_FIELD_TO_EXTENSION_POINT.items()
+}
+
+#: 官方公共扩展点 ID → 唯一授权定义者（随附插件 ID）。
+OFFICIAL_EXTENSION_POINT_OWNERS: Mapping[str, str] = {
+    spec.point_id: spec.owner_plugin_id
+    for spec in PUBLIC_EXTENSION_POINT_SPECS
+}
 
 # --------------------------------------------------------------------------- 事件主题
 
@@ -137,6 +325,13 @@ EVENT_KERNEL_PLUGIN_RELOADED = "kernel.plugin_reloaded"
 #: instance_token、provides_services（service_id 列表）。工作区据此在画布提供者
 #: 重新激活后重新挂载已绑定的视图。
 EVENT_KERNEL_PLUGIN_ACTIVATED = "kernel.plugin_activated"
+
+#: 扩展点或受控贡献目录发生变更（定义、注销、贡献可用性变化）。
+EVENT_KERNEL_EXTENSIONS_CHANGED = "kernel.extensions_changed"
+
+#: 插件因必需依赖缺失/停用被联动暂停，或因依赖恢复而自动恢复。
+EVENT_KERNEL_PLUGIN_SUSPENDED = "kernel.plugin_suspended"
+EVENT_KERNEL_PLUGIN_RESUMED = "kernel.plugin_resumed"
 
 #: 视图槽位硬上限。
 MAX_VIEWS = 6

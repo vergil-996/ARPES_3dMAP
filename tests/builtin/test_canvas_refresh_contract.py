@@ -635,6 +635,33 @@ class CanvasRefreshContractTests(_ServiceFixture):
         self.assertEqual(statuses2, [("complete", "CPU")])
         handle2.release()
 
+    def test_sync_exact_refresh_completes_computing_status(self):
+        self.attach()
+        statuses = []
+        handle = self.canvas.subscribe_refresh_status(
+            "v-refresh",
+            lambda phase, backend: statuses.append((phase, backend)),
+        )
+        self.assertIsNotNone(handle)
+        self.addCleanup(handle.release)
+
+        self.canvas.request_refresh("v-refresh", cause="page_updated", quality="exact")
+        self.assertEqual(statuses, [("computing", ""), ("complete", "")])
+
+        # 计算异常时状态应落回 failed，而不是永久停在 computing。
+        statuses.clear()
+        original_compute = self.provider.compute_render_model
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("boom")
+
+        self.provider.compute_render_model = _boom
+        try:
+            self.canvas.request_refresh("v-refresh", cause="page_updated", quality="exact")
+        finally:
+            self.provider.compute_render_model = original_compute
+        self.assertEqual(statuses, [("computing", ""), ("failed", "")])
+
     def test_unchanged_opacity_multiplier_skips_render(self):
         hook = _DisplayHook(np.linspace(0.5, 1.5, 4))
         self.hooks.append(hook)

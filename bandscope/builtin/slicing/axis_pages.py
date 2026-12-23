@@ -691,7 +691,11 @@ def compute_axis_slice_model(
         metadata=base_metadata,
     )
     metadata = integrate_metadata(
-        params, snapshot_probe.array.shape, context=context_2d, base=base_metadata
+        params,
+        snapshot_probe.array.shape,
+        context=context_2d,
+        base=base_metadata,
+        transpose_fields=True,
     )
     snapshot = build_map_snapshot(
         result,

@@ -58,7 +58,10 @@ class CropSelectionManifestTests(unittest.TestCase):
         self.assertEqual(manifest.api_version, "2.0")
         self.assertEqual(manifest.requires_app, ">=2.0.0,<3.0.0")
         self.assertEqual(manifest.entry_point, "entry:CropSelectionPlugin")
-        self.assertEqual(manifest.provides_services, ())
+        self.assertEqual(
+            tuple(s.service_id for s in manifest.provides_services),
+            ("builtin.crop_selection.service",),
+        )
         self.assertEqual(set(manifest.contributes.canvas_tools), {CROP_TOOL_ID, SELECTION_TOOL_ID})
         self.assertIn("anchor:ctx.selection", (PLUGIN_DIR / "model.py").read_text(encoding="utf-8"))
 

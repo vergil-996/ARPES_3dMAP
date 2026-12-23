@@ -64,6 +64,7 @@ class SelftestError(BandScopeError):
 class SelftestRequest:
     project_dir: Path
     plugin_id: Optional[str] = None
+    companion_dirs: Tuple[Path, ...] = ()
     timeout: float = DEFAULT_TIMEOUT_SECONDS
     memory_mb: int = DEFAULT_MEMORY_MB
     max_processes: int = DEFAULT_MAX_PROCESSES
@@ -821,6 +822,7 @@ def run_selftest(
     project_dir: str | Path,
     *,
     plugin_id: Optional[str] = None,
+    companion_dirs: Sequence[str | Path] = (),
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     memory_mb: int = DEFAULT_MEMORY_MB,
     max_processes: int = DEFAULT_MAX_PROCESSES,
@@ -829,15 +831,18 @@ def run_selftest(
     product_manifest_path: Optional[str | Path] = None,
     run_default_smoke: bool = True,
 ) -> SelfTestReport:
-    """运行一个插件工程的静态检查 + 数值自测 + 离屏交互自测（缺省时执行最小离屏冒烟）。"""
+    """运行一个插件工程（及可选显式伴随工程）的静态检查 + 数值自测 + 离屏交互自测。"""
     started = time.monotonic()
     source_dir = Path(project_dir)
+    companion_paths = [Path(p) for p in (companion_dirs or ())]
     details: Dict[str, Any] = {
         "numeric_state": "not_run",
         "interaction_state": "not_run",
         "smoke_state": "not_run",
         "static_problems": [],
         "project_dir": str(source_dir),
+        "companion_digests": {},
+        "dependency_versions": {},
     }
     pid = str(plugin_id or source_dir.name)
     digest = ""
@@ -869,6 +874,39 @@ def run_selftest(
         )
     manifest = check.manifest
     pid = str(plugin_id or manifest.id)
+    details["dependency_versions"][pid] = str(manifest.version)
+    companion_info_list: List[Tuple[str, Path, str]] = []
+    for cpath in companion_paths:
+        try:
+            cdigest = projects_module.compute_tree_digest(cpath)
+        except projects_module.ProjectError as exc:
+            details["static_problems"].append(f"伴随工程 {cpath}: {exc.message}")
+            return SelfTestReport(
+                project_id=pid,
+                content_sha256=digest,
+                numeric_passed=False,
+                interaction_passed=False,
+                static_check_passed=False,
+                details=details,
+                duration_seconds=time.monotonic() - started,
+            )
+        ccheck = projects_module.check_project_directory(cpath, app_version=compat_module.KERNEL_APP_VERSION)
+        if not ccheck.ok or ccheck.manifest is None:
+            details["static_problems"].extend(ccheck.problems)
+            details["static_error"] = "；".join(ccheck.problems[:3])
+            return SelfTestReport(
+                project_id=pid,
+                content_sha256=digest,
+                numeric_passed=False,
+                interaction_passed=False,
+                static_check_passed=False,
+                details=details,
+                duration_seconds=time.monotonic() - started,
+            )
+        cid = ccheck.manifest.id
+        details["companion_digests"][cid] = cdigest
+        details["dependency_versions"][cid] = str(ccheck.manifest.version)
+        companion_info_list.append((cid, cpath, cdigest))
     builtin_root_value = str(Path(bundled_root).resolve()) if bundled_root is not None else None
     product_manifest_value = (
         str(Path(product_manifest_path).resolve()) if product_manifest_path is not None else None
@@ -940,6 +978,12 @@ def run_selftest(
                 try:
                     files = projects_module._read_tree(source_dir, enforce_limits=True, reject_symlinks=True)
                     projects_module._write_tree(copy_root, files)
+                    copied_companions: List[str] = []
+                    for idx, (_cid, cpath, _cdig) in enumerate(companion_info_list):
+                        c_dest = temp_root / f"companion_{idx}"
+                        c_files = projects_module._read_tree(cpath, enforce_limits=True, reject_symlinks=True)
+                        projects_module._write_tree(c_dest, c_files)
+                        copied_companions.append(str(c_dest))
                 except projects_module.ProjectError as exc:
                     details["interaction_error"] = exc.message
                 else:
@@ -947,6 +991,7 @@ def run_selftest(
                         {
                             "mode": "interaction",
                             "project_dir": str(copy_root),
+                            "companion_dirs": copied_companions,
                             "plugin_id": pid,
                             "ui_selftest": manifest.selftest.interaction,
                             "load_bundled": bool(load_bundled),
@@ -1020,10 +1065,31 @@ def run_selftest(
     )
 
 
-def content_bound_passed(report: SelfTestReport, project_dir: str | Path) -> bool:
-    """报告是否通过且内容摘要仍与当前工程一致。"""
+def content_bound_passed(
+    report: SelfTestReport,
+    project_dir: str | Path,
+    *,
+    companion_dirs: Sequence[str | Path] = (),
+) -> bool:
+    """报告是否通过且主工程与全部伴随工程的内容摘要均未变化（任一工程改动即作废）。"""
     try:
         current = projects_module.compute_tree_digest(Path(project_dir))
     except projects_module.ProjectError:
         return False
-    return bool(report.passed and report.content_sha256 and report.content_sha256 == current)
+    if not (report.passed and report.content_sha256 and report.content_sha256 == current):
+        return False
+    recorded = dict((report.details or {}).get("companion_digests") or {})
+    if recorded or companion_dirs:
+        current_companions: Dict[str, str] = {}
+        for cpath in companion_dirs or ():
+            p = Path(cpath)
+            try:
+                loaded = manifest_module.load_manifest_dir(p, origin=projects_module.PluginOrigin.LOCAL_UNSIGNED)
+                if not loaded.ok or loaded.manifest is None:
+                    return False
+                current_companions[loaded.manifest.id] = projects_module.compute_tree_digest(p)
+            except projects_module.ProjectError:
+                return False
+        if current_companions != recorded:
+            return False
+    return True

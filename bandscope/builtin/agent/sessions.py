@@ -34,9 +34,9 @@ MAX_PROMPT_TEXT = 16 * 1024
 _FINGERPRINT = re.compile(r"[0-9a-f]{16}")
 _MAX_LIST = 1000
 PROJECT_TOOLS = frozenset({
-    "search_project_files", "read_project_file", "write_project_file", "edit_project_file",
-    "delete_project_file", "diff_project", "check_project", "test_project",
-    "test_plugin_interaction", "load_project", "reload_project", "rollback_project",
+    "write_project_file", "edit_project_file", "delete_project_file",
+    "test_project", "test_plugin_interaction",
+    "load_project", "reload_project", "rollback_project",
 })
 
 
@@ -577,6 +577,29 @@ class Session:
     saved: bool = False
     recipient_contexts: dict = field(default_factory=dict)
     archived: bool = False
+
+    def task_execution_plan(self):
+        """Recover task context only, never pending calls or operation permissions."""
+        task = self.task or {}
+        if not self.recipient_key or not task.get("id") or task.get("session_id") != self.id:
+            return None
+        for entry in reversed(self.entries):
+            if entry.get("kind") == "plan":
+                # A newer card without a matching settlement supersedes earlier versions.
+                return None
+            if entry.get("kind") != "tool" or entry.get("name") != "present_plan":
+                continue
+            result = entry.get("result")
+            if (entry.get("origin") != "agent" or entry.get("task_id") != task["id"]
+                    or entry.get("recipient_key") != self.recipient_key
+                    or not isinstance(result, dict) or result.get("ok") is not True
+                    or result.get("approved") is not True):
+                return None
+            plan = result.get("plan")
+            if isinstance(plan, dict) and isinstance(plan.get("steps"), list) and plan.get("goal"):
+                return dict(plan)
+            return None
+        return None
 
     def pending_question(self):
         """Only the unresolved ask_user at the current task's tail may be resumed."""

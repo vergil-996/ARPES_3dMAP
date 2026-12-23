@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 BANDSCOPE_DIR = PACKAGE_DIR.parents[1]
@@ -196,17 +196,23 @@ def _live_tables() -> Dict[str, Any]:
             "manifest_version": plugin_contract.MANIFEST_VERSION,
             "api_version": plugin_contract.API_VERSION,
             "requires_app": plugin_contract.REQUIRES_APP,
+            "extensions_requires_app": plugin_contract.EXTENSIONS_REQUIRES_APP,
             "plugin_id_pattern": plugin_contract.PLUGIN_ID_PATTERN.pattern,
         },
-        "contrib_extension_points": {
-            "ui_slots": "ui.slot",
-            "page_types": "ext.page_types",
-            "canvas_tools": "ext.canvas_tools",
-            "exporters": "ext.exporters",
-            "agent_tools": "agent.tools",
-            "settings_pages": "ext.settings_pages",
-            "volume_display_hooks": "ext.volume_display_hooks",
-        },
+        "contrib_extension_points": dict(services_contract.CONTRIBUTION_FIELD_TO_EXTENSION_POINT),
+        "extension_point_specs": [
+            {
+                "point_id": spec.point_id,
+                "owner_plugin_id": spec.owner_plugin_id,
+                "manifest_field": spec.manifest_field,
+                "entry_kind": spec.entry_kind,
+                "invocation": spec.invocation,
+                "default_version": spec.default_version,
+                "description": spec.description,
+            }
+            for spec in services_contract.PUBLIC_EXTENSION_POINT_SPECS
+        ],
+        "managed_public_extension_points": list(services_contract.MANAGED_PUBLIC_EXTENSION_POINTS),
         "PluginContributions_fields": contribution_fields,
         "IShellService_methods": shell_contract,
     }
@@ -492,7 +498,186 @@ def _render_detail_for(names: Sequence[str], modules: Sequence[Mapping[str, Any]
     return lines
 
 
-def inspect_plugin_contracts(topic: str = "") -> str:
+def live_catalog_snapshot(ctx: Any = None, *, page_id: Optional[str] = None) -> Dict[str, Any]:
+    """结合静态契约定义与内核实时扩展目录、导出格式和不可用原因，返回统一自省快照。"""
+    tables = _live_tables()
+    result: Dict[str, Any] = {
+        "static_extension_points": list(tables.get("extension_point_specs") or ()),
+        "managed_public_extension_points": list(tables.get("managed_public_extension_points") or ()),
+        "live_points": [],
+        "live_contributions": [],
+        "export_formats": [],
+    }
+    if ctx is None:
+        return result
+    try:
+        cat_svc = ctx.get_service("kernel.extension_catalog", required=False)
+    except Exception:
+        cat_svc = None
+    if cat_svc is not None:
+        try:
+            snap = cat_svc.snapshot() if hasattr(cat_svc, "snapshot") else {}
+            if isinstance(snap, Mapping):
+                result["live_points"] = list(snap.get("points") or ())
+                result["live_contributions"] = list(snap.get("contributions") or ())
+        except Exception:
+            pass
+    elif hasattr(ctx, "extensions"):
+        try:
+            pts = ctx.extensions.list_points()
+            result["live_points"] = [p.to_dict() for p in pts]
+            contribs = []
+            for p in pts:
+                for c in ctx.extensions.list(p.point_id, available_only=False):
+                    contribs.append(c.to_dict())
+            result["live_contributions"] = contribs
+        except Exception:
+            pass
+    if page_id:
+        try:
+            export_svc = ctx.get_service("core.export", required=False)
+            if export_svc is not None and hasattr(export_svc, "describe_formats"):
+                result["export_formats"] = list(export_svc.describe_formats(str(page_id)) or ())
+        except Exception:
+            pass
+    return result
+
+
+_AVAILABLE_TOPICS_LINE = (
+    "slots / anchors / services / plugin / params / data / compute / canvas / persistence / "
+    "extensions / agent / authorization / errors / examples / all"
+)
+
+_CONTROLLED_POINT_PROTOCOLS: Mapping[str, Tuple[str, ...]] = {
+    "ext.denoise_methods": (
+        "注册入口：ctx.extensions.register('ext.denoise_methods', '<plugin_id>:<key>', handler, version='1.0', accepts='>=1,<2', entry='<key>', display_name='显示名', metadata={'schema': ParameterSchema(...), 'applicable_dims': ('2d', '3d', '4d'), 'frame_mode': 'per_frame'})",
+        "handler(req) 输入：只读 DenoiseStepRequest，字段包括 req.array（只读 np.ndarray，禁止原地修改）、req.params（经 ParameterSchema 校验后的映射）、req.axes、req.scan、req.frame_mode、req.source_id、req.data_generation、req.node_id、req.method_id。注意：不是 DataSnapshot，没有 .scope 属性。",
+        "handler(req) 返回：与 req.array 同形状的新 np.ndarray（float32/float64，不可原地写 req.array）。",
+        "自测提示：在 tests/ui_selftest.py 中可通过 inst = driver.runtime.active_instance('<plugin_id>') 获取 inst.context.extensions，核对 list('ext.denoise_methods', available_only=False) 与 resolve('ext.denoise_methods', '<plugin_id>:<key>').invoke(req)。",
+    ),
+    "ext.data_readers": (
+        "注册入口：ctx.extensions.register('ext.data_readers', '<plugin_id>:<key>', handler, version='1.0', accepts='>=1,<2', entry='<key>', display_name='格式名', metadata={'extensions': ['.ext'], 'priority': 15})",
+        "handler(req) 输入：映射，含 action ('probe' | 'list_datasets' | 'read')、path、dataset_key（read 时）。",
+        "handler(req) 返回：probe 返回 ReaderProbeResult；list_datasets 返回 DatasetCandidate 序列；read 返回 PreparedDatasetResult。",
+    ),
+    "ext.colormaps": (
+        "注册入口：ctx.extensions.register('ext.colormaps', '<plugin_id>:<key>', handler, version='1.0', accepts='>=1,<2', entry='<key>', display_name='色带名')",
+        "handler(req) 输入：映射 {'action': 'describe'}。",
+        "handler(req) 返回：ColormapSpec 或含 name / lut（RGB/RGBA 采样表）及可选 under/over/bad 的字典。",
+    ),
+    "ext.path_samplers": (
+        "注册入口：ctx.extensions.register('ext.path_samplers', '<plugin_id>:<key>', handler, version='1.0', accepts='>=1,<2', entry='<key>', display_name='采样器名', metadata={'schema': ParameterSchema(...)})",
+        "handler(req) 输入：只读 PathSliceRequest（volume、coords、units、nodes、params 等）。",
+        "handler(req) 返回：切片二维数组与坐标结果映射。",
+    ),
+    "ext.spectral_analyses": (
+        "注册入口：ctx.extensions.register('ext.spectral_analyses', '<plugin_id>:<key>', handler, version='1.0', accepts='>=1,<2', entry='<key>', display_name='分析名', metadata={'schema': ParameterSchema(...)})",
+        "handler(req) 输入：页面数据语义、选区、快照与参数请求。",
+        "handler(req) 返回：通用曲线 {'x': ..., 'y': ..., ...} 或二维结果映射。",
+    ),
+    "ext.calibration_solvers": (
+        "注册入口：ctx.extensions.register('ext.calibration_solvers', '<plugin_id>:<key>', handler, version='1.0', accepts='>=1,<2', entry='<key>', display_name='求解器名')",
+        "handler(req) 输入：标定参考点与轴信息请求映射。",
+        "handler(req) 返回：含 axes / units / evidence 的候选结果字典（由宿主统一确认提交）。",
+    ),
+}
+
+_POINT_TEMPLATE_KIND: Mapping[str, str] = {
+    "ext.denoise_methods": "denoise_method",
+    "ext.data_readers": "data_reader",
+    "ext.exporters": "exporter",
+    "define_point": "define_point",
+}
+
+_EXTENSION_POINT_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("ext.denoise_methods", ("ext.denoise_methods", "ext_denoise_methods", "denoise_methods", "denoisemethod", "denoisesteprequest", "denoise", "去噪")),
+    ("ext.data_readers", ("ext.data_readers", "ext_data_readers", "data_readers", "datareader", "数据读取器", "读取器")),
+    ("ext.colormaps", ("ext.colormaps", "ext_colormaps", "colormaps", "colormap", "色带")),
+    ("ext.path_samplers", ("ext.path_samplers", "ext_path_samplers", "path_samplers", "pathsampler", "路径采样")),
+    ("ext.spectral_analyses", ("ext.spectral_analyses", "ext_spectral_analyses", "spectral_analyses", "spectral_analysis", "能谱分析")),
+    ("ext.calibration_solvers", ("ext.calibration_solvers", "ext_calibration_solvers", "calibration_solvers", "calibration_solver", "定标求解")),
+    ("define_point", ("define_point", "custom_extension", "自定义扩展点")),
+)
+
+
+def _match_extension_point_topic(key: str) -> Optional[str]:
+    norm = str(key or "").strip().lower()
+    if not norm:
+        return None
+    for point_id, keywords in _EXTENSION_POINT_KEYWORDS:
+        if norm == point_id or norm in keywords:
+            return point_id
+    tokens = [tok for tok in norm.replace(",", " ").replace("/", " ").split() if tok]
+    for point_id, keywords in _EXTENSION_POINT_KEYWORDS:
+        for kw in keywords:
+            if kw in norm or any(tok == kw for tok in tokens):
+                return point_id
+    return None
+
+
+def _render_template_snippet(template_kind: str) -> List[str]:
+    try:
+        from bandscope.kernel import projects as projects_module
+
+        files = projects_module.build_extension_template_files(
+            f"my_{template_kind}",
+            template_kind=template_kind,
+            name="示例插件",
+        )
+    except Exception:
+        return []
+    lines: List[str] = ["", "## 官方最小可运行模板（实时取自 kernel.projects.build_extension_template_files）"]
+    for rel, lang in (("plugin.json", "json"), ("entry.py", "python"), ("tests/ui_selftest.py", "python")):
+        body = files.get(rel)
+        if body:
+            lines.extend(["", f"### {rel}", f"~~~{lang}", body.rstrip(), "~~~"])
+    return lines
+
+
+def _render_extension_point_guide(point_id: str, tables: Mapping[str, Any], ctx: Any = None) -> str:
+    snap = live_catalog_snapshot(ctx)
+    spec_map = {spec["point_id"]: spec for spec in snap["static_extension_points"]}
+    spec = spec_map.get(point_id)
+    ext_requires = tables.get("plugin_constants", {}).get("extensions_requires_app", ">=2.0.6,<3.0.0")
+    lines: List[str] = [f"# 扩展点契约：{point_id}"]
+    if spec is not None:
+        lines.append(
+            f"- 归属：{spec['owner_plugin_id']} | 类型：{spec['entry_kind']} | 调用方式：{spec['invocation']} | 默认版本：{spec['default_version']}"
+        )
+        if spec.get("description"):
+            lines.append(f"- 说明：{spec['description']}")
+    lines.extend([
+        "",
+        "## 清单与注册强制规则（2.0.6+ 受控扩展点）",
+        f"- requires_app：使用 `extensions` 段或 `contributes.source_transforms` 时必须排除 2.0.5 及更早宿主，写为 `{ext_requires}`。",
+        "- extensions.contributes[]：`point` 为扩展点 ID，`id` 必须以 `<plugin_id>:` 开头，`version` 为版本号（如 `\"1.0\"`），`accepts` 必须是目标扩展点的 PEP 440 版本范围（如 `\">=1,<2\"`，不可填方法名或扩展点名），`entry` 只能是纯注册键（不得含 `:` 或 `/`）。",
+        "- 运行期注册：受控扩展点（invocation=controlled）必须调用 `ctx.extensions.register(...)`（`ctx.extensions` 是属性而非函数），不可用 `ctx.contribute(...)`。",
+    ])
+    proto = _CONTROLLED_POINT_PROTOCOLS.get(point_id)
+    if proto:
+        lines.append("")
+        lines.append("## 调用协议")
+        for item in proto:
+            lines.append(f"- {item}")
+    template_kind = _POINT_TEMPLATE_KIND.get(point_id)
+    if template_kind:
+        lines.extend(_render_template_snippet(template_kind))
+    live_pts = [p for p in snap["live_points"] if p.get("point_id") == point_id]
+    live_contribs = [c for c in snap["live_contributions"] if c.get("point_id") == point_id]
+    if live_pts or live_contribs:
+        lines.append("")
+        lines.append("## 当前运行时实时状态")
+        for p in live_pts:
+            lines.append(f"- 已定义：{p.get('point_id')} v{p.get('version')} (owner={p.get('owner_plugin_id')})")
+        for c in live_contribs:
+            status = "可用" if c.get("available") else f"不可用：{c.get('unavailable_reason') or '未知原因'}"
+            lines.append(
+                f"- 贡献：{c.get('contribution_id')} (provider={c.get('owner_plugin_id')}, v={c.get('version')}, {status})"
+            )
+    return "\n".join(lines)
+
+
+def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
     """Return live contract documentation for a topic (re-read from disk every call)."""
     modules = _contract_modules()
     tables = _live_tables()
@@ -511,8 +696,13 @@ def inspect_plugin_contracts(topic: str = "") -> str:
         lines.append("")
         lines.append("### 冻结协议常量")
         constants = tables["plugin_constants"]
-        lines.append("- manifest_version=" + str(constants["manifest_version"]) + " api_version=" + str(constants["api_version"])
-                     + " requires_app=" + str(constants["requires_app"]) + " id_pattern=" + str(constants["plugin_id_pattern"]))
+        lines.append(
+            "- manifest_version=" + str(constants["manifest_version"])
+            + " api_version=" + str(constants["api_version"])
+            + " requires_app=" + str(constants["requires_app"])
+            + " extensions_requires_app=" + str(constants.get("extensions_requires_app", ">=2.0.6,<3.0.0"))
+            + " id_pattern=" + str(constants["plugin_id_pattern"])
+        )
         lines.append("- core services: " + ", ".join(tables["core_services"]["all"]))
         lines.append("- MAX_VIEWS=" + str(tables["max_views"]))
         lines.append("")
@@ -527,7 +717,7 @@ def inspect_plugin_contracts(topic: str = "") -> str:
         lines.extend(_render_matrix(tables["authorization"]))
         lines.append("")
         lines.append("### 主题")
-        lines.append("slots / anchors / services / plugin / data / compute / canvas / persistence / agent / authorization / errors / examples / all")
+        lines.append(_AVAILABLE_TOPICS_LINE + "（也可直接传受控扩展点 ID，如 ext.denoise_methods / ext.data_readers）")
         lines.append("")
         lines.append("### 真实范例路径（只列路径，不导入其他插件）")
         for path in _find_example_paths():
@@ -544,17 +734,61 @@ def inspect_plugin_contracts(topic: str = "") -> str:
         "example": "examples", "examples": "examples", "quickstart": "examples", "template": "examples",
         "authorization": "authorization", "auth": "authorization", "policy": "authorization",
         "matrix": "authorization", "levels": "authorization",
-        "manifest": "plugin", "lifecycle": "plugin", "plugin": "plugin",
+        "manifest": "plugin", "lifecycle": "plugin", "plugin": "plugin", "permissions": "plugin", "permission": "plugin",
+        "param": "params", "params": "params", "parameter": "params", "parameters": "params", "parameterschema": "params",
         "snapshot": "data", "compute": "compute", "tasks": "compute",
         "recipe": "persistence", "export": "persistence", "persistence": "persistence",
+        "extension": "extensions", "extensions": "extensions", "catalog": "extensions", "ext": "extensions",
         "all": "all",
     }
     target = aliases.get(key, key)
+
+    if target == "extensions":
+        snap = live_catalog_snapshot(ctx)
+        ext_requires = tables.get("plugin_constants", {}).get("extensions_requires_app", ">=2.0.6,<3.0.0")
+        lines = [
+            "# 扩展点静态契约与实时目录",
+            "## 受控扩展点接入规则（2.0.6+）",
+            f"- 清单中使用 `extensions` 或 `contributes.source_transforms` 时，`requires_app` 必须排除 2.0.5 及更早宿主（写 `{ext_requires}`）。",
+            "- `extensions.contributes[]`：`id` 以 `<plugin_id>:` 开头，`accepts` 为目标扩展点版本范围（如 `>=1,<2`），`entry` 为纯注册键（不含 `:` 或 `/`）。",
+            "- 运行期调用 `ctx.extensions.register(point_id, contribution_id, handler, version='1.0', accepts='>=1,<2', entry=..., display_name=..., metadata=...)` 注册（`ctx.extensions` 是属性而非函数）。",
+            "- 可直接以具体扩展点 ID（如 `ext.denoise_methods`、`ext.data_readers`、`ext.colormaps`、`ext.path_samplers`、`ext.spectral_analyses`、`ext.calibration_solvers`）或 `define_point` 再次查询详细协议与可运行模板。",
+            "",
+            "## 公共扩展点定义（contracts/services.py）",
+        ]
+        for spec in snap["static_extension_points"]:
+            lines.append(
+                f"- {spec['point_id']} (owner={spec['owner_plugin_id']}, kind={spec['entry_kind']}, "
+                f"invocation={spec['invocation']}, v={spec['default_version']}): {spec['description']}"
+            )
+        if snap["live_points"]:
+            lines.append("")
+            lines.append("## 实时已定义扩展点")
+            for p in snap["live_points"]:
+                lines.append(
+                    f"- {p.get('point_id')} v{p.get('version')} (owner={p.get('owner_plugin_id')})"
+                )
+        if snap["live_contributions"]:
+            lines.append("")
+            lines.append("## 实时贡献与可用性")
+            for c in snap["live_contributions"]:
+                status = "可用" if c.get("available") else f"不可用：{c.get('unavailable_reason') or '未知原因'}"
+                lines.append(
+                    f"- {c.get('point_id')} -> {c.get('contribution_id')} "
+                    f"(provider={c.get('owner_plugin_id')}, v={c.get('version')}, {status})"
+                )
+        return "\n".join(lines)
+
+    matched_point = _match_extension_point_topic(key)
+    if matched_point is not None:
+        return _render_extension_point_guide(matched_point, tables, ctx=ctx)
 
     if target == "examples":
         lines = ["# 按当前契约实时生成的范例", "", "## plugin.json", "~~~json", _example_manifest(tables), "~~~",
                  "", "## entry.py", "~~~python", _example_code(tables), "~~~",
                  "", "## tests/ui_selftest.py", "~~~python", _selftest_example(), "~~~",
+                 "", "## 受控扩展点模板提示",
+                 "- 需要向 ext.denoise_methods / ext.data_readers / define_point 等 2.0.6+ 扩展点贡献时，可直接查询对应主题（如 topic='ext.denoise_methods' 或 topic='extensions'）获取完整模板。",
                  "", "## 仓库内真实范例路径"] + _find_example_paths()
         return "\n".join(lines)
     if target == "authorization":
@@ -583,9 +817,11 @@ def inspect_plugin_contracts(topic: str = "") -> str:
     if target == "all":
         parts = [
             "BandScope 2.0 契约全文摘要（实时解析）",
-            inspect_plugin_contracts(""),
+            inspect_plugin_contracts("", ctx=ctx),
             "",
-            inspect_plugin_contracts("examples"),
+            inspect_plugin_contracts("extensions", ctx=ctx),
+            "",
+            inspect_plugin_contracts("examples", ctx=ctx),
             "",
         ]
         for module in modules:
@@ -594,22 +830,28 @@ def inspect_plugin_contracts(topic: str = "") -> str:
         return "\n".join(parts)
 
     candidate_files = {
-        "plugin": ("plugin",), "data": ("data",), "compute": ("compute",),
+        "plugin": ("plugin",), "params": ("params",), "data": ("data",), "compute": ("compute",),
         "services": ("services",), "ui": ("ui",), "canvas": ("canvas",),
         "persistence": ("persistence",), "agent": ("agent",), "errors": ("errors",),
     }
     wanted = candidate_files.get(target, (target,))
     selected = [module for module in modules if module.get("name") in wanted]
+    tokens = [tok for tok in key.replace(",", " ").replace("/", " ").split() if len(tok) >= 2]
     matches: List[Tuple[Mapping[str, Any], List[str]]] = []
     for module in modules:
         hits: List[str] = []
         for cls in module.get("classes", []):
-            blob = " ".join([cls["name"], cls.get("doc", "")] + list(cls.get("methods", []))).lower()
-            if key in blob or key in cls["name"].lower():
+            blob = " ".join([cls["name"], cls.get("doc", "")] + list(cls.get("fields", [])) + list(cls.get("methods", []))).lower()
+            if key in blob or key in cls["name"].lower() or (tokens and any(tok in blob for tok in tokens)):
                 hits.append(cls["name"])
         for fn in module.get("functions", []):
-            if key.split()[0] in fn.lower():
+            low_fn = fn.lower()
+            if key in low_fn or (tokens and any(tok in low_fn for tok in tokens)):
                 hits.append(fn)
+        for const_name, const_summary in module.get("constants", []):
+            low_const = (str(const_name) + " " + str(const_summary)).lower()
+            if key in low_const or (tokens and any(tok in low_const for tok in tokens)):
+                hits.append(str(const_name))
         if key in str(module.get("name", "")).lower() or key in str(module.get("doc", "")).lower():
             hits.append("module")
         if hits:
@@ -625,10 +867,12 @@ def inspect_plugin_contracts(topic: str = "") -> str:
             lines.append("匹配：" + ", ".join(hits[:20]))
             lines.append("")
     else:
-        return ("未找到主题 " + repr(topic) + " 对应的契约内容。可用主题："
-                "slots / anchors / services / plugin / data / compute / canvas / persistence / "
-                "agent / authorization / errors / examples / all，或直接传 contracts 模块名/类名/方法名。")
+        return (
+            "未找到主题 " + repr(topic) + " 对应的契约内容。可用主题："
+            + _AVAILABLE_TOPICS_LINE
+            + "，或直接传受控扩展点 ID（如 ext.denoise_methods）/ contracts 模块名 / 类名 / 方法名。"
+        )
     return "\n".join(lines).strip()
 
 
-__all__ = ["inspect_plugin_contracts", "parse_contract_module", "contracts_dir"]
+__all__ = ["inspect_plugin_contracts", "live_catalog_snapshot", "parse_contract_module", "contracts_dir"]

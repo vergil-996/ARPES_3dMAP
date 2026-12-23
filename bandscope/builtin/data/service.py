@@ -32,6 +32,13 @@ import numpy as np
 from bandscope.builtin.data import page_geometry
 from bandscope.builtin.data.blocks import ArrayBlockSource
 from bandscope.builtin.data.loader import load_mat_core, load_npz_core
+from bandscope.builtin.data.readers import (
+    BUILTIN_MAT_READER_ID,
+    BUILTIN_NPZ_READER_ID,
+    DataReaderCatalog,
+    build_axis_signatures,
+    compute_file_digest,
+)
 from bandscope.builtin.data.model import (
     DataError,
     SourceCore,
@@ -53,6 +60,7 @@ from bandscope.contracts.data import (
     DataSnapshot,
     NumericVolumeResult,
     ScanAxisSpec,
+    SourceProvenanceSpec,
     SourceReceipt,
     as_readonly,
 )
@@ -113,6 +121,8 @@ class PreparedSource:
     target: Path
     core: SourceCore
     temp_paths: List[Path] = field(default_factory=list)
+    provenance: Optional[SourceProvenanceSpec] = None
+    display_name: Optional[str] = None
 
 
 def prepare_source_file(path) -> Tuple[Optional[PreparedSource], Optional[SourceReceipt]]:
@@ -156,6 +166,7 @@ class _SourceEntry:
     core: SourceCore
     generation: int
     temp_paths: List[Path] = field(default_factory=list)
+    provenance: Optional[SourceProvenanceSpec] = None
 
 
 @dataclass
@@ -201,6 +212,7 @@ class DataService:
         self._event_publisher = event_publisher
         self._transforms_provider = transforms_provider
         self._command_executor = command_executor
+        self._reader_catalog = DataReaderCatalog()
         self._lock = threading.RLock()
         self._sources: Dict[str, _SourceEntry] = {}
         self._order: List[str] = []
@@ -504,9 +516,26 @@ class DataService:
         target = prepared.target
         core = prepared.core
         temp_paths = list(prepared.temp_paths)
-        label = str(display_name).strip() if display_name is not None else target.stem
+        label = str(display_name).strip() if display_name is not None else (
+            str(prepared.display_name).strip() if prepared.display_name else target.stem
+        )
         if not label:
             label = target.stem or target.name
+        provenance = prepared.provenance
+        if provenance is None and target is not None:
+            suffix = target.suffix.lower()
+            rid = BUILTIN_NPZ_READER_ID if suffix == ".npz" else (BUILTIN_MAT_READER_ID if suffix == ".mat" else "builtin.data:unknown")
+            digest = compute_file_digest(target) if target.is_file() else ""
+            provenance = SourceProvenanceSpec(
+                reader_id=rid,
+                reader_version="1.0",
+                dataset_key="default",
+                reader_params={},
+                file_path=str(target),
+                file_digest=digest,
+                shape=tuple(int(v) for v in (core.raw_data.shape if core.has_scan_axis else core.raw_data.shape[:3])),
+                axis_signatures=build_axis_signatures(core),
+            )
         with self._lock:
             if self._closed:
                 for temp in temp_paths:
@@ -521,6 +550,7 @@ class DataService:
                 core=core,
                 generation=generation,
                 temp_paths=temp_paths,
+                provenance=provenance,
             )
             self._sources[source_id] = entry
             self._order.append(source_id)
@@ -558,6 +588,245 @@ class DataService:
             f"已加载数据源：{label}",
             source_id=source_id,
             file_path=str(target),
+        )
+
+    # -- 外部读取器、多数据集批量导入与配方来源校验 -----------------------
+
+    def register_readers_with_kernel(self, ctx: Any) -> None:
+        self._reader_catalog.register_with_kernel(ctx)
+
+    @property
+    def reader_catalog(self) -> DataReaderCatalog:
+        return self._reader_catalog
+
+    def list_readers(self, *, available_only: bool = False) -> List[Dict[str, Any]]:
+        return [item.to_dict() for item in self._reader_catalog.list_readers(available_only=available_only)]
+
+    def file_dialog_filters(self) -> str:
+        return self._reader_catalog.file_dialog_filters()
+
+    def probe_file(self, path: str | Path) -> List[Dict[str, Any]]:
+        return [item.to_dict() for item in self._reader_catalog.probe_file(path)]
+
+    def list_datasets(self, path: str | Path, *, reader_id: Optional[str] = None) -> Dict[str, Any]:
+        rid, candidates = self._reader_catalog.list_datasets(path, reader_id=reader_id)
+        return {"reader_id": rid, "datasets": [item.to_dict() for item in candidates]}
+
+    def source_provenance(self, source_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            sid = self._active_source_id if source_id is None else str(source_id)
+            entry = self._sources.get(sid or "")
+            if entry is None or entry.provenance is None:
+                return None
+            return entry.provenance.to_dict()
+
+    def load_datasets(
+        self,
+        path: str | Path,
+        *,
+        reader_id: Optional[str] = None,
+        dataset_keys: Optional[Sequence[str]] = None,
+        reader_params: Optional[Mapping[str, Any]] = None,
+        activate_first: bool = True,
+        auto_open: bool = False,
+        cancel: Any = None,
+    ) -> Dict[str, Any]:
+        """从同一文件读取并登记一组或多组独立数据集；逐组报告成功/失败，优先聚焦首个成功源。"""
+        target = Path(str(path))
+        if not target.is_file():
+            return {
+                "ok": False,
+                "code": ErrorCode.INPUT_UNAVAILABLE.value,
+                "message": f"找不到数据文件：{target}",
+                "reader_id": str(reader_id or ""),
+                "results": [],
+            }
+        try:
+            resolved_reader_id, available = self._reader_catalog.list_datasets(target, reader_id=reader_id)
+        except BandScopeError as exc:
+            return {
+                "ok": False,
+                "code": exc.code.value,
+                "message": exc.message,
+                "details": dict(exc.details),
+                "results": [],
+            }
+        keys = [str(k) for k in (dataset_keys or ())] if dataset_keys is not None else [c.dataset_key for c in available]
+        if not keys:
+            keys = ["default"]
+
+        results: List[Dict[str, Any]] = []
+        first_success_id: Optional[str] = None
+        for key in keys:
+            if cancel is not None and getattr(cancel, "cancelled", False):
+                results.append(
+                    {
+                        "dataset_key": key,
+                        "ok": False,
+                        "code": ErrorCode.CANCELLED.value,
+                        "message": "用户已取消后续数据集导入（已完成的数据集已保留）。",
+                        "source_id": None,
+                    }
+                )
+                break
+            try:
+                core, provenance, disp_name, temp_paths = self._reader_catalog.read_dataset(
+                    target,
+                    reader_id=resolved_reader_id,
+                    dataset_key=key,
+                    reader_params=reader_params,
+                )
+                prepared = PreparedSource(
+                    target=target,
+                    core=core,
+                    temp_paths=temp_paths,
+                    provenance=provenance,
+                    display_name=disp_name,
+                )
+                should_activate = bool(activate_first) and (first_success_id is None)
+                receipt = self.commit_prepared_source(
+                    prepared,
+                    display_name=disp_name,
+                    activate=should_activate,
+                    auto_open=bool(auto_open) and should_activate,
+                )
+                if receipt.ok and first_success_id is None:
+                    first_success_id = receipt.source_id
+                results.append(
+                    {
+                        "dataset_key": key,
+                        "ok": receipt.ok,
+                        "code": receipt.code,
+                        "message": receipt.message,
+                        "source_id": receipt.source_id,
+                        "display_name": disp_name,
+                        "provenance": provenance.to_dict(),
+                    }
+                )
+            except Exception as exc:
+                code = exc.code.value if isinstance(exc, BandScopeError) else ErrorCode.INPUT_UNAVAILABLE.value
+                results.append(
+                    {
+                        "dataset_key": key,
+                        "ok": False,
+                        "code": code,
+                        "message": str(exc),
+                        "source_id": None,
+                    }
+                )
+        succeeded = [r for r in results if r["ok"]]
+        failed = [r for r in results if not r["ok"]]
+        return {
+            "ok": len(failed) == 0 and len(succeeded) > 0,
+            "partial": len(succeeded) > 0 and len(failed) > 0,
+            "code": ErrorCode.OK.value if not failed else (failed[0]["code"] if not succeeded else "partial_success"),
+            "reader_id": resolved_reader_id,
+            "focused_source_id": first_success_id,
+            "source_ids": [r["source_id"] for r in succeeded],
+            "results": results,
+        }
+
+    def reopen_source_from_provenance(
+        self,
+        provenance: Mapping[str, Any],
+        *,
+        activate: bool = False,
+        auto_open: bool = False,
+    ) -> SourceReceipt:
+        """配方恢复专用：按文件内容、读取器、数据集键与轴签名校验复用或重新读取，禁止仅凭形状串用。"""
+        if not isinstance(provenance, Mapping):
+            return SourceReceipt(False, ErrorCode.INVALID_PARAMS.value, "缺少数据源来源描述。")
+        reader_id = str(provenance.get("reader_id") or "").strip()
+        dataset_key = str(provenance.get("dataset_key") or "default").strip()
+        file_path = str(provenance.get("file_path") or "").strip()
+        expected_digest = str(provenance.get("file_digest") or "").strip()
+        expected_shape = tuple(int(v) for v in (provenance.get("shape") or ()))
+        expected_axes = list(provenance.get("axis_signatures") or ())
+        reader_params = dict(provenance.get("reader_params") or {})
+
+        with self._lock:
+            for entry in self._sources.values():
+                p = entry.provenance
+                if p is None:
+                    continue
+                if file_path and entry.file_path and Path(entry.file_path).resolve() != Path(file_path).resolve():
+                    continue
+                if reader_id and p.reader_id != reader_id:
+                    continue
+                if p.dataset_key != dataset_key:
+                    continue
+                if expected_digest and p.file_digest and p.file_digest != expected_digest:
+                    continue
+                if expected_shape and tuple(p.shape) != expected_shape:
+                    continue
+                if expected_axes and list(p.axis_signatures) != expected_axes:
+                    continue
+                if activate:
+                    self._active_source_id = entry.source_id
+                return SourceReceipt(
+                    True,
+                    ErrorCode.OK.value,
+                    f"复用已校验数据源：{entry.display_name}",
+                    source_id=entry.source_id,
+                    file_path=entry.file_path,
+                )
+
+        if not file_path or not Path(file_path).is_file():
+            return SourceReceipt(
+                False,
+                ErrorCode.INPUT_UNAVAILABLE.value,
+                f"找不到原数据文件：{file_path or '（未提供）'}，请重新定位。",
+            )
+        if expected_digest:
+            actual_digest = compute_file_digest(file_path)
+            if actual_digest != expected_digest:
+                return SourceReceipt(
+                    False,
+                    ErrorCode.INPUT_UNAVAILABLE.value,
+                    f"文件 {Path(file_path).name} 内容已变更，与配方记录摘要不一致，请重新定位。",
+                )
+        try:
+            rid = reader_id or (
+                BUILTIN_NPZ_READER_ID if Path(file_path).suffix.lower() == ".npz" else BUILTIN_MAT_READER_ID
+            )
+            core, actual_prov, disp_name, temp_paths = self._reader_catalog.read_dataset(
+                file_path,
+                reader_id=rid,
+                dataset_key=dataset_key,
+                reader_params=reader_params,
+            )
+        except Exception as exc:
+            code = exc.code.value if isinstance(exc, BandScopeError) else ErrorCode.INPUT_UNAVAILABLE.value
+            return SourceReceipt(False, code, f"无法使用读取器 {reader_id or '默认'} 恢复数据集 {dataset_key}：{exc}")
+
+        if expected_shape and tuple(actual_prov.shape) != expected_shape:
+            for t in temp_paths:
+                _cleanup_temp(t)
+            return SourceReceipt(
+                False,
+                ErrorCode.OUTPUT_VALIDATION_FAILED.value,
+                f"数据集 {dataset_key} 形状 {actual_prov.shape} 与配方记录 {expected_shape} 不一致。",
+            )
+        if expected_axes and list(actual_prov.axis_signatures) != expected_axes:
+            for t in temp_paths:
+                _cleanup_temp(t)
+            return SourceReceipt(
+                False,
+                ErrorCode.OUTPUT_VALIDATION_FAILED.value,
+                f"数据集 {dataset_key} 轴信息与配方记录不一致，请重新定位。",
+            )
+        prepared = PreparedSource(
+            target=Path(file_path),
+            core=core,
+            temp_paths=temp_paths,
+            provenance=actual_prov,
+            display_name=disp_name,
+        )
+        return self.commit_prepared_source(
+            prepared,
+            display_name=disp_name,
+            activate=activate,
+            auto_open=auto_open,
         )
 
     def unload_source(self, source_id: str) -> SourceReceipt:

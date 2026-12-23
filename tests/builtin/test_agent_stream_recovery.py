@@ -19,7 +19,6 @@ from bandscope.builtin.agent.deepseek import (
     CONTINUATION_PROMPT,
     MAX_CONTINUATIONS,
     MAX_TURN_CONTINUATIONS,
-    MAX_VALIDATION_FAILURES,
     MIN_CONTEXT,
     OUTPUT_TOKENS,
     SUMMARY_INSTRUCTION,
@@ -161,10 +160,12 @@ class TurnRecoveryTests(unittest.TestCase):
         self.assertEqual(self.exchange(turn, transport), "已修正")
         self.assertEqual(len(seen), 2)
 
-    def test_validation_failures_are_bounded_per_turn(self):
-        turn = Turn(self.settings, {"echo": self.tool()}, "go")
+    def test_validation_failures_continue_until_model_recovers_or_step_limit(self):
+        turn = Turn(self.settings, {"echo": self.tool()}, "go", steps=12)
         responses = [reply("", calls=[call(f"c{index}", "echo", {})], finish="tool_calls")
-                     for index in range(MAX_VALIDATION_FAILURES + 1)]
+                     for index in range(8)]
+        responses.append(reply("", calls=[call("ok", "echo", {"text": "ok"})], finish="tool_calls"))
+        responses.append(reply("恢复成功"))
 
         class Session:
             def __init__(self):
@@ -172,20 +173,21 @@ class TurnRecoveryTests(unittest.TestCase):
 
             def call(self, name, args):
                 self.calls.append((name, dict(args)))
-                return {"ok": True}
+                return {"ok": True, "text": args.get("text")}
 
         session = Session()
         transport, seen = self.script(responses)
-        for _ in range(MAX_VALIDATION_FAILURES):
+        for _ in range(8):
             self.assertIsNone(self.exchange(turn, transport))
-            turn.execute_next(session)
-        with self.assertRaises(Rejected) as caught:
-            self.exchange(turn, transport)
-        self.assertEqual(caught.exception.code, "invalid_arguments")
-        self.assertEqual(caught.exception.details.get("reason"), "retry_limit")
-        self.assertIn(str(MAX_VALIDATION_FAILURES), str(caught.exception.details.get("message", "")))
-        self.assertEqual(session.calls, [])
-        self.assertEqual(len(seen), MAX_VALIDATION_FAILURES + 1)
+            result = turn.execute_next(session)
+            self.assertEqual(result[2]["error_code"], "invalid_arguments")
+            self.assertEqual(result[2].get("executed"), False)
+        self.assertIsNone(self.exchange(turn, transport))
+        ok_res = turn.execute_next(session)
+        self.assertTrue(ok_res[2]["ok"])
+        self.assertEqual(self.exchange(turn, transport), "恢复成功")
+        self.assertEqual(session.calls, [("echo", {"text": "ok"})])
+        self.assertEqual(len(seen), 10)
 
     def test_continuation_budget_resets_after_complete_reply(self):
         turn = Turn(self.settings, {"echo": self.tool()}, "go")
@@ -339,43 +341,10 @@ class TurnRecoveryTests(unittest.TestCase):
         self.assertEqual(session.calls, [("echo", {"text": "ok"})] * len(plan))
         self.assertEqual(len(seen), sum(plan) + len(plan) + 1)
 
-    def test_validation_failures_recover_within_raised_limit(self):
-        turn = Turn(self.settings, {"echo": self.tool()}, "go")
+    def test_validation_failures_respect_configured_step_limit(self):
+        turn = Turn(self.settings, {"echo": self.tool()}, "go", steps=3)
         responses = [reply("", calls=[call(f"bad{index}", "echo", {})], finish="tool_calls")
-                     for index in range(MAX_VALIDATION_FAILURES)]
-        responses.append(reply("", calls=[call("ok", "echo", {"text": "ok"})], finish="tool_calls"))
-        responses.append(reply("", calls=[call("bad-after", "echo", {})], finish="tool_calls"))
-        responses.append(reply("恢复"))
-        transport, seen = self.script(responses)
-
-        class Session:
-            def __init__(self):
-                self.calls = []
-
-            def call(self, name, args):
-                self.calls.append((name, dict(args)))
-                return {"ok": True, "text": args.get("text")}
-
-        session = Session()
-        for _ in range(MAX_VALIDATION_FAILURES):
-            self.assertIsNone(self.exchange(turn, transport))
-            result = turn.execute_next(session)
-            self.assertEqual(result[2]["error_code"], "invalid_arguments")
-            self.assertEqual(result[2].get("executed"), False)
-        self.assertIsNone(self.exchange(turn, transport))
-        result = turn.execute_next(session)
-        self.assertTrue(result[2]["ok"])
-        self.assertIsNone(self.exchange(turn, transport))
-        result = turn.execute_next(session)
-        self.assertEqual(result[2]["error_code"], "invalid_arguments")
-        self.assertEqual(self.exchange(turn, transport), "恢复")
-        self.assertEqual(session.calls, [("echo", {"text": "ok"})])
-        self.assertEqual(len(seen), MAX_VALIDATION_FAILURES + 3)
-
-    def test_validation_failures_stop_after_raised_limit_with_count(self):
-        turn = Turn(self.settings, {"echo": self.tool()}, "go")
-        responses = [reply("", calls=[call(f"bad{index}", "echo", {})], finish="tool_calls")
-                     for index in range(MAX_VALIDATION_FAILURES + 1)]
+                     for index in range(4)]
         transport, seen = self.script(responses)
 
         class Session:
@@ -387,20 +356,15 @@ class TurnRecoveryTests(unittest.TestCase):
                 return {"ok": True}
 
         session = Session()
-        for _ in range(MAX_VALIDATION_FAILURES):
+        for _ in range(3):
             self.assertIsNone(self.exchange(turn, transport))
             result = turn.execute_next(session)
             self.assertEqual(result[2]["error_code"], "invalid_arguments")
         with self.assertRaises(Rejected) as caught:
             self.exchange(turn, transport)
-        self.assertEqual(caught.exception.code, "invalid_arguments")
-        self.assertEqual(caught.exception.details.get("reason"), "retry_limit")
-        self.assertEqual(caught.exception.details.get("attempts"), MAX_VALIDATION_FAILURES)
-        message = str(caught.exception.details.get("message", ""))
-        self.assertIn(str(MAX_VALIDATION_FAILURES), message)
-        self.assertIn("超过", message)
+        self.assertEqual(caught.exception.code, "step_limit")
         self.assertEqual(session.calls, [])
-        self.assertEqual(len(seen), MAX_VALIDATION_FAILURES + 1)
+        self.assertEqual(len(seen), 3)
 
     def test_invalid_arguments_receipt_includes_schema_and_authoring_project(self):
         tool = Tool(
@@ -578,12 +542,8 @@ class ControllerRecoveryTests(unittest.TestCase):
             "baseline": "",
             "request_id": "req-1",
         })
-        chk = call("chk-1", "check_requirements", {
-            "scope_version": 1, "goal": "写入 plugin.json",
-            "completion_basis": "文件写入成功", "key_choices": [], "ready": True,
-        })
         controller, requests = self.run_controller([
-            reply("", calls=[chk, invalid], finish="tool_calls"),
+            reply("", calls=[invalid], finish="tool_calls"),
             reply("", calls=[valid], finish="tool_calls"),
             reply("已完成。"),
         ])
@@ -599,7 +559,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertTrue(tools[1]["result"]["ok"], tools[1]["result"])
         self.assertTrue((self.ar.projects.project_dir(project_id) / "plugin.json").is_file())
         retry_request = requests[1]["messages"]
-        tool_messages = [m for m in retry_request if m.get("role") == "tool" and m.get("tool_call_id") != "chk-1"]
+        tool_messages = [m for m in retry_request if m.get("role") == "tool"]
         self.assertEqual(len(tool_messages), 1)
         receipt = json.loads(tool_messages[0]["content"])
         self.assertEqual(receipt["error_code"], "invalid_arguments")
@@ -628,19 +588,24 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertTrue(any(m.get("content") == CONTINUATION_PROMPT for m in second_messages))
         self.assertTrue(any(m.get("role") == "tool" and m.get("tool_call_id") == "c1" for m in second_messages))
 
-    def test_consecutive_validation_failures_stop_after_limit(self):
+    def test_consecutive_validation_failures_recover_after_seven_attempts(self):
         project_id = "qa23.limit_probe"
+        manifest = probe_manifest(project_id)
         bad = reply("", calls=[call("c", "write_project_file", {"project_id": project_id})],
                     finish="tool_calls")
-        responses = [bad for _ in range(MAX_VALIDATION_FAILURES + 1)] + [reply("不会到达")]
+        valid = reply("", calls=[call("c-ok", "write_project_file", {
+            "project_id": project_id,
+            "path": "plugin.json",
+            "content": json.dumps(manifest, ensure_ascii=False),
+            "baseline": "",
+            "request_id": "req-recover-7",
+        })], finish="tool_calls")
+        responses = [bad for _ in range(7)] + [valid, reply("多次校验错误后最终成功。")]
         controller, requests = self.run_controller(responses)
-        self.assertEqual(str(controller.state), "error")
-        self.assertEqual(controller.last_error, "invalid_arguments")
-        self.assertEqual(len(requests), MAX_VALIDATION_FAILURES + 1)
-        notices = [entry for entry in controller.session.entries if entry.get("kind") == "notice"]
-        self.assertTrue(notices)
-        self.assertIn(str(MAX_VALIDATION_FAILURES), notices[-1].get("text", ""))
-        self.assertFalse(self.ar.projects.project_dir(project_id).exists())
+        self.assertEqual(str(controller.state), "idle")
+        self.assertEqual(controller.last_error, "")
+        self.assertEqual(len(requests), 9)
+        self.assertTrue((self.ar.projects.project_dir(project_id) / "plugin.json").is_file())
 
     def test_invalid_receipt_gets_project_tracked_in_same_turn(self):
         project_id = "qa23.tracked_probe"
@@ -653,12 +618,8 @@ class ControllerRecoveryTests(unittest.TestCase):
             "request_id": "req-track-1",
         })
         bad = call("c2", "test_plugin_interaction", {})
-        chk_track = call("chk-track", "check_requirements", {
-            "scope_version": 1, "goal": "创建并测试插件工程",
-            "completion_basis": "文件写入且测试参数校验回执正确", "key_choices": [], "ready": True,
-        })
         controller, requests = self.run_controller([
-            reply("", calls=[chk_track, write], finish="tool_calls"),
+            reply("", calls=[write], finish="tool_calls"),
             reply("", calls=[bad], finish="tool_calls"),
             reply("已完成。"),
         ])
@@ -666,7 +627,7 @@ class ControllerRecoveryTests(unittest.TestCase):
         self.assertEqual(controller.last_error, "")
         self.assertEqual(len(requests), 3)
         tool_messages = [message for message in requests[2]["messages"]
-                         if message.get("role") == "tool" and message.get("tool_call_id") != "chk-track"]
+                         if message.get("role") == "tool"]
         self.assertEqual(len(tool_messages), 2)
         receipt = json.loads(tool_messages[1]["content"])
         self.assertEqual(receipt["error_code"], "invalid_arguments")

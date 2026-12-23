@@ -19,12 +19,17 @@ from PyQt5.QtWidgets import (
 
 import bandscope.ui.theme as theme
 
-from bandscope.rendering.color_mapping import COLORMAP_OPTIONS, DEFAULT_COLORMAP
+from bandscope.rendering.color_mapping import (
+    COLORMAP_OPTIONS,
+    DEFAULT_COLORMAP,
+    get_colormap,
+    list_colormap_options,
+)
 
 
 def _fill_gradient(painter, rect, cmap_name, *, radius=2.5):
     """在 rect 内绘制 cmap 的完整渐变；色样固定带一圈细边框，深浅主题都可辨。"""
-    palette = colormaps.get_cmap(cmap_name)
+    palette = get_colormap(cmap_name)
     gradient = QLinearGradient(float(rect.left()), 0.0, float(rect.right()), 0.0)
     for position, rgba in zip(np.linspace(0.0, 1.0, 64), palette(np.linspace(0.0, 1.0, 64))):
         gradient.setColorAt(float(position), QColor.fromRgbF(*rgba))
@@ -188,14 +193,25 @@ class ColormapMenu(QFrame):
         )
         content_layout.setSpacing(self.ROW_SPACING)
         self.rows = []
-        for name in COLORMAP_OPTIONS:
-            row = ColormapMenuRow(name, self._content)
-            row.activated.connect(self._activate)
-            content_layout.addWidget(row)
-            self.rows.append(row)
-        content_layout.addStretch(1)
+        self._content_layout = content_layout
+        self._rebuild_rows()
         self.scroll.setWidget(self._content)
         outer.addWidget(self.scroll)
+
+    def _rebuild_rows(self):
+        layout = self._content_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.rows = []
+        for name in list_colormap_options():
+            row = ColormapMenuRow(name, self._content)
+            row.activated.connect(self._activate)
+            layout.addWidget(row)
+            self.rows.append(row)
+        layout.addStretch(1)
 
     # ------------------------------------------------------------------
     # 内容与定位
@@ -222,6 +238,8 @@ class ColormapMenu(QFrame):
 
     def present(self, anchor, current):
         """在 anchor（标题行）下方展开；空间不足时上翻并限制高度。"""
+        if [row.name for row in self.rows] != list_colormap_options():
+            self._rebuild_rows()
         self.set_current(current)
         self._fit_to(anchor)
         self.show()
@@ -358,7 +376,7 @@ class OutputColormapSelector(QWidget):
         return self._current
 
     def options(self):
-        return list(COLORMAP_OPTIONS)
+        return list_colormap_options()
 
     def set_colormap(self, name, *, notify=False):
         """按名称同步标题与菜单勾选；未知名称忽略并返回 False。
@@ -366,8 +384,11 @@ class OutputColormapSelector(QWidget):
         默认不发出 :attr:`colormap_changed`，供切页／恢复配方时静默同步。
         """
         name = str(name or DEFAULT_COLORMAP)
-        if name not in COLORMAP_OPTIONS:
-            return False
+        if name not in list_colormap_options():
+            try:
+                get_colormap(name)
+            except Exception:
+                return False
         changed = name != self._current
         self._current = name
         self.name_label.setText(name)

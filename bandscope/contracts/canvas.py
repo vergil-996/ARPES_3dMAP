@@ -408,6 +408,26 @@ class PageViewController(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class PageCapabilitySpec:
+    """页面类型声明的数据语义、轴角色与外部消费/导出能力。"""
+
+    data_kinds: Tuple[str, ...] = ()
+    axis_roles: Tuple[str, ...] = ()
+    supports_selection: bool = False
+    export_scopes: Tuple[str, ...] = ("displayed_current", "page_raw")
+    allow_external_exporters: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "data_kinds": list(self.data_kinds),
+            "axis_roles": list(self.axis_roles),
+            "supports_selection": bool(self.supports_selection),
+            "export_scopes": list(self.export_scopes),
+            "allow_external_exporters": bool(self.allow_external_exporters),
+        }
+
+
 class PageTypeProvider(Protocol):
     """``ext.page_types`` 扩展点的贡献项：一种可持久化的页面类型。"""
 

@@ -12,6 +12,7 @@
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from PyQt5 import sip
 from PyQt5.QtCore import (
     QEvent,
     QMimeData,
@@ -84,8 +85,20 @@ NO_PREVIEW = "（无预览）"
 PENDING_FALLBACK_MS = 400
 
 
+def _is_alive(widget) -> bool:
+    """Qt 控件是否仍然存活（未被 C++ 侧销毁）。"""
+    if widget is None:
+        return False
+    try:
+        return not sip.isdeleted(widget)
+    except TypeError:
+        return True
+
+
 def _is_native(widget) -> bool:
     """控件是不是原生窗口：它不经过主窗口的绘制缓冲，裁不出抗锯齿圆角。"""
+    if not _is_alive(widget):
+        return False
     return widget.testAttribute(Qt.WA_NativeWindow) or widget.testAttribute(
         Qt.WA_PaintOnScreen
     )
@@ -98,14 +111,18 @@ def _has_native_window(widget) -> bool:
     子窗口并设 ``WA_PaintOnScreen``；它压在单元格上面，描边盖不住它。
     子控件只看没被显式隐藏的：二维画布 / 空白页在页上时，隐藏着的三维画布不算。
     """
-    if widget is None:
+    if not _is_alive(widget):
         return False
     if _is_native(widget):
         # 渲染面自己就是原生窗口：不管此刻有没有显示，都按原生处理。
         return True
+    try:
+        children = widget.findChildren(QWidget)
+    except RuntimeError:
+        return False
     return any(
-        _is_native(child) and not child.isHidden()
-        for child in widget.findChildren(QWidget)
+        _is_alive(child) and _is_native(child) and not child.isHidden()
+        for child in children
     )
 
 
@@ -688,7 +705,7 @@ class ViewGrid(QWidget):
         在 Windows 上会报 ``wglMakeCurrent`` / 像素格式错误。
         """
         view_id = str(view_id)
-        if widget is None:
+        if widget is None or not _is_alive(widget):
             self._surfaces.pop(view_id, None)
             self._relayout()
             return
@@ -968,6 +985,9 @@ class ViewGrid(QWidget):
             surface = self._surfaces.get(view_id)
             if surface is None or (stage_live and view_id == self._active_id):
                 continue
+            if not _is_alive(surface):
+                self._surfaces.pop(view_id, None)
+                continue
             placed[id(surface)] = (surface, view_id == self._active_id)
         native = {
             key
@@ -997,11 +1017,17 @@ class ViewGrid(QWidget):
         shown = {
             id(self._surfaces[view_id])
             for view_id in visible
-            if view_id in self._surfaces
+            if view_id in self._surfaces and _is_alive(self._surfaces[view_id])
         }
-        for view_id, surface in self._surfaces.items():
+        for view_id, surface in list(self._surfaces.items()):
+            if not _is_alive(surface):
+                self._surfaces.pop(view_id, None)
+                continue
             if view_id not in visible and id(surface) not in shown:
-                surface.hide()
+                try:
+                    surface.hide()
+                except RuntimeError:
+                    self._surfaces.pop(view_id, None)
 
     def _relayout(self):
         if self._zoomed and not self.can_zoom():
@@ -1050,11 +1076,17 @@ class ViewGrid(QWidget):
                 snapshot.setGeometry(QRect(0, 0, body.width(), body.height()))
             surface = self._surfaces.get(view_id)
             if surface is not None:
-                if surface.parentWidget() is not self:
-                    surface.setParent(self)
-                # 先显示再算内缩：原生窗口的判定看的是「有没有被显式隐藏」。
-                surface.show()
-                surface.setGeometry(self._surface_rect(body, surface_inset(surface)))
+                if not _is_alive(surface):
+                    self._surfaces.pop(view_id, None)
+                else:
+                    try:
+                        if surface.parentWidget() is not self:
+                            surface.setParent(self)
+                        # 先显示再算内缩：原生窗口的判定看的是「有没有被显式隐藏」。
+                        surface.show()
+                        surface.setGeometry(self._surface_rect(body, surface_inset(surface)))
+                    except RuntimeError:
+                        self._surfaces.pop(view_id, None)
             self._apply_snapshot_label(view_id)
 
         # 空缺位：网格里还有没放视图的格子，给它们摆虚线占位框。
@@ -1093,8 +1125,14 @@ class ViewGrid(QWidget):
                     self._stage.raise_()
             for view_id in visible:
                 self._apply_snapshot_label(view_id)
-        for surface in self._surfaces.values():
-            surface.raise_()
+        for view_id, surface in list(self._surfaces.items()):
+            if not _is_alive(surface):
+                self._surfaces.pop(view_id, None)
+                continue
+            try:
+                surface.raise_()
+            except RuntimeError:
+                self._surfaces.pop(view_id, None)
         for header in self._headers.values():
             header.raise_()
         self._sync_frames()

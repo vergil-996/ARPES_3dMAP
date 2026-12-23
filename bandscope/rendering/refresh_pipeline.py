@@ -304,6 +304,24 @@ class RefreshCoordinator(QObject):
             return False
         return self._latest_generation.get(request.page_id) == request.generation
 
+    def has_active_work(self) -> bool:
+        """是否存在在途后台计算或待派发的刷新请求。"""
+        return bool(
+            self._running is not None
+            or self._pending_compute is not None
+            or self._pending_exact is not None
+            or self._pending_preview is not None
+        )
+
+    def finish_sync_dispatch(
+        self, request: RefreshRequest, status: str = "complete", backend: str = ""
+    ) -> bool:
+        """同步派发结束时收尾状态（仅在无在途/待派发工作且请求仍有效时发射）。"""
+        if self.has_active_work() or not self.is_current(request):
+            return False
+        self.status_changed.emit(str(status or "complete"), str(backend or ""))
+        return True
+
     def mark_presented(self, request: RefreshRequest):
         """Include cache-hit frames that do not pass through the worker queue."""
         generation = getattr(request, "generation", None)

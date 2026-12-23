@@ -609,48 +609,46 @@ class AgentEvidenceAndReviewTests(unittest.TestCase):
                 self.assertFalse(cross_use["ok"])
                 self.assertEqual(cross_use["error_code"], "invalid_arguments")
 
-                # Omitting review_id and changing request_id MUST NOT bypass unresolved dispute
-                bypass = rt.execute_tool("commit_result", {
+                # Unresolved dispute / non-supporting review allows direct write and attaches reference metadata
+                disputed_commit = rt.execute_tool("commit_result", {
                     "result_id": target_map["result_id"],
                     "artifact": "slice_xy",
-                    "criterion": "try bypass",
-                    "request_id": "req-bypass-2",
+                    "criterion": "keep numeric with dispute metadata",
+                    "request_id": "req-disputed-2",
+                    "review_id": rev["review"]["review_id"],
                 })
-                self.assertFalse(bypass["ok"])
-                self.assertEqual(bypass["error_code"], "decision_required")
+                self.assertTrue(disputed_commit["ok"], disputed_commit)
+                self.assertEqual(disputed_commit["verification_status"], "numeric_only_with_unresolved_dispute")
+                self.assertIn("unresolved_dispute", disputed_commit)
+                self.assertEqual(disputed_commit["review"]["status"], "contradicts")
+                created_page = ws.get_page(disputed_commit["result_page_id"])
+                self.assertIsNotNone(created_page)
+                self.assertEqual(
+                    created_page.provenance["params"]["verification_status"],
+                    "numeric_only_with_unresolved_dispute",
+                )
+                self.assertIn("unresolved_dispute", created_page.provenance["params"])
 
-                # Controller turn verification notices dispute & goal mode only downgrades disputed criterion
-                ctrl_obj = ChatController(rt, session_id=rt.active_session_id)
-                ctrl_obj._turn_index = 1
-                rt.active_session().entries.append({
-                    "kind": "tool", "name": "measure", "turn": 1, "result": target_map,
+                # Omitting review_id on another disputed result also writes directly with unresolved_dispute note
+                target_map_2 = rt.execute_tool("measure", {
+                    "operation": "map", "axis": "E",
+                    "roi_axes": ["X", "Y"], "boxes": [[1, 2, 1, 2]], "ranges": {"E": [1, 2]},
                 })
-                task = TaskRecord(session_id=rt.active_session_id, work_mode="analysis", builtin="goal")
-                task.criteria = [
-                    Criterion("c1", "direct numeric", PASSED, direct_map["result_id"]),
-                    Criterion("c2", "disputed candidate", PASSED, f"{target_map['result_id']} {rev['review']['review_id']}"),
-                ]
-                ctrl_obj.task = task
-                verification = ctrl_obj._verify_turn_outcomes()
-                self.assertFalse(verification["verified"])
-                self.assertTrue(verification["disputes"])
-                ctrl_obj._evaluate_goal_reply_text("done", verification=verification)
-                states = {c.id: c.state for c in ctrl_obj.task.criteria}
-                self.assertEqual(states["c1"], PASSED)   # unrelated passed criterion preserved!
-                self.assertEqual(states["c2"], PENDING)  # disputed criterion downgraded!
-
-                # Explicit user override allows numeric-only commit while keeping dispute note
-                approved = rt.approve_numeric_despite_dispute(rt.active_session_id, target_map["result_id"])
-                self.assertTrue(approved["ok"])
-                override_commit = rt.execute_tool("commit_result", {
-                    "result_id": target_map["result_id"],
+                rev2 = rt.execute_tool("preview", {
+                    "result_id": target_map_2["result_id"],
+                    "review": {"signal_id": sig["result_id"], "control": "region",
+                               "control_id": ctrl["result_id"], "expected": "higher"},
+                })
+                self.assertEqual(rev2["review"]["status"], "contradicts")
+                omitted_rev_commit = rt.execute_tool("commit_result", {
+                    "result_id": target_map_2["result_id"],
                     "artifact": "slice_xy",
-                    "criterion": "user keeps numeric despite dispute",
-                    "request_id": "req-override-3",
+                    "criterion": "commit without review_id still records dispute metadata",
+                    "request_id": "req-disputed-3",
                 })
-                self.assertTrue(override_commit["ok"])
-                self.assertEqual(override_commit["verification_status"], "numeric_only_with_unresolved_dispute")
-                self.assertIn("unresolved_dispute", override_commit)
+                self.assertTrue(omitted_rev_commit["ok"], omitted_rev_commit)
+                self.assertEqual(omitted_rev_commit["verification_status"], "numeric_only_with_unresolved_dispute")
+                self.assertIn("unresolved_dispute", omitted_rev_commit)
             finally:
                 rt.close()
 

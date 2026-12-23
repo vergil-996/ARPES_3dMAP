@@ -1551,3 +1551,309 @@ class ProjectStore:
         if isinstance(projects, dict):
             projects.pop(plugin_id, None)
             self._write_index(payload)
+
+
+# --------------------------------------------------------------------------- 扩展点与业务贡献最小工程模板（阶段 5）
+
+TEMPLATE_KIND_DEFINE_POINT = "define_point"
+TEMPLATE_KIND_DENOISE_METHOD = "denoise_method"
+TEMPLATE_KIND_DATA_READER = "data_reader"
+TEMPLATE_KIND_EXPORTER = "exporter"
+
+EXTENSION_TEMPLATE_KINDS: Tuple[str, ...] = (
+    TEMPLATE_KIND_DEFINE_POINT,
+    TEMPLATE_KIND_DENOISE_METHOD,
+    TEMPLATE_KIND_DATA_READER,
+    TEMPLATE_KIND_EXPORTER,
+)
+
+
+def build_extension_template_files(
+    plugin_id: str,
+    *,
+    template_kind: str,
+    name: str = "",
+    point_name: str = "models",
+    target_point: str = "",
+    target_version: str = ">=1,<2",
+    author: str = "Developer",
+) -> Dict[str, str]:
+    """生成符合 2.0.6 扩展协议的最小可运行插件工程文件集合（定义点 / 去噪 / 读取器 / 导出器）。"""
+    pid = str(plugin_id or "").strip()
+    pid_err = validate_plugin_id(pid)
+    if pid_err:
+        raise ProjectError("invalid", f"插件 ID 不合法：{pid!r}（{pid_err}）")
+    kind = str(template_kind or "").strip().lower()
+    if kind not in EXTENSION_TEMPLATE_KINDS:
+        raise ProjectError("invalid", f"未知的扩展模板类型：{template_kind!r}")
+    display_name = str(name or pid)
+    min_requires_app = ">=2.0.6,<3.0.0"
+
+    if kind == TEMPLATE_KIND_DEFINE_POINT:
+        full_point = f"{pid}:{point_name}"
+        manifest_obj = {
+            "manifest_version": MANIFEST_VERSION,
+            "id": pid,
+            "name": display_name,
+            "version": "1.0.0",
+            "api_version": API_VERSION,
+            "requires_app": min_requires_app,
+            "entry_point": "entry:Plugin",
+            "description": f"定义自定义扩展点 {full_point} 并消费受控贡献的最小模板。",
+            "author": author,
+            "provides_services": [],
+            "consumes_services": [],
+            "contributes": {},
+            "extensions": {
+                "defines": [
+                    {"id": full_point, "version": "1.0", "description": "自定义扩展点"}
+                ]
+            },
+            "permissions": [],
+            "selftest": {"numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py"},
+        }
+        entry_py = (
+            "from bandscope.contracts.plugin import BandScopePlugin, PluginContext\n\n"
+            f"POINT_ID = {full_point!r}\n\n"
+            "class Plugin(BandScopePlugin):\n"
+            "    def activate(self, ctx: PluginContext) -> None:\n"
+            "        self._ctx = ctx\n"
+            "        ctx.extensions.define_point(POINT_ID, version='1.0', description='自定义扩展点')\n\n"
+            "    def list_items(self):\n"
+            "        return self._ctx.extensions.list(POINT_ID, available_only=True)\n\n"
+            "    def run_item(self, contribution_id: str, value: float) -> float:\n"
+            "        handle = self._ctx.extensions.resolve(POINT_ID, contribution_id)\n"
+            "        return float(handle.invoke(value))\n\n"
+            "    def deactivate(self) -> None:\n"
+            "        self._ctx = None\n"
+        )
+        ui_selftest = (
+            "def run(driver):\n"
+            f"    inst = driver.runtime.active_instance({pid!r})\n"
+            "    assert inst is not None\n"
+            f"    pts = [p.point_id for p in inst.context.extensions.list_points()]\n"
+            f"    assert {full_point!r} in pts\n"
+        )
+    elif kind == TEMPLATE_KIND_DENOISE_METHOD:
+        cid = f"{pid}:gain"
+        point = target_point or "ext.denoise_methods"
+        manifest_obj = {
+            "manifest_version": MANIFEST_VERSION,
+            "id": pid,
+            "name": display_name,
+            "version": "1.0.0",
+            "api_version": API_VERSION,
+            "requires_app": min_requires_app,
+            "entry_point": "entry:Plugin",
+            "description": "向 ext.denoise_methods 贡献自定义去噪算法的最小模板。",
+            "author": author,
+            "provides_services": [],
+            "consumes_services": [],
+            "contributes": {},
+            "extensions": {
+                "contributes": [
+                    {
+                        "point": point,
+                        "id": cid,
+                        "version": "1.0",
+                        "accepts": target_version,
+                        "entry": "gain",
+                        "display_name": display_name,
+                    }
+                ]
+            },
+            "permissions": ["read_data"],
+            "selftest": {"numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py"},
+        }
+        entry_py = (
+            "import numpy as np\n"
+            "from bandscope.contracts.params import ParameterFieldSpec, ParameterSchema\n"
+            "from bandscope.contracts.plugin import BandScopePlugin, PluginContext\n\n"
+            f"POINT_ID = {point!r}\n"
+            f"CONTRIB_ID = {cid!r}\n\n"
+            "class Plugin(BandScopePlugin):\n"
+            "    def activate(self, ctx: PluginContext) -> None:\n"
+            "        schema = ParameterSchema(\n"
+            "            fields=(ParameterFieldSpec(key='gain', label='增益', kind='float', default=1.0, min_value=0.01, max_value=100.0),),\n"
+            "        )\n"
+            "        def _apply(req):\n"
+            "            gain = float(req.params.get('gain', 1.0))\n"
+            "            return np.asarray(req.array, dtype=np.float32) * gain\n"
+            "        ctx.extensions.register(\n"
+            "            POINT_ID, CONTRIB_ID, _apply, version='1.0', accepts='>=1,<2',\n"
+            f"            entry='gain', display_name={display_name!r}, metadata={{'schema': schema}},\n"
+            "        )\n"
+        )
+        ui_selftest = (
+            "def run(driver):\n"
+            f"    inst = driver.runtime.active_instance({pid!r})\n"
+            "    assert inst is not None\n"
+            f"    items = inst.context.extensions.list({point!r}, available_only=False)\n"
+            f"    assert any(c.contribution_id == {cid!r} for c in items)\n"
+        )
+    elif kind == TEMPLATE_KIND_DATA_READER:
+        cid = f"{pid}:reader"
+        manifest_obj = {
+            "manifest_version": MANIFEST_VERSION,
+            "id": pid,
+            "name": display_name,
+            "version": "1.0.0",
+            "api_version": API_VERSION,
+            "requires_app": min_requires_app,
+            "entry_point": "entry:Plugin",
+            "description": "向 ext.data_readers 贡献第三方多数据集读取器的最小模板。",
+            "author": author,
+            "provides_services": [],
+            "consumes_services": [],
+            "contributes": {},
+            "extensions": {
+                "contributes": [
+                    {
+                        "point": "ext.data_readers",
+                        "id": cid,
+                        "version": "1.0",
+                        "accepts": target_version,
+                        "entry": "reader",
+                        "display_name": display_name,
+                    }
+                ]
+            },
+            "permissions": ["read_data"],
+            "selftest": {"numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py"},
+        }
+        entry_py = (
+            "from pathlib import Path\n"
+            "import numpy as np\n"
+            "from bandscope.contracts.data import AxisSpec, DatasetCandidate, PreparedDatasetResult, ReaderProbeResult\n"
+            "from bandscope.contracts.plugin import BandScopePlugin, PluginContext\n"
+            "from bandscope.contracts.services import EXT_DATA_READERS\n\n"
+            f"CONTRIB_ID = {cid!r}\n\n"
+            "class Plugin(BandScopePlugin):\n"
+            "    def activate(self, ctx: PluginContext) -> None:\n"
+            "        def _handler(req):\n"
+            "            action = str(req.get('action') or 'read')\n"
+            "            path = Path(str(req.get('path') or ''))\n"
+            "            if action == 'probe':\n"
+            "                return ReaderProbeResult(CONTRIB_ID, '自定义格式', path.suffix.lower() == '.custom', priority=15)\n"
+            "            if action == 'list_datasets':\n"
+            "                return (DatasetCandidate('default', path.stem, (4, 4, 4)),)\n"
+            "            arr = np.ones((4, 4, 4), dtype=np.float32)\n"
+            "            axes = (\n"
+            "                AxisSpec('X', 'kx', 'Å⁻¹', np.linspace(-1, 1, 4), True, True),\n"
+            "                AxisSpec('Y', 'ky', 'Å⁻¹', np.linspace(-1, 1, 4), True, True),\n"
+            "                AxisSpec('E', 'E', 'eV', np.linspace(-2, 0, 4), True, True),\n"
+            "            )\n"
+            "            return PreparedDatasetResult(array=arr, axes=axes, dataset_key='default', display_name=path.stem, reader_id=CONTRIB_ID)\n"
+            "        ctx.extensions.register(\n"
+            "            EXT_DATA_READERS, CONTRIB_ID, _handler, version='1.0', accepts='>=1,<2',\n"
+            f"            entry='reader', display_name={display_name!r}, metadata={{'extensions': ['.custom'], 'priority': 15}},\n"
+            "        )\n"
+        )
+        ui_selftest = (
+            "def run(driver):\n"
+            f"    inst = driver.runtime.active_instance({pid!r})\n"
+            "    assert inst is not None\n"
+        )
+    else:  # TEMPLATE_KIND_EXPORTER
+        fmt_id = f"{pid}_fmt"
+        manifest_obj = {
+            "manifest_version": MANIFEST_VERSION,
+            "id": pid,
+            "name": display_name,
+            "version": "1.0.0",
+            "api_version": API_VERSION,
+            "requires_app": min_requires_app,
+            "entry_point": "entry:Plugin",
+            "description": "向 ext.exporters 贡献带范围声明的外部导出器的最小模板。",
+            "author": author,
+            "provides_services": [],
+            "consumes_services": [
+                {"service_id": "core.export", "version": ">=2.0,<3.0", "optional": True}
+            ],
+            "contributes": {"exporters": [f"{pid}.exporter"]},
+            "permissions": ["read_data", "file_write"],
+            "selftest": {"numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py"},
+        }
+        entry_py = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "import numpy as np\n"
+            "from bandscope.contracts.errors import ErrorCode\n"
+            "from bandscope.contracts.persistence import ExportReceipt\n"
+            "from bandscope.contracts.plugin import BandScopePlugin, PluginContext\n"
+            "from bandscope.contracts.services import EXT_EXPORTERS\n\n"
+            "class _Exporter:\n"
+            f"    exporter_id = {f'{pid}.exporter'!r}\n"
+            f"    display_name = {display_name!r}\n"
+            f"    supported_formats = ({fmt_id!r},)\n"
+            "    supported_scopes = ('page_raw', 'source_processed')\n"
+            "    applicable_data_kinds = ('2d', '3d', '4d')\n\n"
+            "    def export(self, page, format_id, snapshot, target_path, *, overwrite=False):\n"
+            "        raw = json.dumps({'shape': list(np.asarray(snapshot.array).shape)}).encode('utf-8')\n"
+            "        Path(target_path).write_bytes(raw)\n"
+            "        return ExportReceipt(True, ErrorCode.OK.value, 'ok', path=str(target_path), format_id=format_id, bytes_written=len(raw))\n\n"
+            "class Plugin(BandScopePlugin):\n"
+            "    def activate(self, ctx: PluginContext) -> None:\n"
+            "        ctx.contribute(EXT_EXPORTERS, _Exporter())\n"
+        )
+        ui_selftest = (
+            "def run(driver):\n"
+            f"    inst = driver.runtime.active_instance({pid!r})\n"
+            "    assert inst is not None\n"
+        )
+
+    numeric_spec = {
+        "schema": 1,
+        "entry": "tests/selftest.py",
+        "function": "run",
+        "tests": [
+            {
+                "name": "identity",
+                "inputs": {"x": [1.0, 2.0, 3.0]},
+                "params": {"scale": 2.0},
+                "expected": {"y": [2.0, 4.0, 6.0]},
+            }
+        ],
+    }
+    numeric_py = (
+        "import numpy as np\n\n"
+        "def run(inputs, params):\n"
+        "    return {'y': np.asarray(inputs['x'], dtype=np.float64) * float(params.get('scale', 1.0))}\n"
+    )
+    return {
+        "plugin.json": json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n",
+        "entry.py": entry_py,
+        "tests/selftest.json": json.dumps(numeric_spec, ensure_ascii=False, indent=2) + "\n",
+        "tests/selftest.py": numeric_py,
+        "tests/ui_selftest.py": ui_selftest,
+    }
+
+
+def scaffold_extension_project(
+    target_dir: str | Path,
+    plugin_id: str,
+    *,
+    template_kind: str,
+    name: str = "",
+    point_name: str = "models",
+    target_point: str = "",
+    target_version: str = ">=1,<2",
+    author: str = "Developer",
+    app_version: str = compat_module.KERNEL_APP_VERSION,
+) -> Path:
+    """在指定目录写出最小扩展插件工程并进行静态校验。"""
+    files = build_extension_template_files(
+        plugin_id,
+        template_kind=template_kind,
+        name=name,
+        point_name=point_name,
+        target_point=target_point,
+        target_version=target_version,
+        author=author,
+    )
+    root = Path(target_dir)
+    _write_tree(root, {rel: text.encode("utf-8") for rel, text in files.items()})
+    check = check_project_directory(root, app_version=app_version)
+    if not check.ok:
+        raise ProjectError("invalid", "模板工程静态检查未通过：" + "；".join(check.problems))
+    return root

@@ -239,10 +239,6 @@ class PluginInstallPromptTests(unittest.TestCase):
             # 2. Agent calls request_install_project: card reanchors to bottom and turn stops without extra LLM call.
             transport, requests = self._scripted([
                 {"calls": [
-                    ("chk-inst-1", "check_requirements", {
-                        "scope_version": 1, "goal": "请求安装插件",
-                        "completion_basis": "发起安装确认卡", "key_choices": [], "ready": True,
-                    }),
                     ("c1", "request_install_project", {"project_id": pid, "reason": "试用通过，是否安装？"}),
                 ]},
                 {"content": "这条后续输出不应被请求！"},
@@ -282,10 +278,6 @@ class PluginInstallPromptTests(unittest.TestCase):
             # 4. Calling request_install_project again re-docks the card.
             ctrl.transport, req2 = self._scripted([
                 {"calls": [
-                    ("chk-inst-2", "check_requirements", {
-                        "scope_version": 1, "goal": "再次请求安装插件",
-                        "completion_basis": "重新展开安装确认卡", "key_choices": [], "ready": True,
-                    }),
                     ("c2", "request_install_project", {"project_id": pid, "reason": "再次请求安装"}),
                 ]},
             ])
@@ -311,10 +303,6 @@ class PluginInstallPromptTests(unittest.TestCase):
             # 6. Calling request_install_project when already installed & unchanged reports already_installed.
             ctrl.transport, req3 = self._scripted([
                 {"calls": [
-                    ("chk-inst-3", "check_requirements", {
-                        "scope_version": 1, "goal": "检查已安装插件版本",
-                        "completion_basis": "返回 already_installed", "key_choices": [], "ready": True,
-                    }),
                     ("c3", "request_install_project", {"project_id": pid}),
                 ]},
                 {"content": "已经是最新版本。"},
@@ -334,10 +322,6 @@ class PluginInstallPromptTests(unittest.TestCase):
         ctrl.set_work_mode("authoring")
         ctrl.transport, requests = self._scripted([
             {"calls": [
-                ("chk-inc", "check_requirements", {
-                    "scope_version": 1, "goal": "检查不完整工程安装请求",
-                    "completion_basis": "工程不完整应被拒绝", "key_choices": [], "ready": True,
-                }),
                 ("c1", "request_install_project", {"project_id": "probe.incomplete"}),
             ]},
             {"content": "工程不完整。"},
@@ -359,10 +343,6 @@ class PluginInstallPromptTests(unittest.TestCase):
         ctrl.set_work_mode("authoring")
         ctrl.transport, _reqs = self._scripted([
             {"calls": [
-                ("chk-gate-1", "check_requirements", {
-                    "scope_version": 1, "goal": "安装未自测插件",
-                    "completion_basis": "卡片提示尚未完成自测", "key_choices": [], "ready": True,
-                }),
                 ("c1", "request_install_project", {"project_id": pid}),
             ]},
         ])
@@ -386,10 +366,6 @@ class PluginInstallPromptTests(unittest.TestCase):
         )
         ctrl.transport, reqs2 = self._scripted([
             {"calls": [
-                ("chk-inst-fail", "check_requirements", {
-                    "scope_version": 1, "goal": "请求安装插件",
-                    "completion_basis": "自测通过方可安装", "key_choices": [], "ready": True,
-                }),
                 ("c2", "request_install_project", {"project_id": pid}),
             ]},
             {"content": "自测未通过。"},
