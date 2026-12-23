@@ -1,4 +1,4 @@
-﻿# Core numerical / scientific stack
+# Core numerical / scientific stack
 numpy>=2.0
 # Version ranges and ordering for plugin compatibility rules (PEP 440).
 packaging>=23.0
@@ -10,7 +10,9 @@ PyWavelets>=1.5
 scikit-image>=0.22
 
 # GUI
-PyQt5>=5.15
+# PyQt5 5.15.12 (2026-12-22) crashes with access violations when Qt objects are
+# created/destroyed in CI; pin below it until a later release is verified.
+PyQt5>=5.15,<5.15.12
 
 # Plotting / rendering
 matplotlib>=3.8
