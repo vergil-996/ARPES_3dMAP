@@ -156,7 +156,10 @@ class DenoisePerPageIntegrationTests(unittest.TestCase):
         cls.app = ensure_app()
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix="bandscope-page-denoise-")
+        # Windows 上刚导出的文件可能被扫描短暂占用；清理失败不改变测试结论。
+        self._tmp = tempfile.TemporaryDirectory(
+            prefix="bandscope-page-denoise-", ignore_cleanup_errors=True
+        )
         self.tmp_root = Path(self._tmp.name)
         self.runtime = None
 
@@ -432,7 +435,8 @@ class DenoisePerPageIntegrationTests(unittest.TestCase):
 
         fixture = write_synthetic_4d(self.tmp_root / "levels_export_4d.npz", shape=(10, 10, 12, 4))
         # 注入强烈脉冲噪点，便于区分去噪前后差异
-        raw_npz = dict(np.load(fixture["path"]))
+        with np.load(fixture["path"]) as raw_npz_file:
+            raw_npz = {key: np.asarray(raw_npz_file[key]) for key in raw_npz_file.files}
         data_key = next(k for k, v in raw_npz.items() if np.asarray(v).ndim == 4)
         noisy = np.array(raw_npz[data_key], dtype=np.float32, copy=True)
         noisy[5, 5, 6, :] = 500.0
@@ -579,8 +583,8 @@ class DenoisePerPageIntegrationTests(unittest.TestCase):
         npz_path = self.tmp_root / "s1_denoised.npz"
         exp_npz = export_svc.export_page(s1_id, "npz", str(npz_path), overwrite=True)
         self.assertTrue(exp_npz.ok, exp_npz.message)
-        exported_npz = np.load(npz_path)
-        self.assertLess(float(np.nanmax(exported_npz["sample"])), 100.0)
+        with np.load(npz_path) as exported_npz:
+            self.assertLess(float(np.nanmax(exported_npz["sample"])), 100.0)
 
         # ---- 3) 1D 曲线页：去噪 → 出版图快照与 CSV 导出 ----
         # 从未去噪的 2D 切片（先清空 S1 去噪）派生 Energy-DOS，使 1D 曲线带有 500.0 尖峰
