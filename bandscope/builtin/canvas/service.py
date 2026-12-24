@@ -1881,6 +1881,45 @@ class CanvasService:
 
         return tuple((key, _freeze(params.get(key))) for key in keys if key in params)
 
+    def _denoise_pipeline_service(self) -> Any:
+        if self._ctx is None:
+            return None
+        try:
+            return self._ctx.get_service("builtin.denoise.pipeline", required=False)
+        except Exception:
+            return None
+
+    def _page_denoise_signature(self, page: Any) -> str:
+        pid = str(getattr(page, "page_id", "") or "")
+        if not pid:
+            return ""
+        pipeline = self._denoise_pipeline_service()
+        if pipeline is None:
+            return ""
+        fn = getattr(pipeline, "page_committed_signature", None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn(pid) or "")
+        except Exception:
+            return ""
+
+    def _apply_page_denoise_model(self, page: Any, model: Any) -> Any:
+        pid = str(getattr(page, "page_id", "") or "")
+        if not pid or model is None:
+            return model
+        pipeline = self._denoise_pipeline_service()
+        if pipeline is None:
+            return model
+        fn = getattr(pipeline, "apply_page_transform", None)
+        if not callable(fn):
+            return model
+        try:
+            return fn(pid, model)
+        except Exception:
+            self._logger.debug("页面级去噪变换失败（page_id=%s）", pid, exc_info=True)
+            return model
+
     def _invalidate_view_display_cache(self, view_id: Any) -> None:
         self._view_display_cache.pop(str(view_id), None)
 
@@ -1889,12 +1928,17 @@ class CanvasService:
     ) -> None:
         if snapshot is None:
             return
+        denoise_sig = self._page_denoise_signature(attached.page)
         self._view_display_cache[str(view_id)] = {
             "page_id": str(getattr(attached.page, "page_id", "") or ""),
             "source_id": self._page_source_id(attached.page),
             "snapshot": snapshot,
             "display_fields": display_fields,
-            "data_signature": self._page_data_signature(attached.page),
+            "denoise_signature": denoise_sig,
+            "data_signature": (
+                self._page_data_signature(attached.page),
+                denoise_sig,
+            ),
         }
 
     def _display_cache_valid(self, entry: Any, attached: _AttachedView) -> bool:
@@ -1903,6 +1947,7 @@ class CanvasService:
         return (
             entry.get("page_id") == str(getattr(attached.page, "page_id", "") or "")
             and entry.get("source_id") == self._page_source_id(attached.page)
+            and entry.get("denoise_signature") == self._page_denoise_signature(attached.page)
         )
 
     @staticmethod
@@ -2575,11 +2620,23 @@ class CanvasService:
                 if valid_entry:
                     use_replay = True
                     replay_snapshot = entry.get("snapshot")
+                elif (
+                    isinstance(entry, Mapping)
+                    and entry.get("snapshot") is not None
+                    and entry.get("page_id") == str(getattr(attached.page, "page_id", "") or "")
+                    and entry.get("source_id") == self._page_source_id(attached.page)
+                    and entry.get("denoise_signature") != self._page_denoise_signature(attached.page)
+                ):
+                    # 去噪流水线变化导致旧快照作废：重抓最新去噪数据，绝不回放未去噪旧缓存
+                    use_replay = False
                 else:
                     # display_only 严禁调用 capture_view_data：无缓存时丢弃本次刷新。
                     self._bump_refresh_count("dropped_no_cache")
                     return False
-            elif valid_entry and entry.get("data_signature") == self._page_data_signature(attached.page):
+            elif valid_entry and entry.get("data_signature") == (
+                self._page_data_signature(attached.page),
+                self._page_denoise_signature(attached.page),
+            ):
                 # 预览且数据相关参数未变：回放缓存快照，只重算显示映射（G3-030）。
                 use_replay = True
                 replay_snapshot = entry.get("snapshot")
@@ -2631,6 +2688,7 @@ class CanvasService:
             return False
         if model is None:
             return False
+        model = self._apply_page_denoise_model(attached.page, model)
         if refresh_ctx is not None:
             valid, reason = self._refresh_request_state(view_id, refresh_ctx)
             if not valid:
@@ -2645,6 +2703,16 @@ class CanvasService:
                 aspect = map_aspect(data, source_id, model.axes, lengths=surface.drawing_lengths)
                 if aspect is not None:
                     model = replace(model, metadata={**(model.metadata or {}), "drawing_aspect": aspect})
+        if isinstance(model, DataSnapshot):
+            params = self._page_params_for(attached.page)
+            if "display_smoothing" in params:
+                from bandscope.core.display_style import normalize_display_smoothing
+
+                desired_smoothing = normalize_display_smoothing(params.get("display_smoothing"))
+                existing_meta = dict(model.metadata) if isinstance(model.metadata, Mapping) else {}
+                if existing_meta.get("display_smoothing") != desired_smoothing:
+                    existing_meta["display_smoothing"] = desired_smoothing
+                    model = replace(model, metadata=existing_meta)
         if isinstance(surface, BuiltinSurface3D) and isinstance(model, DataSnapshot):
             # 第 3 阶段 G3-008：页面参数 e_flipped 经既有页面参数 → 渲染模型 → 3D
             # 渲染面路径送达；3D 只把它当作相机翻转期望状态，不改动体素与轴数组。
@@ -3584,6 +3652,7 @@ class CanvasService:
             return
         if self._closed or self._ctx is None:
             return
+        self._invalidate_view_display_cache(view_id)
         try:
             self.request_refresh(str(view_id), cause="legacy", quality="exact")
         except CoreServiceFatalError:

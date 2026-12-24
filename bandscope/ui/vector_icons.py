@@ -146,6 +146,16 @@ def drawing_ratio_icon(color: str | None = None) -> QIcon:
     return svg_icon(svg)
 
 
+def display_smoothing_icon(color: str | None = None) -> QIcon:
+    """Soft-edge pixel/drop smoothing icon for the tri-state display smoothing tool."""
+    c = _color(color)
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3.2C8.4 7.7 5.6 11.1 5.6 14.3a6.4 6.4 0 0 0 12.8 0c0-3.2-2.8-6.6-6.4-11.1z"/>
+      <path d="M8.9 14.6a3.3 3.3 0 0 0 3.2 3.1" opacity="0.85"/>
+    </svg>'''
+    return svg_icon(svg)
+
+
 def icon_size(px: int = 18) -> QSize:
     return QSize(int(px), int(px))
 
@@ -173,6 +183,8 @@ def vector_icon(name: str, *, color: str | None = None, accent: str | None = Non
         return double_cube_plus_icon(color)
     if key == "drawing_ratio":
         return drawing_ratio_icon(color)
+    if key == "display_smoothing":
+        return display_smoothing_icon(color)
     raise ValueError(f"Unknown vector icon: {key!r}")
 
 
@@ -207,6 +219,7 @@ __all__ = [
     "cancel_icon",
     "check_icon",
     "cube_export_icon",
+    "display_smoothing_icon",
     "double_cube_plus_icon",
     "drawing_ratio_icon",
     "grip_dots_icon",

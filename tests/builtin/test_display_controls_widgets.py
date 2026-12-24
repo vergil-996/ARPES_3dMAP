@@ -168,6 +168,192 @@ class LevelsCardTests(_WidgetCase):
         self.assertEqual(card.get_selected_cmap(), "viridis")
 
 
+class ColormapAllViewsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = ensure_app()
+
+    def _build_env(self):
+        import copy
+        from types import SimpleNamespace
+
+        from bandscope.builtin.display_controls.state import DisplayControlsService
+        from bandscope.contracts.services import CORE_CANVAS, CORE_WORKSPACE, EXT_PAGE_TYPES
+
+        pages = {
+            "p-3d": SimpleNamespace(
+                page_id="p-3d",
+                page_kind="fake:3d",
+                source_id="src-1",
+                provenance={"params": {"colormap": "magma", "display_style": {"levels": (10.0, 40.0, 90.0), "colormap_range": (0.1, 0.9)}}},
+            ),
+            "p-2d": SimpleNamespace(
+                page_id="p-2d",
+                page_kind="fake:2d",
+                source_id="src-1",
+                provenance={"params": {"colormap": "viridis", "display_style": {"levels": (20.0, 50.0, 80.0), "colormap_range": (0.2, 0.8)}}},
+            ),
+            "p-dyn-2d": SimpleNamespace(
+                page_id="p-dyn-2d",
+                page_kind="fake:dynamic",
+                source_id="src-1",
+                provenance={"params": {"colormap": "plasma"}},
+            ),
+            "p-same": SimpleNamespace(
+                page_id="p-same",
+                page_kind="fake:2d",
+                source_id="src-1",
+                provenance={"params": {"colormap": "coolwarm"}},
+            ),
+            "p-1d": SimpleNamespace(
+                page_id="p-1d",
+                page_kind="fake:1d",
+                source_id="src-1",
+                provenance={"params": {"colormap": "magma"}},
+            ),
+            "p-custom": SimpleNamespace(
+                page_id="p-custom",
+                page_kind="fake:custom",
+                source_id="src-1",
+                provenance={"params": {"colormap": "magma"}},
+            ),
+            "p-closed": SimpleNamespace(
+                page_id="p-closed",
+                page_kind="fake:2d",
+                source_id="src-1",
+                provenance={"params": {"colormap": "magma"}},
+            ),
+        }
+        views = [
+            SimpleNamespace(view_id="v-3d-a", page_id="p-3d"),
+            SimpleNamespace(view_id="v-3d-b", page_id="p-3d"),
+            SimpleNamespace(view_id="v-2d", page_id="p-2d"),
+            SimpleNamespace(view_id="v-dyn", page_id="p-dyn-2d"),
+            SimpleNamespace(view_id="v-same", page_id="p-same"),
+            SimpleNamespace(view_id="v-1d", page_id="p-1d"),
+            SimpleNamespace(view_id="v-custom", page_id="p-custom"),
+            SimpleNamespace(view_id="v-empty", page_id=None),
+        ]
+
+        class _Workspace:
+            def __init__(self):
+                self.param_writes = []
+
+            def list_views(self):
+                return tuple(views)
+
+            def get_page(self, page_id):
+                return pages.get(str(page_id))
+
+            def update_page_params(self, page_id, params, *, recompute=True):
+                self.param_writes.append((str(page_id), copy.deepcopy(dict(params)), bool(recompute)))
+                page = pages.get(str(page_id))
+                if page is not None:
+                    page.provenance.setdefault("params", {}).update(copy.deepcopy(dict(params)))
+                return SimpleNamespace(ok=True, code="ok", message="updated")
+
+        class _Canvas:
+            def __init__(self):
+                self.refreshes = []
+
+            def request_refresh(self, view_id, **kwargs):
+                self.refreshes.append((str(view_id), dict(kwargs)))
+                return {"ok": True}
+
+        class _DynamicProvider:
+            page_kind = "fake:dynamic"
+            surface_kind = "custom_widget"
+
+            def surface_kind_for(self, _page):
+                return "2d"
+
+        providers = (
+            SimpleNamespace(page_kind="fake:3d", surface_kind="3d"),
+            SimpleNamespace(page_kind="fake:2d", surface_kind="2d"),
+            _DynamicProvider(),
+            SimpleNamespace(page_kind="fake:1d", surface_kind="1d"),
+            SimpleNamespace(page_kind="fake:custom", surface_kind="custom_widget"),
+        )
+        workspace = _Workspace()
+        canvas = _Canvas()
+
+        class _Ctx:
+            def get_service(self, service_id, *, required=False):
+                if service_id == CORE_WORKSPACE:
+                    return workspace
+                if service_id == CORE_CANVAS:
+                    return canvas
+                if required:
+                    raise KeyError(service_id)
+                return None
+
+            def contributions(self, ext_point):
+                if ext_point == EXT_PAGE_TYPES:
+                    return providers
+                return ()
+
+            def publish(self, _topic, _payload):
+                return None
+
+        service = DisplayControlsService(_Ctx(), plugin_id="builtin.display_controls")
+        self.addCleanup(service.close)
+        service.set_active("v-3d-a", "p-3d")
+        service.load_page_state("p-3d", pages["p-3d"].provenance["params"], view_id="v-3d-a")
+        service.load_page_state("p-2d", pages["p-2d"].provenance["params"], view_id="v-2d")
+        service.load_page_state("p-dyn-2d", pages["p-dyn-2d"].provenance["params"], view_id="v-dyn")
+        service.load_page_state("p-same", pages["p-same"].provenance["params"], view_id="v-same")
+        service.load_page_state("p-1d", pages["p-1d"].provenance["params"], view_id="v-1d")
+        service.load_page_state("p-custom", pages["p-custom"].provenance["params"], view_id="v-custom")
+        return service, workspace, canvas, pages
+
+    def test_levels_card_colormap_switch_applies_to_all_colormap_views_only(self):
+        service, workspace, canvas, pages = self._build_env()
+        parent = QWidget()
+        self.addCleanup(parent.deleteLater)
+        from bandscope.builtin.display_controls.widgets import LevelsCard
+
+        card = LevelsCard(parent, service=service)
+        card.bind_page("p-3d")
+        self.assertIn("所有使用色带的视图", card.colormap_selector.toolTip())
+
+        self.assertTrue(card.colormap_selector.set_colormap("coolwarm", notify=True))
+
+        written_pages = [pid for pid, _params, _recompute in workspace.param_writes]
+        self.assertEqual(written_pages, ["p-3d", "p-2d", "p-dyn-2d"])
+        for _pid, params, recompute in workspace.param_writes:
+            self.assertEqual(params, {"colormap": "coolwarm"})
+            self.assertFalse(recompute)
+
+        refreshed_views = [vid for vid, _kwargs in canvas.refreshes]
+        self.assertEqual(refreshed_views, ["v-3d-a", "v-3d-b", "v-2d", "v-dyn"])
+        for _vid, kwargs in canvas.refreshes:
+            self.assertEqual(kwargs.get("cause"), "colormap")
+            self.assertEqual(kwargs.get("quality"), "exact")
+            self.assertTrue(kwargs.get("display_only"))
+
+        # 非色带视图与未打开页面保持原样。
+        self.assertEqual(pages["p-1d"].provenance["params"]["colormap"], "magma")
+        self.assertEqual(pages["p-custom"].provenance["params"]["colormap"], "magma")
+        self.assertEqual(pages["p-closed"].provenance["params"]["colormap"], "magma")
+        self.assertEqual(service.colormap("p-3d"), "coolwarm")
+        self.assertEqual(service.colormap("p-2d"), "coolwarm")
+        self.assertEqual(service.colormap("p-dyn-2d"), "coolwarm")
+        self.assertEqual(service.colormap("p-same"), "coolwarm")
+
+        # 各视图自身色阶与输出区间不受影响。
+        self.assertEqual(service.display_style("p-3d")["levels"], (10.0, 40.0, 90.0))
+        self.assertEqual(service.display_style("p-3d")["colormap_range"], (0.1, 0.9))
+        self.assertEqual(service.display_style("p-2d")["levels"], (20.0, 50.0, 80.0))
+        self.assertEqual(service.display_style("p-2d")["colormap_range"], (0.2, 0.8))
+
+        # 显式单页 API set_colormap 仍保持按页隔离（供 Agent / 配方使用）。
+        workspace.param_writes.clear()
+        service.set_colormap("p-2d", "inferno")
+        self.assertEqual([pid for pid, _, _ in workspace.param_writes], ["p-2d"])
+        self.assertEqual(service.colormap("p-3d"), "coolwarm")
+        self.assertEqual(service.colormap("p-2d"), "inferno")
+
+
 class OpacityCardTests(_WidgetCase):
     def test_pchip_linear_step_and_interpolation_switch(self):
         self.state.set_active("view-1", "page-1")

@@ -339,6 +339,34 @@ def _calibration_from_info(coords, axis_specs) -> MomentumCalibration:
     )
 
 
+def _path_segment_range_entries(sample: Any) -> list[dict[str, Any]]:
+    """把采样段范围转换成持久化摘要；外部采样器可能不提供 start_k/end_k。"""
+    k_values = np.asarray(getattr(sample, "k", ()), dtype=np.float64).reshape(-1)
+    entries: list[dict[str, Any]] = []
+    for item in getattr(sample, "segments", ()) or ():
+        column_slice = getattr(item, "column_slice", None)
+        start = int(getattr(column_slice, "start", 0) or 0)
+        stop = int(getattr(column_slice, "stop", 0) or 0)
+        start_k = getattr(item, "start_k", None)
+        end_k = getattr(item, "end_k", None)
+        if (start_k is None or end_k is None) and k_values.size:
+            last = int(k_values.size - 1)
+            if start_k is None:
+                start_k = float(k_values[min(max(start, 0), last)])
+            if end_k is None:
+                end_k = float(k_values[min(max(stop - 1, 0), last)])
+        entries.append(
+            {
+                "index": int(getattr(item, "index", len(entries))),
+                "start": start,
+                "stop": stop,
+                "start_k": float(start_k) if start_k is not None else 0.0,
+                "end_k": float(end_k) if end_k is not None else 0.0,
+            }
+        )
+    return entries
+
+
 def compute_path_model(
     page,
     data,
@@ -346,6 +374,7 @@ def compute_path_model(
     *,
     cancel: Any = None,
     sampler_catalog: Any = None,
+    denoise_pipeline: Any = None,
 ):
     """按页面参数采样路径切片；返回 (snapshot, sample, model, meta)。"""
     params = page_params(page)
@@ -641,6 +670,9 @@ def compute_path_model(
         "path_nodes": [node.to_mapping() for node in model.nodes],
         "path_node_k": [float(v) for v in sample.node_k],
         "path_segments": [style.to_mapping() for style in model.segments],
+        "path_segment_ranges": _path_segment_range_entries(sample),
+        "path_k_trim": [int(k_trim[0]), int(k_trim[1])],
+        "path_e_trim": [int(e_trim[0]), int(e_trim[1])],
         "path_selected": list(model.selected),
         "path_show_guides": bool(model.show_guides),
         "path_show_labels": bool(model.show_labels),
@@ -665,6 +697,55 @@ def compute_path_model(
         "time_range": list(info["time_range"]) if info["time_range"] is not None else None,
         "crop_regions_applied": len(regions_3d) + len(regions_2d),
     }
+    # 在色阶/局部增强/分段样式计算之前应用本页 2D 去噪，确保调色阶与导出均基于去噪后数据
+    if denoise_pipeline is not None:
+        apply_fn = getattr(denoise_pipeline, "apply_page_transform", None)
+        pid = str(getattr(page, "page_id", "") or "")
+        if callable(apply_fn) and pid:
+            try:
+                probe = DataSnapshot(
+                    scope=DataScope.DISPLAYED_CURRENT,
+                    kind=DataKind.MAP_2D,
+                    source_id=str(info["source_id"] or ""),
+                    array=array,
+                    axes=(k_axis, e_axis),
+                    data_generation=int(info["data_generation"] or 0),
+                    page_id=pid,
+                    e_flipped=e_flipped,
+                    rotation_deg=rotation_deg,
+                    z_rotated=z_rotated,
+                    metadata=dict(base_metadata),
+                )
+                transformed = apply_fn(pid, probe)
+                if transformed is not None and getattr(transformed, "array", None) is not None:
+                    d_arr = np.asarray(transformed.array, dtype=np.float64)
+                    if d_arr.shape == array.shape:
+                        array = np.ascontiguousarray(d_arr)
+                        data_xy = np.ascontiguousarray(array.T)
+                        context_2d = dict(context_2d, data=data_xy)
+                        t_meta = getattr(transformed, "metadata", None)
+                        if isinstance(t_meta, Mapping):
+                            if "page_denoise_applied_id" in t_meta:
+                                base_metadata["page_denoise_applied_id"] = t_meta["page_denoise_applied_id"]
+                            if "denoise_execution" in t_meta:
+                                base_metadata["denoise_execution"] = copy.deepcopy(t_meta["denoise_execution"])
+                        # 同步更新分段渲染用的 intensity，使分段色阶也基于去噪后数据
+                        try:
+                            k_lo, k_hi = sorted((int(k_trim[0]), int(k_trim[1])))
+                            e_lo, e_hi = sorted((int(e_trim[0]), int(e_trim[1])))
+                            full_int = np.array(getattr(sample, "intensity", ()), dtype=np.float64, copy=True)
+                            if full_int.ndim == 2 and full_int[k_lo:k_hi + 1, e_lo:e_hi + 1].shape == data_xy.shape:
+                                full_int[k_lo:k_hi + 1, e_lo:e_hi + 1] = data_xy
+                                seg_list = []
+                                for seg in getattr(sample, "segments", ()) or ():
+                                    cs = getattr(seg, "column_slice", None)
+                                    seg_int = full_int[cs, :] if cs is not None else getattr(seg, "intensity", ())
+                                    seg_list.append(type(seg)(**{**seg.__dict__, "intensity": seg_int}) if hasattr(seg, "__dict__") else seg)
+                                sample = type(sample)(**{**sample.__dict__, "intensity": full_int, "segments": tuple(seg_list)}) if hasattr(sample, "__dict__") else sample
+                        except Exception:
+                            pass
+            except Exception:
+                pass
     metadata = integrate_metadata(
         params,
         array.shape,
@@ -805,12 +886,22 @@ class PathSliceProvider:
     owner_plugin_id = "builtin.slicing"
     context_menu_anchors = ("anchor:ctx.selection",)
 
-    def __init__(self, *, sampler_catalog: Any = None) -> None:
+    def __init__(self, *, sampler_catalog: Any = None, denoise_provider: Any = None) -> None:
         self.sampler = PathSliceSampler()
         self.sampler_catalog = sampler_catalog
+        self._denoise_provider = denoise_provider
         self.compute_calls = []
         self._samples: Dict[str, Tuple[Any, Any]] = {}
         self._controllers: Dict[str, PathPageController] = {}
+
+    def _denoise_service(self) -> Any:
+        provider = self._denoise_provider
+        if callable(provider):
+            try:
+                return provider()
+            except Exception:
+                return None
+        return provider
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = copy.deepcopy(dict(init_args.get("params") or {}))
@@ -827,7 +918,12 @@ class PathSliceProvider:
         page_id = str(getattr(page, "page_id", "") or "")
         self.compute_calls.append(page_id)
         snapshot, sample, model, _meta = compute_path_model(
-            page, data, self.sampler, cancel=cancel, sampler_catalog=self.sampler_catalog
+            page,
+            data,
+            self.sampler,
+            cancel=cancel,
+            sampler_catalog=self.sampler_catalog,
+            denoise_pipeline=self._denoise_service(),
         )
         self._samples[page_id] = (sample, model)
         for controller in list(self._controllers.values()):

@@ -889,6 +889,7 @@ class AgentDialog(QtWidgets.QDialog):
         self.sidebar_toggle.setProperty("compactIconButton", True)
         self.sidebar_toggle.setAutoDefault(False)
         self.sidebar_toggle.setDefault(False)
+        self.sidebar_toggle.setFocusPolicy(QtCore.Qt.NoFocus)
         self.sidebar_toggle.setCursor(QtCore.Qt.PointingHandCursor)
         theme.style_push_button(self.sidebar_toggle, "quiet")
         self.sidebar_toggle.setIconSize(QtCore.QSize(16, 16))

@@ -40,6 +40,7 @@ from .common import (
     axis_interval_params,
     home_slice_axis,
     index_to_physical,
+    page_params,
     source_settings,
 )
 from .path_pages import PathSliceProvider, compute_path_model
@@ -75,13 +76,18 @@ class SlicingRuntime:
         self.axis_provider = AxisIntegralProvider(
             workspace=lambda: self._workspace,
             snapshot_resolver=self._source_result_snapshot,
+            denoise_provider=self._denoise_pipeline,
         )
         self.axis_crop_provider = AxisIntegralCropProvider(
             workspace=lambda: self._workspace,
             snapshot_resolver=self._source_result_snapshot,
+            denoise_provider=self._denoise_pipeline,
         )
         self.sampler_catalog = PathSamplerCatalog(ctx)
-        self.path_provider = PathSliceProvider(sampler_catalog=self.sampler_catalog)
+        self.path_provider = PathSliceProvider(
+            sampler_catalog=self.sampler_catalog,
+            denoise_provider=self._denoise_pipeline,
+        )
         self.providers = [self.axis_provider, self.axis_crop_provider, self.path_provider]
         self.tool = PathSliceTool(self)
         self._preview_layers: Dict[str, Any] = {}
@@ -113,6 +119,14 @@ class SlicingRuntime:
     @property
     def shell(self):
         return self._shell
+
+    def _denoise_pipeline(self):
+        if self._ctx is None:
+            return None
+        try:
+            return self._ctx.get_service("builtin.denoise.pipeline", required=False)
+        except Exception:
+            return None
 
     def _publish(self, topic: str, payload: Dict[str, Any]) -> None:
         entry = (str(topic), dict(payload))
@@ -902,6 +916,7 @@ class SlicingRuntime:
         if frozen is None or coords is None:
             self._toast("warning", "当前显示的不是三维图，请先切到三维图再点这个按钮。")
             return []
+        source_params = page_params(source)
         receipts = []
         for raw_index in axis_indices:
             try:
@@ -933,6 +948,8 @@ class SlicingRuntime:
                 "source_title": str(getattr(source, "title", "") or ""),
                 "source_3d": copy.deepcopy(frozen),
             }
+            if "display_smoothing" in source_params:
+                params["display_smoothing"] = str(source_params["display_smoothing"])
             try:
                 receipt = self._workspace.create_page(
                     PAGE_KIND_AXIS_INTEGRAL,
@@ -1131,6 +1148,8 @@ class SlicingRuntime:
         if frozen_regions:
             path_source["crop_regions"] = frozen_regions
         new_params[PATH_SOURCE_KEY] = path_source
+        if "display_smoothing" in params:
+            new_params["display_smoothing"] = str(params["display_smoothing"])
         # 生成后退出选点工具并清除选点草稿与临时预览（底条/页面内容已固定）。
         source_page_id = str(getattr(page, "page_id", "") or "")
         source_views = self.view_ids_for_page(source_page_id)
@@ -1429,6 +1448,17 @@ class SlicingRuntime:
     def _on_workspace_page_created(self, payload=None) -> None:
         self.sync_strip()
         self.sync_actions()
+
+    def _on_denoise_ancestors_synced(self, payload=None) -> None:
+        page_id = str(payload.get("page_id") or "") if isinstance(payload, Mapping) else ""
+        if page_id:
+            self._context_cache.pop(page_id, None)
+        else:
+            self._context_cache.clear()
+        try:
+            self.path_provider.sampler.clear()
+        except Exception:
+            pass
 
     def _on_workspace_page_updated(self, payload=None) -> None:
         page = None

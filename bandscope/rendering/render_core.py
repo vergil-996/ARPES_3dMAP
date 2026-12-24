@@ -9,7 +9,11 @@ from pyvista.plotting.cube_axes_actor import make_axis_labels
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
 import bandscope.ui.theme as theme
-from bandscope.core.display_style import resolved_render_quality
+from bandscope.core.display_style import (
+    normalize_display_smoothing,
+    resolved_render_quality,
+    smoothing_2d_params,
+)
 from bandscope.processing.volume_intro import RevealCursor, glide_factor, reveal_factor
 from bandscope.processing import display_transfer
 from bandscope.rendering.color_mapping import LeveledColormap
@@ -704,13 +708,18 @@ def configure_volume_quality(volume, plotter, quality="exact", quality_config=No
         mapper.SetInteractiveAdjustSampleDistances(not explicit)
     if explicit:
         if publication:
-            factor = 0.25
+            if "jittering" in config:
+                factor = 0.25 if config["resting"] == "fine" else 0.5
+            else:
+                factor = 0.25
         elif interactive:
             factor = 2.0
         else:
             factor = 0.25 if config["resting"] == "fine" else 0.5
         spacing = tuple(float(value) for value in mapper.dataset.spacing)
         mapper.SetSampleDistance(display_transfer.display_unit_distance(spacing) * factor)
+    if hasattr(mapper, "SetUseJittering"):
+        mapper.SetUseJittering(bool(config.get("jittering", False)))
     interactor = getattr(plotter, "iren", None)
     native = getattr(interactor, "interactor", interactor)
     if native is not None:
@@ -1131,7 +1140,16 @@ class VisualEngine:
         return np.asarray(display_cmap(normalized, bytes=True), dtype=np.uint8)
 
     @staticmethod
-    def _write_2d_preview_rgba(ax, canvas, preview_rgba):
+    def _preview_resample_mode(smoothing="off"):
+        mode = normalize_display_smoothing(smoothing)
+        if mode == "soft":
+            return Image.Resampling.BILINEAR
+        if mode == "smooth":
+            return Image.Resampling.BICUBIC
+        return Image.Resampling.NEAREST
+
+    @staticmethod
+    def _write_2d_preview_rgba(ax, canvas, preview_rgba, *, smoothing="off"):
         """Write a preview directly into the Agg buffer, bypassing imshow."""
         try:
             frame = np.asarray(canvas.buffer_rgba())
@@ -1157,7 +1175,7 @@ class VisualEngine:
             scaled = np.asarray(
                 Image.fromarray(source[::-1]).resize(
                     (target_width, target_height),
-                    resample=Image.Resampling.NEAREST,
+                    resample=VisualEngine._preview_resample_mode(smoothing),
                 )
             )
             destination = frame[y0:y1, x0:x1]
@@ -1185,13 +1203,16 @@ class VisualEngine:
         display_cmap,
         level_info,
         extent,
+        *,
+        smoothing="off",
     ):
+        interpolation, resample = smoothing_2d_params(smoothing)
         image.set_data(preview_img)
         image.set_cmap(display_cmap)
         image.set_clim(level_info["black_value"], level_info["white_value"])
         image.set_extent(extent)
-        image.set_interpolation("nearest")
-        image.set_resample(False)
+        image.set_interpolation(interpolation)
+        image.set_resample(resample)
 
     @staticmethod
     def _blit_2d_preview(
@@ -1205,6 +1226,8 @@ class VisualEngine:
         level_info,
         extent,
         overlay_artists=(),
+        *,
+        smoothing="off",
     ):
         background = getattr(ax, "_arpes_preview_background", None)
         if (
@@ -1219,6 +1242,7 @@ class VisualEngine:
                 display_cmap,
                 level_info,
                 extent,
+                smoothing=smoothing,
             )
             canvas.draw_idle()
             return False
@@ -1229,6 +1253,7 @@ class VisualEngine:
                 ax,
                 canvas,
                 preview_rgba,
+                smoothing=smoothing,
             )
             if not used_direct_raster:
                 VisualEngine._configure_2d_preview_artist(
@@ -1237,6 +1262,7 @@ class VisualEngine:
                     display_cmap,
                     level_info,
                     extent,
+                    smoothing=smoothing,
                 )
                 ax.draw_artist(image)
 
@@ -1274,6 +1300,7 @@ class VisualEngine:
                 display_cmap,
                 level_info,
                 extent,
+                smoothing=smoothing,
             )
             canvas.draw_idle()
             return False
@@ -1403,6 +1430,7 @@ class VisualEngine:
         axis_title_positions=None,
         display_fields=None,
         aspect=None,
+        smoothing="off",
     ):
         """画 2D 图像；axis_titles 是 {"x": ..., "y": ...} 轴标题。
 
@@ -1480,6 +1508,8 @@ class VisualEngine:
             # 轴标题属于画面的一部分，但不是 ax.bbox 内的像素：标题一变就必须
             # 走整帧重绘，否则快速刷新会从旧底图里 blit 出过期的标签。
             resolved_aspect = None if aspect is None else float(aspect)
+            resolved_smoothing = normalize_display_smoothing(smoothing)
+            interpolation, resample = smoothing_2d_params(resolved_smoothing)
             render_signature = (
                 slice_info.get("mode", "slice"),
                 int(idx),
@@ -1487,6 +1517,7 @@ class VisualEngine:
                 VisualEngine._2d_title_signature(axis_titles),
                 display_fields is not None,
                 resolved_aspect,
+                resolved_smoothing,
             )
             image = getattr(ax, "_arpes_image", None)
             can_update = (
@@ -1527,21 +1558,20 @@ class VisualEngine:
                     level_info,
                     ext,
                     overlay_artists=overlay_artists,
+                    smoothing=resolved_smoothing,
                 )
 
             ax._arpes_preview_background = None
             ax._arpes_preview_background_signature = None
             display_cmap = VisualEngine._leveled_cmap(cmap, level_info)
-            # 正式图与预览图用同一种取样：最近邻、不重采样。屏幕像素与数据像素一一
-            # 对应，像素边缘保持硬边；样条平滑会把每个像素的边界抹开并带来轻微过冲，
-            # 不能当成分辨率提升。
+            # 正式图与预览图按当前页面三态平滑设置选择同一种取样。
             if can_update:
                 image.set_data(img)
                 image.set_cmap(display_cmap)
                 image.set_clim(level_info["black_value"], level_info["white_value"])
                 image.set_extent(ext)
-                image.set_interpolation("nearest")
-                image.set_resample(False)
+                image.set_interpolation(interpolation)
+                image.set_resample(resample)
                 VisualEngine._update_2d_colorbar(ax, image, level_info)
             else:
                 VisualEngine.clear_2d_colorbar(ax)
@@ -1552,8 +1582,8 @@ class VisualEngine:
                     aspect='auto',
                     origin='lower',
                     extent=ext,
-                    interpolation='nearest',
-                    resample=False,
+                    interpolation=interpolation,
+                    resample=resample,
                     vmin=level_info["black_value"],
                     vmax=level_info["white_value"],
                 )
@@ -1577,7 +1607,8 @@ class VisualEngine:
                 from bandscope.rendering.local_enhancement import draw_region_layers_2d, region_layers_2d
                 layers = region_layers_2d(display_fields, data, slice_info, coords)
                 ax._arpes_enhancement_images = draw_region_layers_2d(
-                    ax, layers, cmap, existing=existing_layers)
+                    ax, layers, cmap, existing=existing_layers,
+                    interpolation=interpolation, resample=resample)
                 ax.set_xlim(ext[0], ext[1])
                 ax.set_ylim(ext[2], ext[3])
                 colorbar = getattr(ax, "_arpes_colorbar", None)

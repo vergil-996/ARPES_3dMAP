@@ -162,9 +162,10 @@ class DenoiseActivationTests(unittest.TestCase):
         ]
         proxy.set_pipeline(nodes)
         exported = plugin.export_state()
-        self.assertEqual(exported["schema_version"], 1)
+        self.assertEqual(exported["schema_version"], 2)
         self.assertEqual(exported["nodes"][0]["id"], "g1")
         self.assertEqual(exported["nodes"][0]["params"]["sigma_kx"], 0.5)
+        self.assertIn("pages", exported)
 
         instance.deactivate()
         self.assertEqual(list(kernel.contributions(EXT_UI_SLOTS)), [])

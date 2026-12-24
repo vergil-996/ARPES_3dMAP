@@ -587,6 +587,7 @@ class SpectralAnalysisPlugin(BandScopePlugin):
         )
         self._providers = {provider.page_kind: provider for provider in providers}
         for provider in providers:
+            provider._ctx = ctx
             ctx.contribute(EXT_PAGE_TYPES, provider)
         for contribution in _slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
@@ -599,6 +600,7 @@ class SpectralAnalysisPlugin(BandScopePlugin):
         try:
             ctx.subscribe(CANVAS_CONTEXT_MENU_TOPIC, runtime.on_context_menu_requested)
             ctx.subscribe(CANVAS_CONTEXT_MENU_CLOSED_TOPIC, runtime.on_context_menu_closed)
+            ctx.subscribe("builtin.denoise.ancestors_synced", runtime.on_denoise_ancestors_synced)
         except Exception:
             pass
         for tool in make_agent_tools(runtime):

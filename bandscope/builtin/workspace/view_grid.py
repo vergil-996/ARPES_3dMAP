@@ -1125,7 +1125,10 @@ class ViewGrid(QWidget):
                     self._stage.raise_()
             for view_id in visible:
                 self._apply_snapshot_label(view_id)
-        for view_id, surface in list(self._surfaces.items()):
+        for view_id in visible:
+            surface = self._surfaces.get(view_id)
+            if surface is None:
+                continue
             if not _is_alive(surface):
                 self._surfaces.pop(view_id, None)
                 continue
@@ -1133,8 +1136,10 @@ class ViewGrid(QWidget):
                 surface.raise_()
             except RuntimeError:
                 self._surfaces.pop(view_id, None)
-        for header in self._headers.values():
-            header.raise_()
+        for view_id in visible:
+            header = self._headers.get(view_id)
+            if header is not None:
+                header.raise_()
         self._sync_frames()
         self.update()
 

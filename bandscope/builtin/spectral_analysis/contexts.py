@@ -751,10 +751,18 @@ def recompute_slice_dos_frozen(
     """按页面参数冻结的来源（选区 / 法向范围 / 裁剪链 / 扫描轴）重算 1D 曲线。"""
     if data is None or not isinstance(slice_source, Mapping):
         return None
+    own_page_id = str(getattr(page, "page_id", "") or "")
     source_page_id = slice_source.get("source_page_id") or params.get("source_page_id")
-    if not source_page_id:
+    if not source_page_id and not own_page_id:
         return None
-    raw_snapshot = data.capture_view_data(page_id=str(source_page_id), scope="source_raw")
+    capture_pid = own_page_id or str(source_page_id)
+    try:
+        raw_snapshot = data.capture_view_data(page_id=capture_pid, scope="source_raw")
+    except Exception:
+        if source_page_id and str(source_page_id) != capture_pid:
+            raw_snapshot = data.capture_view_data(page_id=str(source_page_id), scope="source_raw")
+        else:
+            raise
     template = slice_source.get("display_template")
     template = dict(template) if isinstance(template, Mapping) else {}
     template.setdefault("view", "3d")

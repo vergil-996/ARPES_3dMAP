@@ -394,6 +394,7 @@ def compute_axis_slice_model(
     cancel: Any = None,
     workspace: Any = None,
     snapshot_resolver: Any = None,
+    denoise_pipeline: Any = None,
 ):
     """计算轴积分结果快照与摘要；供提供者、导出与测试共用。"""
     params = page_params(page)
@@ -690,6 +691,27 @@ def compute_axis_slice_model(
         rotation_deg=rotation_deg, e_flipped=e_flipped, z_rotated=z_rotated,
         metadata=base_metadata,
     )
+    # 在色阶/局部增强（integrate_metadata）之前真正应用本页 2D 去噪，确保调色阶与导出均基于去噪后数据
+    if denoise_pipeline is not None:
+        apply_fn = getattr(denoise_pipeline, "apply_page_transform", None)
+        pid = str(getattr(page, "page_id", "") or "")
+        if callable(apply_fn) and pid:
+            try:
+                transformed = apply_fn(pid, snapshot_probe)
+                if transformed is not None and getattr(transformed, "array", None) is not None:
+                    denoised_arr = np.asarray(transformed.array)
+                    if denoised_arr.shape == snapshot_probe.array.shape:
+                        snapshot_probe = transformed
+                        result = np.ascontiguousarray(denoised_arr.T)
+                        context_2d = dict(context_2d, data=result)
+                        t_meta = getattr(transformed, "metadata", None)
+                        if isinstance(t_meta, Mapping):
+                            if "page_denoise_applied_id" in t_meta:
+                                base_metadata["page_denoise_applied_id"] = t_meta["page_denoise_applied_id"]
+                            if "denoise_execution" in t_meta:
+                                base_metadata["denoise_execution"] = copy.deepcopy(t_meta["denoise_execution"])
+            except Exception:
+                pass
     metadata = integrate_metadata(
         params,
         snapshot_probe.array.shape,
@@ -796,12 +818,27 @@ class _AxisIntegralBase:
     owner_plugin_id = "builtin.slicing"
     crop_page = False
 
-    def __init__(self, workspace: Any = None, snapshot_resolver: Any = None) -> None:
+    def __init__(
+        self,
+        workspace: Any = None,
+        snapshot_resolver: Any = None,
+        denoise_provider: Any = None,
+    ) -> None:
         self.compute_calls = []
         self.summaries: Dict[str, Any] = {}
         self._workspace = workspace
         #: 派生结果页的来源快照解析器（返回 None 时按原始体抓取）。
         self._snapshot_resolver = snapshot_resolver
+        self._denoise_provider = denoise_provider
+
+    def _denoise_service(self) -> Any:
+        provider = self._denoise_provider
+        if callable(provider):
+            try:
+                return provider()
+            except Exception:
+                return None
+        return provider
 
     def _workspace_service(self) -> Any:
         workspace = self._workspace
@@ -836,6 +873,7 @@ class _AxisIntegralBase:
             cancel=cancel,
             workspace=self._workspace_service(),
             snapshot_resolver=self._snapshot_resolver,
+            denoise_pipeline=self._denoise_service(),
         )
         self.summaries[str(getattr(page, "page_id", ""))] = summary
         return snapshot
@@ -893,6 +931,7 @@ class _AxisIntegralBase:
             crop_page=self.crop_page,
             workspace=self._workspace_service(),
             snapshot_resolver=self._snapshot_resolver,
+            denoise_pipeline=self._denoise_service(),
         )
         buffer = io.BytesIO()
         np.savez(

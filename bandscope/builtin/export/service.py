@@ -282,20 +282,36 @@ class ExportService:
             )
         if data_service is None:
             raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "数据服务不可用，无法抓取导出数据。")
+        def _with_page_denoise(snap: DataSnapshot) -> DataSnapshot:
+            pipeline = self._get_service(SERVICE_DENOISE_PIPELINE)
+            if pipeline is None or not pid:
+                return snap
+            fn = getattr(pipeline, "apply_page_transform", None)
+            if callable(fn):
+                try:
+                    out = fn(pid, snap)
+                    if isinstance(out, DataSnapshot):
+                        return out
+                except Exception:
+                    pass
+            return snap
+
         if scope_key == "displayed_current":
             try:
-                return data_service.capture_view_data(
+                snap = data_service.capture_view_data(
                     page_id=pid, scope="displayed_current", include_source_transforms=True
                 )
             except Exception:
-                return self._snapshot_for_page(page, provider, data_service)
+                snap = self._snapshot_for_page(page, provider, data_service)
+            return _with_page_denoise(snap)
         if scope_key == "page_raw":
             try:
-                return data_service.capture_view_data(
+                snap = data_service.capture_view_data(
                     page_id=pid, scope="page_raw", include_source_transforms=True
                 )
             except Exception:
-                return self._snapshot_for_page(page, provider, data_service)
+                snap = self._snapshot_for_page(page, provider, data_service)
+            return _with_page_denoise(snap)
         if scope_key == "source_processed":
             return data_service.capture_view_data(
                 page_id=pid, scope="source_raw", include_source_transforms=True
@@ -305,8 +321,10 @@ class ExportService:
             page_id=pid, scope="source_raw", include_source_transforms=False
         )
 
-    def _missing_denoise_steps_for_scope(self, scope: Optional[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """检查当前去噪管线是否存在未确认跳过的缺失启用步骤。"""
+    def _missing_denoise_steps_for_scope(
+        self, scope: Optional[str], *, page_id: Optional[str] = None
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """检查目标页面去噪管线是否存在未确认跳过的缺失启用步骤。"""
         if scope == "source_raw":
             return [], []
         pipeline = self._get_service(SERVICE_DENOISE_PIPELINE)
@@ -316,14 +334,27 @@ class ExportService:
         skipped_steps: List[Dict[str, Any]] = []
         try:
             exec_fn = getattr(pipeline, "execution_record", None)
-            exec_rec = exec_fn() if callable(exec_fn) else None
+            if callable(exec_fn):
+                try:
+                    exec_rec = exec_fn(page_id=page_id) if page_id else exec_fn()
+                except TypeError:
+                    exec_rec = exec_fn()
+            else:
+                exec_rec = None
             if isinstance(exec_rec, Mapping):
                 skipped_steps = list(exec_rec.get("skipped_steps") or ())
             unconfirmed_fn = getattr(pipeline, "has_unconfirmed_missing_steps", None)
             missing_fn = getattr(pipeline, "missing_enabled_nodes", None)
             if callable(unconfirmed_fn) and callable(missing_fn):
-                if unconfirmed_fn():
-                    missing_enabled = list(missing_fn() or ())
+                try:
+                    has_unconfirmed = unconfirmed_fn(page_id=page_id) if page_id else unconfirmed_fn()
+                except TypeError:
+                    has_unconfirmed = unconfirmed_fn()
+                if has_unconfirmed:
+                    try:
+                        missing_enabled = list((missing_fn(page_id=page_id) if page_id else missing_fn()) or ())
+                    except TypeError:
+                        missing_enabled = list(missing_fn() or ())
                 return missing_enabled, skipped_steps
             snap = pipeline.state_snapshot()
         except Exception:
@@ -386,7 +417,9 @@ class ExportService:
             code = exc.code.value if isinstance(exc, BandScopeError) else ErrorCode.INPUT_UNAVAILABLE.value
             return {"ok": False, "code": code, "message": str(exc)}
         meta = dict(getattr(snap, "metadata", None) or {})
-        missing_enabled, skipped_steps = self._missing_denoise_steps_for_scope(resolved_scope)
+        missing_enabled, skipped_steps = self._missing_denoise_steps_for_scope(
+            resolved_scope, page_id=str(page_id)
+        )
         return {
             "ok": True,
             "code": ErrorCode.OK.value,
@@ -499,6 +532,23 @@ class ExportService:
             snapshot.recipe_error = str(error or "missing scientific state")
         return snapshot
 
+    def _apply_page_denoise(self, page: Any, snapshot: Any) -> Any:
+        pid = str(getattr(page, "page_id", "") or "")
+        if not pid or not isinstance(snapshot, DataSnapshot):
+            return snapshot
+        pipeline = self._get_service(SERVICE_DENOISE_PIPELINE)
+        if pipeline is None:
+            return snapshot
+        fn = getattr(pipeline, "apply_page_transform", None)
+        if callable(fn):
+            try:
+                out = fn(pid, snapshot)
+                if isinstance(out, DataSnapshot):
+                    return out
+            except Exception:
+                pass
+        return snapshot
+
     def _publication_snapshot_for_page(self, page: Any, provider: Any, data_service: Any) -> Any:
         from bandscope.exporting.publication_models import PublicationSnapshot
 
@@ -524,7 +574,7 @@ class ExportService:
                 ErrorCode.INPUT_UNAVAILABLE,
                 f"页型 {getattr(page, 'page_kind', '')} 的结果不是只读快照，且提供者未实现公开出版快照契约。",
             )
-        data = self._snapshot_from_model(page, model, data_service)
+        data = self._apply_page_denoise(page, self._snapshot_from_model(page, model, data_service))
         from .publication_state import publication_snapshot_from_data as _freeze
 
         snapshot = _freeze(
@@ -543,7 +593,7 @@ class ExportService:
         cancel = None
         if callable(compute):
             model = compute(page, data_service, cancel)
-        return self._snapshot_from_model(page, model, data_service)
+        return self._apply_page_denoise(page, self._snapshot_from_model(page, model, data_service))
 
     def _snapshot_from_model(self, page: Any, model: Any, data_service: Any) -> DataSnapshot:
         if isinstance(model, DataSnapshot):
@@ -704,7 +754,9 @@ class ExportService:
                 )
         # 存在启用的缺失去噪步骤时，在用户明确确认跳过前阻止导出
         effective_scope = str(scope).strip() if scope is not None else None
-        missing_steps, _skipped = self._missing_denoise_steps_for_scope(effective_scope)
+        missing_steps, _skipped = self._missing_denoise_steps_for_scope(
+            effective_scope, page_id=str(page_id)
+        )
         if missing_steps and not allow_skip_missing:
             return self._fail(
                 ErrorCode.MISSING_STEP_CONFIRMATION,

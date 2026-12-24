@@ -455,13 +455,23 @@ class LevelsCard(QFrame):
         self.colormap_range_editor.set_colormap(name)
         if self._service is not None:
             try:
-                self._service.set_colormap(
-                    self._page_id,
-                    name,
-                    quality="exact",
-                    cause="colormap",
-                    display_only=True,
-                )
+                setter = getattr(self._service, "set_colormap_for_all_views", None)
+                if callable(setter):
+                    setter(
+                        name,
+                        page_id=self._page_id,
+                        quality="exact",
+                        cause="colormap",
+                        display_only=True,
+                    )
+                else:
+                    self._service.set_colormap(
+                        self._page_id,
+                        name,
+                        quality="exact",
+                        cause="colormap",
+                        display_only=True,
+                    )
             except Exception:
                 return
         self.style_changed.emit()
@@ -1329,6 +1339,141 @@ class ToolbarFlipButton(ActionButton):
             self.sync_from_service()
 
 
+class ToolbarSmoothingButton(ActionButton):
+    """``builtin.display_controls:smoothing``：白 / 灰 / 黑三态显示平滑工具按钮。
+
+    浅色主题：白（关闭）→ 灰（柔和）→ 黑（平滑）；
+    深色主题：反相（深底透明 → 中灰 → 亮白）。
+    不设置 ``buttonKind`` 与 ``checkable``，避免主题刷写或槽位二态记忆覆盖三态视觉。
+    """
+
+    _TOOLTIPS = {
+        "off": "显示平滑：关闭（硬边）· 点击切换为柔和",
+        "soft": "显示平滑：柔和（双线性 / 线性体插值）· 点击切换为平滑",
+        "smooth": "显示平滑：平滑（样条 / 精细体插值）· 点击关闭",
+    }
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        ctx: Any = None,
+        service: Optional[Any] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("display_tool_smoothing")
+        self._ctx = ctx
+        self._service = service
+        self._mode = "off"
+        self.setCheckable(False)
+        self.setProperty("workspaceChecked", True)
+        self.setProperty("compactIconButton", True)
+        self.setText("")
+        self.setAccessibleName("显示平滑")
+        self.setFixedSize(28, 26)
+        self.setIconSize(QSize(16, 16))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.clicked.connect(self._on_clicked)
+        self._cleanup = _bind_listener(service, self._on_state)
+        self.destroyed.connect(lambda *_args: self._cleanup())
+        self.sync_from_service()
+
+    def smoothing_mode(self) -> str:
+        return self._mode
+
+    def apply_theme(self) -> None:
+        self._apply_visual_state()
+
+    def _apply_visual_state(self) -> None:
+        from bandscope.ui.vector_icons import vector_icon
+
+        mode = self._mode
+        dark = theme.current_theme() == "dark"
+        if mode == "soft":
+            if dark:
+                bg, border, fg = "#666C77", "#7A818D", "#F2F4F7"
+                hover_bg, hover_border = "#747B87", "#8B929E"
+            else:
+                bg, border, fg = "#AEB3BC", "#8E95A0", "#1E2228"
+                hover_bg, hover_border = "#9DA3AE", "#767E8A"
+        elif mode == "smooth":
+            bg = theme.ACCENT
+            border = theme.ACCENT
+            fg = theme.ACCENT_ON
+            hover_bg = theme.ACCENT_HOVER
+            hover_border = theme.ACCENT_HOVER
+        else:
+            if dark:
+                bg, border, fg = "transparent", "transparent", theme.TEXT_2
+                hover_bg, hover_border = theme.BG_4, theme.BORDER_HEX
+            else:
+                bg, border, fg = "#FFFFFF", theme.BORDER_HEX, theme.TEXT_2
+                hover_bg, hover_border = "#F0F2F5", theme.TEXT_3
+        self.setProperty("smoothingState", mode)
+        self.setToolTip(self._TOOLTIPS.get(mode, self._TOOLTIPS["off"]))
+        self.setAccessibleName(f"显示平滑：{ {'off': '关闭', 'soft': '柔和', 'smooth': '平滑'}.get(mode, '关闭') }")
+        disabled_bg = theme.BG_3
+        disabled_fg = theme.TEXT_3
+        disabled_border = theme.BORDER
+        style = (
+            "QPushButton {"
+            f" background-color: {bg}; color: {fg}; border: 1px solid {border};"
+            f" border-radius: {theme.R_S}px; padding: 0; min-height: 24px; min-width: 26px;"
+            " }"
+            "QPushButton:hover {"
+            f" background-color: {hover_bg}; border-color: {hover_border};"
+            " }"
+            "QPushButton:focus {"
+            f" border: 1px solid {theme.TEXT_2};"
+            " }"
+            "QPushButton:disabled {"
+            f" background-color: {disabled_bg}; color: {disabled_fg};"
+            f" border: 1px solid {disabled_border};"
+            " }"
+        )
+        theme.set_stylesheet_if_changed(self, style)
+        icon_color = disabled_fg if not self.isEnabled() else fg
+        self.setIcon(vector_icon("display_smoothing", color=icon_color))
+        self.setIconSize(QSize(16, 16))
+        self.update()
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802 - Qt override
+        super().setEnabled(enabled)
+        self._apply_visual_state()
+
+    def sync_from_service(self) -> None:
+        from bandscope.core.display_style import normalize_display_smoothing
+
+        mode = "off"
+        if self._service is not None:
+            view_id = _active_view_id(self._ctx, self._service)
+            try:
+                getter = getattr(self._service, "display_smoothing", None)
+                if callable(getter):
+                    mode = normalize_display_smoothing(getter(view_id=view_id or None))
+            except Exception:
+                mode = "off"
+        self._mode = mode
+        self._apply_visual_state()
+
+    def _on_clicked(self, *_args: Any) -> None:
+        if self._service is None:
+            return
+        view_id = _active_view_id(self._ctx, self._service)
+        try:
+            cycler = getattr(self._service, "cycle_display_smoothing", None)
+            if callable(cycler):
+                self._mode = str(cycler(view_id=view_id or None) or "off")
+                self._apply_visual_state()
+        except Exception:
+            pass
+
+    def _on_state(self, event: str, payload: Mapping[str, Any]) -> None:
+        if event in ("active_changed", "display_smoothing_changed"):
+            self.sync_from_service()
+
+
 class ToolbarFocusButton(ActionButton):
     """``anchor:tool.focus``：「专注画布」，仅多视图显示并切换工作区放大态。"""
 
@@ -1428,6 +1573,7 @@ __all__ = [
     "ToolbarFlipButton",
     "ToolbarFocusButton",
     "ToolbarResetButton",
+    "ToolbarSmoothingButton",
     "ROTATION_DISABLED_REASON",
     "rotation_tooltip",
 

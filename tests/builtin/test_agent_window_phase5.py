@@ -125,6 +125,7 @@ class WindowLayoutSessionTests(Phase5AgentCase):
         self.assertTrue(sidebar.isVisible())
         self.assertEqual(sidebar.width(), 236)
         self.assertTrue(dialog.sidebar_toggle.isVisible())
+        self.assertEqual(dialog.sidebar_toggle.focusPolicy(), QtCore.Qt.NoFocus)
         self.assertFalse(dialog.sidebar_toggle.icon().isNull())
         self.assertFalse(dialog.sidebar_toggle.has_badge())
         self.assertIn("收起侧边栏", dialog.sidebar_toggle.toolTip())
@@ -141,19 +142,30 @@ class WindowLayoutSessionTests(Phase5AgentCase):
         self.assertIn("展开侧边栏", dialog.sidebar_toggle.toolTip())
         self.assertEqual(dialog.sidebar_toggle.accessibleName(), "展开侧边栏")
         self.assertIs(QtWidgets.QApplication.focusWidget(), dialog.input)
+        self.assertFalse(dialog.sidebar_toggle.hasFocus())
 
-        # Ctrl+B 快捷键可展开与再次收起。
+        # 点击展开时同样不会把焦点抢到切换按钮上。
+        dialog.sidebar_toggle.click()
+        self.app.processEvents()
+        self.assertFalse(dialog.is_sidebar_collapsed())
+        self.assertTrue(sidebar.isVisible())
+        self.assertEqual(sidebar.width(), 236)
+        self.assertFalse(dialog.sidebar_toggle.hasFocus())
+        self.assertIs(QtWidgets.QApplication.focusWidget(), dialog.input)
+
+        # Ctrl+B 快捷键可再次收起与展开。
+        dialog._sidebar_shortcut.activated.emit()
+        self.app.processEvents()
+        self.assertTrue(dialog.is_sidebar_collapsed())
+        self.assertFalse(sidebar.isVisible())
+        self.assertIn("展开侧边栏", dialog.sidebar_toggle.toolTip())
+
         dialog._sidebar_shortcut.activated.emit()
         self.app.processEvents()
         self.assertFalse(dialog.is_sidebar_collapsed())
         self.assertTrue(sidebar.isVisible())
         self.assertEqual(sidebar.width(), 236)
         self.assertIn("收起侧边栏", dialog.sidebar_toggle.toolTip())
-
-        dialog._sidebar_shortcut.activated.emit()
-        self.app.processEvents()
-        self.assertTrue(dialog.is_sidebar_collapsed())
-        self.assertFalse(sidebar.isVisible())
 
     def test_sidebar_collapse_persistence_and_narrow_geometry_restore(self):
         dialog = self.make_dialog()

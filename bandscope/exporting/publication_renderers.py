@@ -902,20 +902,53 @@ def _initial_margins(style_params) -> Dict[str, float]:
 
 
 def render_path_slice_publication(snapshot, style, overrides, options, dpi: int) -> Figure:
+    from bandscope.exporting.publication_models import recommended_path_slice_size_mm
+
     params = _font_style_params(style, overrides)
     family = "2d"
-    width_mm = float(options.width_mm)
-    height_mm = options.resolved_height_mm(family)
+    if options.height_mm is None and snapshot.payload.get("aspect") is not None:
+        width_mm, height_mm = recommended_path_slice_size_mm(
+            snapshot, base_width_mm=float(options.width_mm)
+        )
+    else:
+        width_mm = float(options.width_mm)
+        height_mm = options.resolved_height_mm(family)
     fig = _new_figure(width_mm, height_mm, dpi, bool(options.transparent))
     ax = fig.add_axes([0.15, 0.15, 0.7, 0.7])
     energy = np.asarray(snapshot.payload["energy"], dtype=np.float64)
-    for segment in snapshot.payload["path_segments"]:
-        ax.pcolormesh(
-            axis_edges(segment["k"]), axis_edges(energy),
-            np.asarray(segment["rgba"], dtype=np.float64),
-            shading="auto", rasterized=True,
-        )
     ext = [float(value) for value in snapshot.payload["extent"]]
+    from bandscope.core.display_style import normalize_display_smoothing, smoothing_2d_params
+    from bandscope.rendering.path_slice import (
+        is_uniform_axis,
+        resample_rgba_to_uniform_grid,
+        stitch_path_segments_rgba,
+    )
+
+    smoothing_mode = normalize_display_smoothing(snapshot.payload.get("display_smoothing"))
+    is_vector = str(getattr(options, "fmt", "png") or "png").strip().lower() in ("pdf", "svg", "ai")
+    if smoothing_mode == "off" and not is_vector:
+        for segment in snapshot.payload["path_segments"]:
+            ax.pcolormesh(
+                axis_edges(segment["k"]), axis_edges(energy),
+                np.asarray(segment["rgba"], dtype=np.float64),
+                shading="auto", rasterized=True,
+            )
+    else:
+        stitched_k, stitched_rgba = stitch_path_segments_rgba(snapshot.payload["path_segments"])
+        if stitched_k.size and stitched_rgba.size:
+            if not is_uniform_axis(stitched_k) or not is_uniform_axis(energy):
+                stitched_rgba = resample_rgba_to_uniform_grid(stitched_rgba, stitched_k, energy)
+            interpolation, resample = smoothing_2d_params(smoothing_mode, vector_export=is_vector)
+            k_edges = axis_edges(stitched_k)
+            y_lo, y_hi = sorted((ext[2], ext[3]))
+            ax.imshow(
+                stitched_rgba,
+                extent=(float(k_edges[0]), float(k_edges[-1]), y_lo, y_hi),
+                origin="lower",
+                aspect="auto",
+                interpolation=interpolation,
+                resample=resample,
+            )
     ax.set_xlim(ext[0], ext[1])
     ax.set_ylim(ext[2], ext[3])
     max_ticks = int(overrides.get("axis_nticks", params.get("max_major_ticks", 5)))
@@ -923,18 +956,23 @@ def render_path_slice_publication(snapshot, style, overrides, options, dpi: int)
     _style_axes_frame(ax, params, overrides, family)
     ax.set_xticks([])
     ink = params.get("ink_color", "#000000")
+    x_min, x_max = min(ext[0], ext[1]) - 1e-9, max(ext[0], ext[1]) + 1e-9
     if snapshot.payload.get("show_guides"):
         for position in snapshot.payload["node_k"]:
-            ax.axvline(float(position), color=ink, linestyle=(0, (4, 4)), linewidth=0.55, alpha=0.65)
+            pos = float(position)
+            if x_min <= pos <= x_max:
+                ax.axvline(pos, color=ink, linestyle=(0, (4, 4)), linewidth=0.55, alpha=0.65)
     if snapshot.payload.get("show_labels"):
         transform = ax.get_xaxis_transform()
         for position, name in zip(snapshot.payload["node_k"], snapshot.payload["node_names"]):
-            ax.text(
-                float(position), -0.035, str(name), transform=transform,
-                ha="center", va="top", color=ink,
-                fontsize=float(params.get("tick_label_size", 6.0)),
-                fontfamily=params.get("font_family", "DejaVu Sans"), clip_on=False,
-            )
+            pos = float(position)
+            if x_min <= pos <= x_max:
+                ax.text(
+                    pos, -0.035, str(name), transform=transform,
+                    ha="center", va="top", color=ink,
+                    fontsize=float(params.get("tick_label_size", 6.0)),
+                    fontfamily=params.get("font_family", "DejaVu Sans"), clip_on=False,
+                )
     xlabel, ylabel = resolve_axis_labels(snapshot, overrides)
     _style_axis_labels(ax, params, xlabel, ylabel)
     ax.xaxis.labelpad = 18 if snapshot.payload.get("show_labels") else 6
@@ -991,6 +1029,11 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
     fig = _new_figure(width_mm, height_mm, dpi, bool(options.transparent))
     ax = fig.add_axes([0.15, 0.15, 0.7, 0.7])
 
+    from bandscope.core.display_style import normalize_display_smoothing, smoothing_2d_params
+
+    smoothing_mode = normalize_display_smoothing(snapshot.payload.get("display_smoothing"))
+    is_vector = str(getattr(options, "fmt", "png") or "png").strip().lower() in ("pdf", "svg", "ai")
+    interpolation, resample = smoothing_2d_params(smoothing_mode, vector_export=is_vector)
     frozen_aspect = snapshot.payload.get("aspect")
     image = ax.imshow(
         img,
@@ -998,7 +1041,8 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
         aspect="auto" if frozen_aspect is None else float(frozen_aspect),
         origin="lower",
         extent=ext,
-        interpolation="spline16",   # 出版导出沿用样条平滑；主视图已改为最近邻硬边
+        interpolation=interpolation,
+        resample=resample,
         vmin=float(level_info["black_value"]),
         vmax=float(level_info["white_value"]),
     )
@@ -1007,9 +1051,9 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
         # 截图只保留增强后的着色通道。区域轮廓、编号/图例与区域色带都是
         # 主视图的交互提示，不能进入出版图片。
         from bandscope.rendering.local_enhancement import draw_region_layers_2d
-        # 叠加层与导出底图保持同一种取样（主视图的最近邻不带到导出里）。
+        # 叠加层与导出底图保持同一种取样。
         draw_region_layers_2d(ax, enhancement["layers"], snapshot.cmap_name,
-                              interpolation="spline16", resample=True)
+                              interpolation=interpolation, resample=resample)
     ax.set_xlim(ext[0], ext[1])
     ax.set_ylim(ext[2], ext[3])
 

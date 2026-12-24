@@ -23,7 +23,7 @@ from bandscope.contracts.services import (
     EXT_PAGE_TYPES,
     EXT_UI_SLOTS,
 )
-from bandscope.contracts.ui import SlotContribution, VisibilityPredicate
+from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
 
 PLUGIN_ID = "builtin.display_controls"
 PLUGIN_VERSION = "2.0.0"
@@ -122,6 +122,12 @@ def create_flip_button(parent, ctx):
     return ToolbarFlipButton(parent, ctx=ctx, service=_resolve_state(ctx))
 
 
+def create_smoothing_button(parent, ctx):
+    from bandscope.builtin.display_controls.widgets import ToolbarSmoothingButton
+
+    return ToolbarSmoothingButton(parent, ctx=ctx, service=_resolve_state(ctx))
+
+
 def create_focus_button(parent, ctx):
     from bandscope.builtin.display_controls.widgets import ToolbarFocusButton
 
@@ -198,6 +204,15 @@ def build_slot_contributions():
             widget_factory=create_flip_button,
         ),
         SlotContribution(
+            item_id="builtin.display_controls:smoothing",
+            slot_id="canvas.floating_toolbar",
+            anchor=AnchorSpec(relative_to="anchor:tool.flip", position="after"),
+            order=20.0,
+            when=VisibilityPredicate(predicate=_has_page_view),
+            enabled_when=VisibilityPredicate(view_kinds=("2d", "3d")),
+            widget_factory=create_smoothing_button,
+        ),
+        SlotContribution(
             item_id="anchor:tool.rotation",
             slot_id="canvas.floating_toolbar",
             order=30.0,
@@ -251,6 +266,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
         style = state.display_style(page_id) if page_id and hasattr(state, "display_style") else {}
         cmap = state.colormap(page_id) if page_id else ""
         flipped = state.e_flipped(page_id=page_id, view_id=view_id) if hasattr(state, "e_flipped") else False
+        smoothing = state.display_smoothing(page_id=page_id, view_id=view_id) if hasattr(state, "display_smoothing") else "off"
         return {
             "ok": True,
             "code": "ok",
@@ -259,6 +275,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
             "camera_pose": dict(pose) if isinstance(pose, Mapping) else None,
             "colormap": cmap,
             "e_flipped": bool(flipped),
+            "display_smoothing": str(smoothing),
             "display_style": dict(style) if isinstance(style, Mapping) else {},
         }
 
@@ -305,6 +322,8 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
             state.set_colormap(page_id, str(body["colormap"]))
         if "e_flipped" in body and body["e_flipped"] is not None:
             state.set_e_flipped(bool(body["e_flipped"]), page_id=page_id, view_id=view_id or None)
+        if "display_smoothing" in body and body["display_smoothing"] is not None:
+            state.set_display_smoothing(str(body["display_smoothing"]), page_id=page_id, view_id=view_id or None)
         return get_view_state_handler({"view_id": view_id, "page_id": page_id})
 
     target_props = {
@@ -370,6 +389,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
                     "levels": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                     "colormap": {"type": "string"},
                     "e_flipped": {"type": "boolean"},
+                    "display_smoothing": {"type": "string", "enum": ["off", "soft", "smooth"]},
                 },
                 "required": [],
                 "additionalProperties": False,
@@ -403,7 +423,7 @@ class DisplayControlsPlugin(BandScopePlugin):
         state.colormap_catalog.register_with_kernel(ctx)
         ctx.register_service(STATE_SERVICE_ID, state, version="2.0")
         ctx.subscribe(EVENT_KERNEL_EXTENSIONS_CHANGED, self._on_extensions_changed)
-        ctx.contribute(EXT_PAGE_TYPES, HomePageProvider())
+        ctx.contribute(EXT_PAGE_TYPES, HomePageProvider(ctx=ctx))
         for contribution in build_slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
         for tool in build_agent_tools(ctx, state):
@@ -736,5 +756,6 @@ __all__ = [
     "create_rotation_dial",
     "create_reset_button",
     "create_flip_button",
+    "create_smoothing_button",
     "create_focus_button",
 ]

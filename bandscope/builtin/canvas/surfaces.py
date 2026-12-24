@@ -460,21 +460,23 @@ class _MapAxisLocator(AutoLocator):
         return "0" if abs(value) <= tolerance else f"{value:.6g}"
 
 
-def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma", aspect="auto"):
+def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma", aspect="auto", smoothing: str = "off"):
     """在归一化坐标轴上按可见域的高宽比画 2D 图（含 E 翻转与 Z 旋转）。"""
     from matplotlib.transforms import Affine2D
+    from bandscope.core.display_style import smoothing_2d_params
 
     data = np.asarray(array, dtype=np.float64)
     if data.ndim != 2:
         raise ValueError("2D 渲染需要二维数组")
     display_data = np.flipud(data) if transform.e_flipped else data
+    interpolation, resample = smoothing_2d_params(smoothing)
     image = ax.imshow(
         display_data,
         origin="lower",
         extent=(0.0, 1.0, 0.0, 1.0),
         aspect=aspect,
-        interpolation="nearest",
-        resample=False,
+        interpolation=interpolation,
+        resample=resample,
         cmap=cmap,
     )
     theta = float(transform.rotation_deg) % 360.0
@@ -487,22 +489,24 @@ def draw_map_image(ax, array, transform: Map2DTransform, *, cmap: str = "magma",
     return image
 
 
-def draw_map_rgba(ax, rgba, transform: Map2DTransform, *, aspect="auto"):
+def draw_map_rgba(ax, rgba, transform: Map2DTransform, *, aspect="auto", smoothing: str = "off"):
     """用预映射的 RGBA 图像绘制 2D 图（保留 E 翻转与旋转）。"""
     from matplotlib.transforms import Affine2D
+    from bandscope.core.display_style import smoothing_2d_params
 
     display = np.asarray(rgba)
     if display.ndim != 3 or display.shape[2] != 4:
         raise ValueError("RGBA 渲染需要 (ny, nx, 4) 数组")
     if transform.e_flipped:
         display = np.flipud(display)
+    interpolation, resample = smoothing_2d_params(smoothing)
     image = ax.imshow(
         display,
         origin="lower",
         extent=(0.0, 1.0, 0.0, 1.0),
         aspect=aspect,
-        interpolation="nearest",
-        resample=False,
+        interpolation=interpolation,
+        resample=resample,
     )
     theta = float(transform.rotation_deg) % 360.0
     if abs(theta) > 1e-12:
@@ -740,6 +744,7 @@ class BuiltinSurface2D:
         )
         self._slice_locator_host: Any = None
         self._e_flipped = False
+        self._display_smoothing = "off"
         self._z_rotated = False
         self._rotation_deg = 0.0
         self._transform: Optional[Map2DTransform] = None
@@ -1204,6 +1209,9 @@ class BuiltinSurface2D:
         if metadata.get("rotation_applied"):
             rotation_deg = 0.0
             z_rotated = False
+        from bandscope.core.display_style import normalize_display_smoothing
+
+        smoothing = normalize_display_smoothing(metadata.get("display_smoothing"))
         self.render_metadata = dict(metadata)
         self.display_style = metadata.get("display_style")
         self.enhancement = metadata.get("enhancement") or metadata.get("local_enhancement")
@@ -1228,6 +1236,7 @@ class BuiltinSurface2D:
         if (rotation_preview and record is not None and len(self.ax.images) == 1
                 and not rotation_deg and not z_rotated and not self._rotation_deg
                 and self._e_flipped == e_flipped and record["cmap"] == cmap
+                and self._display_smoothing == smoothing
                 and (record["rgba"] is None) == (rgba is None)
                 and np.array_equal(record["x_values"], x_values)
                 and np.array_equal(record["y_values"], y_values)):
@@ -1237,7 +1246,8 @@ class BuiltinSurface2D:
             if rgba is None:
                 image.autoscale()
             record.update(array=array.copy(), rgba=rgba, metadata=self.render_metadata,
-                          display_style=self.display_style, enhancement=self.enhancement)
+                          display_style=self.display_style, enhancement=self.enhancement,
+                          display_smoothing=smoothing)
             self._tooltip.clear(redraw=False)
             self.canvas.draw_idle()
             return
@@ -1255,6 +1265,7 @@ class BuiltinSurface2D:
             y_label=self._axis_label(axes[1]),
             x_key=self._axis_keys[0],
             y_key=self._axis_keys[1],
+            smoothing=smoothing,
         )
 
     def render_map_arrays(
@@ -1274,6 +1285,7 @@ class BuiltinSurface2D:
         name: str = "",
         x_key: Optional[str] = None,
         y_key: Optional[str] = None,
+        smoothing: Optional[str] = None,
     ) -> None:
         data = np.asarray(array, dtype=np.float64)
         x_arr = np.asarray(x_values, dtype=np.float64).reshape(-1)
@@ -1289,10 +1301,16 @@ class BuiltinSurface2D:
             e_flipped=bool(e_flipped),
             rotation_deg=effective_rotation,
         )
+        from bandscope.core.display_style import normalize_display_smoothing
+
+        metadata_map = dict(metadata) if isinstance(metadata, Mapping) else {}
+        resolved_smoothing = normalize_display_smoothing(
+            metadata_map.get("display_smoothing") if smoothing is None else smoothing
+        )
         self._e_flipped = transform.e_flipped
+        self._display_smoothing = resolved_smoothing
         self._rotation_deg = transform.rotation_deg
         self._z_rotated = bool(z_rotated) or abs(transform.rotation_deg % 360.0 - 90.0) < 1e-9
-        metadata_map = dict(metadata) if isinstance(metadata, Mapping) else {}
         axis_keys = (
             str(x_key if x_key is not None else (self._axis_keys or ("X", "Y"))[0]).upper(),
             str(y_key if y_key is not None else (self._axis_keys or ("X", "Y"))[1]).upper(),
@@ -1306,6 +1324,7 @@ class BuiltinSurface2D:
             "rgba": None if rgba is None else np.asarray(rgba).copy(),
             "metadata": metadata_map,
             "display_style": metadata_map.get("display_style"),
+            "display_smoothing": resolved_smoothing,
             "enhancement": metadata_map.get("enhancement") or metadata_map.get("local_enhancement"),
             "x_label": x_label,
             "y_label": y_label,
@@ -1323,9 +1342,9 @@ class BuiltinSurface2D:
 
         aspect = unit_box_aspect(metadata_map.get("drawing_aspect"), x_arr, y_arr)
         if rgba is not None:
-            draw_map_rgba(self.ax, rgba, transform, aspect=aspect)
+            draw_map_rgba(self.ax, rgba, transform, aspect=aspect, smoothing=resolved_smoothing)
         else:
-            draw_map_image(self.ax, data, transform, cmap=cmap, aspect=aspect)
+            draw_map_image(self.ax, data, transform, cmap=cmap, aspect=aspect, smoothing=resolved_smoothing)
         if aspect != "auto":
             # 图像翻转时刻度随像素一起反向。旋转不改变图框的两根基轴。
             for axis, values in ((self.ax.xaxis, x_arr),
@@ -1737,6 +1756,8 @@ class BuiltinSurface3D:
         self._suppress_next_context_menu = False
         self._event_bridge: Any = None
         self._quality_config: Any = None
+        self._display_smoothing: str = "off"
+        self._has_explicit_smoothing: bool = False
         self._axis_title_state = (
             axis_title_state if isinstance(axis_title_state, AxisTitleState) else AxisTitleState()
         )
@@ -1881,6 +1902,8 @@ class BuiltinSurface3D:
         # 新页首次出图从基础相机重新取景，翻转状态随新页快照重新判定（G3-008）。
         self._e_flip_desired = False
         self._e_flip_applied = False
+        self._display_smoothing = "off"
+        self._has_explicit_smoothing = False
         self._stored_camera_pose_key = _CAMERA_POSE_UNSET
 
     def set_show_axes(self, show_axes: Any) -> None:
@@ -2437,6 +2460,12 @@ class BuiltinSurface3D:
             self._stored_camera_pose_key = pose_key
             self.camera_pose = meta_pose
         self._e_flip_desired = bool(getattr(snapshot, "e_flipped", False))
+        from bandscope.core.display_style import DISPLAY_SMOOTHING_KEY, normalize_display_smoothing
+
+        self._has_explicit_smoothing = DISPLAY_SMOOTHING_KEY in self.render_metadata
+        self._display_smoothing = normalize_display_smoothing(
+            self.render_metadata.get(DISPLAY_SMOOTHING_KEY)
+        )
         try:
             rotation_value = self.render_metadata.get(
                 "rotation_deg", getattr(snapshot, "rotation_deg", 0.0)
@@ -2754,13 +2783,19 @@ class BuiltinSurface3D:
             return False
         actor = session.volume
         try:
+            from bandscope.core.display_style import effective_volume_quality
             from bandscope.rendering.render_core import configure_volume_quality
 
             if self._rotation_preview_actor is None:
                 self._rotation_preview_actor = (actor, actor.GetOrigin(), actor.GetOrientation())
             actor.SetOrigin(*session.grid.GetCenter())
             actor.SetOrientation(0.0, 0.0, float(angle) - self.rotation_deg)
-            configure_volume_quality(actor, self.plotter, "preview", self._quality_config)
+            effective_quality = (
+                effective_volume_quality(self._quality_config, self._display_smoothing)
+                if self._has_explicit_smoothing
+                else self._quality_config
+            )
+            configure_volume_quality(actor, self.plotter, "preview", effective_quality)
             self._render_plotter()
             return True
         except Exception:
@@ -2795,6 +2830,13 @@ class BuiltinSurface3D:
         volume_data = self._rotate_display_volume(np.asarray(volume))
         display_fields = self._enhancement_fields_for(volume_data)
         render_context = self._render_context_for(tuple(int(size) for size in np.asarray(volume_data).shape))
+        from bandscope.core.display_style import effective_volume_quality
+
+        effective_quality = (
+            effective_volume_quality(self._quality_config, self._display_smoothing)
+            if self._has_explicit_smoothing
+            else self._quality_config
+        )
         try:
             kwargs: Dict[str, Any] = {
                 "show_axes": bool(self._show_axes),
@@ -2802,7 +2844,7 @@ class BuiltinSurface3D:
                 "axis_titles": render_context.get("axis_titles"),
                 "cmap": cmap,
                 "quality": str(quality or "exact"),
-                "quality_config": self._quality_config,
+                "quality_config": effective_quality,
                 "data_bounds": render_context.get("data_bounds"),
                 "full_shape": render_context.get("full_shape"),
                 "spacing": render_context.get("spacing"),

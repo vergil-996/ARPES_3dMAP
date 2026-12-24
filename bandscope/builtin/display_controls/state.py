@@ -37,8 +37,12 @@ from bandscope.core.camera_pose import (
     wrap_signed_degrees,
 )
 from bandscope.core.display_style import (
+    DISPLAY_SMOOTHING_KEY,
     INDEPENDENT_MODE,
+    SMOOTHING_OFF,
     new_display_style,
+    next_display_smoothing,
+    normalize_display_smoothing,
     normalize_opacity_points,
     resolved_display_style,
     with_display_mode,
@@ -331,6 +335,7 @@ class DisplayControlsService:
         self._histogram_stale_ignored = 0
         self._camera_poses: Dict[str, Dict[str, float]] = {}
         self._flipped: Dict[str, bool] = {}
+        self._smoothing: Dict[str, str] = {}
         self._rotations: Dict[str, RotationController] = {}
         # 旋转可用性缓存：数据服务代理未授权 drawing_ratio 时，由旋转控件按数据插件
         # 公开同步的启用状态回填，保证 rotation_allowed 与 UI 禁用状态一致。
@@ -383,6 +388,7 @@ class DisplayControlsService:
             self._histogram_tokens.clear()
             self._camera_poses.clear()
             self._flipped.clear()
+            self._smoothing.clear()
             self._rotations.clear()
             self._rotation_availability.clear()
             self._intervals.clear()
@@ -707,6 +713,21 @@ class DisplayControlsService:
                         "page_id": key,
                         "view_id": str(view_id or ""),
                         "flipped": flipped_value,
+                        "echo": True,
+                    },
+                )
+        if DISPLAY_SMOOTHING_KEY in params:
+            smoothing_value = normalize_display_smoothing(params.get(DISPLAY_SMOOTHING_KEY))
+            with self._lock:
+                changed_smooth = self._smoothing.get(key, SMOOTHING_OFF) != smoothing_value
+                self._smoothing[key] = smoothing_value
+            if changed_smooth:
+                self._notify(
+                    "display_smoothing_changed",
+                    {
+                        "page_id": key,
+                        "view_id": str(view_id or ""),
+                        "mode": smoothing_value,
                         "echo": True,
                     },
                 )
@@ -1312,6 +1333,104 @@ class DisplayControlsService:
         with self._lock:
             return str(self._colormaps.get(key, DEFAULT_COLORMAP) or DEFAULT_COLORMAP)
 
+    def _surface_kind_for_page(self, page: Any) -> Optional[str]:
+        """解析页面渲染面类型（``surface_kind_for(page)`` 优先，回退 ``surface_kind``）。"""
+        if page is None:
+            return None
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        page_kind = str(getattr(page, "page_kind", "") or "")
+        if not page_kind:
+            return None
+        try:
+            contributions = ctx.contributions(EXT_PAGE_TYPES) or ()
+        except Exception:
+            return None
+        for item in contributions:
+            if str(getattr(item, "page_kind", "") or "") != page_kind:
+                continue
+            resolver = getattr(item, "surface_kind_for", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(page)
+                except Exception:
+                    resolved = None
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            static_kind = str(getattr(item, "surface_kind", "") or "").strip()
+            return static_kind or None
+        return None
+
+    def _colormap_page_ids(self, fallback_page_id: Optional[str] = None) -> List[str]:
+        """收集当前所有使用色带的打开视图所绑定的去重 ``page_id`` 列表（保持顺序）。"""
+        fallback_key = self._page_key(
+            fallback_page_id if fallback_page_id is not None else self._active_page_id
+        )
+        page_ids: List[str] = []
+        seen: set = set()
+        workspace = self._service(CORE_WORKSPACE)
+        if workspace is not None:
+            try:
+                views = list(workspace.list_views() or ())
+            except Exception:
+                views = []
+            for view in views:
+                pid = self._page_key(getattr(view, "page_id", None))
+                if not pid or pid in seen:
+                    continue
+                page = self._workspace_page(pid)
+                surface_kind = self._surface_kind_for_page(page)
+                if surface_kind is not None:
+                    if surface_kind not in ("2d", "3d"):
+                        continue
+                elif pid != fallback_key:
+                    continue
+                seen.add(pid)
+                page_ids.append(pid)
+        if fallback_key and fallback_key not in seen:
+            page = self._workspace_page(fallback_key)
+            surface_kind = self._surface_kind_for_page(page)
+            if surface_kind is None or surface_kind in ("2d", "3d"):
+                page_ids.append(fallback_key)
+        return page_ids
+
+    def set_colormap_for_all_views(
+        self,
+        name: Any,
+        *,
+        page_id: Optional[str] = None,
+        quality: str = "exact",
+        cause: str = "colormap",
+        display_only: bool = True,
+    ) -> str:
+        """将色带切换应用到当前所有使用色带的打开视图（按 ``page_id`` 去重）。"""
+        self._guard()
+        value = str(name or "").strip() or DEFAULT_COLORMAP
+        fallback_key = self._page_key(
+            page_id if page_id is not None else self._active_page_id
+        )
+        target_pages = self._colormap_page_ids(fallback_page_id=page_id)
+        for pid in target_pages:
+            if pid != fallback_key:
+                page = self._workspace_page(pid)
+                provenance = getattr(page, "provenance", None) if page is not None else None
+                params = provenance.get("params") if isinstance(provenance, Mapping) else None
+                if (
+                    isinstance(params, Mapping)
+                    and str(params.get("colormap") or "").strip() == value
+                    and self.colormap(pid) == value
+                ):
+                    continue
+            self.set_colormap(
+                pid,
+                value,
+                quality=quality,
+                cause=cause,
+                display_only=display_only,
+            )
+        return value
+
     def set_colormap(
         self,
         page_id: Optional[str],
@@ -1695,6 +1814,7 @@ class DisplayControlsService:
             self._histogram_pending_signature.pop(key, None)
             self._histogram_tokens.pop(key, None)
             self._flipped.pop(key, None)
+            self._smoothing.pop(key, None)
             for record_key in [item for item in self._intervals if item[0] == key]:
                 self._intervals.pop(record_key, None)
 
@@ -1856,6 +1976,80 @@ class DisplayControlsService:
     ) -> bool:
         """静默恢复控件状态（不发页面写回）。"""
         return self.set_e_flipped(flipped, page_id=page_id, view_id=view_id, persist=False)
+
+    # ------------------------------------------------------------------ 三态显示平滑（display_smoothing）
+    def _display_smoothing_from_page(self, key: str) -> Optional[str]:
+        if not key:
+            return None
+        page = self._workspace_page(key)
+        provenance = getattr(page, "provenance", None) if page is not None else None
+        params = provenance.get("params") if isinstance(provenance, Mapping) else None
+        if isinstance(params, Mapping) and DISPLAY_SMOOTHING_KEY in params:
+            return normalize_display_smoothing(params.get(DISPLAY_SMOOTHING_KEY))
+        return None
+
+    def display_smoothing(
+        self, page_id: Optional[str] = None, *, view_id: Optional[str] = None
+    ) -> str:
+        """当前（或指定）页面的三态显示平滑模式（off / soft / smooth）。"""
+        self._guard()
+        key = self._resolve_flip_page_key(page_id, view_id)
+        with self._lock:
+            cached = self._smoothing.get(key)
+        if cached is not None:
+            return normalize_display_smoothing(cached)
+        from_page = self._display_smoothing_from_page(key)
+        if from_page is not None:
+            with self._lock:
+                self._smoothing[key] = from_page
+            return from_page
+        return SMOOTHING_OFF
+
+    def set_display_smoothing(
+        self,
+        mode: Any,
+        page_id: Optional[str] = None,
+        *,
+        view_id: Optional[str] = None,
+        persist: bool = True,
+    ) -> str:
+        """写入页面参数 ``display_smoothing``（纯显示视效，不改动数据源或触发重算）。"""
+        self._guard()
+        value = normalize_display_smoothing(mode)
+        key = self._resolve_flip_page_key(page_id, view_id)
+        with self._lock:
+            changed = self._smoothing.get(key, SMOOTHING_OFF) != value
+            if key:
+                self._smoothing[key] = value
+        resolved_view = str(view_id or "")
+        if persist and key:
+            self._write_page_params(
+                key,
+                {DISPLAY_SMOOTHING_KEY: value},
+                view_id=resolved_view or None,
+                cause=DISPLAY_SMOOTHING_KEY,
+                display_only=True,
+            )
+        self._notify(
+            "display_smoothing_changed",
+            {
+                "page_id": key,
+                "view_id": resolved_view,
+                "mode": value,
+                "changed": changed,
+                "echo": not persist,
+            },
+        )
+        return value
+
+    def cycle_display_smoothing(
+        self, page_id: Optional[str] = None, *, view_id: Optional[str] = None
+    ) -> str:
+        """按 关闭 → 柔和 → 平滑 → 关闭 切换当前页面的显示平滑视效。"""
+        current = self.display_smoothing(page_id=page_id, view_id=view_id)
+        return self.set_display_smoothing(
+            next_display_smoothing(current), page_id=page_id, view_id=view_id
+        )
 
     def restore_rotation(self, view_id: Optional[str], angle: Any) -> float:
         """静默恢复旋转控件角度（不发页面写回与预览请求）。"""

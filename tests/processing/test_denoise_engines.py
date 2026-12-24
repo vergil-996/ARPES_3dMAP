@@ -557,5 +557,116 @@ class Denoise4DTests(unittest.TestCase):
         self.assertEqual(result.dtype, np.float32)
 
 
+class DenoiseMultiDimensionalTests(unittest.TestCase):
+    def test_1d_algorithms_preserve_constant_smooth_impulse_and_handle_nan(self):
+        from bandscope.processing import denoise_config as cfg
+
+        const_1d = np.full((32,), 3.5, dtype=np.float32)
+        for name, params in (
+            (cfg.GAUSSIAN_1D_METHOD_NAME, {"sigma": 1.2}),
+            (cfg.MEDIAN_1D_METHOD_NAME, {"size": 3}),
+            (cfg.SG_1D_METHOD_NAME, {"window_length": 5, "polyorder": 2}),
+            (cfg.WAVELET_1D_METHOD_NAME, {"wavelet": "db1", "level": 2}),
+        ):
+            with self.subTest(method=name):
+                out = DenoiseEngines.apply_pipeline(const_1d, [{"label": name, "params": params}])
+                self.assertEqual(out.shape, const_1d.shape)
+                self.assertEqual(out.dtype, np.float32)
+                np.testing.assert_allclose(out, const_1d, atol=1e-5)
+
+        impulse = np.zeros((21,), dtype=np.float32)
+        impulse[10] = 10.0
+        impulse[2] = np.nan
+        g_out = DenoiseEngines.gaussian_filter_1d(impulse, sigma=1.5)
+        self.assertTrue(np.isnan(g_out[2]))
+        self.assertTrue(np.isfinite(g_out[10]))
+        self.assertLess(g_out[10], 10.0)
+        self.assertGreater(g_out[10], 0.0)
+        m_out = DenoiseEngines.median_filter_1d(impulse, size=3)
+        self.assertTrue(np.isnan(m_out[2]))
+        self.assertEqual(float(m_out[10]), 0.0)
+
+        # 维度不匹配应报错
+        with self.assertRaises(ValueError):
+            DenoiseEngines.apply_pipeline(np.ones((6, 6), dtype=np.float32), [cfg.GAUSSIAN_1D_METHOD_NAME])
+
+    def test_2d_algorithms_axis_orientation_constant_and_nan_safety(self):
+        from bandscope.processing import denoise_config as cfg
+
+        const_2d = np.full((12, 16), 2.25, dtype=np.float32)
+        for name, params in (
+            (cfg.GAUSSIAN_2D_METHOD_NAME, {"sigma_x": 1.0, "sigma_y": 1.0}),
+            (cfg.MEDIAN_2D_METHOD_NAME, {"size_x": 3, "size_y": 3}),
+            (cfg.SG_2D_METHOD_NAME, {"window_length": 5, "polyorder": 2, "smoothing_axis": "x"}),
+            (cfg.WAVELET_2D_METHOD_NAME, {"wavelet": "db1", "level": 2}),
+            (cfg.NLM_2D_METHOD_NAME, {"patch_size": 3, "patch_distance": 1}),
+            (cfg.LOW_RANK_2D_METHOD_NAME, {"rank": 2}),
+        ):
+            with self.subTest(method=name):
+                out = DenoiseEngines.apply_pipeline(const_2d, [{"label": name, "params": params}])
+                self.assertEqual(out.shape, const_2d.shape)
+                self.assertEqual(out.dtype, np.float32)
+                np.testing.assert_allclose(out, const_2d, atol=1e-5)
+
+        # 验证 2D 高斯 sigma_x 仅沿横轴 axis=1 平滑，不沿 axis=0 扩散
+        grid = np.zeros((9, 9), dtype=np.float32)
+        grid[4, 4] = 1.0
+        grid[0, 0] = np.nan
+        gx = DenoiseEngines.gaussian_filter_2d(grid, sigma_x=1.5, sigma_y=0.0)
+        self.assertTrue(np.isnan(gx[0, 0]))
+        self.assertGreater(gx[4, 5], 0.0)
+        self.assertAlmostEqual(float(gx[5, 4]), 0.0, places=6)
+
+        # 验证 2D 低秩 SVD 还原秩 1 矩阵
+        u = np.linspace(1.0, 2.0, 10, dtype=np.float32)[:, None]
+        v = np.linspace(0.5, 3.0, 14, dtype=np.float32)[None, :]
+        rank1 = u @ v
+        svd_out = DenoiseEngines.low_rank_svd_2d(rank1, rank=1)
+        np.testing.assert_allclose(svd_out, rank1, rtol=1e-4, atol=1e-4)
+
+    def test_4d_cross_frame_algorithms_couple_time_axis(self):
+        from bandscope.processing import denoise_config as cfg
+
+        rng = np.random.default_rng(42)
+        base_4d = np.zeros((6, 6, 8, 8), dtype=np.float32)
+        base_4d[3, 3, 4, 4] = 10.0
+
+        # 4D 高斯仅沿 T 轴平滑时应把脉冲扩散到相邻时间帧
+        gt = DenoiseEngines.gaussian_filter_4d(base_4d, sigma_kx=0.0, sigma_ky=0.0, sigma_e=0.0, sigma_t=1.2)
+        self.assertGreater(gt[3, 3, 4, 3], 0.0)
+        self.assertGreater(gt[3, 3, 4, 5], 0.0)
+        self.assertAlmostEqual(float(gt[2, 3, 4, 4]), 0.0, places=6)
+
+        # 4D 中值沿 T 轴去除单帧脉冲
+        mt = DenoiseEngines.median_filter_4d(base_4d, size_kx=1, size_ky=1, size_e=1, size_t=3)
+        self.assertEqual(float(mt[3, 3, 4, 4]), 0.0)
+
+        # 4D SG 沿 T 轴精确保持二次时间演化
+        t = np.arange(8, dtype=np.float32)
+        quad = np.broadcast_to((t ** 2)[None, None, None, :], (6, 6, 8, 8)).copy()
+        sg_t = DenoiseEngines.savitzky_golay_filter_4d_cross(quad, window_length=5, polyorder=2, smoothing_axis="t")
+        np.testing.assert_allclose(sg_t, quad, atol=1e-4)
+
+        # 4D 小波与 4D 时空低秩 SVD 均保持形状且抑制噪声
+        w4 = DenoiseEngines.wavelet_denoise_4d_cross(
+            np.full((8, 8, 8, 8), 1.5, dtype=np.float32), wavelet="db1", level=2
+        )
+        np.testing.assert_allclose(w4, 1.5, atol=1e-5)
+
+        spatial = rng.normal(size=(6, 6, 8, 1)).astype(np.float32)
+        temporal = np.linspace(1.0, 3.0, 8, dtype=np.float32).reshape(1, 1, 1, 8)
+        clean_rank1 = spatial * temporal
+        noisy = clean_rank1 + rng.normal(scale=0.1, size=clean_rank1.shape).astype(np.float32)
+        svd4 = DenoiseEngines.low_rank_svd_4d(noisy, rank=1)
+        self.assertLess(
+            float(np.linalg.norm(svd4 - clean_rank1)),
+            float(np.linalg.norm(noisy - clean_rank1)),
+        )
+
+        # 4D 跨帧方法拒绝 3D 数组
+        with self.assertRaises(ValueError):
+            DenoiseEngines.apply_pipeline(np.ones((6, 6, 8), dtype=np.float32), [cfg.GAUSSIAN_4D_METHOD_NAME])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1227,6 +1227,21 @@ class ViewGridZoomTests(_GridFixture):
 
         self.assertTrue(frame.isVisible())
 
+    def test_zoom_relayout_does_not_raise_hidden_surfaces_above_active(self):
+        self.grid.set_views(entries(3), "v1")
+        surfaces = self._attach(3)
+        self.grid.set_zoomed(True)
+
+        # 重新触发 _relayout（例如更新视图列表或重新挂接末位渲染面）
+        self.grid.attach_surface("v3", surfaces["v3"])
+
+        self.assertFalse(surfaces["v1"].isHidden())
+        self.assertTrue(surfaces["v2"].isHidden())
+        self.assertTrue(surfaces["v3"].isHidden())
+        children = self.grid.children()
+        self.assertGreater(children.index(surfaces["v1"]), children.index(surfaces["v2"]))
+        self.assertGreater(children.index(surfaces["v1"]), children.index(surfaces["v3"]))
+
 
 class ViewSurfaceOwnershipTests(_GridFixture):
     """一套渲染面只归一个视图：换主后旧键不能留着（按键隐藏会把它藏掉）。"""

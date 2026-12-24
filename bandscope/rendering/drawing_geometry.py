@@ -49,6 +49,37 @@ def map_aspect(data, source_id, axes, *, lengths=None):
     return aspect_2d(pair, coords, lengths)
 
 
+def path_slice_aspect(data, source_id, *, lengths=None):
+    """路径切片 (k, E) 的物理/绘制比例：E 轴每单位显示长度 ÷ k 轴每单位显示长度。"""
+    if lengths is None:
+        lengths = drawing_lengths(data, source_id)
+    if lengths is None:
+        return None
+    try:
+        coords = {str(axis.role).upper(): axis.values for axis in data.list_axes(source_id)}
+    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, ContractError):
+        return None
+    if not all(role in coords for role in AXES):
+        return None
+    span_x = axis_span(coords["X"])
+    span_y = axis_span(coords["Y"])
+    span_e = axis_span(coords["E"])
+    if span_e <= 0.0:
+        return None
+    per_k_candidates = []
+    if span_x > 0.0 and float(lengths[0]) > 0.0:
+        per_k_candidates.append(float(lengths[0]) / span_x)
+    if span_y > 0.0 and float(lengths[1]) > 0.0:
+        per_k_candidates.append(float(lengths[1]) / span_y)
+    if not per_k_candidates:
+        return None
+    per_k = sum(per_k_candidates) / len(per_k_candidates)
+    per_e = float(lengths[2]) / span_e
+    if per_k <= 0.0 or per_e <= 0.0 or not math.isfinite(per_e / per_k):
+        return None
+    return float(per_e / per_k)
+
+
 def unit_box_aspect(aspect, x_values, y_values):
     """画布的横纵坐标都归一化为 0..1，需把每单位比例换算成可见图框的高宽比。"""
     if aspect is None:

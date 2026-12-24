@@ -1836,10 +1836,15 @@ class PublicationExportDialog(QDialog):
     # ------------------------------------------------------------- 输出偏好
 
     def _load_output_options_ui(self):
+        from bandscope.exporting.publication_models import recommended_path_slice_size_mm
+
         options = output_options_for(self.settings, self.snapshot.view_family)
         restored = self._restored_publication_for(self.snapshot.source_page_id)
         if restored.get("output"):
             options = OutputOptions.from_json(json.dumps(restored["output"]))
+        elif getattr(self.snapshot, "view", None) == "path_slice":
+            rec_w, rec_h = recommended_path_slice_size_mm(self.snapshot)
+            options = options.with_updates(width_mm=rec_w, height_mm=rec_h)
         widgets = [
             self.combo_width, self.spin_width, self.spin_height,
             self.combo_dpi, self.spin_dpi, self.combo_format,

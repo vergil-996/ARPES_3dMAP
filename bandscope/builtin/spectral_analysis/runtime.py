@@ -444,25 +444,52 @@ class SpectralRuntime:
                 return snapshot
         return None
 
-    def _display_context(self, page: Any) -> Dict[str, Any]:
+    def _denoise_pipeline(self) -> Any:
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        try:
+            return ctx.get_service("builtin.denoise.pipeline", required=False)
+        except Exception:
+            return None
+
+    def _apply_page_denoise(self, page_id: str, payload: Any, *, override_nodes=None) -> Any:
+        if not page_id or payload is None:
+            return payload
+        pipeline = self._denoise_pipeline()
+        if pipeline is None:
+            return payload
+        fn = getattr(pipeline, "apply_page_transform", None)
+        if not callable(fn):
+            return payload
+        try:
+            if override_nodes is not None:
+                return fn(str(page_id), payload, override_nodes=override_nodes)
+            return fn(str(page_id), payload)
+        except Exception:
+            return payload
+
+    def _display_context(self, page: Any, *, override_nodes=None, use_view_snapshot: bool = True) -> Dict[str, Any]:
         if self._data is None:
             raise ValueError("数据服务不可用。")
         page_id = str(getattr(page, "page_id", "") or "")
         params = page_params(page)
-        view_snapshot = self._view_snapshot_for_page(page)
-        if isinstance(view_snapshot, DataSnapshot):
-            try:
-                return contexts.context_from_snapshot(
-                    view_snapshot,
-                    params,
-                    apply_page_crop=False,
-                    skip_rotation=True,
-                )
-            except ValueError:
-                pass
+        if use_view_snapshot and override_nodes is None:
+            view_snapshot = self._view_snapshot_for_page(page)
+            if isinstance(view_snapshot, DataSnapshot):
+                try:
+                    return contexts.context_from_snapshot(
+                        view_snapshot,
+                        params,
+                        apply_page_crop=False,
+                        skip_rotation=True,
+                    )
+                except ValueError:
+                    pass
         snapshot = self._data.capture_view_data(
             page_id=page_id, scope="displayed_current"
         )
+        snapshot = self._apply_page_denoise(page_id, snapshot, override_nodes=override_nodes)
         return contexts.context_from_snapshot(snapshot, params, apply_page_crop=True)
 
     # ------------------------------------------------------------------ 选区 EDC 来源
@@ -1402,15 +1429,20 @@ class SpectralRuntime:
         return receipt
 
     # ------------------------------------------------------------------ 1D 曲线操作
-    def _single_curve_context(self, page: Any) -> Dict[str, Any]:
+    def _single_curve_context(self, page: Any, *, apply_denoise: bool = True) -> Dict[str, Any]:
         kind = canonical_kind(getattr(page, "page_kind", ""))
         if kind == PAGE_KIND_EDC:
-            return contexts.build_edc_context(page, self._data)
-        if kind == PAGE_KIND_SLICE_DOS:
-            return contexts.build_slice_dos_context(page, self._data)
-        if kind == PAGE_KIND_ENERGY_DOS:
-            return contexts.build_energy_dos_context(page, self._data)
-        raise ValueError("当前页不是可比较的单条 1D 曲线结果页。")
+            ctx_out = contexts.build_edc_context(page, self._data)
+        elif kind == PAGE_KIND_SLICE_DOS:
+            ctx_out = contexts.build_slice_dos_context(page, self._data)
+        elif kind == PAGE_KIND_ENERGY_DOS:
+            ctx_out = contexts.build_energy_dos_context(page, self._data)
+        else:
+            raise ValueError("当前页不是可比较的单条 1D 曲线结果页。")
+        if apply_denoise:
+            pid = str(getattr(page, "page_id", "") or "")
+            ctx_out = self._apply_page_denoise(pid, ctx_out)
+        return ctx_out
 
     def _curve_group(self, page: Any) -> tuple:
         kind = canonical_kind(getattr(page, "page_kind", ""))
@@ -1493,6 +1525,180 @@ class SpectralRuntime:
         if policy != "per_curve" and not curve_x_matches(base_curve, clipboard):
             return False
         return True
+
+    def on_denoise_ancestors_synced(self, payload: Mapping[str, Any]) -> None:
+        """子页点击更新按钮同步祖先去噪链后，按更新后的锁定祖先链重算冻结结果页数据。"""
+        if not isinstance(payload, Mapping) or self._workspace is None or self._data is None:
+            return
+        page_id = str(payload.get("page_id") or "").strip()
+        if not page_id:
+            return
+        page = self._resolve_page(page_id)
+        if page is None:
+            return
+        kind = canonical_kind(getattr(page, "page_kind", ""))
+        params = page_params(page)
+        pipeline = self._denoise_pipeline()
+        locked_by_pid: Dict[str, Any] = {}
+        if pipeline is not None and hasattr(pipeline, "ancestor_chain"):
+            try:
+                for entry in pipeline.ancestor_chain(page_id)[1:]:
+                    anc_pid = str(entry.get("page_id") or "")
+                    if anc_pid:
+                        locked_by_pid[anc_pid] = list(entry.get("nodes") or ())
+            except Exception:
+                pass
+        parent_id = str(
+            getattr(page, "parent_page_id", "") or params.get("source_page_id") or ""
+        ).strip()
+        parent = self._resolve_page(parent_id) if parent_id else None
+
+        try:
+            if kind == PAGE_KIND_ENERGY_DOS:
+                parent_ctx = self._rebuild_parent_context_for_sync(
+                    page_id, parent, locked_by_pid
+                )
+                if parent_ctx is None:
+                    return
+                energy, intensity, xlabel = contexts.compute_energy_dos_curve(parent_ctx)
+                saved = normalize_curve_snapshot(params.get("base_curve")) or {}
+                updated_curve = dict(saved)
+                updated_curve["x_data"] = np.asarray(energy, dtype=np.float64).astype(float).tolist()
+                updated_curve["y_data"] = np.asarray(intensity, dtype=np.float64).astype(float).tolist()
+                updated_curve.setdefault("xlabel", xlabel)
+                self._workspace.update_page_params(page_id, {"base_curve": updated_curve})
+            elif kind == PAGE_KIND_SECOND_DERIVATIVE:
+                parent_ctx = self._rebuild_parent_context_for_sync(
+                    page_id, parent, locked_by_pid
+                )
+                if parent_ctx is None:
+                    return
+                threshold = float(params.get("threshold", 0.0) or 0.0)
+                axis = str(params.get("derivative_axis") or "E")
+                if str(parent_ctx.get("view") or "") == "3d":
+                    info = contexts.compute_second_derivative_map(
+                        parent_ctx, threshold=threshold, derivative_axis=axis
+                    )
+                else:
+                    info = contexts.compute_second_derivative_map(parent_ctx, threshold=threshold)
+                snapshot = _derivative_snapshot_from_info(info, parent_ctx)
+                self._workspace.update_page_params(
+                    page_id, {"derivative_snapshot": snapshot}
+                )
+            elif kind == PAGE_KIND_LOG_CURVE and parent is not None:
+                p_kind = canonical_kind(getattr(parent, "page_kind", ""))
+                p_nodes = locked_by_pid.get(parent_id)
+                if p_kind in COMPARABLE_PAGE_KINDS:
+                    p_ctx = self._single_curve_context(parent, apply_denoise=False)
+                    p_ctx = self._apply_page_denoise(parent_id, p_ctx, override_nodes=p_nodes)
+                    curves_raw = [p_ctx]
+                elif p_kind == PAGE_KIND_CURVE_COMPARISON:
+                    p_ctx = contexts.build_curve_comparison_context(parent, data=self._data)
+                    p_ctx = self._apply_page_denoise(parent_id, p_ctx, override_nodes=p_nodes)
+                    curves_raw = list(p_ctx.get("curves") or ())
+                elif p_kind == PAGE_KIND_GENERIC_CURVE:
+                    p_ctx = contexts.build_generic_curve_context(parent, self._data)
+                    p_ctx = self._apply_page_denoise(parent_id, p_ctx, override_nodes=p_nodes)
+                    curves_raw = [p_ctx]
+                else:
+                    return
+                existing_curves = list(params.get("curves") or ())
+                rebuilt = []
+                for idx, item in enumerate(curves_raw):
+                    y_arr = log10_curve_y(np.asarray(item.get("y_data"), dtype=np.float64))
+                    base_entry = (
+                        copy.deepcopy(dict(existing_curves[idx]))
+                        if idx < len(existing_curves) and isinstance(existing_curves[idx], Mapping)
+                        else {}
+                    )
+                    base_entry["x_data"] = np.asarray(item.get("x_data"), dtype=np.float64).astype(float).tolist()
+                    base_entry["y_data"] = np.asarray(y_arr, dtype=np.float64).astype(float).tolist()
+                    rebuilt.append(base_entry)
+                if rebuilt:
+                    self._workspace.update_page_params(page_id, {"curves": rebuilt})
+            elif kind == PAGE_KIND_EDC:
+                from . import recompute
+
+                res = recompute.recompute_edc_curves(page, params, self._data, log=False)
+                if res and res.get("curves"):
+                    self._workspace.update_page_params(
+                        page_id,
+                        {
+                            "base_curve": res["curves"][0],
+                            "curve_metadata": res.get("curve_metadata", params.get("curve_metadata")),
+                        },
+                    )
+        except Exception:
+            pass
+
+    def _rebuild_parent_context_for_sync(
+        self,
+        consumer_page_id: str,
+        parent: Any,
+        locked_by_pid: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """按消费子页当前锁定链（3D 祖先经 consumer_page_id 抓 source_raw + 父页锁定节点）重建父页上下文。"""
+        if parent is None or self._data is None:
+            return None
+        parent_id = str(getattr(parent, "page_id", "") or "")
+        parent_kind = str(getattr(parent, "page_kind", "") or "")
+        parent_params = page_params(parent)
+        parent_locked_nodes = locked_by_pid.get(parent_id)
+        if parent_kind in ("builtin:home", "home"):
+            # 用 consumer_page_id 抓 source_raw 以使用 consumer 锁定的 3D 祖先去噪体
+            raw = self._data.capture_view_data(page_id=consumer_page_id, scope="source_raw")
+            snap = sources.build_home_display_snapshot(raw, parent_params)
+            return contexts.context_from_snapshot(snap, parent_params, apply_page_crop=True)
+        # 2D 轴切片 / 路径切片 / 其他页：先用页型 provider 算未去噪模型，再应用子页锁定的父页 2D 节点
+        provider = self._page_provider(parent_kind)
+        compute = getattr(provider, "compute_render_model", None)
+        if callable(compute):
+            # 临时构造带 consumer_page_id 的代理页，使 capture_source_volume 读取 consumer 锁定的 3D 祖先体
+            class _ScopedDataProxy:
+                def __init__(self, real, cid):
+                    self._real = real
+                    self._cid = cid
+
+                def capture_view_data(self, view_id=None, page_id=None, *, scope="displayed_current", include_source_transforms=True):
+                    if scope == "source_raw" and include_source_transforms:
+                        return self._real.capture_view_data(
+                            page_id=self._cid,
+                            scope="source_raw",
+                            include_source_transforms=True,
+                        )
+                    return self._real.capture_view_data(
+                        view_id=view_id,
+                        page_id=page_id,
+                        scope=scope,
+                        include_source_transforms=include_source_transforms,
+                    )
+
+                def __getattr__(self, name):
+                    return getattr(self._real, name)
+
+            model = compute(parent, _ScopedDataProxy(self._data, consumer_page_id), None)
+            if isinstance(model, DataSnapshot):
+                model = self._apply_page_denoise(
+                    parent_id, model, override_nodes=parent_locked_nodes
+                )
+                return contexts.context_from_snapshot(
+                    model, parent_params, apply_page_crop=False, skip_rotation=True
+                )
+        return self._display_context(
+            parent, override_nodes=parent_locked_nodes, use_view_snapshot=False
+        )
+
+    def _page_provider(self, page_kind: str) -> Any:
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        try:
+            for item in ctx.contributions("ext.page_types") or ():
+                if str(getattr(item, "page_kind", "") or "") == str(page_kind):
+                    return item
+        except Exception:
+            return None
+        return None
 
     def can_log_curve(self, page_id: Any = None) -> bool:
         """1.x 取对数可用性：当前页为可处理的 1D 曲线页（单曲线或比较页）。"""
@@ -1730,17 +1936,26 @@ class SpectralRuntime:
                 source_kind = kind
                 curves_raw = [context]
             elif kind == PAGE_KIND_CURVE_COMPARISON:
-                context = contexts.build_curve_comparison_context(page, data=self._data)
+                context = self._apply_page_denoise(
+                    str(getattr(page, "page_id", "") or ""),
+                    contexts.build_curve_comparison_context(page, data=self._data),
+                )
                 source_kind = canonical_kind(
                     context.get("comparison_kind") or params.get("comparison_kind")
                 )
                 curves_raw = list(context.get("curves") or ())
             elif kind == PAGE_KIND_GENERIC_CURVE:
-                context = contexts.build_generic_curve_context(page, self._data)
+                context = self._apply_page_denoise(
+                    str(getattr(page, "page_id", "") or ""),
+                    contexts.build_generic_curve_context(page, self._data),
+                )
                 source_kind = kind
                 curves_raw = [context]
             elif kind == PAGE_KIND_GENERIC_CURVES:
-                context = contexts.build_generic_curves_context(page)
+                context = self._apply_page_denoise(
+                    str(getattr(page, "page_id", "") or ""),
+                    contexts.build_generic_curves_context(page),
+                )
                 source_kind = canonical_kind(
                     params.get("comparison_kind")
                     or context.get("comparison_kind")

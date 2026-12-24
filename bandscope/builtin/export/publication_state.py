@@ -286,6 +286,17 @@ def _display_state(ctx: Any, page: Any, metadata: Mapping[str, Any]) -> Dict[str
         "resolved_range": resolved_range,
         "resolved": enhancement is not None,
     }
+    from bandscope.core.display_style import (
+        DISPLAY_SMOOTHING_KEY,
+        normalize_display_smoothing,
+    )
+
+    has_explicit_smoothing = (
+        DISPLAY_SMOOTHING_KEY in params or DISPLAY_SMOOTHING_KEY in meta
+    )
+    display_smoothing = normalize_display_smoothing(
+        params.get(DISPLAY_SMOOTHING_KEY, meta.get(DISPLAY_SMOOTHING_KEY))
+    )
     return {
         "style": style,
         "colormap": colormap,
@@ -294,6 +305,8 @@ def _display_state(ctx: Any, page: Any, metadata: Mapping[str, Any]) -> Dict[str
         "enhancement": enhancement,
         "display": display,
         "render_quality": quality,
+        "display_smoothing": display_smoothing,
+        "has_explicit_smoothing": has_explicit_smoothing,
     }
 
 
@@ -696,6 +709,222 @@ def _resolve_3d_spacing(
     return world_spacing(shape, lengths) if lengths is not None else legacy_full_spacing(shape)
 
 
+def _path_slice_publication_snapshot(
+    page: Any,
+    data: Any,
+    *,
+    metadata: Mapping[str, Any],
+    params: Mapping[str, Any],
+    coords: Dict[str, np.ndarray],
+    coord_sources: Dict[str, str],
+    coord_units: Dict[str, Optional[str]],
+    state: Dict[str, Any],
+    overrides: Mapping[str, Mapping[str, str]],
+    source_session: Optional[str],
+    revision: Tuple[Any, ...],
+    data_service: Any,
+) -> Any:
+    """把路径切片页的只读 DataSnapshot 冻结为 PublicationSnapshot(view='path_slice')。"""
+    from bandscope.core.path_slice import (
+        PATH_NODES_KEY,
+        PATH_SEGMENTS_KEY,
+        PATH_SELECTED_KEY,
+        PATH_SHOW_GUIDES_KEY,
+        PATH_SHOW_LABELS_KEY,
+        PathSegmentStyle,
+        PathSliceModel,
+    )
+    from bandscope.exporting.publication_models import intensity_label_for
+    from bandscope.rendering.drawing_geometry import path_slice_aspect
+    from bandscope.rendering.path_slice import axis_edges, segment_rgba
+
+    model_params = dict(params)
+    for param_key, meta_key in (
+        (PATH_NODES_KEY, "path_nodes"),
+        (PATH_SEGMENTS_KEY, "path_segments"),
+        (PATH_SELECTED_KEY, "path_selected"),
+        (PATH_SHOW_GUIDES_KEY, "path_show_guides"),
+        (PATH_SHOW_LABELS_KEY, "path_show_labels"),
+    ):
+        if param_key not in model_params and meta_key in metadata:
+            model_params[param_key] = copy.deepcopy(metadata[meta_key])
+    model = PathSliceModel.from_params(model_params)
+
+    image = np.asarray(data.array, dtype=np.float64)
+    if image.ndim != 2:
+        raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "路径切片出版导出需要二维数组。")
+    axes = tuple(getattr(data, "axes", ()) or ())
+    x_axis = axes[0] if len(axes) >= 1 else None
+    y_axis = axes[1] if len(axes) >= 2 else None
+    nx = int(image.shape[1])
+    ny = int(image.shape[0])
+    k_values = (
+        np.asarray(getattr(x_axis, "values", ()), dtype=np.float64).reshape(-1)
+        if x_axis is not None else np.arange(nx, dtype=np.float64)
+    )
+    e_values = (
+        np.asarray(getattr(y_axis, "values", ()), dtype=np.float64).reshape(-1)
+        if y_axis is not None else np.arange(ny, dtype=np.float64)
+    )
+    if k_values.size != nx:
+        k_values = np.arange(nx, dtype=np.float64)
+    if e_values.size != ny:
+        e_values = np.arange(ny, dtype=np.float64)
+
+    if e_values.size > 1 and e_values[0] > e_values[-1]:
+        e_values = e_values[::-1].copy()
+        image = np.flip(image, axis=0).copy()
+
+    cmap_name = str(state["colormap"] or "magma")
+    locked_range = state["locked_range"]
+    raw_ranges = metadata.get("path_segment_ranges")
+    k_trim = metadata.get("path_k_trim")
+    k_lo = int(k_trim[0]) if isinstance(k_trim, (list, tuple)) and len(k_trim) == 2 else 0
+
+    segments = []
+    segment_infos: Dict[int, Tuple[Dict[str, float], PathSegmentStyle]] = {}
+    first_info = None
+    if isinstance(raw_ranges, (list, tuple)) and raw_ranges:
+        for entry in raw_ranges:
+            if not isinstance(entry, Mapping):
+                continue
+            seg_idx = int(entry.get("index", 0))
+            seg_start = int(entry.get("start", 0))
+            seg_stop = int(entry.get("stop", 0))
+            ov_start = max(seg_start, k_lo)
+            ov_stop = min(seg_stop, k_lo + nx)
+            if ov_stop <= ov_start:
+                continue
+            local_start = ov_start - k_lo
+            local_stop = ov_stop - k_lo
+            k_seg = k_values[local_start:local_stop]
+            values_seg = image[:, local_start:local_stop].T
+            style = (
+                model.segments[seg_idx]
+                if 0 <= seg_idx < len(model.segments)
+                else PathSegmentStyle()
+            )
+            rgba, info = segment_rgba(values_seg, style, cmap_name, locked_range=locked_range)
+            if seg_idx > 0 and ov_start == seg_start and rgba.shape[0]:
+                rgba[0, :, 3] = 0.0
+            first_info = first_info or info
+            segment_infos[seg_idx] = (info, style)
+            segments.append({"k": k_seg.copy(), "rgba": np.transpose(rgba, (1, 0, 2)).copy()})
+    if not segments:
+        style = model.segments[0] if model.segments else PathSegmentStyle()
+        rgba, info = segment_rgba(image.T, style, cmap_name, locked_range=locked_range)
+        first_info = info
+        segment_infos[0] = (info, style)
+        segments.append({"k": k_values.copy(), "rgba": np.transpose(rgba, (1, 0, 2)).copy()})
+
+    colorbar_payload = None
+    selected_indices = [idx for idx in model.selected if idx in segment_infos]
+    if selected_indices:
+        reference_sig = None
+        reference_pair = None
+        matched = True
+        for idx in selected_indices:
+            info, style = segment_infos[idx]
+            sig = (
+                style.intensity_map,
+                tuple(
+                    round(float(info[key]), 12)
+                    for key in (
+                        "black_value",
+                        "gray_value",
+                        "white_value",
+                        "gamma_power",
+                        "colormap_start",
+                        "colormap_end",
+                    )
+                ),
+            )
+            if reference_sig is None:
+                reference_sig = sig
+                reference_pair = (info, style)
+            elif sig != reference_sig:
+                matched = False
+                break
+        if matched and reference_pair is not None:
+            info, style = reference_pair
+            colorbar_payload = {
+                "level_info": dict(info),
+                "intensity_map": str(style.intensity_map),
+            }
+
+    e_edges = axis_edges(e_values)
+    y_edges = [float(e_edges[0]), float(e_edges[-1])]
+    e_flipped = bool(metadata.get("e_flipped", data.e_flipped))
+    if e_flipped:
+        y_edges.reverse()
+    if k_values.size == 1:
+        k_edges = axis_edges(k_values)
+        x_extent = [float(k_edges[0]), float(k_edges[-1])]
+    elif k_values.size > 1:
+        x_extent = [float(k_values[0]), float(k_values[-1])]
+    else:
+        x_extent = [0.0, 1.0]
+
+    node_k_raw = metadata.get("path_node_k")
+    if isinstance(node_k_raw, (list, tuple, np.ndarray)) and len(node_k_raw) == len(model.nodes):
+        node_k = np.asarray(node_k_raw, dtype=np.float64).copy()
+    else:
+        node_k = np.linspace(x_extent[0], x_extent[1], len(model.nodes), dtype=np.float64) if model.nodes else np.asarray([], dtype=np.float64)
+
+    title = str(metadata.get("title") or getattr(page, "title", "") or (model.path_name() if model.nodes else ""))
+    xlabel = str(metadata.get("xlabel") or _axis_label_text(x_axis, "k"))
+    ylabel = str(metadata.get("ylabel") or _axis_label_text(y_axis, "E"))
+    custom = overrides.get("2d") or {}
+    if custom.get("x"):
+        xlabel = str(custom["x"])
+    if custom.get("y"):
+        ylabel = str(custom["y"])
+
+    source_id = getattr(page, "source_id", None) or data.source_id
+    aspect = path_slice_aspect(data_service, source_id)
+    if aspect is None:
+        aspect = metadata.get("drawing_aspect")
+
+    first_style = (
+        model.segments[model.selected[0]]
+        if model.selected and 0 <= model.selected[0] < len(model.segments)
+        else (model.segments[0] if model.segments else PathSegmentStyle())
+    )
+    snapshot = _new_snapshot(page, view="path_slice", family="2d", source_session_id=source_session)
+    snapshot.cmap_name = cmap_name
+    snapshot.levels_params = tuple(float(v) for v in first_style.levels)
+    snapshot.locked_range = locked_range
+    snapshot.coords = coords
+    snapshot.coord_sources = coord_sources
+    snapshot.coord_units = coord_units
+    snapshot.source_desc = _source_desc(page, metadata, coords)
+    snapshot.source_revision = revision
+    snapshot.source_page_title = title or snapshot.source_page_title
+    snapshot.payload = {
+        "path_segments": segments,
+        "energy": np.array(e_values, dtype=np.float64, copy=True),
+        "node_k": node_k,
+        "node_names": [node.label for node in model.nodes],
+        "show_guides": bool(model.show_guides),
+        "show_labels": bool(model.show_labels),
+        "extent": [x_extent[0], x_extent[1], y_edges[0], y_edges[1]],
+        "aspect": aspect,
+        "title": title,
+        "xlabel": xlabel,
+        "ylabel": ylabel,
+        "path_colorbar": colorbar_payload,
+        "level_info": colorbar_payload["level_info"] if colorbar_payload else first_info,
+        "intensity_label": (
+            f"Intensity · {model.segment_name(model.selected[0])}"
+            if len(model.selected) == 1 and model.nodes else intensity_label_for()
+        ),
+        "display": copy.deepcopy(state["display"]),
+        "render_quality": copy.deepcopy(state["render_quality"]),
+        "display_smoothing": state["display_smoothing"],
+    }
+    return snapshot
+
+
 def _new_snapshot(page: Any, *, view: str, family: str, source_session_id: Optional[str]) -> Any:
     from bandscope.exporting.publication_models import PublicationSnapshot
 
@@ -778,6 +1007,21 @@ def publication_snapshot_from_data(
         return snapshot
 
     if kind is DataKind.MAP_2D:
+        if bool(metadata.get("path_nodes")) or bool(params.get("path_nodes")):
+            return _path_slice_publication_snapshot(
+                page,
+                data,
+                metadata=metadata,
+                params=params,
+                coords=coords,
+                coord_sources=coord_sources,
+                coord_units=coord_units,
+                state=state,
+                overrides=overrides,
+                source_session=source_session,
+                revision=revision,
+                data_service=data_service,
+            )
         from bandscope.rendering.drawing_geometry import display_map, map_aspect
 
         data = display_map(data)
@@ -851,6 +1095,7 @@ def publication_snapshot_from_data(
             "intensity_label": intensity_label,
             "display": copy.deepcopy(state["display"]),
             "render_quality": copy.deepcopy(state["render_quality"]),
+            "display_smoothing": state["display_smoothing"],
         }
         if enhancement is not None:
             snapshot.payload["enhancement"] = enhancement
@@ -967,6 +1212,13 @@ def publication_snapshot_from_data(
             snapshot.home_frame_index = int(params.get("frame_index"))
         except Exception:
             snapshot.home_frame_index = None
+    render_quality_payload = copy.deepcopy(state["render_quality"])
+    if state.get("has_explicit_smoothing"):
+        from bandscope.core.display_style import effective_volume_quality
+
+        render_quality_payload = effective_volume_quality(
+            render_quality_payload, state["display_smoothing"]
+        )
     payload = {
         "volume": volume,
         "data_bounds": data_bounds,
@@ -983,7 +1235,8 @@ def publication_snapshot_from_data(
         "axis_titles": axis_titles,
         "enhancement": copy.deepcopy(enhancement) if enhancement is not None else None,
         "display": copy.deepcopy(state["display"]),
-        "render_quality": copy.deepcopy(state["render_quality"]),
+        "render_quality": render_quality_payload,
+        "display_smoothing": state["display_smoothing"],
         "time_range": metadata.get("time_range"),
         "time_interval": metadata.get("time_interval"),
         "frame_index": metadata.get("frame_index"),

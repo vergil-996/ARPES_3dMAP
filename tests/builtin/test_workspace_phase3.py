@@ -475,6 +475,77 @@ class ZoomAndReturn3DTests(WorkspacePhase3Fixture):
         self.assertTrue(self.service.list_views()[0].is_zoomed)
         self.assertFalse(grid.is_zoomed())
 
+    def test_zoomed_switch_and_param_update_keep_inactive_surfaces_hidden(self):
+        self.canvas.use_widgets = True
+        panel, grid = self.mount()
+        self.service.register_source(source_id="A", display_name="甲")
+        p1 = self.create("test:source", title="主页", open_view=True, activate=True)
+        p2 = self.create("test:child", parent=p1.page_id, title="XZ 切片", open_view=True, activate=True)
+        p3 = self.create("test:child", parent=p1.page_id, title="路径切片", open_view=True, activate=False)
+        p4 = self.create("test:child", parent=p1.page_id, title="备用切片", open_view=False, activate=False)
+        v1, v2, v3 = p1.view_id, p2.view_id, p3.view_id
+        self.process()
+
+        def assert_only_active_surface_visible(active_vid: str) -> None:
+            for vid in (v1, v2, v3):
+                surface = grid._surfaces[vid]
+                if vid == active_vid:
+                    self.assertFalse(surface.isHidden(), f"活动视图 {vid} 应可见")
+                    self.assertTrue(surface.isVisible(), f"活动视图 {vid} 应可见")
+                else:
+                    self.assertTrue(surface.isHidden(), f"非活动视图 {vid} 在放大模式下不应显示")
+                    self.assertFalse(surface.isVisible(), f"非活动视图 {vid} 在放大模式下不应显示")
+
+        # 放大非末位视图 v2：v3（末位）必须隐藏
+        self.assertTrue(self.service.set_view_zoomed(v2, True).ok)
+        self.process()
+        self.assertTrue(grid.is_zoomed())
+        assert_only_active_surface_visible(v2)
+
+        # 放大模式下拖动色阶等更新页面参数（触发 update_page_params -> _sync_widgets）：
+        # 末位视图 v3 不能重新冒出盖在上层
+        self.assertTrue(
+            self.service.update_page_params(
+                p2.page_id, {"display_style": {"levels": [10.0, 50.0, 90.0]}}, recompute=False
+            ).ok
+        )
+        self.process()
+        self.assertTrue(grid.is_zoomed())
+        assert_only_active_surface_visible(v2)
+
+        # 放大模式下经页面树切换到另一个非末位视图 v1：v2、v3 都必须隐藏
+        panel.page_tree.page_activated.emit(p1.page_id)
+        self.process()
+        self.assertEqual(self.service.active_view().view_id, v1)
+        assert_only_active_surface_visible(v1)
+
+        # 放大模式下切回 v2 再切到末位 v3 再切回 v2
+        panel.page_tree.page_activated.emit(p2.page_id)
+        self.process()
+        assert_only_active_surface_visible(v2)
+
+        panel.page_tree.page_activated.emit(p3.page_id)
+        self.process()
+        assert_only_active_surface_visible(v3)
+
+        panel.page_tree.page_activated.emit(p2.page_id)
+        self.process()
+        assert_only_active_surface_visible(v2)
+
+        # 放大模式下在非活动视图 v3 上换绑页面（触发 _mount_view）：新渲染面也不得露到上层
+        self.assertTrue(self.service.attach_page_to_view(v3, p4.page_id, activate=False).ok)
+        self.process()
+        self.assertTrue(grid.is_zoomed())
+        assert_only_active_surface_visible(v2)
+
+        # 退出放大后恢复多视图，全部渲染面重新可见
+        self.assertTrue(self.service.set_view_zoomed(v2, False).ok)
+        self.process()
+        self.assertFalse(grid.is_zoomed())
+        for vid in (v1, v2, v3):
+            self.assertFalse(grid._surfaces[vid].isHidden())
+            self.assertTrue(grid._surfaces[vid].isVisible())
+
     def _activate_resolver_pages(self):
         providers = [
             SynthPageTypeProvider("resolver:3d-home", display_name="三维主页", surface_kind="3d"),

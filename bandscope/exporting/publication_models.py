@@ -52,6 +52,59 @@ def view_family_for(view: str) -> Optional[str]:
     return VIEW_TO_FAMILY.get(str(view))
 
 
+def recommended_path_slice_size_mm(
+    snapshot,
+    *,
+    base_width_mm: Optional[float] = None,
+    base_height_mm: Optional[float] = None,
+    max_width_mm: float = 183.0,
+) -> Tuple[float, float]:
+    """按路径切片的物理/绘制比例推导默认画布尺寸 (width_mm, height_mm)。
+
+    宽路径优先沿水平方向扩展至多双栏宽度（183 mm），超宽路径再按比例收窄高度；
+    窄路径保持默认宽度并按比例增高。缺少比例或范围信息时回退 2D 默认尺寸。
+    """
+    default_w, default_h = FAMILY_DEFAULT_SIZE_MM["2d"]
+    ref_w = float(default_w if base_width_mm is None else base_width_mm)
+    ref_h = float(default_h if base_height_mm is None else base_height_mm)
+    payload = getattr(snapshot, "payload", None) or {}
+    raw_aspect = payload.get("aspect")
+    ext = payload.get("extent")
+    if raw_aspect is None or not isinstance(ext, (list, tuple)) or len(ext) < 4:
+        return ref_w, ref_h
+    try:
+        aspect = float(raw_aspect)
+        span_k = abs(float(ext[1]) - float(ext[0]))
+        span_e = abs(float(ext[3]) - float(ext[2]))
+    except (TypeError, ValueError):
+        return ref_w, ref_h
+    if aspect <= 0.0 or span_k <= 0.0 or span_e <= 0.0:
+        return ref_w, ref_h
+    box_ratio = span_k / (aspect * span_e)
+    if not (box_ratio > 0.0):
+        return ref_w, ref_h
+    has_cbar = bool(payload.get("path_colorbar"))
+    show_labels = bool(payload.get("show_labels", True))
+    overhead_x = 11.0 + 15.0 + (2.2 + 2.5 if has_cbar else 0.0)
+    overhead_y = 8.0 + (13.0 if show_labels else 9.0)
+    base_plot_w = max(20.0, ref_w - overhead_x)
+    base_plot_h = max(20.0, ref_h - overhead_y)
+    if box_ratio >= 1.0:
+        target_w = base_plot_h * box_ratio + overhead_x
+        if target_w <= max_width_mm:
+            width_mm = target_w
+            height_mm = ref_h
+        else:
+            width_mm = max_width_mm
+            height_mm = (max_width_mm - overhead_x) / box_ratio + overhead_y
+    else:
+        width_mm = ref_w
+        height_mm = base_plot_w / box_ratio + overhead_y
+    width_mm = round(max(20.0, min(300.0, float(width_mm))), 1)
+    height_mm = round(max(20.0, min(300.0, float(height_mm))), 1)
+    return width_mm, height_mm
+
+
 # ---------------------------------------------------------------------------
 # 输出选项（与样式分开保存）
 # ---------------------------------------------------------------------------

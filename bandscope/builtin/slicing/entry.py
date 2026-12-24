@@ -648,6 +648,7 @@ class SlicingPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, runtime._on_theme_changed)
         ctx.subscribe("builtin.canvas.context_menu_requested", runtime._on_context_menu_requested)
         ctx.subscribe("builtin.canvas.context_menu_closed", runtime._on_context_menu_closed)
+        ctx.subscribe("builtin.denoise.ancestors_synced", runtime._on_denoise_ancestors_synced)
 
     def deactivate(self) -> None:
         runtime = self._runtime

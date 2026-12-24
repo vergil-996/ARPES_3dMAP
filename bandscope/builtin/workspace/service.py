@@ -1305,6 +1305,10 @@ class WorkspaceService:
             )
 
         source_state = self._sources.get(resolved_source) if resolved_source is not None else None
+        if parent_page is not None and "display_smoothing" not in initial_params:
+            parent_params = parent_page.provenance.get("params") if isinstance(parent_page.provenance, Mapping) else None
+            if isinstance(parent_params, Mapping) and "display_smoothing" in parent_params:
+                initial_params["display_smoothing"] = parent_params["display_smoothing"]
         is_root = bool(
             resolved_source is not None
             and requires_source
@@ -2736,8 +2740,9 @@ class WorkspaceService:
                 grid = self._view_grid
                 if grid is not None:
                     try:
+                        # 显隐统一由 ViewGrid._relayout 按当前可见视图裁决，
+                        # 避免放大模式下把非活动视图的渲染面强行 show 出来。
                         grid.attach_surface(vid, widget)
-                        widget.show()
                     except RuntimeError:
                         pass
             if self._active_view_id == vid:
@@ -3633,8 +3638,9 @@ class WorkspaceService:
         grid = self._view_grid
         if grid is not None and widget is not None:
             try:
+                # 显隐统一由 ViewGrid._relayout 按当前可见视图裁决，
+                # 避免放大模式下重复同步时把非活动视图的渲染面强行 show 出来。
                 grid.attach_surface(view_id, widget)
-                widget.show()
             except RuntimeError:
                 pass
 

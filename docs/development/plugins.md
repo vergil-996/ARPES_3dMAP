@@ -79,7 +79,7 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 
 兼容判定统一由 `bandscope/kernel/compat.py` 提供，安装、启动发现、打包与目录筛选共用同一套规则：
 
-- `KERNEL_APP_VERSION = "2.0.7"`，`EXTENSIONS_MIN_APP_VERSION = "2.0.6"`，`SUPPORTED_API_VERSIONS = ("2.0",)`，`LEGACY_API_VERSIONS = (1, 2, 3, 4, 5, 6, 7)`。
+- `KERNEL_APP_VERSION = "2.1.0"`，`EXTENSIONS_MIN_APP_VERSION = "2.0.6"`，`SUPPORTED_API_VERSIONS = ("2.0",)`，`LEGACY_API_VERSIONS = (1, 2, 3, 4, 5, 6, 7)`。
 - 旧 1.x 清单（缺少 `manifest_version: 2`、`api_version` 为整数 1–7 或等价数字字符串、`requires_app` 不接受 2.0.0）由 `check_legacy` / `evaluate_compatibility` 返回 `LegacyPluginRejected`，错误码为 `legacy_api_unsupported`，文案统一为「该插件面向 BandScope 1.x 旧接口（API X），BandScope 2.0 需要 2.0 协议的新版插件。」；绝不尝试加载旧插件源码。
 - 2.0 不提供 1.x 插件协议兼容层；根目录旧兼容导入模块已删除。旧 `.bsplugin` 包在 `bandscope.kernel.packaging.verify_archive` 与安装事务中同样被 `legacy_api_unsupported` 拦截；`scripts/release/build_plugin.py` 只构建 `manifest_version >= 2` 的清单。
 - 同一 `id/version` 的内容一经安装或发布不可替换：`bandscope.kernel.plugin_store` 按内容摘要不可变保存，同 id/version 不同摘要会被拒绝；插件代码、资源、入口或兼容声明有任何变化都要提升 `version`。

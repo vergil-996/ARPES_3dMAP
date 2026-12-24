@@ -5,10 +5,11 @@ from collections.abc import Mapping
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QEvent, QMimeData, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QSignalBlocker, pyqtSignal, pyqtSlot,
+    QEvent, QMimeData, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QSignalBlocker, pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtGui import QColor, QDrag, QFontMetrics, QPainter, QPen
+from PyQt5.QtGui import QColor, QDrag, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
+    QAbstractButton,
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
@@ -38,6 +39,7 @@ from bandscope.builtin.denoise.catalog import (
 )
 from bandscope.contracts.ui import ParameterEditorContext
 from bandscope.processing import denoise_config as config
+from bandscope.ui.relief_painting import paint_raised_rect
 import bandscope.ui.theme as theme
 
 
@@ -764,12 +766,151 @@ class _MethodChoice(QFrame):
         super().keyPressEvent(event)
 
 
+class _DashedDivider(QWidget):
+    """弹窗内 3D 与 4D 去噪算法之间的水平虚线分隔线。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("denoise_4d_divider")
+        self.setFixedHeight(14)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor(theme.TEXT_3), 1.0, Qt.DashLine)
+        pen.setDashPattern([4.0, 4.0])
+        painter.setPen(pen)
+        y = self.height() / 2.0
+        painter.drawLine(QPointF(2.0, y), QPointF(max(2.0, self.width() - 2.0), y))
+
+
+class _ReliefIconButton(QAbstractButton):
+    """去文字化立体浮雕小图标按钮（无焦点框，支持待更新强调色高亮态）。"""
+
+    def __init__(self, icon_kind: str, parent=None):
+        super().__init__(parent)
+        self.icon_kind = str(icon_kind)
+        self._hovered = False
+        self._alert = False
+        self.setText("")
+        self.setFixedSize(20, 20)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def set_alert(self, alert: bool) -> None:
+        flag = bool(alert)
+        if flag == self._alert:
+            return
+        self._alert = flag
+        self.setProperty("alert", flag)
+        self.update()
+
+    def is_alert(self) -> bool:
+        return self._alert
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def sizeHint(self):
+        return QSize(20, 20)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        enabled = self.isEnabled()
+        pressed = self.isDown() and enabled
+
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.6)
+        if self._alert and enabled:
+            fill = QColor(theme.ACCENT)
+            if self._hovered and not pressed:
+                fill = fill.lighter(112)
+            border = fill.darker(120)
+            icon_color = QColor(theme.ACCENT_ON)
+        elif not enabled:
+            fill = QColor(theme.BG_2)
+            fill.setAlpha(185)
+            border = QColor(theme.BORDER_HEX)
+            icon_color = QColor(theme.TEXT_3)
+            icon_color.setAlpha(115)
+        else:
+            fill = QColor(theme.BG_4 if self._hovered else theme.BG_3)
+            border = QColor(theme.TEXT_3 if self._hovered else theme.BORDER_HEX)
+            icon_color = QColor(theme.TEXT_1 if self._hovered else theme.TEXT_2)
+
+        paint_raised_rect(
+            painter,
+            rect,
+            5.0,
+            fill,
+            border,
+            pressed=pressed,
+            shadow=enabled,
+        )
+
+        # 绘制居中去文字化矢量图标（按下时微沉 0.6px 增强立体反馈）
+        cx = rect.center().x()
+        cy = rect.center().y() + (0.6 if pressed else 0.0)
+        pen = QPen(icon_color, 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        if self.icon_kind == "up":
+            # 向上查询父页：精致箭头
+            path = QPainterPath()
+            path.moveTo(cx, cy + 3.4)
+            path.lineTo(cx, cy - 3.4)
+            path.moveTo(cx - 3.0, cy - 0.6)
+            path.lineTo(cx, cy - 3.6)
+            path.lineTo(cx + 3.0, cy - 0.6)
+            painter.drawPath(path)
+        elif self.icon_kind == "down":
+            # 向下返回至本页：精致向下箭头
+            path = QPainterPath()
+            path.moveTo(cx, cy - 3.4)
+            path.lineTo(cx, cy + 3.4)
+            path.moveTo(cx - 3.0, cy + 0.6)
+            path.lineTo(cx, cy + 3.6)
+            path.lineTo(cx + 3.0, cy + 0.6)
+            painter.drawPath(path)
+        else:
+            # 同步更新图标：环形刷新弧 + 箭头
+            r = 3.9
+            arc_rect = QRectF(cx - r, cy - r, 2.0 * r, 2.0 * r)
+            painter.drawArc(arc_rect, 35 * 16, 285 * 16)
+            # 弧线末端小箭头（右上）
+            tip = QPointF(cx + r * 0.82, cy - r * 0.56)
+            arrow = QPainterPath()
+            arrow.moveTo(tip.x() - 2.3, tip.y() - 0.3)
+            arrow.lineTo(tip.x(), tip.y())
+            arrow.lineTo(tip.x() - 0.2, tip.y() - 2.3)
+            painter.drawPath(arrow)
+
+        # 待更新高亮态：右上角精致 4px 状态圆点（无任何文字）
+        if self._alert and enabled:
+            dot_center = QPointF(rect.right() - 2.2, rect.top() + 2.2)
+            painter.setPen(QPen(QColor(theme.BG_2), 0.9))
+            painter.setBrush(QColor(theme.ACCENT_ON))
+            painter.drawEllipse(dot_center, 2.0, 2.0)
+
+
 class _MethodPopup(QFrame):
     method_selected = pyqtSignal(str)
 
     def __init__(self, parent=None, *, catalog=None):
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
         self._catalog = catalog if catalog is not None else _default_catalog()
+        self._page_dim = "3d"
+        self._has_4d = False
         self.setObjectName("denoise_method_popup")
         self.setAccessibleName("添加去噪步骤")
         outer = QVBoxLayout(self)
@@ -788,27 +929,70 @@ class _MethodPopup(QFrame):
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.content = QWidget()
-        self.grid = QGridLayout(self.content)
-        self.grid.setContentsMargins(0, 6, 0, 0)
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(0, 6, 0, 0)
+        self.content_layout.setSpacing(6)
+        self.grid = QGridLayout()
+        self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setHorizontalSpacing(8)
         self.grid.setVerticalSpacing(8)
+        self.content_layout.addLayout(self.grid)
+        self.divider_widget = _DashedDivider(self.content)
+        self.divider_widget.setVisible(False)
+        self.content_layout.addWidget(self.divider_widget)
+        self.grid_4d = QGridLayout()
+        self.grid_4d.setContentsMargins(0, 0, 0, 0)
+        self.grid_4d.setHorizontalSpacing(8)
+        self.grid_4d.setVerticalSpacing(8)
+        self.content_layout.addLayout(self.grid_4d)
+        self.content_layout.addStretch(1)
         self.choices = []
+        self.primary_choices = []
+        self.extra_4d_choices = []
         self._columns = 0
         self.refresh_methods()
         self.scroll.setWidget(self.content)
         outer.addWidget(self.scroll, 1)
         self.apply_theme()
 
+    def set_context(self, page_dim: str = "3d", *, has_4d: bool = False):
+        dim = str(page_dim or "3d").strip().lower()
+        flag_4d = bool(has_4d)
+        if dim == self._page_dim and flag_4d == self._has_4d:
+            return
+        self._page_dim = dim
+        self._has_4d = flag_4d
+        self.refresh_methods()
+
+    def has_4d_divider(self) -> bool:
+        return bool(self.extra_4d_choices) and self.divider_widget.isVisibleTo(self.content)
+
     def refresh_methods(self):
-        for old in self.choices:
+        for old in self.primary_choices:
             self.grid.removeWidget(old)
             old.setParent(None)
             old.deleteLater()
+        for old in self.extra_4d_choices:
+            self.grid_4d.removeWidget(old)
+            old.setParent(None)
+            old.deleteLater()
+        self.primary_choices = []
+        self.extra_4d_choices = []
         self.choices = []
-        for entry in self._catalog.list_methods(available_only=False):
+
+        primary_entries, extra_4d_entries = self._catalog.grouped_methods_for_page(
+            self._page_dim, has_4d=self._has_4d, available_only=False
+        )
+        for entry in primary_entries:
             choice = _MethodChoice(entry)
             choice.activated.connect(self._select)
-            self.choices.append(choice)
+            self.primary_choices.append(choice)
+        for entry in extra_4d_entries:
+            choice = _MethodChoice(entry)
+            choice.activated.connect(self._select)
+            self.extra_4d_choices.append(choice)
+        self.choices = list(self.primary_choices) + list(self.extra_4d_choices)
+        self.divider_widget.setVisible(bool(self.primary_choices and self.extra_4d_choices))
         cols = self._columns or 2
         self._columns = 0
         self._set_columns(cols)
@@ -817,12 +1001,17 @@ class _MethodPopup(QFrame):
         if columns == self._columns:
             return
         self._columns = columns
-        for choice in self.choices:
+        for choice in self.primary_choices:
             self.grid.removeWidget(choice)
-        for index, choice in enumerate(self.choices):
+        for index, choice in enumerate(self.primary_choices):
             self.grid.addWidget(choice, index // columns, index % columns)
+        for choice in self.extra_4d_choices:
+            self.grid_4d.removeWidget(choice)
+        for index, choice in enumerate(self.extra_4d_choices):
+            self.grid_4d.addWidget(choice, index // columns, index % columns)
         for column in range(2):
             self.grid.setColumnStretch(column, 1 if column < columns else 0)
+            self.grid_4d.setColumnStretch(column, 1 if column < columns else 0)
 
     def _select(self, name):
         self.close()
@@ -837,9 +1026,11 @@ class _MethodPopup(QFrame):
         width = min(462, max(300, available.width() - 16))
         columns = 2 if width >= 410 else 1
         self._set_columns(columns)
-        rows = max(1, math.ceil(len(self.choices) / columns))
-        content_height = rows * 72 + 102
-        height = min(content_height, max(240, available.height() - 24), 430)
+        primary_rows = max(1, math.ceil(len(self.primary_choices) / columns)) if self.primary_choices else 0
+        extra_rows = math.ceil(len(self.extra_4d_choices) / columns) if self.extra_4d_choices else 0
+        divider_h = 26 if (primary_rows and extra_rows) else 0
+        content_height = max(1, primary_rows + extra_rows) * 72 + divider_h + 104
+        height = min(content_height, max(240, available.height() - 24), 480)
         x = max(available.left() + 8, min(origin.x(), available.right() - width - 7))
         below = origin.y() + anchor.height() + 6
         if below + height <= available.bottom() - 6:
@@ -878,10 +1069,11 @@ class _ParameterDialog(QDialog):
     edited = pyqtSignal(str)
     committed = pyqtSignal(str, object)
 
-    def __init__(self, node, position, parent=None, *, entry=None, revision=0):
+    def __init__(self, node, position, parent=None, *, entry=None, revision=0, read_only=False):
         super().__init__(parent, Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowTitleHint)
         self.node_id = node["id"]
         self.entry = entry
+        self._read_only = bool(read_only)
         self.method_id = entry.method_id if entry is not None else str(node.get("method_id") or node.get("label") or "")
         self.param_version = entry.param_version if entry is not None else str(node.get("param_version") or "1")
         self.provider_plugin_id = entry.owner_plugin_id if entry is not None else str(node.get("provider_plugin_id") or "")
@@ -1217,7 +1409,7 @@ class _ParameterDialog(QDialog):
         return values
 
     def _commit_now(self):
-        if self._stale or self._loading or not self._dirty:
+        if self._read_only or self._stale or self._loading or not self._dirty:
             self._debounce.stop()
             return
         self._debounce.stop()
@@ -1332,12 +1524,22 @@ class _PipelineThemeListener(QObject):
 class DenoisePipelineWidget(QWidget):
     pipeline_edited = pyqtSignal()
     pipeline_committed = pyqtSignal()
+    ancestor_up_requested = pyqtSignal()
+    ancestor_down_requested = pyqtSignal()
+    ancestor_sync_requested = pyqtSignal()
 
     def __init__(self, parent=None, *, catalog=None):
         super().__init__(parent)
         self._catalog = catalog if catalog is not None else _default_catalog()
         self._saved_reload_drafts = {}
         self._editor_revision = 0
+        self._page_dim = "3d"
+        self._has_4d = False
+        self._supported = True
+        self._read_only_mode = False
+        self._ancestor_count = 0
+        self._inspect_level = 0
+        self._own_nodes_backup = None
         self.setObjectName("denoise_pipeline")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setMinimumWidth(0)
@@ -1356,9 +1558,9 @@ class DenoisePipelineWidget(QWidget):
         layout.setSpacing(9)
         header = QHBoxLayout()
         header.setSpacing(8)
-        caption = QLabel("按顺序处理 · 自动生效")
-        caption.setObjectName("denoise_caption")
-        header.addWidget(caption, 1)
+        self.caption_label = QLabel("按顺序处理 · 自动生效")
+        self.caption_label.setObjectName("denoise_caption")
+        header.addWidget(self.caption_label, 1)
         self.count_label = QLabel("")
         self.count_label.setObjectName("denoise_count")
         header.addWidget(self.count_label)
@@ -1387,6 +1589,33 @@ class DenoisePipelineWidget(QWidget):
         self.status_label = _ElidedLabel("修改后自动更新")
         self.status_label.setObjectName("denoise_status")
         status_row.addWidget(self.status_label, 1)
+
+        # 右侧向右对齐：三个去文字化立体小图标按钮（向上查父页 / 向下返回 / 同步更新）
+        self.ancestor_controls_host = QWidget(self)
+        self.ancestor_controls_host.setObjectName("denoise_ancestor_controls")
+        anc_layout = QHBoxLayout(self.ancestor_controls_host)
+        anc_layout.setContentsMargins(0, 0, 0, 0)
+        anc_layout.setSpacing(4)
+        self.ancestor_up_button = _ReliefIconButton("up", self.ancestor_controls_host)
+        self.ancestor_up_button.setObjectName("denoise_ancestor_up")
+        self.ancestor_up_button.setAccessibleName("查看父页去噪流水线")
+        self.ancestor_up_button.setToolTip("查看上一级父页去噪流水线")
+        self.ancestor_up_button.clicked.connect(self.ancestor_up_requested.emit)
+        self.ancestor_down_button = _ReliefIconButton("down", self.ancestor_controls_host)
+        self.ancestor_down_button.setObjectName("denoise_ancestor_down")
+        self.ancestor_down_button.setAccessibleName("返回下一级去噪流水线")
+        self.ancestor_down_button.setToolTip("返回下一级流水线（最多到本页）")
+        self.ancestor_down_button.clicked.connect(self.ancestor_down_requested.emit)
+        self.ancestor_sync_button = _ReliefIconButton("sync", self.ancestor_controls_host)
+        self.ancestor_sync_button.setObjectName("denoise_ancestor_sync")
+        self.ancestor_sync_button.setAccessibleName("同步更新父页去噪流水线")
+        self.ancestor_sync_button.setToolTip("父页去噪已是最新")
+        self.ancestor_sync_button.clicked.connect(self.ancestor_sync_requested.emit)
+        anc_layout.addWidget(self.ancestor_up_button)
+        anc_layout.addWidget(self.ancestor_down_button)
+        anc_layout.addWidget(self.ancestor_sync_button)
+        self.ancestor_controls_host.setVisible(False)
+        status_row.addWidget(self.ancestor_controls_host, 0, Qt.AlignRight | Qt.AlignVCenter)
         layout.addLayout(status_row)
 
         self.error_panel = QFrame()
@@ -1414,6 +1643,71 @@ class DenoisePipelineWidget(QWidget):
         self.destroyed.connect(listener.disconnect_theme)
         self._rebuild()
         self.apply_theme()
+
+    def set_page_context(self, page_dim: str = "3d", *, has_4d: bool = False, supported: bool = True):
+        """更新当前聚焦页面的维度上下文（3D/2D/1D）与支持状态。"""
+        self._page_dim = str(page_dim or "3d").strip().lower()
+        self._has_4d = bool(has_4d)
+        self._supported = bool(supported)
+        self.method_popup.set_context(self._page_dim if self._supported else "3d", has_4d=self._has_4d)
+        self._sync_interaction_enabled()
+
+    def set_ancestor_controls(
+        self,
+        *,
+        ancestor_count: int = 0,
+        inspect_level: int = 0,
+        has_updates: bool = False,
+        inspected_title: str = "",
+        inspected_nodes=None,
+    ):
+        """刷新祖先谱系查询/更新图标按钮及祖先只读预览模式。"""
+        self._ancestor_count = max(0, int(ancestor_count or 0))
+        self._inspect_level = max(0, min(self._ancestor_count, int(inspect_level or 0)))
+        has_ancestors = self._ancestor_count > 0 and self._supported
+        self.ancestor_controls_host.setVisible(has_ancestors)
+        self.ancestor_up_button.setEnabled(has_ancestors and self._inspect_level < self._ancestor_count)
+        self.ancestor_down_button.setEnabled(has_ancestors and self._inspect_level > 0)
+        needs_sync = has_ancestors and bool(has_updates)
+        self.ancestor_sync_button.setEnabled(needs_sync)
+        self.ancestor_sync_button.set_alert(needs_sync)
+        self.ancestor_sync_button.setToolTip(
+            "父页去噪已变化，点击同步更新本级及所有上级" if needs_sync else "父页去噪已是最新"
+        )
+        if self._inspect_level == 0:
+            self._read_only_mode = False
+            self.caption_label.setText("按顺序处理 · 自动生效")
+            if self._own_nodes_backup is not None:
+                restored = deepcopy(self._own_nodes_backup)
+                self._own_nodes_backup = None
+                self._close_all_dialogs()
+                self._nodes = restored
+                self._rebuild()
+        else:
+            if self._own_nodes_backup is None:
+                self._own_nodes_backup = deepcopy(self._nodes)
+            self._read_only_mode = True
+            level_tag = "父页" if self._inspect_level == 1 else f"第 {self._inspect_level} 级父页"
+            label_title = f" · {inspected_title}" if inspected_title else ""
+            self.caption_label.setText(f"{level_tag}{label_title}（锁定）")
+            if inspected_nodes is not None:
+                self._close_all_dialogs()
+                self._nodes = _normalize_nodes(inspected_nodes, catalog=self._catalog)
+                self._rebuild()
+        self._sync_interaction_enabled()
+
+    def _sync_interaction_enabled(self):
+        editable = bool(self._supported and not self._read_only_mode)
+        self.add_button.setEnabled(editable)
+        self.add_button.setVisible(not self._read_only_mode)
+        self.setAcceptDrops(editable)
+        self.flow_host.setAcceptDrops(editable)
+        for row in self._node_rows():
+            row.card.more.setEnabled(editable)
+            row.card.more.setVisible(editable)
+            row.card.grip.setVisible(editable)
+            row.card.setAcceptDrops(editable)
+            row.rail.dot.setEnabled(editable)
 
     def _disconnect_theme(self, *_args):
         theme.changed.disconnect(self._theme_listener)
@@ -1494,6 +1788,10 @@ class DenoisePipelineWidget(QWidget):
         self._suspend_signals = bool(block_signals)
         try:
             self._close_all_dialogs()
+            self._read_only_mode = False
+            self._own_nodes_backup = None
+            self._inspect_level = 0
+            self.caption_label.setText("按顺序处理 · 自动生效")
             self._nodes = nodes
             self._rebuild()
             self.set_execution_state("idle")
@@ -1561,6 +1859,9 @@ class DenoisePipelineWidget(QWidget):
         """)
         for dialog in self._parameter_dialogs.values():
             dialog.apply_theme()
+        self.ancestor_up_button.update()
+        self.ancestor_down_button.update()
+        self.ancestor_sync_button.update()
         self.update()
 
     def sizeHint(self):
@@ -1633,6 +1934,7 @@ class DenoisePipelineWidget(QWidget):
         self.updateGeometry()
         self.flow_layout.activate()
         self.layout().activate()
+        self._sync_interaction_enabled()
 
     def _mark_pending(self):
         if self._execution_state != "pending":
@@ -1645,9 +1947,13 @@ class DenoisePipelineWidget(QWidget):
             self.pipeline_committed.emit()
 
     def _present_method_popup(self):
+        if self._read_only_mode or not self._supported:
+            return
         self.method_popup.present(self.add_button)
 
     def _add_node(self, name):
+        if self._read_only_mode or not self._supported:
+            return
         node = _new_node(name, catalog=self._catalog)
         self._nodes.append(node)
         self._rebuild()
@@ -1655,6 +1961,8 @@ class DenoisePipelineWidget(QWidget):
         self.open_parameter_dialog(node["id"])
 
     def _toggle_node(self, node_id):
+        if self._read_only_mode or not self._supported:
+            return
         node = self._node(node_id)
         if node is None:
             return
@@ -1663,6 +1971,8 @@ class DenoisePipelineWidget(QWidget):
         self._emit_structure_change()
 
     def _duplicate_node(self, node_id):
+        if self._read_only_mode or not self._supported:
+            return
         position = self._position(node_id)
         if position < 0:
             return
@@ -1674,6 +1984,8 @@ class DenoisePipelineWidget(QWidget):
         self._emit_structure_change()
 
     def _reset_node(self, node_id):
+        if self._read_only_mode or not self._supported:
+            return
         node = self._node(node_id)
         if node is None:
             return
@@ -1689,6 +2001,8 @@ class DenoisePipelineWidget(QWidget):
         self._emit_structure_change()
 
     def _remove_node(self, node_id):
+        if self._read_only_mode or not self._supported:
+            return
         position = self._position(node_id)
         if position < 0:
             return
@@ -1703,6 +2017,8 @@ class DenoisePipelineWidget(QWidget):
         self._emit_structure_change()
 
     def _move_to(self, node_id, new_index):
+        if self._read_only_mode or not self._supported:
+            return
         old_index = self._position(node_id)
         if old_index < 0:
             return
@@ -1716,6 +2032,8 @@ class DenoisePipelineWidget(QWidget):
         self._emit_structure_change()
 
     def _drop_node(self, source_id, target_id, after):
+        if self._read_only_mode or not self._supported:
+            return
         source_index = self._position(source_id)
         if source_index < 0 or source_id == target_id and target_id is not None:
             return
@@ -1785,7 +2103,11 @@ class DenoisePipelineWidget(QWidget):
                 self,
                 entry=entry,
                 revision=self._editor_revision,
+                read_only=self._read_only_mode,
             )
+            if self._read_only_mode:
+                for control in dialog._controls.values():
+                    control.setEnabled(False)
             dialog.edited.connect(self._on_parameter_edited)
             dialog.committed.connect(self._on_parameter_committed)
             self._parameter_dialogs[node_id] = dialog

@@ -110,6 +110,22 @@ def _source_fallback_params(page: Any, params: Mapping[str, Any]) -> Any:
     return source if isinstance(source, Mapping) else None
 
 
+def _apply_denoise_for_page(ctx: Any, page: Any, payload: Any) -> Any:
+    if ctx is None or page is None or payload is None:
+        return payload
+    pid = str(getattr(page, "page_id", "") or "")
+    if not pid:
+        return payload
+    try:
+        pipeline = ctx.get_service("builtin.denoise.pipeline", required=False)
+        fn = getattr(pipeline, "apply_page_transform", None)
+        if callable(fn):
+            return fn(pid, payload)
+    except Exception:
+        pass
+    return payload
+
+
 class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
     """1D 曲线结果页公共实现。"""
 
@@ -119,6 +135,11 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
     can_duplicate = True
     surface_kind = "1d"
     export_formats = SUPPORTED_FORMATS_1D
+    _ctx: Any = None
+
+    def _denoised_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
+        context = self._build_context(page, data, cancel)
+        return _apply_denoise_for_page(self._ctx, page, context)
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = copy.deepcopy(dict(init_args.get("params") or {})) if isinstance(init_args, Mapping) else {}
@@ -136,7 +157,7 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
             checker = getattr(cancel, "raise_if_cancelled", None)
             if callable(checker):
                 checker()
-        context = self._build_context(page, data, cancel)
+        context = self._denoised_context(page, data, cancel)
         if context.get("view") != "1d":
             raise ValueError("1D 页面提供者只接受单曲线上下文。")
         params = page_params(page)
@@ -145,6 +166,10 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
         metadata = build_display_metadata(params)
         metadata["x_axis_key"] = x_axis_key
         metadata["title"] = str(context.get("title") or getattr(page, "title", "") or "")
+        if "page_denoise_applied_id" in context:
+            metadata["page_denoise_applied_id"] = context["page_denoise_applied_id"]
+        if "denoise_execution" in context:
+            metadata["denoise_execution"] = copy.deepcopy(context["denoise_execution"])
         return common.build_curve_snapshot(
             context.get("x_data"),
             context.get("y_data"),
@@ -201,12 +226,12 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
             return {"title": title, "default_name": name, "allow_tabular": True}
 
     def publication_snapshot(self, page: Any, data: Any = None):
-        context = self._build_context(page, data, None)
+        context = self._denoised_context(page, data, None)
         return exporting.build_1d_publication_snapshot(page, context, data)
 
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         fmt = str(format_id or "").strip().lower()
-        context = self._build_context(page, data, None)
+        context = self._denoised_context(page, data, None)
         model = exporting.build_1d_model(page, context, data)
         if fmt not in self.export_formats_for(page):
             raise ContractError(
@@ -342,9 +367,21 @@ class CurvesViewController:
 
     def _compute_context(self) -> Optional[Mapping[str, Any]]:
         try:
-            return self._context_builder(self._page, self._data_service, None)
+            context = self._context_builder(self._page, self._data_service, None)
         except Exception:
             return None
+        if context is None or self._ctx is None:
+            return context
+        pid = str(getattr(self._page, "page_id", "") or "")
+        if not pid:
+            return context
+        try:
+            pipeline = self._ctx.get_service("builtin.denoise.pipeline", required=False)
+            if pipeline is not None and hasattr(pipeline, "apply_page_transform"):
+                return pipeline.apply_page_transform(pid, context)
+        except Exception:
+            pass
+        return context
 
     def render(self) -> None:
         if self.disposed or getattr(self, "_axes", None) is None:
@@ -480,6 +517,11 @@ class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
     can_duplicate = True
     surface_kind = "custom_widget"
     export_formats = SUPPORTED_FORMATS_1D
+    _ctx: Any = None
+
+    def _denoised_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
+        context = self.compute_context(page, data, cancel)
+        return _apply_denoise_for_page(self._ctx, page, context)
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = copy.deepcopy(dict(init_args.get("params") or {})) if isinstance(init_args, Mapping) else {}
@@ -489,7 +531,7 @@ class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
         raise NotImplementedError
 
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
-        return self.compute_context(page, data, cancel)
+        return self._denoised_context(page, data, cancel)
 
     def create_view_controller(self, view_id: str, page: Any, parent_widget: Any, ctx: Any):
         return CurvesViewController(
@@ -534,12 +576,12 @@ class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
             return {"title": title, "default_name": name, "allow_tabular": True}
 
     def publication_snapshot(self, page: Any, data: Any = None):
-        context = self.compute_context(page, data, None)
+        context = self._denoised_context(page, data, None)
         return exporting.build_1d_publication_snapshot(page, context, data)
 
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         fmt = str(format_id or "").strip().lower()
-        context = self.compute_context(page, data, None)
+        context = self._denoised_context(page, data, None)
         model = exporting.build_1d_model(page, context, data)
         if fmt not in self.export_formats_for(page):
             raise ContractError(
@@ -628,6 +670,68 @@ class SecondDerivativeProvider:
     requires_source = True
     can_duplicate = True
     surface_kind = "2d"
+    _ctx: Any = None
+
+    def _denoised_derivative_info(self, page: Any, info: Mapping[str, Any]) -> Dict[str, Any]:
+        out = dict(info)
+        if self._ctx is None or page is None:
+            return out
+        pid = str(getattr(page, "page_id", "") or "")
+        if not pid:
+            return out
+        try:
+            pipeline = self._ctx.get_service("builtin.denoise.pipeline", required=False)
+            apply_fn = getattr(pipeline, "apply_page_transform", None)
+            if not callable(apply_fn):
+                return out
+            if str(out.get("view") or "") == "3d" and out.get("data") is not None:
+                arr3 = np.ascontiguousarray(np.asarray(out["data"], dtype=np.float32))
+                probe = DataSnapshot(
+                    scope=DataScope.DISPLAYED_CURRENT,
+                    kind=DataKind.VOLUME_3D,
+                    source_id=str(getattr(page, "source_id", "") or ""),
+                    array=arr3,
+                    axes=(
+                        common.make_axis_spec("X", out["coords"]["X"]),
+                        common.make_axis_spec("Y", out["coords"]["Y"]),
+                        common.make_axis_spec("E", out["coords"]["E"]),
+                    ),
+                    data_generation=0,
+                    page_id=pid,
+                )
+                transformed = apply_fn(pid, probe)
+                if isinstance(transformed, DataSnapshot) and transformed.array.shape == arr3.shape:
+                    out["data"] = np.asarray(transformed.array, dtype=np.float64)
+                    t_meta = getattr(transformed, "metadata", None)
+                    if isinstance(t_meta, Mapping) and "page_denoise_applied_id" in t_meta:
+                        out["page_denoise_applied_id"] = t_meta["page_denoise_applied_id"]
+                        if "denoise_execution" in t_meta:
+                            out["denoise_execution"] = copy.deepcopy(t_meta["denoise_execution"])
+            elif out.get("data_xy") is not None:
+                arr2 = np.ascontiguousarray(np.asarray(out["data_xy"], dtype=np.float32).T)
+                probe = DataSnapshot(
+                    scope=DataScope.DISPLAYED_CURRENT,
+                    kind=DataKind.MAP_2D,
+                    source_id=str(getattr(page, "source_id", "") or ""),
+                    array=arr2,
+                    axes=(
+                        common.make_axis_spec("X", out["x_values"]),
+                        common.make_axis_spec("Y", out["y_values"]),
+                    ),
+                    data_generation=0,
+                    page_id=pid,
+                )
+                transformed = apply_fn(pid, probe)
+                if isinstance(transformed, DataSnapshot) and transformed.array.shape == arr2.shape:
+                    out["data_xy"] = np.ascontiguousarray(np.asarray(transformed.array, dtype=np.float64).T)
+                    t_meta = getattr(transformed, "metadata", None)
+                    if isinstance(t_meta, Mapping) and "page_denoise_applied_id" in t_meta:
+                        out["page_denoise_applied_id"] = t_meta["page_denoise_applied_id"]
+                        if "denoise_execution" in t_meta:
+                            out["denoise_execution"] = copy.deepcopy(t_meta["denoise_execution"])
+        except Exception:
+            pass
+        return out
 
     def surface_kind_for(self, page):
         """由 3D 来源创建的二阶导页是 3D 面；2D 切片来源保持 2D 面。"""
@@ -963,7 +1067,7 @@ class SecondDerivativeProvider:
             checker = getattr(cancel, "raise_if_cancelled", None)
             if callable(checker):
                 checker()
-        info = self.derivative_context(page, data, cancel)
+        info = self._denoised_derivative_info(page, self.derivative_context(page, data, cancel))
         derivative_axis = str(info.get("derivative_axis") or "E")
         if str(info.get("view") or "") == "3d":
             params = page_params(page)
@@ -981,6 +1085,10 @@ class SecondDerivativeProvider:
                 "y_unit": info["y_unit"],
                 "e_unit": info["e_unit"],
             }
+            if "page_denoise_applied_id" in info:
+                base_meta["page_denoise_applied_id"] = info["page_denoise_applied_id"]
+            if "denoise_execution" in info:
+                base_meta["denoise_execution"] = copy.deepcopy(info["denoise_execution"])
             metadata = build_display_metadata(params, base=base_meta)
             x_axis = common.make_axis_spec(
                 "X", info["coords"]["X"], label=info["x_label"], unit=info["x_unit"]
@@ -1016,6 +1124,10 @@ class SecondDerivativeProvider:
             "value_label": "Second derivative",
             "value_unit": "",
         }
+        if "page_denoise_applied_id" in info:
+            base_meta["page_denoise_applied_id"] = info["page_denoise_applied_id"]
+        if "denoise_execution" in info:
+            base_meta["denoise_execution"] = copy.deepcopy(info["denoise_execution"])
         return contexts.render_map_from_context(
             page,
             info["data_xy"],
@@ -1078,7 +1190,7 @@ class SecondDerivativeProvider:
                 ErrorCode.UNSUPPORTED_FORMAT,
                 f"{self.page_kind} 不支持导出格式：{format_id!r}",
             )
-        info = self.derivative_context(page, data, None)
+        info = self._denoised_derivative_info(page, self.derivative_context(page, data, None))
         is_3d = str(info.get("view") or "") == "3d"
         if is_3d and fmt in exporting.FIGURE_FORMATS:
             raise ContractError(
@@ -1153,6 +1265,7 @@ class GenericMap2DProvider:
     can_duplicate = True
     surface_kind = "2d"
     export_formats = SUPPORTED_FORMATS_2D
+    _ctx: Any = None
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = copy.deepcopy(dict(init_args.get("params") or {})) if isinstance(init_args, Mapping) else {}
@@ -1194,6 +1307,36 @@ class GenericMap2DProvider:
             "y_unit": snapshot["y_unit"],
             "plugin_analysis": copy.deepcopy(params.get("plugin_analysis") or {}),
         }
+        if self._ctx is not None:
+            pid = str(getattr(page, "page_id", "") or "")
+            if pid:
+                try:
+                    pipeline = self._ctx.get_service("builtin.denoise.pipeline", required=False)
+                    apply_fn = getattr(pipeline, "apply_page_transform", None)
+                    if callable(apply_fn):
+                        arr2 = np.ascontiguousarray(data_xy.T, dtype=np.float32)
+                        probe = DataSnapshot(
+                            scope=DataScope.DISPLAYED_CURRENT,
+                            kind=DataKind.MAP_2D,
+                            source_id=str(getattr(page, "source_id", "") or ""),
+                            array=arr2,
+                            axes=(
+                                common.make_axis_spec("X", x_values),
+                                common.make_axis_spec("Y", y_values),
+                            ),
+                            data_generation=0,
+                            page_id=pid,
+                        )
+                        transformed = apply_fn(pid, probe)
+                        if isinstance(transformed, DataSnapshot) and transformed.array.shape == arr2.shape:
+                            data_xy = np.ascontiguousarray(np.asarray(transformed.array, dtype=np.float64).T)
+                            t_meta = getattr(transformed, "metadata", None)
+                            if isinstance(t_meta, Mapping) and "page_denoise_applied_id" in t_meta:
+                                base_meta["page_denoise_applied_id"] = t_meta["page_denoise_applied_id"]
+                                if "denoise_execution" in t_meta:
+                                    base_meta["denoise_execution"] = copy.deepcopy(t_meta["denoise_execution"])
+                except Exception:
+                    pass
         return contexts.render_map_from_context(
             page,
             data_xy,

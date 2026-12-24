@@ -37,7 +37,9 @@ class CompatLegacyRejectionTests(unittest.TestCase):
         self.assertIn("API 5", result.message)
 
     def test_requires_app_not_satisfying_2_0_is_legacy(self):
-        for requires_app in ("1.28.0", ">=1.10.0,<1.11.0", ">=2.1.0,<3.0.0"):
+        future_major = int(APP_VERSION.split(".")[0]) + 1
+        future_range = f">={future_major}.0.0,<{future_major + 1}.0.0"
+        for requires_app in ("1.28.0", ">=1.10.0,<1.11.0", future_range):
             payload = {
                 "manifest_version": 2,
                 "id": "old.range",

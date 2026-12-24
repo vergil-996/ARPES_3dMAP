@@ -1,7 +1,7 @@
 """Matplotlib rendering for per-segment E–k path slices."""
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from matplotlib import colormaps
@@ -9,6 +9,7 @@ from matplotlib.cm import ScalarMappable
 from matplotlib.colors import ListedColormap, Normalize
 
 import bandscope.ui.theme as theme
+from bandscope.core.display_style import normalize_display_smoothing, smoothing_2d_params
 from bandscope.core.path_slice import PathSegmentStyle, PathSliceModel
 from bandscope.processing import display_transfer
 from bandscope.processing.path_slice import PathSample
@@ -151,6 +152,80 @@ def clear_path_artists(ax) -> None:
     ax._path_slice_artists = []
 
 
+def stitch_path_segments_rgba(segments: Sequence[Mapping[str, object]]) -> Tuple[np.ndarray, np.ndarray]:
+    """把各段 ``(k, rgba)`` 拼接为连续无接缝的整张 RGBA 与累计 k 坐标。
+
+    输入每段的 ``rgba`` 形状为 ``(nE, nk, 4)``；非首段若首列是全透明的重复共享节点
+    （由分段 ``pcolormesh`` 口径置 ``alpha=0``），自动跳过该列，避免整图插值时
+    在段交界处渗入黑缝/透明缝。
+    """
+    k_parts = []
+    rgba_parts = []
+    for index, segment in enumerate(segments):
+        k_seg = np.asarray(segment["k"], dtype=np.float64).reshape(-1)
+        rgba_seg = np.asarray(segment["rgba"], dtype=np.float64)
+        if k_seg.size == 0 or rgba_seg.ndim != 3 or rgba_seg.shape[1] != k_seg.size:
+            continue
+        if index > 0 and k_seg.size > 1:
+            first_col_transparent = bool(np.all(rgba_seg[:, 0, 3] <= 0.0))
+            prev_k_end = float(k_parts[-1][-1]) if k_parts else None
+            if first_col_transparent or (
+                prev_k_end is not None and abs(float(k_seg[0]) - prev_k_end) <= 1e-9
+            ):
+                k_seg = k_seg[1:]
+                rgba_seg = rgba_seg[:, 1:, :]
+        if k_seg.size == 0:
+            continue
+        k_parts.append(k_seg)
+        rgba_parts.append(rgba_seg)
+    if not k_parts:
+        return np.zeros((0,), dtype=np.float64), np.zeros((0, 0, 4), dtype=np.float64)
+    return np.concatenate(k_parts, axis=0), np.concatenate(rgba_parts, axis=1)
+
+
+def is_uniform_axis(values: Sequence[float], *, rtol: float = 1e-4, atol: float = 1e-7) -> bool:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if arr.size <= 2:
+        return True
+    diffs = np.diff(arr)
+    if not np.all(np.isfinite(diffs)):
+        return False
+    return bool(np.allclose(diffs, diffs[0], rtol=rtol, atol=atol))
+
+
+def resample_rgba_to_uniform_grid(
+    rgba: np.ndarray,
+    k_values: Sequence[float],
+    energy_values: Sequence[float],
+) -> np.ndarray:
+    """把非均匀轴上的 ``(nE, nk, 4)`` RGBA 线性重采样到同尺寸均匀网格，供 ``imshow`` 使用。"""
+    source = np.asarray(rgba, dtype=np.float64)
+    k_arr = np.asarray(k_values, dtype=np.float64).reshape(-1)
+    e_arr = np.asarray(energy_values, dtype=np.float64).reshape(-1)
+    ny, nx = source.shape[:2]
+    if ny == 0 or nx == 0:
+        return source
+    if k_arr.size == nx and nx > 1 and not is_uniform_axis(k_arr):
+        k_target = np.linspace(float(k_arr[0]), float(k_arr[-1]), nx)
+        k_order = np.argsort(k_arr)
+        k_sorted = k_arr[k_order]
+        out_k = np.empty_like(source)
+        for row in range(ny):
+            for ch in range(4):
+                out_k[row, :, ch] = np.interp(k_target, k_sorted, source[row, k_order, ch])
+        source = out_k
+    if e_arr.size == ny and ny > 1 and not is_uniform_axis(e_arr):
+        e_target = np.linspace(float(e_arr[0]), float(e_arr[-1]), ny)
+        e_order = np.argsort(e_arr)
+        e_sorted = e_arr[e_order]
+        out_e = np.empty_like(source)
+        for col in range(nx):
+            for ch in range(4):
+                out_e[:, col, ch] = np.interp(e_target, e_sorted, source[e_order, col, ch])
+        source = out_e
+    return np.clip(source, 0.0, 1.0)
+
+
 def render_path_slice(
     ax,
     canvas,
@@ -163,6 +238,7 @@ def render_path_slice(
     display_e_flip=False,
     locked_range=None,
     energy_label="E",
+    smoothing="off",
 ) -> Dict[str, object]:
     VisualEngine.clear_2d_colorbar(ax)
     VisualEngine._last_data_range = display_transfer.finite_minmax(sample.intensity)
@@ -187,6 +263,8 @@ def render_path_slice(
 
     energy = np.asarray(sample.energy, dtype=np.float64)
     descending = energy.size > 1 and energy[0] > energy[-1]
+    resolved_smoothing = normalize_display_smoothing(smoothing)
+    segment_payloads = []
     for item in sample.segments:
         values = np.asarray(item.intensity, dtype=np.float64)
         k = np.linspace(item.start_k, item.end_k, values.shape[0])
@@ -195,19 +273,39 @@ def render_path_slice(
         rgba, _ = segment_rgba(values, model.segments[item.index], cmap, locked_range=locked_range)
         if item.index and rgba.shape[0]:
             rgba[0, :, 3] = 0.0
-        image = ax.pcolormesh(
-            axis_edges(k),
-            axis_edges(energy),
-            np.transpose(rgba, (1, 0, 2)),
-            shading="auto",
-            rasterized=True,
-        )
-        ax._path_slice_artists.append(image)
-
+        segment_payloads.append({"k": k, "rgba": np.transpose(rgba, (1, 0, 2))})
     viewport = clamp_viewport(viewport, sample)
-    ax.set_xlim(*viewport)
     y_edges = axis_edges(energy)
     y_low, y_high = sorted((float(y_edges[0]), float(y_edges[-1])))
+    if resolved_smoothing == "off":
+        for seg in segment_payloads:
+            image = ax.pcolormesh(
+                axis_edges(seg["k"]),
+                axis_edges(energy),
+                seg["rgba"],
+                shading="auto",
+                rasterized=True,
+            )
+            ax._path_slice_artists.append(image)
+    else:
+        stitched_k, stitched_rgba = stitch_path_segments_rgba(segment_payloads)
+        if stitched_k.size and stitched_rgba.size:
+            e_sorted = energy[::-1] if descending else energy
+            if not is_uniform_axis(stitched_k) or not is_uniform_axis(e_sorted):
+                stitched_rgba = resample_rgba_to_uniform_grid(stitched_rgba, stitched_k, e_sorted)
+            k_edges = axis_edges(stitched_k)
+            interpolation, resample = smoothing_2d_params(resolved_smoothing)
+            image = ax.imshow(
+                stitched_rgba,
+                extent=(float(k_edges[0]), float(k_edges[-1]), y_low, y_high),
+                origin="lower",
+                aspect="auto",
+                interpolation=interpolation,
+                resample=resample,
+            )
+            ax._path_slice_artists.append(image)
+
+    ax.set_xlim(*viewport)
     ax.set_ylim(y_high, y_low) if display_e_flip else ax.set_ylim(y_low, y_high)
     ax.set_xticks([])
     if model.show_guides:

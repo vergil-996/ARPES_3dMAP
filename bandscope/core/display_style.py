@@ -17,6 +17,17 @@ NORMALIZATION_FULL = "full"
 DEFAULT_LEVELS = (0.0, 50.0, 100.0)
 DEFAULT_COLORMAP_RANGE = (0.0, 1.0)
 DEFAULT_OPACITY_MODE = "线性"
+# 三态显示平滑视效（仅作用于显示与图片导出，不改动原始科学数据）。
+DISPLAY_SMOOTHING_KEY = "display_smoothing"
+SMOOTHING_OFF = "off"
+SMOOTHING_SOFT = "soft"
+SMOOTHING_SMOOTH = "smooth"
+DISPLAY_SMOOTHING_MODES = (SMOOTHING_OFF, SMOOTHING_SOFT, SMOOTHING_SMOOTH)
+DISPLAY_SMOOTHING_LABELS = {
+    SMOOTHING_OFF: "关闭",
+    SMOOTHING_SOFT: "柔和",
+    SMOOTHING_SMOOTH: "平滑",
+}
 # 默认三点曲线即旧“兼容映射 → 线性”在默认色阶下的外观。
 DEFAULT_OPACITY_POINTS = ((0.0, 0.0), (0.5, 0.5), (1.0, 1.0))
 DEFAULT_OPACITY_REFERENCE_DISTANCE = 1.0
@@ -261,10 +272,78 @@ def legacy_render_quality():
 
 def resolved_render_quality(quality):
     if not isinstance(quality, dict) or quality.get("mode") != "explicit":
-        return legacy_render_quality()
+        result = legacy_render_quality()
+        if isinstance(quality, dict) and "jittering" in quality:
+            result["jittering"] = bool(quality.get("jittering"))
+        return result
     interpolation = "nearest" if quality.get("interpolation") == "nearest" else "linear"
     resting = "fine" if quality.get("resting") == "fine" else "standard"
-    return {"mode": "explicit", "interpolation": interpolation, "resting": resting}
+    result = {"mode": "explicit", "interpolation": interpolation, "resting": resting}
+    if "jittering" in quality:
+        result["jittering"] = bool(quality.get("jittering"))
+    return result
+
+
+def normalize_display_smoothing(value, default=SMOOTHING_OFF):
+    """把显示平滑参数收敛为 ``off`` / ``soft`` / ``smooth``。"""
+    fallback = default if default in DISPLAY_SMOOTHING_MODES else SMOOTHING_OFF
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in DISPLAY_SMOOTHING_MODES:
+            return token
+    return fallback
+
+
+def next_display_smoothing(value):
+    """三态循环：关闭 → 柔和 → 平滑 → 关闭。"""
+    current = normalize_display_smoothing(value)
+    index = DISPLAY_SMOOTHING_MODES.index(current)
+    return DISPLAY_SMOOTHING_MODES[(index + 1) % len(DISPLAY_SMOOTHING_MODES)]
+
+
+def smoothing_2d_params(mode, *, vector_export=False):
+    """把三态平滑映射为 Matplotlib ``imshow`` 的 ``(interpolation, resample)``。
+
+    矢量导出（PDF/SVG/AI）在 ``off`` 模式下启用 ``resample=True``，
+    由 Matplotlib 按目标 DPI 最近邻放大为高分辨率硬边位图，避免阅读器擅自双线性模糊。
+    """
+    resolved = normalize_display_smoothing(mode)
+    if resolved == SMOOTHING_SOFT:
+        return "bilinear", True
+    if resolved == SMOOTHING_SMOOTH:
+        return "spline16", True
+    return "nearest", bool(vector_export)
+
+
+def effective_volume_quality(base_quality, smoothing):
+    """合并全局 3D 渲染质量与页级三态平滑视效（页级视效优先）。
+
+    - ``off``：强制 ``nearest``、关闭射线抖动，保留原 ``mode`` 与 ``resting``。
+    - ``soft``：显式 ``linear`` + 标准步长 ``0.5×``、关闭抖动。
+    - ``smooth``：显式 ``linear`` + 精细步长 ``0.25×``、开启抖动。
+    """
+    base = resolved_render_quality(base_quality)
+    resolved = normalize_display_smoothing(smoothing)
+    if resolved == SMOOTHING_SOFT:
+        return {
+            "mode": "explicit",
+            "interpolation": "linear",
+            "resting": "standard",
+            "jittering": False,
+        }
+    if resolved == SMOOTHING_SMOOTH:
+        return {
+            "mode": "explicit",
+            "interpolation": "linear",
+            "resting": "fine",
+            "jittering": True,
+        }
+    return {
+        "mode": base["mode"],
+        "interpolation": "nearest",
+        "resting": base["resting"],
+        "jittering": False,
+    }
 
 
 def create_display_state(style=None, *, legacy=False):

@@ -341,7 +341,7 @@ class OutputColormapSelector(QWidget):
         self.setFixedHeight(self.HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setToolTip("点击展开色带列表；选择后立即刷新当前视图。")
+        self.setToolTip("点击展开色带列表；选择后立即作用于所有使用色带的视图。")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 2, 0)

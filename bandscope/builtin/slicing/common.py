@@ -63,7 +63,7 @@ SOURCE_SETTING_KEYS = (
     "crop_bounds",
     "clip_ranges",
 )
-DISPLAY_SETTING_KEYS = ("rotation_deg", "e_flipped", "z_rotated")
+DISPLAY_SETTING_KEYS = ("rotation_deg", "e_flipped", "z_rotated", "display_smoothing")
 
 
 def page_params(page) -> Dict[str, Any]:
@@ -268,7 +268,8 @@ def capture_source_volume(
     """
     if data is None:
         raise ValueError("数据服务不可用，无法读取来源体数据。")
-    target_page_id = source_page_id or str(getattr(page, "page_id", "") or "")
+    own_page_id = str(getattr(page, "page_id", "") or "")
+    target_page_id = source_page_id or own_page_id
     snapshot = None
     if callable(snapshot_resolver):
         try:
@@ -278,7 +279,15 @@ def capture_source_volume(
         if isinstance(candidate, DataSnapshot):
             snapshot = candidate
     if snapshot is None:
-        snapshot = data.capture_view_data(page_id=target_page_id, scope="source_raw")
+        # 优先使用当前切片子页自身 page_id 抓 source_raw，确保源级去噪按子页锁定的祖先版本生效
+        capture_pid = own_page_id or target_page_id
+        try:
+            snapshot = data.capture_view_data(page_id=capture_pid, scope="source_raw")
+        except Exception:
+            if target_page_id and target_page_id != capture_pid:
+                snapshot = data.capture_view_data(page_id=target_page_id, scope="source_raw")
+            else:
+                raise
     array = np.asarray(snapshot.array)
     axes = tuple(getattr(snapshot, "axes", ()) or ())
     if len(axes) < 3:

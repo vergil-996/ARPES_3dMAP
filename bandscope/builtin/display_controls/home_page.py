@@ -40,6 +40,7 @@ _DISPLAY_KEYS = (
     "crop_bounds",
     "mask",
     "e_flipped",
+    "display_smoothing",
     "z_rotated",
     "rotation_deg",
     "denoise",
@@ -110,6 +111,10 @@ def _normalize_home_params(raw: Any) -> Dict[str, Any]:
         raise ValueError("主页参数不能同时设置 frame_index 与 time_range。")
     if "e_flipped" in params:
         params["e_flipped"] = bool(params["e_flipped"])
+    if "display_smoothing" in params:
+        from bandscope.core.display_style import normalize_display_smoothing
+
+        params["display_smoothing"] = normalize_display_smoothing(params["display_smoothing"])
     if "z_rotated" in params:
         params["z_rotated"] = bool(params["z_rotated"])
     if "rotation_deg" in params and params["rotation_deg"] is not None:
@@ -669,6 +674,21 @@ class HomePageProvider:
     surface_kind = "3d"
     export_formats: tuple = ("npz", "mat")
 
+    def __init__(self, ctx: Any = None) -> None:
+        self._ctx = ctx
+
+    def _apply_page_denoise(self, page_id: str, snapshot: Any) -> Any:
+        if not page_id or snapshot is None or self._ctx is None:
+            return snapshot
+        try:
+            pipeline = self._ctx.get_service("builtin.denoise.pipeline", required=False)
+            fn = getattr(pipeline, "apply_page_transform", None)
+            if callable(fn):
+                return fn(page_id, snapshot)
+        except Exception:
+            pass
+        return snapshot
+
     def surface_kind_for(self, page: Any) -> str:
         """按页面解析渲染面：主页停在单层切片态时按二维出图（与 1.x 主页切片页同口径）。
 
@@ -696,6 +716,7 @@ class HomePageProvider:
             # 单层切片页上的二维裁剪 / 置空必须落到渲染结果里，不能只登记参数。
             snapshot = _rotate_single_slice(snapshot, data, page_id)
             snapshot = _apply_slice_2d_regions(snapshot, params, page, data)
+            snapshot = self._apply_page_denoise(page_id, snapshot)
         if isinstance(snapshot, DataSnapshot):
             snapshot = display_map(snapshot)
         keys = (

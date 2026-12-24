@@ -30,6 +30,24 @@ BUILTIN_METHOD_IDS: Dict[str, str] = {
     config.WAVELET_METHOD_NAME: "builtin.denoise:wavelet",
     config.NLM_METHOD_NAME: "builtin.denoise:nlmeans",
     config.LOW_RANK_METHOD_NAME: "builtin.denoise:low_rank",
+    # 4D 跨帧
+    config.GAUSSIAN_4D_METHOD_NAME: "builtin.denoise:gaussian_4d",
+    config.MEDIAN_4D_METHOD_NAME: "builtin.denoise:median_4d",
+    config.SG_4D_METHOD_NAME: "builtin.denoise:sg_4d",
+    config.WAVELET_4D_METHOD_NAME: "builtin.denoise:wavelet_4d",
+    config.LOW_RANK_4D_METHOD_NAME: "builtin.denoise:low_rank_4d",
+    # 2D
+    config.GAUSSIAN_2D_METHOD_NAME: "builtin.denoise:gaussian_2d",
+    config.MEDIAN_2D_METHOD_NAME: "builtin.denoise:median_2d",
+    config.SG_2D_METHOD_NAME: "builtin.denoise:sg_2d",
+    config.WAVELET_2D_METHOD_NAME: "builtin.denoise:wavelet_2d",
+    config.NLM_2D_METHOD_NAME: "builtin.denoise:nlmeans_2d",
+    config.LOW_RANK_2D_METHOD_NAME: "builtin.denoise:low_rank_2d",
+    # 1D
+    config.GAUSSIAN_1D_METHOD_NAME: "builtin.denoise:gaussian_1d",
+    config.MEDIAN_1D_METHOD_NAME: "builtin.denoise:median_1d",
+    config.SG_1D_METHOD_NAME: "builtin.denoise:sg_1d",
+    config.WAVELET_1D_METHOD_NAME: "builtin.denoise:wavelet_1d",
 }
 BUILTIN_ID_TO_NAME: Dict[str, str] = {v: k for k, v in BUILTIN_METHOD_IDS.items()}
 
@@ -42,6 +60,37 @@ BUILTIN_METHOD_ORDER: Tuple[str, ...] = (
     config.LOW_RANK_METHOD_NAME,
 )
 
+BUILTIN_METHOD_ORDER_4D: Tuple[str, ...] = (
+    config.GAUSSIAN_4D_METHOD_NAME,
+    config.MEDIAN_4D_METHOD_NAME,
+    config.SG_4D_METHOD_NAME,
+    config.WAVELET_4D_METHOD_NAME,
+    config.LOW_RANK_4D_METHOD_NAME,
+)
+
+BUILTIN_METHOD_ORDER_2D: Tuple[str, ...] = (
+    config.GAUSSIAN_2D_METHOD_NAME,
+    config.MEDIAN_2D_METHOD_NAME,
+    config.SG_2D_METHOD_NAME,
+    config.WAVELET_2D_METHOD_NAME,
+    config.NLM_2D_METHOD_NAME,
+    config.LOW_RANK_2D_METHOD_NAME,
+)
+
+BUILTIN_METHOD_ORDER_1D: Tuple[str, ...] = (
+    config.GAUSSIAN_1D_METHOD_NAME,
+    config.MEDIAN_1D_METHOD_NAME,
+    config.SG_1D_METHOD_NAME,
+    config.WAVELET_1D_METHOD_NAME,
+)
+
+BUILTIN_ALL_METHOD_ORDER: Tuple[str, ...] = (
+    BUILTIN_METHOD_ORDER
+    + BUILTIN_METHOD_ORDER_4D
+    + BUILTIN_METHOD_ORDER_2D
+    + BUILTIN_METHOD_ORDER_1D
+)
+
 BUILTIN_METHOD_DETAILS: Dict[str, Tuple[str, str, str]] = {
     config.GAUSSIAN_METHOD_NAME: ("G", "Gaussian", "按轴抑制随机噪声"),
     config.MEDIAN_METHOD_NAME: ("M", "Median", "去除脉冲与孤立点"),
@@ -49,14 +98,36 @@ BUILTIN_METHOD_DETAILS: Dict[str, Tuple[str, str, str]] = {
     config.WAVELET_METHOD_NAME: ("W", "Wavelet", "抑制多尺度噪声"),
     config.NLM_METHOD_NAME: ("NLM", "Non-local means", "利用相似结构保留细节"),
     config.LOW_RANK_METHOD_NAME: ("SVD", "Low-rank SVD", "提取数据的主要结构"),
+    # 4D 跨帧
+    config.GAUSSIAN_4D_METHOD_NAME: ("G4D", "4D Gaussian", "沿 Kx/Ky/E/T 四轴联合平滑"),
+    config.MEDIAN_4D_METHOD_NAME: ("M4D", "4D Median", "四维联合去除脉冲与孤立点"),
+    config.SG_4D_METHOD_NAME: ("SG4D", "4D Savitzky–Golay", "沿时间或空间轴多项式平滑"),
+    config.WAVELET_4D_METHOD_NAME: ("W4D", "4D Wavelet", "四维时空联合多尺度去噪"),
+    config.LOW_RANK_4D_METHOD_NAME: ("SVD4", "4D Low-rank SVD", "提取主要时间动力学模态"),
+    # 2D
+    config.GAUSSIAN_2D_METHOD_NAME: ("G", "2D Gaussian", "按横纵两轴抑制二维噪声"),
+    config.MEDIAN_2D_METHOD_NAME: ("M", "2D Median", "去除二维脉冲与孤立噪点"),
+    config.SG_2D_METHOD_NAME: ("SG", "2D Savitzky–Golay", "沿横轴或纵轴多项式平滑"),
+    config.WAVELET_2D_METHOD_NAME: ("W", "2D Wavelet", "抑制二维多尺度噪声"),
+    config.NLM_2D_METHOD_NAME: ("NLM", "2D Non-local means", "利用相似二维图块保留细节"),
+    config.LOW_RANK_2D_METHOD_NAME: ("SVD", "2D Low-rank SVD", "提取二维矩阵的主要结构"),
+    # 1D
+    config.GAUSSIAN_1D_METHOD_NAME: ("G", "1D Gaussian", "平滑一维曲线随机噪声"),
+    config.MEDIAN_1D_METHOD_NAME: ("M", "1D Median", "去除一维曲线毛刺与孤立点"),
+    config.SG_1D_METHOD_NAME: ("SG", "1D Savitzky–Golay", "平滑曲线并保留峰位与峰形"),
+    config.WAVELET_1D_METHOD_NAME: ("W", "1D Wavelet", "抑制一维多尺度高频噪声"),
 }
 
 
 def _make_builtin_validator(canonical_name: str) -> Callable[[Mapping[str, Any], Optional[Tuple[int, ...]]], Mapping[str, Any]]:
     def _validate(params: Mapping[str, Any], data_shape: Optional[Tuple[int, ...]]) -> Mapping[str, Any]:
         # 即使无数据形状也要检查跨字段约束（如 SG polyorder < window_length）
-        shape = data_shape if data_shape is not None else (32, 32, 32)
-        if canonical_name == config.SG_METHOD_NAME:
+        if canonical_name in (
+            config.SG_METHOD_NAME,
+            config.SG_1D_METHOD_NAME,
+            config.SG_2D_METHOD_NAME,
+            config.SG_4D_METHOD_NAME,
+        ):
             win = int(params.get("window_length", 5))
             poly = int(params.get("polyorder", 2))
             if win < 3 or win % 2 == 0:
@@ -64,14 +135,34 @@ def _make_builtin_validator(canonical_name: str) -> Callable[[Mapping[str, Any],
             if poly < 0 or poly >= win:
                 raise ValueError(f"多项式阶数({poly})必须小于滑动窗口长度({win})")
         if data_shape is not None:
-            DenoiseEngines.validate_method(canonical_name, dict(params), shape)
+            DenoiseEngines.validate_method(canonical_name, dict(params), data_shape)
         return dict(params)
 
     return _validate
 
 
+def _wavelet_fields() -> Tuple[ParameterFieldSpec, ...]:
+    return (
+        ParameterFieldSpec("wavelet", "小波基", "choice", default="db4", options=tuple((v, v) for v in config.WAVELET_OPTIONS), hint="PyWavelets 离散小波族"),
+        ParameterFieldSpec("level", "分解层数", "int", default=3, min_value=1, max_value=6, step=1, hint="无量纲；有效上限由数据形状决定"),
+        ParameterFieldSpec("threshold_rule", "阈值规则", "choice", default="universal", options=tuple((v, v) for v in config.THRESHOLD_RULE_OPTIONS), hint="通用阈值、SURE 或 Bayes 估计"),
+        ParameterFieldSpec("threshold_mode", "阈值模式", "choice", default="soft", options=tuple((v, v) for v in config.THRESHOLD_MODE_OPTIONS), hint="soft 软阈值或 hard 硬阈值"),
+        ParameterFieldSpec("strength", "阈值强度", "float", default=1.0, min_value=0.0, max_value=10.0, step=0.1, hint="无量纲；0 表示不收缩细节系数"),
+        ParameterFieldSpec("noise_sigma", "噪声 σ", "float", default=0.0, min_value=0.0, max_value=1.0e9, step=0.01, hint="数据强度单位；0 表示由 MAD 自动估计"),
+    )
+
+
+def _nlm_fields() -> Tuple[ParameterFieldSpec, ...]:
+    return (
+        ParameterFieldSpec("patch_size", "相似块边长", "int", default=5, min_value=1, max_value=config.MAX_NLM_PATCH_SIZE, step=2, odd=True, hint="采样点，正奇数"),
+        ParameterFieldSpec("patch_distance", "搜索半径", "int", default=3, min_value=1, max_value=config.MAX_NLM_PATCH_DISTANCE, step=1, hint="采样点，正整数"),
+        ParameterFieldSpec("h_scale", "滤波倍率", "float", default=1.15, min_value=0.01, max_value=100.0, step=0.05, hint="无量纲；实际 h 为倍率乘以噪声 σ"),
+        ParameterFieldSpec("noise_sigma", "噪声 σ", "float", default=0.0, min_value=0.0, max_value=1.0e9, step=0.01, hint="数据强度单位；0 表示自动估计"),
+    )
+
+
 def builtin_parameter_schema(canonical_name: str) -> ParameterSchema:
-    """为六种内置方法构造与界面无关的 ``ParameterSchema``。"""
+    """为所有内置 1D/2D/3D/4D 方法构造与界面无关的 ``ParameterSchema``。"""
     if canonical_name == config.GAUSSIAN_METHOD_NAME:
         fields = (
             ParameterFieldSpec("sigma_kx", "Kx 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="σ，采样点；0 表示不平滑该轴"),
@@ -91,25 +182,81 @@ def builtin_parameter_schema(canonical_name: str) -> ParameterSchema:
             ParameterFieldSpec("smoothing_axis", "滑动轴", "choice", default="e", options=(("E 轴", "e"), ("Kx 轴", "kx"), ("Ky 轴", "ky")), hint="沿所选采样轴执行局部多项式拟合"),
         )
     elif canonical_name == config.WAVELET_METHOD_NAME:
-        fields = (
-            ParameterFieldSpec("wavelet", "小波基", "choice", default="db4", options=tuple((v, v) for v in config.WAVELET_OPTIONS), hint="PyWavelets 离散小波族"),
-            ParameterFieldSpec("level", "分解层数", "int", default=3, min_value=1, max_value=6, step=1, hint="无量纲；有效上限由数据形状决定"),
-            ParameterFieldSpec("threshold_rule", "阈值规则", "choice", default="universal", options=tuple((v, v) for v in config.THRESHOLD_RULE_OPTIONS), hint="通用阈值、SURE 或 Bayes 估计"),
-            ParameterFieldSpec("threshold_mode", "阈值模式", "choice", default="soft", options=tuple((v, v) for v in config.THRESHOLD_MODE_OPTIONS), hint="soft 软阈值或 hard 硬阈值"),
-            ParameterFieldSpec("strength", "阈值强度", "float", default=1.0, min_value=0.0, max_value=10.0, step=0.1, hint="无量纲；0 表示不收缩细节系数"),
-            ParameterFieldSpec("noise_sigma", "噪声 σ", "float", default=0.0, min_value=0.0, max_value=1.0e9, step=0.01, hint="数据强度单位；0 表示由 MAD 自动估计"),
-        )
+        fields = _wavelet_fields()
     elif canonical_name == config.NLM_METHOD_NAME:
-        fields = (
-            ParameterFieldSpec("patch_size", "相似块边长", "int", default=5, min_value=1, max_value=config.MAX_NLM_PATCH_SIZE, step=2, odd=True, hint="采样点，正奇数"),
-            ParameterFieldSpec("patch_distance", "搜索半径", "int", default=3, min_value=1, max_value=config.MAX_NLM_PATCH_DISTANCE, step=1, hint="采样点，正整数"),
-            ParameterFieldSpec("h_scale", "滤波倍率", "float", default=1.15, min_value=0.01, max_value=100.0, step=0.05, hint="无量纲；实际 h 为倍率乘以噪声 σ"),
-            ParameterFieldSpec("noise_sigma", "噪声 σ", "float", default=0.0, min_value=0.0, max_value=1.0e9, step=0.01, hint="数据强度单位；0 表示自动估计"),
-        )
+        fields = _nlm_fields()
     elif canonical_name == config.LOW_RANK_METHOD_NAME:
         fields = (
             ParameterFieldSpec("rank", "保留秩", "int", default=3, min_value=1, max_value=9999, step=1, hint="无量纲；有效上限由每个时间帧的数据形状决定"),
         )
+    # 4D 跨帧
+    elif canonical_name == config.GAUSSIAN_4D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("sigma_kx", "Kx 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="σ，采样点；0 表示不平滑该轴"),
+            ParameterFieldSpec("sigma_ky", "Ky 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="σ，采样点；0 表示不平滑该轴"),
+            ParameterFieldSpec("sigma_e", "E 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="σ，采样点；0 表示不平滑该轴"),
+            ParameterFieldSpec("sigma_t", "T 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="扫描/时间轴 σ，采样点；0 表示不平滑该轴"),
+        )
+    elif canonical_name == config.MEDIAN_4D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("size_kx", "Kx 窗口", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="采样点，正奇数；1 表示不平滑该轴"),
+            ParameterFieldSpec("size_ky", "Ky 窗口", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="采样点，正奇数；1 表示不平滑该轴"),
+            ParameterFieldSpec("size_e", "E 窗口", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="采样点，正奇数；1 表示不平滑该轴"),
+            ParameterFieldSpec("size_t", "T 窗口", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="扫描/时间轴窗口，正奇数；1 表示不平滑该轴"),
+        )
+    elif canonical_name == config.SG_4D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("window_length", "滑动窗口", "int", default=5, min_value=3, max_value=9999, step=2, odd=True, hint="采样点，不小于 3 的奇数"),
+            ParameterFieldSpec("polyorder", "多项式阶数", "int", default=2, min_value=0, max_value=config.MAX_SG_POLYORDER, step=1, hint="无量纲，必须小于窗口长度"),
+            ParameterFieldSpec("smoothing_axis", "滑动轴", "choice", default="t", options=(("T 轴", "t"), ("E 轴", "e"), ("Kx 轴", "kx"), ("Ky 轴", "ky")), hint="沿所选采样轴执行局部多项式拟合"),
+        )
+    elif canonical_name == config.WAVELET_4D_METHOD_NAME:
+        fields = _wavelet_fields()
+    elif canonical_name == config.LOW_RANK_4D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("rank", "保留模态数", "int", default=3, min_value=1, max_value=9999, step=1, hint="无量纲；保留前 rank 个时间动力学模态"),
+        )
+    # 2D
+    elif canonical_name == config.GAUSSIAN_2D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("sigma_x", "横轴 (X) 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="σ，采样点；0 表示不平滑横轴"),
+            ParameterFieldSpec("sigma_y", "纵轴 (Y) 标准差", "float", default=1.0, min_value=0.0, max_value=20.0, step=0.1, hint="σ，采样点；0 表示不平滑纵轴"),
+        )
+    elif canonical_name == config.MEDIAN_2D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("size_x", "横轴 (X) 窗口", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="采样点，正奇数；1 表示不平滑横轴"),
+            ParameterFieldSpec("size_y", "纵轴 (Y) 窗口", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="采样点，正奇数；1 表示不平滑纵轴"),
+        )
+    elif canonical_name == config.SG_2D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("window_length", "滑动窗口", "int", default=5, min_value=3, max_value=9999, step=2, odd=True, hint="采样点，不小于 3 的奇数"),
+            ParameterFieldSpec("polyorder", "多项式阶数", "int", default=2, min_value=0, max_value=config.MAX_SG_POLYORDER, step=1, hint="无量纲，必须小于窗口长度"),
+            ParameterFieldSpec("smoothing_axis", "滑动轴", "choice", default="x", options=(("横轴 (X)", "x"), ("纵轴 (Y)", "y")), hint="沿当前二维图的横轴或纵轴执行多项式拟合"),
+        )
+    elif canonical_name == config.WAVELET_2D_METHOD_NAME:
+        fields = _wavelet_fields()
+    elif canonical_name == config.NLM_2D_METHOD_NAME:
+        fields = _nlm_fields()
+    elif canonical_name == config.LOW_RANK_2D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("rank", "保留秩", "int", default=3, min_value=1, max_value=9999, step=1, hint="无量纲；有效上限由二维图行列数决定"),
+        )
+    # 1D
+    elif canonical_name == config.GAUSSIAN_1D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("sigma", "标准差 σ", "float", default=1.0, min_value=0.0, max_value=50.0, step=0.1, hint="σ，采样点；0 表示不平滑"),
+        )
+    elif canonical_name == config.MEDIAN_1D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("size", "窗口长度", "int", default=3, min_value=1, max_value=config.MAX_MEDIAN_SIZE, step=2, odd=True, hint="采样点，正奇数；1 表示不平滑"),
+        )
+    elif canonical_name == config.SG_1D_METHOD_NAME:
+        fields = (
+            ParameterFieldSpec("window_length", "滑动窗口", "int", default=5, min_value=3, max_value=9999, step=2, odd=True, hint="采样点，不小于 3 的奇数"),
+            ParameterFieldSpec("polyorder", "多项式阶数", "int", default=2, min_value=0, max_value=config.MAX_SG_POLYORDER, step=1, hint="无量纲，必须小于窗口长度"),
+        )
+    elif canonical_name == config.WAVELET_1D_METHOD_NAME:
+        fields = _wavelet_fields()
     else:
         raise ValueError(f"未知内置去噪方法：{canonical_name!r}")
     return ParameterSchema(
@@ -210,11 +357,40 @@ class DenoiseMethodEntry:
         dims = {d.lower() for d in self.applicable_dims}
         if not dims:
             return ndim in (3, 4)
+        if ndim == 1:
+            return "1d" in dims
+        if ndim == 2:
+            return "2d" in dims
         if ndim == 3:
             return "3d" in dims
         if ndim == 4:
             return bool({"4d", "4d_per_frame", "4d_cross_frame"} & dims)
         return False
+
+    def popup_section(self, page_dim: Optional[str], *, has_4d: bool = False) -> Optional[str]:
+        """根据当前页面维度返回该算法在添加弹窗中所属的分区（'1d' / '2d' / '3d' / '4d' / None）。"""
+        dim = str(page_dim or "").strip().lower()
+        dims = {d.lower() for d in self.applicable_dims} if self.applicable_dims else {"3d", "4d_per_frame"}
+        if not dim:
+            return "3d"
+        if dim == "1d":
+            return "1d" if "1d" in dims else None
+        if dim == "2d":
+            return "2d" if "2d" in dims else None
+        if dim == "3d":
+            is_4d_only = bool({"4d", "4d_cross_frame"} & dims) and not bool({"3d", "4d_per_frame"} & dims)
+            if is_4d_only:
+                return "4d" if has_4d else None
+            if bool({"3d", "4d_per_frame"} & dims):
+                return "3d"
+            return None
+        if dim == "4d":
+            if bool({"4d", "4d_cross_frame"} & dims):
+                return "4d"
+            if bool({"3d", "4d_per_frame"} & dims):
+                return "3d"
+            return None
+        return None
 
     def summary_text(self, params: Mapping[str, Any]) -> str:
         if not isinstance(params, Mapping):
@@ -228,17 +404,47 @@ class DenoiseMethodEntry:
                     f"{axis} σ{_num(params.get(key, 1.0))}"
                     for axis, key in (("Kx", "sigma_kx"), ("Ky", "sigma_ky"), ("E", "sigma_e"))
                 )
+            if name == config.GAUSSIAN_4D_METHOD_NAME:
+                return " · ".join(
+                    f"{axis} σ{_num(params.get(key, 1.0))}"
+                    for axis, key in (("Kx", "sigma_kx"), ("Ky", "sigma_ky"), ("E", "sigma_e"), ("T", "sigma_t"))
+                )
+            if name == config.GAUSSIAN_2D_METHOD_NAME:
+                return f"X σ{_num(params.get('sigma_x', 1.0))} · Y σ{_num(params.get('sigma_y', 1.0))}"
+            if name == config.GAUSSIAN_1D_METHOD_NAME:
+                return f"σ {_num(params.get('sigma', 1.0))}"
             if name == config.MEDIAN_METHOD_NAME:
                 return " · ".join(
                     f"{axis} {_num(params.get(key, 3))}"
                     for axis, key in (("Kx", "size_kx"), ("Ky", "size_ky"), ("E", "size_e"))
                 )
-            if name == config.SG_METHOD_NAME:
-                axis = {"e": "E", "kx": "Kx", "ky": "Ky"}.get(
+            if name == config.MEDIAN_4D_METHOD_NAME:
+                return " · ".join(
+                    f"{axis} {_num(params.get(key, 3))}"
+                    for axis, key in (("Kx", "size_kx"), ("Ky", "size_ky"), ("E", "size_e"), ("T", "size_t"))
+                )
+            if name == config.MEDIAN_2D_METHOD_NAME:
+                return f"X {_num(params.get('size_x', 3))} · Y {_num(params.get('size_y', 3))}"
+            if name == config.MEDIAN_1D_METHOD_NAME:
+                return f"窗口 {_num(params.get('size', 3))}"
+            if name in (config.SG_METHOD_NAME, config.SG_4D_METHOD_NAME):
+                axis = {"e": "E", "kx": "Kx", "ky": "Ky", "t": "T"}.get(
                     params.get("smoothing_axis", "e"), str(params.get("smoothing_axis", "e"))
                 )
                 return f"窗口 {params.get('window_length', 5)}  ·  {params.get('polyorder', 2)} 阶  ·  {axis} 轴"
-            if name == config.WAVELET_METHOD_NAME:
+            if name == config.SG_2D_METHOD_NAME:
+                axis = {"x": "X", "y": "Y"}.get(
+                    params.get("smoothing_axis", "x"), str(params.get("smoothing_axis", "x"))
+                )
+                return f"窗口 {params.get('window_length', 5)}  ·  {params.get('polyorder', 2)} 阶  ·  {axis} 轴"
+            if name == config.SG_1D_METHOD_NAME:
+                return f"窗口 {params.get('window_length', 5)}  ·  {params.get('polyorder', 2)} 阶"
+            if name in (
+                config.WAVELET_METHOD_NAME,
+                config.WAVELET_1D_METHOD_NAME,
+                config.WAVELET_2D_METHOD_NAME,
+                config.WAVELET_4D_METHOD_NAME,
+            ):
                 ns = float(params.get("noise_sigma", 0.0) or 0.0)
                 noise = "自动噪声" if ns == 0 else f"噪声 σ {_num(ns)}"
                 return (
@@ -246,13 +452,17 @@ class DenoiseMethodEntry:
                     f"{params.get('threshold_rule', 'universal')} / {params.get('threshold_mode', 'soft')}\n"
                     f"强度 {_num(params.get('strength', 1.0))}  ·  {noise}"
                 )
-            if name == config.NLM_METHOD_NAME:
+            if name in (config.NLM_METHOD_NAME, config.NLM_2D_METHOD_NAME):
                 ns = float(params.get("noise_sigma", 0.0) or 0.0)
                 noise = "自动噪声" if ns == 0 else f"噪声 σ {_num(ns)}"
                 return (
                     f"块 {params.get('patch_size', 5)}  ·  半径 {params.get('patch_distance', 3)}  ·  "
                     f"h × {_num(params.get('h_scale', 1.15))}\n{noise}"
                 )
+            if name == config.LOW_RANK_4D_METHOD_NAME:
+                return f"保留模态 {params.get('rank', 3)}  ·  时空联合分解"
+            if name == config.LOW_RANK_2D_METHOD_NAME:
+                return f"保留秩 {params.get('rank', 3)}  ·  二维矩阵重构"
             return f"保留秩 {params.get('rank', 3)}  ·  每帧独立重构"
         # 外部方法通用摘要
         parts: List[str] = []
@@ -307,35 +517,42 @@ def _make_builtin_handler(canonical_name: str) -> Callable[..., np.ndarray]:
 
 def _builtin_entries() -> Tuple[DenoiseMethodEntry, ...]:
     items: List[DenoiseMethodEntry] = []
-    for idx, canonical_name in enumerate(BUILTIN_METHOD_ORDER):
-        mid = BUILTIN_METHOD_IDS[canonical_name]
-        badge, english, desc = BUILTIN_METHOD_DETAILS[canonical_name]
-        aliases = tuple(
-            alias
-            for alias, target in config._METHOD_ALIAS_TO_CANONICAL.items()
-            if target == canonical_name
-        )
-        items.append(
-            DenoiseMethodEntry(
-                method_id=mid,
-                display_name=canonical_name,
-                badge=badge,
-                english_name=english,
-                description=desc,
-                owner_plugin_id="builtin.denoise",
-                version="1.0",
-                param_version="1",
-                applicable_dims=("3d", "4d_per_frame"),
-                frame_mode="per_frame",
-                schema=builtin_parameter_schema(canonical_name),
-                is_builtin=True,
-                available=True,
-                unavailable_reason="",
-                custom_editor_factory=None,
-                order=idx,
-                aliases=aliases,
+    groups = (
+        (BUILTIN_METHOD_ORDER, ("3d", "4d_per_frame"), "per_frame", 0),
+        (BUILTIN_METHOD_ORDER_4D, ("4d_cross_frame",), "cross_frame", 10),
+        (BUILTIN_METHOD_ORDER_2D, ("2d",), "2d", 20),
+        (BUILTIN_METHOD_ORDER_1D, ("1d",), "1d", 30),
+    )
+    for group_names, dims, fmode, base_order in groups:
+        for idx, canonical_name in enumerate(group_names):
+            mid = BUILTIN_METHOD_IDS[canonical_name]
+            badge, english, desc = BUILTIN_METHOD_DETAILS[canonical_name]
+            aliases = tuple(
+                alias
+                for alias, target in config._METHOD_ALIAS_TO_CANONICAL.items()
+                if target == canonical_name
             )
-        )
+            items.append(
+                DenoiseMethodEntry(
+                    method_id=mid,
+                    display_name=canonical_name,
+                    badge=badge,
+                    english_name=english,
+                    description=desc,
+                    owner_plugin_id="builtin.denoise",
+                    version="1.0",
+                    param_version="1",
+                    applicable_dims=dims,
+                    frame_mode=fmode,
+                    schema=builtin_parameter_schema(canonical_name),
+                    is_builtin=True,
+                    available=True,
+                    unavailable_reason="",
+                    custom_editor_factory=None,
+                    order=base_order + idx,
+                    aliases=aliases,
+                )
+            )
     return tuple(items)
 
 
@@ -491,12 +708,45 @@ class DenoiseMethodCatalog:
         entries.sort(key=lambda item: (item.order, item.display_name, item.method_id))
         return entries
 
-    def list_methods(self, *, available_only: bool = False) -> Tuple[DenoiseMethodEntry, ...]:
-        """按「内置六种（原序） + 外部贡献」返回统一算法目录。"""
+    def list_methods(
+        self,
+        *,
+        available_only: bool = False,
+        page_dim: Optional[str] = None,
+        has_4d: bool = False,
+    ) -> Tuple[DenoiseMethodEntry, ...]:
+        """返回统一算法目录；指定 ``page_dim`` 时只返回适用于该维度的算法。"""
         items: List[DenoiseMethodEntry] = list(self._builtin_list) + self._external_entries()
         if available_only:
             items = [item for item in items if item.available]
+        if page_dim is not None:
+            items = [
+                item
+                for item in items
+                if item.popup_section(page_dim, has_4d=has_4d) is not None
+            ]
         return tuple(items)
+
+    def grouped_methods_for_page(
+        self,
+        page_dim: Optional[str] = "3d",
+        *,
+        has_4d: bool = False,
+        available_only: bool = False,
+    ) -> Tuple[Tuple[DenoiseMethodEntry, ...], Tuple[DenoiseMethodEntry, ...]]:
+        """返回 ``(主分区算法, 4D扩展分区算法)``，供弹窗以虚线分隔展示。"""
+        items = self.list_methods(available_only=available_only)
+        primary: List[DenoiseMethodEntry] = []
+        extra_4d: List[DenoiseMethodEntry] = []
+        for entry in items:
+            section = entry.popup_section(page_dim, has_4d=has_4d)
+            if section is None:
+                continue
+            if section == "4d" and str(page_dim or "").strip().lower() == "3d":
+                extra_4d.append(entry)
+            else:
+                primary.append(entry)
+        return tuple(primary), tuple(extra_4d)
 
     def get_method(self, identifier: Any) -> Optional[DenoiseMethodEntry]:
         """按稳定 method_id、旧中文名、历史别名或显示名解析算法条目。"""
@@ -609,13 +859,21 @@ class DenoiseMethodCatalog:
             stacked = np.stack(frames, axis=3)
             return _validate_step_output(stacked, source.shape, entry.display_name)
 
-        # 3D 或 4D 跨帧直接传入只读数组
+        # 1D / 2D / 3D 或 4D 跨帧直接传入只读数组
+        if source.ndim == 4:
+            fmode = "cross_frame"
+        elif source.ndim == 3:
+            fmode = "3d"
+        elif source.ndim == 2:
+            fmode = "2d"
+        else:
+            fmode = "1d"
         req = DenoiseStepRequest(
             array=source,
             params=copy.deepcopy(dict(params)),
             axes=tuple(axes),
             scan=scan,
-            frame_mode="cross_frame" if source.ndim == 4 else "3d",
+            frame_mode=fmode,
             source_id=source_id,
             data_generation=data_generation,
             node_id=node_id,
@@ -626,10 +884,14 @@ class DenoiseMethodCatalog:
 
 
 __all__ = [
+    "BUILTIN_ALL_METHOD_ORDER",
     "BUILTIN_ID_TO_NAME",
     "BUILTIN_METHOD_DETAILS",
     "BUILTIN_METHOD_IDS",
     "BUILTIN_METHOD_ORDER",
+    "BUILTIN_METHOD_ORDER_1D",
+    "BUILTIN_METHOD_ORDER_2D",
+    "BUILTIN_METHOD_ORDER_4D",
     "DENOISE_POINT_VERSION",
     "DenoiseMethodCatalog",
     "DenoiseMethodEntry",

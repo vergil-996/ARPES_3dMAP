@@ -10,6 +10,27 @@ WAVELET_METHOD_NAME = "小波去噪"
 NLM_METHOD_NAME = "非局部均值"
 LOW_RANK_METHOD_NAME = "低秩 SVD"
 
+# 1D 曲线去噪算法
+GAUSSIAN_1D_METHOD_NAME = "1D 高斯平滑"
+MEDIAN_1D_METHOD_NAME = "1D 中值滤波"
+SG_1D_METHOD_NAME = "1D Savitzky-Golay滤波"
+WAVELET_1D_METHOD_NAME = "1D 小波去噪"
+
+# 2D 图像去噪算法
+GAUSSIAN_2D_METHOD_NAME = "2D 高斯平滑"
+MEDIAN_2D_METHOD_NAME = "2D 中值滤波"
+SG_2D_METHOD_NAME = "2D Savitzky-Golay滤波"
+WAVELET_2D_METHOD_NAME = "2D 小波去噪"
+NLM_2D_METHOD_NAME = "2D 非局部均值"
+LOW_RANK_2D_METHOD_NAME = "2D 低秩 SVD"
+
+# 4D 跨帧去噪算法
+GAUSSIAN_4D_METHOD_NAME = "4D 高斯平滑"
+MEDIAN_4D_METHOD_NAME = "4D 中值滤波"
+SG_4D_METHOD_NAME = "4D Savitzky-Golay滤波"
+WAVELET_4D_METHOD_NAME = "4D 小波去噪"
+LOW_RANK_4D_METHOD_NAME = "4D 时空低秩 SVD"
+
 GAUSSIAN_METHOD_ALIASES = {GAUSSIAN_METHOD_NAME, "频域平滑"}
 MEDIAN_METHOD_ALIASES = {MEDIAN_METHOD_NAME, "滑动平均"}
 SG_METHOD_ALIASES = {SG_METHOD_NAME, "Savitzky-Golay婊ゆ尝"}
@@ -51,6 +72,59 @@ DEFAULT_LOW_RANK_PARAMS = {
     "rank": 3,
 }
 
+DEFAULT_GAUSSIAN_1D_PARAMS = {
+    "sigma": 1.0,
+}
+DEFAULT_MEDIAN_1D_PARAMS = {
+    "size": 3,
+}
+DEFAULT_SG_1D_PARAMS = {
+    "window_length": 5,
+    "polyorder": 2,
+}
+DEFAULT_WAVELET_1D_PARAMS = deepcopy(DEFAULT_WAVELET_PARAMS)
+
+DEFAULT_GAUSSIAN_2D_PARAMS = {
+    "sigma_x": 1.0,
+    "sigma_y": 1.0,
+}
+DEFAULT_MEDIAN_2D_PARAMS = {
+    "size_x": 3,
+    "size_y": 3,
+}
+DEFAULT_SG_2D_PARAMS = {
+    "window_length": 5,
+    "polyorder": 2,
+    "smoothing_axis": "x",
+}
+DEFAULT_WAVELET_2D_PARAMS = deepcopy(DEFAULT_WAVELET_PARAMS)
+DEFAULT_NLMEANS_2D_PARAMS = deepcopy(DEFAULT_NLMEANS_PARAMS)
+DEFAULT_LOW_RANK_2D_PARAMS = {
+    "rank": 3,
+}
+
+DEFAULT_GAUSSIAN_4D_PARAMS = {
+    "sigma_kx": 1.0,
+    "sigma_ky": 1.0,
+    "sigma_e": 1.0,
+    "sigma_t": 1.0,
+}
+DEFAULT_MEDIAN_4D_PARAMS = {
+    "size_kx": 3,
+    "size_ky": 3,
+    "size_e": 3,
+    "size_t": 3,
+}
+DEFAULT_SG_4D_PARAMS = {
+    "window_length": 5,
+    "polyorder": 2,
+    "smoothing_axis": "t",
+}
+DEFAULT_WAVELET_4D_PARAMS = deepcopy(DEFAULT_WAVELET_PARAMS)
+DEFAULT_LOW_RANK_4D_PARAMS = {
+    "rank": 3,
+}
+
 SG_AXIS_LABEL_TO_KEY = {
     "E轴": "e",
     "Kx轴": "kx",
@@ -76,6 +150,37 @@ DENOISE_METHODS = (
     LOW_RANK_METHOD_NAME,
 )
 
+DENOISE_METHODS_1D = (
+    GAUSSIAN_1D_METHOD_NAME,
+    MEDIAN_1D_METHOD_NAME,
+    SG_1D_METHOD_NAME,
+    WAVELET_1D_METHOD_NAME,
+)
+
+DENOISE_METHODS_2D = (
+    GAUSSIAN_2D_METHOD_NAME,
+    MEDIAN_2D_METHOD_NAME,
+    SG_2D_METHOD_NAME,
+    WAVELET_2D_METHOD_NAME,
+    NLM_2D_METHOD_NAME,
+    LOW_RANK_2D_METHOD_NAME,
+)
+
+DENOISE_METHODS_4D = (
+    GAUSSIAN_4D_METHOD_NAME,
+    MEDIAN_4D_METHOD_NAME,
+    SG_4D_METHOD_NAME,
+    WAVELET_4D_METHOD_NAME,
+    LOW_RANK_4D_METHOD_NAME,
+)
+
+ALL_DENOISE_METHODS = (
+    DENOISE_METHODS[1:]
+    + DENOISE_METHODS_4D
+    + DENOISE_METHODS_2D
+    + DENOISE_METHODS_1D
+)
+
 _METHOD_ALIAS_TO_CANONICAL = {
     alias: canonical
     for canonical, aliases in (
@@ -85,6 +190,21 @@ _METHOD_ALIAS_TO_CANONICAL = {
         (WAVELET_METHOD_NAME, WAVELET_METHOD_ALIASES),
         (NLM_METHOD_NAME, NLMEANS_METHOD_ALIASES),
         (LOW_RANK_METHOD_NAME, LOW_RANK_METHOD_ALIASES),
+        (GAUSSIAN_1D_METHOD_NAME, {GAUSSIAN_1D_METHOD_NAME}),
+        (MEDIAN_1D_METHOD_NAME, {MEDIAN_1D_METHOD_NAME}),
+        (SG_1D_METHOD_NAME, {SG_1D_METHOD_NAME}),
+        (WAVELET_1D_METHOD_NAME, {WAVELET_1D_METHOD_NAME}),
+        (GAUSSIAN_2D_METHOD_NAME, {GAUSSIAN_2D_METHOD_NAME}),
+        (MEDIAN_2D_METHOD_NAME, {MEDIAN_2D_METHOD_NAME}),
+        (SG_2D_METHOD_NAME, {SG_2D_METHOD_NAME}),
+        (WAVELET_2D_METHOD_NAME, {WAVELET_2D_METHOD_NAME}),
+        (NLM_2D_METHOD_NAME, {NLM_2D_METHOD_NAME}),
+        (LOW_RANK_2D_METHOD_NAME, {LOW_RANK_2D_METHOD_NAME}),
+        (GAUSSIAN_4D_METHOD_NAME, {GAUSSIAN_4D_METHOD_NAME}),
+        (MEDIAN_4D_METHOD_NAME, {MEDIAN_4D_METHOD_NAME}),
+        (SG_4D_METHOD_NAME, {SG_4D_METHOD_NAME}),
+        (WAVELET_4D_METHOD_NAME, {WAVELET_4D_METHOD_NAME}),
+        (LOW_RANK_4D_METHOD_NAME, {LOW_RANK_4D_METHOD_NAME}),
     )
     for alias in aliases
 }
@@ -111,6 +231,21 @@ _METHOD_DEFAULT_PARAMS = {
     WAVELET_METHOD_NAME: DEFAULT_WAVELET_PARAMS,
     NLM_METHOD_NAME: DEFAULT_NLMEANS_PARAMS,
     LOW_RANK_METHOD_NAME: DEFAULT_LOW_RANK_PARAMS,
+    GAUSSIAN_1D_METHOD_NAME: DEFAULT_GAUSSIAN_1D_PARAMS,
+    MEDIAN_1D_METHOD_NAME: DEFAULT_MEDIAN_1D_PARAMS,
+    SG_1D_METHOD_NAME: DEFAULT_SG_1D_PARAMS,
+    WAVELET_1D_METHOD_NAME: DEFAULT_WAVELET_1D_PARAMS,
+    GAUSSIAN_2D_METHOD_NAME: DEFAULT_GAUSSIAN_2D_PARAMS,
+    MEDIAN_2D_METHOD_NAME: DEFAULT_MEDIAN_2D_PARAMS,
+    SG_2D_METHOD_NAME: DEFAULT_SG_2D_PARAMS,
+    WAVELET_2D_METHOD_NAME: DEFAULT_WAVELET_2D_PARAMS,
+    NLM_2D_METHOD_NAME: DEFAULT_NLMEANS_2D_PARAMS,
+    LOW_RANK_2D_METHOD_NAME: DEFAULT_LOW_RANK_2D_PARAMS,
+    GAUSSIAN_4D_METHOD_NAME: DEFAULT_GAUSSIAN_4D_PARAMS,
+    MEDIAN_4D_METHOD_NAME: DEFAULT_MEDIAN_4D_PARAMS,
+    SG_4D_METHOD_NAME: DEFAULT_SG_4D_PARAMS,
+    WAVELET_4D_METHOD_NAME: DEFAULT_WAVELET_4D_PARAMS,
+    LOW_RANK_4D_METHOD_NAME: DEFAULT_LOW_RANK_4D_PARAMS,
 }
 
 _METHOD_LEGACY_CONTROL_KEYS = {
@@ -185,10 +320,14 @@ def normalize_denoise_nodes(nodes, legacy_controls=None):
             canonical = canonical_method_name(name)
             if canonical == "None":
                 continue
-            legacy_key = _METHOD_LEGACY_CONTROL_KEYS[canonical]
-            merged = _copied_params(
-                legacy_controls.get(legacy_key),
-                f"旧版 {canonical} 参数",
+            legacy_key = _METHOD_LEGACY_CONTROL_KEYS.get(canonical)
+            merged = (
+                _copied_params(
+                    legacy_controls.get(legacy_key),
+                    f"旧版 {canonical} 参数",
+                )
+                if legacy_key
+                else {}
             )
             merged.update(_copied_params(params, f"{canonical} 参数"))
             node = make_denoise_node(canonical, merged, node_id, enabled)

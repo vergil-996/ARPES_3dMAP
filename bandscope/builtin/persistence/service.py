@@ -2021,9 +2021,25 @@ class PersistenceService:
             source_id = getattr(target_page, "source_id", None) if target_page is not None else None
             if source_id and isinstance(view_state.get("drawing_ratio"), Mapping):
                 self._restore_drawing_ratio(shell, str(source_id), view_state.get("drawing_ratio"))
-        # 环境去噪
+        # 环境去噪（页面级 v2 按 page_map 映射恢复，旧 v1/legacy 挂至根页）
         environment = document.get("environment") if isinstance(document.get("environment"), Mapping) else {}
-        self._apply_denoise_from_environment(environment, legacy=legacy)
+        root_pid = None
+        try:
+            for mapped_pid in page_map.values():
+                rec = workspace.get_page(mapped_pid)
+                if rec is not None and getattr(rec, "parent_page_id", None) is None:
+                    root_pid = str(mapped_pid)
+                    break
+        except Exception:
+            root_pid = None
+        if root_pid is None and target_new:
+            root_pid = str(target_new)
+        self._apply_denoise_from_environment(
+            environment,
+            legacy=legacy,
+            page_map=page_map,
+            root_page_id=root_pid,
+        )
         # 新版结果摘要
         results = document.get("results")
         if isinstance(results, Mapping):
@@ -2105,11 +2121,34 @@ class PersistenceService:
         return restored_publication, restored_results
 
     def _apply_denoise_from_environment(
-        self, environment: Mapping[str, Any], *, legacy: Optional[Mapping[str, Any]] = None
+        self,
+        environment: Mapping[str, Any],
+        *,
+        legacy: Optional[Mapping[str, Any]] = None,
+        page_map: Optional[Mapping[str, str]] = None,
+        root_page_id: Optional[str] = None,
     ) -> bool:
         pipeline = self._denoise_pipeline()
         if pipeline is None:
             return False
+
+        def _invoke_restore(snap: Mapping[str, Any]) -> bool:
+            try:
+                pipeline.restore_state(
+                    copy.deepcopy(dict(snap)),
+                    page_id_map=page_map,
+                    root_page_id=root_page_id,
+                )
+                return True
+            except TypeError:
+                try:
+                    pipeline.restore_state(copy.deepcopy(dict(snap)))
+                    return True
+                except Exception:
+                    return False
+            except Exception:
+                return False
+
         nodes: Optional[List[Any]] = None
         if isinstance(legacy, Mapping):
             legacy_environment = legacy.get("environment") if isinstance(legacy.get("environment"), Mapping) else {}
@@ -2131,8 +2170,7 @@ class PersistenceService:
                         nodes.append(node)
             if nodes:
                 snapshot = {"schema_version": 1, "nodes": nodes}
-                result = self._call_optional(pipeline, "restore_state", copy.deepcopy(snapshot))
-                return result is not None or bool(getattr(pipeline, "state_snapshot", None))
+                return _invoke_restore(snapshot)
             return False
         snapshot = environment.get("denoise") if isinstance(environment.get("denoise"), Mapping) else None
         if not isinstance(snapshot, Mapping):
@@ -2140,13 +2178,10 @@ class PersistenceService:
             if isinstance(controls, Mapping) and isinstance(controls.get("nodes"), list):
                 snapshot = {"schema_version": 1, "nodes": copy.deepcopy(list(controls.get("nodes") or ()))}
         if isinstance(snapshot, Mapping):
+            has_v2_pages = isinstance(snapshot.get("pages"), Mapping) and bool(snapshot.get("pages"))
             raw_nodes = snapshot.get("nodes")
-            if isinstance(raw_nodes, list) and raw_nodes:
-                try:
-                    pipeline.restore_state(copy.deepcopy(dict(snapshot)))
-                    return True
-                except Exception:
-                    return False
+            if has_v2_pages or (isinstance(raw_nodes, list) and raw_nodes):
+                return _invoke_restore(snapshot)
         return False
 
     def _restore_views_and_focus(

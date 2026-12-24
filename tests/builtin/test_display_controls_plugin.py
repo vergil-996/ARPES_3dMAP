@@ -55,6 +55,7 @@ EXPECTED_SLOTS = {
     "anchor:bottom.timeline": "canvas.bottom_bar",
     "anchor:tool.reset": "canvas.floating_toolbar",
     "anchor:tool.flip": "canvas.floating_toolbar",
+    "builtin.display_controls:smoothing": "canvas.floating_toolbar",
     "anchor:tool.rotation": "canvas.floating_toolbar",
     "anchor:tool.focus": "canvas.floating_toolbar",
 }
@@ -133,7 +134,12 @@ class DisplayControlsActivationTests(unittest.TestCase):
         mapping = {item.item_id: item.slot_id for item in slots}
         self.assertEqual(mapping, EXPECTED_SLOTS)
         for item in slots:
-            self.assertIsNone(item.anchor)
+            if item.item_id == "builtin.display_controls:smoothing":
+                self.assertIsNotNone(item.anchor)
+                self.assertEqual(item.anchor.relative_to, "anchor:tool.flip")
+                self.assertEqual(item.anchor.position, "after")
+            else:
+                self.assertIsNone(item.anchor)
             # 贡献工厂必须是模块级函数（不带 __self__，不泄漏服务实例）。
             self.assertTrue(callable(item.widget_factory))
             self.assertIsNone(getattr(item.widget_factory, "__self__", None), item.item_id)

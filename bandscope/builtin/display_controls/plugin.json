@@ -46,6 +46,7 @@
       "anchor:bottom.timeline",
       "anchor:tool.reset",
       "anchor:tool.flip",
+      "builtin.display_controls:smoothing",
       "anchor:tool.rotation",
       "anchor:tool.focus"
     ],
