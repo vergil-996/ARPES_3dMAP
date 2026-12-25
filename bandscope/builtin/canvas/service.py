@@ -35,6 +35,8 @@ from bandscope.builtin.canvas.topics import (
     CANVAS_CAMERA_CHANGED_TOPIC,
     CANVAS_CONTEXT_MENU_CLOSED_TOPIC,
     CANVAS_CONTEXT_MENU_TOPIC,
+    CANVAS_CURVE_ZOOM_CHANGED_TOPIC,
+    CANVAS_FOCUSED_VIEW_CHANGED_TOPIC,
     CANVAS_SHOW_AXES_CHANGED_TOPIC,
     CANVAS_VIEW_RENDERED_TOPIC,
 )
@@ -175,6 +177,8 @@ class _AttachedView:
     event_refresh_epoch: int = 0
     inherit_camera_consumed: bool = False
     surface_kind: str = ""
+    tool_cursor_applied: bool = False
+    tool_cursor_saved: Any = None
 
 
 @dataclass
@@ -258,6 +262,8 @@ class CanvasService:
         self._suppressed_hooks: list = []
         self._quality_config: Any = initial_quality_from_store(self._read_settings_store())
         self._show_3d_axes: bool = initial_show_axes_from_store(self._read_settings_store())
+        #: 每个 3D 视图自己的坐标轴显示状态（同一视图内换页保留，视图关闭即丢弃）。
+        self._view_axes_state: Dict[str, bool] = {}
         self._context_menu_view_id: Optional[str] = None
         self._context_menu_payload: Optional[Dict[str, Any]] = None
         self._context_menu_hit: Optional[Dict[str, Any]] = None
@@ -482,29 +488,144 @@ class CanvasService:
             self._logger.debug("写入画布设置 %s 失败", key, exc_info=True)
 
     def show_3d_axes(self) -> bool:
-        """3D 坐标轴显示开关（默认开启）。"""
+        """新建 3D 视图的默认坐标轴显示开关（全局设置，默认开启）。"""
         return bool(self._show_3d_axes)
 
     def set_show_3d_axes(self, show: Any) -> bool:
-        """更新 3D 坐标轴开关、持久化到设置存储并同步所有现有 3D 视图。"""
+        """更新全局默认开关并持久化；只作为之后新挂载 3D 视图的初始值。
+
+        已打开的视图各自持有状态（``set_view_axes``），不再被全局开关连带改写。
+        """
         value = bool(show)
         changed = value != bool(self._show_3d_axes)
         self._show_3d_axes = value
         self._write_setting(SHOW_3D_AXES_SETTING_KEY, value)
-        for attached in list(self._views.values()):
-            surface = attached.surface
-            setter = getattr(surface, "set_show_axes", None)
-            if not callable(setter):
-                continue
-            try:
-                setter(value)
-            except Exception:
-                self._logger.exception(
-                    "3D 坐标轴开关应用失败（view_id=%s）", attached.view_id
-                )
         if changed:
             self._publish_topic(CANVAS_SHOW_AXES_CHANGED_TOPIC, {"show": value})
         return value
+
+    # ---- 插件内部：按视图的 3D 坐标轴显示（仅本插件贡献的控件使用） ----
+    def focused_view_id(self) -> Optional[str]:
+        """当前聚焦的视图 ID；没有聚焦视图时返回 None。"""
+        for attached in self._views.values():
+            if bool(getattr(attached, "focused", False)):
+                return str(attached.view_id)
+        return None
+
+    def show_view_axes(self, view_id: Any) -> bool:
+        """指定视图当前的坐标轴显示状态；非 3D 视图或未知视图回落到全局默认值。"""
+        attached = self._attached(view_id)
+        surface = getattr(attached, "surface", None) if attached is not None else None
+        if surface is not None:
+            try:
+                # 渲染面既可能用属性（BuiltinSurface3D.show_axes）也可能用方法暴露状态。
+                current = getattr(surface, "show_axes", None)
+            except Exception:
+                current = None
+            if callable(current):
+                try:
+                    return bool(current())
+                except Exception:
+                    self._logger.debug(
+                        "读取视图坐标轴状态失败（view_id=%s）", view_id, exc_info=True
+                    )
+            elif current is not None:
+                return bool(current)
+        return bool(self._show_3d_axes)
+
+    def set_view_axes(self, view_id: Any, show: Any) -> bool:
+        """只切换指定视图的 3D 坐标轴显示；不改动其它视图与全局默认值。
+
+        返回 True 表示该视图有 3D 渲染面且开关已应用；否则返回 False。
+        """
+        attached = self._attached(view_id)
+        surface = getattr(attached, "surface", None) if attached is not None else None
+        setter = getattr(surface, "set_show_axes", None)
+        if attached is None or not callable(setter):
+            return False
+        value = bool(show)
+        try:
+            setter(value)
+        except Exception:
+            self._logger.exception("3D 坐标轴开关应用失败（view_id=%s）", attached.view_id)
+            return False
+        self._view_axes_state[str(attached.view_id)] = value
+        self._publish_topic(
+            CANVAS_SHOW_AXES_CHANGED_TOPIC,
+            {"show": value, "view_id": str(attached.view_id)},
+        )
+        return True
+
+    # ---- 插件内部：曲线页缩放 / 平移（仅本插件贡献的控件使用） ----
+    @staticmethod
+    def _curve_zoom_host(attached: Any) -> Any:
+        """该视图上具备曲线缩放能力的宿主（内置 1D 渲染面或自定义页伴随控制器）。"""
+        if attached is None:
+            return None
+        controller = getattr(attached, "controller", None)
+        for candidate in (
+            getattr(attached, "surface", None),
+            getattr(controller, "controller", None),
+        ):
+            if candidate is not None and callable(
+                getattr(candidate, "curve_zoom_snapshot", None)
+            ):
+                return candidate
+        return None
+
+    def _install_curve_zoom_listener(self, attached: Any) -> None:
+        """把宿主的缩放变化转发成 `builtin.canvas.curve_zoom_changed` 主题。"""
+        host = self._curve_zoom_host(attached)
+        setter = getattr(host, "set_curve_zoom_listener", None) if host is not None else None
+        if not callable(setter):
+            return
+        view_id = str(attached.view_id)
+        try:
+            setter(
+                lambda snapshot, vid=view_id: self._publish_topic(
+                    CANVAS_CURVE_ZOOM_CHANGED_TOPIC,
+                    {"view_id": vid, "snapshot": snapshot},
+                )
+            )
+        except Exception:
+            self._logger.debug("曲线缩放监听安装失败（view_id=%s）", view_id, exc_info=True)
+
+    def curve_zoom_snapshot(self, view_id: Any) -> Optional[Dict[str, Any]]:
+        """指定视图的曲线缩放快照；该视图不具备该能力时返回 None。"""
+        host = self._curve_zoom_host(self._attached(view_id))
+        getter = getattr(host, "curve_zoom_snapshot", None) if host is not None else None
+        if not callable(getter):
+            return None
+        try:
+            snapshot = getter()
+        except Exception:
+            self._logger.debug("读取曲线缩放快照失败（view_id=%s）", view_id, exc_info=True)
+            return None
+        return dict(snapshot) if isinstance(snapshot, Mapping) else None
+
+    def set_curve_zoom_ratio(self, view_id: Any, ratio_x: Any, ratio_y: Any) -> bool:
+        """写入指定视图的横 / 纵轴放大倍率；视图不具备该能力时返回 False。"""
+        host = self._curve_zoom_host(self._attached(view_id))
+        setter = getattr(host, "set_curve_zoom_ratio", None) if host is not None else None
+        if not callable(setter):
+            return False
+        try:
+            return bool(setter(ratio_x, ratio_y))
+        except Exception:
+            self._logger.exception("写入曲线缩放倍率失败（view_id=%s）", view_id)
+            return False
+
+    def reset_curve_zoom(self, view_id: Any) -> bool:
+        """指定视图回到放大前的视图；视图不具备该能力时返回 False。"""
+        host = self._curve_zoom_host(self._attached(view_id))
+        resetter = getattr(host, "reset_curve_zoom", None) if host is not None else None
+        if not callable(resetter):
+            return False
+        try:
+            return bool(resetter())
+        except Exception:
+            self._logger.exception("曲线视图复位失败（view_id=%s）", view_id)
+            return False
 
     def set_render_quality_config(self, quality_config: Any) -> Optional[Dict[str, Any]]:
         """更新 3D 渲染质量并让现有 3D 视图 / 定位器按新配置重绘。"""
@@ -2445,7 +2566,7 @@ class CanvasService:
                     view_id=view_id,
                     parent=host,
                     axis_title_state=self._axis_title_state,
-                    show_axes=self._show_3d_axes,
+                    show_axes=self._view_axes_state.get(view_id, self._show_3d_axes),
                 )
                 try:
                     surface.set_camera_sink(
@@ -2537,6 +2658,7 @@ class CanvasService:
             parent_widget=parent_widget,
         )
         self._views[view_id] = attached
+        self._install_curve_zoom_listener(attached)
         self._invalidate_view_display_cache(view_id)
         self._view_request_tokens.pop(view_id, None)
         self._view_request_token_seq += 1
@@ -2570,6 +2692,8 @@ class CanvasService:
                     set_quality(None if self._quality_config is None else dict(self._quality_config))
                 except Exception:
                     self._logger.debug("渲染面应用 3D 渲染质量失败（view_id=%s）", view_id, exc_info=True)
+        elif companion is not None:
+            self._wire_custom_page_tool_channel(view_id, companion)
         controller.on_theme_changed(self._theme_name)
         if surface is not None:
             try:
@@ -2985,11 +3109,52 @@ class CanvasService:
             self._persisting_camera = False
 
     # ---- 叠加层 -------------------------------------------------------
+    @staticmethod
+    def _page_companion_controller(attached: Any) -> Any:
+        """返回自定义页的伴随控制器；内置渲染面视图返回 None。"""
+        if attached is None or getattr(attached, "surface", None) is not None:
+            return None
+        wrapper = getattr(attached, "controller", None)
+        return getattr(wrapper, "controller", None)
+
+    @classmethod
+    def _mapping_target(cls, attached: Any) -> Any:
+        """坐标映射来源：内置渲染面优先，自定义页回退到控制器。"""
+        if attached is None:
+            return None
+        surface = getattr(attached, "surface", None)
+        if surface is not None:
+            return surface
+        return cls._page_companion_controller(attached)
+
+    @classmethod
+    def _pointer_mapping_for(cls, attached: Any) -> Any:
+        """仅当目标实现视口↔数据映射钩子时启用映射与命中判定。"""
+        target = cls._mapping_target(attached)
+        if target is None:
+            return None
+        if callable(getattr(target, "map_viewport_to_data", None)) or callable(
+            getattr(target, "map_data_to_viewport", None)
+        ):
+            return target
+        return None
+
+    def _custom_overlay_target(self, attached: Any) -> Any:
+        companion = self._page_companion_controller(attached)
+        if companion is None:
+            return None
+        handler = getattr(companion, "set_overlay_items", None)
+        return companion if callable(handler) else None
+
     def _on_overlays_changed(self, view_id: str) -> None:
         attached = self._views.get(str(view_id))
-        if attached is None or attached.surface is None:
+        if attached is None:
             return
-        handler = getattr(attached.surface, "set_overlay_items", None)
+        target = attached.surface
+        handler = getattr(target, "set_overlay_items", None) if target is not None else None
+        if not callable(handler):
+            target = self._custom_overlay_target(attached)
+            handler = getattr(target, "set_overlay_items", None) if target is not None else None
         if not callable(handler):
             return
         try:
@@ -3183,9 +3348,10 @@ class CanvasService:
 
     def map_2d_viewport_to_data(self, view_id: str, vx: float, vy: float):
         attached = self._attached(view_id)
-        if attached is None or attached.surface is None:
+        target = self._mapping_target(attached)
+        if target is None:
             return None
-        mapper = getattr(attached.surface, "map_viewport_to_data", None)
+        mapper = getattr(target, "map_viewport_to_data", None)
         if not callable(mapper):
             return None
         try:
@@ -3195,9 +3361,10 @@ class CanvasService:
 
     def map_2d_data_to_viewport(self, view_id: str, x: float, y: float):
         attached = self._attached(view_id)
-        if attached is None or attached.surface is None:
+        target = self._mapping_target(attached)
+        if target is None:
             return None
-        mapper = getattr(attached.surface, "map_data_to_viewport", None)
+        mapper = getattr(target, "map_data_to_viewport", None)
         if not callable(mapper):
             return None
         try:
@@ -3317,15 +3484,61 @@ class CanvasService:
 
     @staticmethod
     def _sync_tool_cursor(attached: Any) -> None:
-        surface = getattr(attached, "surface", None)
-        setter = getattr(surface, "set_tool_cursor", None) if surface is not None else None
-        if not callable(setter):
-            return
         router = getattr(attached, "router", None)
         tool = getattr(router, "active_tool", None) if router is not None else None
         shape = getattr(tool, "cursor_shape", None) if tool is not None else None
+        surface = getattr(attached, "surface", None)
+        setter = getattr(surface, "set_tool_cursor", None) if surface is not None else None
+        if callable(setter):
+            try:
+                setter(shape)
+            except Exception:
+                pass
+            return
+        if surface is not None:
+            return
+        # 自定义页：只有接入工具通道（实现 set_pointer_sink）的控制器才同步工具光标；
+        # 未实现钩子的控制器保持原有行为，控件光标不动。退出时恢复进入前的光标。
+        wrapper = getattr(attached, "controller", None)
+        companion = getattr(wrapper, "controller", None)
+        if not callable(getattr(companion, "set_pointer_sink", None)):
+            return
+        widget = None
+        getter = getattr(companion, "widget", None) if companion is not None else None
+        if callable(getter):
+            try:
+                widget = getter()
+            except Exception:
+                widget = None
+        if not isinstance(widget, QWidget):
+            return
         try:
-            setter(shape)
+            from PyQt5.QtCore import Qt as QtCore
+
+            mapping = {
+                "cross": QtCore.CrossCursor,
+                "crosshair": QtCore.CrossCursor,
+                "hand": QtCore.OpenHandCursor,
+                "pointer": QtCore.PointingHandCursor,
+                "move": QtCore.SizeAllCursor,
+            }
+            if isinstance(shape, str):
+                qt_cursor = mapping.get(shape.strip().lower())
+            else:
+                qt_cursor = shape
+            if qt_cursor is not None:
+                if not getattr(attached, "tool_cursor_applied", False):
+                    attached.tool_cursor_saved = widget.cursor()
+                widget.setCursor(qt_cursor)
+                attached.tool_cursor_applied = True
+            elif getattr(attached, "tool_cursor_applied", False):
+                saved = getattr(attached, "tool_cursor_saved", None)
+                if saved is not None:
+                    widget.setCursor(saved)
+                else:
+                    widget.unsetCursor()
+                attached.tool_cursor_applied = False
+                attached.tool_cursor_saved = None
         except Exception:
             pass
 
@@ -3452,6 +3665,66 @@ class CanvasService:
             return None
         return attached.router.active_tool
 
+    def _wire_custom_page_tool_channel(self, view_id: str, companion: Any) -> None:
+        """向实现 ``set_pointer_sink`` 钩子的自定义页控制器注入工具通道回调。"""
+        installer = getattr(companion, "set_pointer_sink", None)
+        if not callable(installer):
+            return
+
+        def dispatch(phase, button, modifiers, viewport_xy, wheel_delta=0.0, vid=view_id):
+            return self._dispatch_custom_pointer(
+                vid, phase, button, modifiers, viewport_xy, wheel_delta
+            )
+
+        def escape(vid=view_id):
+            return self._handle_escape(vid)
+
+        try:
+            installer(dispatch, escape)
+        except Exception:
+            self._logger.exception("自定义页指针通道挂载失败（view_id=%s）", view_id)
+
+    def _dispatch_custom_pointer(
+        self,
+        view_id: str,
+        phase: str,
+        button: str,
+        modifiers: Any,
+        viewport_xy: Tuple[float, float],
+        wheel_delta: float = 0.0,
+    ) -> EventAction:
+        """把自定义页控制器转发的指针输入转成 ``PointerEvent2D`` 并路由给工具。"""
+        if self._closed:
+            return EventAction.PASS_THROUGH
+        attached = self._attached(view_id)
+        if attached is None:
+            return EventAction.PASS_THROUGH
+        router = getattr(attached, "router", None)
+        if router is None or getattr(router, "active_tool", None) is None:
+            # 自定义页没有相机手势；无活动工具时不派发，避免每次鼠标移动都做映射与命中判定。
+            return EventAction.PASS_THROUGH
+        try:
+            vx, vy = float(viewport_xy[0]), float(viewport_xy[1])
+        except Exception:
+            vx, vy = 0.0, 0.0
+        try:
+            delta = float(wheel_delta or 0.0)
+        except Exception:
+            delta = 0.0
+        event = PointerEvent2D(
+            view_id=attached.view_id,
+            page_id=str(getattr(attached.page, "page_id", "") or ""),
+            phase=str(phase or "move"),
+            button=str(button or "none"),
+            modifiers=frozenset(str(item) for item in (modifiers or ())),
+            viewport_xy=(vx, vy),
+            data_xy=None,
+            in_axes=False,
+            pixel_tolerance_data=(0.0, 0.0),
+            wheel_delta=delta,
+        )
+        return self._dispatch_for_view(attached.view_id, event)
+
     def _dispatch_for_view(self, view_id: str, event: Any) -> EventAction:
         attached = self._attached(view_id)
         if attached is None:
@@ -3466,33 +3739,61 @@ class CanvasService:
                 changes["page_id"] = page_id
             pointer_data = event.data_xy
             tolerance = event.pixel_tolerance_data
-            if attached.surface is not None:
-                to_data = getattr(attached.surface, "map_viewport_to_data", None)
+            mapping = self._pointer_mapping_for(attached)
+            # 自定义页控制器的钩子可能抛错：只对自定义页兜底，内置渲染面保持原有行为。
+            guard_hooks = mapping is not None and attached.surface is None
+
+            def _hook(fn: Any, *args: Any) -> Any:
+                if not guard_hooks:
+                    return fn(*args)
+                try:
+                    return fn(*args)
+                except Exception:
+                    self._logger.warning(
+                        "自定义页工具通道钩子调用失败（view_id=%s, hook=%s）",
+                        view_id,
+                        getattr(fn, "__name__", "?"),
+                        exc_info=True,
+                    )
+                    return None
+
+            if mapping is not None:
+                to_data = getattr(mapping, "map_viewport_to_data", None)
                 if pointer_data is None and callable(to_data):
-                    pointer_data = to_data(*event.viewport_xy)
+                    pointer_data = _hook(to_data, *event.viewport_xy)
                     changes["data_xy"] = pointer_data
                     changes["in_axes"] = bool(pointer_data is not None)
-                tolerance_fn = getattr(attached.surface, "pixel_tolerance_data", None)
+                tolerance_fn = getattr(mapping, "pixel_tolerance_data", None)
                 if tuple(tolerance) == (0.0, 0.0) and callable(tolerance_fn):
-                    tolerance = tolerance_fn(*event.viewport_xy)
+                    tolerance = _hook(tolerance_fn, *event.viewport_xy)
+                    if tolerance is None:
+                        tolerance = (0.0, 0.0)
                     changes["pixel_tolerance_data"] = tolerance
-            if event.hit_overlay_id is None and event.hit_handle_id is None and attached.surface is not None:
-                mapper = getattr(attached.surface, "map_data_to_viewport", None)
+            if event.hit_overlay_id is None and event.hit_handle_id is None and mapping is not None:
+                mapper = getattr(mapping, "map_data_to_viewport", None)
                 if callable(mapper):
-                    hit_overlay, hit_handle = self._overlays.hit_test_2d(
-                        attached.view_id,
-                        event.viewport_xy,
-                        data_to_viewport=mapper,
-                        pointer_data_xy=pointer_data,
-                        tolerance_data=tolerance,
-                    )
+                    try:
+                        hit_overlay, hit_handle = self._overlays.hit_test_2d(
+                            attached.view_id,
+                            event.viewport_xy,
+                            data_to_viewport=mapper,
+                            pointer_data_xy=pointer_data,
+                            tolerance_data=tolerance,
+                        )
+                    except Exception:
+                        if not guard_hooks:
+                            raise
+                        self._logger.warning(
+                            "自定义页叠加层命中判定失败（view_id=%s）", view_id, exc_info=True
+                        )
+                        hit_overlay, hit_handle = None, None
                     if hit_overlay is not None:
                         changes["hit_overlay_id"] = hit_overlay
                     if hit_handle is not None:
                         changes["hit_handle_id"] = hit_handle
             if (
                 pointer_data is None
-                and attached.surface is not None
+                and mapping is not None
                 and (
                     changes.get("hit_handle_id") is not None
                     or event.hit_handle_id is not None
@@ -3500,10 +3801,10 @@ class CanvasService:
                 )
             ):
                 to_unconstrained = getattr(
-                    attached.surface, "map_viewport_to_data_unconstrained", None
+                    mapping, "map_viewport_to_data_unconstrained", None
                 )
                 if callable(to_unconstrained):
-                    unconstrained = to_unconstrained(*event.viewport_xy)
+                    unconstrained = _hook(to_unconstrained, *event.viewport_xy)
                     if unconstrained is not None:
                         changes["data_xy"] = unconstrained
             if changes:
@@ -3576,6 +3877,9 @@ class CanvasService:
         if attached is None:
             return
         view_key = str(attached.view_id)
+        if str(reason or "") != "page_switched":
+            # 视图真正关闭：丢弃该视图的坐标轴状态；同一视图内换页（page_switched）保留。
+            self._view_axes_state.pop(view_key, None)
         self._persist_view_camera(attached)
         # 视图关闭：作废待处理预览 / 在途结果并释放该视图的协调器与显示缓存。
         pending = self._pending_previews.pop(view_key, None)
@@ -3613,6 +3917,16 @@ class CanvasService:
             self._overlays.clear_view(attached.view_id)
         except Exception:
             self._logger.exception("视图卸载时清理叠加层失败（view_id=%s）", attached.view_id)
+        host = self._curve_zoom_host(attached)
+        clearer = getattr(host, "set_curve_zoom_listener", None) if host is not None else None
+        if callable(clearer):
+            try:
+                clearer(None)
+            except Exception:
+                self._logger.debug(
+                    "视图卸载时清理曲线缩放监听失败（view_id=%s）",
+                    attached.view_id, exc_info=True,
+                )
         try:
             attached.controller.dispose()
         except Exception:
@@ -3629,6 +3943,13 @@ class CanvasService:
         if attached is None:
             return
         focused = bool(focused)
+        previous_focused = self.focused_view_id() or ""
+        if focused:
+            # 同一时刻只允许一个聚焦视图，避免先挂载的旧视图滞留 focused=True 导致
+            # focused_view_id() 返回过时视图。
+            for other in self._views.values():
+                if other is not attached and bool(getattr(other, "focused", False)):
+                    other.focused = False
         if not focused:
             # 视图失焦前把当前相机位姿写回页面参数（G3-005，不触发整页重算）。
             self._persist_view_camera(attached)
@@ -3641,6 +3962,13 @@ class CanvasService:
             self._logger.exception("视图聚焦转发失败（view_id=%s）", attached.view_id)
         if focused and attached.surface is not None:
             self._sync_slice_locator(attached)
+        current_focused = (
+            str(attached.view_id) if focused else (self.focused_view_id() or "")
+        )
+        if current_focused != previous_focused:
+            self._publish_topic(
+                CANVAS_FOCUSED_VIEW_CHANGED_TOPIC, {"view_id": current_focused}
+            )
 
     def attached_views(self) -> Sequence[str]:
         return tuple(self._views.keys())
@@ -3959,6 +4287,13 @@ class CanvasService:
         if not active_tool_id and getattr(router, "provider", None) is not None:
             active_tool_id = str(getattr(router.provider, "tool_id", "") or "")
         page = getattr(attached, "page", None)
+        limits = self.export_view_limits(str(view_id))
+        if limits is None and attached.surface_kind == "custom_widget":
+            # 自定义曲线页自行管理坐标轴。只读视口沿用其当前窗口，不改变配方的视限读写。
+            zoom = self.curve_zoom_snapshot(view_id)
+            window = zoom.get("window") if zoom else None
+            if isinstance(window, (tuple, list)) and len(window) == 4:
+                limits = {"xlim": list(window[:2]), "ylim": list(window[2:])}
         return {
             "view_id": str(attached.view_id),
             "page_id": str(getattr(page, "page_id", "") or ""),
@@ -3966,7 +4301,7 @@ class CanvasService:
             "source_id": str(getattr(page, "source_id", "") or ""),
             "surface_kind": str(getattr(attached, "surface_kind", "") or ""),
             "camera_pose": self.view_camera_pose(str(view_id)),
-            "limits": self.export_view_limits(str(view_id)),
+            "limits": limits,
             "active_tool_id": active_tool_id,
             "overlay_layers": list(self._overlays.layer_ids(str(view_id))) if hasattr(self._overlays, "layer_ids") else [],
         }

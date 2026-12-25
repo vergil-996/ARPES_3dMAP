@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""builtin.canvas 3D 渲染质量：设置页、设置存储与渲染会话/定位器两条路径。"""
+"""builtin.canvas 3D 渲染质量：设置存储与渲染会话/定位器两条路径（设置页已移除）。"""
 from __future__ import annotations
 
 import time
@@ -11,16 +11,10 @@ import numpy as np
 from PyQt5.QtWidgets import QWidget
 
 from bandscope.builtin.canvas.entry import CanvasPlugin
-from bandscope.builtin.canvas.quality_settings import (
-    RENDER_QUALITY_SETTING_KEY,
-    RenderQualitySettingsPage,
-    SETTINGS_PAGE_ID,
-    create_render_quality_settings_page,
-)
+from bandscope.builtin.canvas.quality_settings import RENDER_QUALITY_SETTING_KEY
 from bandscope.builtin.canvas.service import CanvasService
 from bandscope.builtin.canvas.slice_locator_host import SliceLocatorHost
 from bandscope.contracts.services import CORE_CANVAS
-from bandscope.core.display_style import legacy_render_quality, new_render_quality, resolved_render_quality
 from tests.builtin.test_canvas_helpers import (
     ContribPlugin,
     FakePageProvider,
@@ -84,55 +78,19 @@ class CanvasRenderQualitySettingTests(unittest.TestCase):
         self.assertIsNone(CanvasService(ctx3).render_quality_config())
         del service, service2
 
-    def test_settings_page_contribution_and_writeback(self):
+    def test_canvas_contributes_no_render_quality_settings_page(self):
+        """设置窗口不再有「3D 渲染质量」页：画布插件不再贡献任何设置页。"""
         kernel = HarnessKernel()
         install_harness_extension_owners(kernel)
         instance = kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
         self.addCleanup(kernel.shutdown)
-        specs = [
-            item for item in instance.context.contributions("ext.settings_pages")
-            if getattr(item, "page_id", "") == SETTINGS_PAGE_ID
-        ]
-        self.assertEqual(len(specs), 1)
-        spec = specs[0]
-        self.assertEqual(spec.title, "3D 渲染质量")
-        self.assertEqual(spec.category, "anchor:settings.general")
-        self.assertIsNone(getattr(spec.factory, "__self__", None))
-        self.assertIsNone(getattr(spec.factory, "__closure__", None))
-        self.assertIs(spec.factory, create_render_quality_settings_page)
-        page = spec.factory(None, instance.context)
-        self.assertIsInstance(page, RenderQualitySettingsPage)
-        self.addCleanup(page.deleteLater)
-        store = instance.context.settings_store()
+        specs = list(instance.context.contributions("ext.settings_pages"))
+        self.assertEqual([getattr(item, "page_id", "") for item in specs], [])
+        self.assertEqual([getattr(item, "title", "") for item in specs], [])
+        # 服务仍按设置存储读取存档质量（缺省保持 None）。
         canvas = kernel.service(CORE_CANVAS)
-        # 缺省未写入：页面显示旧版兼容，服务保持 None。
-        self.assertEqual(page.mode.currentData(), "legacy")
-        self.assertFalse(page.interpolation.isEnabled())
-        self.assertFalse(page.resting.isEnabled())
         self.assertIsNone(canvas.render_quality_config())
-        self.assertIsNone(store.get(RENDER_QUALITY_SETTING_KEY))
-        # 切到显式采样并设插值/静置：写回 settings_store 并更新画布服务。
-        page.mode.setCurrentIndex(page.mode.findData("explicit"))
-        self.assertTrue(page.interpolation.isEnabled())
-        self.assertTrue(page.resting.isEnabled())
-        page.interpolation.setCurrentIndex(page.interpolation.findData("linear"))
-        page.resting.setCurrentIndex(page.resting.findData("fine"))
-        expected = {"mode": "explicit", "interpolation": "linear", "resting": "fine"}
-        self.assertEqual(page.quality_config(), expected)
-        self.assertEqual(store.get(RENDER_QUALITY_SETTING_KEY), expected)
-        self.assertEqual(canvas.render_quality_config(), expected)
-        # 切回旧版：联动禁用插值/静置，写回归一化旧版配置。
-        page.mode.setCurrentIndex(page.mode.findData("legacy"))
-        self.assertFalse(page.interpolation.isEnabled())
-        self.assertFalse(page.resting.isEnabled())
-        self.assertEqual(page.quality_config(), legacy_render_quality())
-        self.assertEqual(store.get(RENDER_QUALITY_SETTING_KEY), legacy_render_quality())
-        self.assertEqual(canvas.render_quality_config(), legacy_render_quality())
-        # 用存储值构造的新页面回显归档配置。
-        store.set(RENDER_QUALITY_SETTING_KEY, new_render_quality())
-        page2 = RenderQualitySettingsPage(None, ctx=instance.context)
-        self.addCleanup(page2.deleteLater)
-        self.assertEqual(page2.quality_config(), resolved_render_quality(new_render_quality()))
+        self.assertIsNone(instance.context.settings_store().get(RENDER_QUALITY_SETTING_KEY))
 
     def test_3d_surface_forwards_quality_config_to_volume_render_session(self):
         kernel = HarnessKernel()

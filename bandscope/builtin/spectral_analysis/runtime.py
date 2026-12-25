@@ -27,7 +27,7 @@ from bandscope.processing.edc_operation import (
     spatial_source_from_context,
 )
 
-from . import contexts
+from . import contexts, recompute as replay
 from .analyses import SpectralAnalysisCatalog
 from .intervals import EDC_SOURCE_PASSTHROUGH_KEYS
 from .common import (
@@ -45,6 +45,8 @@ from .common import (
     canonical_kind,
     curve_x_matches,
     log10_curve_y,
+    log_curve_page_available,
+    can_create_second_derivative_page,
     normalize_curve_snapshot,
     page_params,
 )
@@ -141,7 +143,11 @@ def _derivative_snapshot_from_info(info: Mapping[str, Any], source_context: Opti
 
         def _meta(role: str):
             item = axis_meta.get(role) or {}
-            return str(item.get("label") or role), str(item.get("unit") or "")
+            key = role.lower()
+            return (
+                str(info.get(f"{key}_label") or item.get("label") or role),
+                str(info.get(f"{key}_unit") or item.get("unit") or ""),
+            )
 
         x_label, x_unit = _meta("X")
         y_label, y_unit = _meta("Y")
@@ -170,10 +176,11 @@ def _derivative_snapshot_from_info(info: Mapping[str, Any], source_context: Opti
         "x": np.asarray(info["x_values"], dtype=np.float64).tolist(),
         "y": np.asarray(info["y_values"], dtype=np.float64).tolist(),
         "plot_axes": {"x_key": momentum_key, "y_key": output_key},
-        "x_label": str(x_meta.get("label") or momentum_key),
-        "x_unit": str(x_meta.get("unit") or ""),
-        "y_label": str(y_meta.get("label") or output_key),
-        "y_unit": str(y_meta.get("unit") or ""),
+        "x_label": str(info.get("x_label") or x_meta.get("label") or momentum_key),
+        "x_unit": str(info.get("x_unit") or x_meta.get("unit") or ""),
+        "y_label": str(info.get("y_label") or y_meta.get("label") or output_key),
+        "y_unit": str(info.get("y_unit") or y_meta.get("unit") or ""),
+        "path_metadata": info.get("path_metadata") or (source_context or {}).get("path_metadata"),
     }
 
 
@@ -1303,11 +1310,18 @@ class SpectralRuntime:
             return _fail(ErrorCode.PAGE_NOT_FOUND, "找不到可生成二阶导的当前页面。")
         source_id = str(getattr(source, "source_id", "") or "") or None
         resolved_id = str(getattr(source, "page_id", "") or "")
-        params = page_params(source)
+        params = replay.slice_source_params(source)
+        if not can_create_second_derivative_page(source.page_kind, params):
+            return _fail(ErrorCode.INVALID_PARAMS, "当前页不支持生成二阶导。")
         try:
-            context = self._display_context(source)
+            if source.page_kind in replay.SLICE_KINDS:
+                context = replay.slice_context(
+                    self._ctx, source, self._data, source.page_kind, params, resolved_id
+                )
+            else:
+                context = self._display_context(source)
             source_rotation = float(
-                context.get("rotation_angle", params.get("rotation_deg", 0.0)) or 0.0
+                params.get("rotation_deg", context.get("rotation_angle", 0.0)) or 0.0
             )
             view = str(context.get("view") or "")
             if view == "3d":
@@ -1329,6 +1343,12 @@ class SpectralRuntime:
                     context, threshold=float(threshold)
                 )
             derivative_snapshot = _derivative_snapshot_from_info(info, context)
+            if self._data is not None and source_id:
+                origin = params.get("path_source") or params.get("source_3d") or {}
+                upstream = (origin.get("volume_recipe") or {}).get("source_params") or {}
+                params["frozen_spatial_axes"] = (
+                    upstream.get("frozen_spatial_axes") or replay.freeze_spatial_axes(self._data, source_id)
+                )
         except Exception as exc:
             self._toast("warning", f"无法生成二阶导：{exc}")
             return _fail(ErrorCode.INVALID_PARAMS, f"无法生成二阶导：{exc}")
@@ -1350,6 +1370,8 @@ class SpectralRuntime:
             "threshold": float(threshold),
             "derivative_snapshot": derivative_snapshot,
         }
+        if view == "2d":
+            params_out["e_flipped"] = bool(context.get("e_flip", False))
         receipt = self._create_page(
             PAGE_KIND_SECOND_DERIVATIVE,
             source_id=source_id,
@@ -1384,31 +1406,21 @@ class SpectralRuntime:
         if kind != PAGE_KIND_SECOND_DERIVATIVE:
             return _fail(ErrorCode.INVALID_PARAMS, "只有二阶导结果页支持修改阈值。")
         params = page_params(page)
-        source_page_id = params.get("source_page_id")
-        if not source_page_id or self._data is None:
-            return _fail(ErrorCode.INPUT_UNAVAILABLE, "二阶导页缺少可重算的来源页。")
-        source_page = self._workspace.get_page(str(source_page_id))
-        if source_page is None:
-            return _fail(ErrorCode.PAGE_NOT_FOUND, "二阶导来源页不存在。")
-        source_params = params.get("source_params")
-        source_params = source_params if isinstance(source_params, Mapping) else page_params(source_page)
+        if not isinstance(params.get("source_params"), Mapping) or self._data is None:
+            return _fail(ErrorCode.INPUT_UNAVAILABLE, "二阶导页缺少重算所需的来源参数。")
         try:
             threshold_value = float(threshold)
-            derivative_axis = contexts.normalize_derivative_axis(
-                params.get("derivative_axis"), "E"
-            )
-            source_context = self._display_context(source_page)
-            info = contexts.compute_second_derivative_map(
-                source_context,
-                threshold=threshold_value,
-                derivative_axis=derivative_axis,
-            )
-            derivative_snapshot = _derivative_snapshot_from_info(info, source_context)
             updates = {
                 "threshold": threshold_value,
                 "second_derivative_params": {"threshold": threshold_value},
-                "derivative_snapshot": derivative_snapshot,
             }
+            # 与时间条使用相同的来源、参数和区间。绝不重新读取父页的当前状态。
+            info = replay.recompute_second_derivative_context(
+                page, {**params, **updates}, self._data, ctx=self._ctx, force=True
+            )
+            if info is None:
+                return _fail(ErrorCode.INPUT_UNAVAILABLE, "无法重建二阶导来源，已保留原结果。")
+            updates["derivative_snapshot"] = _derivative_snapshot_from_info(info)
             receipt = workspace.update_page_params(
                 str(getattr(page, "page_id", "") or ""),
                 updates,
@@ -1568,22 +1580,8 @@ class SpectralRuntime:
                 updated_curve.setdefault("xlabel", xlabel)
                 self._workspace.update_page_params(page_id, {"base_curve": updated_curve})
             elif kind == PAGE_KIND_SECOND_DERIVATIVE:
-                parent_ctx = self._rebuild_parent_context_for_sync(
-                    page_id, parent, locked_by_pid
-                )
-                if parent_ctx is None:
-                    return
-                threshold = float(params.get("threshold", 0.0) or 0.0)
-                axis = str(params.get("derivative_axis") or "E")
-                if str(parent_ctx.get("view") or "") == "3d":
-                    info = contexts.compute_second_derivative_map(
-                        parent_ctx, threshold=threshold, derivative_axis=axis
-                    )
-                else:
-                    info = contexts.compute_second_derivative_map(parent_ctx, threshold=threshold)
-                snapshot = _derivative_snapshot_from_info(info, parent_ctx)
-                self._workspace.update_page_params(
-                    page_id, {"derivative_snapshot": snapshot}
+                self.set_second_derivative_threshold(
+                    page_id, threshold=float(params.get("threshold", 0.0) or 0.0)
                 )
             elif kind == PAGE_KIND_LOG_CURVE and parent is not None:
                 p_kind = canonical_kind(getattr(parent, "page_kind", ""))
@@ -1617,9 +1615,7 @@ class SpectralRuntime:
                 if rebuilt:
                     self._workspace.update_page_params(page_id, {"curves": rebuilt})
             elif kind == PAGE_KIND_EDC:
-                from . import recompute
-
-                res = recompute.recompute_edc_curves(page, params, self._data, log=False)
+                res = replay.recompute_edc_curves(page, params, self._data, log=False)
                 if res and res.get("curves"):
                     self._workspace.update_page_params(
                         page_id,
@@ -1705,12 +1701,7 @@ class SpectralRuntime:
         page = self._resolve_page(page_id)
         if page is None:
             return False
-        kind = canonical_kind(getattr(page, "page_kind", ""))
-        return kind in COMPARABLE_PAGE_KINDS or kind in (
-            PAGE_KIND_CURVE_COMPARISON,
-            PAGE_KIND_GENERIC_CURVE,
-            PAGE_KIND_GENERIC_CURVES,
-        )
+        return log_curve_page_available("1d", getattr(page, "page_kind", ""))
 
     def copy_curve(self, page_id: Any = None) -> Dict[str, Any]:
         page = self._resolve_page(page_id)

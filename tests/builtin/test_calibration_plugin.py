@@ -162,15 +162,27 @@ class CalibrationPluginTests(unittest.TestCase):
             for item in self.ctx.contributions(EXT_UI_SLOTS)
             if str(getattr(item, "item_id", "")).startswith("builtin.calibration:")
         }
-        # 新架构：切片定标入口位于画布悬浮工具栏，仅在 XY/XZ/YZ 轴切片视图显示。
+        # 新架构：切片定标入口位于画布悬浮工具栏，在 XY/XZ/YZ 轴切片、路径切片结果页，
+        # 以及横轴可为 E 的 1D 曲线页（内置单曲线 1D 与自定义多曲线页）显示。
         self.assertEqual(set(slots), {"builtin.calibration:slice_calibration"})
         slot_item = slots["builtin.calibration:slice_calibration"]
         self.assertEqual(slot_item.slot_id, "canvas.floating_toolbar")
-        self.assertEqual(slot_item.when.view_kinds, ("2d",))
+        self.assertEqual(slot_item.when.view_kinds, ("2d", "1d", "custom"))
         self.assertEqual(
             set(slot_item.when.page_kinds),
-            {"builtin:axis_integral", "builtin:axis_integral_crop"},
+            {
+                "builtin:axis_integral",
+                "builtin:axis_integral_crop",
+                "builtin:path_slice",
+                "builtin:edc_curve",
+                "builtin:energy_dos",
+                "builtin:generic_curve",
+                "builtin:curve_comparison_1d",
+                "builtin:log_curve",
+                "builtin:generic_curves",
+            },
         )
+        self.assertIsNotNone(slot_item.enabled_when)
         tools = {
             getattr(item, "tool_id", ""): item
             for item in self.ctx.contributions(EXT_AGENT_TOOLS)

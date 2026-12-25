@@ -13,12 +13,10 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_PAGE_UPDATED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EXT_CANVAS_TEST_SURFACES,
-    EXT_SETTINGS_PAGES,
     EXT_UI_SLOTS,
 )
 from bandscope.contracts.ui import (
     AnchorSpec,
-    SettingsPageSpec,
     SlotContribution,
     VisibilityPredicate,
 )
@@ -26,11 +24,10 @@ from bandscope.builtin.canvas.context_menu import (
     create_axes_toggle_widget,
     create_axes_visibility_action,
     create_axis_title_menu,
-    show_axes_visible,
 )
-from bandscope.builtin.canvas.quality_settings import (
-    SETTINGS_PAGE_ID as RENDER_QUALITY_PAGE_ID,
-    create_render_quality_settings_page,
+from bandscope.builtin.canvas.curve_zoom_toolbar import (
+    create_curve_zoom_reset_button,
+    create_curve_zoom_tool,
 )
 from bandscope.builtin.canvas.service import CanvasService
 from bandscope.builtin.canvas.state_facade import (
@@ -93,18 +90,36 @@ class CanvasPlugin(BandScopePlugin):
                 item_id="anchor:tool.axes",
                 slot_id="canvas.floating_toolbar",
                 order=100.0,
-                when=VisibilityPredicate(predicate=_has_page_view),
+                # 「显示坐标」只在 3D 视图出现（2D / 1D / 自定义页不再提供）。
+                when=VisibilityPredicate(view_kinds=("3d",)),
                 widget_factory=create_axes_toggle_widget,
             ),
         )
+        # 曲线页缩放倍率工具：只在 1D 曲线页与自定义页出现，排在「显示坐标」之后、
+        # 切片定标（order=50）之前；焦点视图不具备缩放能力时控件自行禁用。
         ctx.contribute(
-            EXT_SETTINGS_PAGES,
-            SettingsPageSpec(
-                page_id=RENDER_QUALITY_PAGE_ID,
-                title="3D 渲染质量",
-                category="anchor:settings.general",
-                factory=create_render_quality_settings_page,
-                order=20.0,
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id="builtin.canvas:curve_zoom",
+                slot_id="canvas.floating_toolbar",
+                anchor=AnchorSpec(relative_to="anchor:tool.axes", position="after"),
+                order=40.0,
+                when=VisibilityPredicate(view_kinds=("1d", "custom")),
+                enabled_when=VisibilityPredicate(view_kinds=("1d", "custom")),
+                widget_factory=create_curve_zoom_tool,
+            ),
+        )
+        # 曲线页「回到放大前的视图」：与显示控制插件的 3D 重置项互斥显示，插件之间零调用。
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id="builtin.canvas:reset_curve_zoom",
+                slot_id="canvas.floating_toolbar",
+                anchor=AnchorSpec(relative_to="anchor:tool.reset", position="after"),
+                order=10.0,
+                when=VisibilityPredicate(view_kinds=("1d", "custom")),
+                enabled_when=VisibilityPredicate(view_kinds=("1d", "custom")),
+                widget_factory=create_curve_zoom_reset_button,
             ),
         )
         ctx.subscribe(EVENT_SHELL_THEME_CHANGED, self._on_theme_changed)

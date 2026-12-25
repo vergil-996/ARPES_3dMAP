@@ -26,7 +26,14 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 
 from .registry import register_runtime, runtime_for_context, unregister_runtime
 from .runtime import CalibrationRuntime
-from .slice_geometry import AXIS_SLICE_PAGE_KINDS
+from .slice_geometry import (
+    AXIS_SLICE_PAGE_KINDS,
+    CURVE_1D_PAGE_KINDS,
+    CURVE_COLLECTION_PAGE_KINDS,
+    PATH_SLICE_PAGE_KIND,
+    SINGLE_CURVE_PAGE_KINDS,
+    page_axis_key_from_params,
+)
 from .slice_tool import (
     SLOT_SLICE_CALIBRATION,
     TOOL_SLICE_CALIBRATION,
@@ -344,6 +351,7 @@ class CalibrationPlugin(BandScopePlugin):
             ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
             ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, runtime.slice_controller.on_workspace_focus_changed)
             ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, runtime.slice_controller.on_workspace_page_updated)
+            ctx.subscribe("builtin.canvas.curve_zoom_changed", runtime.slice_controller.on_curve_zoom_changed)
         except Exception:
             pass
         for tool in make_agent_tools(runtime):
@@ -431,6 +439,33 @@ class CalibrationPlugin(BandScopePlugin):
         return None
 
 
+_SLICE_2D_PAGE_KINDS = AXIS_SLICE_PAGE_KINDS + (PATH_SLICE_PAGE_KIND,)
+_SLICE_SLOT_PAGE_KINDS = _SLICE_2D_PAGE_KINDS + CURVE_1D_PAGE_KINDS
+
+
+def _slice_calibration_when(context: Any) -> bool:
+    view_kind = str(getattr(context, "view_kind", "") or "")
+    page_kind = str(getattr(context, "page_kind", "") or "")
+    if view_kind == "2d":
+        return bool(getattr(context, "has_source", False)) and page_kind in _SLICE_2D_PAGE_KINDS
+    if view_kind == "1d":
+        return page_kind in SINGLE_CURVE_PAGE_KINDS
+    if view_kind == "custom":
+        return page_kind in CURVE_COLLECTION_PAGE_KINDS
+    return False
+
+
+def _slice_calibration_enabled(context: Any) -> bool:
+    page_kind = str(getattr(context, "page_kind", "") or "")
+    if page_kind not in CURVE_1D_PAGE_KINDS:
+        return True
+    params = getattr(context, "page_params", None)
+    axis_key = page_axis_key_from_params(page_kind, params)
+    if axis_key is None:
+        return True
+    return axis_key == "E"
+
+
 def _slot_contributions():
     return (
         SlotContribution(
@@ -439,10 +474,11 @@ def _slot_contributions():
             anchor=AnchorSpec(relative_to="anchor:tool.axes", position="after"),
             order=50.0,
             when=VisibilityPredicate(
-                view_kinds=("2d",),
-                has_source=True,
-                page_kinds=AXIS_SLICE_PAGE_KINDS,
+                view_kinds=("2d", "1d", "custom"),
+                page_kinds=_SLICE_SLOT_PAGE_KINDS,
+                predicate=_slice_calibration_when,
             ),
+            enabled_when=VisibilityPredicate(predicate=_slice_calibration_enabled),
             widget_factory=create_slice_calibration_button,
         ),
     )

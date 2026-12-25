@@ -32,6 +32,7 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import AutoLocator
 
 import bandscope.ui.theme as theme
+from bandscope.ui.curve_zoom_view import CurveZoomController
 from bandscope.builtin.canvas.axis_title_controller import (
     AxisTitleController,
     AxisTitleDialog,
@@ -40,7 +41,8 @@ from bandscope.builtin.canvas.axis_title_controller import (
     axis_title_key,
 )
 from bandscope.builtin.canvas.geometry2d import (
-    Canvas2DMapper, Map2DTransform, axis_fraction_array, axis_value_from_fraction,
+    Canvas2DMapper, CurveCanvasMapper, Map2DTransform, axis_fraction_array,
+    axis_value_from_fraction,
 )
 from bandscope.builtin.canvas.plot_coordinate_tooltip import PlotCoordinateTooltip
 from bandscope.builtin.canvas.geometry3d import Camera3D, VolumeGeometry
@@ -751,6 +753,8 @@ class BuiltinSurface2D:
         self._mapper: Optional[Canvas2DMapper] = None
         self._map_record: Optional[Dict[str, Any]] = None
         self._curve_record: Optional[Dict[str, Any]] = None
+        #: 1D 曲线本体（不含叠加层图元）；主题切换时只改这条线的颜色。
+        self._curve_line: Any = None
         self._overlay_items: Tuple[Any, ...] = ()
         self._overlay_artists: list = []
         self._dispatch_sink: Any = None
@@ -790,6 +794,10 @@ class BuiltinSurface2D:
             on_change=self._on_axis_title_changed,
             draw=self._redraw_axis_titles,
         )
+        #: 1D 曲线页缩放 / 平移 / 缩略图（2D 图页不启用，状态为空）。
+        self._curve_zoom = CurveZoomController(self.canvas, self.ax)
+        self._curve_zoom_page_key = ""
+        self._curve_zoom_captured = False
 
     def widget(self) -> QWidget:
         return self.canvas
@@ -1333,6 +1341,8 @@ class BuiltinSurface2D:
             "y_key": axis_keys[1],
         }
         self._curve_record = None
+        self._curve_line = None
+        self._reset_curve_zoom()
         self._transform = transform
         self._axis_title_controller.cancel_drag()
         self._tooltip.clear(redraw=False)
@@ -1345,8 +1355,8 @@ class BuiltinSurface2D:
             draw_map_rgba(self.ax, rgba, transform, aspect=aspect, smoothing=resolved_smoothing)
         else:
             draw_map_image(self.ax, data, transform, cmap=cmap, aspect=aspect, smoothing=resolved_smoothing)
-        if aspect != "auto":
-            # 图像翻转时刻度随像素一起反向。旋转不改变图框的两根基轴。
+        if aspect != "auto" or metadata_map.get("hide_x_ticks"):
+            # 自定义横轴标签的图也要显示真实纵坐标。图像翻转时刻度随像素一起反向。旋转不改变图框的两根基轴。
             for axis, values in ((self.ax.xaxis, x_arr),
                                  (self.ax.yaxis, y_arr[::-1] if e_flipped else y_arr)):
                 locator = _MapAxisLocator(values)
@@ -1369,6 +1379,10 @@ class BuiltinSurface2D:
                 pass
         if metadata_map.get("hide_x_ticks"):
             self.ax.set_xticks([])
+        for position in metadata_map.get("x_axis_guides", ()):
+            if x_arr.size and min(x_arr[0], x_arr[-1]) <= position <= max(x_arr[0], x_arr[-1]):
+                ux, _ = transform.display_unit_from_data(float(position), float(y_arr[0]))
+                self.ax.axvline(ux, color=theme.TEXT_2, alpha=0.72, lw=0.8, ls="--", zorder=5)
         x_axis_labels = metadata_map.get("x_axis_labels")
         if isinstance(x_axis_labels, (list, tuple)) and x_axis_labels:
             y_mid = float(y_arr[0]) if y_arr.size else 0.0
@@ -1438,12 +1452,14 @@ class BuiltinSurface2D:
         }
         self._map_record = None
         self._transform = None
-        self._mapper = None
+        # 曲线页按数据坐标绘制：提供视口↔数据映射，工具才能在 1D 页上拖动手柄与命中叠加层。
+        self._mapper = CurveCanvasMapper(self.canvas, self.ax)
         self._axis_title_controller.cancel_drag()
         self._tooltip.clear(redraw=False)
+        self._curve_line = None
         self.ax.clear()
         self.ax.set_facecolor(theme.CANVAS_BG)
-        self.ax.plot(x_arr, y_arr, color=theme.ACCENT, linewidth=1.5)
+        self._curve_line = self.ax.plot(x_arr, y_arr, color=theme.ACCENT, linewidth=1.5)[0]
         if x_label:
             self.ax.set_xlabel(x_label)
         if y_label:
@@ -1456,8 +1472,52 @@ class BuiltinSurface2D:
             pass
         self._apply_axis_titles()
         self._overlay_artists = []
+        self._capture_curve_zoom_baseline(x_arr, y_arr)
         self.canvas.draw()
         self._redraw_overlays()
+
+    def _capture_curve_zoom_baseline(self, x_arr: Any, y_arr: Any) -> None:
+        """采集 1D 曲线页的缩放基线（首次 / 换页复位，同页刷新保留倍率）。"""
+        page_key = self._page_id or ""
+        new_page = (not self._curve_zoom_captured) or page_key != self._curve_zoom_page_key
+        self._curve_zoom_page_key = page_key
+        self._curve_zoom_captured = True
+        try:
+            self._curve_zoom.capture_baseline(new_page=new_page, series=((x_arr, y_arr),))
+        except Exception:  # noqa: BLE001 - 缩放不可用不得影响曲线绘制
+            _LOGGER.debug(
+                "1D 曲线缩放基线采集失败（view_id=%s）", self.view_id, exc_info=True
+            )
+
+    def _reset_curve_zoom(self) -> None:
+        """离开曲线页：清空缩放状态与缩略图。"""
+        self._curve_zoom_captured = False
+        self._curve_zoom_page_key = ""
+        try:
+            self._curve_zoom.clear()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("1D 曲线缩放状态清理失败（view_id=%s）", self.view_id, exc_info=True)
+
+    # ---- 曲线页缩放 / 平移 / 缩略图（可选能力；画布服务按 hasattr 探测） ----
+    def curve_zoom_snapshot(self) -> Dict[str, Any]:
+        return self._curve_zoom.snapshot()
+
+    def set_curve_zoom_ratio(self, ratio_x: Any, ratio_y: Any) -> bool:
+        """写入横 / 纵轴放大倍率；本视图当前不是曲线页时返回 False。"""
+        if not self._curve_zoom.available():
+            return False
+        self._curve_zoom.set_ratio(ratio_x, ratio_y)
+        return True
+
+    def reset_curve_zoom(self) -> bool:
+        """回到放大前的视图；本视图当前不是曲线页时返回 False。"""
+        if not self._curve_zoom.available():
+            return False
+        self._curve_zoom.reset()
+        return True
+
+    def set_curve_zoom_listener(self, listener: Any) -> None:
+        self._curve_zoom.set_listener(listener)
 
     # ---- 叠加层 -------------------------------------------------------
     def set_overlay_items(self, items: Sequence[Any]) -> None:
@@ -1520,6 +1580,20 @@ class BuiltinSurface2D:
         return self._mapper.pixel_tolerance_data(vx, vy)
 
     # ---- 主题 / 聚焦 / 状态 -------------------------------------------
+    def _retheme_curve_view(self) -> None:
+        """主题切换后把 1D 曲线视图改回当前主题配色（与新建曲线一致）。
+
+        曲线线色、刻度与轴标题都在渲染时取主题令牌；只换底色会让旧主题的
+        近白 / 近黑线留在新背景上变成灰线。叠加层图元自带样式，不在这里改色。
+        """
+        if self._curve_record is None:
+            return
+        line = self._curve_line
+        if line is not None:
+            line.set_color(theme.ACCENT)
+        self.ax.tick_params(colors=theme.TEXT_2)
+        self._apply_axis_titles()
+
     def apply_theme(self, _theme_name: str = "") -> None:
         try:
             bg = theme.CANVAS_BG
@@ -1529,6 +1603,7 @@ class BuiltinSurface2D:
             self._last_theme_bg = bg
             self.figure.set_facecolor(bg)
             self.ax.set_facecolor(bg)
+            self._retheme_curve_view()
             self.canvas.sync_background()
             self.canvas.draw_idle()
         except Exception:
@@ -1594,6 +1669,10 @@ class BuiltinSurface2D:
         except Exception:
             pass
         self._event_bridge = None
+        try:
+            self._curve_zoom.dispose()
+        except Exception:
+            pass
         try:
             self._axis_title_controller.disconnect()
         except Exception:

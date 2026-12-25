@@ -6,7 +6,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QColor, QIcon
-from PyQt5.QtWidgets import QAction, QWidget
+from PyQt5.QtWidgets import QAction, QToolButton, QWidget
 
 from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
 from bandscope.contracts.errors import ErrorCode
@@ -46,6 +46,11 @@ from .common import (
     curve_ops_view_available,
     log_curve_page_available,
     paste_curve_page_available,
+)
+from .curve_pages import (
+    CURVE_PAGES_SERVICE_ID,
+    CURVE_PAGES_SERVICE_VERSION,
+    CurvePagesService,
 )
 from .registry import register_runtime, runtime_for_context, unregister_runtime
 from .runtime import SpectralRuntime
@@ -175,15 +180,33 @@ def create_energy_dos_action(ctx):
     )
 
 
+def _analysis_button(ctx, role: str, symbol: str, name: str, tooltip: str, run):
+    """主栏按钮跨页面复用，只在点击时解析活动页。"""
+    from bandscope.ui import theme
+
+    runtime = runtime_for_context(ctx)
+    if runtime is None:
+        return None
+    button = QToolButton()
+    button.setObjectName(f"tool_{role}_button")
+    button.setProperty("spectral_analysis_role", role)
+    button.setProperty("buttonKind", "quiet")
+    button.setAutoRaise(True)
+    button.setFixedSize(28, 26)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setText(symbol)
+    button.setAccessibleName(name)
+    button.setToolTip(tooltip)
+    button.setStyleSheet(theme.tool_button_qss("quiet"))
+    button.clicked.connect(lambda _checked=False: run(runtime))
+    return button
+
+
 def create_second_derivative_action(ctx):
-    """canvas.context_menu · anchor:ctx.analysis_submenu 的二阶导动作（order 40.0）。"""
-    page_id = _context_menu_hit_page_id(ctx)
-    return _action(
-        ctx,
-        "二阶导",
-        "second_derivative",
-        lambda rt, pid=page_id: rt.create_second_derivative(pid),
-        tooltip="对当前动量-能量图计算能量轴二阶导",
+    return _analysis_button(
+        ctx, "second_derivative", "∂²", "二阶导",
+        "二阶导（二维沿 E 轴，三维可选方向）",
+        lambda rt: rt.create_second_derivative(),
     )
 
 
@@ -249,17 +272,9 @@ def create_paste_curve_action(ctx):
 
 
 def create_log_curve_action(ctx):
-    """canvas.context_menu · anchor:ctx.curve_ops 的取对数动作（1.x 文案）。"""
-    runtime = runtime_for_context(ctx)
-    page_id = _context_menu_hit_page_id(ctx)
-    if runtime is None or not runtime.can_log_curve(page_id):
-        return None
-    return _action(
-        ctx,
-        "取对数 (log10)",
-        "log_curve",
-        lambda rt, pid=page_id: rt.apply_log_curve(pid),
-        tooltip="对当前 1D 曲线取 log10 并生成对数页",
+    return _analysis_button(
+        ctx, "log_curve", "log", "取对数", "取对数（log₁₀）",
+        lambda rt: rt.apply_log_curve() if rt.can_log_curve() else None,
     )
 
 
@@ -545,6 +560,7 @@ class SpectralAnalysisPlugin(BandScopePlugin):
     def __init__(self) -> None:
         self._ctx: Optional[PluginContext] = None
         self._runtime: Optional[SpectralRuntime] = None
+        self._curve_pages: Optional[CurvePagesService] = None
         self._providers: Dict[str, Any] = {}
         self._command_disposables: Dict[str, Any] = {}
 
@@ -574,6 +590,12 @@ class SpectralAnalysisPlugin(BandScopePlugin):
         runtime.analysis_catalog.register_with_kernel(ctx)
         self._runtime = runtime
         register_runtime(ctx.instance_token, runtime)
+        self._curve_pages = CurvePagesService(ctx)
+        ctx.register_service(
+            CURVE_PAGES_SERVICE_ID,
+            self._curve_pages,
+            version=CURVE_PAGES_SERVICE_VERSION,
+        )
         providers = (
             EdcCurveProvider(),
             SliceDosProvider(),
@@ -675,6 +697,7 @@ class SpectralAnalysisPlugin(BandScopePlugin):
             unregister_runtime(ctx.instance_token)
         if runtime is not None:
             runtime.deactivate()
+        self._curve_pages = None
         self._providers = {}
 
     def export_state(self) -> Optional[Dict[str, Any]]:
@@ -685,7 +708,7 @@ class SpectralAnalysisPlugin(BandScopePlugin):
 
 
 def _slot_contributions():
-    """1.x 入口：E/T 进框选次栏；分析子菜单与曲线操作按页型/参数/视图显隐。"""
+    """E/T 进框选次栏，取对数与二阶导按页型进入主悬浮栏。"""
     return (
         SlotContribution(
             item_id=SLOT_EDC,
@@ -719,10 +742,12 @@ def _slot_contributions():
         ),
         SlotContribution(
             item_id=SLOT_SECOND_DERIVATIVE,
-            slot_id="canvas.context_menu",
-            anchor=AnchorSpec(relative_to="anchor:ctx.analysis_submenu", position="after"),
+            slot_id="canvas.floating_toolbar",
+            anchor=AnchorSpec(relative_to="anchor:tool.export", position="before"),
             order=40.0,
-            when=VisibilityPredicate(predicate=_second_derivative_visible),
+            when=VisibilityPredicate(
+                view_kinds=("2d", "3d"), has_source=True, predicate=_second_derivative_visible
+            ),
             action_factory=create_second_derivative_action,
         ),
         SlotContribution(
@@ -743,8 +768,8 @@ def _slot_contributions():
         ),
         SlotContribution(
             item_id=SLOT_LOG_CURVE,
-            slot_id="canvas.context_menu",
-            anchor=AnchorSpec(relative_to="anchor:ctx.curve_ops", position="after"),
+            slot_id="canvas.floating_toolbar",
+            anchor=AnchorSpec(relative_to="anchor:tool.export", position="before"),
             order=30.0,
             when=VisibilityPredicate(predicate=_log_curve_visible),
             action_factory=create_log_curve_action,

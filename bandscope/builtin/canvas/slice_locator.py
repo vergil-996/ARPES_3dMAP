@@ -516,6 +516,7 @@ class SliceLocatorWidget(QWidget):
             painter.drawImage(image_rect, self._image)
         else:
             self._paint_wireframe(painter)
+        self._paint_domain_frame(painter)
         self._paint_slab(painter)
         painter.restore()
         self._paint_collapse_button(painter)
@@ -572,19 +573,38 @@ class SliceLocatorWidget(QWidget):
         for point in barbs:
             painter.drawLine(tip, point)
 
-    def _paint_wireframe(self, painter):
-        corners = self._to_widget(self._projection.project(self._frame.box_corners()))
-        painter.setPen(QPen(QColor(theme.TEXT_3), 1))
-        painter.setBrush(Qt.NoBrush)
-        for first, second in (
-            (0, 1), (2, 3), (4, 5), (6, 7),
-            (0, 2), (1, 3), (4, 6), (5, 7),
-            (0, 4), (1, 5), (2, 6), (3, 7),
-        ):
+    #: 盒子十二条棱在八个角（box_corners / domain_corners）里的下标对。
+    _BOX_EDGES = (
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    )
+
+    def _draw_box_edges(self, painter, corners):
+        for first, second in self._BOX_EDGES:
             painter.drawLine(
                 QPointF(float(corners[first][0]), float(corners[first][1])),
                 QPointF(float(corners[second][0]), float(corners[second][1])),
             )
+
+    def _paint_wireframe(self, painter):
+        corners = self._to_widget(self._projection.project(self._frame.box_corners()))
+        painter.setPen(QPen(QColor(theme.TEXT_3), 1))
+        painter.setBrush(Qt.NoBrush)
+        self._draw_box_edges(painter, corners)
+
+    def _paint_domain_frame(self, painter):
+        """裁剪 / ROI 页：画出完整数据域的参考框（与父页 3D 视图的坐标轴盒同范围）。"""
+
+        frame = self._frame
+        if frame is None or not getattr(frame, "is_cropped", False):
+            return
+        corners = self._to_widget(self._projection.project(frame.domain_corners()))
+        color = QColor(theme.TEXT_3)
+        color.setAlpha(110)
+        painter.setPen(QPen(color, 1))
+        painter.setBrush(Qt.NoBrush)
+        self._draw_box_edges(painter, corners)
 
     def _ordered_faces(self):
         """标记两端面按离相机的远近排好：返回 (far, near)，元素是控件坐标里的 QPointF。

@@ -359,10 +359,10 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
             "builtin.spectral_analysis:edc": ("canvas.selection_toolbar", "anchor:sel.edc", None),
             "builtin.spectral_analysis:slice_dos": ("canvas.selection_toolbar", "anchor:sel.slice_dos", None),
             "builtin.spectral_analysis:energy_dos": ("canvas.context_menu", "anchor:ctx.analysis_submenu", 10.0),
-            "builtin.spectral_analysis:second_derivative": ("canvas.context_menu", "anchor:ctx.analysis_submenu", 40.0),
+            "builtin.spectral_analysis:second_derivative": ("canvas.floating_toolbar", "anchor:tool.export", 40.0),
             "builtin.spectral_analysis:copy_curve": ("canvas.context_menu", "anchor:ctx.curve_ops", 10.0),
             "builtin.spectral_analysis:paste_curve": ("canvas.context_menu", "anchor:ctx.curve_ops", 20.0),
-            "builtin.spectral_analysis:log_curve": ("canvas.context_menu", "anchor:ctx.curve_ops", 30.0),
+            "builtin.spectral_analysis:log_curve": ("canvas.floating_toolbar", "anchor:tool.export", 30.0),
         }
         for item_id, (slot_id, anchor_id, order) in expected.items():
             item = slots.get(item_id)
@@ -935,7 +935,7 @@ class SpectralAnalysisPluginTests(unittest.TestCase):
         workspace, data, _canvas, shell = self.boot()
         fixture, source_id = self.load_source(data)
         home = self.make_home(workspace, source_id)
-        # 3D 主页右键「二阶导」入口可用
+        # 3D 主页悬浮栏「二阶导」入口可用
         slots = {
             getattr(item, "item_id", ""): item
             for item in self.ctx.contributions(EXT_UI_SLOTS)

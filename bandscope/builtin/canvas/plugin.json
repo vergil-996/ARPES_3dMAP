@@ -42,9 +42,7 @@
     "canvas_tools": [],
     "exporters": [],
     "agent_tools": [],
-    "settings_pages": [
-      "builtin.canvas.render_quality"
-    ],
+    "settings_pages": [],
     "volume_display_hooks": [],
     "shell_regions": [],
     "canvas_test_surfaces": [

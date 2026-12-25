@@ -2,9 +2,13 @@
 """builtin.canvas 的右键菜单贡献：轴标题编辑入口（2D / 3D）。"""
 from __future__ import annotations
 
+import weakref
 from typing import Any
 
-from bandscope.builtin.canvas.topics import CANVAS_SHOW_AXES_CHANGED_TOPIC
+from bandscope.builtin.canvas.topics import (
+    CANVAS_FOCUSED_VIEW_CHANGED_TOPIC,
+    CANVAS_SHOW_AXES_CHANGED_TOPIC,
+)
 from bandscope.contracts.services import CORE_CANVAS
 
 
@@ -81,34 +85,25 @@ def create_axes_visibility_action(ctx: Any):
     state = state_getter(view_id) if callable(state_getter) else {}
     if not isinstance(state, dict) or str(state.get("view_kind") or "") != "3d":
         return None
-    getter = getattr(service, "show_3d_axes", None)
-    current = bool(getter()) if callable(getter) else True
+    getter = getattr(service, "show_view_axes", None)
+    current = bool(getter(view_id)) if callable(getter) else True
     action = QAction("显示 3D 坐标轴", None)
     action.setObjectName("builtin_canvas_menu_show_3d_axes")
     action.setCheckable(True)
     action.setChecked(current)
-    setter = getattr(service, "set_show_3d_axes", None)
+    setter = getattr(service, "set_view_axes", None)
     if callable(setter):
-        action.toggled.connect(lambda checked=False: setter(bool(checked)))
+        action.toggled.connect(lambda checked=False, vid=view_id: setter(vid, bool(checked)))
     return action
 
 
-def show_axes_visible(context: Any) -> bool:
-    """「显示坐标」仅 3D 体积态可见（主页 XY 切片态按非体积处理，G3-009）。"""
-    if str(getattr(context, "page_kind", "") or "") == "builtin:home":
-        params = getattr(context, "page_params", None)
-        if hasattr(params, "get"):
-            try:
-                if params.get("slice_axis") is not None:
-                    return False
-            except Exception:
-                pass
-    return True
-
-
 def create_axes_toggle_widget(parent: Any, ctx: Any):
-    """``canvas.floating_toolbar`` · ``anchor:tool.axes`` 的「显示坐标」开关按钮。"""
-    from PyQt5.QtCore import QSize, Qt
+    """``canvas.floating_toolbar`` · ``anchor:tool.axes`` 的「显示坐标」开关按钮。
+
+    只作用于当前聚焦的 3D 视图：勾选态以画布服务的按视图状态为准，在
+    「坐标轴变化」与「焦点变化」两个主题上同步。
+    """
+    from PyQt5.QtCore import QObject, QSize, Qt, QTimer, pyqtSlot
     from PyQt5.QtWidgets import QToolButton, QWidget
     import bandscope.ui.theme as theme
 
@@ -137,55 +132,87 @@ def create_axes_toggle_widget(parent: Any, ctx: Any):
     except Exception:
         pass
     button.setIconSize(QSize(16, 16))
-    getter = getattr(service, "show_3d_axes", None)
-    setter = getattr(service, "set_show_3d_axes", None)
-    try:
-        checked = bool(getter()) if callable(getter) else True
-    except Exception:
-        checked = True
-    blocked = button.blockSignals(True)
-    try:
-        button.setChecked(checked)
-    finally:
-        button.blockSignals(blocked)
+    focused_getter = getattr(service, "focused_view_id", None)
+    view_getter = getattr(service, "show_view_axes", None)
+    view_setter = getattr(service, "set_view_axes", None)
+
+    def _current_state() -> bool:
+        """聚焦视图的坐标轴状态；没有聚焦视图时回落全局默认值。"""
+        try:
+            view_id = focused_getter() if callable(focused_getter) else None
+            if view_id and callable(view_getter):
+                return bool(view_getter(view_id))
+            getter = getattr(service, "show_3d_axes", None)
+            return bool(getter()) if callable(getter) else True
+        except Exception:
+            return True
+
+    # 订阅与延迟回调的生命周期可能超过这次工具栏挂载。
+    button_ref = weakref.ref(button)
+
+    def _present(value: bool) -> None:
+        button = button_ref()
+        if button is None:
+            return
+        try:
+            if bool(button.isChecked()) == bool(value):
+                return
+            prior = button.blockSignals(True)
+            try:
+                button.setChecked(bool(value))
+            finally:
+                button.blockSignals(prior)
+        except RuntimeError:
+            # 控件已被销毁（宿主已释放）：放弃同步，不再触碰底层对象。
+            return
+
+    _present(_current_state())
 
     def _on_toggled(value: bool) -> None:
-        if callable(setter):
-            try:
-                setter(bool(value))
-            except Exception:
-                pass
+        try:
+            if callable(view_setter) and callable(focused_getter):
+                view_id = focused_getter()
+                applied = bool(view_id) and bool(view_setter(view_id, bool(value)))
+            else:
+                # 兼容只有全局开关的服务替身。
+                setter = getattr(service, "set_show_3d_axes", None)
+                applied = bool(setter(bool(value))) if callable(setter) else False
+        except Exception:
+            applied = False
+        if not applied:
+            # 聚焦视图不是 3D 面：按钮回到服务里的真实状态。
+            _present(_current_state())
 
     button.toggled.connect(_on_toggled)
 
     subscriber = getattr(ctx, "subscribe", None)
-    disposable = None
-    if callable(subscriber) and callable(getter):
-        def _sync_axes(payload: Any = None) -> None:
+    disposables = []
+    if callable(subscriber):
+        for topic in (CANVAS_SHOW_AXES_CHANGED_TOPIC, CANVAS_FOCUSED_VIEW_CHANGED_TOPIC):
             try:
-                current = bool(getter())
+                disposable = subscriber(topic, lambda _payload=None: _present(_current_state()))
             except Exception:
-                return
-            if bool(button.isChecked()) == current:
-                return
-            prior = button.blockSignals(True)
-            try:
-                button.setChecked(current)
-            finally:
-                button.blockSignals(prior)
+                disposable = None
+            if disposable is not None:
+                disposables.append(disposable)
+    if disposables:
+        # destroyed 在子对象析构前发出。用无参 Qt 槽避免包装正在析构的按钮。
+        class _SubscriptionGuard(QObject):
+            @pyqtSlot()
+            def release(self) -> None:
+                for disposable in disposables:
+                    try:
+                        disposable.release()
+                    except Exception:
+                        pass
 
-        try:
-            disposable = subscriber(CANVAS_SHOW_AXES_CHANGED_TOPIC, _sync_axes)
-        except Exception:
-            disposable = None
-    if disposable is not None:
-        def _release_subscription(*_args: Any) -> None:
-            try:
-                disposable.release()
-            except Exception:
-                pass
-
-        button.destroyed.connect(_release_subscription)
+        guard = _SubscriptionGuard(button)
+        button.destroyed.connect(guard.release)
+    # 宿主恢复每视图控件状态之后，再以服务状态为准同步一次。
+    try:
+        QTimer.singleShot(0, lambda: _present(_current_state()))
+    except Exception:
+        pass
     return button
 
 

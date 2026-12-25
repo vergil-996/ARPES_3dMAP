@@ -129,7 +129,7 @@ def main() -> int:
         "设置窗口的分类及详情页",
         [[nav.topLevelItem(i).child(j).text(0) for j in range(nav.topLevelItem(i).childCount())]
          for i in range(nav.topLevelItemCount())]
-        == [["计算后端", "3D渲染质量"], ["插件管理", "更新设置"]],
+        == [["计算后端"], ["插件管理", "更新设置"]],
     )
     check("插件管理页可用", plugin_panel.isEnabled())
     check("插件管理页提示正确", plugin_panel.toolTip() == "安装、卸载及启用/停用插件")

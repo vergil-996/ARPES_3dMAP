@@ -202,8 +202,10 @@ def can_create_energy_dos_page(page_kind: Any, params: Any = None) -> bool:
 
 
 def can_create_second_derivative_page(page_kind: Any, params: Any = None) -> bool:
-    """1.x：沿 X/Y 积分的轴积分页；或未切片/沿 X/Y 切片的主页。"""
+    """只判断当前页。三维结果的下游切片仍可沿 E 求导。"""
     kind = str(page_kind or "")
+    if kind in ("builtin:path_slice", "path_slice"):
+        return True
     if kind in _AXIS_INTEGRAL_KINDS:
         return axis_index_of(params) in (0, 1)
     if kind in _HOME_PAGE_KINDS:
@@ -235,9 +237,12 @@ def paste_curve_page_available(view_kind: Any, page_kind: Any) -> bool:
 
 
 def log_curve_page_available(view_kind: Any, page_kind: Any) -> bool:
-    if not curve_ops_view_available(view_kind, page_kind):
-        return False
-    return canonical_kind(page_kind) in CURVE_PAGE_KINDS
+    kind = canonical_kind(page_kind)
+    return (
+        curve_ops_view_available(view_kind, kind)
+        and kind in CURVE_PAGE_KINDS
+        and kind != PAGE_KIND_LOG_CURVE
+    )
 
 SPATIAL_KEYS: Tuple[str, ...] = ("X", "Y", "E")
 AXIS_INDEX_BY_KEY = {"X": 0, "Y": 1, "E": 2}

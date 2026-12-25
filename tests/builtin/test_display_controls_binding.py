@@ -241,6 +241,13 @@ class _FakeProvider:
         return None
 
 
+class _PlainProvider:
+    """未实现 ``interval_binding`` 可选协议的页型提供者（插件页型的默认形态）。"""
+
+    def __init__(self, page_kind="test:plain"):
+        self.page_kind = page_kind
+
+
 class _BackendPlugin:
     def __init__(self, workspace, data, canvas, providers):
         self.workspace = workspace
@@ -273,8 +280,10 @@ class _BindingCase(unittest.TestCase):
         self.provider = _FakeProvider("test:demo")
         self.provider2 = _FakeProvider("test:none")
         self.provider2.none_kinds = {"time", "axis"}
+        self.provider_plain = _PlainProvider("test:plain")
         self.backend = _BackendPlugin(
-            self.workspace, self.data, self.canvas, (self.provider, self.provider2)
+            self.workspace, self.data, self.canvas,
+            (self.provider, self.provider2, self.provider_plain),
         )
         self.kernel.activate(self.backend, plugin_id="test.backend", version="2.0.0")
         self.controls_instance = self.kernel.activate(
@@ -709,6 +718,48 @@ class DisplayControlsIntervalBinderTests(_BindingCase):
         self.workspace.focus("home-plain", "view-1")
         self.assertIsNone(bar.interval)
         self.assertFalse(bar.interval_control.isEnabled())
+
+    def test_plugin_page_type_opt_in_gets_timeline_and_plain_provider_stays_hidden(self):
+        plugin_page = self._page(
+            "page-plugin",
+            kind="test:demo",
+            params={
+                "demo_time": AxisInterval(
+                    0.0, 30.0, low=5.0, up=20.0, locked=False, axis_key="delay"
+                ).as_dict(),
+            },
+        )
+        plain_page = self._page("page-plain", kind="test:plain", params={})
+        self.workspace.add_page(plugin_page)
+        self.workspace.add_page(plain_page)
+        self.workspace.focus("page-plugin", "view-1")
+
+        timeline = self._make_timeline()
+        self.assertEqual(timeline._page_id, "page-plugin")
+        self.assertIsNotNone(timeline.interval)
+        self.assertFalse(timeline.bar.timeline_group.isHidden())
+        self.assertTrue(timeline.slider_time.isEnabled())
+
+        self.workspace.calls.clear()
+        self.canvas.refreshed.clear()
+        timeline.slider_time.setValue(1)
+        preview_calls = [call for call in self.workspace.calls if "demo_time" in call["params"]]
+        self.assertEqual(len(preview_calls), 1)
+        self.assertFalse(preview_calls[-1]["recompute"])
+        self.assertIn("view-1", self.canvas.refreshed)
+
+        self.workspace.calls.clear()
+        timeline.interval_committed.emit()
+        commit_calls = [call for call in self.workspace.calls if "demo_time" in call["params"]]
+        self.assertEqual(len(commit_calls), 1)
+        self.assertTrue(commit_calls[-1]["recompute"])
+
+        # 未实现可选协议的插件页型：底栏整条隐藏，不留假控件。
+        self.workspace.focus("page-plain", "view-2")
+        self.assertIsNone(timeline.interval)
+        self.assertFalse(timeline.time_interval_control.isEnabled())
+        self.assertTrue(timeline.bar.timeline_group.isHidden())
+        self.assertFalse(timeline.slider_time.isEnabled())
 
 
 if __name__ == "__main__":

@@ -302,6 +302,95 @@ class EdcWaterfallPlugin(BandScopePlugin):
 - 导出只声明 `npz` / `json`；其他格式由 `core.export` 返回 `unsupported_format`。插件停用或卸载后 `builtin.persistence` 的只读占位页型接管该页，导出返回 `plugin_provider_missing`，再次保存配方时原始字段逐字节保留；重新装回插件后真实页型自动恢复接管。
 - 设置页由 `ext.settings_pages` 贡献；在「设置 → 应用管理 → 插件管理」的「已安装」列表点该插件的「设置」按钮会打开其设置页。插件设置写入 `ctx.settings_store()`。
 
+#### 自定义页工具通道（`PageViewController` 可选钩子）
+
+`surface_kind == "custom_widget"` 的页面默认可独立工作；若控制器额外实现以下可选钩子（画布服务按 `hasattr` 逐个探测，未实现时该页行为与之前完全一致），就能像内置渲染面一样接收声明式叠加层、指针事件与工具命中：
+
+- **叠加层绘制**：`set_overlay_items(items) -> None`。服务把该视图当前所有图层的 `OverlaySpec2D` 按图层 `z_order` 与插入顺序聚合成元组传入；图层增删改、插件停用摘除叠加层时都会调用，传空元组即清空；视图关闭时画布服务调用控制器的 `dispose()`，实现方在 `dispose()` 里清理自己的画布。实现方只需重绘自己的画布（内置 1D/2D 渲染面与多曲线页的 `CurvesViewController` 支持 `Line2D`、`Handle2D`、`Point2D`、`Polyline2D`、`Polygon2D`、`Rect2D`、`Text2D`、`CurveOverlay2D`、`ImageOverlay2D`）。
+- **视口与数据坐标互转**：`map_viewport_to_data(vx, vy) -> Optional[Tuple[float, float]]`、`map_data_to_viewport(x, y) -> Optional[Tuple[float, float]]`。坐标口径与 `PointerEvent2D.viewport_xy` 相同（相对控制器绘图控件的逻辑像素，原点左上、y 向下）；视口不在坐标轴内时前者返回 `None`。可选补充 `pixel_tolerance_data(vx, vy)`（0.5 逻辑像素对应的数据容差，缺省 `(0.0, 0.0)`）与 `map_viewport_to_data_unconstrained(vx, vy)`（轴外仍返回数据坐标，用于拖拽手柄移出坐标轴）。服务级 `core.canvas.map_2d_viewport_to_data` / `map_2d_data_to_viewport` 在这些钩子存在时同样支持自定义页。
+- **指针转发与 Esc**：`set_pointer_sink(dispatch, escape) -> None`。画布服务在挂载视图后注入两个回调：控制器在自身控件收到鼠标按下/双击/移动/松开/滚轮时调用 `dispatch(phase, button, modifiers, viewport_xy, wheel_delta=0.0) -> EventAction`，服务负责映射数据坐标、用 `map_data_to_viewport` 与 `hit_radius_px` 判定 `hit_overlay_id` / `hit_handle_id`（与 `BuiltinSurface2D` 语义一致）、路由给当前活动工具并把工具返回的 `EventAction` 回传给控制器（`CONSUME` 时控制器可消费原始 Qt 事件）；收到 Esc 时调用 `escape() -> bool`，由服务执行「先关工具浮窗/交给工具 Esc 处理器，再停用工具」两级退出并返回是否已消费。
+- 工具侧无需感知自定义页：`CanvasTool.on_pointer_event` 仍只接收标准 `PointerEvent2D`；工具互斥、叠加层归属、视图关闭/失焦/插件停用时的强制取消与叠加层摘除沿用画布服务现有路径。未实现上述钩子的自定义页不接收返回的叠加层、不参与命中判定，`core.canvas` 映射返回 `None`。
+
+```python
+class MyPageController:
+    def widget(self):            # 必选：PageViewController 协议
+        ...
+    def export_view_state(self):
+        ...
+    def restore_view_state(self, state):
+        ...
+    def dispose(self):
+        ...                      # 释放自己的 artist / 定时器 / 事件过滤器
+
+    # 可选：自定义页工具通道（全部按 hasattr 探测，可只实现需要的部分）
+    def set_overlay_items(self, items):
+        self._items = tuple(items)   # 空元组表示清空，随后重绘自身画布
+
+    def map_viewport_to_data(self, vx, vy):
+        return self._to_data(vx, vy)  # 轴外返回 None
+
+    def map_data_to_viewport(self, x, y):
+        return self._to_viewport(x, y)
+
+    def set_pointer_sink(self, dispatch, escape):
+        self._dispatch, self._escape = dispatch, escape
+```
+
+#### 自定义页型接入画布底栏时间轴（可选协议 `interval_binding`）
+
+画布底栏的时间轴控件对 `2d` / `3d` / `1d` / `custom` 四类页面视图都会创建；是否显示由页型提供者决定。`ext.page_types` 贡献项可以额外实现下面的可选协议（契约外扩展，定义在 `bandscope/core/interval_binding.py`，不改 `bandscope/contracts/**`）：
+
+```python
+from bandscope.core.axis_interval import AxisInterval, AxisSpace
+from bandscope.core.interval_binding import INTERVAL_KIND_TIME, IntervalBinding
+
+
+class MyPageProvider:
+    page_kind = "my_plugin:result"
+    surface_kind = "custom_widget"      # 或 "2d" / "1d"
+
+    def interval_binding(self, page, axes, *, kind):
+        """kind 取 "time"（时间轴 / 扫描轴）或 "axis"（当前页空间轴）；返回 None 表示该页不用这条底栏。"""
+        if kind != INTERVAL_KIND_TIME:
+            return None
+        spec = next((axis for axis in axes if str(getattr(axis, "role", "")) == "T"), None)
+        if spec is None:
+            return None
+        space = AxisSpace(
+            "delay", spec.values, label=spec.label or "时间", unit=spec.unit, source="file"
+        )
+        params = page.provenance["params"]
+        raw = params.get("time_interval")
+        interval = (
+            AxisInterval.from_dict(dict(raw), default_axis_key="delay")
+            if isinstance(raw, dict)
+            else None
+        )
+        if interval is None:
+            interval = space.as_interval(low=space.minimum, up=space.minimum, locked=True)
+        interval.set_bounds(space.minimum, space.maximum)
+
+        def write(new_interval):
+            return {"time_interval": new_interval.as_dict()}
+
+        return IntervalBinding(kind, space, interval, True, write)
+```
+
+要点：
+
+- 前提：页面要带 `source_id`，宿主用 `core.data.list_axes(source_id)` 取轴，并需要其中 `role == "T"` 的轴规格；没有来源或没有扫描轴时返回 `None` 即可。
+- `editable=False` 或返回 `None` 时底栏整条隐藏（没有只读展示态），所以只带冻结快照、不能按时间重算的页不要声明可编辑绑定。
+- 写回通路唯一：宿主把 `write()` 返回的 params 交给 `core.workspace.update_page_params(page_id, params, recompute=...)`——拖动预览 `recompute=False`，松手提交 `recompute=True`；随后在 `compute_render_model` 里按新参数重算即可。
+- 冻结快照通用页（`builtin:generic_map2d` / `builtin:generic_curve` / `builtin:generic_curves`）只携带结果快照、没有重算通路，不显示时间轴；需要时间轴控制的结果页请自建页型。官方插件 `edc_waterfall` 目前未实现该协议，瀑布页因此没有时间轴。
+
+#### 切片和二阶导的独立重算
+
+随附插件通过 `ext.page_types` 获取页型提供者。以下方法是切片与能谱分析插件之间的可选接口，其他页型无需实现。
+
+- `freeze_volume_params(page)` 返回可序列化的三维处理参数，包括来源、方向、阈值和有效时间。切片把这份记录保存在 `source_3d.volume_recipe` 中，路径页继承到 `path_source.volume_recipe`。记录不包含体数组。
+- `compute_frozen_volume(consumer, data, recipe, settings)` 使用消费页锁定的去噪链和本次时间区间，返回三维 `DataSnapshot`。恢复失败时显式报错，防止下游误用原始强度。
+- `compute_analysis_snapshot(page, data, cancel=None)` 使用传入的切片参数生成二维快照。调用方提供消费页 ID 和冻结的来源参数，在返回后应用该级锁定的去噪。该接口不更新父页控件或视图。路径快照的轴顺序为 K、E，图像数组形状为 `(len(E), len(K))`。
+
 ### 4. 声明式叠加层与体数据事件（`voxel_swarm_intro`）
 
 `plugins/voxel_swarm_intro/entry.py` 只消费事件、提交纯数据粒子帧：

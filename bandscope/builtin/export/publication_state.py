@@ -1196,12 +1196,17 @@ def publication_snapshot_from_data(
     show_axes = True
     canvas_state = _extension_service(ctx, CANVAS_STATE_SERVICE)
     if canvas_state is not None:
+        # 显示坐标是每视图状态：按「该页所在视图」取值，页面未打开视图时回落全局默认值。
+        view_getter = getattr(canvas_state, "show_view_axes", None)
         getter = getattr(canvas_state, "show_3d_axes", None)
-        if callable(getter):
-            try:
+        view_id = _page_view_id(workspace, str(getattr(page, "page_id", "") or ""))
+        try:
+            if view_id and callable(view_getter):
+                show_axes = bool(view_getter(view_id))
+            elif callable(getter):
                 show_axes = bool(getter())
-            except Exception:
-                show_axes = True
+        except Exception:
+            show_axes = True
     elif "show_3d_axes" in params:
         show_axes = bool(params.get("show_3d_axes"))
     background_style = state["display"].get("background_style") or {}

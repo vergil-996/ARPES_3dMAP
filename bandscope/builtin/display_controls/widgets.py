@@ -381,9 +381,11 @@ class LevelsCard(QFrame):
         self._dragging = True
 
     def _on_slider_released(self, *_args: Any) -> None:
-        if self._syncing or self._service is None:
+        if self._syncing:
             return
         self._dragging = False
+        if self._service is None:
+            return
         sender = self.sender()
         level_sliders = (
             self.levels_editor.black,
@@ -479,14 +481,17 @@ class LevelsCard(QFrame):
     def _on_range_changed(self, *_args: Any) -> None:
         if self._syncing or self._service is None:
             return
+        if self._dragging:
+            # 拖动中不下发：色带区间一变就要整块体数据重算颜色通道（3D 实测约 110 ms/帧），
+            # 逐帧下发会把拖动拖成幻灯片；松手时由 _on_slider_released -> _commit_range 生效。
+            return
         low, high = self.colormap_range_editor.get_range()
-        dragging = bool(self._dragging)
         try:
             self._service.set_colormap_range(
                 self._page_id,
                 low,
                 high,
-                quality="preview" if dragging else "exact",
+                quality="exact",
                 cause="colormap_range",
                 display_only=True,
             )
@@ -1340,9 +1345,9 @@ class ToolbarFlipButton(ActionButton):
 
 
 class ToolbarSmoothingButton(ActionButton):
-    """``builtin.display_controls:smoothing``：白 / 灰 / 黑三态显示平滑工具按钮。
+    """``builtin.display_controls:smoothing``：三态显示平滑工具按钮。
 
-    浅色主题：白（关闭）→ 灰（柔和）→ 黑（平滑）；
+    浅色主题：透明（关闭）→ 灰（柔和）→ 黑（平滑）；
     深色主题：反相（深底透明 → 中灰 → 亮白）。
     不设置 ``buttonKind`` 与 ``checkable``，避免主题刷写或槽位二态记忆覆盖三态视觉。
     """
@@ -1404,12 +1409,11 @@ class ToolbarSmoothingButton(ActionButton):
             hover_bg = theme.ACCENT_HOVER
             hover_border = theme.ACCENT_HOVER
         else:
+            bg, border, fg = "transparent", "transparent", theme.TEXT_2
             if dark:
-                bg, border, fg = "transparent", "transparent", theme.TEXT_2
                 hover_bg, hover_border = theme.BG_4, theme.BORDER_HEX
             else:
-                bg, border, fg = "#FFFFFF", theme.BORDER_HEX, theme.TEXT_2
-                hover_bg, hover_border = "#F0F2F5", theme.TEXT_3
+                hover_bg, hover_border = "#F0F2F5", "transparent"
         self.setProperty("smoothingState", mode)
         self.setToolTip(self._TOOLTIPS.get(mode, self._TOOLTIPS["off"]))
         self.setAccessibleName(f"显示平滑：{ {'off': '关闭', 'soft': '柔和', 'smooth': '平滑'}.get(mode, '关闭') }")
@@ -1423,9 +1427,6 @@ class ToolbarSmoothingButton(ActionButton):
             " }"
             "QPushButton:hover {"
             f" background-color: {hover_bg}; border-color: {hover_border};"
-            " }"
-            "QPushButton:focus {"
-            f" border: 1px solid {theme.TEXT_2};"
             " }"
             "QPushButton:disabled {"
             f" background-color: {disabled_bg}; color: {disabled_fg};"

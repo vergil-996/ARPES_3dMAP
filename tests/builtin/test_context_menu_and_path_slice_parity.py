@@ -141,7 +141,7 @@ class ContextMenuAndPathSliceParityTests(unittest.TestCase):
             self.assertEqual(
                 _describe_menu(m3d),
                 [
-                    ("SUB", "处理分析", ["能级态密度", "二阶导"]),
+                    ("SUB", "处理分析", ["能级态密度"]),
                     "---",
                     "添加局部增强区域",
                     "显示全部增强区域",
@@ -179,7 +179,7 @@ class ContextMenuAndPathSliceParityTests(unittest.TestCase):
             self.assertEqual(
                 _describe_menu(m_xz),
                 [
-                    ("SUB", "处理分析", ["能级态密度", "二阶导"]),
+                    ("SUB", "处理分析", ["能级态密度"]),
                     "---",
                     "添加局部增强区域",
                     "显示全部增强区域",
@@ -201,7 +201,7 @@ class ContextMenuAndPathSliceParityTests(unittest.TestCase):
             self.assertEqual(
                 _describe_menu(m_crop),
                 [
-                    ("SUB", "处理分析", ["能级态密度", "二阶导"]),
+                    ("SUB", "处理分析", ["能级态密度"]),
                     "---",
                     "横轴标题…",
                     "纵轴标题…",
@@ -226,7 +226,7 @@ class ContextMenuAndPathSliceParityTests(unittest.TestCase):
         try:
             labels_1d = _all_labels(m_1d)
             self.assertIn("复制", labels_1d)
-            self.assertIn("取对数 (log10)", labels_1d)
+            self.assertNotIn("取对数 (log10)", labels_1d)
             for banned in forbidden_everywhere + ("处理分析", "添加局部增强区域", "横轴标题…", "轴标题…"):
                 self.assertNotIn(banned, labels_1d)
         finally:

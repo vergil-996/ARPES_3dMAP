@@ -644,6 +644,16 @@ def render_map_figure_bytes(
     try:
         try:
             figure = render_map_figure(payload, options)
+            path = context.get("path_metadata") or {}
+            if path:
+                axes = figure.axes[0]
+                lo, hi = sorted(axes.get_xlim())
+                ticks = [(k, label) for k, label in path.get("x_axis_labels", ()) if lo <= k <= hi]
+                axes.set_xticks([k for k, _ in ticks], [label for _, label in ticks])
+                if path.get("path_show_guides"):
+                    for k in path.get("path_node_k", ()):
+                        if lo < k < hi:
+                            axes.axvline(k, color="0.6", lw=0.8, ls="--")
         except ValueError as exc:
             raise ContractError(
                 ErrorCode.OUTPUT_VALIDATION_FAILED, str(exc) or "二维结果为空。"
@@ -792,6 +802,18 @@ def build_second_derivative_export_data(
             "derivative_axis": np.asarray(["E"]),
             "threshold": np.asarray(threshold, dtype=np.float64),
         }
+        path = info.get("path_metadata") or {}
+        if momentum_role == "K" and path.get("path_nodes"):
+            nodes = path["path_nodes"]
+            segments = (page_params(page).get("source_params") or {}).get("path_segments") or ()
+            payload.update(
+                path_nodes=np.asarray([[node["x"], node["y"]] for node in nodes], dtype=np.float64),
+                path_node_names=np.asarray([node["label"] for node in nodes]),
+                path_node_k=np.asarray(path["path_node_k"], dtype=np.float64),
+                path_thickness=np.asarray([s.get("thickness", 0.) for s in segments], dtype=np.float64),
+                path_k_unit=np.asarray([path.get("path_k_unit", "")]),
+                path_coordinate_mode=np.asarray(["physical" if path.get("path_calibrated") else "index"]),
+            )
         title = "Save second-derivative result"
         default_name = "second_derivative.mat"
         context = {"x_axis_key": ""}

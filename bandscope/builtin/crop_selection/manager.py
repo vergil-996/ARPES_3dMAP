@@ -56,6 +56,7 @@ from bandscope.builtin.crop_selection.geometry import (
 from bandscope.builtin.crop_selection.selection_geometry import remap_selection
 from bandscope.builtin.crop_selection.model import (
     CROP_TOOL_ID,
+    CURVE_PAGE_KINDS,
     CropActionResult,
     EVENT_APPLIED,
     EVENT_DRAFT_CHANGED,
@@ -68,6 +69,7 @@ from bandscope.builtin.crop_selection.model import (
     apply_selection,
     build_child_params,
     build_crop_context,
+    build_path_crop_context,
     canonical_region_selection,
     capture_geometry,
     default_box_selection,
@@ -183,6 +185,9 @@ class CropSelectionManager:
         crop.apply_requested.connect(self._on_crop_apply_requested)
         selection.selection_changed.connect(self._on_selection_changed)
         selection.entries_changed.connect(self._on_selection_entries_changed)
+        # 浮窗编辑直接写回控制器；路径页需在写回后重算 same-sample 逻辑锚。
+        crop.popup.edited.connect(self._on_crop_popup_edited)
+        selection.popup.edited.connect(self._on_selection_popup_edited)
         self._crop_controller = crop
         self._selection_controller = selection
         self._controllers_ready = True
@@ -247,6 +252,17 @@ class CropSelectionManager:
         except Exception:
             return None
 
+    def _page_by_id(self, page_id: Any) -> Any:
+        if page_id is None:
+            return None
+        workspace = self._service(CORE_WORKSPACE)
+        if workspace is None:
+            return None
+        try:
+            return _service_call(workspace, "get_page", str(page_id))
+        except Exception:
+            return None
+
     def _capture_context_for_page(self, view_id: str, page: Any) -> Optional[Dict[str, Any]]:
         if page is None:
             return None
@@ -275,6 +291,12 @@ class CropSelectionManager:
                 snapshot = None
         if snapshot is None:
             return None
+        if str(getattr(page, "page_kind", "") or "") == PATH_SLICE_PAGE_KIND:
+            try:
+                return build_path_crop_context(snapshot)
+            except Exception:
+                self.logger.exception("构建路径页裁剪上下文失败（view_id=%s）", view_id)
+                return None
         if from_canvas and getattr(snapshot, "kind", None) is DataKind.MAP_2D:
             array = np.asarray(getattr(snapshot, "array", ()))
             if array.ndim == 2:
@@ -294,6 +316,358 @@ class CropSelectionManager:
         except Exception:
             self.logger.exception("构建裁剪上下文失败（view_id=%s）", view_id)
             return None
+
+    # ------------------------------------------------------------------ 路径切片页序号锚
+    _PATH_SPATIAL_AXES = ("X", "Y", "E")
+
+    @staticmethod
+    def _is_path_slice_page(page: Any) -> bool:
+        return page is not None and str(getattr(page, "page_kind", "") or "") == PATH_SLICE_PAGE_KIND
+
+    @classmethod
+    def _path_axis_grid_size(cls, context: Mapping[str, Any], axis: str) -> int:
+        try:
+            shape = tuple(int(size) for size in (context.get("full_shape") or ()))
+        except (TypeError, ValueError):
+            shape = ()
+        if axis in cls._PATH_SPATIAL_AXES and len(shape) >= 3:
+            return max(0, shape[cls._PATH_SPATIAL_AXES.index(axis)])
+        coords = context.get("coords") or {}
+        try:
+            return int(np.asarray(coords.get(axis, ()), dtype=float).reshape(-1).size)
+        except Exception:
+            return 0
+
+    def _log_path_bounds_clamp(self, page: Any, axes: Sequence[str], before: Any, after: Any) -> None:
+        self.logger.warning(
+            "路径页选区逻辑边界越界，已夹持到整页网格（page_id=%s, axes=%s, %s -> %s）",
+            str(getattr(page, "page_id", "") or ""),
+            tuple(axes),
+            tuple(int(value) for value in before),
+            tuple(int(value) for value in after),
+        )
+
+    @staticmethod
+    def _same_path_context(left: Any, right: Any) -> bool:
+        """判断两份路径页裁剪上下文是否表达同一显示窗（坐标、数据与掩膜）。"""
+        if left is None or right is None:
+            return left is right
+        if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+            return False
+        for key in (
+            "view",
+            "full_shape",
+            "data_bounds",
+            "plot_logical_bounds",
+            "crop_empty",
+            "e_flip",
+            "rotation_angle",
+            "slice_info",
+            "plot_axes",
+        ):
+            if left.get(key) != right.get(key):
+                return False
+        try:
+            left_data = np.asarray(left.get("data"), dtype=float)
+            right_data = np.asarray(right.get("data"), dtype=float)
+        except (TypeError, ValueError):
+            return False
+        if left_data.shape != right_data.shape or not np.array_equal(
+            left_data, right_data, equal_nan=True
+        ):
+            return False
+        left_coords = left.get("coords") or {}
+        right_coords = right.get("coords") or {}
+        if set(left_coords) != set(right_coords):
+            return False
+        for axis, values in left_coords.items():
+            try:
+                left_values = np.asarray(values, dtype=float).reshape(-1)
+                right_values = np.asarray(right_coords.get(axis), dtype=float).reshape(-1)
+            except (TypeError, ValueError):
+                return False
+            if left_values.shape != right_values.shape or not np.array_equal(
+                left_values, right_values
+            ):
+                return False
+        for key in ("spatial_valid_mask", "canvas_mask"):
+            left_mask = left.get(key)
+            right_mask = right.get(key)
+            if (left_mask is None) != (right_mask is None):
+                return False
+            if left_mask is None:
+                continue
+            try:
+                left_array = np.asarray(left_mask, dtype=bool)
+                right_array = np.asarray(right_mask, dtype=bool)
+            except (TypeError, ValueError):
+                return False
+            if left_array.shape != right_array.shape or not np.array_equal(
+                left_array, right_array
+            ):
+                return False
+        return True
+
+    def _view_id_for_page(self, page_id: Any) -> Optional[str]:
+        target = str(page_id or "")
+        if not target:
+            return None
+        for state in self._views.values():
+            if state.page_id == target:
+                return state.view_id
+        workspace = self._service(CORE_WORKSPACE)
+        if workspace is None:
+            return None
+        try:
+            for view in _service_call(workspace, "list_views") or ():
+                if str(getattr(view, "page_id", "") or "") == target:
+                    view_id = str(getattr(view, "view_id", "") or "")
+                    if view_id:
+                        return view_id
+        except Exception:
+            return None
+        return None
+
+    def _draft_store_has_page(self, page_id: Any) -> bool:
+        store = self._draft_selections
+        if store is None:
+            return False
+        try:
+            return bool(store.entries_for_page(page_id))
+        except Exception:
+            return False
+
+    def _update_path_crop_draft(self, page_id: str, updated: Any) -> None:
+        crop = self.crop_controller
+        if crop.page_id == page_id:
+            crop.set_selection(updated, notify=False)
+            return
+        drafts = getattr(crop, "_drafts", None)
+        if isinstance(drafts, dict):
+            if updated is None:
+                drafts.pop(page_id, None)
+            else:
+                drafts[page_id] = updated
+
+    def _normalize_path_draft_store(
+        self, page: Any, context: Optional[Mapping[str, Any]], page_id: str
+    ) -> None:
+        if context is None or not self._is_path_slice_page(page):
+            return
+        store = self._draft_selections
+        if store is None:
+            return
+        for entry in list(store.entries_for_page(page_id)):
+            if entry.selection is None:
+                continue
+            updated = self._normalize_path_state_selection(page, context, entry.selection)
+            if updated is not None and updated != entry.selection:
+                store.replace_selection(page_id, entry.selection_id, updated)
+
+    def _normalize_path_page_containers(
+        self, page: Any, context: Optional[Mapping[str, Any]], page_id: Any
+    ) -> None:
+        target = str(page_id or "")
+        if context is None or not target or not self._is_path_slice_page(page):
+            return
+        crop = self.crop_controller
+        draft = crop.selection_for_page(target)
+        if draft is not None:
+            updated = self._normalize_path_state_selection(page, context, draft)
+            if updated is not None and updated != draft:
+                self._update_path_crop_draft(target, updated)
+        selection = self.selection_controller
+        changed_ids = []
+        for entry in list(selection.page_selections.entries_for_page(target)):
+            if entry.selection is None:
+                continue
+            updated = self._normalize_path_state_selection(page, context, entry.selection)
+            if updated is not None and updated != entry.selection:
+                if selection.page_selections.replace_selection(
+                    target, entry.selection_id, updated
+                ):
+                    changed_ids.append(int(entry.selection_id))
+        if changed_ids:
+            selection._refresh_after_geometry_change([target])
+        self._normalize_path_draft_store(page, context, target)
+
+    def _normalize_path_drafts_for_page(self, page_id: Any) -> None:
+        target = str(page_id or "")
+        if not target or not self._draft_store_has_page(target):
+            return
+        page = self._page_by_id(target)
+        if not self._is_path_slice_page(page):
+            return
+        view_id = self._view_id_for_page(target)
+        if not view_id:
+            return
+        context = self._capture_context_for_page(view_id, page)
+        if context is not None:
+            self._normalize_path_draft_store(page, context, target)
+
+    def _sync_path_action_context(
+        self,
+        view_id: Optional[str],
+        state: Optional[_ViewToolState],
+        page: Any,
+        context: Optional[Mapping[str, Any]],
+        *,
+        normalize: bool = True,
+    ) -> None:
+        if state is None or context is None or not self._is_path_slice_page(page):
+            return
+        page_id = str(getattr(page, "page_id", "") or "")
+        page_changed = state.page_id != page_id
+        if page_changed:
+            state.page = page
+            state.page_id = page_id
+        if (
+            not page_changed
+            and state.context is not None
+            and self._same_path_context(state.context, context)
+        ):
+            if normalize:
+                self._normalize_path_state_selections(state)
+            return
+        state.context = context
+        self._sync_controller_for_view(
+            state, create_default=False, normalize=normalize
+        )
+        if view_id:
+            self.refresh_overlay(view_id)
+
+    def _derive_path_selection_from_logical(
+        self, page: Any, context: Optional[Mapping[str, Any]], selection: Any
+    ) -> Any:
+        """按 logical_bounds（整页采样序号）与当前整页坐标重新推导物理边界。"""
+        if selection is None or context is None:
+            return None
+        logical = getattr(selection, "logical_bounds", None)
+        if logical is None:
+            return None
+        axes = tuple(str(axis) for axis in (getattr(selection, "axes", ()) or ()))
+        if not axes or any(axis not in self._PATH_SPATIAL_AXES for axis in axes):
+            return None
+        if len(logical) != 2 * len(axes):
+            return None
+        coords = context.get("coords") or {}
+        pairs = []
+        changed = False
+        for index, axis in enumerate(axes):
+            size = self._path_axis_grid_size(context, axis)
+            values = np.asarray(coords.get(axis, ()), dtype=float).reshape(-1)
+            if size <= 0 or values.size != size:
+                return None
+            low = int(logical[2 * index])
+            high = int(logical[2 * index + 1])
+            low_c = min(max(0, low), size - 1)
+            high_c = min(max(0, high), size - 1)
+            if low_c > high_c:
+                low_c, high_c = high_c, low_c
+            if (low_c, high_c) != (low, high):
+                changed = True
+            pairs.append((axis, size, values, low_c, high_c))
+        clamped = []
+        bounds = []
+        for axis, _size, values, low_c, high_c in pairs:
+            clamped.extend((low_c, high_c))
+            if low_c == high_c:
+                center = float(values[low_c])
+                if len(axes) == 2:
+                    # 单采样逻辑锚合法：按 selection_for_context 的口径给物理边界 ±1e-6 padding。
+                    bounds.extend((center - 1e-6, center + 1e-6))
+                else:
+                    bounds.extend((center, center))
+            else:
+                bounds.extend(sorted((float(values[low_c]), float(values[high_c]))))
+        if changed:
+            self._log_path_bounds_clamp(page, axes, logical, clamped)
+        try:
+            return replace(
+                selection,
+                bounds=tuple(bounds),
+                logical_bounds=tuple(int(value) for value in clamped),
+                rotation_angle=0.0,
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def _capture_path_selection(
+        self,
+        page: Any,
+        context: Optional[Mapping[str, Any]],
+        selection: Any,
+        *,
+        recompute_logical: bool = False,
+    ) -> Any:
+        if selection is None or context is None or not self._is_path_slice_page(page):
+            return selection
+        view = str(getattr(selection, "view", "") or "")
+        if view not in ("2d", "3d"):
+            return selection
+        source = selection
+        if recompute_logical:
+            try:
+                source = replace(selection, logical_bounds=None)
+            except (TypeError, ValueError):
+                return selection
+        if getattr(source, "logical_bounds", None) is not None:
+            try:
+                return replace(source, rotation_angle=0.0)
+            except (TypeError, ValueError):
+                return selection
+        try:
+            captured = capture_geometry(context, source, rotation_angle=0.0)
+        except Exception:
+            self.logger.warning(
+                "路径页选区捕获逻辑边界失败（page_id=%s）",
+                str(getattr(page, "page_id", "") or ""),
+                exc_info=True,
+            )
+            return selection
+        return captured if captured is not None else selection
+
+    def _normalize_path_state_selection(
+        self, page: Any, context: Optional[Mapping[str, Any]], selection: Any
+    ) -> Any:
+        if selection is None or context is None:
+            return selection
+        if getattr(selection, "logical_bounds", None) is not None:
+            derived = self._derive_path_selection_from_logical(page, context, selection)
+            return derived if derived is not None else selection
+        return self._capture_path_selection(page, context, selection, recompute_logical=False)
+
+    def _prepare_path_selection(
+        self,
+        page: Any,
+        context: Optional[Mapping[str, Any]],
+        selection: Any,
+        *,
+        explicit_edit: bool = False,
+    ) -> Any:
+        """动作/浮窗提交前处理。
+
+        显式编辑（浮窗数值输入、手势拖拽）按新物理边界重算序号锚；动作路径读取已有选区时
+        始终以 logical_bounds 为权威重推物理边界，不能拿旧物理值反向推断锚点。
+        """
+        if selection is None or context is None or not self._is_path_slice_page(page):
+            return selection
+        view = str(getattr(selection, "view", "") or "")
+        if view not in ("2d", "3d"):
+            return selection
+        if getattr(selection, "logical_bounds", None) is None:
+            return self._capture_path_selection(page, context, selection, recompute_logical=False)
+        if explicit_edit:
+            return self._capture_path_selection(page, context, selection, recompute_logical=True)
+        derived = self._derive_path_selection_from_logical(page, context, selection)
+        return derived if derived is not None else selection
+
+    def _normalize_path_state_selections(
+        self, state: _ViewToolState, *, context_changed: bool = True
+    ) -> None:
+        if state is None or state.context is None or not self._is_path_slice_page(state.page):
+            return
+        self._normalize_path_page_containers(state.page, state.context, state.page_id)
 
     # ------------------------------------------------------------------ 工具栏按钮同步
     def _is_tool_active_for_toolbar(self, tool_id: str) -> bool:
@@ -391,13 +765,16 @@ class CropSelectionManager:
     # ------------------------------------------------------------------ 工具生命周期
     @staticmethod
     def _page_can_crop(page: Any) -> bool:
-        """1.x 可用页：有数据源且不是路径切片页（1D/比较页由入口按钮禁用）。"""
+        """可用页：有数据源、且不是 1D 曲线页（含路径切片页）。
+
+        曲线页没有可裁剪的二维 / 三维数据：工具栏、命令与 Agent 路径都走这个判定，
+        因此直接经画布激活工具时也会被 ``tool_activated`` 拒绝并立即退出。
+        """
         if page is None:
             return False
-        kind = str(getattr(page, "page_kind", "") or "")
-        if kind == PATH_SLICE_PAGE_KIND:
+        if not bool(getattr(page, "source_id", None)):
             return False
-        return bool(getattr(page, "source_id", None))
+        return str(getattr(page, "page_kind", "") or "") not in CURVE_PAGE_KINDS
 
     def tool_activated(self, tool_id: str, view_id: str) -> None:
         if self._disposed:
@@ -556,34 +933,41 @@ class CropSelectionManager:
 
     # ------------------------------------------------------------------ 控制器同步
     def _sync_controller_for_view(
-        self, state: _ViewToolState, *, create_default: bool = False
+        self,
+        state: _ViewToolState,
+        *,
+        create_default: bool = False,
+        normalize: bool = True,
     ) -> None:
         if state is None or state.context is None or not state.page_id:
             return
         e_flip = bool(state.context.get("e_flip", False))
+        context_changed = False
         if state.tool_id == CROP_TOOL_ID:
             crop = self.crop_controller
-            if crop.page_id != state.page_id or crop._context is not state.context:
+            context_changed = (
+                crop.page_id != state.page_id or crop._context is not state.context
+            )
+            if context_changed:
                 crop.activate(state.page_id, state.context, e_flip=e_flip)
             crop.enabled = True
             if create_default and crop.selection is None:
                 crop.ensure_draft()
         elif state.tool_id == SELECTION_TOOL_ID:
             selection = self.selection_controller
-            if selection.page_id != state.page_id or selection._context is not state.context:
+            context_changed = (
+                selection.page_id != state.page_id or selection._context is not state.context
+            )
+            if context_changed:
                 selection.activate(state.page_id, state.context, e_flip=e_flip)
             selection.enabled = True
             if create_default and selection.page_id is not None and selection.active_selection_id is None:
                 selection.add_selection()
+        if normalize and self._is_path_slice_page(state.page):
+            self._normalize_path_state_selections(state, context_changed=context_changed)
 
     def _refresh_state_page(self, state: _ViewToolState, page_id: str) -> bool:
-        page = None
-        workspace = self._service(CORE_WORKSPACE)
-        if workspace is not None:
-            try:
-                page = _service_call(workspace, "get_page", str(page_id))
-            except Exception:
-                page = None
+        page = self._page_by_id(page_id)
         if page is None:
             state.page = None
             state.page_id = str(page_id)
@@ -598,18 +982,7 @@ class CropSelectionManager:
             self.refresh_overlay(state.view_id)
             return False
         # 页面切换后控制器按新页恢复已有状态；工具仍开启时补默认选区（不向其他页扩散）。
-        if state.tool_id == CROP_TOOL_ID:
-            crop = self.crop_controller
-            crop.activate(state.page_id, context, e_flip=bool(context.get("e_flip", False)))
-            crop.enabled = True
-            if crop.selection is None:
-                crop.ensure_draft()
-        else:
-            selection = self.selection_controller
-            selection.activate(state.page_id, context, e_flip=bool(context.get("e_flip", False)))
-            selection.enabled = True
-            if selection.active_selection_id is None:
-                selection.add_selection()
+        self._sync_controller_for_view(state, create_default=True)
         self.refresh_overlay(state.view_id)
         return True
 
@@ -756,6 +1129,11 @@ class CropSelectionManager:
                 self._selection_controller.remove_page(page_id)
             except Exception:
                 pass
+        if self._draft_selections is not None:
+            try:
+                self._draft_selections.clear_page(page_id)
+            except Exception:
+                pass
         for remembered_vid, entry in list(self._remembered_views.items()):
             if entry.page_id == page_id:
                 self._remembered_views.pop(remembered_vid, None)
@@ -772,6 +1150,32 @@ class CropSelectionManager:
                     self._gestures.pop(view_id, None)
                     self._release_layer(state.layer)
                     self._sync_buttons()
+
+    def on_workspace_page_updated(self, payload: Mapping[str, Any]) -> None:
+        """页面参数更新（含来源定标）：路径页重建裁剪上下文并按序号锚重推选中几何。"""
+        if self._disposed or not isinstance(payload, Mapping):
+            return
+        page_id = str(payload.get("page_id") or "").strip()
+        if not page_id:
+            return
+        handled = False
+        for view_id, state in list(self._views.items()):
+            if state.page_id != page_id:
+                continue
+            page = self._page_for_view(view_id) or self._page_by_id(page_id)
+            if page is None or not self._is_path_slice_page(page):
+                continue
+            context = self._capture_context_for_page(view_id, page)
+            if context is None:
+                continue
+            state.page = page
+            state.page_id = str(getattr(page, "page_id", "") or page_id)
+            state.context = context
+            self._sync_controller_for_view(state, create_default=False)
+            self.refresh_overlay(view_id)
+            handled = True
+        if not handled:
+            self._normalize_path_drafts_for_page(page_id)
 
     def on_workspace_view_closed(self, payload: Mapping[str, Any]) -> None:
         """视图关闭：清理该视图的失焦工具记忆。"""
@@ -797,8 +1201,17 @@ class CropSelectionManager:
                     except Exception:
                         pass
             elif state.context is not None:
+                if self._is_path_slice_page(state.page):
+                    page = self._page_for_view(view_id) or state.page
+                    if page is not None:
+                        fresh = self._capture_context_for_page(view_id, page)
+                        if fresh is not None:
+                            state.page = page
+                            state.page_id = str(getattr(page, "page_id", "") or state.page_id)
+                            state.context = fresh
                 self._sync_controller_for_view(state)
                 self.refresh_overlay(view_id)
+            self._normalize_path_drafts_for_page(page_id or state.page_id)
             self._sync_buttons()
             return
         remembered = self._remembered_views.pop(view_id, None) if view_id else None
@@ -826,6 +1239,11 @@ class CropSelectionManager:
                             )
                         else:
                             self.show_popup_for_view(view_id)
+        target_page_id = page_id
+        if not target_page_id and view_id:
+            page = self._page_for_view(view_id)
+            target_page_id = str(getattr(page, "page_id", "") or "")
+        self._normalize_path_drafts_for_page(target_page_id)
         self._sync_buttons()
 
     # ------------------------------------------------------------------ 信号回调
@@ -883,6 +1301,67 @@ class CropSelectionManager:
         except Exception:
             entries = []
         self._publish(EVENT_ENTRIES_CHANGED, {"page_id": page_id, "entries": entries})
+
+    def _state_for_page_id(self, page_id: Any) -> Optional[_ViewToolState]:
+        target = str(page_id or "")
+        if not target:
+            return None
+        for state in self._views.values():
+            if state.page_id == target:
+                return state
+        return None
+
+    def _on_crop_popup_edited(self) -> None:
+        if self._disposed or not self._controllers_ready:
+            return
+        crop = self._crop_controller
+        state = self._state_for_page_id(getattr(crop, "page_id", None))
+        if state is None or state.context is None or not self._is_path_slice_page(state.page):
+            return
+        page = self._page_for_view(state.view_id) or state.page
+        fresh = self._capture_context_for_page(state.view_id, page)
+        if fresh is not None and not self._same_path_context(state.context, fresh):
+            state.page = page
+            state.page_id = str(getattr(page, "page_id", "") or state.page_id)
+            state.context = fresh
+            # 只同步控制器上下文，不按旧锚归一化，避免覆盖浮窗刚写入的物理边界。
+            self._sync_controller_for_view(state, create_default=False, normalize=False)
+        draft = crop.selection_for_page(state.page_id)
+        if draft is None:
+            return
+        prepared = self._prepare_path_selection(
+            state.page, state.context, draft, explicit_edit=True
+        )
+        if prepared is not None and prepared != draft:
+            # 控制器 commit_edits 已发过携带旧锚的变更；重算锚后必须再发一次一致状态。
+            crop.set_selection(prepared, notify=True)
+            self.refresh_overlay(state.view_id)
+
+    def _on_selection_popup_edited(self) -> None:
+        if self._disposed or not self._controllers_ready:
+            return
+        controller = self._selection_controller
+        state = self._state_for_page_id(getattr(controller, "page_id", None))
+        if state is None or state.context is None or not self._is_path_slice_page(state.page):
+            return
+        page = self._page_for_view(state.view_id) or state.page
+        fresh = self._capture_context_for_page(state.view_id, page)
+        if fresh is not None and not self._same_path_context(state.context, fresh):
+            state.page = page
+            state.page_id = str(getattr(page, "page_id", "") or state.page_id)
+            state.context = fresh
+            self._sync_controller_for_view(state, create_default=False, normalize=False)
+        selection_id = controller.active_selection_id
+        entry = controller.entry(selection_id) if selection_id is not None else None
+        if entry is None or entry.selection is None:
+            return
+        prepared = self._prepare_path_selection(
+            state.page, state.context, entry.selection, explicit_edit=True
+        )
+        if prepared is not None and prepared != entry.selection:
+            # 控制器 commit_edits 已发过携带旧锚的变更；重算锚后必须再发一次一致状态。
+            controller.update_selection(selection_id, prepared, notify=True)
+            self.refresh_overlay(state.view_id)
 
     def _on_crop_apply_requested(self, operation: str) -> None:
         if self._disposed:
@@ -1000,7 +1479,21 @@ class CropSelectionManager:
             # 无 Qt 环境下控制器尚未创建时无法维护草稿/条目，直接放行。
             return EventAction.PASS_THROUGH
         if view_id not in self._gestures:
-            self._sync_controller_for_view(state)
+            refreshed = False
+            if phase == "press" and self._is_path_slice_page(state.page):
+                page = self._page_for_view(view_id) or state.page
+                if page is not None:
+                    fresh = self._capture_context_for_page(view_id, page)
+                    if fresh is not None and not self._same_path_context(
+                        state.context, fresh
+                    ):
+                        # 定标后未收到 page_updated 时，手势也必须基于当前快照坐标捕获锚。
+                        self._sync_path_action_context(
+                            view_id, state, page, fresh, normalize=True
+                        )
+                        refreshed = True
+            if not refreshed:
+                self._sync_controller_for_view(state)
         if isinstance(event, PointerEvent3D):
             return self._handle_pointer_3d(state, event)
         return self._handle_pointer_2d(state, event)
@@ -1517,15 +2010,33 @@ class CropSelectionManager:
         if updated == selection:
             return
         gesture.last_selection = updated
-        changed = self._update_selection(state, gesture.selection_id, updated, notify=False)
+        changed = self._update_selection(
+            state, gesture.selection_id, updated, notify=False, recompute_logical=True
+        )
         if changed:
             self.refresh_overlay(state.view_id)
 
     def _update_selection(
-        self, state: _ViewToolState, selection_id: Optional[int], selection: Any, *, notify: bool
+        self,
+        state: _ViewToolState,
+        selection_id: Optional[int],
+        selection: Any,
+        *,
+        notify: bool,
+        recompute_logical: bool = False,
     ) -> bool:
         if not self._controllers_ready:
             return False
+        if (
+            recompute_logical
+            and state.context is not None
+            and self._is_path_slice_page(state.page)
+        ):
+            captured = self._capture_path_selection(
+                state.page, state.context, selection, recompute_logical=True
+            )
+            if captured is not None:
+                selection = captured
         if state.tool_id == CROP_TOOL_ID:
             controller = self.crop_controller
             if controller.page_id != state.page_id:
@@ -1546,14 +2057,9 @@ class CropSelectionManager:
         if selection is None:
             return
         if selection != gesture.start_selection:
-            if gesture.tool_id == CROP_TOOL_ID:
-                self.crop_controller.set_selection(selection, notify=True)
-            else:
-                controller = self.selection_controller
-                active_id = controller.active_selection_id
-                target_id = gesture.selection_id if gesture.selection_id is not None else active_id
-                if target_id is not None:
-                    controller.update_selection(target_id, selection, notify=True)
+            self._update_selection(
+                state, gesture.selection_id, selection, notify=True, recompute_logical=True
+            )
         self.refresh_overlay(state.view_id)
 
     def _cancel_gesture(self, view_id: str, state: _ViewToolState) -> None:
@@ -1582,6 +2088,13 @@ class CropSelectionManager:
             context = state.context
         if context is None:
             return view_id, state, page, None, "当前页面没有可用的显示数据。"
+        if self._is_path_slice_page(page):
+            if state is not None:
+                self._sync_path_action_context(view_id, state, page, context)
+                context = state.context or context
+            else:
+                page_id = str(getattr(page, "page_id", "") or "")
+                self._normalize_path_page_containers(page, context, page_id)
         return view_id, state, page, context, None
 
     def execute_crop(
@@ -1624,8 +2137,14 @@ class CropSelectionManager:
                 False, ErrorCode.INVALID_PARAMS.value, message,
                 operation=operation_value, source_page_id=page_id,
             )
+        if self._is_path_slice_page(page) and str(getattr(selection, "view", "")) in ("2d", "3d"):
+            prepared = self._prepare_path_selection(page, context, selection)
+            if prepared is not None:
+                selection = prepared
         selection = replace(selection, operation=operation_value)
         rotation_angle = float(context.get("rotation_angle", 0.0) or 0.0)
+        if self._is_path_slice_page(page):
+            rotation_angle = 0.0
         try:
             if selection.view in ("3d", "2d"):
                 captured = capture_geometry(context, selection, rotation_angle=rotation_angle)
@@ -1797,6 +2316,8 @@ class CropSelectionManager:
         self._sync_controller_for_view(state)
         selection_id = self.selection_controller.add_selection()
         if selection_id is not None:
+            if self._is_path_slice_page(state.page):
+                self._normalize_path_state_selections(state, context_changed=False)
             self.refresh_overlay(view_id)
         return selection_id
 
@@ -1900,6 +2421,43 @@ class CropSelectionManager:
             if str(getattr(state, "page_id", "") or "") in target:
                 self.refresh_overlay(state.view_id)
 
+    def _draft_store_geometry_snapshot(self, page_ids: Sequence[Any]) -> Dict[Any, Dict[str, Any]]:
+        snapshot: Dict[Any, Dict[str, Any]] = {}
+        store = self._draft_selections
+        if store is None:
+            return snapshot
+        for page_id in page_ids or ():
+            snapshot[page_id] = {
+                "entries": [
+                    (int(entry.selection_id), str(entry.name), entry.selection)
+                    for entry in store.entries_for_page(page_id)
+                ],
+                "active_id": store.active_id(page_id),
+            }
+        return snapshot
+
+    def _clear_draft_store_pages(self, page_ids: Sequence[Any]) -> int:
+        store = self._draft_selections
+        if store is None:
+            return 0
+        cleared = 0
+        for page_id in page_ids or ():
+            count = len(store.entries_for_page(page_id))
+            if count or store.active_id(page_id) is not None:
+                store.clear_page(page_id)
+                cleared += count
+        return cleared
+
+    def _restore_draft_store_geometry(self, snapshot: Any) -> None:
+        if not isinstance(snapshot, Mapping):
+            return
+        store = self._draft_store()
+        for page_id, state in snapshot.items():
+            if page_id is None or not isinstance(state, Mapping):
+                continue
+            entries = list(state.get("entries") or ())
+            store.restore_entries(page_id, entries, state.get("active_id"))
+
     def remap_page_geometry(
         self,
         page_ids: Any,
@@ -1924,22 +2482,49 @@ class CropSelectionManager:
         def mapper(item: Any) -> Any:
             return remap_selection(item, old_map, new_map)
 
+        # 路径页以整页采样序号为锚，来源坐标定标不改变锚点：跳过来源坐标换算；
+        # 但 clear=True（改轴等无法换算的场景）必须清掉路径页内存草稿、条目与临时草稿。
+        path_set = {
+            page_id
+            for page_id in pages
+            if self._is_path_slice_page(self._page_by_id(page_id))
+        }
+        target_pages = [page_id for page_id in pages if page_id not in path_set]
+        path_pages = [page_id for page_id in pages if page_id in path_set]
         draft_snapshot = crop.geometry_snapshot(pages)
         selection_snapshot = selection.geometry_snapshot(pages)
-        snapshot = {"draft": draft_snapshot, "selection": selection_snapshot}
+        draft_store_snapshot = self._draft_store_geometry_snapshot(pages)
+        snapshot = {
+            "draft": draft_snapshot,
+            "selection": selection_snapshot,
+            "draft_store": draft_store_snapshot,
+        }
         try:
-            draft_result = crop.remap_drafts(pages, mapper, clear=bool(clear))
+            draft_result = crop.remap_drafts(target_pages, mapper, clear=bool(clear))
             selection_result = selection.remap_page_selections(
-                pages, mapper, clear=bool(clear)
+                target_pages, mapper, clear=bool(clear)
             )
+            path_cleared = 0
+            if clear and path_pages:
+                path_draft_result = crop.remap_drafts(path_pages, mapper, clear=True)
+                path_selection_result = selection.remap_page_selections(
+                    path_pages, mapper, clear=True
+                )
+                path_cleared = (
+                    int(path_draft_result.get("cleared", 0))
+                    + int(path_selection_result.get("cleared", 0))
+                    + self._clear_draft_store_pages(path_pages)
+                )
         except Exception as exc:
             if on_error_clear:
                 try:
                     crop.remap_drafts(pages, None, clear=True)
                     selection.remap_page_selections(pages, None, clear=True)
+                    self._clear_draft_store_pages(pages)
                 except Exception:
                     crop.restore_drafts(draft_snapshot)
                     selection.restore_page_selections(selection_snapshot)
+                    self._restore_draft_store_geometry(draft_store_snapshot)
                     return {
                         "ok": False,
                         "code": ErrorCode.INVALID_PARAMS.value,
@@ -1950,6 +2535,10 @@ class CropSelectionManager:
                 ) + sum(
                     len(state.get("entries") or ())
                     for state in selection_snapshot.values()
+                    if isinstance(state, Mapping)
+                ) + sum(
+                    len(state.get("entries") or ())
+                    for state in draft_store_snapshot.values()
                     if isinstance(state, Mapping)
                 )
                 self._refresh_overlays_for_page_ids(pages)
@@ -1962,6 +2551,7 @@ class CropSelectionManager:
                 }
             crop.restore_drafts(draft_snapshot)
             selection.restore_page_selections(selection_snapshot)
+            self._restore_draft_store_geometry(draft_store_snapshot)
             self._refresh_overlays_for_page_ids(pages)
             return {
                 "ok": False,
@@ -1974,7 +2564,8 @@ class CropSelectionManager:
             "remapped": int(draft_result.get("remapped", 0))
             + int(selection_result.get("remapped", 0)),
             "cleared": int(draft_result.get("cleared", 0))
-            + int(selection_result.get("cleared", 0)),
+            + int(selection_result.get("cleared", 0))
+            + path_cleared,
             "snapshot": snapshot,
         }
 
@@ -1986,13 +2577,21 @@ class CropSelectionManager:
         self._ensure_controllers()
         draft_snapshot = snapshot.get("draft")
         selection_snapshot = snapshot.get("selection")
+        draft_store_snapshot = snapshot.get("draft_store")
         draft_snapshot = dict(draft_snapshot) if isinstance(draft_snapshot, Mapping) else {}
         selection_snapshot = (
             dict(selection_snapshot) if isinstance(selection_snapshot, Mapping) else {}
         )
+        draft_store_snapshot = (
+            dict(draft_store_snapshot) if isinstance(draft_store_snapshot, Mapping) else {}
+        )
         self._crop_controller.restore_drafts(draft_snapshot)
         self._selection_controller.restore_page_selections(selection_snapshot)
-        page_ids = list(dict.fromkeys(list(draft_snapshot) + list(selection_snapshot)))
+        if draft_store_snapshot:
+            self._restore_draft_store_geometry(draft_store_snapshot)
+        page_ids = list(dict.fromkeys(
+            list(draft_snapshot) + list(selection_snapshot) + list(draft_store_snapshot)
+        ))
         self._refresh_overlays_for_page_ids(page_ids)
         return {"ok": True}
 
@@ -2047,8 +2646,41 @@ class CropSelectionManager:
                 raise ValueError("边界超出页面范围或空间宽度为零。")
         return box
 
+    def _capture_boxes_for_page(self, view_id: Any, page_id: Any, boxes: Sequence[Any]) -> List[Any]:
+        page = self._page_for_view(str(view_id)) if view_id else None
+        if page is None or str(getattr(page, "page_id", "") or "") != str(page_id or ""):
+            page = self._page_by_id(page_id)
+        if not self._is_path_slice_page(page):
+            return list(boxes)
+        state = self._views.get(str(view_id)) if view_id else None
+        state_matches = (
+            state is not None
+            and state.page_id == str(page_id)
+            and state.context is not None
+        )
+        context = self._capture_context_for_page(str(view_id or ""), page)
+        if context is None and state_matches:
+            context = state.context
+        if context is None:
+            return list(boxes)
+        if state_matches:
+            self._sync_path_action_context(str(view_id), state, page, context)
+            context = state.context or context
+        else:
+            target = str(getattr(page, "page_id", "") or page_id)
+            self._normalize_path_page_containers(page, context, target)
+        captured = []
+        for box in boxes:
+            if box is None:
+                captured.append(box)
+                continue
+            prepared = self._prepare_path_selection(page, context, box)
+            captured.append(prepared if prepared is not None else box)
+        return captured
+
     def _commit_boxes(self, view_id, page_id, boxes, *, names=None):
         controller = self.selection_controller
+        boxes = self._capture_boxes_for_page(view_id, page_id, list(boxes or ()))
         for entry in controller.page_selections.entries_for_page(page_id):
             if entry.selection is None or (entry.selection.view, entry.selection.axes) != (boxes[0].view, boxes[0].axes):
                 return {"ok": False, "code": "stale_target", "message": "已有选区与目标轴不一致。"}
@@ -2205,6 +2837,11 @@ class CropSelectionManager:
                     if names is not None and (not isinstance(names, (tuple, list)) or len(names) != len(batch)):
                         raise ValueError("names 长度须与 batch_bounds 一致。")
                     boxes = [self._positioned_box(full, item, full_axes=full_axes) for item in batch]
+                    if self._is_path_slice_page(page) and context is not None:
+                        boxes = [
+                            self._capture_path_selection(page, context, item, recompute_logical=True) or item
+                            for item in boxes
+                        ]
                     with store.add_batch(page_id, boxes, names=names) as ids:
                         pass
                     return {
@@ -2216,6 +2853,10 @@ class CropSelectionManager:
                     }
                 if op == "add":
                     box = self._positioned_box(full, kwargs.get("bounds"), full_axes=full_axes)
+                    if self._is_path_slice_page(page) and context is not None:
+                        prepared = self._capture_path_selection(page, context, box, recompute_logical=True)
+                        if prepared is not None:
+                            box = prepared
                     sid = store.add(page_id, box, name=str(kwargs.get("name") or ""))
                     return {
                         "ok": sid is not None,
@@ -2230,6 +2871,10 @@ class CropSelectionManager:
                     raise ValueError("临时选区编号不存在。")
                 if "bounds" in kwargs and kwargs["bounds"] is not None:
                     box = self._positioned_box(full, kwargs["bounds"], full_axes=full_axes)
+                    if self._is_path_slice_page(page) and context is not None:
+                        prepared = self._capture_path_selection(page, context, box, recompute_logical=True)
+                        if prepared is not None:
+                            box = prepared
                     store.replace_selection(page_id, sid, box)
                 if "name" in kwargs and isinstance(kwargs["name"], str):
                     store.rename(page_id, sid, kwargs["name"])
@@ -2295,6 +2940,10 @@ class CropSelectionManager:
                 box = self._positioned_box(full, kwargs["bounds"], full_axes=kwargs.get("full_axes"))
             except (ValueError, OverflowError) as exc:
                 return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc) or "选区边界无效。"}
+            if self._is_path_slice_page(page) and context is not None:
+                prepared = self._capture_path_selection(page, context, box, recompute_logical=True)
+                if prepared is not None:
+                    box = prepared
             store.replace_selection(page_id, sid, box)
             updated_bounds = list(box.bounds)
         if "name" in kwargs and isinstance(kwargs["name"], str):

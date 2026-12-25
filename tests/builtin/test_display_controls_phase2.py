@@ -815,21 +815,20 @@ class RefreshContractRoutingTests(_Phase2Case):
             (13.0, 50.0, 100.0),
         )
 
-        # 色带范围拖动同样预览/松手精确。
+        # 色带范围拖动保护：拖动期间完全不下发（3D 每帧要重算整块体数据颜色通道），
+        # 松手时一次性精确提交。
         self.canvas.request_refresh_calls.clear()
         self.workspace.calls.clear()
         card.colormap_range_editor.cmap_low.sliderPressed.emit()
         card.colormap_range_editor.cmap_low.setValue(150)
         card.colormap_range_editor.cmap_high.setValue(850)
-        previews = self._calls(
-            self.canvas, quality="preview", cause="colormap_range", display_only=True,
-        )
-        self.assertEqual(len(previews), 2)
-        self.canvas.request_refresh_calls.clear()
+        self.assertEqual(self.workspace.calls, [])
+        self.assertEqual(self.canvas.request_refresh_calls, [])
         card.colormap_range_editor.cmap_low.sliderReleased.emit()
         exact = self._calls(self.canvas, quality="exact", cause="colormap_range", display_only=True)
         self.assertEqual(len(exact), 1)
         self.assertEqual(self._calls(self.canvas, quality="preview"), [])
+        self.assertEqual(len(self.workspace.calls), 1)
 
         # 色带选择为离散提交：单次精确、display_only。
         self.canvas.request_refresh_calls.clear()

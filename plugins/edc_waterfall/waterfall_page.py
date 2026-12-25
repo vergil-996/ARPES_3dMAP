@@ -21,6 +21,7 @@ import numpy as np
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload
 from bandscope.contracts.services import CORE_WORKSPACE
+from bandscope.ui.curve_zoom_view import CurveZoomController
 
 from .edc import (
     OFFSET_STEP,
@@ -30,7 +31,7 @@ from .edc import (
 
 PAGE_KIND = "edc_waterfall:waterfall"
 DISPLAY_NAME = "EDC 瀑布图"
-PLUGIN_VERSION = "2.0.1"
+PLUGIN_VERSION = "2.0.2"
 PAGE_SCHEMA_VERSION = 1
 EXPORT_FORMATS = ("npz", "json")
 RESERVED_PREFIX = "__bandscope_"
@@ -97,6 +98,8 @@ class _WaterfallViewController:
         self._title_label = None
         self._offset_button = None
         self._last_result = None
+        self._curve_zoom = None
+        self._curve_zoom_captured = False
         self._build_widget(parent_widget)
         self.render()
 
@@ -133,6 +136,7 @@ class _WaterfallViewController:
         self._axes = axes
         self._title_label = title
         self._offset_button = button
+        self._curve_zoom = CurveZoomController(canvas, axes)
 
     def widget(self) -> Any:
         return self._widget
@@ -166,6 +170,7 @@ class _WaterfallViewController:
             # 参数无效时保留上次成功结果，并在标题上明确标注（G6-080）。
             result = self._last_result
             if result is None:
+                self._clear_curve_zoom()
                 if self._canvas is not None:
                     self._canvas.draw_idle()
                 return
@@ -197,12 +202,14 @@ class _WaterfallViewController:
         if offsets.size != curves.shape[0]:
             offsets = np.arange(curves.shape[0], dtype=np.float64) * offset_step
         x_transform = axes.get_xaxis_transform()
+        series = []
         for index in range(curves.shape[0]):
             curve = curves[index]
             if not np.any(np.isfinite(curve)):
                 continue
             offset = float(offsets[index])
             axes.plot(curve + offset, energy, color=accent_color, linewidth=1.5)
+            series.append((curve + offset, energy))
             if index < k_values.size:
                 axes.text(
                     offset + 0.5,
@@ -234,6 +241,7 @@ class _WaterfallViewController:
         if bool(display_e_flip):
             # 瀑布图的 E 在纵轴：只反向显示方向，能量轴与采样保持原始排列。
             axes.invert_yaxis()
+        self._capture_curve_zoom_baseline(series)
         if self._canvas is not None:
             self._canvas.draw_idle()
 
@@ -276,6 +284,49 @@ class _WaterfallViewController:
     def on_view_focus_changed(self, focused: bool) -> None:
         return None
 
+    # ---- 曲线页缩放 / 平移 / 缩略图（可选能力；画布服务按 hasattr 探测） ----
+    def _capture_curve_zoom_baseline(self, series: Any) -> None:
+        """采集缩放基线（首次渲染复位，同页刷新保留倍率）。"""
+        new_page = not self._curve_zoom_captured
+        self._curve_zoom_captured = True
+        try:
+            self._curve_zoom.capture_baseline(new_page=new_page, series=series)
+        except Exception:  # noqa: BLE001 - 缩放不可用不得影响曲线绘制
+            pass
+
+    def _clear_curve_zoom(self) -> None:
+        self._curve_zoom_captured = False
+        try:
+            if self._curve_zoom is not None:
+                self._curve_zoom.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def curve_zoom_snapshot(self) -> Dict[str, Any]:
+        zoom = self._curve_zoom
+        return zoom.snapshot() if zoom is not None else {"available": False}
+
+    def set_curve_zoom_ratio(self, ratio_x: Any, ratio_y: Any) -> bool:
+        """写入横 / 纵轴放大倍率；本视图当前没有曲线时返回 False。"""
+        zoom = self._curve_zoom
+        if zoom is None or not zoom.available():
+            return False
+        zoom.set_ratio(ratio_x, ratio_y)
+        return True
+
+    def reset_curve_zoom(self) -> bool:
+        """回到放大前的视图；本视图当前没有曲线时返回 False。"""
+        zoom = self._curve_zoom
+        if zoom is None or not zoom.available():
+            return False
+        zoom.reset()
+        return True
+
+    def set_curve_zoom_listener(self, listener: Any) -> None:
+        zoom = self._curve_zoom
+        if zoom is not None:
+            zoom.set_listener(listener)
+
     def on_page_updated(self, page: Any) -> None:
         if page is not None:
             self._page = page
@@ -296,6 +347,12 @@ class _WaterfallViewController:
         if self.disposed:
             return
         self.disposed += 1
+        try:
+            if self._curve_zoom is not None:
+                self._curve_zoom.dispose()
+        except Exception:  # noqa: BLE001
+            pass
+        self._curve_zoom = None
         try:
             if self._figure is not None:
                 self._figure.clear()

@@ -34,6 +34,16 @@
       "service_id": "builtin.crop_selection.service",
       "version": ">=2.0,<3.0",
       "optional": true
+    },
+    {
+      "service_id": "builtin.canvas.state",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "builtin.spectral_analysis.curve_pages",
+      "version": ">=1.0,<2.0",
+      "optional": true
     }
   ],
   "contributes": {

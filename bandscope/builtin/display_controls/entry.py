@@ -144,9 +144,13 @@ def _has_page_view(context) -> bool:
 def _axis_interval_visible(context: Any) -> bool:
     """路径切片页没有轴积分区间，不显示轴区间滑条（1.x 只留路径分段栏与时间滑条）。"""
     params = getattr(context, "page_params", None)
-    if isinstance(params, Mapping) and ("path_nodes" in params or "path_segments" in params):
-        return False
-    return True
+    if not isinstance(params, Mapping):
+        return True
+    # 路径的派生图沿用来源的 K–E 网格，也没有可调整的切片法向。
+    return not any(
+        isinstance(candidate, Mapping) and ("path_nodes" in candidate or "path_segments" in candidate)
+        for candidate in (params, params.get("source_params"))
+    )
 
 
 def build_slot_contributions():
@@ -185,14 +189,18 @@ def build_slot_contributions():
             item_id="anchor:bottom.timeline",
             slot_id="canvas.bottom_bar",
             order=100.0,
-            when=VisibilityPredicate(view_kinds=("2d", "3d")),
+            # 与 1.x 一致：1D 曲线页与自定义曲线页（EDC / 比较 / 对数 / 能级态密度等）也能用时间轴。
+            # 槽位可见只代表控件会被创建；是否显示仍由页型提供者的 interval_binding 决定
+            # （返回 None 或 editable=False 时整条隐藏）。
+            when=VisibilityPredicate(view_kinds=("2d", "3d", "1d", "custom")),
             widget_factory=create_timeline_bar,
         ),
         SlotContribution(
             item_id="anchor:tool.reset",
             slot_id="canvas.floating_toolbar",
             order=10.0,
-            when=VisibilityPredicate(predicate=_has_page_view),
+            # 「重置视角」只在 3D 视图出现；2D 切片页移除，曲线页的复位按钮由画布插件贡献。
+            when=VisibilityPredicate(view_kinds=("3d",)),
             enabled_when=VisibilityPredicate(view_kinds=("3d",)),
             widget_factory=create_reset_button,
         ),
@@ -208,7 +216,8 @@ def build_slot_contributions():
             slot_id="canvas.floating_toolbar",
             anchor=AnchorSpec(relative_to="anchor:tool.flip", position="after"),
             order=20.0,
-            when=VisibilityPredicate(predicate=_has_page_view),
+            # 「显示平滑」只在 2D / 3D 视图出现（1D 曲线页与自定义页移除）。
+            when=VisibilityPredicate(view_kinds=("2d", "3d")),
             enabled_when=VisibilityPredicate(view_kinds=("2d", "3d")),
             widget_factory=create_smoothing_button,
         ),

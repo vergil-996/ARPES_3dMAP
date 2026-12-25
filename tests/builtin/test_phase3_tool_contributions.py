@@ -186,8 +186,10 @@ class SecondaryBarContributionTests(unittest.TestCase):
         return widget
 
     def test_main_toolbar_has_no_edc_or_t_slice_dos(self):
-        for item in self.items.values():
-            self.assertNotEqual(item.slot_id, "canvas.floating_toolbar", item.item_id)
+        self.assertEqual(
+            {item.item_id for item in self.items.values() if item.slot_id == "canvas.floating_toolbar"},
+            {spectral_entry.SLOT_LOG_CURVE, spectral_entry.SLOT_SECOND_DERIVATIVE},
+        )
         edc = self.items[spectral_entry.SLOT_EDC]
         dos = self.items[spectral_entry.SLOT_SLICE_DOS]
         self.assertEqual(edc.slot_id, "canvas.selection_toolbar")
@@ -299,11 +301,12 @@ class AnalysisMenuContributionTests(unittest.TestCase):
         self.energy = self.items[spectral_entry.SLOT_ENERGY_DOS]
         self.second = self.items[spectral_entry.SLOT_SECOND_DERIVATIVE]
 
-    def test_analysis_items_stay_anchored_in_submenu_with_1x_order(self):
+    def test_dos_in_menu_and_derivative_before_export(self):
         self.assertEqual(self.energy.slot_id, "canvas.context_menu")
-        self.assertEqual(self.second.slot_id, "canvas.context_menu")
+        self.assertEqual(self.second.slot_id, "canvas.floating_toolbar")
         self.assertEqual(self.energy.anchor.relative_to, "anchor:ctx.analysis_submenu")
-        self.assertEqual(self.second.anchor.relative_to, "anchor:ctx.analysis_submenu")
+        self.assertEqual(self.second.anchor.relative_to, "anchor:tool.export")
+        self.assertEqual(self.second.anchor.position, "before")
         self.assertEqual(self.energy.order, 10.0)
         self.assertEqual(self.second.order, 40.0)
         energy_action = self.energy.action_factory(self.ctx)
@@ -311,9 +314,13 @@ class AnalysisMenuContributionTests(unittest.TestCase):
         self.addCleanup(energy_action.deleteLater)
         self.addCleanup(second_action.deleteLater)
         self.assertIsInstance(energy_action, QAction)
-        self.assertIsInstance(second_action, QAction)
+        self.assertFalse(second_action.isCheckable())
         self.assertEqual(energy_action.text(), "能级态密度")
-        self.assertEqual(second_action.text(), "二阶导")
+        self.assertEqual(second_action.text(), "∂²")
+        self.assertEqual(second_action.accessibleName(), "二阶导")
+        self.assertEqual((second_action.width(), second_action.height()), (28, 26))
+        second_action.click()
+        self.assertEqual(self.runtime.calls, ["second_derivative"])
 
     def test_energy_dos_and_second_derivative_availability_matrix(self):
         cases = [
@@ -332,7 +339,7 @@ class AnalysisMenuContributionTests(unittest.TestCase):
             ("energy_dos_result", "1d", "builtin:energy_dos", {}, False, False),
             ("edc_result", "1d", "builtin:edc_curve", {}, False, False),
             ("second_derivative_result", "2d", "builtin:second_derivative", {}, False, False),
-            ("path_page", "2d", "builtin:path_slice", {}, False, False),
+            ("path_page", "2d", "builtin:path_slice", {}, False, True),
             ("empty", "empty", "", {}, False, False),
         ]
         for name, view_kind, page_kind, params, expect_energy, expect_second in cases:
@@ -349,10 +356,20 @@ class AnalysisMenuContributionTests(unittest.TestCase):
         copy_item = self.items[spectral_entry.SLOT_COPY_CURVE]
         paste_item = self.items[spectral_entry.SLOT_PASTE_CURVE]
         log_item = self.items[spectral_entry.SLOT_LOG_CURVE]
-        for item in (copy_item, paste_item, log_item):
+        for item in (copy_item, paste_item):
             self.assertEqual(item.slot_id, "canvas.context_menu")
             self.assertEqual(item.anchor.relative_to, "anchor:ctx.curve_ops")
 
+        self.assertEqual(log_item.slot_id, "canvas.floating_toolbar")
+        self.assertEqual(log_item.anchor.relative_to, "anchor:tool.export")
+        self.assertEqual(log_item.anchor.position, "before")
+        for kind in ("generic_curve", "generic_curves", "slice_dos", "energy_dos", "edc_curve"):
+            self.assertTrue(log_item.when.matches(
+                _context(view_kind="1d", page_kind="builtin:" + kind, has_source=False)
+            ), kind)
+        self.assertFalse(log_item.when.matches(
+            _context(view_kind="custom", page_kind="builtin:log_curve", has_source=True)
+        ))
         edc_page = _context(view_kind="1d", page_kind="builtin:edc_curve", has_source=True)
         compare_page = _context(view_kind="custom", page_kind="builtin:curve_comparison_1d", has_source=True)
         compare_view = _context(view_kind="1d_comparison", page_kind="builtin:curve_comparison_1d", has_source=True)
@@ -382,10 +399,11 @@ class AnalysisMenuContributionTests(unittest.TestCase):
             self.addCleanup(action.deleteLater)
         self.assertEqual(copy_action.text(), "复制")
         self.assertEqual(paste_action.text(), "粘贴")
-        self.assertEqual(log_action.text(), "取对数 (log10)")
+        self.assertEqual(log_action.text(), "log")
+        self.assertEqual(log_action.toolTip(), "取对数（log₁₀）")
         copy_action.trigger()
         paste_action.trigger()
-        log_action.trigger()
+        log_action.click()
         self.assertEqual(self.runtime.calls, ["copy", "paste", "log"])
 
     def test_curve_ops_factories_omit_items_when_unavailable(self):
@@ -397,7 +415,14 @@ class AnalysisMenuContributionTests(unittest.TestCase):
         self.runtime.can_log = False
         self.assertIsNone(copy_item.action_factory(self.ctx))
         self.assertIsNone(paste_item.action_factory(self.ctx))
-        self.assertIsNone(log_item.action_factory(self.ctx))
+        # 工具栏工厂只运行一次；首次切到曲线页前也必须能构建按钮。
+        button = log_item.action_factory(self.ctx)
+        self.addCleanup(button.deleteLater)
+        button.click()
+        self.assertEqual(self.runtime.calls, [])
+        self.runtime.can_log = True
+        button.click()
+        self.assertEqual(self.runtime.calls, ["log"])
 
 
 class SlicingToolbarContributionTests(unittest.TestCase):
@@ -533,19 +558,28 @@ class CropSelectionPhase3Tests(unittest.TestCase):
         selection_item = self.items[SELECTION_ANCHOR_ID]
         for item in (crop_item, selection_item):
             self.assertEqual(item.slot_id, "canvas.floating_toolbar")
-            # 2D/3D 且有数据源且非路径页：可见且启用
+            # 2D/3D 且有数据源：可见且启用
             for view_kind in ("2d", "3d"):
                 context = _context(view_kind=view_kind, page_kind="builtin:home", has_source=True)
                 self.assertTrue(item.when.matches(context))
                 self.assertTrue(item.enabled_when.matches(context))
-            # 1D / 比较页：可见但禁用
-            for view_kind, page_kind in (("1d", "builtin:edc_curve"), ("custom", "builtin:curve_comparison_1d")):
+            # 1D 曲线页与自定义页：不再显示（曲线页没有可裁剪的二维 / 三维数据）
+            for view_kind, page_kind in (
+                ("1d", "builtin:edc_curve"),
+                ("1d", "builtin:generic_curve"),
+                ("custom", "builtin:curve_comparison_1d"),
+                ("custom", "edc_waterfall:waterfall"),
+            ):
                 context = _context(view_kind=view_kind, page_kind=page_kind, has_source=True)
-                self.assertTrue(item.when.matches(context))
-                self.assertFalse(item.enabled_when.matches(context))
-            # 路径页 / 无数据页：不可激活（禁用）
+                self.assertFalse(item.when.matches(context), context)
+                self.assertFalse(item.enabled_when.matches(context), context)
+            # 路径页有数据源：与普通 2D 页一样可见且启用
+            path_context = _context(view_kind="2d", page_kind="builtin:path_slice", has_source=True)
+            self.assertTrue(item.when.matches(path_context))
+            self.assertTrue(item.enabled_when.matches(path_context))
+            # 路径页无数据源 / 无数据页：不可激活（禁用）
             for context in (
-                _context(view_kind="2d", page_kind="builtin:path_slice", has_source=True),
+                _context(view_kind="2d", page_kind="builtin:path_slice", has_source=False),
                 _context(view_kind="2d", page_kind="builtin:home", has_source=False),
                 _context(view_kind="3d", page_kind="builtin:home", has_source=False),
             ):
@@ -596,8 +630,8 @@ class CropSelectionPhase3Tests(unittest.TestCase):
         self.assertTrue(item.when.matches(active))
         self.assertTrue(item.enabled_when.matches(active))
         self.assertFalse(item.when.matches(inactive))
-        self.assertFalse(item.when.matches(path_active))
-        self.assertFalse(item.enabled_when.matches(path_active))
+        self.assertTrue(item.when.matches(path_active))
+        self.assertTrue(item.enabled_when.matches(path_active))
         with self.fx.as_plugin():
             button = item.widget_factory(None, self.fx.plugin_ctx)
         self.addCleanup(button.deleteLater)
@@ -628,7 +662,7 @@ class CropSelectionPhase3Tests(unittest.TestCase):
         ):
             self.assertNotIn(item_id, self.items)
 
-    def test_manager_rejects_path_page_and_no_data_page(self):
+    def test_manager_accepts_path_page_and_rejects_no_data_page(self):
         fx = self.fx
         path_page = PageRecord(
             page_id="p-path",
@@ -645,18 +679,11 @@ class CropSelectionPhase3Tests(unittest.TestCase):
             for item in fx.kernel.contributions(EXT_CANVAS_TOOLS)
             if getattr(item, "tool_id", "").startswith("builtin.crop_selection:")
         }
-        self.assertIsNone(providers[CROP_TOOL_ID].tool)
-        self.assertIsNone(providers[SELECTION_TOOL_ID].tool)
-        # 路径页：管理器拒绝激活（按钮开关与直接工具回调都不登记状态/不建草稿）。
-        self.assertFalse(fx.manager.user_toggled_tool("crop", True))
-        self.assertFalse(fx.manager.user_toggled_tool("selection", True))
-        with fx.as_plugin():
-            fx.manager.tool_activated(CROP_TOOL_ID, "v-path")
-            fx.manager.tool_activated(SELECTION_TOOL_ID, "v-path")
-        self.assertIsNone(fx.active_tool("v-path"))
-        self.assertEqual(fx.layers("v-path"), [])
-        self.assertIsNone(fx.manager.crop_controller.selection_for_page("p-path"))
-        self.assertFalse(tuple(fx.manager.selection_controller.entries_for_page("p-path")))
+        # 路径页（2.0 起）有数据源即可用：页面可裁剪，工具随聚焦登记。
+        self.assertTrue(fx.manager._page_can_crop(path_page))
+        self.assertIsNotNone(providers[CROP_TOOL_ID].tool)
+        self.assertIsNotNone(providers[SELECTION_TOOL_ID].tool)
+        # 带快照的路径页上的真实激活与序号锚见 tests.builtin.test_crop_selection_path_slice。
 
         nodata_page = PageRecord(
             page_id="p-nosource",

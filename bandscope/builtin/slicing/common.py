@@ -270,8 +270,20 @@ def capture_source_volume(
         raise ValueError("数据服务不可用，无法读取来源体数据。")
     own_page_id = str(getattr(page, "page_id", "") or "")
     target_page_id = source_page_id or own_page_id
+    # 新切片保留派生体的计算参数。不可回退到实时父页或未经处理的原始体。
+    params = page_params(page)
+    origin = params.get("path_source") or params.get("source_3d") or {}
+    recipe = origin.get("volume_recipe") if isinstance(origin, Mapping) else None
     snapshot = None
-    if callable(snapshot_resolver):
+    if recipe is not None:
+        if not callable(snapshot_resolver):
+            raise ValueError("无法重建切片的派生数据体：缺少计算服务。")
+        snapshot = snapshot_resolver(
+            target_page_id, recipe=recipe, consumer=page, data=data, settings=settings
+        )
+        if not isinstance(snapshot, DataSnapshot) or snapshot.kind is not DataKind.VOLUME_3D:
+            raise ValueError("切片来源重算未返回三维数据。")
+    elif callable(snapshot_resolver):
         try:
             candidate = snapshot_resolver(target_page_id)
         except Exception:
@@ -320,6 +332,17 @@ def capture_source_volume(
             volume = np.sum(array[..., low:high + 1], axis=3, dtype=np.float32)
             aggregation = "time_interval_sum"
             time_range = (int(low), int(high))
+        elif isinstance(raw_interval, Mapping):
+            interval = AxisInterval.from_dict(dict(raw_interval), default_axis_key="delay")
+            low, high = interval.to_indices(scan_values)
+            if low == high:
+                volume = np.asarray(array[..., low])
+                aggregation = "single_frame"
+                frame_index = int(low)
+            else:
+                volume = np.sum(array[..., low:high + 1], axis=3, dtype=np.float32)
+                aggregation = "time_interval_sum"
+                time_range = (int(low), int(high))
         elif raw_interval is not None and len(tuple(raw_interval)) == 2:
             lo, hi = sorted((float(raw_interval[0]), float(raw_interval[1])))
             mask = (scan_values >= lo) & (scan_values <= hi)
@@ -340,6 +363,18 @@ def capture_source_volume(
             frame_index = 0
     elif array.ndim == 3:
         volume = np.asarray(array)
+        # 派生体已按指定区间计算。将有效时间传给路径采样缓存和导出。
+        if recipe is not None:
+            axes = data.list_axes(getattr(page, "source_id", None))
+            binding = time_interval_binding(settings, axes)
+            if binding is not None:
+                span = binding.interval.to_indices(binding.space.coords)
+                if span[0] == span[1]:
+                    frame_index = int(span[0])
+                    aggregation = "single_frame"
+                else:
+                    time_range = tuple(map(int, span))
+                    aggregation = "time_interval_sum"
     else:
         raise ValueError("来源数据既不是三维体也不是四维扫描体。")
     return {

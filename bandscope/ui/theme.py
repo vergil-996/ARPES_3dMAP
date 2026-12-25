@@ -14,6 +14,8 @@ from PyQt5 import sip
 from PyQt5.QtCore import QMargins
 from PyQt5.QtGui import QColor, QFont, QPalette
 
+from bandscope.ui.focus_style import install_no_button_focus_rect
+
 
 PALETTES = {
     "dark": {
@@ -478,7 +480,6 @@ def action_button_qss(kind="primary", widget="QPushButton"):
         f"{selector}:pressed {{ background: {_qss_color('BG_4')}; color: {_qss_color('TEXT_1')}; }}"
         f"{selector}:checked {{ background: {_qss_color('ACCENT')}; color: {_qss_color('ACCENT_ON')};"
         f" border-color: {_qss_color('ACCENT')}; }}"
-        f"{selector}:focus {{ border: 1px solid {_qss_color('TEXT_2')}; }}"
         f"{selector}:disabled {{ background: {_qss_color('BG_3')}; color: {_qss_color('TEXT_3')};"
         f" border: 1px solid {BORDER}; }}"
     )
@@ -547,7 +548,6 @@ def tool_button_qss(kind="quiet", *, raised=False):
         f"{selector}:pressed {{ background: {_qss_color('BG_4')}; color: {_qss_color('TEXT_1')}; }}"
         f"{selector}:checked {{ background: {_qss_color('ACCENT')}; color: {_qss_color('ACCENT_ON')};"
         f" border-color: {_qss_color('ACCENT')}; }}"
-        f"{selector}:focus {{ border: 1px solid {_qss_color('TEXT_2')}; }}"
         f"{selector}:disabled {{ background: {_qss_color('BG_3')}; color: {_qss_color('TEXT_3')};"
         f" border: 1px solid {BORDER}; }}"
     )
@@ -941,6 +941,7 @@ def apply_application_style():
     app = QApplication.instance()
     if app is None:
         return False
+    install_no_button_focus_rect(app)
     palette = app.palette()
     _apply_palette_colors(palette)
     app.setPalette(palette)

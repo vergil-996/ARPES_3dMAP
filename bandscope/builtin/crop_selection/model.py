@@ -33,12 +33,26 @@ SELECTION_ANCHOR_ID = "anchor:tool.selection"
 SELECTION_MENU_ANCHOR_ID = "anchor:ctx.selection"
 #: 框选次栏「新增框选范围」贡献项 ID。
 NEW_REGION_ITEM_ID = "builtin.crop_selection:new_region"
-#: 不参与裁剪/框选的路径切片页型（1.x 字面条件）。
+#: 路径切片页型；保留供页面类型分支使用（2.0 起路径页也支持裁剪/框选）。
 PATH_SLICE_PAGE_KIND = "builtin:path_slice"
 
-#: 裁剪/框选按钮可用的视图类型（1D/比较页保留按钮位置但禁用）。
-CROP_VISIBLE_VIEW_KINDS = ("2d", "3d", "1d", "1d_comparison", "custom")
+#: 裁剪/框选按钮可见且可用的视图类型（1D 曲线页与自定义页不再提供）。
 CROP_ENABLED_VIEW_KINDS = ("2d", "3d")
+
+#: 1D 曲线页型（单曲线 / 多曲线对比 / 瀑布图）：不提供裁剪与框选；
+#: 工具栏、命令与 Agent 路径统一拒绝（不导入其它插件，按页型字面量判定）。
+CURVE_PAGE_KINDS = frozenset(
+    {
+        "builtin:edc_curve",
+        "builtin:slice_dos",
+        "builtin:energy_dos",
+        "builtin:generic_curve",
+        "builtin:curve_comparison_1d",
+        "builtin:log_curve",
+        "builtin:generic_curves",
+        "edc_waterfall:waterfall",
+    }
+)
 
 #: 插件事件主题（仅使用自己的命名空间）。
 EVENT_TOOL_ACTIVATED = "builtin.crop_selection.tool_activated"
@@ -495,6 +509,107 @@ def build_crop_context(
     return context
 
 
+def build_path_crop_context(snapshot: Any) -> Optional[Dict[str, Any]]:
+    """把路径切片页只读快照转成裁剪上下文（X=路径 k，E=本页能量，Y=单点）。
+
+    路径页的 2D 网格坐标是页面采样序号网格：`coords` 始终取快照元数据里的
+    整页网格（`path_k_full` / `path_e_full`），`plot_logical_bounds` 与
+    `data_bounds` 取当前显示裁剪窗（`path_k_trim` / `path_e_trim`）。不使用
+    `data.list_axes` 的来源完整轴；`rotation_angle` 固定 0.0，路径页不做 XY 旋转。
+    """
+    if snapshot is None:
+        return None
+    metadata = getattr(snapshot, "metadata", None) or {}
+    if not isinstance(metadata, Mapping):
+        return None
+    if metadata.get("path_k_full") is None or metadata.get("path_e_full") is None:
+        return None
+    try:
+        k_full = np.asarray(metadata.get("path_k_full"), dtype=float).reshape(-1)
+        e_full = np.asarray(metadata.get("path_e_full"), dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    nk, ne = int(k_full.size), int(e_full.size)
+    if nk <= 0 or ne <= 0:
+        return None
+    try:
+        array = np.asarray(getattr(snapshot, "array", None), dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if array.ndim != 2 or array.size == 0:
+        return None
+    def _trim(key: str, size: int) -> Tuple[int, int]:
+        raw = metadata.get(key)
+        try:
+            values = tuple(int(item) for item in raw)
+        except (TypeError, ValueError):
+            values = ()
+        if len(values) != 2:
+            return 0, size - 1
+        low, high = sorted(values)
+        low = min(max(0, low), size - 1)
+        high = min(max(0, high), size - 1)
+        return low, high
+
+    k_lo, k_hi = _trim("path_k_trim", nk)
+    e_lo, e_hi = _trim("path_e_trim", ne)
+    # 快照数组只含当前显示窗（已裁剪页不含窗口外采样）；窗口位置由
+    # plot_logical_bounds / data_bounds 表达，数组形状必须与窗口一致。
+    nk_window = k_hi - k_lo + 1
+    ne_window = e_hi - e_lo + 1
+    # 路径页快照按渲染面约定存 (E, k)，两维同长时以该约定为准；裁剪模型统一按 (k, E) 组织。
+    transposed = False
+    if array.shape == (ne_window, nk_window):
+        data = np.ascontiguousarray(array.T)
+        transposed = True
+    elif array.shape == (nk_window, ne_window):
+        data = np.ascontiguousarray(array)
+    else:
+        return None
+    coords = {
+        "X": np.array(k_full, dtype=float, copy=True),
+        "Y": np.zeros(1, dtype=float),
+        "E": np.array(e_full, dtype=float, copy=True),
+    }
+    valid = np.isfinite(data)
+    mask = getattr(snapshot, "mask", None)
+    spatial_mask = None
+    if mask is not None:
+        candidate = np.asarray(mask)
+        # 掩膜与快照数组同向存储：数组发生 (E, k) -> (k, E) 转置时掩膜同步转置。
+        if transposed and candidate.shape == array.shape:
+            candidate = candidate.T
+        if candidate.shape == data.shape:
+            spatial_mask = np.ascontiguousarray(candidate.astype(bool))
+            valid = valid & spatial_mask
+    context: Dict[str, Any] = {
+        "view": "2d",
+        "data": data,
+        "coords": coords,
+        "full_shape": (nk, 1, ne),
+        "data_bounds": (k_lo, k_hi, 0, 0, e_lo, e_hi),
+        "plot_axes": {
+            "x_key": "X",
+            "y_key": "E",
+            "x_label": "k",
+            "y_label": "E",
+        },
+        "plot_logical_bounds": {
+            "x_low": k_lo,
+            "x_up": k_hi,
+            "y_low": e_lo,
+            "y_up": e_hi,
+        },
+        "slice_info": {"axis": 1, "index": 0},
+        "rotation_angle": 0.0,
+        "e_flip": bool(getattr(snapshot, "e_flipped", False)),
+        "crop_empty": not bool(np.any(valid)) if data.size else True,
+    }
+    if spatial_mask is not None:
+        context["spatial_valid_mask"] = spatial_mask
+    return context
+
+
 def view_axes_labels(context: Mapping[str, Any]) -> Tuple[str, ...]:
     """兼容旧 `axis_labels`：返回该上下文对应视图的坐标轴标签。"""
     view = str(context.get("view", ""))
@@ -659,7 +774,7 @@ __all__ = [
     "EVENT_TOOL_ACTIVATED",
     "EVENT_TOOL_DEACTIVATED",
     "CROP_ENABLED_VIEW_KINDS",
-    "CROP_VISIBLE_VIEW_KINDS",
+    "CURVE_PAGE_KINDS",
     "NEW_REGION_ITEM_ID",
     "PATH_SLICE_PAGE_KIND",
     "SELECTION_ANCHOR_ID",
@@ -667,6 +782,7 @@ __all__ = [
     "SELECTION_TOOL_ID",
     "apply_selection",
     "build_child_params",
+    "build_path_crop_context",
     "build_crop_context",
     "canonical_region_selection",
     "capture_geometry",

@@ -312,8 +312,45 @@ class Canvas2DMapper:
         return float(dx), float(dy)
 
 
+class CurveCanvasMapper(Canvas2DMapper):
+    """曲线页映射器：坐标轴 ``transData`` 就是显示数据坐标。
+
+    2D 原图的坐标轴固定在单位正方形里，物理值经 :class:`Map2DTransform` 换算；
+    曲线页直接按数据坐标绘制（横轴可能是 E 翻转后的镜像值），因此这里只做视口
+    逻辑像素与 Matplotlib 数据坐标之间的互转，不做单位正方形变换。
+    """
+
+    def __init__(self, canvas: Any, ax: Any) -> None:
+        super().__init__(canvas, ax, None)
+
+    def viewport_to_data(
+        self, vx: float, vy: float, *, require_axes: bool = True
+    ) -> Optional[Tuple[float, float]]:
+        try:
+            if require_axes and not self.in_axes(vx, vy):
+                return None
+            px, py = self.display_from_viewport(vx, vy)
+            x, y = self.ax.transData.inverted().transform((px, py))
+        except Exception:
+            return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        return float(x), float(y)
+
+    def data_to_viewport(self, x: float, y: float) -> Optional[Tuple[float, float]]:
+        try:
+            px, py = self.ax.transData.transform((float(x), float(y)))
+            vx, vy = self.viewport_from_display(float(px), float(py))
+        except Exception:
+            return None
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            return None
+        return float(vx), float(vy)
+
+
 __all__ = [
     "Canvas2DMapper",
+    "CurveCanvasMapper",
     "Map2DTransform",
     "axis_fraction_array",
     "axis_fraction_from_value",

@@ -104,13 +104,43 @@ def downsample_volume(volume, *, max_axis: int = MAX_AXIS, mode: str = "mean"):
 
 @dataclass(frozen=True)
 class LocatorFrame:
-    """小图的世界坐标系：全局逻辑下标到世界坐标。"""
+    """小图的世界坐标系：全局逻辑下标到世界坐标。
+
+    ``bounds`` 是渲染体在完整数据域里的绝对边界（X/Y/E 各一对闭区间下标），
+    缺省时按完整形状取整块。裁剪 / ROI 页的渲染体只是完整域里的一块：取景与
+    参考框都按完整域算，与父页 3D 视图的坐标轴盒同范围。
+    """
 
     origin_index: tuple
     spacing: tuple
     small_shape: tuple
     strides: tuple
     full_shape: tuple
+    bounds: tuple = ()
+
+    @property
+    def scope_bounds(self) -> tuple:
+        """渲染体在完整数据域里的绝对边界（闭区间下标，六元组）。"""
+
+        if len(self.bounds) == 6:
+            return tuple(int(value) for value in self.bounds)
+        return tuple(value for size in self.full_shape for value in (0, int(size) - 1))
+
+    @property
+    def domain_index(self) -> tuple:
+        """完整数据域在每根轴上的下标上界（含）。"""
+
+        return tuple(int(size) - 1 for size in self.full_shape)
+
+    @property
+    def is_cropped(self) -> bool:
+        """渲染体是否只是完整数据域里的一块（裁剪 / ROI）。"""
+
+        bounds = self.scope_bounds
+        return any(
+            bounds[2 * axis] != 0 or bounds[2 * axis + 1] != int(self.full_shape[axis]) - 1
+            for axis in range(3)
+        )
 
     @property
     def extent_index(self) -> tuple:
@@ -137,6 +167,28 @@ class LocatorFrame:
                 for z in (low[2], high[2]):
                     corners.append(self.world((x, y, z)))
         return np.asarray(corners, dtype=np.float64)
+
+    def domain_corners(self) -> np.ndarray:
+        """完整数据域盒子的八个角（与 box_corners 同一套世界坐标换算）。"""
+
+        low = (0, 0, 0)
+        high = self.domain_index
+        corners = []
+        for x in (low[0], high[0]):
+            for y in (low[1], high[1]):
+                for z in (low[2], high[2]):
+                    corners.append(self.world((x, y, z)))
+        return np.asarray(corners, dtype=np.float64)
+
+    def framing_corners(self) -> np.ndarray:
+        """取景用的盒子。
+
+        裁剪 / ROI 页取完整数据域（与父页 3D 视图的坐标轴盒同范围），渲染体因此
+        保持真实比例与位置；未裁剪的页沿用渲染体自身的盒子，不因降采样裁掉尾
+        样本而改变取景。
+        """
+
+        return self.domain_corners() if self.is_cropped else self.box_corners()
 
     def axis_endpoints(self, axis) -> tuple:
         """沿法向 axis 的那条棱：起点是原点角，终点只把该轴换成渲染范围上界。
@@ -219,6 +271,7 @@ def prepare_locator_volume(data, *, mode: str = "mean", max_axis: int = MAX_AXIS
         small_shape=tuple(int(size) for size in small.shape),
         strides=tuple(int(stride) for stride in strides),
         full_shape=full_shape,
+        bounds=bounds,
     )
     return small, frame
 
@@ -386,13 +439,15 @@ def trackball_zoom(zoom: float, *, forward: bool,
 
 def camera_from_orientation(frame: LocatorFrame, direction, view_up, *,
                             zoom: float = 1.0, margin: float = 1.12) -> dict:
-    """由观察方向、up 向量与缩放算出相机：平行投影、按包围球留边。
+    """由观察方向、up 向量与缩放算出相机：平行投影、按取景盒的包围球留边。
 
     平行投影下滚轮改的是 ``parallel_scale``（与 VTK 轨迹球的 Dolly 一致），
-    相机到观察中心的距离保持不变；``zoom`` 越大画面越大。
+    相机到观察中心的距离保持不变；``zoom`` 越大画面越大。取景盒见
+    :meth:`LocatorFrame.framing_corners`：裁剪 / ROI 页按完整数据域取景，
+    渲染体保持真实比例与位置，不会被拉成填满整个盒框。
     """
 
-    corners = frame.box_corners()
+    corners = frame.framing_corners()
     low = corners.min(axis=0)
     high = corners.max(axis=0)
     center = (low + high) / 2.0

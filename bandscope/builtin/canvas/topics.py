@@ -14,8 +14,13 @@ CANVAS_CONTEXT_MENU_CLOSED_TOPIC = "builtin.canvas.context_menu_closed"
 #: 画布视图渲染完成 / 相机变化主题。
 CANVAS_VIEW_RENDERED_TOPIC = "builtin.canvas.view_rendered"
 CANVAS_CAMERA_CHANGED_TOPIC = "builtin.canvas.camera_changed"
-#: 3D 坐标轴显示开关变化主题（工具栏按钮 / 右键菜单 / 设置页共享同一状态源，G3-009）。
+#: 3D 坐标轴显示开关变化主题（工具栏按钮 / 右键菜单共享同一状态源，G3-009）。
+#: 按视图切换时载荷带 ``view_id``；全局默认值变化时只有 ``show``。
 CANVAS_SHOW_AXES_CHANGED_TOPIC = "builtin.canvas.show_3d_axes_changed"
+#: 聚焦视图变化主题（载荷 ``view_id``；没有聚焦视图时为空串）。
+CANVAS_FOCUSED_VIEW_CHANGED_TOPIC = "builtin.canvas.focused_view_changed"
+#: 曲线页缩放 / 平移状态变化主题（载荷 ``view_id`` 与状态快照）。
+CANVAS_CURVE_ZOOM_CHANGED_TOPIC = "builtin.canvas.curve_zoom_changed"
 
 __all__ = [
     "CANVAS_CONTEXT_MENU_TOPIC",
@@ -23,4 +28,6 @@ __all__ = [
     "CANVAS_VIEW_RENDERED_TOPIC",
     "CANVAS_CAMERA_CHANGED_TOPIC",
     "CANVAS_SHOW_AXES_CHANGED_TOPIC",
+    "CANVAS_FOCUSED_VIEW_CHANGED_TOPIC",
+    "CANVAS_CURVE_ZOOM_CHANGED_TOPIC",
 ]

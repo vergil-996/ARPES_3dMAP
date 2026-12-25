@@ -143,6 +143,49 @@ class PageSelections:
                 self._active_ids[page_id] = previous
             raise
 
+    def restore_entries(self, page_id, entries, active_id=None) -> None:
+        """按原编号重建一页的盒框、名称与活动编号（恢复快照用，不重排编号）。
+
+        `entries` 接受 `(编号, 名称, 选区)` 三元组（或四元组/SelectionBoxEntry）；
+        重建会替换该页现有条目，活动编号不在新条目中时清空活动编号。
+        """
+        if page_id is None:
+            return
+        rebuilt: Dict[int, SelectionBoxEntry] = {}
+        for item in entries or ():
+            if isinstance(item, SelectionBoxEntry):
+                selection_id = int(item.selection_id)
+                name = str(item.name or "").strip()
+                selection = item.selection
+            else:
+                values = tuple(item)
+                if len(values) == 4:
+                    selection_id, name, selection, _uid = values
+                elif len(values) == 3:
+                    selection_id, name, selection = values
+                else:
+                    raise ValueError("恢复盒框条目需要 (编号, 名称, 选区) 或四元组。")
+                selection_id = int(selection_id)
+                name = str(name or "").strip()
+            self._sequence += 1
+            rebuilt[selection_id] = SelectionBoxEntry(
+                selection_id, name, selection, instance_uid=self._sequence
+            )
+        # 先解析活动编号再落盘：解析失败时按「无活动编号」处理，不留只换条目没设活动的半更新状态。
+        try:
+            target_active = int(active_id) if active_id is not None else None
+        except (TypeError, ValueError):
+            target_active = None
+        if not rebuilt:
+            self.clear_page(page_id)
+            return
+        self._entries[page_id] = rebuilt
+        if target_active is not None and target_active in rebuilt:
+            self._active_ids[page_id] = target_active
+        else:
+            self._active_ids.pop(page_id, None)
+        self._last_addition[page_id] = self._sequence
+
     def replace_selection(self, page_id, selection_id, selection) -> bool:
         """替换某个盒框的几何；页面或编号不存在时返回 ``False``。"""
         entry = self.entry(page_id, selection_id)

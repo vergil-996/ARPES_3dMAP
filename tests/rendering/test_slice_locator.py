@@ -101,6 +101,32 @@ class FrameTests(unittest.TestCase):
             (5 * frame.spacing[0], 6 * frame.spacing[1], 7 * frame.spacing[2]),
         )
 
+    def test_scoped_frame_reports_domain_geometry(self):
+        descriptor = DataScopeDescriptor("roi", (10, 12, 14, 3), (2, 7, 3, 9, 4, 11))
+        values = np.zeros((6, 7, 8), dtype=np.float32)
+        scoped = ScopedSpatialArray(values, descriptor)
+        _small, frame = locator.prepare_locator_volume(scoped, max_axis=8)
+        self.assertTrue(frame.is_cropped)
+        self.assertEqual(frame.scope_bounds, (2, 7, 3, 9, 4, 11))
+        self.assertEqual(frame.domain_index, (9, 11, 13))
+        domain = frame.domain_corners()
+        np.testing.assert_allclose(
+            domain.min(axis=0),
+            (-2 * frame.spacing[0], -3 * frame.spacing[1], -4 * frame.spacing[2]),
+        )
+        np.testing.assert_allclose(
+            domain.max(axis=0),
+            (7 * frame.spacing[0], 8 * frame.spacing[1], 9 * frame.spacing[2]),
+        )
+        np.testing.assert_allclose(frame.framing_corners(), domain)
+
+    def test_plain_frame_is_not_cropped_and_keeps_the_rendered_box(self):
+        volume = np.zeros((7, 5, 3), dtype=np.float32)
+        _small, frame = locator.prepare_locator_volume(volume, max_axis=4)
+        self.assertFalse(frame.is_cropped)
+        self.assertEqual(frame.scope_bounds, (0, 6, 0, 4, 0, 2))
+        np.testing.assert_allclose(frame.framing_corners(), frame.box_corners())
+
     def test_plate_spans_the_whole_in_plane_extent(self):
         volume = np.zeros((4, 5, 6), dtype=np.float32)
         _small, frame = locator.prepare_locator_volume(volume, max_axis=8)
@@ -174,6 +200,46 @@ class ProjectionTests(unittest.TestCase):
         np.testing.assert_allclose(
             flipped["position"] - flipped["focal_point"],
             -(plain["position"] - plain["focal_point"]),
+        )
+
+
+class CroppedFramingTests(unittest.TestCase):
+    """裁剪 / ROI 页的取景：按完整数据域，与父页 3D 视图的坐标轴盒同范围。"""
+
+    def _scoped_frame(self):
+        descriptor = DataScopeDescriptor("roi", (10, 12, 14, 3), (2, 7, 3, 9, 4, 11))
+        values = np.zeros((6, 7, 8), dtype=np.float32)
+        scoped = ScopedSpatialArray(values, descriptor)
+        _small, frame = locator.prepare_locator_volume(scoped, max_axis=8)
+        return frame
+
+    def test_camera_centres_on_the_full_domain(self):
+        frame = self._scoped_frame()
+        camera = locator.camera_spec(frame)
+        domain = frame.domain_corners()
+        np.testing.assert_allclose(
+            camera["focal_point"], (domain.min(axis=0) + domain.max(axis=0)) / 2.0
+        )
+
+    def test_cropped_volume_stays_inside_and_smaller_than_the_domain(self):
+        frame = self._scoped_frame()
+        projection = locator.parallel_projection(locator.camera_spec(frame), (160, 120))
+        pixels = projection.project(frame.box_corners())
+        self.assertTrue(np.all(pixels[:, 0] >= 0.0))
+        self.assertTrue(np.all(pixels[:, 0] <= 160.0))
+        self.assertTrue(np.all(pixels[:, 1] >= 0.0))
+        self.assertTrue(np.all(pixels[:, 1] <= 120.0))
+        domain_pixels = projection.project(frame.domain_corners())
+        self.assertLess(float(np.ptp(pixels[:, 0])), float(np.ptp(domain_pixels[:, 0])))
+        self.assertLess(float(np.ptp(pixels[:, 1])), float(np.ptp(domain_pixels[:, 1])))
+
+    def test_plain_volume_framing_is_unchanged(self):
+        volume = np.zeros((7, 5, 3), dtype=np.float32)
+        _small, frame = locator.prepare_locator_volume(volume, max_axis=4)
+        camera = locator.camera_spec(frame)
+        corners = frame.box_corners()
+        np.testing.assert_allclose(
+            camera["focal_point"], (corners.min(axis=0) + corners.max(axis=0)) / 2.0
         )
 
 

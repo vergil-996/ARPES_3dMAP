@@ -447,6 +447,9 @@ class LocalComputeService:
     ) -> None:
         self._budget = budget if isinstance(budget, ResourceBudget) else DEFAULT_RESOURCE_BUDGET
         self._manager = backend_manager or BackendManager(backend_mode, budget=self._budget)
+        # 启动即按实际后端同步 CUDA 显示映射：过去只在显式切换后端时才同步，同一配置
+        # （Auto + 有 N 卡）在「启动」与「切换过一次」两种情况下会走不同路径。
+        self._sync_gpu_display(str(self._manager.selected_backend_name()))
         self._max_workers = max(1, int(max_workers))
         self._max_heavy = max(1, int(max_heavy))
         self._executor = ThreadPoolExecutor(

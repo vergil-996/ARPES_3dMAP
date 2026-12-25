@@ -11,6 +11,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.core.axis_interval import AxisSpace
+from bandscope.core.data_scope import DataScopeDescriptor, ScopedSpatialArray
 from bandscope.rendering import slice_locator as locator
 from bandscope.builtin.canvas.slice_locator import SliceLocatorWidget
 
@@ -27,6 +28,20 @@ def make_scene(axis=2, *, low=-0.5, up=0.5, locked=False, flipped=False):
     projection = locator.parallel_projection(
         locator.camera_spec(frame, flipped=flipped), (148, 148)
     )
+    return frame, space, interval, projection
+
+
+def make_cropped_scene(axis=1, *, low=-0.5, up=0.5, locked=False):
+    """裁剪页场景：体只占完整域的一块，轴空间用完整域坐标（标记按全局下标）。"""
+
+    descriptor = DataScopeDescriptor("roi", (10, 12, 14, 1), (2, 7, 3, 9, 4, 11))
+    values = np.zeros((6, 7, 8), dtype=np.float32)
+    scoped = ScopedSpatialArray(values, descriptor)
+    _small, frame = locator.prepare_locator_volume(scoped, max_axis=8)
+    coords = np.linspace(-1.0, 1.0, int(frame.full_shape[axis]))
+    space = AxisSpace(AXIS_KEYS[axis], coords, unit="eV")
+    interval = space.as_interval(low=low, up=up, locked=locked)
+    projection = locator.parallel_projection(locator.camera_spec(frame), (148, 148))
     return frame, space, interval, projection
 
 
@@ -131,6 +146,70 @@ class SliceLocatorWidgetTests(unittest.TestCase):
         self.assertFalse(pixmap.isNull())
         self.assertGreater(pixmap.width(), 0)
         self.assertGreater(pixmap.height(), 0)
+
+    def test_cropped_scene_draws_the_domain_reference_frame(self):
+        parent = QWidget()
+        parent.resize(600, 400)
+        parent.show()
+        QApplication.processEvents()
+        frame, space, interval, projection = make_cropped_scene()
+        widget = SliceLocatorWidget(parent)
+        widget.set_scene(
+            axis=1, space=space, interval=interval, frame=frame, projection=projection
+        )
+        widget.reposition()
+        self.addCleanup(parent.deleteLater)
+        drawn = []
+        original = widget._draw_box_edges
+
+        def spy(painter, corners):
+            drawn.append(np.asarray(corners, dtype=np.float64))
+            return original(painter, corners)
+
+        widget._draw_box_edges = spy
+        widget.grab()
+        # 渲染体线框 + 完整域参考框。
+        self.assertEqual(len(drawn), 2)
+        domain = widget._to_widget(projection.project(frame.domain_corners()))
+        np.testing.assert_allclose(drawn[1], domain, atol=1e-9)
+        self.assertTrue(np.all(domain >= widget.PADDING - 0.5))
+        self.assertTrue(np.all(domain <= widget.PADDING + widget.IMAGE_SIZE + 0.5))
+
+    def test_plain_scene_does_not_draw_a_domain_reference_frame(self):
+        _parent, widget, _interval = self.make_widget()
+        drawn = []
+        original = widget._draw_box_edges
+
+        def spy(painter, corners):
+            drawn.append(corners)
+            return original(painter, corners)
+
+        widget._draw_box_edges = spy
+        widget.grab()
+        self.assertEqual(len(drawn), 1)
+
+    def test_cropped_scene_clamps_the_marker_to_the_rendered_box(self):
+        parent = QWidget()
+        parent.resize(600, 400)
+        parent.show()
+        QApplication.processEvents()
+        frame, space, interval, projection = make_cropped_scene(low=-1.0, up=1.0)
+        widget = SliceLocatorWidget(parent)
+        widget.set_scene(
+            axis=1, space=space, interval=interval, frame=frame, projection=projection
+        )
+        widget.reposition()
+        self.addCleanup(parent.deleteLater)
+        low, up = widget._slab_range()
+        origin = float(frame.origin_index[1])
+        extent = float(frame.extent_index[1])
+        expected = tuple(
+            min(max(float(value), origin), extent)
+            for value in sorted(interval.to_indices(space.coords))
+        )
+        self.assertEqual((low, up), expected)
+        self.assertGreaterEqual(low, origin)
+        self.assertLessEqual(up, extent)
 
     def test_slab_range_follows_the_interval(self):
         _parent, widget, interval = self.make_widget()

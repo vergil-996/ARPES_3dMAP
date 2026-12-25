@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import io
+import logging
 import re
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -55,6 +56,8 @@ from .render_support import (
 
 
 _PATH_TARGET_WRITABLE = ("levels", "colormap_range", "intensity_map")
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _path_display_target(page: Any, params: Mapping[str, Any]) -> DisplayTarget:
@@ -367,6 +370,130 @@ def _path_segment_range_entries(sample: Any) -> list[dict[str, Any]]:
     return entries
 
 
+def _normalize_path_region_axis(name: Any) -> str:
+    text = str(name or "").strip()
+    upper = text.upper()
+    if upper in ("X", "Y", "E"):
+        return upper
+    if upper in ("K", "KX", "KY"):
+        return "X"
+    return upper or text
+
+
+def _normalize_path_2d_regions(regions: Sequence[Any]) -> list:
+    """把历史路径页 2D 裁剪区轴名（K,E）映射到整页上下文轴名（X,E）。"""
+    normalized = []
+    for region in regions or ():
+        if isinstance(region, Mapping):
+            payload = dict(region)
+            axes = tuple(_normalize_path_region_axis(item) for item in (payload.get("axes") or ()))
+            if axes:
+                payload["axes"] = axes
+            normalized.append(payload)
+        elif hasattr(region, "axes"):
+            axes = tuple(_normalize_path_region_axis(item) for item in region.axes)
+            if axes != tuple(region.axes):
+                from dataclasses import replace as _replace
+
+                region = _replace(region, axes=axes)
+            normalized.append(region)
+        else:
+            normalized.append(region)
+    return normalized
+
+
+def _clamp_path_region_logical_bounds(region: Any, nk: int, ne: int) -> Any:
+    """把页级 2D 裁剪区的逻辑边界夹持到整页网格内并记录日志，避免子页渲染失败。"""
+    is_mapping = isinstance(region, Mapping)
+    axes = tuple(
+        _normalize_path_region_axis(item)
+        for item in (
+            region.get("axes") if is_mapping else getattr(region, "axes", ())
+        ) or ()
+    )
+    logical = region.get("logical_bounds") if is_mapping else getattr(region, "logical_bounds", None)
+    if logical is None:
+        return region
+    try:
+        values = [int(item) for item in logical]
+    except (TypeError, ValueError):
+        return region
+    if len(values) != 2 * len(axes):
+        return region
+    sizes = {"X": int(nk), "Y": 1, "E": int(ne)}
+    clamped = []
+    changed = False
+    for index, axis in enumerate(axes):
+        limit = max(int(sizes.get(axis, 1)) - 1, 0)
+        low = min(max(0, values[2 * index]), limit)
+        high = min(max(0, values[2 * index + 1]), limit)
+        if low > high:
+            low, high = high, low
+        if (low, high) != (values[2 * index], values[2 * index + 1]):
+            changed = True
+        clamped.extend((low, high))
+    if not changed:
+        return region
+    _LOGGER.warning(
+        "路径页 2D 裁剪区逻辑边界越界，已夹持到整页网格：axes=%s %s -> %s",
+        axes,
+        tuple(values),
+        tuple(clamped),
+    )
+    if is_mapping:
+        payload = dict(region)
+        payload["logical_bounds"] = tuple(clamped)
+        return payload
+    if hasattr(region, "logical_bounds"):
+        from dataclasses import replace as _replace
+
+        return _replace(region, logical_bounds=tuple(clamped))
+    return region
+
+
+def _write_replayed_sample_intensity(
+    sample: Any,
+    data_xy: Any,
+    k_trim: Tuple[int, int],
+    e_trim: Tuple[int, int],
+) -> Any:
+    """把页级 2D 裁剪/置空重放结果写回完整采样强度并重建各分段强度。
+
+    这样置空产生的 NaN 才会进入分段 RGBA（`_apply_segment_display_fields`）。
+    """
+    try:
+        k_lo, k_hi = sorted((int(k_trim[0]), int(k_trim[1])))
+        e_lo, e_hi = sorted((int(e_trim[0]), int(e_trim[1])))
+        full_int = np.array(getattr(sample, "intensity", ()), dtype=np.float64, copy=True)
+        replayed = np.asarray(data_xy, dtype=np.float64)
+        if full_int.ndim != 2 or full_int[k_lo:k_hi + 1, e_lo:e_hi + 1].shape != replayed.shape:
+            _LOGGER.warning(
+                "写回路径页 2D 裁剪/置空强度失败：形状不匹配（file_shape=%s, trim_k=%s, trim_e=%s, replay_shape=%s）",
+                full_int.shape,
+                k_trim,
+                e_trim,
+                replayed.shape,
+            )
+            return sample
+        full_int[k_lo:k_hi + 1, e_lo:e_hi + 1] = replayed
+        seg_list = []
+        for seg in getattr(sample, "segments", ()) or ():
+            column_slice = getattr(seg, "column_slice", None)
+            seg_int = full_int[column_slice, :] if column_slice is not None else getattr(seg, "intensity", ())
+            seg_list.append(
+                type(seg)(**{**seg.__dict__, "intensity": seg_int})
+                if hasattr(seg, "__dict__")
+                else seg
+            )
+        if hasattr(sample, "__dict__"):
+            return type(sample)(
+                **{**sample.__dict__, "intensity": full_int, "segments": tuple(seg_list)}
+            )
+    except Exception:
+        _LOGGER.warning("写回路径页 2D 裁剪/置空强度失败", exc_info=True)
+    return sample
+
+
 def compute_path_model(
     page,
     data,
@@ -374,6 +501,7 @@ def compute_path_model(
     *,
     cancel: Any = None,
     sampler_catalog: Any = None,
+    snapshot_resolver: Any = None,
     denoise_pipeline: Any = None,
 ):
     """按页面参数采样路径切片；返回 (snapshot, sample, model, meta)。"""
@@ -385,7 +513,10 @@ def compute_path_model(
     frozen_3d = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
     source_page_id = source_map.get("source_page_id") or params.get("source_page_id")
     settings = source_settings(params)
-    info = capture_source_volume(data, page, settings, source_page_id=source_page_id)
+    info = capture_source_volume(
+        data, page, settings, source_page_id=source_page_id,
+        snapshot_resolver=snapshot_resolver if "volume_recipe" in source_map else None,
+    )
     volume = np.asarray(info["volume"], dtype=np.float64)
     coords = {role: np.asarray(info["coords"][role], dtype=np.float64) for role in ("X", "Y", "E")}
     axis_specs = info["axis_specs"]
@@ -480,6 +611,7 @@ def compute_path_model(
     source_key = (
         str(source_page_id or getattr(page, "page_id", "")),
         int(info["data_generation"]),
+        str(getattr(page, "page_id", "")),
         str(info["aggregation"]),
         info["frame_index"],
         tuple(info["time_range"]) if info["time_range"] is not None else None,
@@ -568,80 +700,84 @@ def compute_path_model(
         "e_flip": e_flipped,
         "crop_empty": not bool(np.any(np.isfinite(data_xy))) if data_xy.size else True,
     }
+    k_full = np.array(base_k, dtype=np.float64, copy=True)
+    e_full = np.array(base_e, dtype=np.float64, copy=True)
     k_trim = (0, max(int(np.asarray(sample.intensity).shape[0]) - 1, 0))
     e_trim = (0, max(int(np.asarray(sample.intensity).shape[1]) - 1, 0))
     if regions_2d:
-        x_key_orig = str(context_2d["plot_axes"]["x_key"])
-        y_key_orig = str(context_2d["plot_axes"]["y_key"])
-        replay_context = context_2d
-        plot_axes_replay = dict(context_2d["plot_axes"])
-        coords_replay = dict(context_2d["coords"])
-        data_replay = data_xy
-        normalized_regions = list(regions_2d)
-        if x_key_orig not in ("X", "Y", "E") or y_key_orig not in ("X", "Y", "E"):
-            spatial_present = {role for role in (x_key_orig, y_key_orig) if role in ("X", "Y", "E")}
-            remaining_roles = [role for role in ("X", "Y", "E") if role not in spatial_present]
-            if x_key_orig in ("X", "Y", "E"):
-                x_role_replay = x_key_orig
-                y_role_replay = remaining_roles[0]
-            elif y_key_orig in ("X", "Y", "E"):
-                y_role_replay = y_key_orig
-                x_role_replay = remaining_roles[0]
-            else:
-                x_role_replay, y_role_replay = remaining_roles[0], remaining_roles[1]
-            normal_role_replay = next(
-                role for role in ("X", "Y", "E") if role not in (x_role_replay, y_role_replay)
-            )
-            coords_replay = {x_role_replay: context_2d["coords"][x_key_orig]}
-            coords_replay[y_role_replay] = context_2d["coords"][y_key_orig]
-            coords_replay[normal_role_replay] = np.arange(1, dtype=np.float64)
-            full_shape_replay = [1, 1, 1]
-            full_shape_replay[("X", "Y", "E").index(x_role_replay)] = int(k_values.size)
-            full_shape_replay[("X", "Y", "E").index(y_role_replay)] = int(e_values.size)
-            plot_axes_replay = {
-                "x_key": x_role_replay,
-                "y_key": y_role_replay,
-                "x_label": context_2d["plot_axes"].get("x_label", x_role_replay),
-                "y_label": context_2d["plot_axes"].get("y_label", y_role_replay),
-            }
-            replay_context = dict(
-                context_2d,
-                coords=coords_replay,
-                full_shape=tuple(int(size) for size in full_shape_replay),
-                plot_axes=plot_axes_replay,
-                slice_info={"axis": ("X", "Y", "E").index(normal_role_replay), "index": 0},
-            )
-            normalized_regions = []
-            for region in regions_2d:
-                if isinstance(region, Mapping):
-                    payload = dict(region)
-                    axes = tuple(payload.get("axes") or ())
-                    if axes == (x_key_orig, y_key_orig):
-                        payload["axes"] = (x_role_replay, y_role_replay)
-                    normalized_regions.append(payload)
-                elif hasattr(region, "axes") and tuple(region.axes) == (x_key_orig, y_key_orig):
-                    from dataclasses import replace as _replace
+        # 页级 2D 裁剪区以整页采样网格为坐标，重放角度固定 0.0（路径页法向 Y 轴只有 1 点）。
+        full_replay_context: Dict[str, Any] = {
+            "view": "2d",
+            "data": np.asarray(data_xy, dtype=np.float64),
+            "coords": {
+                "X": k_full.copy(),
+                "Y": np.zeros(1, dtype=np.float64),
+                "E": e_full.copy(),
+            },
+            "full_shape": (int(k_full.size), 1, int(e_full.size)),
+            "data_bounds": (
+                0,
+                max(int(k_full.size) - 1, 0),
+                0,
+                0,
+                0,
+                max(int(e_full.size) - 1, 0),
+            ),
+            "plot_axes": {
+                "x_key": "X",
+                "y_key": "E",
+                "x_label": "k",
+                "y_label": "E",
+            },
+            "plot_logical_bounds": {
+                "x_low": 0,
+                "x_up": max(int(k_full.size) - 1, 0),
+                "y_low": 0,
+                "y_up": max(int(e_full.size) - 1, 0),
+            },
+            "slice_info": {"axis": 1, "index": 0},
+            "rotation_angle": 0.0,
+            "e_flip": e_flipped,
+            "crop_empty": not bool(np.any(np.isfinite(data_xy))) if data_xy.size else True,
+        }
+        normalized_regions = [
+            _clamp_path_region_logical_bounds(region, int(k_full.size), int(e_full.size))
+            for region in _normalize_path_2d_regions(regions_2d)
+        ]
 
-                    normalized_regions.append(
-                        _replace(region, axes=(x_role_replay, y_role_replay))
-                    )
-                else:
-                    normalized_regions.append(region)
+        def _region_operation(region: Any) -> str:
+            if isinstance(region, Mapping):
+                return str(region.get("operation") or "crop")
+            return str(getattr(region, "operation", "crop") or "crop")
+
+        has_erase = any(_region_operation(region) == "erase" for region in normalized_regions)
+        if has_erase:
+            # 先只看裁剪操作：本来就没有有效数据（而不是置空清空剩余数据）仍应报错。
+            crop_only_regions = [
+                region for region in normalized_regions if _region_operation(region) != "erase"
+            ]
+            precheck = replay_crop_regions(
+                full_replay_context, crop_only_regions, rotation_angle=0.0
+            )
+            if precheck.get("crop_empty"):
+                raise ValueError("裁剪范围内没有有效数据。")
         replayed_2d = replay_crop_regions(
-            replay_context, normalized_regions, rotation_angle=rotation_deg
+            full_replay_context, normalized_regions, rotation_angle=0.0
         )
-        if replayed_2d.get("crop_empty"):
+        if replayed_2d.get("crop_empty") and not has_erase:
             raise ValueError("裁剪范围内没有有效数据。")
         data_xy = np.asarray(replayed_2d["data"], dtype=np.float64)
         bounds = dict(replayed_2d.get("plot_logical_bounds") or {})
         x_lo = int(bounds.get("x_low", 0))
-        x_hi = int(bounds.get("x_up", k_values.size - 1))
+        x_hi = int(bounds.get("x_up", k_full.size - 1))
         y_lo = int(bounds.get("y_low", 0))
-        y_hi = int(bounds.get("y_up", e_values.size - 1))
+        y_hi = int(bounds.get("y_up", e_full.size - 1))
         k_trim = (int(x_lo), int(x_hi))
         e_trim = (int(y_lo), int(y_hi))
-        k_values = np.array(k_values[x_lo: x_hi + 1], dtype=np.float64, copy=True)
-        e_values = np.array(e_values[y_lo: y_hi + 1], dtype=np.float64, copy=True)
+        k_values = np.array(k_full[x_lo: x_hi + 1], dtype=np.float64, copy=True)
+        e_values = np.array(e_full[y_lo: y_hi + 1], dtype=np.float64, copy=True)
+        # 置空/裁剪后的分段强度必须来自重放结果，NaN 才能进入分段 RGBA。
+        sample = _write_replayed_sample_intensity(sample, data_xy, k_trim, e_trim)
         context_2d = dict(
             context_2d,
             data=data_xy,
@@ -649,6 +785,7 @@ def compute_path_model(
             full_shape=(int(k_values.size), int(e_values.size), 1),
             data_bounds=(0, max(int(k_values.size) - 1, 0), 0, max(int(e_values.size) - 1, 0), 0, 0),
             plot_logical_bounds={"x_low": 0, "x_up": max(int(k_values.size) - 1, 0), "y_low": 0, "y_up": max(int(e_values.size) - 1, 0)},
+            crop_empty=bool(replayed_2d.get("crop_empty")) if data_xy.size else True,
         )
         k_axis = _axis_spec_for(
             k_role, k_values,
@@ -671,6 +808,8 @@ def compute_path_model(
         "path_node_k": [float(v) for v in sample.node_k],
         "path_segments": [style.to_mapping() for style in model.segments],
         "path_segment_ranges": _path_segment_range_entries(sample),
+        "path_k_full": [float(v) for v in k_full],
+        "path_e_full": [float(v) for v in e_full],
         "path_k_trim": [int(k_trim[0]), int(k_trim[1])],
         "path_e_trim": [int(e_trim[0]), int(e_trim[1])],
         "path_selected": list(model.selected),
@@ -886,7 +1025,8 @@ class PathSliceProvider:
     owner_plugin_id = "builtin.slicing"
     context_menu_anchors = ("anchor:ctx.selection",)
 
-    def __init__(self, *, sampler_catalog: Any = None, denoise_provider: Any = None) -> None:
+    def __init__(self, *, sampler_catalog=None, denoise_provider=None, snapshot_resolver=None) -> None:
+        self._snapshot_resolver = snapshot_resolver
         self.sampler = PathSliceSampler()
         self.sampler_catalog = sampler_catalog
         self._denoise_provider = denoise_provider
@@ -914,6 +1054,14 @@ class PathSliceProvider:
             }
         return params
 
+    def compute_analysis_snapshot(self, page, data, cancel=None):
+        """重放冻结的路径，不更新父页的采样缓存、分段控件和标记。"""
+        snapshot, _, _, _ = compute_path_model(
+            page, data, PathSliceSampler(), cancel=cancel, sampler_catalog=self.sampler_catalog,
+            snapshot_resolver=self._snapshot_resolver,
+        )
+        return snapshot
+
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         page_id = str(getattr(page, "page_id", "") or "")
         self.compute_calls.append(page_id)
@@ -923,6 +1071,7 @@ class PathSliceProvider:
             self.sampler,
             cancel=cancel,
             sampler_catalog=self.sampler_catalog,
+            snapshot_resolver=self._snapshot_resolver,
             denoise_pipeline=self._denoise_service(),
         )
         self._samples[page_id] = (sample, model)
@@ -982,7 +1131,10 @@ class PathSliceProvider:
     def export_payload(self, page: Any, format_id: str, data: Any) -> ExportPayload:
         if str(format_id) != "npz":
             raise ValueError(f"不支持的导出格式：{format_id!r}")
-        snapshot, sample, model, meta = compute_path_model(page, data, self.sampler)
+        snapshot, sample, model, meta = compute_path_model(
+            page, data, self.sampler, sampler_catalog=self.sampler_catalog,
+            snapshot_resolver=self._snapshot_resolver,
+        )
         calibration = meta["calibration"]
         buffer = io.BytesIO()
         np.savez(

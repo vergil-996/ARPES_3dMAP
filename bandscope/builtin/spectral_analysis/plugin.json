@@ -8,7 +8,13 @@
   "entry_point": "entry:SpectralAnalysisPlugin",
   "description": "注册 EDC、切片内强度积分、能级 DOS、二阶导、曲线比较、对数曲线与通用结果页型；贡献 EDC / 切片积分工具入口、右键分析子菜单与曲线剪贴板，以及 Agent 工具。",
   "author": "BandScope",
-  "provides_services": [],
+  "provides_services": [
+    {
+      "service_id": "builtin.spectral_analysis.curve_pages",
+      "version": "1.0",
+      "role": "extension"
+    }
+  ],
   "consumes_services": [
     {
       "service_id": "core.shell",
@@ -39,6 +45,8 @@
   "contributes": {
     "ui_slots": [
       "canvas.selection_toolbar",
+      "canvas.floating_toolbar",
+      "anchor:tool.export",
       "canvas.context_menu",
       "anchor:sel.edc",
       "anchor:sel.slice_dos",

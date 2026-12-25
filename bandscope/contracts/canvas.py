@@ -391,8 +391,27 @@ class PageViewController(Protocol):
     关闭或停用插件时调用 ``dispose()``。
 
     可选钩子（画布服务按 ``hasattr`` 探测，未实现即跳过）：
-    ``on_theme_changed(theme)``、`on_view_focus_changed(focused)``、
+    ``on_theme_changed(theme)``、``on_view_focus_changed(focused)``、
     ``on_page_updated(page)``。
+
+    自定义页工具通道（同样按 ``hasattr`` 逐个探测，全部可选；未实现时该页保持
+    原有行为，不接收叠加层、不映射坐标、不转发指针与 Esc）：
+    - ``set_overlay_items(items)``：接收当前视图聚合后的 2D 叠加层原语序列
+      （按图层 ``z_order`` 与插入顺序排列，覆盖 ``OverlaySpec2D`` 各族）；传空
+      序列即清空。画布服务在图层增删改、插件停用摘除叠加层时调用；视图关闭时
+      由画布服务调用控制器的 ``dispose()``，实现方据此重绘或清理自身画布上的叠加层。
+    - ``map_viewport_to_data(vx, vy)`` / ``map_data_to_viewport(x, y)``：
+      把控件视口逻辑像素坐标（与 ``PointerEvent2D.viewport_xy`` 同口径，相对
+      控制器绘图控件）与数据坐标互转；视口在坐标轴外时前者返回 ``None``。
+      可选补充 ``pixel_tolerance_data(vx, vy)``（0.5 逻辑像素对应的数据容差，
+      缺省按 ``(0.0, 0.0)``）与 ``map_viewport_to_data_unconstrained(vx, vy)``
+      （轴外仍返回数据坐标，用于拖拽手柄移出坐标轴时的续拖）。
+    - ``set_pointer_sink(dispatch, escape)``：画布服务在挂载该页后注入回调。
+      控制器在自身控件收到鼠标事件时调用
+      ``dispatch(phase, button, modifiers, viewport_xy, wheel_delta=0.0)``，
+      由服务映射数据坐标、判定叠加层与手柄命中、路由给当前工具，并返回
+      ``EventAction``（把手势是否被消费回传给控制器）；收到 Esc 时调用
+      ``escape()``，交由服务执行两级退出并返回是否已消费。
     """
 
     def widget(self) -> Any:

@@ -85,6 +85,7 @@ class SlicingRuntime:
         )
         self.sampler_catalog = PathSamplerCatalog(ctx)
         self.path_provider = PathSliceProvider(
+            snapshot_resolver=self._source_result_snapshot,
             sampler_catalog=self.sampler_catalog,
             denoise_provider=self._denoise_pipeline,
         )
@@ -292,12 +293,20 @@ class SlicingRuntime:
         except Exception:
             return None
 
-    def _source_result_snapshot(self, page_id: Any):
+    def _source_result_snapshot(
+        self, page_id: Any, *, recipe=None, consumer=None, data=None, settings=None
+    ):
         """派生结果页的当前显示结果；源页（主页）返回 None 走原始体抓取。
 
         优先使用画布当前呈现的只读快照（与用户看到的结果一致），无视图时由该页
         页型提供者按页面参数计算；2D/1D 结果页或无法解析时返回 None。
         """
+        if recipe is not None:
+            provider = self._page_provider(recipe["page_kind"])
+            rebuild = getattr(provider, "compute_frozen_volume", None)
+            if not callable(rebuild):
+                raise ValueError("无法重建切片来源，请检查来源页插件。")
+            return rebuild(consumer, data, recipe, settings)
         page = self._page_by_id_exact(page_id)
         if page is None:
             return None
@@ -874,6 +883,15 @@ class SlicingRuntime:
             "source_page_kind": str(getattr(source, "page_kind", "") or ""),
             "source_title": str(getattr(source, "title", "") or ""),
         }
+        freeze = getattr(self._page_provider(kind), "freeze_volume_params", None)
+        if callable(freeze):
+            recipe = freeze(source)
+            if recipe is not None:
+                frozen["volume_recipe"] = recipe
+                # 三维派生页的初始时间可能继承自它的来源。
+                for key in ("frame_index", "time_range", "time_interval"):
+                    if key in recipe:
+                        frozen[key] = copy.deepcopy(recipe[key])
         for key in SOURCE_SETTING_KEYS:
             if key in source_params:
                 frozen[key] = copy.deepcopy(source_params[key])
@@ -912,7 +930,11 @@ class SlicingRuntime:
         if source is None:
             self._toast("warning", "找不到可用的三维页面，无法生成切片。")
             return []
-        frozen, coords = self._freeze_3d_source(source)
+        try:
+            frozen, coords = self._freeze_3d_source(source)
+        except ValueError as exc:
+            self._toast("warning", str(exc))
+            return []
         if frozen is None or coords is None:
             self._toast("warning", "当前显示的不是三维图，请先切到三维图再点这个按钮。")
             return []
@@ -1135,6 +1157,14 @@ class SlicingRuntime:
             "display_e_flip": bool(params.get("e_flipped", False)),
         }
         path_source.update(copy.deepcopy(source_settings(params)))
+        if "volume_recipe" in source_3d:
+            path_source["volume_recipe"] = copy.deepcopy(source_3d["volume_recipe"])
+            path_source["volume_page_kind"] = source_3d.get("source_page_kind")
+        elif source_3d.get("source_page_kind"):
+            provider = self._page_provider(source_3d["source_page_kind"])
+            if callable(getattr(provider, "freeze_volume_params", None)):
+                self._toast("warning", "旧切片缺少派生体参数，请重新生成切片。")
+                return None
         frozen_regions: List[Any] = []
         for candidate in (source_3d.get("crop_regions"), params.get("crop_regions")):
             for region in candidate or []:

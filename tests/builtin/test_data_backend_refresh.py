@@ -172,5 +172,65 @@ class BackendSwitchRefreshTests(unittest.TestCase):
             process_events(self.app)
 
 
+class BackendStartupSyncTests(unittest.TestCase):
+    """启动即同步 CUDA 显示映射：构造与激活后必须与实际后端一致。"""
+
+    class _StubManager:
+        def __init__(self, active):
+            self._active = str(active)
+            self.mode = "Auto"
+            self.gpu_available = self._active == "NVIDIA GPU"
+            self.last_fallback_error = None
+
+        def selected_backend_name(self):
+            return self._active
+
+        def clear_caches(self):
+            pass
+
+    def _service(self, active):
+        from bandscope.builtin.data.compute_service import LocalComputeService
+
+        service = LocalComputeService(backend_manager=self._StubManager(active))
+        self.addCleanup(service.close)
+        return service
+
+    def test_construction_enables_gpu_display_for_nvidia_backend(self):
+        self.addCleanup(gpu_display.set_enabled, False)
+        self.addCleanup(gpu_display.reset)
+        with mock.patch.object(gpu_display, "set_enabled", wraps=gpu_display.set_enabled) as enable, \
+                mock.patch.object(gpu_display, "reset", wraps=gpu_display.reset):
+            service = self._service("NVIDIA GPU")
+        enable.assert_called_once_with(True)
+        self.assertEqual(service.active_backend(), "NVIDIA GPU")
+
+    def test_construction_disables_gpu_display_for_cpu_backend(self):
+        self.addCleanup(gpu_display.set_enabled, False)
+        self.addCleanup(gpu_display.reset)
+        with mock.patch.object(gpu_display, "set_enabled", wraps=gpu_display.set_enabled) as enable:
+            service = self._service("CPU")
+        enable.assert_called_once_with(False)
+        self.assertFalse(gpu_display.enabled())
+        self.assertEqual(service.active_backend(), "CPU")
+
+    def test_runtime_startup_matches_active_backend(self):
+        app = ensure_app()
+        with tempfile.TemporaryDirectory(prefix="bandscope-backend-startup-") as tmp:
+            runtime, receipt = boot_wave2_runtime(Path(tmp))
+            self.assertTrue(receipt.ok, receipt.to_dict())
+            try:
+                compute = runtime.active_instance("builtin.data").plugin.compute_service
+                if compute.active_backend() == "NVIDIA GPU":
+                    self.assertTrue(gpu_display.enabled(), gpu_display.failure_reason())
+                else:
+                    self.assertFalse(gpu_display.enabled())
+            finally:
+                try:
+                    runtime.shutdown()
+                finally:
+                    process_events(app, rounds=5)
+
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

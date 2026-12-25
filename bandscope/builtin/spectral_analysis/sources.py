@@ -412,7 +412,8 @@ def build_home_display_snapshot(
                 flipped=bool(role == "E" and e_flipped),
             )
         )
-    array = as_readonly(np.asarray(volume))
+    # MAP_2D 以行对应纵轴，保持与画布和切片提供者一致。
+    array = as_readonly(np.asarray(volume.T if volume.ndim == 2 else volume))
     kind = DataKind.VOLUME_3D if array.ndim == 3 else DataKind.MAP_2D
     base_metadata = dict(getattr(raw_snapshot, "metadata", {}) or {})
     time_interval = meta.get("time_interval")
@@ -692,11 +693,14 @@ def build_home_context(
     source_page_id: Optional[str] = None,
     time_override: Optional[AxisInterval] = None,
     rotation_override: Optional[float] = None,
+    slice_transform=None,
 ) -> Dict[str, Any]:
     """按冻结主页参数重建 3D/2D 上下文；用于 Energy-DOS 与二阶导的时间重算。"""
     params = dict(params or {})
     raw = capture_raw_snapshot(data, raw_page_id, source_page_id, params.get("source_page_id"))
     snapshot = build_home_display_snapshot(raw, params, time_override=time_override)
+    if snapshot.kind is DataKind.MAP_2D and slice_transform is not None:
+        snapshot = slice_transform(snapshot)
     context_params = dict(params)
     if time_override is not None:
         context_params["time_interval"] = dict(time_override.as_dict(), axis_key="delay")

@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from bandscope.contracts.canvas import (
+    CurveOverlay2D,
+    EventAction,
+    Handle2D,
+    ImageOverlay2D,
+    Line2D,
+    Point2D,
+    Polygon2D,
+    Polyline2D,
+    Rect2D,
+    Text2D,
+)
 from bandscope.contracts.data import DataKind, DataScope, DataSnapshot
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload
@@ -18,7 +30,9 @@ from bandscope.core.interval_binding import (
     IntervalBinding,
 )
 
-from . import common, contexts, exporting, intervals
+from bandscope.ui.curve_zoom_view import CurveZoomController
+
+from . import common, contexts, exporting, intervals, recompute
 from .common import (
     PAGE_KIND_CURVE_COMPARISON,
     PAGE_KIND_EDC,
@@ -320,6 +334,245 @@ class GenericCurveProvider(_OneDimensionalPageProvider):
 # ---------------------------------------------------------------------------
 
 
+def _curves_line_style(style: Any) -> str:
+    mapping = {"solid": "-", "dashed": "--", "dotted": ":", "dashdot": "-."}
+    return mapping.get(str(getattr(style, "line_style", "solid") or "solid"), "-")
+
+
+def _curves_qt_button_name(button: Any) -> str:
+    try:
+        from PyQt5.QtCore import Qt
+
+        if button == Qt.LeftButton:
+            return "left"
+        if button == Qt.RightButton:
+            return "right"
+        if button == Qt.MiddleButton:
+            return "middle"
+    except Exception:
+        pass
+    return "none"
+
+
+def _curves_qt_pressed_button_name(event: Any) -> str:
+    getter = getattr(event, "buttons", None)
+    if callable(getter):
+        try:
+            buttons = getter()
+            from PyQt5.QtCore import Qt
+
+            for value, name in (
+                (Qt.LeftButton, "left"),
+                (Qt.RightButton, "right"),
+                (Qt.MiddleButton, "middle"),
+            ):
+                if buttons & value:
+                    return name
+        except Exception:
+            pass
+    return "none"
+
+
+def _curves_qt_modifiers(modifiers: Any) -> frozenset:
+    names = set()
+    try:
+        from PyQt5.QtCore import Qt
+
+        if modifiers & Qt.ShiftModifier:
+            names.add("shift")
+        if modifiers & Qt.ControlModifier:
+            names.add("ctrl")
+        if modifiers & Qt.AltModifier:
+            names.add("alt")
+    except Exception:
+        pass
+    return frozenset(names)
+
+
+def _curves_event_position(event: Any) -> Tuple[float, float]:
+    for name in ("localPos", "position", "pos"):
+        getter = getattr(event, name, None)
+        if not callable(getter):
+            continue
+        try:
+            point = getter()
+            return float(point.x()), float(point.y())
+        except Exception:
+            continue
+    return 0.0, 0.0
+
+
+def _draw_curves_overlay_items(axes: Any, items: Sequence[Any]) -> list:
+    """把 2D 叠加层原语按数据坐标画到 Matplotlib 坐标轴上，返回新建 artist。"""
+    from matplotlib.colors import to_rgba
+    from matplotlib.patches import Polygon as MplPolygon
+
+    artists = []
+    xlim = axes.get_xlim()
+    ylim = axes.get_ylim()
+    for item in items:
+        style = getattr(item, "style", None)
+        if style is None or not bool(getattr(style, "visible", True)):
+            continue
+        color = str(getattr(style, "color", "#ff8a00") or "#ff8a00")
+        alpha = float(getattr(style, "alpha", 1.0))
+        line_width = max(0.1, float(getattr(style, "line_width", 1.5)))
+        line_style = _curves_line_style(style)
+        z_order = float(getattr(style, "z_order", 50))
+        fill = bool(getattr(style, "fill", False))
+        try:
+            rgba = to_rgba(color, alpha=alpha)
+        except Exception:
+            rgba = (1.0, 0.54, 0.0, alpha)
+
+        if isinstance(item, (Point2D, Handle2D)):
+            ux, uy = float(item.data_xy[0]), float(item.data_xy[1])
+            if isinstance(item, Handle2D):
+                artist = axes.plot(
+                    [ux],
+                    [uy],
+                    marker="s" if style.square_handle else "o",
+                    markersize=(
+                        (8 if style.square_handle else 6.5)
+                        if style.outline_color
+                        else max(5.0, float(item.hit_radius_px) * 0.6)
+                    ),
+                    markerfacecolor=rgba if fill else "none",
+                    markeredgecolor=style.outline_color or rgba,
+                    markeredgewidth=(
+                        1.2 if (style.outline_color and style.square_handle) else line_width
+                    ),
+                    linestyle="None",
+                    zorder=z_order,
+                )[0]
+            else:
+                artist = axes.plot(
+                    [ux],
+                    [uy],
+                    marker="o",
+                    markersize=max(3.0, float(item.hit_radius_px) * 0.5),
+                    color=rgba,
+                    linestyle="None",
+                    zorder=z_order,
+                )[0]
+            artists.append(artist)
+        elif isinstance(item, (Polyline2D, Line2D)):
+            if isinstance(item, Line2D):
+                points = [item.start, item.end]
+                closed = False
+            else:
+                points = list(item.points)
+                closed = bool(item.closed)
+            xs = [float(point[0]) for point in points]
+            ys = [float(point[1]) for point in points]
+            if closed and xs:
+                xs.append(xs[0])
+                ys.append(ys[0])
+            artist = axes.plot(
+                xs,
+                ys,
+                color=rgba,
+                linewidth=line_width,
+                linestyle=line_style,
+                zorder=z_order,
+            )[0]
+            artists.append(artist)
+        elif isinstance(item, Polygon2D):
+            points = [(float(point[0]), float(point[1])) for point in item.points]
+            patch = MplPolygon(
+                points,
+                closed=True,
+                facecolor=rgba if fill else "none",
+                edgecolor=rgba,
+                linewidth=line_width,
+                linestyle=line_style,
+                zorder=z_order,
+            )
+            axes.add_patch(patch)
+            artists.append(patch)
+        elif isinstance(item, Rect2D):
+            x0, x1 = sorted((float(item.x0), float(item.x1)))
+            y0, y1 = sorted((float(item.y0), float(item.y1)))
+            patch = MplPolygon(
+                [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+                closed=True,
+                facecolor=rgba if fill else "none",
+                edgecolor=rgba,
+                linewidth=line_width,
+                linestyle=line_style,
+                zorder=z_order,
+            )
+            if style.outline_color:
+                from matplotlib import patheffects
+
+                patch.set_path_effects(
+                    [
+                        patheffects.Stroke(
+                            linewidth=line_width + 2, foreground=style.outline_color
+                        ),
+                        patheffects.Normal(),
+                    ]
+                )
+            axes.add_patch(patch)
+            artists.append(patch)
+        elif isinstance(item, Text2D):
+            ux, uy = float(item.data_xy[0]), float(item.data_xy[1])
+            text_kwargs: Dict[str, Any] = {
+                "color": rgba,
+                "fontsize": 10 if style.outline_color else 9,
+                "fontweight": "normal" if style.outline_color else "bold",
+                "va": "bottom",
+                "zorder": max(z_order, 100.0),
+            }
+            try:
+                from bandscope.ui import theme
+
+                families = getattr(theme, "MPL_FONT_FAMILIES", None)
+                if families:
+                    text_kwargs["fontfamily"] = families
+            except Exception:
+                pass
+            artist = axes.text(ux, uy, str(item.text), **text_kwargs)
+            if style.outline_color:
+                from matplotlib import patheffects
+
+                artist.set_path_effects(
+                    [
+                        patheffects.Stroke(linewidth=3, foreground=style.outline_color),
+                        patheffects.Normal(),
+                    ]
+                )
+            artists.append(artist)
+        elif isinstance(item, CurveOverlay2D):
+            artist = axes.plot(
+                np.asarray(item.x, dtype=np.float64),
+                np.asarray(item.y, dtype=np.float64),
+                color=rgba,
+                linewidth=line_width,
+                linestyle=line_style,
+                zorder=z_order,
+            )[0]
+            artists.append(artist)
+        elif isinstance(item, ImageOverlay2D):
+            ux0, ux1, uy0, uy1 = (float(value) for value in item.extent)
+            artist = axes.imshow(
+                np.asarray(item.array),
+                extent=(min(ux0, ux1), max(ux0, ux1), min(uy0, uy1), max(uy0, uy1)),
+                origin="lower",
+                aspect=axes.get_aspect(),
+                alpha=alpha,
+                interpolation="nearest",
+                zorder=z_order,
+            )
+            artists.append(artist)
+    try:
+        axes.set_xlim(xlim)
+        axes.set_ylim(ylim)
+    except Exception:
+        pass
+    return artists
+
+
 class CurvesViewController:
     """用 Matplotlib 画布呈现 1..N 条曲线的自定义页视图控制器。"""
 
@@ -344,6 +597,11 @@ class CurvesViewController:
         self.disposed = 0
         self._theme = ""
         self._focused = False
+        self._overlay_items: Tuple[Any, ...] = ()
+        self._overlay_artists: list = []
+        self._pointer_sink: Any = None
+        self._escape_sink: Any = None
+        self._event_bridge: Any = None
         self._build_widget(parent_widget)
         self.render()
 
@@ -361,6 +619,10 @@ class CurvesViewController:
         self._canvas = BandScopeFigureCanvas(self._figure)
         self._axes = self._figure.add_subplot(111)
         layout.addWidget(self._canvas)
+        self._curve_zoom = CurveZoomController(self._canvas, self._axes)
+        self._curve_zoom_page_key = ""
+        self._curve_zoom_captured = False
+        self._install_event_filter()
 
     def widget(self) -> Any:
         return getattr(self, "_widget", None)
@@ -389,7 +651,9 @@ class CurvesViewController:
         context = self._compute_context()
         axes = self._axes
         axes.clear()
+        self._overlay_artists = []
         if not isinstance(context, Mapping):
+            self._clear_curve_zoom()
             if getattr(self, "_canvas", None) is not None:
                 self._canvas.draw_idle()
             return
@@ -399,7 +663,9 @@ class CurvesViewController:
             axes.set_facecolor(theme.CANVAS_BG)
             text_color = theme.TEXT_1
             grid_color = theme.BORDER_HEX
+            font_family = theme.MPL_FONT_FAMILIES
         except Exception:
+            font_family = "sans-serif"
             axes.set_facecolor("#1b1d21")
             text_color = "#e6e6e6"
             grid_color = "#3a3d42"
@@ -407,6 +673,7 @@ class CurvesViewController:
         params = page_params(self._page)
         flip = bool(params.get("e_flipped", False)) and str(context.get("x_axis_key") or "") == "E"
         curves = [context] if context.get("view") == "1d" else list(context.get("curves") or ())
+        series = []
         for index, curve in enumerate(curves):
             if not isinstance(curve, Mapping):
                 continue
@@ -423,17 +690,355 @@ class CurvesViewController:
                 linewidth=1.6,
                 label=str(curve.get("label") or ""),
             )
-        axes.set_title(str(context.get("title") or getattr(self._page, "title", "") or ""), color=text_color, fontsize=10)
-        axes.set_xlabel(str(context.get("xlabel") or ""), color=text_color)
-        axes.set_ylabel(str(context.get("ylabel") or ""), color=text_color)
+            series.append((x_values, y_values))
+        title = str(context.get("title") or getattr(self._page, "title", "") or "")
+        axes.set_title(title, color=text_color, fontsize=10, fontfamily=font_family)
+        axes.set_xlabel(str(context.get("xlabel") or ""), color=text_color, fontfamily=font_family)
+        axes.set_ylabel(str(context.get("ylabel") or ""), color=text_color, fontfamily=font_family)
         axes.tick_params(colors=text_color, labelsize=8)
         axes.grid(True, color=grid_color, linewidth=0.5, alpha=0.35)
         for spine in axes.spines.values():
             spine.set_color(grid_color)
         if len(curves) > 1:
-            axes.legend(fontsize=8, frameon=False, labelcolor=text_color)
+            axes.legend(prop={"family": font_family, "size": 8}, frameon=False, labelcolor=text_color)
+        self._capture_curve_zoom_baseline(series)
         if getattr(self, "_canvas", None) is not None:
-            self._canvas.draw_idle()
+            try:
+                self._canvas.draw()
+            except Exception:
+                pass
+        self._redraw_overlays()
+
+    # ---- 曲线页缩放 / 平移 / 缩略图（可选能力；画布服务按 hasattr 探测） ----
+    def _capture_curve_zoom_baseline(self, series: Any) -> None:
+        """采集缩放基线（首次 / 换页复位，同页刷新保留倍率）。"""
+        page_key = str(getattr(self._page, "page_id", "") or "")
+        new_page = (not self._curve_zoom_captured) or page_key != self._curve_zoom_page_key
+        self._curve_zoom_page_key = page_key
+        self._curve_zoom_captured = True
+        try:
+            self._curve_zoom.capture_baseline(new_page=new_page, series=series)
+        except Exception:  # noqa: BLE001 - 缩放不可用不得影响曲线绘制
+            pass
+
+    def _clear_curve_zoom(self) -> None:
+        self._curve_zoom_captured = False
+        self._curve_zoom_page_key = ""
+        try:
+            self._curve_zoom.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def curve_zoom_snapshot(self) -> Dict[str, Any]:
+        return self._curve_zoom.snapshot()
+
+    def set_curve_zoom_ratio(self, ratio_x: Any, ratio_y: Any) -> bool:
+        """写入横 / 纵轴放大倍率；本视图当前没有曲线时返回 False。"""
+        if not self._curve_zoom.available():
+            return False
+        self._curve_zoom.set_ratio(ratio_x, ratio_y)
+        return True
+
+    def reset_curve_zoom(self) -> bool:
+        """回到放大前的视图；本视图当前没有曲线时返回 False。"""
+        if not self._curve_zoom.available():
+            return False
+        self._curve_zoom.reset()
+        return True
+
+    def set_curve_zoom_listener(self, listener: Any) -> None:
+        self._curve_zoom.set_listener(listener)
+
+    # ---- 自定义页工具通道（PageViewController 可选钩子） ----------------
+    @property
+    def overlay_artists(self) -> Tuple[Any, ...]:
+        return tuple(self._overlay_artists)
+
+    def set_overlay_items(self, items: Any) -> None:
+        self._overlay_items = tuple(items or ())
+        self._redraw_overlays()
+
+    def _clear_overlay_artists(self) -> None:
+        for artist in self._overlay_artists:
+            try:
+                remove = getattr(artist, "remove", None)
+                if callable(remove):
+                    remove()
+            except Exception:
+                pass
+        self._overlay_artists = []
+
+    def _redraw_overlays(self) -> None:
+        if self.disposed:
+            return
+        axes = getattr(self, "_axes", None)
+        canvas = getattr(self, "_canvas", None)
+        if axes is None:
+            return
+        had_artists = bool(self._overlay_artists)
+        self._clear_overlay_artists()
+        if not self._overlay_items:
+            if had_artists and canvas is not None:
+                try:
+                    canvas.draw_idle()
+                except Exception:
+                    pass
+            return
+        try:
+            self._overlay_artists = _draw_curves_overlay_items(axes, self._overlay_items)
+        except Exception:
+            self._overlay_artists = []
+        if canvas is not None:
+            try:
+                canvas.draw_idle()
+            except Exception:
+                pass
+
+    # ---- 视口 ↔ 数据坐标映射（与 PointerEvent2D.viewport_xy 同口径） ----
+    def _pixel_ratio(self) -> float:
+        canvas = getattr(self, "_canvas", None)
+        getter = getattr(canvas, "devicePixelRatioF", None) if canvas is not None else None
+        try:
+            ratio = float(getter()) if callable(getter) else 1.0
+        except Exception:
+            ratio = 1.0
+        return ratio if ratio > 0.0 else 1.0
+
+    def _figure_size_px(self) -> Tuple[float, float]:
+        figure = getattr(self, "_figure", None)
+        if figure is not None:
+            try:
+                width_in, height_in = figure.get_size_inches()
+                dpi = float(figure.dpi)
+                if float(width_in) > 0.0 and float(height_in) > 0.0 and dpi > 0.0:
+                    return float(width_in) * dpi, float(height_in) * dpi
+            except Exception:
+                pass
+        canvas = getattr(self, "_canvas", None)
+        ratio = self._pixel_ratio()
+        try:
+            return float(canvas.width()) * ratio, float(canvas.height()) * ratio
+        except Exception:
+            return 0.0, 0.0
+
+    def _viewport_to_display(self, vx: float, vy: float) -> Tuple[float, float]:
+        ratio = self._pixel_ratio()
+        _width, height = self._figure_size_px()
+        return float(vx) * ratio, height - float(vy) * ratio
+
+    def _display_to_viewport(self, px: float, py: float) -> Tuple[float, float]:
+        ratio = self._pixel_ratio()
+        _width, height = self._figure_size_px()
+        return float(px) / ratio, (height - float(py)) / ratio
+
+    def _ensure_renderer(self) -> Any:
+        canvas = getattr(self, "_canvas", None)
+        if canvas is None:
+            return None
+        getter = getattr(canvas, "get_renderer", None)
+        renderer = None
+        try:
+            if callable(getter):
+                renderer = getter()
+        except Exception:
+            renderer = None
+        if renderer is None:
+            try:
+                canvas.draw()
+            except Exception:
+                return None
+            try:
+                if callable(getter):
+                    renderer = getter()
+            except Exception:
+                renderer = None
+            if renderer is None:
+                renderer = getattr(canvas, "renderer", None)
+        return renderer
+
+    def _in_axes(self, vx: float, vy: float) -> bool:
+        axes = getattr(self, "_axes", None)
+        if axes is None:
+            return False
+        px, py = self._viewport_to_display(vx, vy)
+        try:
+            renderer = self._ensure_renderer()
+            if renderer is None:
+                return False
+            bbox = axes.get_window_extent(renderer)
+        except Exception:
+            return False
+        eps = 1e-7
+        return bool(
+            bbox.x0 - eps <= px <= bbox.x1 + eps
+            and bbox.y0 - eps <= py <= bbox.y1 + eps
+        )
+
+    def _viewport_to_data(
+        self, vx: float, vy: float, *, require_axes: bool
+    ) -> Optional[Tuple[float, float]]:
+        import math
+
+        axes = getattr(self, "_axes", None)
+        if axes is None:
+            return None
+        try:
+            if require_axes and not self._in_axes(vx, vy):
+                return None
+            self._ensure_renderer()
+            px, py = self._viewport_to_display(vx, vy)
+            inverse = axes.transData.inverted()
+            x, y = inverse.transform((px, py))
+        except Exception:
+            return None
+        x_value, y_value = float(x), float(y)
+        if not (math.isfinite(x_value) and math.isfinite(y_value)):
+            return None
+        return x_value, y_value
+
+    def map_viewport_to_data(self, vx: float, vy: float) -> Optional[Tuple[float, float]]:
+        return self._viewport_to_data(float(vx), float(vy), require_axes=True)
+
+    def map_viewport_to_data_unconstrained(
+        self, vx: float, vy: float
+    ) -> Optional[Tuple[float, float]]:
+        return self._viewport_to_data(float(vx), float(vy), require_axes=False)
+
+    def map_data_to_viewport(self, x: float, y: float) -> Optional[Tuple[float, float]]:
+        import math
+
+        axes = getattr(self, "_axes", None)
+        if axes is None:
+            return None
+        try:
+            self._ensure_renderer()
+            px, py = axes.transData.transform((float(x), float(y)))
+            vx, vy = self._display_to_viewport(float(px), float(py))
+        except Exception:
+            return None
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            return None
+        return vx, vy
+
+    def pixel_tolerance_data(
+        self, vx: float, vy: float, *, half_pixel: float = 0.5
+    ) -> Tuple[float, float]:
+        base = self._viewport_to_data(float(vx), float(vy), require_axes=False)
+        along_x = self._viewport_to_data(
+            float(vx) + float(half_pixel), float(vy), require_axes=False
+        )
+        along_y = self._viewport_to_data(
+            float(vx), float(vy) + float(half_pixel), require_axes=False
+        )
+        if base is None or along_x is None or along_y is None:
+            return 0.0, 0.0
+        dx = max(abs(along_x[0] - base[0]), abs(along_y[0] - base[0]))
+        dy = max(abs(along_x[1] - base[1]), abs(along_y[1] - base[1]))
+        if not (np.isfinite(dx) and np.isfinite(dy)):
+            return 0.0, 0.0
+        return float(dx), float(dy)
+
+    # ---- 指针事件转发与 Esc --------------------------------------------
+    def set_pointer_sink(self, dispatch: Any, escape: Any = None) -> None:
+        self._pointer_sink = dispatch if callable(dispatch) else None
+        self._escape_sink = escape if callable(escape) else None
+
+    def _install_event_filter(self) -> None:
+        canvas = getattr(self, "_canvas", None)
+        if canvas is None:
+            return
+        try:
+            from PyQt5.QtCore import QObject, Qt
+
+            controller = self
+
+            class _CurvesEventBridge(QObject):
+                def eventFilter(self, watched, event):  # noqa: N802 - Qt 命名
+                    try:
+                        return bool(controller._filter_qt_event(watched, event))
+                    except Exception:
+                        return False
+
+            self._event_bridge = _CurvesEventBridge(canvas)
+            canvas.setFocusPolicy(Qt.StrongFocus)
+            canvas.installEventFilter(self._event_bridge)
+        except Exception:
+            self._event_bridge = None
+
+    def _detach_event_filter(self) -> None:
+        canvas = getattr(self, "_canvas", None)
+        bridge = getattr(self, "_event_bridge", None)
+        self._event_bridge = None
+        if canvas is not None and bridge is not None:
+            try:
+                canvas.removeEventFilter(bridge)
+            except Exception:
+                pass
+        if bridge is not None:
+            try:
+                bridge.setParent(None)
+                bridge.deleteLater()
+            except Exception:
+                pass
+
+    def _filter_qt_event(self, watched: Any, event: Any) -> bool:
+        canvas = getattr(self, "_canvas", None)
+        if self.disposed or canvas is None or watched is not canvas:
+            return False
+        try:
+            from PyQt5.QtCore import QEvent, Qt
+
+            event_type = event.type()
+            if event_type == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                if callable(self._escape_sink):
+                    return bool(self._escape_sink())
+                return False
+            if event_type == QEvent.MouseButtonPress:
+                # 与内置渲染面一致：右键按下留给上下文菜单，不派发给工具。
+                if event.button() == Qt.RightButton:
+                    return False
+                phase = "press"
+            elif event_type == QEvent.MouseButtonDblClick:
+                phase = "double_click"
+            elif event_type == QEvent.MouseMove:
+                phase = "move"
+            elif event_type == QEvent.MouseButtonRelease:
+                phase = "release"
+            elif event_type == QEvent.Wheel:
+                phase = "wheel"
+            else:
+                return False
+            sink = self._pointer_sink
+            if not callable(sink):
+                return False
+            if phase in ("press", "double_click"):
+                try:
+                    canvas.setFocus()
+                except Exception:
+                    pass
+            vx, vy = _curves_event_position(event)
+            if phase in ("press", "double_click", "release"):
+                button = _curves_qt_button_name(event.button())
+            elif phase == "move":
+                button = _curves_qt_pressed_button_name(event)
+            else:
+                button = "none"
+            modifiers = _curves_qt_modifiers(event.modifiers())
+            wheel_delta = 0.0
+            if phase == "wheel":
+                try:
+                    wheel_delta = float(event.angleDelta().y()) / 120.0
+                except Exception:
+                    wheel_delta = 0.0
+            action = sink(phase, button, modifiers, (vx, vy), wheel_delta)
+            if action is EventAction.CONSUME:
+                return True
+            try:
+                return EventAction(action) is EventAction.CONSUME
+            except Exception:
+                return False
+        except Exception:
+            return False
 
     def export_view_state(self) -> Optional[Dict[str, Any]]:
         return {"schema_version": 1, "view_id": self.view_id}
@@ -489,6 +1094,15 @@ class CurvesViewController:
         if self.disposed:
             return
         self.disposed += 1
+        self._detach_event_filter()
+        try:
+            self._curve_zoom.dispose()
+        except Exception:  # noqa: BLE001
+            pass
+        self._overlay_items = ()
+        self._overlay_artists = []
+        self._pointer_sink = None
+        self._escape_sink = None
         try:
             if getattr(self, "_figure", None) is not None:
                 self._figure.clear()
@@ -672,6 +1286,48 @@ class SecondDerivativeProvider:
     surface_kind = "2d"
     _ctx: Any = None
 
+    def freeze_volume_params(self, page):
+        """供切片提供者保存的三维配方，排除体数组与显示状态。"""
+        params = page_params(page)
+        source = params.get("source_params")
+        if self.surface_kind_for(page) != "3d":
+            return None
+        if not isinstance(source, Mapping) or intervals.canonical_source_kind(params.get("source_page_kind")) != "home":
+            raise ValueError("旧三维二阶导页缺少来源参数，请从主页重新生成。")
+        recipe = {
+            "page_kind": self.page_kind, "page_id": page.page_id, "source_view": "3d",
+            "source_params": copy.deepcopy(source), "threshold": self._threshold(params),
+        }
+        for key in ("source_page_id", "source_page_kind", "source_rotation_angle", "derivative_axis"):
+            if key in params:
+                recipe[key] = params[key]
+        time_keys = ("frame_index", "time_range", "time_interval")
+        timing = params if any(params.get(key) is not None for key in time_keys) else source
+        for key in time_keys:
+            if key in timing:
+                recipe[key] = copy.deepcopy(timing[key])
+        return recipe
+
+    def compute_frozen_volume(self, consumer, data, recipe, settings):
+        """重放三维二阶导，再由切片提供者沿轴积分或采样路径。"""
+        if (intervals.canonical_source_kind(recipe.get("source_page_kind")) != "home"
+                or not isinstance(recipe.get("source_params"), Mapping)
+                or recipe.get("derivative_axis") not in SPATIAL_KEYS
+                or "threshold" not in recipe or not recipe.get("page_id")):
+            raise ValueError("三维二阶导来源参数不完整，请重新生成切片。")
+        params = dict(recipe)
+        source = dict(recipe["source_params"])
+        for key in ("time_interval", "time_range", "frame_index"):
+            source[key] = params[key] = settings.get(key)
+        params["source_params"] = source
+        info = recompute.recompute_second_derivative_context(
+            consumer, params, data, ctx=self._ctx, force=True
+        )
+        if not info or info.get("view") != "3d":
+            raise ValueError("三维二阶导重算失败，已停止生成下游切片。")
+        volume = self._volume_snapshot(consumer, params, info)
+        return recompute.apply_ancestor_denoise(self._ctx, consumer, recipe["page_id"], volume)
+
     def _denoised_derivative_info(self, page: Any, info: Mapping[str, Any]) -> Dict[str, Any]:
         out = dict(info)
         if self._ctx is None or page is None:
@@ -715,8 +1371,8 @@ class SecondDerivativeProvider:
                     source_id=str(getattr(page, "source_id", "") or ""),
                     array=arr2,
                     axes=(
-                        common.make_axis_spec("X", out["x_values"]),
-                        common.make_axis_spec("Y", out["y_values"]),
+                        common.make_axis_spec((out.get("plot_axes") or {}).get("x_key", "X"), out["x_values"]),
+                        common.make_axis_spec("E", out["y_values"]),
                     ),
                     data_generation=0,
                     page_id=pid,
@@ -800,20 +1456,20 @@ class SecondDerivativeProvider:
 
     def derivative_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
         params = page_params(page)
+        frozen = params.get("derivative_snapshot")
+        has_snapshot = isinstance(frozen, Mapping) and frozen.get("data") is not None
         if data is not None:
-            from . import recompute
-
-            try:
-                recomputed = recompute.recompute_second_derivative_context(
-                    page, params, data, cancel
-                )
-            except Exception:
-                recomputed = None
+            recomputed = recompute.recompute_second_derivative_context(
+                page, params, data, cancel, ctx=self._ctx, force=not has_snapshot
+            )
             if recomputed is not None:
                 return recomputed
+            if intervals.time_override_interval(params) is not None:
+                raise ValueError("此二阶导页缺少重算所需的来源参数，无法应用新的时间区间。")
+            if not has_snapshot and params.get("source_page_kind") in recompute.SLICE_KINDS:
+                raise ValueError("无法还原二阶导来源，请重新生成切片。")
         threshold = self._threshold(params)
-        frozen = params.get("derivative_snapshot")
-        if isinstance(frozen, Mapping) and frozen.get("data") is not None:
+        if has_snapshot:
             if str(frozen.get("view") or "") == "3d":
                 return self._frozen_3d_context(frozen, params, threshold)
             data_xy = np.asarray(frozen.get("data"), dtype=np.float64)
@@ -822,6 +1478,7 @@ class SecondDerivativeProvider:
             if data_xy.ndim != 2 or data_xy.shape != (x_values.size, y_values.size):
                 raise ValueError("冻结二阶导数据形状与坐标不一致。")
             return {
+                "path_metadata": frozen.get("path_metadata"),
                 "data_xy": data_xy,
                 "x_values": x_values,
                 "y_values": y_values,
@@ -994,11 +1651,14 @@ class SecondDerivativeProvider:
         if resolved is None:
             return None
         source_kind, axis_index, role = resolved
-        space = intervals.spatial_space_from_axes(axes, role)
+        source_params = params["source_params"]
+        calibration = (source_params.get("frozen_spatial_axes") or {}).get(role)
+        if calibration:
+            space = intervals.axis_space_from_spec(common.make_axis_spec(role, **calibration), key=role)
+        else:
+            space = intervals.spatial_space_from_axes(axes, role)
         if space is None:
             return None
-        source_params = params.get("source_params")
-        source_params = source_params if isinstance(source_params, Mapping) else {}
         interval = self._read_axis_interval(params, source_params, space, role)
 
         def write(new_interval, _space=space, _role=role, _source_kind=source_kind):
@@ -1050,17 +1710,57 @@ class SecondDerivativeProvider:
                 return None
             source_params = params.get("source_params")
             source_params = source_params if isinstance(source_params, Mapping) else None
-            editable = bool(
-                source_params is not None
-                and intervals.canonical_source_kind(params.get("source_page_kind")) is not None
-            )
             interval = intervals.read_time_interval(
                 params, space, fallback_params=source_params
             )
-            return intervals.make_time_binding(kind, space, interval, editable=editable)
+            # 历史页也能读取原快照，提交区间时若缺少来源会报告具体错误。
+            return intervals.make_time_binding(kind, space, interval, editable=True)
         if kind == INTERVAL_KIND_AXIS:
             return self._axis_interval_binding(page, axes, params)
         return None
+
+    @staticmethod
+    def _volume_snapshot(page, params, info):
+        derivative_axis = str(info.get("derivative_axis") or "E")
+
+        def _axis_label(label: Any, unit: Any) -> str:
+            return axis_label_text(type("_A", (), {"label": label, "unit": unit})())
+
+        base_meta = {
+            "derivative_axis": derivative_axis,
+            "threshold": float(info["threshold"]),
+            "xlabel": _axis_label(info["x_label"], info["x_unit"]),
+            "ylabel": _axis_label(info["y_label"], info["y_unit"]),
+            "zlabel": _axis_label(info["e_label"], info["e_unit"]),
+            "x_unit": info["x_unit"],
+            "y_unit": info["y_unit"],
+            "e_unit": info["e_unit"],
+        }
+        if "page_denoise_applied_id" in info:
+            base_meta["page_denoise_applied_id"] = info["page_denoise_applied_id"]
+        if "denoise_execution" in info:
+            base_meta["denoise_execution"] = copy.deepcopy(info["denoise_execution"])
+        metadata = build_display_metadata(params, base=base_meta)
+        x_axis = common.make_axis_spec(
+            "X", info["coords"]["X"], label=info["x_label"], unit=info["x_unit"]
+        )
+        y_axis = common.make_axis_spec(
+            "Y", info["coords"]["Y"], label=info["y_label"], unit=info["y_unit"]
+        )
+        e_axis = common.make_axis_spec(
+            "E", info["coords"]["E"], label=info["e_label"], unit=info["e_unit"]
+        )
+        return DataSnapshot(
+            scope=DataScope.DISPLAYED_CURRENT,
+            kind=DataKind.VOLUME_3D,
+            source_id=str(getattr(page, "source_id", "") or ""),
+            array=np.ascontiguousarray(np.asarray(info["data"], dtype=np.float64)),
+            axes=(x_axis, y_axis, e_axis),
+            data_generation=0,
+            page_id=str(getattr(page, "page_id", "") or "") or None,
+            rotation_deg=float(params.get("source_rotation_angle", 0.0) or 0.0),
+            metadata=metadata,
+        )
 
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         if cancel is not None:
@@ -1072,44 +1772,7 @@ class SecondDerivativeProvider:
         if str(info.get("view") or "") == "3d":
             params = page_params(page)
 
-            def _axis_label(label: Any, unit: Any) -> str:
-                return axis_label_text(type("_A", (), {"label": label, "unit": unit})())
-
-            base_meta = {
-                "derivative_axis": derivative_axis,
-                "threshold": float(info["threshold"]),
-                "xlabel": _axis_label(info["x_label"], info["x_unit"]),
-                "ylabel": _axis_label(info["y_label"], info["y_unit"]),
-                "zlabel": _axis_label(info["e_label"], info["e_unit"]),
-                "x_unit": info["x_unit"],
-                "y_unit": info["y_unit"],
-                "e_unit": info["e_unit"],
-            }
-            if "page_denoise_applied_id" in info:
-                base_meta["page_denoise_applied_id"] = info["page_denoise_applied_id"]
-            if "denoise_execution" in info:
-                base_meta["denoise_execution"] = copy.deepcopy(info["denoise_execution"])
-            metadata = build_display_metadata(params, base=base_meta)
-            x_axis = common.make_axis_spec(
-                "X", info["coords"]["X"], label=info["x_label"], unit=info["x_unit"]
-            )
-            y_axis = common.make_axis_spec(
-                "Y", info["coords"]["Y"], label=info["y_label"], unit=info["y_unit"]
-            )
-            e_axis = common.make_axis_spec(
-                "E", info["coords"]["E"], label=info["e_label"], unit=info["e_unit"]
-            )
-            return DataSnapshot(
-                scope=DataScope.DISPLAYED_CURRENT,
-                kind=DataKind.VOLUME_3D,
-                source_id=str(getattr(page, "source_id", "") or ""),
-                array=np.ascontiguousarray(np.asarray(info["data"], dtype=np.float64)),
-                axes=(x_axis, y_axis, e_axis),
-                data_generation=0,
-                page_id=str(getattr(page, "page_id", "") or "") or None,
-                rotation_deg=float(params.get("source_rotation_angle", 0.0) or 0.0),
-                metadata=metadata,
-            )
+            return self._volume_snapshot(page, params, info)
         base_meta = {
             "derivative_axis": derivative_axis,
             "threshold": float(info["threshold"]),
@@ -1128,22 +1791,29 @@ class SecondDerivativeProvider:
             base_meta["page_denoise_applied_id"] = info["page_denoise_applied_id"]
         if "denoise_execution" in info:
             base_meta["denoise_execution"] = copy.deepcopy(info["denoise_execution"])
+        horizontal = (info.get("plot_axes") or {}).get("x_key") or "X"
+        base_meta["source_plot_axes"] = {"x_key": horizontal, "y_key": "E"}
+        if horizontal == "K":
+            base_meta.update(info.get("path_metadata") or {})
+            if base_meta.get("path_show_guides"):
+                base_meta["x_axis_guides"] = base_meta.get("path_node_k", [])
+        # 裁剪模型使用 X/Y/E 的三轴格点。路径距离仅在内部映射到 X。
+        grid_key = "Y" if horizontal == "Y" else "X"
         return contexts.render_map_from_context(
             page,
             info["data_xy"],
             coords={
-                "X": np.asarray(info["x_values"], dtype=np.float64),
-                "Y": np.asarray(info["y_values"], dtype=np.float64),
-                "E": np.arange(1, dtype=np.float64),
+                grid_key: np.asarray(info["x_values"], dtype=np.float64),
+                "E": np.asarray(info["y_values"], dtype=np.float64),
             },
-            x_key="X",
-            y_key="Y",
+            x_key=grid_key,
+            y_key="E",
             x_label=info["x_label"],
             x_unit=info["x_unit"],
             y_label=info["y_label"],
             y_unit=info["y_unit"],
-            x_role="X",
-            y_role="Y",
+            x_role=horizontal,
+            y_role="E",
             source_id=str(getattr(page, "source_id", "") or ""),
             data_generation=0,
             base_metadata=base_meta,
@@ -1180,6 +1850,9 @@ class SecondDerivativeProvider:
         }
 
     def publication_snapshot(self, page: Any, data: Any = None):
+        if page_params(page).get("source_page_kind") == "builtin:path_slice":
+            # 交由导出服务从 K–E 渲染模型冻结路径标记及分段信息。
+            return None
         snapshot = self.compute_render_model(page, data, None)
         return exporting.build_2d_publication_snapshot(page, snapshot, data)
 
@@ -1208,6 +1881,7 @@ class SecondDerivativeProvider:
                 "x": np.asarray(info["x_values"], dtype=np.float64),
                 "y": np.asarray(info["y_values"], dtype=np.float64),
                 "data": np.asarray(info["data_xy"], dtype=np.float64),
+                "path_metadata": info.get("path_metadata"),
                 "xlabel": x_label,
                 "ylabel": y_label,
                 "value_label": "Second derivative",

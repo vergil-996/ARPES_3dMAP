@@ -152,8 +152,10 @@ def context_from_snapshot(
             return context
         return context
     if snapshot.kind is DataKind.MAP_2D and array.ndim == 2:
+        from bandscope.rendering.drawing_geometry import display_map
+
         x_key, y_key = _axis_roles(snapshot)
-        data_xy = np.ascontiguousarray(array.T)
+        data_xy = np.ascontiguousarray(display_map(snapshot).array.T)
         missing = next(key for key in SPATIAL_KEYS if key not in (x_key, y_key))
         full_shape = tuple(int(coords[role].size) for role in SPATIAL_KEYS)
         context = {
@@ -683,6 +685,7 @@ def _curve_context_base(
         "ylabel": str(ylabel or "Intensity (a.u.)"),
         "x_axis_key": str(x_axis_key or ""),
         "curve_id": str(curve_id or "main"),
+        "_source_recomputed": False,
     }
 
 
@@ -704,7 +707,9 @@ def build_edc_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any
             except Exception:
                 recomputed = None
             if recomputed is not None:
-                return recomputed
+                marked = dict(recomputed)
+                marked["_source_recomputed"] = True
+                return marked
     saved = normalize_curve_snapshot(params.get("base_curve"))
     if saved is not None:
         context = _curve_context_base(
@@ -808,7 +813,9 @@ def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[st
         except Exception:
             recomputed = None
         if recomputed is not None:
-            return _replay_1d_context(recomputed, params)
+            marked = dict(recomputed)
+            marked["_source_recomputed"] = True
+            return _replay_1d_context(marked, params)
     measured = params.get("measured_scan")
     if isinstance(measured, Mapping) and measured.get("x") is not None and measured.get("y") is not None:
         context = _curve_context_base(
@@ -841,6 +848,7 @@ def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[st
             x_axis_key="delay",
             source_title=str(params.get("source_title") or ""),
         )
+        context["_source_recomputed"] = True
         return _replay_1d_context(context, params)
     raise ValueError("Slice-DOS 页面缺少冻结曲线与来源页信息。")
 
@@ -858,7 +866,9 @@ def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[s
             except Exception:
                 recomputed = None
             if recomputed is not None:
-                return recomputed
+                marked = dict(recomputed)
+                marked["_source_recomputed"] = True
+                return marked
     saved = normalize_curve_snapshot(params.get("base_curve"))
     if saved is not None:
         context = _curve_context_base(
@@ -889,6 +899,7 @@ def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[s
             x_axis_key="E",
             source_title=str(params.get("source_title") or ""),
         )
+        context["_source_recomputed"] = True
         return _replay_1d_context(context, params)
     raise ValueError("Energy-DOS 页面缺少冻结曲线与来源页信息。")
 
@@ -906,7 +917,9 @@ def build_generic_curve_context(page: Any, data: Any = None) -> Dict[str, Any]:
             except Exception:
                 recomputed = None
             if recomputed is not None:
-                return recomputed
+                marked = dict(recomputed)
+                marked["_source_recomputed"] = True
+                return marked
     snapshot = normalize_curve_snapshot(params.get("base_curve"))
     if snapshot is None:
         raise ValueError("通用曲线结果页缺少有效的曲线快照。")
@@ -964,6 +977,7 @@ def _comparison_kind_for_page(page: Any, params: Mapping[str, Any]) -> str:
 
 def build_curve_comparison_context(page: Any, cancel: Any = None, *, data: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    recomputed_used = False
     if data is not None:
         from .intervals import edc_recomputable, time_override_interval
 
@@ -980,6 +994,7 @@ def build_curve_comparison_context(page: Any, cancel: Any = None, *, data: Any =
                 updated_params["overlay_curves"] = list(recomputed["curves"][1:])
                 updated_params["curve_metadata"] = recomputed["curve_metadata"]
                 params = updated_params
+                recomputed_used = True
     comparison_kind = canonical_kind(params.get("comparison_kind"))
     if comparison_kind not in common.COMPARABLE_PAGE_KINDS:
         raise ValueError("比较页缺少可比较的源曲线类型。")
@@ -1029,11 +1044,13 @@ def build_curve_comparison_context(page: Any, cancel: Any = None, *, data: Any =
         context["curve_metadata"] = copy.deepcopy(list(metadata_items))
     if params.get("crop_regions"):
         context = common.apply_1d_crop_regions(context, params)
+    context["_source_recomputed"] = bool(recomputed_used)
     return context
 
 
 def build_log_curve_context(page: Any, cancel: Any = None, *, data: Any = None) -> Dict[str, Any]:
     params = page_params(page)
+    recomputed_used = False
     if data is not None:
         from .intervals import edc_recomputable, time_override_interval
 
@@ -1050,6 +1067,7 @@ def build_log_curve_context(page: Any, cancel: Any = None, *, data: Any = None) 
                 updated_params["overlay_curves"] = list(recomputed["curves"][1:])
                 updated_params["curve_metadata"] = recomputed["curve_metadata"]
                 params = updated_params
+                recomputed_used = True
     saved_curves = [params.get("base_curve"), *(params.get("overlay_curves") or ())]
     base_curve = normalize_curve_snapshot(saved_curves[0] if saved_curves else None)
     if base_curve is None:
@@ -1110,6 +1128,7 @@ def build_log_curve_context(page: Any, cancel: Any = None, *, data: Any = None) 
         context["curve_metadata"] = copy.deepcopy(list(metadata_items))
     if params.get("crop_regions"):
         context = common.apply_1d_crop_regions(context, params)
+    context["_source_recomputed"] = bool(recomputed_used)
     return context
 
 

@@ -712,6 +712,22 @@ class DisplayControlsSlotPlacementTests(unittest.TestCase):
                 "anchor:bottom.timeline": True,
                 "anchor:tool.rotation": True,
             },
+            "1d": {
+                "anchor:card.camera": False,
+                "anchor:card.levels": False,
+                "anchor:card.opacity": False,
+                "anchor:bottom.axis_interval": False,
+                "anchor:bottom.timeline": True,
+                "anchor:tool.rotation": True,
+            },
+            "custom": {
+                "anchor:card.camera": False,
+                "anchor:card.levels": False,
+                "anchor:card.opacity": False,
+                "anchor:bottom.axis_interval": False,
+                "anchor:bottom.timeline": True,
+                "anchor:tool.rotation": True,
+            },
             "empty": {
                 "anchor:card.camera": False,
                 "anchor:card.levels": False,
@@ -785,14 +801,14 @@ class DisplayControlsSlotPlacementTests(unittest.TestCase):
         assert_visible(
             "2d",
             expected={
-                "anchor:tool.reset": True,
+                "anchor:tool.reset": False,
                 "anchor:tool.flip": True,
             },
         )
         assert_visible(
             "2d",
             expected={
-                "anchor:tool.reset": True,
+                "anchor:tool.reset": False,
                 "anchor:tool.flip": True,
             },
             return_3d="page-3d",
@@ -800,7 +816,7 @@ class DisplayControlsSlotPlacementTests(unittest.TestCase):
         assert_visible(
             "1d",
             expected={
-                "anchor:tool.reset": True,
+                "anchor:tool.reset": False,
                 "anchor:tool.flip": True,
             },
         )

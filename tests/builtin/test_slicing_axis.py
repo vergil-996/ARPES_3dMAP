@@ -754,6 +754,219 @@ class SlicingAxisTests(unittest.TestCase):
             self.assertAlmostEqual(scene.interval.up, binding.interval.up)
         self.assertIsNone(self.plugin.axis_provider.slice_locator_scene(page, None))
 
+    def test_cropped_parent_locator_matches_parent_geometry(self):
+        """裁剪结果页生成的切片页：缩略图沿用父页的世界几何，不再拉伸填满盒框。"""
+        from bandscope.builtin.crop_selection.model import build_child_params
+        from bandscope.builtin.display_controls.render_support import resolve_render_spacing
+        from bandscope.core.crop_model import CropSelection
+        from bandscope.core.data_scope import ScopedSpatialArray
+        from bandscope.core.slice_locator_scene import SliceLocatorScene
+        from bandscope.rendering.drawing_geometry import drawing_lengths
+        from bandscope.rendering.slice_locator import prepare_locator_volume
+
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(data, shape=(6, 5, 8, 3), name="locator_crop.npz")
+        axes = {
+            str(axis.role): np.asarray(axis.values, dtype=float)
+            for axis in data.list_axes(source_id)
+        }
+        full_receipt = workspace.create_page(
+            "builtin:home", source_id=source_id, params={"frame_index": 0},
+            title="完整 3D", open_view=False, activate=False,
+        )
+        self.assertTrue(full_receipt.ok, full_receipt.message)
+        full_page = workspace.get_page(full_receipt.page_id)
+        region = CropSelection(
+            "3d", ("X", "Y", "E"),
+            (
+                *sorted((float(axes["X"][1]), float(axes["X"][3]))),
+                *sorted((float(axes["Y"][1]), float(axes["Y"][2]))),
+                *sorted((float(axes["E"][2]), float(axes["E"][5]))),
+            ),
+            False, "crop",
+        )
+        crop_receipt = workspace.create_page(
+            "builtin:home", source_id=source_id, parent_page_id=full_page.page_id,
+            params=build_child_params(full_page.provenance.get("params") or {}, region),
+            title="裁剪 - 完整 3D", open_view=False, activate=False,
+        )
+        self.assertTrue(crop_receipt.ok, crop_receipt.message)
+        crop_page = workspace.get_page(crop_receipt.page_id)
+
+        home_instance = self.runtime.active_instance("builtin.display_controls")
+        home_provider = next(
+            item for item in home_instance.context.contributions(EXT_PAGE_TYPES)
+            if str(getattr(item, "page_kind", "")) == "builtin:home"
+        )
+        parent_snapshot = home_provider.compute_render_model(crop_page, data, None)
+        parent_meta = dict(parent_snapshot.metadata or {})
+        parent_shape = tuple(int(size) for size in np.asarray(parent_snapshot.array).shape)
+        parent_bounds = tuple(int(value) for value in parent_meta["crop_bounds"])
+        parent_spacing = resolve_render_spacing(data, source_id, parent_meta, parent_shape)
+
+        receipt = self.plugin.runtime.create_axis_slice((1,), source_page=crop_page)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        scene = self.plugin.axis_provider.slice_locator_scene(page, data)
+        self.assertIsInstance(scene, SliceLocatorScene)
+        self.assertIsInstance(scene.volume, ScopedSpatialArray)
+
+        lengths = drawing_lengths(data, source_id)
+        _small, frame = prepare_locator_volume(scene.volume, lengths=lengths)
+        self.assertTrue(frame.is_cropped)
+        self.assertEqual(
+            frame.origin_index, (parent_bounds[0], parent_bounds[2], parent_bounds[4])
+        )
+        self.assertEqual(
+            frame.full_shape, tuple(int(value) for value in parent_meta["source_shape"][:3])
+        )
+        np.testing.assert_allclose(frame.spacing, parent_spacing)
+        locator_box = np.array([
+            (frame.extent_index[axis] - frame.origin_index[axis]) * frame.spacing[axis]
+            for axis in range(3)
+        ])
+        parent_box = np.array([
+            (parent_bounds[2 * axis + 1] - parent_bounds[2 * axis]) * parent_spacing[axis]
+            for axis in range(3)
+        ])
+        np.testing.assert_allclose(locator_box, parent_box)
+        # 不再是「拉伸填满整盒」：裁剪体的世界盒严格小于完整域的世界长度。
+        self.assertTrue(np.all(locator_box < np.asarray(lengths, dtype=float) - 1e-9))
+
+        # 轴空间换成完整域坐标：标记下标是全局下标，与裁剪坐标下的同一批采样点对应。
+        self.assertEqual(int(scene.space.coords.size), int(axes["Y"].size))
+        cropped_y = np.asarray(
+            next(axis for axis in parent_snapshot.axes if str(axis.role) == "Y").values,
+            dtype=float,
+        )
+        local_low, local_up = scene.interval.to_indices(cropped_y)
+        low, up = scene.interval.to_indices(scene.space.coords)
+        self.assertEqual(
+            (low, up),
+            (local_low + frame.origin_index[1], local_up + frame.origin_index[1]),
+        )
+
+    def test_single_layer_crop_parent_locator_matches_parent_geometry(self):
+        """单层裁剪（塌缩一根轴）的父页：缩略图同样沿用父页几何，不拉出厚度。"""
+        from bandscope.builtin.crop_selection.model import build_child_params
+        from bandscope.builtin.display_controls.render_support import resolve_render_spacing
+        from bandscope.core.crop_model import CropSelection
+        from bandscope.core.data_scope import ScopedSpatialArray
+        from bandscope.rendering.drawing_geometry import drawing_lengths
+        from bandscope.rendering.slice_locator import prepare_locator_volume
+
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(
+            data, shape=(6, 5, 8, 3), name="locator_single_layer.npz"
+        )
+        axes = {
+            str(axis.role): np.asarray(axis.values, dtype=float)
+            for axis in data.list_axes(source_id)
+        }
+        full_receipt = workspace.create_page(
+            "builtin:home", source_id=source_id, params={"frame_index": 0},
+            title="完整 3D", open_view=False, activate=False,
+        )
+        self.assertTrue(full_receipt.ok, full_receipt.message)
+        full_page = workspace.get_page(full_receipt.page_id)
+        region = CropSelection(
+            "3d", ("X", "Y", "E"),
+            (
+                *sorted((float(axes["X"][1]), float(axes["X"][3]))),
+                *sorted((float(axes["Y"][1]), float(axes["Y"][2]))),
+                float(axes["E"][3]), float(axes["E"][3]),
+            ),
+            False, "crop",
+        )
+        crop_receipt = workspace.create_page(
+            "builtin:home", source_id=source_id, parent_page_id=full_page.page_id,
+            params=build_child_params(full_page.provenance.get("params") or {}, region),
+            title="裁剪 - 完整 3D", open_view=False, activate=False,
+        )
+        self.assertTrue(crop_receipt.ok, crop_receipt.message)
+        crop_page = workspace.get_page(crop_receipt.page_id)
+
+        home_instance = self.runtime.active_instance("builtin.display_controls")
+        home_provider = next(
+            item for item in home_instance.context.contributions(EXT_PAGE_TYPES)
+            if str(getattr(item, "page_kind", "")) == "builtin:home"
+        )
+        parent_snapshot = home_provider.compute_render_model(crop_page, data, None)
+        parent_meta = dict(parent_snapshot.metadata or {})
+        parent_shape = tuple(int(size) for size in np.asarray(parent_snapshot.array).shape)
+        self.assertEqual(parent_shape, (3, 2, 1))
+        parent_bounds = tuple(int(value) for value in parent_meta["crop_bounds"])
+        parent_spacing = resolve_render_spacing(data, source_id, parent_meta, parent_shape)
+
+        receipt = self.plugin.runtime.create_axis_slice((1,), source_page=crop_page)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        scene = self.plugin.axis_provider.slice_locator_scene(page, data)
+        self.assertIsInstance(scene.volume, ScopedSpatialArray)
+        self.assertEqual(
+            tuple(int(size) for size in np.asarray(scene.volume).shape), (3, 2, 1)
+        )
+
+        lengths = drawing_lengths(data, source_id)
+        _small, frame = prepare_locator_volume(scene.volume, lengths=lengths)
+        self.assertTrue(frame.is_cropped)
+        self.assertEqual(
+            frame.origin_index, (parent_bounds[0], parent_bounds[2], parent_bounds[4])
+        )
+        self.assertEqual(
+            frame.extent_index, (parent_bounds[1], parent_bounds[3], parent_bounds[5])
+        )
+        np.testing.assert_allclose(frame.spacing, parent_spacing)
+        locator_box = np.array([
+            (frame.extent_index[axis] - frame.origin_index[axis]) * frame.spacing[axis]
+            for axis in range(3)
+        ])
+        parent_box = np.array([
+            (parent_bounds[2 * axis + 1] - parent_bounds[2 * axis]) * parent_spacing[axis]
+            for axis in range(3)
+        ])
+        np.testing.assert_allclose(locator_box, parent_box)
+        # 塌缩轴上厚度为零：缩略图与父页一致，不再被拉成有厚度的盒子。
+        self.assertAlmostEqual(float(locator_box[2]), 0.0)
+
+    def test_uncropped_locator_scene_stays_a_plain_volume(self):
+        from bandscope.core.data_scope import ScopedSpatialArray
+
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(data, shape=(6, 5, 8, 3), name="locator_plain.npz")
+        source = self.make_volume_page(workspace, source_id, {"frame_index": 0})
+        receipt = self.plugin.runtime.create_axis_slice((1,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        scene = self.plugin.axis_provider.slice_locator_scene(page, data)
+        self.assertNotIsInstance(scene.volume, ScopedSpatialArray)
+        self.assertEqual(int(scene.space.coords.size), 5)
+
+    def test_crop_bounds_setting_keeps_absolute_bounds_in_locator(self):
+        from bandscope.core.data_scope import ScopedSpatialArray
+        from bandscope.rendering.drawing_geometry import drawing_lengths
+        from bandscope.rendering.slice_locator import prepare_locator_volume
+
+        workspace, data, _canvas, _shell = self.boot()
+        _fixture, source_id = self.load_source(
+            data, shape=(6, 5, 8, 3), name="locator_crop_bounds.npz"
+        )
+        source = self.make_volume_page(
+            workspace, source_id, {"frame_index": 0, "crop_bounds": [1, 3, 1, 2, 2, 5]}
+        )
+        receipt = self.plugin.runtime.create_axis_slice((1,), source_page=source)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        page = workspace.get_page(receipt.page_id)
+        scene = self.plugin.axis_provider.slice_locator_scene(page, data)
+        self.assertIsInstance(scene.volume, ScopedSpatialArray)
+        self.assertEqual(tuple(int(size) for size in np.asarray(scene.volume).shape), (3, 2, 4))
+        _small, frame = prepare_locator_volume(
+            scene.volume, lengths=drawing_lengths(data, source_id)
+        )
+        self.assertEqual(frame.origin_index, (1, 1, 2))
+        self.assertEqual(frame.extent_index, (3, 2, 5))
+        self.assertEqual(frame.full_shape, (6, 5, 8))
+
     def test_square_xy_slice_levels_and_zero_calibration_keep_orientation(self):
         """方形 XY 切片（nx == ny）在零点定标与色阶调整后不得因形状相等跳过转置。"""
         from bandscope.builtin.calibration.snapshot import slice_zero_three_point

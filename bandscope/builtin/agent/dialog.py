@@ -2019,7 +2019,7 @@ class AgentDialog(QtWidgets.QDialog):
         # A round, borderless action button beside the context ring.
         self.go.setStyleSheet(self.go.styleSheet() + "QPushButton { border-radius: 13px;"
                               " border-color: transparent; }"
-                              "QPushButton:hover, QPushButton:focus { border-color: transparent; }")
+                              "QPushButton:hover { border-color: transparent; }")
         theme.set_button_icon(self.go, "ic_fluent_stop_regular" if stop else "ic_fluent_send_regular",
                               16, on_accent=not stop)
 

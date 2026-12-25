@@ -756,6 +756,7 @@ class SourceDenoisePipeline:
         has_4d = self._source_has_4d(source_id) if page_dim == "3d" else False
         return {
             "page_id": pid,
+            "page_kind": str(getattr(page, "page_kind", "") or ""),
             "page_dim": page_dim,
             "has_4d": bool(has_4d),
             "supported": page_dim in ("1d", "2d", "3d"),
@@ -790,6 +791,7 @@ class SourceDenoisePipeline:
             return {
                 "page_id": str(page_id),
                 "title": str(ctx.get("title") or page_id),
+                "page_kind": ctx.get("page_kind", ""),
                 "page_dim": str(ctx.get("page_dim") or "3d"),
                 "has_4d": bool(ctx.get("has_4d", False)),
                 "nodes": copy.deepcopy(pstate.committed_nodes),
@@ -1456,14 +1458,20 @@ class SourceDenoisePipeline:
         if pstate is None:
             return []
         chain_nodes: List[Dict[str, Any]] = []
-        # 1) 锁定祖先中所有 3D 祖先的已提交节点（按从根到父顺序串联）
+        # 派生体的去噪由结果页在求导后执行，不能同时提前作用到原始强度。
         for anc in reversed(pstate.locked_ancestors):
-            if str(anc.get("page_dim") or "") == "3d":
-                chain_nodes.extend(copy.deepcopy(anc.get("nodes") or ()))
-        # 2) 若本页是 3D 页，再拼接本页自己的已提交 3D/4D 节点
+            if anc.get("page_dim") != "3d" or not anc.get("nodes"):
+                continue
+            kind = anc.get("page_kind")
+            if not kind:  # 兼容未保存页型的锁定链
+                parent = self._get_page_record(str(anc.get("page_id") or ""))
+                kind = getattr(parent, "page_kind", "")
+            if kind not in _PAGE_KINDS_SECOND_DERIVATIVE:
+                chain_nodes.extend(copy.deepcopy(anc["nodes"]))
+        # 仅源体页的已提交节点参与源级变换。
         page = self._get_page_record(pid)
         dim = classify_page_denoise_dim(page) if page is not None else "3d"
-        if dim == "3d":
+        if dim == "3d" and getattr(page, "page_kind", "") not in _PAGE_KINDS_SECOND_DERIVATIVE:
             chain_nodes.extend(copy.deepcopy(pstate.committed_nodes))
         return chain_nodes
 

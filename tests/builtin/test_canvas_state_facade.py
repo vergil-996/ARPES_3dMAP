@@ -124,6 +124,7 @@ class CanvasStateFacadeTests(unittest.TestCase):
             "restore_view_limits",
             "render_quality_config",
             "show_3d_axes",
+            "show_view_axes",
             "view_camera_pose",
             "capture_camera_snapshot",
             "view_camera_lens",
@@ -181,6 +182,7 @@ class CanvasStateFacadeTests(unittest.TestCase):
         self.assertEqual(exported[0]["texts"]["X"], "Kx Custom")
         self.assertEqual(exported[0]["texts"]["Y"], "Ky Custom")
         self.assertIsInstance(self.facade.show_3d_axes(), bool)
+        self.assertIsInstance(self.facade.show_view_axes("missing"), bool)
         quality = self.facade.render_quality_config()
         self.assertTrue(quality is None or isinstance(quality, dict))
         self.assertIsNone(self.facade.export_view_state("missing"))

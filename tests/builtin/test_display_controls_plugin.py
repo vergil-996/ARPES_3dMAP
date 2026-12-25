@@ -149,7 +149,7 @@ class DisplayControlsActivationTests(unittest.TestCase):
             "anchor:card.levels": ("2d", "3d"),
             "anchor:card.opacity": ("3d",),
             "anchor:bottom.axis_interval": ("2d",),
-            "anchor:bottom.timeline": ("2d", "3d"),
+            "anchor:bottom.timeline": ("2d", "3d", "1d", "custom"),
         }
         for item in slots:
             if item.item_id in expected_kinds:
@@ -162,17 +162,26 @@ class DisplayControlsActivationTests(unittest.TestCase):
         for kind in ("3d", "2d", "1d", "custom"):
             self.assertTrue(rotation.when.matches(WorkspaceContext(view_kind=kind)), kind)
         self.assertFalse(rotation.when.matches(WorkspaceContext(view_kind="empty")))
-        # 重置/翻转：非空页面视图显示；重置仅 3D 启用。（显示坐标由 builtin.canvas 贡献）
-        for item_id in ("anchor:tool.reset", "anchor:tool.flip"):
-            for kind in ("3d", "2d", "1d", "custom"):
-                self.assertTrue(by_id[item_id].when.matches(WorkspaceContext(view_kind=kind)), (item_id, kind))
-            self.assertFalse(by_id[item_id].when.matches(WorkspaceContext(view_kind="empty")), item_id)
-        self.assertTrue(
-            by_id["anchor:tool.reset"].enabled_when.matches(WorkspaceContext(view_kind="3d"))
-        )
-        self.assertFalse(
-            by_id["anchor:tool.reset"].enabled_when.matches(WorkspaceContext(view_kind="2d"))
-        )
+        # 翻转：非空页面视图显示。（显示坐标由 builtin.canvas 贡献）
+        for kind in ("3d", "2d", "1d", "custom"):
+            self.assertTrue(
+                by_id["anchor:tool.flip"].when.matches(WorkspaceContext(view_kind=kind)), kind
+            )
+        self.assertFalse(by_id["anchor:tool.flip"].when.matches(WorkspaceContext(view_kind="empty")))
+        # 重置：只在 3D 视图显示并启用；2D 切片页与曲线页不再提供
+        # （曲线页的复位按钮由画布插件贡献）。
+        reset = by_id["anchor:tool.reset"]
+        self.assertTrue(reset.when.matches(WorkspaceContext(view_kind="3d")))
+        for kind in ("2d", "1d", "custom", "empty"):
+            self.assertFalse(reset.when.matches(WorkspaceContext(view_kind=kind)), kind)
+        self.assertTrue(reset.enabled_when.matches(WorkspaceContext(view_kind="3d")))
+        self.assertFalse(reset.enabled_when.matches(WorkspaceContext(view_kind="2d")))
+        # 显示平滑：只在 2D / 3D 视图显示。
+        smoothing = by_id["builtin.display_controls:smoothing"]
+        for kind in ("2d", "3d"):
+            self.assertTrue(smoothing.when.matches(WorkspaceContext(view_kind=kind)), kind)
+        for kind in ("1d", "custom", "empty"):
+            self.assertFalse(smoothing.when.matches(WorkspaceContext(view_kind=kind)), kind)
         # 专注画布仅多视图显示（>=2）。
         focus = by_id["anchor:tool.focus"]
         self.assertFalse(focus.when.matches(WorkspaceContext(view_kind="3d", view_count=1)))

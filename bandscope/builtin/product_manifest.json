@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "product": "BandScope",
   "contracts_version": "2.0-rc1",
-  "target_app_version": "2.1.0",
+  "target_app_version": "2.2.0",
   "note": "随附插件清单：Wave 1–4 已落地的 15 个随附插件全部 status=implemented。checksum 在 Wave 5 打包阶段补齐。",
   "core_services": [
     {
@@ -213,7 +213,13 @@
       "status": "implemented",
       "required": false,
       "owner": "R7-SpectralCalib",
-      "provides_services": []
+      "provides_services": [
+        {
+          "service_id": "builtin.spectral_analysis.curve_pages",
+          "version": "1.0",
+          "role": "extension"
+        }
+      ]
     },
     {
       "id": "builtin.calibration",

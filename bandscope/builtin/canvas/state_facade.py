@@ -15,7 +15,8 @@
 - `export_view_state(view_id: str) -> Optional[Dict[str, Any]]`
 - `export_view_limits(view_id: str) -> Optional[Dict[str, List[float]]]`
 - `render_quality_config() -> Optional[Dict[str, Any]]`
-- `show_3d_axes() -> bool`
+- `show_3d_axes() -> bool`（新建 3D 视图的默认值）
+- `show_view_axes(view_id: str) -> bool`（指定视图当前的坐标轴显示状态）
 - `view_camera_pose(view_id: str) -> Optional[Dict[str, float]]`
 - `capture_camera_snapshot(view_id: str) -> Optional[Dict[str, Any]]`
   （含 `view_angle` / `clipping_range`，见 `BuiltinSurface3D.camera_snapshot()`）
@@ -95,6 +96,9 @@ class CanvasStateFacade:
 
     def show_3d_axes(self) -> bool:
         return self._service.show_3d_axes()
+
+    def show_view_axes(self, view_id: str) -> bool:
+        return self._service.show_view_axes(view_id)
 
     # ---- 相机只读与恢复 -------------------------------------------------
     def view_camera_pose(self, view_id: str) -> Optional[Dict[str, float]]:

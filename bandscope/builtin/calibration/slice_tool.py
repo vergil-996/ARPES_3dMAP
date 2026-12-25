@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Interactive 2D slice calibration tool (three-point momentum & three-line axis)."""
+"""Interactive slice and 1D curve calibration (three-point momentum or three-line axis)."""
 from __future__ import annotations
 
+import copy
 import math
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from PyQt5.QtCore import QPoint, QRect
+import numpy as np
+from PyQt5.QtCore import QPoint, QRect, Qt
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QWidget
 
@@ -18,6 +21,7 @@ from bandscope.contracts.canvas import (
     OverlayStyle,
     Polygon2D,
 )
+from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.ui import theme
 from bandscope.ui.vector_icons import slanted_ruler_icon
 
@@ -25,13 +29,25 @@ from . import snapshot as snapshot_lib
 from .slice_geometry import (
     AXIS_HORIZONTAL,
     AXIS_VERTICAL,
+    CURVE_1D_PAGE_KINDS,
+    CURVE_PAGE_ONLY_NOTICE,
+    CURVE_PAGE_ROLLBACK_FAILED_NOTICE,
+    CURVE_PAGE_SERVICE_ID,
     MODE_THREE_LINE,
     MODE_THREE_POINT,
+    SINGLE_CURVE_PAGE_KINDS,
     SliceCalibrationContext,
+    build_curve_context,
+    build_path_slice_context,
     build_slice_context,
     choose_calibration_mode,
+    curve_page_from_service,
+    curve_page_from_snapshot,
+    curve_snapshot_axis_key,
     default_target_unit,
     is_axis_slice_snapshot,
+    is_curve_1d_snapshot,
+    is_path_slice_snapshot,
 )
 from .slice_popups import CoordinateBubble, SliceSpacingPopup, SliceZeroPopup
 
@@ -56,6 +72,22 @@ POLY_ZERO_ARROW = "cal:zero_arrow_poly"
 _COLOR_REF = "#3B82F6"
 _COLOR_REF_OUTLINE = "#FFFFFF"
 _COLOR_ZERO = "#F59E0B"
+
+
+_UNIT_LABEL_RE = re.compile(r"\(([^()]*)\)\s*$")
+
+
+def _apply_unit_to_label(label: Any, unit: Any) -> str:
+    """保留标签文字，只替换或去掉末尾括号中的单位（与曲线页服务写入口径一致）。"""
+    text = str(label or "").rstrip()
+    match = _UNIT_LABEL_RE.search(text)
+    base = (text[: match.start()] if match else text).rstrip()
+    unit_text = str(unit or "").strip()
+    if not unit_text:
+        return base
+    if not base:
+        return unit_text
+    return f"{base} ({unit_text})"
 
 
 def _fmt(value: float) -> str:
@@ -112,29 +144,34 @@ class _AxisLineDraft:
 
 
 class SliceCalibrationSession:
-    """Per-activation session state for one focused 2D axis slice."""
+    """Per-activation state for one focused slice or curve page."""
 
-    def __init__(self, view_id: str, page_id: str, context: SliceCalibrationContext) -> None:
+    def __init__(
+        self,
+        view_id: str,
+        page_id: str,
+        context: SliceCalibrationContext,
+        *,
+        visible_x: Optional[Tuple[float, float]] = None,
+    ) -> None:
         self.view_id = str(view_id)
         self.page_id = str(page_id)
         self.context = context
-        # Mode is frozen when entering the tool!
-        self.mode = choose_calibration_mode(context.plane, context.h_unit, context.v_unit)
-        if self.mode == MODE_THREE_POINT and not context.can_three_point:
-            self.mode = MODE_THREE_LINE
-        # Default active axis in three-line mode is vertical (if enabled).
-        if context.v_enabled:
-            self.active_axis = AXIS_VERTICAL
-        elif context.h_enabled:
-            self.active_axis = AXIS_HORIZONTAL
-        else:
-            self.active_axis = AXIS_VERTICAL
+        # 单轴页恒用三线，确认后即使单位改变也保持进入工具时的模式。
+        self.mode = (
+            choose_calibration_mode(context.plane, context.h_unit, context.v_unit)
+            if context.can_three_point else MODE_THREE_LINE
+        )
+        self.active_axis = AXIS_HORIZONTAL if context.h_enabled and not context.v_enabled else AXIS_VERTICAL
         self.three_point: Optional[_ThreePointDraft] = None
         self.axis_drafts: Dict[str, _AxisLineDraft] = {}
         self.drag_target: Optional[str] = None
-        self._init_drafts()
+        if self.mode == MODE_THREE_POINT:
+            self.three_point = self._three_point_draft()
+        else:
+            self._init_line_drafts(visible_x)
 
-    def _init_drafts(self) -> None:
+    def _three_point_draft(self) -> _ThreePointDraft:
         ctx = self.context
         x_min, x_max, y_min, y_max = ctx.display_bounds()
         hx0, hx1 = x_min + 0.28 * (x_max - x_min), x_min + 0.72 * (x_max - x_min)
@@ -146,7 +183,7 @@ class SliceCalibrationSession:
         _, phys_dist = ctx.measure_three_point(p1, p2)
         common_unit = default_target_unit(ctx.h_role, ctx.h_unit or ctx.v_unit)
         dist_text = _fmt(phys_dist)
-        self.three_point = _ThreePointDraft(
+        return _ThreePointDraft(
             p1_src=p1,
             p2_src=p2,
             zero_src=(zh, zv),
@@ -157,12 +194,24 @@ class SliceCalibrationSession:
             zero_h_text=_fmt(ctx.source_index_to_physical(AXIS_HORIZONTAL, zh)),
             zero_v_text=_fmt(ctx.source_index_to_physical(AXIS_VERTICAL, zv)),
         )
-        for axis_key in (AXIS_HORIZONTAL, AXIS_VERTICAL):
+
+    def _init_line_drafts(self, visible_x: Optional[Tuple[float, float]]) -> None:
+        ctx = self.context
+        axes = (AXIS_HORIZONTAL,) if ctx.curve_page is not None else (AXIS_HORIZONTAL, AXIS_VERTICAL)
+        for axis_key in axes:
             lo_idx, hi_idx = ctx.range_for(axis_key)
-            span = max(hi_idx - lo_idx, 1)
+            if axis_key == AXIS_HORIZONTAL and visible_x is not None:
+                # 缩放后进入定标，两条间距线仍应落在可见的能量区间内。
+                lo_idx, hi_idx = sorted(ctx.display_data_to_source_index(x, 0.0)[0] for x in visible_x)
+            span = hi_idx - lo_idx if ctx.curve_page is not None else max(hi_idx - lo_idx, 1)
             l1 = float(lo_idx) + 0.25 * span
             l2 = float(lo_idx) + 0.75 * span
             z = ctx.effective_zero_source_index(axis_key)
+            if ctx.curve_page is not None and min(abs(z - l1), abs(z - l2)) < 0.05 * span:
+                # 零点靠近默认间距线时，整体平移参考线，保留间距与真实零点。
+                shift = 0.125 * span if z < (lo_idx + hi_idx) / 2 else -0.125 * span
+                l1 += shift
+                l2 += shift
             _, gap_phys = ctx.measure_axis_lines(axis_key, l1, l2)
             gap_text = _fmt(gap_phys)
             unit = default_target_unit(ctx.role_for(axis_key), ctx.unit_for(axis_key))
@@ -308,8 +357,26 @@ class SliceCalibrationController:
             return owner, rect
         return self.runtime._main_window_parent(), None
 
+    def _safe_popup_owner(self, owner: Any) -> Optional[QWidget]:
+        """浮框宿主只接受普通窗口控件；禁止把浮框自身或无主窗口回退到的浮窗当作父控件。"""
+        if not isinstance(owner, QWidget):
+            return None
+        try:
+            for widget in (self._spacing_popup, self._zero_popup, self._bubble):
+                if widget is None:
+                    continue
+                if owner is widget or widget.isAncestorOf(owner):
+                    return None
+            flags = owner.windowFlags()
+            if bool(flags & Qt.Popup) or bool(flags & Qt.Tool):
+                return None
+        except Exception:
+            return None
+        return owner
+
     def _ensure_popups(self) -> Tuple[SliceSpacingPopup, SliceZeroPopup, CoordinateBubble]:
         owner, _ = self._view_host_info()
+        owner = self._safe_popup_owner(owner)
         if self._spacing_popup is None:
             sp = SliceSpacingPopup(owner)
             sp.confirm_requested.connect(self.confirm_spacing)
@@ -336,6 +403,85 @@ class SliceCalibrationController:
         return self._spacing_popup, self._zero_popup, self._bubble
 
     # ------------------------------------------------------------------ eligibility
+    def _view_page_record(self, view_id: str, view: Any = None) -> Tuple[str, Any]:
+        workspace = getattr(self.runtime, "_workspace", None)
+        page_id = str(getattr(view, "page_id", "") or "") if view is not None else ""
+        if not page_id and workspace is not None:
+            try:
+                for record in workspace.list_views() or ():
+                    if str(getattr(record, "view_id", "") or "") == str(view_id):
+                        page_id = str(getattr(record, "page_id", "") or "")
+                        break
+            except Exception:
+                page_id = ""
+        if not page_id and workspace is not None:
+            try:
+                active = workspace.active_view()
+                if active is not None and str(getattr(active, "view_id", "") or "") == str(view_id):
+                    page_id = str(getattr(active, "page_id", "") or "")
+            except Exception:
+                page_id = ""
+        page = None
+        if page_id and workspace is not None:
+            try:
+                page = workspace.get_page(page_id)
+            except Exception:
+                page = None
+        return page_id, page
+
+    def _optional_service(self, service_id: str) -> Any:
+        ctx = getattr(self.runtime, "_ctx", None)
+        if ctx is None:
+            return None
+        getter = getattr(ctx, "get_service", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(service_id, required=False)
+        except Exception:
+            return None
+
+    def _read_curve_axes_payload(self, page_id: str) -> Optional[Dict[str, Any]]:
+        if not page_id:
+            return None
+        service = self._optional_service(CURVE_PAGE_SERVICE_ID)
+        if service is None:
+            return None
+        reader = getattr(service, "read_curve_axes", None)
+        if not callable(reader):
+            return None
+        try:
+            payload = reader(str(page_id))
+        except Exception as exc:
+            return {"ok": False, "code": "service_error", "message": str(exc)}
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "code": "service_error", "message": "曲线页服务返回了无效结果。"}
+        return dict(payload)
+
+    def _curve_snapshot(self, view_id: str) -> Any:
+        canvas = getattr(self.runtime, "_canvas", None)
+        if canvas is None:
+            return None
+        try:
+            return canvas.capture_view_snapshot(str(view_id))
+        except Exception:
+            return None
+
+    def _can_activate_curve_page(self, view_id: str, page_id: str, page_kind: str) -> bool:
+        snap = self._curve_snapshot(view_id)
+        if is_curve_1d_snapshot(snap):
+            key = curve_snapshot_axis_key(snap)
+            if key:
+                return key == "E"
+        payload = self._read_curve_axes_payload(page_id)
+        if payload is not None and bool(payload.get("ok")):
+            if str(payload.get("x_axis_key") or "").strip().upper() != "E":
+                return False
+            if not list(payload.get("curves") or ()):
+                return False
+            return True
+        return False
+
     def can_activate_on_focused_view(self) -> bool:
         if self._closed:
             return False
@@ -347,12 +493,93 @@ class SliceCalibrationController:
             view = workspace.active_view()
             if view is None or not getattr(view, "view_id", None):
                 return False
-            page = workspace.get_page(getattr(view, "page_id", "")) if getattr(view, "page_id", None) else None
+            view_id = str(view.view_id)
+            page_id, page = self._view_page_record(view_id, view)
             page_kind = str(getattr(page, "page_kind", "") or "")
-            snap = canvas.capture_view_snapshot(str(view.view_id))
-            return is_axis_slice_snapshot(snap, page_kind=page_kind)
+            if page_kind in CURVE_1D_PAGE_KINDS:
+                return self._can_activate_curve_page(view_id, page_id, page_kind)
+            snap = canvas.capture_view_snapshot(view_id)
+            return is_axis_slice_snapshot(snap, page_kind=page_kind) or is_path_slice_snapshot(
+                snap, page_kind=page_kind
+            )
         except Exception:
             return False
+
+    def _curve_source_snapshot(self, page_id: str, source_id: str) -> Any:
+        if not source_id:
+            return None
+        snap = None
+        try:
+            snap = self.runtime._source_snapshot(page_id=page_id or None, source_id=source_id)
+        except Exception:
+            snap = None
+        if snap is not None:
+            resolved = str(getattr(snap, "source_id", "") or "")
+            if resolved and resolved != str(source_id):
+                try:
+                    alt = self.runtime._source_snapshot(source_id=source_id)
+                except Exception:
+                    alt = None
+                if alt is not None:
+                    snap = alt
+        return snap
+
+    def _build_1d_context(
+        self,
+        view_id: str,
+        page_id: str,
+        page_kind: str,
+        *,
+        page: Any = None,
+        view_snap: Any = None,
+    ) -> SliceCalibrationContext:
+        page_params = self.runtime._page_params(page) if page is not None else {}
+        single = page_kind in SINGLE_CURVE_PAGE_KINDS
+        payload = self._read_curve_axes_payload(page_id)
+        descriptor = payload if payload is not None and bool(payload.get("ok")) else None
+        snap = view_snap if view_snap is not None else self._curve_snapshot(view_id)
+        if single:
+            if is_curve_1d_snapshot(snap):
+                binding = curve_page_from_snapshot(
+                    snap,
+                    page_kind=page_kind,
+                    recomputable=bool(descriptor.get("recomputable", False)) if descriptor else False,
+                    x_unit=str(descriptor.get("x_unit") or "") if descriptor else "",
+                    source_id=str(descriptor.get("source_id") or "") if descriptor else None,
+                    x_match_policy=str(descriptor.get("x_match_policy") or "shared") if descriptor else "shared",
+                    base_curve_id=str(descriptor.get("base_curve_id") or "") if descriptor else None,
+                )
+            elif descriptor is not None:
+                binding = curve_page_from_service(
+                    descriptor,
+                    page_kind=page_kind,
+                    single_curve=True,
+                )
+            elif payload is not None and not bool(payload.get("ok")):
+                raise ValueError(str(payload.get("message") or "无法读取曲线页横轴信息。"))
+            elif isinstance(snap, DataSnapshot) and getattr(snap, "kind", None) is DataKind.CURVE_1D:
+                raise ValueError("当前页横轴不是能量轴，无法定标。")
+            else:
+                raise ValueError("无法读取当前曲线页的曲线数据。")
+        else:
+            if descriptor is None:
+                if payload is not None and not bool(payload.get("ok")):
+                    raise ValueError(str(payload.get("message") or "无法读取曲线页横轴信息。"))
+                raise ValueError("曲线页服务不可用，无法定标该页面。")
+            binding = curve_page_from_service(
+                descriptor,
+                page_kind=page_kind,
+                single_curve=False,
+            )
+        source_id = str(binding.get("source_id") or "")
+        source_snap = self._curve_source_snapshot(page_id, source_id)
+        return build_curve_context(
+            binding,
+            source_snap,
+            view_id=str(view_id),
+            page_id=page_id,
+            page_params=page_params,
+        )
 
     def _build_context_for_view(self, view_id: str) -> SliceCalibrationContext:
         workspace = self.runtime._workspace
@@ -361,15 +588,30 @@ class SliceCalibrationController:
             raise ValueError("工作区或画布服务不可用。")
         view_snap = canvas.capture_view_snapshot(str(view_id))
         page_id = str(getattr(view_snap, "page_id", "") or "")
-        page_kind = ""
-        if page_id:
-            page = workspace.get_page(page_id)
-            page_kind = str(getattr(page, "page_kind", "") or "")
+        page = None
+        if not page_id:
+            page_id, page = self._view_page_record(view_id)
+        elif page_id:
+            try:
+                page = workspace.get_page(page_id)
+            except Exception:
+                page = None
+        page_kind = str(getattr(page, "page_kind", "") or "")
+        if page_kind in CURVE_1D_PAGE_KINDS:
+            return self._build_1d_context(
+                str(view_id), page_id, page_kind, page=page, view_snap=view_snap
+            )
         source_id = str(getattr(view_snap, "source_id", "") or "")
-        if not source_id and page_id:
-            page = workspace.get_page(page_id)
+        if not source_id and page is not None:
             source_id = str(getattr(page, "source_id", "") or "")
         source_snap = self.runtime._source_snapshot(page_id=page_id or None, source_id=source_id or None)
+        if is_path_slice_snapshot(view_snap, page_kind=page_kind):
+            return build_path_slice_context(
+                view_snap,
+                source_snap,
+                view_id=str(view_id),
+                page_id=page_id,
+            )
         return build_slice_context(
             view_snap,
             source_snap,
@@ -417,7 +659,8 @@ class SliceCalibrationController:
             self._set_buttons_checked(False)
             return
         self._release_layer()
-        self._session = SliceCalibrationSession(view_id, ctx.page_id, ctx)
+        visible_x = self._overlay_bounds(ctx)[:2] if ctx.curve_page is not None else None
+        self._session = SliceCalibrationSession(view_id, ctx.page_id, ctx, visible_x=visible_x)
         try:
             self._layer = self.runtime._canvas.acquire_overlay_layer(
                 str(view_id), LAYER_SLICE_CALIBRATION, z_order=85
@@ -466,6 +709,13 @@ class SliceCalibrationController:
         session.update_context(ctx)
         self._render_overlay()
         self._sync_popups(show_if_open=False)
+
+    def on_curve_zoom_changed(self, payload: Any) -> None:
+        session = self._session
+        if session is None or session.context.curve_page is None:
+            return
+        if isinstance(payload, Mapping) and payload.get("view_id") == session.view_id:
+            self._render_overlay()
 
     def handle_escape(self, view_id: str = "") -> bool:
         session = self._session
@@ -603,7 +853,7 @@ class SliceCalibrationController:
             )
             draft = session.current_line_draft()
             sp.set_axis_toggle(
-                visible=True,
+                visible=ctx.curve_page is None,
                 axis=axis_key,
                 enabled=other_enabled,
                 tooltip=tooltip,
@@ -738,18 +988,28 @@ class SliceCalibrationController:
             sp.set_error(msg)
             return {"ok": False, "code": "invalid_params", "message": msg}
 
-        outcome = self.runtime.apply_axes_in_place(
-            source_id=ctx.source_id,
-            page_id=ctx.page_id,
-            kind="slice_spacing",
-            x=coords.get("X"),
-            y=coords.get("Y"),
-            e=coords.get("E"),
-            units=units,
-            metadata=meta,
-            expected_data_generation=ctx.data_generation,
-            message="间距定标已应用。",
-        )
+        if ctx.curve_page is not None:
+            outcome = self._commit_curve_axis(
+                ctx,
+                kind="slice_spacing",
+                new_axis=np.asarray(coords.get("E"), dtype=np.float64),
+                units=units,
+                metadata=meta,
+                message="间距定标已应用。",
+            )
+        else:
+            outcome = self.runtime.apply_axes_in_place(
+                source_id=ctx.source_id,
+                page_id=ctx.page_id,
+                kind="slice_spacing",
+                x=coords.get("X"),
+                y=coords.get("Y"),
+                e=coords.get("E"),
+                units=units,
+                metadata=meta,
+                expected_data_generation=ctx.data_generation,
+                message="间距定标已应用。",
+            )
         if not outcome.get("ok"):
             msg = str(outcome.get("message") or "提交间距定标失败。")
             sp.set_error(msg)
@@ -826,18 +1086,28 @@ class SliceCalibrationController:
             zp.set_error(msg)
             return {"ok": False, "code": "invalid_params", "message": msg}
 
-        outcome = self.runtime.apply_axes_in_place(
-            source_id=ctx.source_id,
-            page_id=ctx.page_id,
-            kind="slice_zero",
-            x=coords.get("X"),
-            y=coords.get("Y"),
-            e=coords.get("E"),
-            units=units,
-            metadata=meta,
-            expected_data_generation=ctx.data_generation,
-            message="零点定标已应用。",
-        )
+        if ctx.curve_page is not None:
+            outcome = self._commit_curve_axis(
+                ctx,
+                kind="slice_zero",
+                new_axis=np.asarray(coords.get("E"), dtype=np.float64),
+                units=units,
+                metadata=meta,
+                message="零点定标已应用。",
+            )
+        else:
+            outcome = self.runtime.apply_axes_in_place(
+                source_id=ctx.source_id,
+                page_id=ctx.page_id,
+                kind="slice_zero",
+                x=coords.get("X"),
+                y=coords.get("Y"),
+                e=coords.get("E"),
+                units=units,
+                metadata=meta,
+                expected_data_generation=ctx.data_generation,
+                message="零点定标已应用。",
+            )
         if not outcome.get("ok"):
             msg = str(outcome.get("message") or "提交零点定标失败。")
             zp.set_error(msg)
@@ -1047,14 +1317,339 @@ class SliceCalibrationController:
         if self._zero_popup is not None:
             self._zero_popup.avoid_bubble(bubble_rect)
 
+    # ------------------------------------------------------------------ 1D curve commit
+    def _update_page_params(
+        self, page_id: str, updates: Mapping[str, Any], *, recompute: bool = True
+    ) -> Dict[str, Any]:
+        workspace = getattr(self.runtime, "_workspace", None)
+        updater = getattr(workspace, "update_page_params", None) if workspace is not None else None
+        if not callable(updater):
+            return {"ok": False, "code": "workspace_unavailable", "message": "工作区不支持更新页面参数。"}
+        if not str(page_id or "").strip():
+            return {"ok": False, "code": "page_not_found", "message": "缺少目标页面标识。"}
+        try:
+            receipt = updater(str(page_id), dict(updates), recompute=bool(recompute))
+        except Exception as exc:
+            return {"ok": False, "code": "page_write_failed", "message": str(exc)}
+        if isinstance(receipt, Mapping):
+            ok = bool(receipt.get("ok"))
+            code = str(receipt.get("code") or "")
+            msg = str(receipt.get("message") or "")
+        else:
+            ok = bool(getattr(receipt, "ok", False))
+            code = str(getattr(receipt, "code", "") or "")
+            msg = str(getattr(receipt, "message", "") or "")
+        return {"ok": ok, "code": code or ("ok" if ok else "page_write_failed"), "message": msg}
+
+    def _read_single_curve_base(self, page_id: str) -> Optional[Dict[str, Any]]:
+        workspace = getattr(self.runtime, "_workspace", None)
+        getter = getattr(workspace, "get_page", None) if workspace is not None else None
+        if not callable(getter) or not str(page_id or "").strip():
+            return None
+        try:
+            page = getter(str(page_id))
+        except Exception:
+            return None
+        provenance = getattr(page, "provenance", None)
+        if not isinstance(provenance, Mapping):
+            return None
+        params = provenance.get("params")
+        if not isinstance(params, Mapping):
+            return None
+        base = params.get("base_curve")
+        if not isinstance(base, Mapping):
+            return None
+        return copy.deepcopy(dict(base))
+
+    def _write_single_curve_x(
+        self, ctx: SliceCalibrationContext, page_x: Any, unit: str = ""
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        old_base = self._read_single_curve_base(ctx.page_id)
+        if old_base is None:
+            return None, {
+                "ok": False,
+                "code": "page_curve_missing",
+                "message": "页面缺少可写入的曲线数据。",
+            }
+        updated = dict(old_base)
+        values = np.asarray(page_x, dtype=np.float64).reshape(-1)
+        updated["x_data"] = [float(v) for v in values]
+        unit_text = str(unit or "").strip()
+        updated["x_unit"] = unit_text
+        if unit_text or "xlabel" in updated:
+            updated["xlabel"] = _apply_unit_to_label(updated.get("xlabel"), unit_text)
+        result = self._update_page_params(ctx.page_id, {"base_curve": updated}, recompute=True)
+        if not result.get("ok"):
+            return old_base, {
+                "ok": False,
+                "code": str(result.get("code") or "page_write_failed"),
+                "message": str(result.get("message") or "写入本页横轴失败。"),
+            }
+        return old_base, None
+
+    @staticmethod
+    def _write_curve_x(
+        writer: Any, page_id: str, curves: List[Dict[str, Any]], x_unit: str
+    ) -> Dict[str, Any]:
+        try:
+            result = writer(str(page_id), [dict(item) for item in curves], str(x_unit or ""))
+        except Exception as exc:
+            return {"ok": False, "code": "service_error", "message": str(exc)}
+        if isinstance(result, Mapping):
+            return {
+                "ok": bool(result.get("ok")),
+                "code": str(result.get("code") or ""),
+                "message": str(result.get("message") or ""),
+            }
+        return {"ok": False, "code": "service_error", "message": "曲线页服务返回了无效结果。"}
+
+    def _apply_source_axis(
+        self,
+        ctx: SliceCalibrationContext,
+        *,
+        kind: str,
+        new_axis: Any,
+        units: Optional[Mapping[str, Optional[str]]],
+        metadata: Optional[Mapping[str, Any]],
+        message: str,
+    ) -> Dict[str, Any]:
+        return self.runtime.apply_axes_in_place(
+            source_id=ctx.source_id,
+            page_id=ctx.page_id,
+            kind=kind,
+            e=np.asarray(new_axis, dtype=np.float64).reshape(-1),
+            units=units,
+            metadata=metadata,
+            expected_data_generation=ctx.data_generation,
+            message=message,
+        )
+
+    @staticmethod
+    def _curve_synced_x(
+        curve: Mapping[str, Any], full_axis: np.ndarray, common_x: np.ndarray
+    ) -> Optional[np.ndarray]:
+        curve_x = np.asarray(curve.get("x_data"), dtype=np.float64).reshape(-1)
+        match_range = curve.get("matched_range")
+        if match_range is not None:
+            try:
+                low, high = int(match_range[0]), int(match_range[1])
+            except (TypeError, ValueError, IndexError):
+                low, high = -1, -1
+            if 0 <= low <= high < full_axis.size and (high - low + 1) == curve_x.size:
+                return full_axis[low : high + 1]
+        if common_x.size == curve_x.size:
+            return common_x
+        return None
+
+    def _commit_curve_axis(
+        self,
+        ctx: SliceCalibrationContext,
+        *,
+        kind: str,
+        new_axis: Any,
+        units: Optional[Mapping[str, Optional[str]]],
+        metadata: Optional[Mapping[str, Any]],
+        message: str,
+    ) -> Dict[str, Any]:
+        page = ctx.curve_page if isinstance(ctx.curve_page, Mapping) else {}
+        axis_array = np.asarray(new_axis, dtype=np.float64).reshape(-1)
+        if bool(page.get("single_curve")):
+            return self._commit_single_curve_axis(
+                ctx,
+                page,
+                kind=kind,
+                axis_array=axis_array,
+                units=units,
+                metadata=metadata,
+                message=message,
+            )
+        return self._commit_collection_curve_axis(
+            ctx,
+            page,
+            kind=kind,
+            axis_array=axis_array,
+            units=units,
+            metadata=metadata,
+            message=message,
+        )
+
+    def _commit_single_curve_axis(
+        self,
+        ctx: SliceCalibrationContext,
+        page: Mapping[str, Any],
+        *,
+        kind: str,
+        axis_array: np.ndarray,
+        units: Optional[Mapping[str, Optional[str]]],
+        metadata: Optional[Mapping[str, Any]],
+        message: str,
+    ) -> Dict[str, Any]:
+        source_id = str(ctx.source_id or "")
+        matched = bool(page.get("base_matches_source")) and bool(source_id)
+        recomputable = bool(page.get("recomputable"))
+        unit_text = str((units or {}).get("E") or ctx.h_unit or "")
+        if recomputable and source_id:
+            return self._apply_source_axis(
+                ctx, kind=kind, new_axis=axis_array, units=units, metadata=metadata, message=message
+            )
+        if matched:
+            match_range = page.get("base_match_range") or (0, axis_array.size - 1)
+            low, high = int(match_range[0]), int(match_range[1])
+            page_x = axis_array[max(low, 0) : min(high + 1, axis_array.size)]
+            old_base, failed = self._write_single_curve_x(ctx, page_x, unit_text)
+            if failed is not None:
+                return failed
+            outcome = self._apply_source_axis(
+                ctx, kind=kind, new_axis=axis_array, units=units, metadata=metadata, message=message
+            )
+            if not outcome.get("ok"):
+                rollback_ok = True
+                if old_base is not None:
+                    try:
+                        rollback = self._update_page_params(
+                            ctx.page_id, {"base_curve": old_base}, recompute=True
+                        )
+                        rollback_ok = bool(rollback.get("ok"))
+                    except Exception:
+                        rollback_ok = False
+                if not rollback_ok:
+                    self.runtime._notify("warning", CURVE_PAGE_ROLLBACK_FAILED_NOTICE)
+                return outcome
+            return outcome
+        _old_base, failed = self._write_single_curve_x(ctx, axis_array, unit_text)
+        if failed is not None:
+            return failed
+        self.runtime._notify("warning", CURVE_PAGE_ONLY_NOTICE)
+        return {"ok": True, "code": "ok", "message": CURVE_PAGE_ONLY_NOTICE, "page_only": True}
+
+    def _commit_collection_curve_axis(
+        self,
+        ctx: SliceCalibrationContext,
+        page: Mapping[str, Any],
+        *,
+        kind: str,
+        axis_array: np.ndarray,
+        units: Optional[Mapping[str, Optional[str]]],
+        metadata: Optional[Mapping[str, Any]],
+        message: str,
+    ) -> Dict[str, Any]:
+        service = self._optional_service(CURVE_PAGE_SERVICE_ID)
+        writer = getattr(service, "write_curve_x", None) if service is not None else None
+        if not callable(writer):
+            return {"ok": False, "code": "service_unavailable", "message": "曲线页服务不可用，无法写回横轴。"}
+        curves = [curve for curve in list(page.get("curves") or ()) if isinstance(curve, Mapping)]
+        base = next((curve for curve in curves if curve.get("is_base")), curves[0] if curves else None)
+        if base is None:
+            return {"ok": False, "code": "page_curve_missing", "message": "页面缺少可写入的曲线数据。"}
+        policy = str(page.get("x_match_policy") or "shared")
+        unit_text = str((units or {}).get("E") or ctx.h_unit or "")
+        original_unit = (
+            str(page["page_x_unit"])
+            if page.get("page_x_unit") is not None
+            else str(page.get("x_unit") or ctx.h_unit or "")
+        )
+        source_id = str(ctx.source_id or "")
+        matched = bool(page.get("base_matches_source")) and bool(source_id)
+        recomputable = bool(page.get("recomputable"))
+        if matched and recomputable:
+            return self._apply_source_axis(
+                ctx, kind=kind, new_axis=axis_array, units=units, metadata=metadata, message=message
+            )
+        if matched:
+            match_range = page.get("base_match_range") or (0, axis_array.size - 1)
+            low, high = int(match_range[0]), int(match_range[1])
+            common_x = axis_array[max(low, 0) : min(high + 1, axis_array.size)]
+            targets = [base] if policy == "per_curve" else curves
+            write_curves = []
+            old_curves = []
+            for curve in targets:
+                target_x = self._curve_synced_x(curve, axis_array, common_x)
+                if target_x is None:
+                    continue
+                curve_id = str(curve.get("curve_id") or "")
+                write_curves.append({"curve_id": curve_id, "x_data": [float(v) for v in target_x]})
+                old_values = np.asarray(curve.get("x_data"), dtype=np.float64).reshape(-1)
+                old_curves.append({"curve_id": curve_id, "x_data": [float(v) for v in old_values]})
+            if not write_curves:
+                return {"ok": False, "code": "page_curve_missing", "message": "页面缺少可写入的曲线数据。"}
+            result = self._write_curve_x(writer, ctx.page_id, write_curves, unit_text)
+            if not result.get("ok"):
+                return {
+                    "ok": False,
+                    "code": str(result.get("code") or "page_write_failed"),
+                    "message": str(result.get("message") or "写入本页横轴失败。"),
+                }
+            outcome = self._apply_source_axis(
+                ctx, kind=kind, new_axis=axis_array, units=units, metadata=metadata, message=message
+            )
+            if not outcome.get("ok"):
+                rollback_ok = True
+                try:
+                    rollback = self._write_curve_x(
+                        writer, ctx.page_id, old_curves, original_unit
+                    )
+                    rollback_ok = bool(rollback.get("ok"))
+                except Exception:
+                    rollback_ok = False
+                if not rollback_ok:
+                    self.runtime._notify("warning", CURVE_PAGE_ROLLBACK_FAILED_NOTICE)
+                return outcome
+            return outcome
+        targets = [base] if policy == "per_curve" else curves
+        write_curves = []
+        for curve in targets:
+            curve_x = np.asarray(curve.get("x_data"), dtype=np.float64).reshape(-1)
+            if curve is base or curve_x.size == axis_array.size:
+                target_x = axis_array
+            else:
+                continue
+            write_curves.append(
+                {
+                    "curve_id": str(curve.get("curve_id") or ""),
+                    "x_data": [float(v) for v in target_x],
+                }
+            )
+        if not write_curves:
+            return {"ok": False, "code": "page_curve_missing", "message": "页面缺少可写入的曲线数据。"}
+        result = self._write_curve_x(writer, ctx.page_id, write_curves, unit_text)
+        if not result.get("ok"):
+            return {
+                "ok": False,
+                "code": str(result.get("code") or "page_write_failed"),
+                "message": str(result.get("message") or "写入本页横轴失败。"),
+            }
+        self.runtime._notify("warning", CURVE_PAGE_ONLY_NOTICE)
+        return {"ok": True, "code": "ok", "message": CURVE_PAGE_ONLY_NOTICE, "page_only": True}
+
     # ------------------------------------------------------------------ overlay rendering
+    def _overlay_bounds(self, ctx: SliceCalibrationContext) -> Tuple[float, float, float, float]:
+        """竖线覆盖可见纵轴，横向定位仍以基准曲线的采样范围为限。"""
+        bounds = ctx.display_bounds()
+        if ctx.curve_page is None:
+            return bounds
+        state = self._optional_service("builtin.canvas.state")
+        if state is None:
+            return bounds
+        try:
+            limits = state.viewport_snapshot(ctx.view_id)["limits"]
+            left, right = sorted(map(float, limits["xlim"]))
+            bottom, top = sorted(map(float, limits["ylim"]))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return bounds
+        if not all(math.isfinite(v) for v in (left, right, bottom, top)) or bottom == top:
+            return bounds
+        x_min, x_max = max(left, bounds[0]), min(right, bounds[1])
+        if x_min >= x_max:
+            x_min, x_max = bounds[:2]
+        return x_min, x_max, bottom, top
+
     def _render_overlay(self) -> None:
         layer = self._layer
         session = self._session
         if layer is None or session is None:
             return
         ctx = session.context
-        x_min, x_max, y_min, y_max = ctx.display_bounds()
+        x_min, x_max, y_min, y_max = self._overlay_bounds(ctx)
         dx_span = max(x_max - x_min, 1e-6)
         dy_span = max(y_max - y_min, 1e-6)
         items: List[Any] = []

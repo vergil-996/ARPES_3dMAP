@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""builtin.canvas 的 3D 坐标轴显示：开关默认、设置页、右键菜单与渲染入参。"""
+"""builtin.canvas 的 3D 坐标轴显示：开关默认、悬浮工具栏入口、右键菜单与渲染入参。"""
 from __future__ import annotations
 
 import os
@@ -16,15 +16,16 @@ from bandscope.builtin.canvas.axis_title_controller import AxisTitleState, axis_
 from bandscope.builtin.canvas.entry import CanvasPlugin
 from bandscope.builtin.canvas.quality_settings import (
     DEFAULT_SHOW_3D_AXES,
-    RENDER_QUALITY_SETTING_KEY,
     SHOW_3D_AXES_SETTING_KEY,
-    RenderQualitySettingsPage,
-    SETTINGS_PAGE_ID,
     initial_show_axes_from_store,
     normalise_show_3d_axes,
 )
 from bandscope.builtin.canvas.service import CanvasService
 from bandscope.builtin.canvas.surfaces import BuiltinSurface3D
+from bandscope.builtin.canvas.topics import (
+    CANVAS_FOCUSED_VIEW_CHANGED_TOPIC,
+    CANVAS_SHOW_AXES_CHANGED_TOPIC,
+)
 from bandscope.builtin.canvas.test_surfaces import OffscreenCanvas3DTestSurface
 from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
 from bandscope.contracts.services import CORE_CANVAS
@@ -166,34 +167,7 @@ class CanvasShowAxesSettingTests(unittest.TestCase):
         self.assertIs(stored2.get(SHOW_3D_AXES_SETTING_KEY), True)
         del service, service2, service3, ctx, ctx2
 
-    def test_settings_page_show_axes_checkbox_reads_and_writes_store_and_service(self):
-        calls = []
-
-        class _CanvasStub:
-            def set_show_3d_axes(self, value):
-                calls.append(bool(value))
-                return bool(value)
-
-        store = _Store()
-        page = RenderQualitySettingsPage(None, settings_store=store, canvas=_CanvasStub())
-        self.addCleanup(page.deleteLater)
-        self.assertTrue(page.show_axes.isChecked())
-        self.assertTrue(page.show_axes_enabled())
-        page.show_axes.setChecked(False)
-        self.assertIs(store.get(SHOW_3D_AXES_SETTING_KEY), False)
-        self.assertEqual(calls, [False])
-        page.set_show_axes(True)
-        self.assertTrue(page.show_axes.isChecked())
-        self.assertEqual(calls, [False])
-        page2 = RenderQualitySettingsPage(
-            None,
-            settings_store=_Store({SHOW_3D_AXES_SETTING_KEY: False}),
-            canvas=_CanvasStub(),
-        )
-        self.addCleanup(page2.deleteLater)
-        self.assertFalse(page2.show_axes.isChecked())
-
-    def test_service_applies_toggle_to_existing_3d_surface(self):
+    def test_global_toggle_only_sets_default_for_new_views(self):
         kernel = HarnessKernel()
         install_harness_extension_owners(kernel)
         instance = kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
@@ -211,14 +185,113 @@ class CanvasShowAxesSettingTests(unittest.TestCase):
         self.assertTrue(canvas.show_3d_axes())
         self.assertTrue(surface.show_axes)
         self.assertIs(surface.axis_title_state, canvas.axis_title_state)
-        canvas.set_show_3d_axes(False)
-        self.assertFalse(surface.show_axes)
-        self.assertTrue(session.calls)
-        self.assertIs(session.calls[-1][3]["show_axes"], False)
+        # 全局开关只改默认值：已打开的视图不被连带改写。
+        self.assertFalse(canvas.set_show_3d_axes(False))
+        self.assertTrue(surface.show_axes)
+        self.assertFalse(any(call[3]["show_axes"] is False for call in session.calls))
         store = instance.context.settings_store()
         self.assertIs(store.get(SHOW_3D_AXES_SETTING_KEY), False)
-        canvas.set_show_3d_axes(True)
-        self.assertIs(session.calls[-1][3]["show_axes"], True)
+        # 之后新挂载的 3D 视图按默认值初始化。
+        canvas.attach_view(
+            "v4", make_page("p4", "probe:axes3d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        self.assertFalse(canvas._views["v4"].surface.show_axes)
+        self.assertTrue(canvas.set_show_3d_axes(True))
+        self.assertIs(store.get(SHOW_3D_AXES_SETTING_KEY), True)
+
+    def test_view_toggle_only_affects_target_view_and_follows_focus(self):
+        kernel = HarnessKernel()
+        install_harness_extension_owners(kernel)
+        instance = kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
+        self.addCleanup(kernel.shutdown)
+        canvas = kernel.service(CORE_CANVAS)
+        provider = FakePageProvider(
+            "probe:axes3d", surface_kind="3d", model=_cropped_volume_snapshot()
+        )
+        provider2d = FakePageProvider(
+            "probe:axes2d", surface_kind="2d", model=make_map_snapshot()
+        )
+        kernel.activate(
+            ContribPlugin(page_types=[provider, provider2d]), plugin_id="probe.axes3d"
+        )
+        canvas.attach_view(
+            "v3", make_page("p3", "probe:axes3d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        canvas.attach_view(
+            "v4", make_page("p4", "probe:axes3d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        canvas.attach_view(
+            "v2", make_page("p2", "probe:axes2d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        surface3 = canvas._views["v3"].surface
+        surface4 = canvas._views["v4"].surface
+        session3 = _enable_fake_native(surface3)
+        session4 = _enable_fake_native(surface4)
+        events = []
+        focus_events = []
+        instance.context.subscribe(
+            CANVAS_SHOW_AXES_CHANGED_TOPIC, lambda payload: events.append(dict(payload))
+        )
+        instance.context.subscribe(
+            CANVAS_FOCUSED_VIEW_CHANGED_TOPIC, lambda payload: focus_events.append(dict(payload))
+        )
+        self.assertIsNone(canvas.focused_view_id())
+        canvas.set_view_focused("v3", True)
+        self.assertEqual(canvas.focused_view_id(), "v3")
+        self.assertEqual(focus_events[-1], {"view_id": "v3"})
+        # 只改聚焦视图：另一个 3D 视图与全局默认值都不动。
+        self.assertTrue(canvas.set_view_axes("v3", False))
+        self.assertFalse(canvas.show_view_axes("v3"))
+        self.assertFalse(surface3.show_axes)
+        self.assertTrue(canvas.show_view_axes("v4"))
+        self.assertTrue(surface4.show_axes)
+        self.assertTrue(canvas.show_3d_axes())
+        self.assertIs(session3.calls[-1][3]["show_axes"], False)
+        self.assertFalse(any(call[3]["show_axes"] is False for call in session4.calls))
+        self.assertEqual(events[-1], {"show": False, "view_id": "v3"})
+        # 未知视图与非 3D 视图没有坐标轴开关；读取时回落全局默认值。
+        self.assertFalse(canvas.set_view_axes("missing", False))
+        self.assertFalse(canvas.set_view_axes("v2", False))
+        self.assertTrue(canvas.show_view_axes("v2"))
+        # 切焦后工具作用于新的聚焦视图；旧视图保持自己的状态。
+        # 即使调用方未先对旧视图发 False，新视图聚焦也必须成为唯一聚焦视图。
+        canvas.set_view_focused("v4", True)
+        self.assertEqual(canvas.focused_view_id(), "v4")
+        self.assertFalse(canvas._views["v3"].focused)
+        self.assertTrue(canvas._views["v4"].focused)
+        self.assertEqual(focus_events[-1], {"view_id": "v4"})
+        self.assertTrue(canvas.set_view_axes("v4", False))
+        self.assertFalse(canvas.show_view_axes("v4"))
+        self.assertFalse(canvas.show_view_axes("v3"))
+        canvas.set_view_focused("v4", False)
+        self.assertIsNone(canvas.focused_view_id())
+        self.assertEqual(focus_events[-1], {"view_id": ""})
+
+    def test_view_state_survives_page_switch_and_drops_on_close(self):
+        kernel = HarnessKernel()
+        install_harness_extension_owners(kernel)
+        kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
+        self.addCleanup(kernel.shutdown)
+        canvas = kernel.service(CORE_CANVAS)
+        provider = FakePageProvider(
+            "probe:axes3d", surface_kind="3d", model=_cropped_volume_snapshot()
+        )
+        kernel.activate(ContribPlugin(page_types=[provider]), plugin_id="probe.axes3d")
+        canvas.attach_view(
+            "v3", make_page("p3", "probe:axes3d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        self.assertTrue(canvas.set_view_axes("v3", False))
+        # 同一视图内换页：状态保留。
+        canvas.attach_view(
+            "v3", make_page("p3b", "probe:axes3d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        self.assertFalse(canvas._views["v3"].surface.show_axes)
+        # 视图真正关闭：丢弃，回到全局默认值。
+        canvas.detach_view("v3", reason="view_closed")
+        canvas.attach_view(
+            "v3", make_page("p3c", "probe:axes3d", "probe.axes3d", source_id="s1"), QWidget()
+        )
+        self.assertTrue(canvas._views["v3"].surface.show_axes)
 
 
 class Canvas3DAxesRenderTests(unittest.TestCase):
@@ -373,18 +446,24 @@ class Canvas3DAxesMenuTests(unittest.TestCase):
         finally:
             canvas.close_context_menu()
 
-        # 服务侧开关仍然生效：应用到已挂载的 3D 渲染面并写回设置。
+        # 服务侧开关仍然生效：按视图切换只改目标 3D 渲染面；全局开关只写回设置、
+        # 作为之后新视图的默认值，不再连带改写已打开的视图。
         self.assertTrue(canvas.show_3d_axes())
         self.assertTrue(surface.show_axes)
+        self.assertTrue(canvas.set_view_axes("v3", False))
+        self.assertFalse(canvas.show_view_axes("v3"))
+        self.assertFalse(surface.show_axes)
+        self.assertIs(session.calls[-1][3]["show_axes"], False)
         self.assertFalse(canvas.set_show_3d_axes(False))
         self.assertFalse(canvas.show_3d_axes())
         self.assertFalse(surface.show_axes)
-        self.assertIs(session.calls[-1][3]["show_axes"], False)
         store = instance.context.settings_store()
         self.assertIs(store.get(SHOW_3D_AXES_SETTING_KEY), False)
-        self.assertTrue(canvas.set_show_3d_axes(True))
-        self.assertTrue(canvas.show_3d_axes())
+        self.assertTrue(canvas.set_view_axes("v3", True))
+        self.assertTrue(canvas.show_view_axes("v3"))
         self.assertIs(session.calls[-1][3]["show_axes"], True)
+        # 2D 视图没有坐标轴开关。
+        self.assertFalse(canvas.set_view_axes("v2", False))
 
         # 2D 菜单同样不出现坐标轴开关。
         menu_2d = canvas.open_context_menu("v2", None, (5.0, 5.0), execute=False)

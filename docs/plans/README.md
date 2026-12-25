@@ -5,6 +5,7 @@
 - [精简 BandScope Agent 的 Harness](agent-harness-simplification.md)（2026-12-23 · 已实施并随 v2.0.7 发布；本机全量回归 3,371 项、严格架构守护 53 项与工具目录审查通过，真实模型复测与桌面人工视觉验收未执行）
 - [BandScope 插件扩展能力改进计划](plugin-extensibility.md) · [六阶段实施任务与验收](plugin-extensibility.md#bandscope-六阶段实施任务与验收) · [15 个随附插件审计与仓库实施入口](bundled-plugin-extensibility-audit.md)（已实施并随 v2.0.7 发布；真实窗口与人工视觉验收待执行）
 - [BandScope 二维切片悬浮定标工具](slice-calibration-tool.md)（已随 v2.0.5 发布；原生窗口人工视觉验收待执行）
+- [路径切片结果页与 1D 曲线结果页的定标、裁剪与框选](path-and-1d-calibration-tools.md)（1D 能量横轴三线定标与路径页验收状态见主记录）
 - [BandScope 通用 Harness 改进计划](agent-harness.md)（已随 v2.0.5 发布；真实模型复测与桌面窗口人工验收待执行）
 - [BandScope Agent 通用 Harness 第二轮改进计划](agent-harness-followup.md)（已随 v2.0.5 发布；首轮复测后的操作范围、受阻恢复与验收纠错；真实模型复测与人工验收待执行）
 - [独立官方插件发版](independent-plugin-releases.md)（2.0 首发后规划）

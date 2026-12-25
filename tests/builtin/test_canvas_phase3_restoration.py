@@ -834,9 +834,8 @@ class ShowAxesEntryTests(unittest.TestCase):
             if getattr(item, "item_id", "") == "anchor:tool.axes"
         )
 
-    def test_axes_toggle_contribution_is_visible_on_any_page_view_like_v128(self):
-        # 1.x 的「显示坐标」开关常驻悬浮工具栏（canvas_overlay.py:253-256,266-267），
-        # 既不按视图类型隐藏，也不在主页切片态隐藏；只有 2.0 新增的空视图槽不显示。
+    def test_axes_toggle_contribution_is_visible_only_on_3d_views(self):
+        # 「显示坐标」只在 3D 视图出现：2D 切片页、1D 曲线页与自定义页全部移除。
         item = self._contribution()
         self.assertEqual(item.slot_id, "canvas.floating_toolbar")
         self.assertIs(item.widget_factory, __import__(
@@ -845,8 +844,6 @@ class ShowAxesEntryTests(unittest.TestCase):
         self.assertIsNone(getattr(item.widget_factory, "__closure__", None))
         for context in (
             WorkspaceContext(view_kind="3d", page_kind="builtin:home", has_source=True),
-            WorkspaceContext(view_kind="2d", page_kind="builtin:home", has_source=True),
-            WorkspaceContext(view_kind="1d", page_kind="builtin:generic_curve", has_source=True),
             WorkspaceContext(
                 view_kind="3d",
                 page_kind="builtin:home",
@@ -855,10 +852,18 @@ class ShowAxesEntryTests(unittest.TestCase):
             ),
         ):
             self.assertTrue(item.when.matches(context), context)
-        self.assertFalse(item.when.matches(WorkspaceContext(view_kind="empty", page_kind="")))
-        self.assertFalse(item.when.matches(WorkspaceContext()))
+        for context in (
+            WorkspaceContext(view_kind="2d", page_kind="builtin:home", has_source=True),
+            WorkspaceContext(view_kind="1d", page_kind="builtin:generic_curve", has_source=True),
+            WorkspaceContext(
+                view_kind="custom", page_kind="builtin:curve_comparison_1d", has_source=True
+            ),
+            WorkspaceContext(view_kind="empty", page_kind=""),
+            WorkspaceContext(),
+        ):
+            self.assertFalse(item.when.matches(context), context)
 
-    def test_toolbar_button_shares_show_3d_axes_single_source_of_truth(self):
+    def test_toolbar_button_toggles_focused_view_only(self):
         item = self._contribution()
         parent = QWidget()
         button = item.widget_factory(parent, self.canvas_instance.context)
@@ -869,14 +874,29 @@ class ShowAxesEntryTests(unittest.TestCase):
         self.assertTrue(self.canvas.show_3d_axes())
         surface = self.canvas._views["v-axes"].surface
         self.assertTrue(surface.show_axes)
+        # 没有聚焦视图：按钮不改动任何状态，并回到服务里的真实状态。
         button.setChecked(False)
-        self.assertFalse(self.canvas.show_3d_axes())
-        self.assertFalse(surface.show_axes)
-        self.assertEqual(self.events[-1], {"show": False})
-        # 外部入口（右键菜单 / 设置页）改同一状态源时按钮同步。
-        self.canvas.set_show_3d_axes(True)
         self.assertTrue(button.isChecked())
         self.assertTrue(surface.show_axes)
+        self.assertEqual(self.events, [])
+        # 聚焦后只改该视图；全局默认值与其它视图都不动。
+        self.canvas.set_view_focused("v-axes", True)
+        button.setChecked(False)
+        self.assertFalse(button.isChecked())
+        self.assertFalse(surface.show_axes)
+        self.assertTrue(self.canvas.show_3d_axes())
+        self.assertEqual(self.events[-1], {"show": False, "view_id": "v-axes"})
+        # 外部入口改同一视图的状态时按钮同步。
+        self.canvas.set_view_axes("v-axes", True)
+        self.assertTrue(button.isChecked())
+        self.assertTrue(surface.show_axes)
+        # 全局默认值变化不影响已打开视图的按钮状态。
+        self.canvas.set_show_3d_axes(False)
+        self.assertTrue(button.isChecked())
+        self.assertTrue(surface.show_axes)
+        # 视图失焦：按钮同步到「没有聚焦视图」时的默认值。
+        self.canvas.set_view_focused("v-axes", False)
+        self.assertFalse(button.isChecked())
 
 
 # --------------------------------------------------------------------------- 3D 裁剪子页相机继承

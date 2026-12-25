@@ -51,7 +51,7 @@ class WaterfallPageTests(unittest.TestCase):
         self.assertFalse(provider.requires_source)
         self.assertEqual(provider.surface_kind, "custom_widget")
         self.assertEqual(tuple(provider.export_formats), ("npz", "json"))
-        self.assertEqual(provider.plugin_version, "2.0.1")
+        self.assertEqual(provider.plugin_version, "2.0.2")
         self.assertEqual(provider.page_schema_version, 1)
 
     def test_create_initial_params_validates_and_keeps_round_trip(self):

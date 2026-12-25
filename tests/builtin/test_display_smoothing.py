@@ -399,6 +399,13 @@ class DisplaySmoothingWidgetAndServiceTests(unittest.TestCase):
             dark_off_style = button.styleSheet()
             self.assertIn("transparent", dark_off_style)
 
+            theme.set_theme("light", notify=False)
+            button.apply_theme()
+            light_off_style = button.styleSheet()
+            self.assertIn("background-color: transparent", light_off_style)
+            self.assertIn("border: 1px solid transparent", light_off_style)
+            self.assertIn("border-color: transparent", light_off_style)
+
             # Icon helper works in both themes.
             self.assertFalse(vector_icon("display_smoothing", color="#FFFFFF").isNull())
         finally:

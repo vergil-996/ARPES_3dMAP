@@ -12,6 +12,7 @@ from bandscope.contracts.services import (
     CORE_SHELL,
     EVENT_WORKSPACE_FOCUS_CHANGED,
     EVENT_WORKSPACE_PAGE_DELETED,
+    EVENT_WORKSPACE_PAGE_UPDATED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EXT_AGENT_TOOLS,
     EXT_CANVAS_TOOLS,
@@ -24,9 +25,7 @@ from bandscope.builtin.crop_selection.model import (
     CROP_ANCHOR_ID,
     CROP_ENABLED_VIEW_KINDS,
     CROP_TOOL_ID,
-    CROP_VISIBLE_VIEW_KINDS,
     NEW_REGION_ITEM_ID,
-    PATH_SLICE_PAGE_KIND,
     SELECTION_ANCHOR_ID,
     SELECTION_TOOL_ID,
 )
@@ -205,11 +204,13 @@ def new_region_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> 
 # --------------------------------------------------------------------------- 可用性谓词
 
 def _croppable_page(context: Any) -> bool:
-    return str(getattr(context, "page_kind", "") or "") != PATH_SLICE_PAGE_KIND
+    # 2.0 起路径切片页同样支持裁剪/框选；仍要求页面有数据源。
+    return bool(getattr(context, "has_source", False))
 
 
 def _crop_visible_predicate() -> VisibilityPredicate:
-    return VisibilityPredicate(view_kinds=CROP_VISIBLE_VIEW_KINDS)
+    # 1D 曲线页与自定义页不再显示裁剪 / 框选按钮（曲线页没有可裁剪的二维 / 三维数据）。
+    return VisibilityPredicate(view_kinds=CROP_ENABLED_VIEW_KINDS)
 
 
 def _crop_enabled_predicate() -> VisibilityPredicate:
@@ -240,6 +241,7 @@ class CropSelectionPlugin(BandScopePlugin):
         for provider in self._providers:
             ctx.contribute(EXT_CANVAS_TOOLS, provider)
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, manager.on_workspace_page_deleted)
+        ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, manager.on_workspace_page_updated)
         ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, manager.on_workspace_focus_changed)
         ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, manager.on_workspace_view_closed)
 

@@ -236,7 +236,7 @@ class PluginEntryTests(unittest.TestCase):
             )
         )
         self.assertEqual(manifest["manifest_version"], 2)
-        self.assertEqual(manifest["version"], "2.0.1")
+        self.assertEqual(manifest["version"], "2.0.2")
         self.assertEqual(manifest["api_version"], "2.0")
         self.assertEqual(manifest["requires_app"], ">=2.0.0,<3.0.0")
         self.assertEqual(manifest["contributes"]["page_types"], ["edc_waterfall:waterfall"])
@@ -247,7 +247,7 @@ class PluginEntryTests(unittest.TestCase):
     def test_harness_activation_contributions_and_settings_state(self):
         kernel = HarnessKernel()
         plugin = EdcWaterfallPlugin()
-        instance = kernel.activate(plugin, plugin_id="edc_waterfall", version="2.0.1")
+        instance = kernel.activate(plugin, plugin_id="edc_waterfall", version="2.0.2")
         try:
             kinds = [getattr(item, "page_kind", None) for item in kernel.contributions(EXT_PAGE_TYPES)]
             self.assertIn("edc_waterfall:waterfall", kinds)

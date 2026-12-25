@@ -288,6 +288,61 @@ class Flow2SlicesViewsTests(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------ 2b
+    def test_analysis_toolbar_uses_current_focus_and_cancel_leaves_workspace_intact(self):
+        window, _shell, workspace, canvas, _fixture, _sid, home = self.boot()
+        host = window.slot_host("canvas.floating_toolbar")
+        analysis = self.runtime.active_instance("builtin.spectral_analysis").plugin.runtime
+        slicing = self.runtime.active_instance("builtin.slicing").plugin.runtime
+        derivative = "builtin.spectral_analysis:second_derivative"
+        log = "builtin.spectral_analysis:log_curve"
+
+        def check_tools(visible):
+            process_events(self.app, rounds=4)
+            for key in (derivative, log):
+                self.assertEqual(host.entry_visible(key), visible == key)
+            if visible:
+                return host.widgets_for_item(visible)[0]
+
+        before = len(workspace.list_pages())
+        with mock.patch.object(analysis, "_ask_derivative_axis", return_value=None) as choose:
+            check_tools(derivative).click()
+            choose.assert_called_once()
+            self.assertEqual(len(workspace.list_pages()), before)
+            self.assertEqual(workspace.active_page().page_id, home.page_id)
+            xz = slicing.create_axis_slice((1,), source_page=home)[0]
+            wait_view_snapshot(canvas, xz.page_id, app=self.app)
+            check_tools(derivative).click()
+            choose.assert_called_once()
+        result = workspace.active_page()
+        self.assertEqual(result.page_kind, "builtin:second_derivative")
+        self.assertEqual(result.parent_page_id, xz.page_id)
+        self.assertEqual(result.provenance["params"]["derivative_axis"], "E")
+        check_tools(None)
+        dos = analysis.create_energy_dos(home.page_id)
+        self.assertTrue(dos.ok, dos.message)
+        self.assertEqual(workspace.active_page().page_id, dos.page_id)
+        check_tools(log)
+        self.assertTrue(workspace.activate_view(page_view(workspace, xz.page_id).view_id).ok)
+        check_tools(derivative)
+        self.assertTrue(workspace.activate_view(page_view(workspace, dos.page_id).view_id).ok)
+        check_tools(log).click()
+        result = workspace.active_page()
+        self.assertEqual(result.page_kind, "builtin:log_curve")
+        self.assertEqual(result.parent_page_id, dos.page_id)
+        check_tools(None)
+        empty = workspace.open_empty_view(activate=True)
+        self.assertTrue(empty.ok, empty.message)
+        check_tools(None)
+        self.assertTrue(workspace.activate_view(page_view(workspace, xz.page_id).view_id).ok)
+        with mock.patch.object(workspace, "_show_message") as notice:
+            check_tools(derivative).click()
+        self.assertEqual(len(workspace.list_views()), 6)
+        self.assertEqual(workspace.active_page().page_id, xz.page_id)
+        self.assertIn("最多 6 个视图", notice.call_args[0][1])
+        siblings = [p for p in workspace.list_pages()
+                    if p.parent_page_id == xz.page_id and p.page_kind == "builtin:second_derivative"]
+        self.assertEqual(len(siblings), 2)
+
     def test_context_menu_targets_non_focused_view_and_deleted_target(self):
         window, _shell, workspace, canvas, _fixture, _source_id, home = self.boot()
         home_view = page_view(workspace, home.page_id)
@@ -303,7 +358,13 @@ class Flow2SlicesViewsTests(unittest.TestCase):
         dos_receipt = spectral.create_energy_dos(home.page_id, open_view=True, activate=False)
         self.assertTrue(dos_receipt.ok, dos_receipt.message)
         dos_view = page_view(workspace, dos_receipt.page_id).view_id
-        wait_view_snapshot(canvas, dos_receipt.page_id, app=self.app)
+        # 1D 渲染面不保留 DataSnapshot，曲线绘制完成后才提供视口坐标映射。
+        self.assertTrue(
+            wait_until(
+                lambda: canvas.map_2d_data_to_viewport(dos_view, 0.0, 0.0) is not None,
+                app=self.app,
+            )
+        )
 
         # focus the 3D home view; right-click the non-focused 1D DOS view
         self.assertTrue(workspace.activate_view(home_view.view_id).ok)
@@ -324,7 +385,7 @@ class Flow2SlicesViewsTests(unittest.TestCase):
             self.assertNotIn("轴标题", _top_texts(menu_dos))
             # 非焦点 1D 视图按命中页提供曲线操作，命令也作用于命中页
             self.assertIn("复制", texts)
-            self.assertIn("取对数 (log10)", texts)
+            self.assertNotIn("取对数 (log10)", texts)
             copy_nonfocus = next(a for a in menu_dos.actions() if a.text() == "复制")
             self.assertTrue(copy_nonfocus.isEnabled())
             copy_nonfocus.trigger()
@@ -364,7 +425,7 @@ class Flow2SlicesViewsTests(unittest.TestCase):
             self.assertIn("恢复默认文字", top)
             analysis = next(a for a in menu_home.actions() if a.text() == "处理分析")
             self.assertIsInstance(analysis.menu(), QMenu)
-            self.assertEqual([a.text() for a in analysis.menu().actions()], ["能级态密度", "二阶导"])
+            self.assertEqual([a.text() for a in analysis.menu().actions()], ["能级态密度"])
             reset_3d = next(a for a in menu_home.actions() if a.text() == "恢复默认文字")
             self.assertFalse(reset_3d.isEnabled())
             # colour band entries absent on a blank 3D hit without enhancement regions

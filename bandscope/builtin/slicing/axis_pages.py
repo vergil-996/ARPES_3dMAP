@@ -5,12 +5,14 @@ from __future__ import annotations
 import copy
 import io
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
 from bandscope.contracts.persistence import ExportPayload
 from bandscope.core.axis_interval import AxisInterval, nearest_index
+from bandscope.core.data_scope import DataScopeDescriptor, ScopedSpatialArray
 from bandscope.core.interval_binding import INTERVAL_KIND_AXIS, INTERVAL_KIND_TIME, IntervalBinding
 from bandscope.core.slice_locator_scene import SliceLocatorScene
 
@@ -194,6 +196,55 @@ def _axis_interval_binding(params: Mapping[str, Any], axes, axis_index: int) -> 
     )
 
 
+@dataclass(frozen=True)
+class _LocatorSource:
+    """定位器场景的来源几何：紧凑体、有效坐标，以及它在来源网格里的位置。
+
+    ``bounds`` 是紧凑体在来源网格（``grid_shape``）里的绝对边界。父页把裁剪后的
+    体按完整域间距摆在这些边界上，缩略图必须用同一套世界坐标，不能把紧凑体
+    当成完整数据域重新拉伸。
+    """
+
+    volume: np.ndarray
+    coords: Dict[str, np.ndarray]
+    grid_coords: Dict[str, np.ndarray]
+    grid_shape: Tuple[int, int, int]
+    bounds: Tuple[int, int, int, int, int, int]
+
+    @property
+    def is_cropped(self) -> bool:
+        return any(
+            self.bounds[2 * axis] != 0 or self.bounds[2 * axis + 1] != self.grid_shape[axis] - 1
+            for axis in range(3)
+        )
+
+    def matches_volume(self) -> bool:
+        """边界是否与紧凑体形状严格对应（对应不上就不能当作用域用）。"""
+
+        return all(
+            0 <= self.bounds[2 * axis] <= self.bounds[2 * axis + 1] < self.grid_shape[axis]
+            and self.bounds[2 * axis + 1] - self.bounds[2 * axis] + 1
+            == int(self.volume.shape[axis])
+            for axis in range(3)
+        )
+
+
+def _locator_space(axis_key: str, coords, base_spec):
+    """按给定坐标构造定位器轴空间（标签与单位沿用数据源轴规格）。"""
+
+    values = np.asarray(coords, dtype=np.float64).reshape(-1)
+    if base_spec is not None:
+        spec = make_axis_spec(
+            axis_key,
+            values,
+            label=getattr(base_spec, "label", None) or DEFAULT_LABELS.get(axis_key, axis_key),
+            unit=getattr(base_spec, "unit", "") or "",
+        )
+    else:
+        spec = make_axis_spec(axis_key, values)
+    return axis_space_from_spec(spec, key=axis_key)
+
+
 def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any], *, snapshot_resolver=None):
     """按轴积分计算同一口径抽取来源三维体与有效坐标（旋转 / 裁剪重放之后）。"""
 
@@ -212,6 +263,7 @@ def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any], *, sn
         role: np.array(info["coords"][role], dtype=np.float64, copy=True)
         for role in ("X", "Y", "E")
     }
+    grid_coords = {role: coords[role].copy() for role in ("X", "Y", "E")}
     rotation_raw = params.get("rotation_deg")
     if rotation_raw is None:
         rotation_raw = frozen.get("rotation_deg", 0.0)
@@ -223,6 +275,9 @@ def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any], *, sn
         volume = np.ascontiguousarray(rotate_volume_xy(volume, rotation))
     else:
         rotation = 0.0
+    grid_shape = (
+        tuple(int(size) for size in volume.shape[:3]) if volume.ndim == 3 else (1, 1, 1)
+    )
 
     def _view_of(region: Any) -> str:
         if isinstance(region, Mapping):
@@ -259,7 +314,7 @@ def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any], *, sn
             ) if volume.size else True
         replayed = replay_crop_regions(ctx_3d, regions_3d, rotation_angle=rotation)
         if replayed.get("crop_empty"):
-            return None, None
+            return None
         if str(replayed.get("view")) == "3d":
             volume = np.asarray(replayed["data"])
             bounds = replayed.get("data_bounds") or source_bounds
@@ -298,41 +353,59 @@ def _axis_locator_volume_and_coords(page, data, params: Mapping[str, Any], *, sn
             effective_coords["X"] = np.array(coords["X"][x0:x1 + 1], dtype=np.float64, copy=True)
             effective_coords["Y"] = np.array(coords["Y"][y0:y1 + 1], dtype=np.float64, copy=True)
             effective_coords["E"] = np.array(coords["E"][e0:e1 + 1], dtype=np.float64, copy=True)
+            source_bounds = (int(x0), int(x1), int(y0), int(y1), int(e0), int(e1))
     if volume.ndim != 3 or volume.size == 0:
-        return None, None
-    return volume, effective_coords
+        return None
+    return _LocatorSource(
+        volume=volume,
+        coords=effective_coords,
+        grid_coords=grid_coords,
+        grid_shape=grid_shape,
+        bounds=tuple(int(value) for value in source_bounds),
+    )
 
 
 def _axis_locator_scene(
     page, data, params: Mapping[str, Any], data_axes, *, snapshot_resolver=None
 ) -> Optional[SliceLocatorScene]:
     axis_index = _resolve_axis_index(params)
-    volume, effective_coords = _axis_locator_volume_and_coords(
+    source = _axis_locator_volume_and_coords(
         page, data, params, snapshot_resolver=snapshot_resolver
     )
-    if volume is None or effective_coords is None:
+    if source is None:
         return None
+    volume = source.volume
+    effective_coords = source.coords
     axis_key = AXIS_KEYS[axis_index]
     axis_coords = np.asarray(effective_coords[axis_key], dtype=np.float64).reshape(-1)
     if axis_coords.size == 0:
         return None
     base_spec = find_axis_spec(data_axes, axis_key)
-    if base_spec is not None:
-        spec = make_axis_spec(
-            axis_key,
-            axis_coords,
-            label=getattr(base_spec, "label", None) or DEFAULT_LABELS.get(axis_key, axis_key),
-            unit=getattr(base_spec, "unit", "") or "",
-        )
-        space = axis_space_from_spec(spec, key=axis_key)
-    else:
-        space = axis_space_from_spec(
-            make_axis_spec(axis_key, axis_coords), key=axis_key
-        )
+    space = _locator_space(axis_key, axis_coords, base_spec)
     apply_axis_domain(space, params)
     interval = _axis_interval_from_params(params, space, axis_key)
     if interval is None:
         return None
+    scene_volume = volume
+    scene_space = space
+    scene_interval = interval
+    if source.is_cropped and source.matches_volume():
+        # 父页把裁剪后的体按完整域间距摆在绝对边界上；缩略图用同一套世界坐标与
+        # 取景范围，轴空间也换成完整域坐标，标记下标才能对上裁剪后的盒子。
+        descriptor = DataScopeDescriptor(
+            "slice_locator", (*source.grid_shape, 1), source.bounds
+        )
+        scene_volume = ScopedSpatialArray(volume, descriptor)
+        scene_space = _locator_space(axis_key, source.grid_coords[axis_key], base_spec)
+        apply_axis_domain(scene_space, params)
+        scene_interval = AxisInterval(
+            scene_space.minimum,
+            scene_space.maximum,
+            interval.low,
+            interval.up,
+            locked=interval.locked,
+            axis_key=axis_key,
+        )
     frozen = params.get("source_3d") if isinstance(params.get("source_3d"), Mapping) else {}
     settings = source_settings(params)
     source_page_id = params.get("source_page_id") or frozen.get("source_page_id")
@@ -349,14 +422,16 @@ def _axis_locator_scene(
         repr(settings.get("time_interval")),
         settings.get("frame_index"),
         round(float(params.get("rotation_deg", frozen.get("rotation_deg", 0.0)) or 0.0), 6),
+        tuple(int(value) for value in source.bounds),
+        tuple(int(value) for value in source.grid_shape),
     )
     display = locator_display(params)
     return SliceLocatorScene(
         page_id=str(getattr(page, "page_id", "") or ""),
         axis=int(axis_index),
-        space=space,
-        interval=interval,
-        volume=volume,
+        space=scene_space,
+        interval=scene_interval,
+        volume=scene_volume,
         display=display,
         include_zero=False,
         flip_desired=bool(params.get("e_flipped", False)),
@@ -863,6 +938,14 @@ class _AxisIntegralBase:
         if not isinstance(params.get("source_3d"), dict) and "source_page_id" in params:
             params["source_3d"] = {"source_page_id": str(params["source_page_id"])}
         return params
+
+    def compute_analysis_snapshot(self, page, data, cancel=None):
+        """按下游保存的参数重新取样；不写视图缓存，去噪由消费页按锁定版本处理。"""
+        snapshot, _ = compute_axis_slice_model(
+            page, data, crop_page=self.crop_page, cancel=cancel,
+            workspace=self._workspace_service(), snapshot_resolver=self._snapshot_resolver,
+        )
+        return snapshot
 
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         self.compute_calls.append(str(getattr(page, "page_id", "")))

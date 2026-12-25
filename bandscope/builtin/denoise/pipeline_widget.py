@@ -1057,7 +1057,7 @@ class _MethodPopup(QFrame):
             QLabel#denoise_popup_subtitle {{ color: {t2}; font-size: 11px; }}
             QScrollArea#denoise_method_scroll, QScrollArea#denoise_method_scroll > QWidget > QWidget {{ background: transparent; border: none; }}
             QFrame#denoise_method_choice {{ background: {bg2}; border: 1px solid {bord}; border-radius: 7px; }}
-            QFrame#denoise_method_choice:hover, QFrame#denoise_method_choice:focus {{ background: {bg4}; border-color: {t3}; }}
+            QFrame#denoise_method_choice:hover {{ background: {bg4}; border-color: {t3}; }}
             QLabel#denoise_method_badge {{ background: {bg4}; color: {t1}; border: 1px solid {bord}; border-radius: 6px; font-family: {theme.FONT_MONO}; font-size: 11px; font-weight: 600; }}
             QLabel#denoise_method_title {{ color: {t1}; font-size: 12px; font-weight: 600; background: transparent; border: none; }}
             QLabel#denoise_method_description {{ color: {t2}; font-size: 10px; background: transparent; border: none; }}
@@ -1841,9 +1841,8 @@ class DenoisePipelineWidget(QWidget):
             QLabel#denoise_count {{ color: {t3}; font-family: {theme.FONT_MONO}; font-size: 10px; }}
             QPushButton#denoise_add {{ color: {t2}; background: transparent; border: 1px dashed {bord}; border-radius: 7px; padding: 7px 10px; font-size: 11px; }}
             QPushButton#denoise_add:hover {{ color: {t1}; background: {acc_soft}; border-color: {t3}; }}
-            QPushButton#denoise_add:focus {{ color: {t1}; border: 1px solid {t2}; }}
             QFrame#denoise_node {{ background: {bg2}; border: 1px solid {bord}; border-radius: 8px; }}
-            QFrame#denoise_node:hover, QFrame#denoise_node:focus {{ background: {bg3}; border-color: {t3}; }}
+            QFrame#denoise_node:hover {{ background: {bg3}; border-color: {t3}; }}
             QFrame#denoise_node[nodeEnabled="false"] {{ background: {bg1}; border-style: dashed; }}
             QLabel#denoise_node_index {{ color: {t3}; font-family: {theme.FONT_MONO}; font-size: 10px; background: transparent; border: none; }}
             QLabel#denoise_node_title {{ color: {t1}; font-size: 12px; font-weight: 600; background: transparent; border: none; }}

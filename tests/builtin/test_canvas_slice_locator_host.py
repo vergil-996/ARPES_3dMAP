@@ -71,6 +71,39 @@ class SliceLocatorHostTests(unittest.TestCase):
         np.testing.assert_allclose(state["direction"], widget.direction)
         self.assertEqual(state["zoom"], 1.0)
 
+    def test_scoped_volume_keeps_full_domain_geometry_and_global_marker(self):
+        from bandscope.core.data_scope import DataScopeDescriptor, ScopedSpatialArray
+
+        _parent, host = self.make_host()
+        descriptor = DataScopeDescriptor("roi", (10, 12, 14, 1), (2, 7, 3, 9, 4, 11))
+        values = np.zeros((6, 7, 8), dtype=np.float32)
+        values[1:4, 1:5, 2:6] = 1.0
+        scoped = ScopedSpatialArray(values, descriptor)
+        coords = np.linspace(-1.0, 1.0, 14)
+        space = AxisSpace("E", coords, unit="eV")
+        interval = space.as_interval(low=-0.5, up=0.5, locked=False)
+        self.assertTrue(
+            self.sync_default(host, scoped, space, interval, data_key="scoped")
+        )
+        widget = host.widget
+        frame = widget._frame
+        self.assertEqual(frame.origin_index, (2, 3, 4))
+        self.assertEqual(frame.full_shape, (10, 12, 14))
+        self.assertTrue(frame.is_cropped)
+        low, up = widget._slab_range()
+        origin = float(frame.origin_index[2])
+        extent = float(frame.extent_index[2])
+        expected = tuple(
+            min(max(float(value), origin), extent)
+            for value in sorted(interval.to_indices(coords))
+        )
+        self.assertEqual((low, up), expected)
+        camera = host._camera(frame, False)
+        domain = frame.domain_corners()
+        np.testing.assert_allclose(
+            camera["focal_point"], (domain.min(axis=0) + domain.max(axis=0)) / 2.0
+        )
+
     def test_collapsed_host_skips_work_and_expanding_requests_resync(self):
         _parent, host = self.make_host()
         volume, _small, _frame, space, interval = _make_scene()
