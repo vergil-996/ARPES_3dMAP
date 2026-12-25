@@ -246,6 +246,8 @@ def _legend(layout, presentation, params, handles):
     if not position.startswith("outside_"):
         auto = position == "auto"
         locations = ("upper right", "upper left", "lower right", "lower left", "center") if auto else (position,)
+        anchors = {"upper right": "NE", "upper left": "NW", "lower right": "SE",
+                   "lower left": "SW", "center": "C"}
         for count in ((columns,) if auto else dict.fromkeys((columns, 1))):
             legend = ax.legend(lines, wrapped, loc=locations[0], ncols=count, **kwargs)
             size = _legend_size(legend, renderers) if auto else _wrap_to_fit(
@@ -253,8 +255,8 @@ def _legend(layout, presentation, params, handles):
             for location in locations:
                 legend.set_loc(location)
                 box = legend.get_window_extent(renderer)
-                pad = np.maximum(0, size - box.size)
-                box = Bbox([box.min - pad, box.max + pad])
+                # 跨 DPI 取最大尺寸时保持定位点不动。例如右上角图例只向左下扩展。
+                box = Bbox.from_bounds(0, 0, *np.maximum(size, box.size)).anchored(anchors[location], box)
                 if not ax.bbox.contains(*box.min) or not ax.bbox.contains(*box.max):
                     continue
                 if not auto or not _legend_overlaps(ax, box):
