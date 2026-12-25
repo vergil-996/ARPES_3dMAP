@@ -14,6 +14,8 @@ BandScope 是面向本地桌面实验环境的多维 ARPES 可视化与分析工
 
 ### v2.2.1 更新
 
+2026-12-25 已在 [GitHub Release](https://github.com/vergil-996/ARPES_3dMAP/releases/tag/v2.2.1) 和 MatElab 发布，提供 CPU 与 NVIDIA 安装包及四个官方插件。
+
 修复切换色带后新视图仍显示 magma 的问题。当前会话中，打开的二维和三维视图会同步切换色带，新建或重新打开的视图从首帧起使用最新选择。各视图的色阶和输出区间保持独立。
 
 ### v2.2.0 更新
