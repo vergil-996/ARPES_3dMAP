@@ -22,8 +22,9 @@ from bandscope.core.crop_model import (
     reorient_volume_selection,
     selection_for_context,
 )
+from bandscope.core.result_1d import curve_mirror_offset
 
-#: 2D/3D 裁剪工具与框选工具的工具 ID。
+#: 画布工具 ID。
 CROP_TOOL_ID = "builtin.crop_selection:crop"
 SELECTION_TOOL_ID = "builtin.crop_selection:selection"
 #: 两个工具在悬浮工具条上的锚点。
@@ -36,12 +37,11 @@ NEW_REGION_ITEM_ID = "builtin.crop_selection:new_region"
 #: 路径切片页型；保留供页面类型分支使用（2.0 起路径页也支持裁剪/框选）。
 PATH_SLICE_PAGE_KIND = "builtin:path_slice"
 
-#: 裁剪/框选按钮可见且可用的视图类型（1D 曲线页与自定义页不再提供）。
+#: 支持矩形/空间裁剪、置空和编号框选的视图。
 CROP_ENABLED_VIEW_KINDS = ("2d", "3d")
 
-#: 1D 曲线页型（单曲线 / 多曲线对比 / 瀑布图）：不提供裁剪与框选；
-#: 工具栏、命令与 Agent 路径统一拒绝（不导入其它插件，按页型字面量判定）。
-CURVE_PAGE_KINDS = frozenset(
+#: 由曲线页服务提供逐曲线数据的内置页，支持横轴裁剪。
+CURVE_CROP_PAGE_KINDS = frozenset(
     {
         "builtin:edc_curve",
         "builtin:slice_dos",
@@ -50,9 +50,44 @@ CURVE_PAGE_KINDS = frozenset(
         "builtin:curve_comparison_1d",
         "builtin:log_curve",
         "builtin:generic_curves",
-        "edc_waterfall:waterfall",
     }
 )
+CURVE_PAGE_KINDS = CURVE_CROP_PAGE_KINDS | {"edc_waterfall:waterfall"}
+CURVE_VIEWS = ("1d", "1d_comparison")
+
+
+def curve_crop_context(axes: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """曲线页服务返回原始物理坐标，画布翻转只改变竖线和指针的映射。"""
+    if not axes.get("ok") or not axes.get("curves"):
+        return None
+    curves = axes["curves"]
+    if axes.get("view") == "1d":
+        result = dict(curves[0], view="1d")
+    else:
+        result = dict(view="1d_comparison", curves=curves)
+    flipped = bool(axes.get("e_flipped"))
+    offset = curve_mirror_offset(c["x_data"] for c in curves) if flipped else None
+    label = axes.get("x_axis_key") or "横轴"
+    if axes.get("x_unit"):
+        label = f"{SPATIAL_LABELS.get(label, label)} ({axes['x_unit']})"
+    result.update(xlabel=label, e_flip=flipped, mirror_offset=offset)
+    extent = selection_for_context(result)
+    if extent is None:
+        return None
+    result["x_range"] = extent.bounds[:2]
+    # 多条曲线也可能只剩同一个 X。此时用画布扩展后的范围分开两条竖线。
+    first_x = next(c["x_data"][0] for c in curves if len(c["x_data"]))
+    result["single_x"] = all(np.all(np.asarray(c["x_data"]) == first_x) for c in curves)
+    low, high = extent.bounds[2:]
+    margin = max((high - low) * 0.1, 0.1 * max(abs(low), abs(high)), 1e-6)
+    result["line_extent"] = (low - margin, high + margin)
+    return result
+
+
+def curve_plot_x(context: Mapping[str, Any], x: float) -> float:
+    """镜像是自身的逆，画布与采样坐标沿用同一个转换。"""
+    offset = context.get("mirror_offset")
+    return x if offset is None else offset - x
 
 #: 插件事件主题（仅使用自己的命名空间）。
 EVENT_TOOL_ACTIVATED = "builtin.crop_selection.tool_activated"
@@ -632,18 +667,27 @@ def selection_for(crop_context: Optional[Mapping[str, Any]], *, e_flip: bool = F
 
 
 def default_crop_selection(crop_context: Optional[Mapping[str, Any]], *, e_flip: Optional[bool] = None):
-    """裁剪草稿默认范围：三维取整幅，二维内缩一成（与旧工具一致）。"""
+    """裁剪草稿默认范围：三维取整幅，二维和曲线内缩一成。"""
     if not crop_context:
         return None
     flip = bool(crop_context.get("e_flip", False)) if e_flip is None else bool(e_flip)
     default = selection_for_context(dict(crop_context), e_flip=flip)
-    if default is None or default.view != "2d":
+    if default is None or default.view == "3d":
+        return default
+    if default.view in CURVE_VIEWS:
+        bounds = crop_context.get("initial_x_range", default.bounds[:2])
+        default = replace(default, axes=default.axes[:1], bounds=bounds)
+    elif default.view != "2d":
         return default
     bounds = []
     for low, high in zip(default.bounds[::2], default.bounds[1::2]):
         inset = (high - low) * 0.1
         bounds.extend((low + inset, high - inset))
-    return replace(default, bounds=tuple(bounds))
+    selection = replace(default, bounds=tuple(bounds))
+    # 稀疏曲线的有效采样可能只在两端，避免打开工具时默认选中空区间。
+    if default.view in CURVE_VIEWS and _apply_selection(crop_context, selection).get("crop_empty"):
+        return default
+    return selection
 
 
 def default_box_selection(
@@ -752,11 +796,16 @@ def canonical_region_selection(
 
 
 def build_child_params(
-    source_params: Optional[Mapping[str, Any]], region: CropSelection
+    source_params: Optional[Mapping[str, Any]], region: CropSelection, *, source_page_id: str = ""
 ) -> Dict[str, Any]:
-    """基于来源页参数深拷贝并追加一条 `crop_regions` 记录。"""
+    """复制来源参数。每次截取曲线前需先重放当时已应用的去噪。"""
     params = deepcopy(dict(source_params or {}))
     params.pop("inherit_camera_from", None)
+    if region.view in CURVE_VIEWS and len(region.bounds) == 2:
+        steps = list(params.get("curve_x_crops") or ())
+        steps.append({"bounds": list(region.bounds), "source_page_id": source_page_id})
+        params["curve_x_crops"] = steps
+        return params
     regions = list(params.get("crop_regions") or [])
     regions.append(region.to_dict())
     params["crop_regions"] = regions
@@ -775,6 +824,10 @@ __all__ = [
     "EVENT_TOOL_DEACTIVATED",
     "CROP_ENABLED_VIEW_KINDS",
     "CURVE_PAGE_KINDS",
+    "CURVE_CROP_PAGE_KINDS",
+    "CURVE_VIEWS",
+    "curve_crop_context",
+    "curve_plot_x",
     "NEW_REGION_ITEM_ID",
     "PATH_SLICE_PAGE_KIND",
     "SELECTION_ANCHOR_ID",

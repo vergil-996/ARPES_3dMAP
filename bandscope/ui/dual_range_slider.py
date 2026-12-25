@@ -320,7 +320,7 @@ class DualRangeSlider(QWidget):
     CENTER_HANDLE_HIT_PADDING = 3
     SIDE_MARGIN = 10
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, editable=True):
         super().__init__(parent)
         self._space = None
         self._interval = None
@@ -337,8 +337,9 @@ class DualRangeSlider(QWidget):
         self.lock_badge = LockBadge(self)
         self.lock_badge.clicked.connect(lambda: self.lockRequested.emit(False))
         self.lock_badge.hide()
-        self.coordinate_popup = CoordinatePopup(self)
-        self.coordinate_popup.submitted.connect(self._commit_popup)
+        self.coordinate_popup = CoordinatePopup(self) if editable else None
+        if self.coordinate_popup is not None:
+            self.coordinate_popup.submitted.connect(self._commit_popup)
         self._popup_endpoint = "low"
 
     def sync(self, space, interval, enabled=True):
@@ -486,7 +487,7 @@ class DualRangeSlider(QWidget):
             elif target == "center":
                 self._popup_endpoint = "center"
                 self._show_popup("center")
-            else:
+            elif self.coordinate_popup is not None:
                 self.coordinate_popup.schedule_hide()
         self.update()
 
@@ -500,26 +501,28 @@ class DualRangeSlider(QWidget):
     def leaveEvent(self, event):
         self._hovered = None
         self.setCursor(Qt.ArrowCursor)
-        if self._drag_mode is None:
+        if self._drag_mode is None and self.coordinate_popup is not None:
             self.coordinate_popup.schedule_hide()
         super().leaveEvent(event)
 
     def changeEvent(self, event):
-        if event.type() == QEvent.EnabledChange and not self.isEnabled():
+        if (event.type() == QEvent.EnabledChange and not self.isEnabled()
+                and self.coordinate_popup is not None):
             # 浮窗挂在滑条名下：滑条禁用时它也跟着禁用，禁用窗口不接收点击——
             # 留着只会让点击穿到下面的视图上。
             self.coordinate_popup.hide()
         super().changeEvent(event)
 
     def hideEvent(self, event):
-        self.coordinate_popup.hide()
+        if self.coordinate_popup is not None:
+            self.coordinate_popup.hide()
         super().hideEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_lock_badge()
         popup = self.coordinate_popup
-        if popup.isVisible() and self._interval is not None:
+        if popup is not None and popup.isVisible() and self._interval is not None:
             # 布局变了：浮窗跟着手柄挪位置，不在用户眼皮底下消失。
             popup.reposition(self._popup_anchor(self._popup_endpoint))
 
@@ -530,7 +533,7 @@ class DualRangeSlider(QWidget):
         self.lock_badge.move(min(max(x, 0), max(self.width() - self.lock_badge.width(), 0)), 0)
 
     def _show_popup(self, endpoint):
-        if self._space is None or self._interval is None:
+        if self.coordinate_popup is None or self._space is None or self._interval is None:
             return
         if endpoint == "center" and not self._has_center_handle():
             # 圆点只在区间分离时存在；合拢后没有可编辑的中心。

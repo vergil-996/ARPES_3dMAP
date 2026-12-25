@@ -21,7 +21,7 @@ from bandscope.contracts.errors import ErrorCode, LegacyPluginRejected
 from bandscope.contracts.plugin import API_VERSION
 
 #: 内核目标应用版本。
-KERNEL_APP_VERSION = "2.2.1"
+KERNEL_APP_VERSION = "2.2.2"
 
 #: 引入 ``extensions`` 扩展声明段与 ``contributes.source_transforms`` 的最低宿主版本。
 EXTENSIONS_MIN_APP_VERSION = "2.0.6"

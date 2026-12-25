@@ -23,6 +23,7 @@ from bandscope.builtin.crop_selection.model import (
     build_child_params,
     build_crop_context,
     capture_geometry,
+    curve_crop_context,
     default_box_selection,
     default_crop_selection,
     replay_regions,
@@ -251,6 +252,22 @@ class ContextModelTests(unittest.TestCase):
         np.testing.assert_array_equal(cropped["x_data"], np.array([1.0, 2.0, 3.0]))
         np.testing.assert_array_equal(cropped["y_data"], np.array([1.0, 2.0, 3.0]))
 
+    def test_sparse_curve_default_keeps_endpoints_and_detects_one_shared_x(self):
+        line = {"x_data": [3, -1], "y_data": [5, 8]}
+        ctx = curve_crop_context({"ok": True, "view": "1d", "curves": [line]})
+        self.assertFalse(ctx["single_x"])
+        self.assertEqual(default_crop_selection(ctx).bounds, (-1, 3))
+
+        curves = [{"x_data": [x], "y_data": [y]} for x, y in [(0, 5), (0, 8)]]
+        ctx = curve_crop_context({"ok": True, "view": "1d_comparison", "curves": curves})
+        self.assertTrue(ctx["single_x"])
+        ctx["initial_x_range"] = (-0.05, 0.05)
+        np.testing.assert_allclose(default_crop_selection(ctx).bounds, (-0.04, 0.04))
+        curves[1]["x_data"] = [2]
+        ctx = curve_crop_context({"ok": True, "view": "1d_comparison", "curves": curves})
+        self.assertFalse(ctx["single_x"])
+        self.assertEqual(default_crop_selection(ctx).bounds, (0, 2))
+
     def test_single_pixel_and_all_nan_maps(self):
         single = make_map_snapshot(
             x_values=[0.0], y_values=[5.0], normal_axis="E",
@@ -457,6 +474,14 @@ class CropActionTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "view_limit")
         self.assertTrue(any("6 个视图" in message for _level, message in self.fx.shell.toasts))
+
+    def test_explicit_bounds_do_not_require_an_open_popup(self):
+        self.fx.add_map_view("v1", "p1")
+        receipt = self.fx.shell.execute_command(COMMAND_APPLY_CROP, bounds=[1, 3, 20, 40])
+        self.assertTrue(receipt.ok, receipt.message)
+        self.assertTrue(receipt.result["ok"], receipt.result)
+        child = self.fx.workspace.get_page(receipt.result["page_id"])
+        self.assertEqual(tuple(child.provenance["params"]["crop_regions"][0]["bounds"]), (1, 3, 20, 40))
 
     def test_commands_apply_crop_on_active_page_and_focus_new_child(self):
         page = self.fx.add_map_view("v1", "p1")

@@ -22,6 +22,7 @@ from bandscope.contracts.services import (
     EVENT_KERNEL_PLUGIN_RELOADED,
     EVENT_WORKSPACE_PAGE_CREATED,
     EVENT_WORKSPACE_PAGE_DELETED,
+    EVENT_WORKSPACE_PAGE_UPDATED,
     EVENT_WORKSPACE_SOURCE_CHANGED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EVENT_WORKSPACE_VIEW_OPENED,
@@ -213,6 +214,8 @@ class DataComputePlugin(BandScopePlugin):
             ctx.subscribe(EVENT_DATA_SOURCE_LOADED, controller._on_data_source_loaded_event)
             ctx.subscribe(EVENT_DATA_SOURCE_UNLOADED, controller._on_data_source_unloaded_event)
             ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, controller._on_workspace_source_changed_event)
+            ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, controller._on_ratio_page_updated)
+            ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, controller._on_ratio_page_deleted)
         except Exception:
             try:
                 ctx.logger.exception("注册数据插件界面贡献失败")

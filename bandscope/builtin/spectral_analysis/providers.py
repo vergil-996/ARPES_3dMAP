@@ -29,6 +29,7 @@ from bandscope.core.interval_binding import (
     INTERVAL_KIND_TIME,
     IntervalBinding,
 )
+from bandscope.core.result_1d import curve_mirror_offset
 
 from bandscope.ui.curve_zoom_view import CurveZoomController
 
@@ -124,22 +125,6 @@ def _source_fallback_params(page: Any, params: Mapping[str, Any]) -> Any:
     return source if isinstance(source, Mapping) else None
 
 
-def _apply_denoise_for_page(ctx: Any, page: Any, payload: Any) -> Any:
-    if ctx is None or page is None or payload is None:
-        return payload
-    pid = str(getattr(page, "page_id", "") or "")
-    if not pid:
-        return payload
-    try:
-        pipeline = ctx.get_service("builtin.denoise.pipeline", required=False)
-        fn = getattr(pipeline, "apply_page_transform", None)
-        if callable(fn):
-            return fn(pid, payload)
-    except Exception:
-        pass
-    return payload
-
-
 class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
     """1D 曲线结果页公共实现。"""
 
@@ -153,7 +138,7 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
 
     def _denoised_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
         context = self._build_context(page, data, cancel)
-        return _apply_denoise_for_page(self._ctx, page, context)
+        return recompute.apply_curve_denoise(self._ctx, page, context)
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = copy.deepcopy(dict(init_args.get("params") or {})) if isinstance(init_args, Mapping) else {}
@@ -279,7 +264,7 @@ class EdcCurveProvider(_OneDimensionalPageProvider):
         return _edc_fallback_params(page, params)
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
-        return contexts.build_edc_context(page, data, cancel)
+        return contexts.build_edc_context(page, data, cancel, ctx=self._ctx)
 
 
 class SliceDosProvider(_OneDimensionalPageProvider):
@@ -287,7 +272,7 @@ class SliceDosProvider(_OneDimensionalPageProvider):
     display_name = "切片内强度积分"
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
-        return contexts.build_slice_dos_context(page, data, cancel)
+        return contexts.build_slice_dos_context(page, data, cancel, ctx=self._ctx)
 
 
 class EnergyDosProvider(_OneDimensionalPageProvider):
@@ -306,7 +291,7 @@ class EnergyDosProvider(_OneDimensionalPageProvider):
         return _source_fallback_params(page, params)
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
-        return contexts.build_energy_dos_context(page, data, cancel)
+        return contexts.build_energy_dos_context(page, data, cancel, ctx=self._ctx)
 
 
 class GenericCurveProvider(_OneDimensionalPageProvider):
@@ -326,7 +311,7 @@ class GenericCurveProvider(_OneDimensionalPageProvider):
             raise ValueError("通用曲线结果页缺少有效的曲线快照（base_curve）。")
 
     def _build_context(self, page: Any, data: Any, cancel: Any) -> Dict[str, Any]:
-        return contexts.build_generic_curve_context(page, data)
+        return contexts.build_generic_curve_context(page, data, ctx=self._ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -632,18 +617,7 @@ class CurvesViewController:
             context = self._context_builder(self._page, self._data_service, None)
         except Exception:
             return None
-        if context is None or self._ctx is None:
-            return context
-        pid = str(getattr(self._page, "page_id", "") or "")
-        if not pid:
-            return context
-        try:
-            pipeline = self._ctx.get_service("builtin.denoise.pipeline", required=False)
-            if pipeline is not None and hasattr(pipeline, "apply_page_transform"):
-                return pipeline.apply_page_transform(pid, context)
-        except Exception:
-            pass
-        return context
+        return recompute.apply_curve_denoise(self._ctx, self._page, context)
 
     def render(self) -> None:
         if self.disposed or getattr(self, "_axes", None) is None:
@@ -673,21 +647,26 @@ class CurvesViewController:
         params = page_params(self._page)
         flip = bool(params.get("e_flipped", False)) and str(context.get("x_axis_key") or "") == "E"
         curves = [context] if context.get("view") == "1d" else list(context.get("curves") or ())
+        # 比较页允许各曲线的采样区间不同。共用镜像轴才能让同一能量的峰保持对齐。
+        mirror = curve_mirror_offset(
+            curve.get("x_data") for curve in curves if isinstance(curve, Mapping)
+        ) if flip else None
         series = []
         for index, curve in enumerate(curves):
             if not isinstance(curve, Mapping):
                 continue
             x_values = np.asarray(curve.get("x_data"), dtype=np.float64).reshape(-1)
             y_values = np.asarray(curve.get("y_data"), dtype=np.float64).reshape(-1)
-            if flip:
-                finite = x_values[np.isfinite(x_values)]
-                if finite.size:
-                    x_values = (float(finite.min()) + float(finite.max())) - x_values
+            if mirror is not None:
+                x_values = mirror - x_values
+            single_point = np.count_nonzero(np.isfinite(x_values) & np.isfinite(y_values)) == 1
             axes.plot(
                 x_values,
                 y_values,
                 color=palette[index % len(palette)],
                 linewidth=1.6,
+                marker="o" if single_point else None,
+                markersize=4.0,
                 label=str(curve.get("label") or ""),
             )
             series.append((x_values, y_values))
@@ -1135,7 +1114,7 @@ class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
 
     def _denoised_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
         context = self.compute_context(page, data, cancel)
-        return _apply_denoise_for_page(self._ctx, page, context)
+        return recompute.apply_curve_denoise(self._ctx, page, context)
 
     def create_initial_params(self, init_args: Mapping[str, Any], ctx: Any) -> Dict[str, Any]:
         params = copy.deepcopy(dict(init_args.get("params") or {})) if isinstance(init_args, Mapping) else {}
@@ -1229,7 +1208,7 @@ class CurveComparisonProvider(_CurveCollectionProviderBase):
         return _edc_fallback_params(page, params)
 
     def compute_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
-        return contexts.build_curve_comparison_context(page, cancel, data=data)
+        return contexts.build_curve_comparison_context(page, cancel, data=data, ctx=self._ctx)
 
 
 class LogCurveProvider(_CurveCollectionProviderBase):
@@ -1247,7 +1226,7 @@ class LogCurveProvider(_CurveCollectionProviderBase):
         return _edc_fallback_params(page, params)
 
     def compute_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
-        return contexts.build_log_curve_context(page, cancel, data=data)
+        return contexts.build_log_curve_context(page, cancel, data=data, ctx=self._ctx)
 
 
 class GenericCurvesProvider(_CurveCollectionProviderBase):
@@ -1270,7 +1249,7 @@ class GenericCurvesProvider(_CurveCollectionProviderBase):
         return params
 
     def compute_context(self, page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
-        return contexts.build_generic_curves_context(page)
+        return contexts.build_generic_curves_context(page, ctx=self._ctx)
 
 
 # ---------------------------------------------------------------------------

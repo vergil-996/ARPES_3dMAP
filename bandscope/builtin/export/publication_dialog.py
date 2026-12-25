@@ -18,7 +18,7 @@ import io
 import copy
 import json
 import weakref
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -41,6 +41,7 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -48,6 +49,7 @@ from PyQt5.QtWidgets import (
 
 from bandscope.contracts.services import CORE_EXPORT, CORE_SHELL, CORE_WORKSPACE
 from bandscope.ui.file_dialogs import RememberingFileDialog as QFileDialog
+from bandscope.ui.ui_controls import ChevronComboBox
 import bandscope.ui.theme as theme
 from bandscope.exporting.publication_export import (
     ExportError,
@@ -319,6 +321,13 @@ def _orientation_preview_layers(fig, options):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _CurvePreview:
+    """与当前预览一起缓存排版尺寸，避免按缩略图像素反推高度。"""
+    height_mm: float
+    layers: Optional[dict]
+
+
 class _PreviewSignals(QObject):
     done = pyqtSignal(object, int, bytes, object)  # key, revision, png bytes, drag layers
     failed = pyqtSignal(object, int, str)
@@ -351,6 +360,8 @@ class _PreviewTask(QRunnable):
                 )
                 payload = buffer.getvalue()
                 layers = _draggable_preview_layers(fig, self.options) if self.dpi == LARGE_DPI else None
+                if self.dpi == LARGE_DPI and self.snapshot.payload.get("curve_view"):
+                    layers = _CurvePreview(float(fig.get_figheight()) * 25.4, layers)
             finally:
                 fig.clear()
         except Exception as exc:  # noqa: BLE001 - 结果通过信号回 GUI 线程
@@ -393,6 +404,8 @@ class _StyleCard(QToolButton):
             self.setFixedSize(108, 116)
         self.setCursor(Qt.PointingHandCursor)
         self._base_text = style.name
+        self._tuned = False
+        self._preview_error = ""
         self.setText(self._base_text)
         self._apply_qss(False)
         self.toggled.connect(self._apply_qss)
@@ -409,12 +422,23 @@ class _StyleCard(QToolButton):
         )
 
     def set_tuned(self, tuned: bool):
-        suffix = " · 已微调" if tuned else ""
+        self._tuned = tuned
+        suffix = " · 失败" if self._preview_error else (" · 已微调" if tuned else "")
         self.setText(self._base_text + suffix)
+
+    def set_error(self, message: str):
+        self._preview_error = message
+        self.setIcon(QIcon())
+        self.setToolTip(f"此样式缩略图生成失败：{message}")
+        self.set_tuned(self._tuned)
 
     def set_preview(self, pixmap: Optional[QPixmap]):
         if pixmap is None or pixmap.isNull():
             return
+        if self._preview_error:
+            self._preview_error = ""
+            self.setToolTip("")
+            self.set_tuned(self._tuned)
         size = (88, 68) if self.style.view_family == "1d" else (88, 78)
         scaled = pixmap.scaled(*size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         self.setIconSize(scaled.size())
@@ -452,6 +476,7 @@ class PublicationExportDialog(QDialog):
         self._orientation_previews = {}
         self._preview_revision = 0
         self._big_ready = False
+        self._curve_height_mm = None
         self._busy_3d = False
         self._pending_regenerate = False
         self._fit_to_window = True
@@ -572,18 +597,30 @@ class PublicationExportDialog(QDialog):
         self.preview_host_layout.setContentsMargins(0, 0, 14, 0)
         self.preview_host_layout.setSpacing(8)
         self.body_splitter.addWidget(self.preview_host)
-        self.options_scroll = QScrollArea(self.body_splitter)
+        self.settings_tabs = QTabWidget()
+        self.settings_tabs.setObjectName("publicationSettings")
+        self.settings_tabs.setStyleSheet(
+            "QTabWidget#publicationSettings::pane { border: none; }"
+            f"QTabWidget#publicationSettings > QTabBar::tab {{ background: {theme.BG_2};"
+            f" color: {theme.TEXT_2}; padding: 8px 20px; margin-right: 4px; }}"
+            f"QTabWidget#publicationSettings > QTabBar::tab:selected {{ background: {theme.BG_1};"
+            f" color: {theme.TEXT_1}; border-bottom: 2px solid {theme.ACCENT}; }}"
+        )
+        self.settings_tabs.tabBar().setExpanding(True)
+        self.options_scroll = QScrollArea()
         self.options_scroll.setWidgetResizable(True)
         self.options_scroll.setFrameShape(QFrame.NoFrame)
-        self.options_scroll.setMinimumWidth(330)
-        self.options_scroll.setMaximumWidth(390)
         self.options_container = QWidget(self.options_scroll)
         self.options_layout = QVBoxLayout(self.options_container)
         self.options_layout.setContentsMargins(4, 4, 4, 0)
         self.options_layout.setSpacing(13)
         self.options_scroll.setWidget(self.options_container)
-        self.body_splitter.addWidget(self.options_scroll)
+        self.settings_tabs.addTab(self.options_scroll, "导出设置")
+        self.body_splitter.addWidget(self.settings_tabs)
+        self.body_splitter.setChildrenCollapsible(False)
+        self.body_splitter.setStretchFactor(0, 1)
         self.body_splitter.setSizes([700, 360])
+        self.body_splitter.splitterMoved.connect(self._refresh_big_preview)
         layout.addWidget(self.body_splitter, 1)
 
         # 样式卡片
@@ -629,24 +666,21 @@ class PublicationExportDialog(QDialog):
         )
         self.preview_label.setStyleSheet(f"color: {theme.TEXT_2}; background: transparent;")
         self.preview_scroll.setWidget(self.preview_label)
-        self.preview_splitter = QSplitter(Qt.Horizontal)
-        self.preview_splitter.addWidget(self.preview_scroll)
         self.curve_editor = CurveStyleEditor(self.settings, self)
-        self.curve_editor.setMinimumWidth(420)
+        self.combo_curve_range = self.curve_editor.range_mode
+        self.options_layout.addWidget(self.curve_editor.range_panel)
+        self.curve_editor.range_panel.hide()
         self.curve_editor.changed.connect(self._on_presentation_changed)
         self.curve_editor.validityChanged.connect(self._on_editor_validity)
         self.curve_editor.presetRequested.connect(self._apply_1d_preset)
         self.curve_editor.externalRestored.connect(self._restore_1d_external)
         self.curve_editor.resetAllRequested.connect(self._reset_1d_external)
         self.curve_editor.legacy_overrides = lambda: self._draft_overrides
-        self.preview_splitter.addWidget(self.curve_editor)
-        self.preview_splitter.setSizes([640, 480])
-        self.preview_splitter.setCollapsible(0, False)
-        self.preview_splitter.setCollapsible(1, False)
-        self.curve_editor.hide()
-        self.preview_host_layout.addWidget(self.preview_splitter, 1)
+        self.settings_tabs.addTab(self.curve_editor, "曲线与排版")
+        self.preview_host_layout.addWidget(self.preview_scroll, 1)
 
         self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
         self.preview_host_layout.addWidget(self.status_label)
 
@@ -954,7 +988,7 @@ class PublicationExportDialog(QDialog):
             row.addWidget(second, 1)
             return host
 
-        self.combo_width = QComboBox()
+        self.combo_width = ChevronComboBox()
         self.combo_width.addItems(["89 mm（单栏）", "183 mm（双栏）", "自定义"])
         self.spin_width = QDoubleSpinBox()
         self.spin_width.setRange(20.0, 300.0)
@@ -968,7 +1002,11 @@ class PublicationExportDialog(QDialog):
         self.spin_height.setSuffix(" mm")
         output_grid.addWidget(QLabel("高度"), 1, 0)
         output_grid.addWidget(self.spin_height, 1, 1)
-        self.combo_dpi = QComboBox()
+        self.auto_height_label = QLabel("自动计算中…")
+        self.auto_height_label.setToolTip("根据当前绘图区比例、图例和坐标文字计算图片高度")
+        self.auto_height_label.hide()
+        output_grid.addWidget(self.auto_height_label, 1, 1)
+        self.combo_dpi = ChevronComboBox()
         self.combo_dpi.addItems(["300", "600", "自定义"])
         self.spin_dpi = QSpinBox()
         self.spin_dpi.setRange(72, 2400)
@@ -976,7 +1014,7 @@ class PublicationExportDialog(QDialog):
         self.spin_dpi.setVisible(False)
         output_grid.addWidget(QLabel("分辨率"), 2, 0)
         output_grid.addWidget(paired(self.combo_dpi, self.spin_dpi), 2, 1)
-        self.combo_format = QComboBox()
+        self.combo_format = ChevronComboBox()
         output_grid.addWidget(QLabel("格式"), 3, 0)
         output_grid.addWidget(self.combo_format, 3, 1)
         self.chk_transparent = QCheckBox("透明背景")
@@ -1115,20 +1153,27 @@ class PublicationExportDialog(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
-        # 预览图生成于 show 之前，viewport 尺寸尚不可用；布局完成后重排大图
-        QTimer.singleShot(0, self._refresh_big_preview)
         return True
 
-    def _adopt_snapshot(self, snapshot):
-        self._remember_page()
-        self.snapshot = snapshot
-        self._preview_cache.clear()
-        self._orientation_previews.clear()
+    def _clear_big_preview(self, text):
+        self._big_ready = False
+        self._big_pixmap = None
+        self._curve_height_mm = None
         self.preview_label.clear_orientation()
         self.preview_label.clear_colorbar()
         for name in DRAGGABLE_TEXT_IDS:
             self.preview_label.clear_annotation(name)
-        self._big_ready = False
+        self.preview_label.setText(text)
+        self.preview_label.adjustSize()
+        self._sync_export_button()
+
+    def _adopt_snapshot(self, snapshot):
+        self._remember_page()
+        self._debounce.stop()
+        self.snapshot = snapshot
+        self._preview_cache.clear()
+        self._orientation_previews.clear()
+        self._clear_big_preview("正在生成预览…")
         family = snapshot.view_family
         self._editor_valid = True
 
@@ -1151,7 +1196,6 @@ class PublicationExportDialog(QDialog):
             else:
                 self.presentation = load_presentation(self.settings, style.style_id)
                 self._page_style_drafts = copy.deepcopy(self._committed_overrides)
-            self.curve_editor.set_snapshot(snapshot, self.presentation, self._current_style())
             if self.width() < 1120:
                 self.resize(1120, 820)
         if restored:
@@ -1161,8 +1205,15 @@ class PublicationExportDialog(QDialog):
             if family == "1d":
                 self.presentation = Figure1DPresentation.from_dict(restored.get("presentation"))
                 self._page_style_drafts[self._draft_style_id] = copy.deepcopy(self._draft_overrides)
-                self.curve_editor.set_snapshot(snapshot, self.presentation, self._current_style())
-        self.curve_editor.setVisible(family == "1d")
+        if family == "1d":
+            self.curve_editor.set_snapshot(snapshot, self.presentation, self._current_style())
+        is_curve = family == "1d"
+        self.curve_editor.range_panel.setVisible(is_curve)
+        self.settings_tabs.setCurrentIndex(0)
+        self.settings_tabs.setTabVisible(1, is_curve)
+        self.settings_tabs.tabBar().setVisible(is_curve)
+        self.settings_tabs.setMinimumWidth(420 if is_curve else 330)
+        self.settings_tabs.setMaximumWidth(560 if is_curve else 390)
         self.curve_editor.show_common(family == "1d")
         self.tune_toggle.setVisible(family != "1d")
         if family == "1d":
@@ -1173,6 +1224,7 @@ class PublicationExportDialog(QDialog):
         self._sync_tune_ui_from_draft()
         self._sync_export_button()
         self._regenerate_previews()
+        QTimer.singleShot(0, self._refresh_big_preview)
 
     def _load_committed(self, style_id: str) -> Dict[str, Any]:
         from bandscope.exporting.publication_models import load_overrides
@@ -1835,6 +1887,16 @@ class PublicationExportDialog(QDialog):
 
     # ------------------------------------------------------------- 输出偏好
 
+    def _auto_curve_height(self):
+        return bool(self.snapshot is not None and self.snapshot.view_family == "1d"
+                    and self.snapshot.payload.get("curve_view"))
+
+    def _persist_output_options(self, options):
+        if self._auto_curve_height():
+            # 高度偏好由所有视图族共享，1D 自动排版仅影响本次图片。
+            options = options.with_updates(height_mm=output_options_for(self.settings, "1d").height_mm)
+        persist_output_options(self.settings, options)
+
     def _load_output_options_ui(self):
         from bandscope.exporting.publication_models import recommended_path_slice_size_mm
 
@@ -1866,6 +1928,8 @@ class PublicationExportDialog(QDialog):
                 self.spin_width.setVisible(True)
             self.spin_width.setValue(width)
             self.spin_height.setValue(options.resolved_height_mm(self.snapshot.view_family))
+            self.spin_height.setVisible(not self._auto_curve_height())
+            self.auto_height_label.setVisible(self._auto_curve_height())
             if int(options.dpi) == 300:
                 self.combo_dpi.setCurrentIndex(0)
                 self.spin_dpi.setVisible(False)
@@ -1914,7 +1978,7 @@ class PublicationExportDialog(QDialog):
             fmt = "png"
         return OutputOptions(
             width_mm=float(width),
-            height_mm=float(self.spin_height.value()),
+            height_mm=None if self._auto_curve_height() else float(self.spin_height.value()),
             dpi=int(dpi),
             fmt=fmt,
             transparent=bool(self.chk_transparent.isChecked()),
@@ -1938,7 +2002,7 @@ class PublicationExportDialog(QDialog):
         elif self.combo_dpi.currentIndex() == 1:
             self.spin_dpi.setValue(600)
         # 尺寸/DPI/格式是独立输出偏好，立即持久化；恢复样式默认不重置它们
-        persist_output_options(self.settings, self._collect_output_options())
+        self._persist_output_options(self._collect_output_options())
         self._invalidate_preview()
         self._debounce.start()
 
@@ -1953,7 +2017,7 @@ class PublicationExportDialog(QDialog):
             overrides_signature(ov),
             options.signature(self.snapshot.view_family),
             int(dpi),
-            self.presentation.signature() if self.snapshot.view_family == "1d" else None,
+            self.curve_editor.output_presentation().signature() if self.snapshot.view_family == "1d" else None,
         )
 
     def _cache_put(self, key, payload: bytes, orientation=None):
@@ -1976,6 +2040,9 @@ class PublicationExportDialog(QDialog):
         self._preview_revision += 1
         self._pool.clear()  # Drop queued renders from older revisions; running results are rejected below.
         self._big_ready = False
+        if self._auto_curve_height():
+            self._curve_height_mm = None
+            self.auto_height_label.setText("自动计算中…")
         self.preview_label.set_orientation_interactive(False)
         self.preview_label.set_colorbar_interactive(False)
         for name in DRAGGABLE_TEXT_IDS:
@@ -1993,6 +2060,7 @@ class PublicationExportDialog(QDialog):
             self._render_3d_preview_batch(order, styles, options)
             return
 
+        presentation = self.curve_editor.output_presentation() if family == "1d" else None
         for style_id in order:
             style = next(s for s in styles if s.style_id == style_id)
             overrides = (
@@ -2011,7 +2079,7 @@ class PublicationExportDialog(QDialog):
                 task = _PreviewTask(
                     key, self._preview_revision, self.snapshot, style,
                     overrides, options, tier_dpi,
-                    self.presentation if family == "1d" else None,
+                    presentation,
                 )
                 task.signals.done.connect(self._on_preview_done)
                 task.signals.failed.connect(self._on_preview_failed)
@@ -2084,7 +2152,15 @@ class PublicationExportDialog(QDialog):
             return
         if revision != self._preview_revision:
             return
-        self.status_label.setText(f"预览失败：{message}")
+        style_id, dpi = key[1], key[4]
+        if dpi == CARD_DPI:
+            if style_id in self.cards:
+                self.cards[style_id].set_error(message)
+            return
+        if style_id == self._draft_style_id and dpi == LARGE_DPI:
+            self._clear_big_preview("当前图片无法预览，请检查导出设置。")
+            self.auto_height_label.setText("无法计算")
+            self.status_label.setText(f"预览失败：{message}")
 
     def _apply_preview(self, style_id: str, dpi: int, payload: bytes, orientation=None):
         pixmap = QPixmap()
@@ -2098,6 +2174,10 @@ class PublicationExportDialog(QDialog):
             scaled = pixmap.scaledToWidth(card_w, Qt.SmoothTransformation)
             self.cards[style_id].set_preview(scaled)
         if dpi == LARGE_DPI and style_id == self._draft_style_id:
+            if isinstance(orientation, _CurvePreview):
+                self._curve_height_mm = orientation.height_mm
+                self.auto_height_label.setText(f"{self._curve_height_mm:.2f} mm（自动）")
+                orientation = orientation.layers
             self.preview_label.clear_orientation()
             self.preview_label.clear_colorbar()
             for name in DRAGGABLE_TEXT_IDS:
@@ -2203,6 +2283,9 @@ class PublicationExportDialog(QDialog):
             return  # 正式预览未就绪时不可导出
         style = self._current_style()
         options = self._collect_output_options()
+        if self._auto_curve_height():
+            options = options.with_updates(height_mm=self._curve_height_mm)
+        kwargs = {"presentation": self.curve_editor.output_presentation()} if self.snapshot.view_family == "1d" else {}
         filters = {
             "png": "PNG (*.png)", "pdf": "PDF (*.pdf)",
             "svg": "SVG (*.svg)", "ai": "Adobe Illustrator (*.ai)",
@@ -2226,7 +2309,6 @@ class PublicationExportDialog(QDialog):
         self.status_label.setText("正在渲染并调用 Illustrator…" if options.fmt == "ai" else "正在渲染并写入文件…")
         QApplication.processEvents()
         try:
-            kwargs = {"presentation": self.presentation.clone()} if self.snapshot.view_family == "1d" else {}
             if save_recipe:
                 export_pair(self.snapshot, style, self._draft_overrides, options, path,
                             render=render_and_save, **kwargs)
@@ -2258,7 +2340,7 @@ class PublicationExportDialog(QDialog):
             save_presentation(self.settings, style.style_id, self.presentation)
             self._remember_page()
         self.cards[style.style_id].set_tuned(bool(self._draft_overrides))
-        persist_output_options(self.settings, options)
+        self._persist_output_options(options)
         self.update_screenshot_tooltip()
         self.status_label.setText(f"已导出图片和复现文件：{path}" if save_recipe else f"已导出：{path}")
         self.toast_success("图片已导出", path)

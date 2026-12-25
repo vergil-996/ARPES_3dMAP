@@ -25,6 +25,7 @@ from bandscope.builtin.crop_selection.model import (
     CROP_ANCHOR_ID,
     CROP_ENABLED_VIEW_KINDS,
     CROP_TOOL_ID,
+    CURVE_CROP_PAGE_KINDS,
     NEW_REGION_ITEM_ID,
     SELECTION_ANCHOR_ID,
     SELECTION_TOOL_ID,
@@ -137,7 +138,7 @@ def crop_toolbar_widget(parent: Optional[QWidget], ctx: PluginContext) -> QWidge
         parent,
         object_name=CROP_BUTTON_OBJECT_NAME,
         accessible_name="裁剪",
-        tooltip="开启裁剪：在画布上拖动选区；浮窗里选「裁剪」或「置空」；Esc 退出裁剪模式",
+        tooltip="拖动曲线的两条竖线或图中的选框，在浮窗中确认裁剪。按 Esc 取消。",
         icon_name="ic_fluent_crop_regular",
         checkable=True,
     )
@@ -208,16 +209,14 @@ def _croppable_page(context: Any) -> bool:
     return bool(getattr(context, "has_source", False))
 
 
-def _crop_visible_predicate() -> VisibilityPredicate:
-    # 1D 曲线页与自定义页不再显示裁剪 / 框选按钮（曲线页没有可裁剪的二维 / 三维数据）。
-    return VisibilityPredicate(view_kinds=CROP_ENABLED_VIEW_KINDS)
+def _crop_visible(context: Any) -> bool:
+    return context.view_kind in CROP_ENABLED_VIEW_KINDS or context.page_kind in CURVE_CROP_PAGE_KINDS
 
 
-def _crop_enabled_predicate() -> VisibilityPredicate:
-    return VisibilityPredicate(
-        has_source=True,
-        view_kinds=CROP_ENABLED_VIEW_KINDS,
-        predicate=_croppable_page,
+def _crop_enabled(context: Any) -> bool:
+    # 通用曲线快照可以独立存在，无需绑定体数据源。
+    return context.page_kind in CURVE_CROP_PAGE_KINDS or (
+        context.view_kind in CROP_ENABLED_VIEW_KINDS and _croppable_page(context)
     )
 
 
@@ -251,8 +250,8 @@ class CropSelectionPlugin(BandScopePlugin):
                 item_id=CROP_ANCHOR_ID,
                 slot_id="canvas.floating_toolbar",
                 order=10.0,
-                when=_crop_visible_predicate(),
-                enabled_when=_crop_enabled_predicate(),
+                when=VisibilityPredicate(predicate=_crop_visible),
+                enabled_when=VisibilityPredicate(predicate=_crop_enabled),
                 widget_factory=crop_toolbar_widget,
             ),
         )
@@ -262,8 +261,8 @@ class CropSelectionPlugin(BandScopePlugin):
                 item_id=SELECTION_ANCHOR_ID,
                 slot_id="canvas.floating_toolbar",
                 order=20.0,
-                when=_crop_visible_predicate(),
-                enabled_when=_crop_enabled_predicate(),
+                when=VisibilityPredicate(view_kinds=CROP_ENABLED_VIEW_KINDS),
+                enabled_when=VisibilityPredicate(view_kinds=CROP_ENABLED_VIEW_KINDS, has_source=True),
                 widget_factory=selection_toolbar_widget,
             ),
         )
@@ -341,9 +340,19 @@ class CropSelectionPlugin(BandScopePlugin):
             AgentToolContribution(
                 tool_id="builtin.crop_selection:apply_crop",
                 title="裁剪当前页",
-                description_plain="按裁剪工具当前的单盒范围（或显式 bounds）裁剪活动页面，并打开、聚焦新的结果页。",
+                description_plain="按当前范围或显式 bounds 裁剪页面，打开新的结果页。曲线页的所有曲线共用横轴区间。",
                 command_id=COMMAND_APPLY_CROP,
-                parameters_schema=crop_bounds_schema,
+                parameters_schema={
+                    **crop_bounds_schema,
+                    "properties": {
+                        **crop_bounds_schema["properties"],
+                        "bounds": {
+                            **crop_bounds_schema["properties"]["bounds"],
+                            "minItems": 2,
+                            "description": "1D 为原始横轴 [下限,上限]，2D 为 4 值，3D 为 6 值或搭配 full_axes。",
+                        },
+                    },
+                },
                 op_class=AuthorizationClass.SENSITIVE,
                 examples=("裁剪当前三维页",),
             ),

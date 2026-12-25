@@ -27,6 +27,16 @@
       "optional": true
     },
     {
+      "service_id": "core.canvas",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
+      "service_id": "builtin.canvas.state",
+      "version": ">=2.0,<3.0",
+      "optional": true
+    },
+    {
       "service_id": "core.data",
       "version": ">=2.0,<3.0",
       "optional": true

@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "product": "BandScope",
   "contracts_version": "2.0-rc1",
-  "target_app_version": "2.2.1",
+  "target_app_version": "2.2.2",
   "note": "随附插件清单：Wave 1–4 已落地的 15 个随附插件全部 status=implemented。checksum 在 Wave 5 打包阶段补齐。",
   "core_services": [
     {

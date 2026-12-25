@@ -518,6 +518,14 @@ class ExportService:
         assert page is not None and provider is not None
         data_service = self._get_service(CORE_DATA)
         snapshot = self._publication_snapshot_for_page(page, provider, data_service)
+        if snapshot.view_family == "1d" and snapshot.view in ("1d", "1d_comparison"):
+            from .publication_state import curve_view_for_page
+
+            curve_view = curve_view_for_page(self._ctx, self._workspace(), page, snapshot)
+            if curve_view is not None:
+                # 提供者可复用科学数据；当前视图仅属于本次冻结。
+                snapshot = copy.copy(snapshot)
+                snapshot.payload = {**snapshot.payload, "curve_view": curve_view}
         snapshot.source_page_id = str(getattr(page, "page_id", "") or "") or snapshot.source_page_id
         if not snapshot.source_page_title:
             snapshot.source_page_title = str(getattr(page, "title", "") or "")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -12,7 +13,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 import numpy as np
 from matplotlib.backend_bases import MouseEvent
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt5.QtGui import QMouseEvent, QPixmap, QWheelEvent
+from PyQt5.QtGui import QKeyEvent, QMouseEvent, QPixmap, QWheelEvent
 from PyQt5.QtWidgets import QApplication, QToolButton, QWidget
 
 from bandscope.builtin.canvas import context_menu as canvas_context_menu
@@ -24,7 +25,7 @@ from bandscope.builtin.canvas.entry import CanvasPlugin
 from bandscope.builtin.canvas.surfaces import BuiltinSurface2D
 from bandscope.builtin.canvas.topics import CANVAS_CURVE_ZOOM_CHANGED_TOPIC
 from bandscope.builtin.spectral_analysis.providers import CurvesViewController
-from bandscope.contracts.canvas import EventAction
+from bandscope.contracts.canvas import EventAction, Line2D
 from bandscope.contracts.services import CORE_CANVAS, EXT_UI_SLOTS
 from bandscope.contracts.ui import (
     AnchorSpec,
@@ -91,6 +92,15 @@ def _wheel_widget(widget, delta=120):
     return QApplication.sendEvent(widget, event)
 
 
+def _qt_drag(widget, start, end):
+    for phase, point, button, buttons in (
+        (QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton),
+        (QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton),
+        (QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton),
+    ):
+        QApplication.sendEvent(widget, QMouseEvent(phase, QPointF(*point), button, buttons, Qt.NoModifier))
+
+
 def _probe_button(parent, ctx):
     """工具栏布局测试用的占位控件（代表锚定在「显示坐标」之后的切片定标项）。"""
     return QToolButton(parent if isinstance(parent, QWidget) else None)
@@ -104,6 +114,7 @@ def _curves_builder(page, data, cancel):
             {"x_data": x, "y_data": np.cos(x), "label": "B"},
         ],
         "title": "对比",
+        "x_axis_key": "E",
         "xlabel": "E",
         "ylabel": "I",
     }
@@ -154,6 +165,21 @@ class BuiltinSurface2DCurveZoomTests(unittest.TestCase):
         self.assertAlmostEqual(self.surface.ax.get_xlim()[1], self.base_x[1])
         self.assertAlmostEqual(self.surface.ax.get_ylim()[0], self.base_y[0])
         self.assertEqual(self.surface.curve_zoom_snapshot()["requested"], [4.0, 1.0])
+
+    def test_single_finite_pair_has_marker_and_nonzero_zoom_extent(self):
+        for x, y in (([0.0], [0.0]), ([-1, 0, 1], [np.nan, 3, np.nan])):
+            with self.subTest(y=y):
+                self.surface.render_curve(x, y)
+                self.assertEqual(self.surface.ax.lines[0].get_marker(), "o")
+                snapshot = self.surface.curve_zoom_snapshot()
+                self.assertTrue(snapshot["available"])
+                left, right, bottom, top = snapshot["window"]
+                self.assertLess(left, 0.0)
+                self.assertGreater(right, 0.0)
+                self.assertLess(bottom, np.nanmax(y))
+                self.assertGreater(top, np.nanmax(y))
+        self.surface.render_curve(self.x, self.y)
+        self.assertEqual(self.surface.ax.lines[0].get_marker(), "None")
 
     def test_same_page_rerender_keeps_ratio_and_page_switch_resets(self):
         self.surface.set_curve_zoom_ratio(2.0, 2.0)
@@ -301,6 +327,65 @@ class CanvasServiceCurveZoomTests(unittest.TestCase):
         )
         # 内置 1D 面的曲线由渲染模型触发；这里显式应用一次，结果确定。
         self.canvas._views["v1"].surface.set_render_model(make_curve_snapshot())
+
+    def test_zoomed_curve_vertical_line_hit_precedes_pan_on_both_hosts(self):
+        """真实 Qt 事件先由竖线工具处理，拖出坐标轴仍可定位，拖空白处照常平移。"""
+        seen = []
+        dragging = False
+
+        def pointer(event):
+            nonlocal dragging
+            seen.append(event)
+            if event.phase == "press":
+                dragging = event.hit_overlay_id == "boundary"
+            action = EventAction.CONSUME if dragging else EventAction.PASS_THROUGH
+            if event.phase in ("release", "cancel"):
+                dragging = False
+            return action
+
+        tool = SimpleNamespace(
+            tool_id="probe:vertical_line", on_activate=lambda view_id: None,
+            on_deactivate=lambda view_id, reason: None, on_pointer_event=pointer,
+        )
+        self.kernel.activate(
+            ContribPlugin(canvas_tools=[SimpleNamespace(tool_id=tool.tool_id, tool=tool)]),
+            plugin_id="probe.lines",
+        )
+        single = self.canvas._views["v1"].surface
+        multiple = self.canvas._views["v2"].controller.controller
+        multiple.on_page_updated(
+            replace(self.canvas._views["v2"].page, provenance={"params": {"e_flipped": True}})
+        )
+        mirrored_axis = multiple._axes.lines[0].get_xdata()
+        self.assertGreater(mirrored_axis[0], mirrored_axis[-1])
+        for view_id, widget in (("v1", single.canvas), ("v2", multiple._canvas)):
+            with self.subTest(view_id=view_id):
+                self.assertTrue(self.canvas.set_curve_zoom_ratio(view_id, 2.0, 2.0))
+                snapshot = self.canvas.curve_zoom_snapshot(view_id)
+                left, right, bottom, top = snapshot["window"]
+                low, high = snapshot["baseline"][2:]
+                x = left + (right - left) * 0.35
+                target = left + (right - left) * 0.7
+                layer = self.canvas.acquire_overlay_layer(view_id, "limits", owner_plugin_id="probe.lines")
+                layer.add(Line2D("boundary", (x, low), (x, high)))
+                self.assertTrue(self.canvas.activate_tool(view_id, tool.tool_id))
+                seen.clear()
+                y = bottom + (top - bottom) * 0.15
+                start = self.canvas.map_2d_data_to_viewport(view_id, x, y)
+                end = self.canvas.map_2d_data_to_viewport(view_id, target, top + (top - bottom) * 0.05)
+                _qt_drag(widget, start, end)
+                self.assertEqual([e.phase for e in seen], ["press", "move", "release"])
+                self.assertEqual(seen[0].hit_overlay_id, "boundary")
+                self.assertAlmostEqual(seen[0].data_xy[0], x)
+                self.assertFalse(seen[1].in_axes)
+                self.assertAlmostEqual(seen[1].data_xy[0], target)
+                self.assertEqual(self.canvas.curve_zoom_snapshot(view_id)["window"], snapshot["window"])
+                # 未命中竖线的按下必须留给 Matplotlib 的平移逻辑。
+                blank = self.canvas.map_2d_data_to_viewport(view_id, target, y)
+                _qt_drag(widget, blank, start)
+                self.assertNotEqual(self.canvas.curve_zoom_snapshot(view_id)["window"], snapshot["window"])
+                QApplication.sendEvent(widget, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+                self.assertIsNone(self.canvas.active_tool(view_id))
 
     def test_service_forwards_to_curve_hosts_and_publishes_topic(self):
         self.assertTrue(self.canvas.curve_zoom_snapshot("v1")["available"])

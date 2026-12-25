@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""`ext.canvas_tools` 贡献项：2D/3D 裁剪/置空工具与多选区框选工具。"""
+"""`ext.canvas_tools` 贡献项：曲线区间裁剪、2D/3D 裁剪/置空与多选区框选工具。"""
 from __future__ import annotations
 
 from typing import Any
@@ -92,7 +92,7 @@ class _CropToolProviderBase:
             view_id = manager.active_view_id()
             if view_id:
                 page = manager._page_for_view(view_id)
-                if not manager._page_can_crop(page):
+                if not manager._page_can_crop(page, self.tool_id):
                     return None
         except Exception:
             pass

@@ -28,6 +28,8 @@ CI 的 `.github/workflows/tests.yml` 先以严格模式跑这项守护，再按�
 
 ## 自动化回归（按目录分段）
 
+发布前的本机测试范围见[构建与发布](releasing.md#发布前检查)。低风险修订版默认运行受影响模块测试和相关集成测试，主版本、次版本和高风险修订版按目录跑完全量回归。所有版本均保留本机严格架构守护、发布链路预检及标签 CI 完整回归。
+
 测试全部位于 `tests/`，用合成数据与临时目录，不读取 `.local/data/`、用户注册表、凭据或已安装插件。测试按责任目录组织：`tests/architecture/`、`tests/kernel/`、`tests/builtin/`、`tests/core/`、`tests/processing/`、`tests/rendering/`、`tests/exporting/`、`tests/ui/`、`tests/integration/`、`tests/plugins/`、`tests/release/`；`tests/support/` 只放合成数据与隔离辅助。
 
 单进程连续运行大量 Qt/VTK 原生用例可能被静默打断（退出码异常、无失败用例输出），因此 CI 在每个子目录各起一个进程：

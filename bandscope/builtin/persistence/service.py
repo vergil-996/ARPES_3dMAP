@@ -529,6 +529,18 @@ class PersistenceService:
             parent_page_id=env.parent_page_id,
         )
 
+    @staticmethod
+    def _remap_curve_crop_sources(payload: Mapping[str, Any], page_ids: Mapping[str, str]) -> None:
+        """裁剪步骤引用当时提供去噪的祖先页，必须和去噪快照使用相同的页面 ID。"""
+        steps = payload.get("curve_x_crops")
+        if not isinstance(steps, (list, tuple)):
+            return
+        for step in steps:
+            if isinstance(step, dict):
+                ref = str(step.get("source_page_id") or "")
+                if ref in page_ids:
+                    step["source_page_id"] = page_ids[ref]
+
     def _restore_envelope(
         self,
         env: PageStateEnvelope,
@@ -537,6 +549,7 @@ class PersistenceService:
         source_id: Optional[str],
         parent_page_id: Optional[str],
         provider: Any = None,
+        page_ids: Optional[Mapping[str, str]] = None,
     ) -> WorkspaceReceipt:
         kind = str(env.page_kind)
         provider = provider or self._find_real_provider(kind) or self._find_placeholder_provider(kind)
@@ -562,6 +575,8 @@ class PersistenceService:
                 "payload_digest": stable_digest(payload),
             }
         else:
+            if page_ids:
+                self._remap_curve_crop_sources(payload, page_ids)
             deserialized: Any = payload
             deserializer = getattr(provider, "deserialize_page", None)
             if callable(deserializer):
@@ -964,10 +979,23 @@ class PersistenceService:
         }
         return plain(view_state)
 
-    def _capture_environment(self, target_page: Any) -> Dict[str, Any]:
+    def _capture_environment(self, target_page: Any, runtime_to_doc: Mapping[str, str]) -> Dict[str, Any]:
         pipeline = self._denoise_pipeline()
         snapshot = self._call_optional(pipeline, "state_snapshot")
         denoise = plain(copy.deepcopy(dict(snapshot))) if isinstance(snapshot, Mapping) else {"schema_version": 1, "nodes": []}
+        # 再次保存已载入的配方时，文档 ID 与当前运行时 ID 可以不同。
+        if isinstance(denoise.get("pages"), dict):
+            denoise["pages"] = {
+                runtime_to_doc.get(pid, pid): entry for pid, entry in denoise["pages"].items()
+            }
+            active = denoise.get("active_page_id")
+            if active in runtime_to_doc:
+                denoise["active_page_id"] = runtime_to_doc[active]
+            for entry in denoise["pages"].values():
+                for ancestor in entry.get("locked_ancestors", ()):
+                    pid = ancestor.get("page_id")
+                    if pid in runtime_to_doc:
+                        ancestor["page_id"] = runtime_to_doc[pid]
         nodes = denoise.get("nodes") if isinstance(denoise, Mapping) and isinstance(denoise.get("nodes"), list) else []
         rotation_angle = 0.0
         if target_page is not None:
@@ -1049,6 +1077,8 @@ class PersistenceService:
                 parent_page_id=parent_doc_id,
             )
             page_dict = envelope_to_dict(env)
+            if not self._is_placeholder(provider):
+                self._remap_curve_crop_sources(page_dict["payload"], runtime_to_doc)
             pages_payload.append(page_dict)
             if self._is_placeholder(provider):
                 placeholder_ids.append(env.page_id)
@@ -1157,7 +1187,7 @@ class PersistenceService:
             target_doc_id,
             source_doc_ids,
         ))
-        environment = self._capture_environment(target)
+        environment = self._capture_environment(target, runtime_to_doc)
         extra: Dict[str, Any] = {}
         if target_doc_id:
             extra["target_page_id"] = target_doc_id
@@ -1790,6 +1820,7 @@ class PersistenceService:
                     source_id=resolved_source,
                     parent_page_id=parent_new,
                     provider=provider,
+                    page_ids=page_map,
                 )
                 if not bool(getattr(receipt, "ok", False)):
                     code = str(getattr(receipt, "code", "") or ErrorCode.RECIPE_INVALID.value)
@@ -2021,25 +2052,6 @@ class PersistenceService:
             source_id = getattr(target_page, "source_id", None) if target_page is not None else None
             if source_id and isinstance(view_state.get("drawing_ratio"), Mapping):
                 self._restore_drawing_ratio(shell, str(source_id), view_state.get("drawing_ratio"))
-        # 环境去噪（页面级 v2 按 page_map 映射恢复，旧 v1/legacy 挂至根页）
-        environment = document.get("environment") if isinstance(document.get("environment"), Mapping) else {}
-        root_pid = None
-        try:
-            for mapped_pid in page_map.values():
-                rec = workspace.get_page(mapped_pid)
-                if rec is not None and getattr(rec, "parent_page_id", None) is None:
-                    root_pid = str(mapped_pid)
-                    break
-        except Exception:
-            root_pid = None
-        if root_pid is None and target_new:
-            root_pid = str(target_new)
-        self._apply_denoise_from_environment(
-            environment,
-            legacy=legacy,
-            page_map=page_map,
-            root_page_id=root_pid,
-        )
         # 新版结果摘要
         results = document.get("results")
         if isinstance(results, Mapping):
@@ -2190,10 +2202,23 @@ class PersistenceService:
         document: Mapping[str, Any],
         page_map: Mapping[str, str],
     ) -> Tuple[List[str], Optional[str]]:
-        opened_pages, focused_page = self._restore_views(workspace, document, page_map)
         extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
         target_original = extra.get("target_page_id") if isinstance(extra, Mapping) else None
         target_new = page_map.get(str(target_original)) if target_original is not None else None
+        # 视图挂载会立即计算曲线。先恢复已提交的去噪和锁定的祖先链，
+        # 让首次绘图与后续重算都按同样的顺序执行去噪和裁剪。
+        environment = document.get("environment") if isinstance(document.get("environment"), Mapping) else {}
+        legacy = extra.get("legacy_document") if isinstance(extra.get("legacy_document"), Mapping) else None
+        root_pid = target_new
+        for mapped_pid in page_map.values():
+            rec = workspace.get_page(mapped_pid)
+            if rec is not None and getattr(rec, "parent_page_id", None) is None:
+                root_pid = str(mapped_pid)
+                break
+        self._apply_denoise_from_environment(
+            environment, legacy=legacy, page_map=page_map, root_page_id=root_pid
+        )
+        opened_pages, focused_page = self._restore_views(workspace, document, page_map)
         focus_target = target_new or focused_page or (opened_pages[0] if opened_pages else None)
         if focus_target is not None:
             try:

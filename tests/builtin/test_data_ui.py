@@ -18,7 +18,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QPushButton
 
 from bandscope.builtin.data import ui_bridge
@@ -456,6 +457,39 @@ class DataUiFixture(unittest.TestCase):
             process_events(self.app)
 
     # ------------------------------------------------------------------ 绘制比例
+    def test_axis_command_keeps_ratio_above_main_window_without_blocking_it(self):
+        self.boot()
+        self.open_fixture_via_button()
+        controller = self.open_button()._controller
+        observed = {}
+
+        def open_ratio():
+            axis = self.app.activeModalWidget()
+            try:
+                axis.drawing_ratio_button.click()
+                dialog = controller.build_drawing_ratio_dialog()
+                observed["axis_owner"] = axis.parentWidget()
+                observed["owner"] = dialog.parentWidget()
+                observed["transient_parent"] = dialog.windowHandle().transientParent()
+                observed["global_top"] = bool(dialog.windowFlags() & Qt.WindowStaysOnTopHint)
+                observed["nonmodal"] = dialog.isVisible() and self.app.activeModalWidget() is None
+                dialog.reject()
+                observed["returned"] = self.app.activeModalWidget() is axis
+            except Exception as exc:
+                observed["error"] = str(exc)
+            finally:
+                if axis is not None:
+                    axis.reject()
+
+        QTimer.singleShot(0, open_ratio)
+        result = self.shell.execute_command("builtin.data.open_axis_dialog")
+        self.assertTrue(result.ok, result)
+        self.assertEqual(observed, {
+            "axis_owner": self.window, "owner": self.window,
+            "transient_parent": self.window.windowHandle(),
+            "global_top": False, "nonmodal": True, "returned": True,
+        })
+
     def test_drawing_ratio_dialog_full_chain_and_axis_reset_helpers(self):
         self.boot()
         self.open_fixture_via_button()
@@ -463,7 +497,7 @@ class DataUiFixture(unittest.TestCase):
         source_id = str(self.workspace.active_source_id())
         adapter = controller.drawing_ratio_source(source_id)
         self.assertEqual(adapter.default_ratio, self.data.default_drawing_ratio(source_id))
-        self.assertEqual(sorted(adapter.coords.keys()), ["E", "X", "Y"])
+        self.assertEqual(sorted(adapter.coords.keys()), ["E", "T", "X", "Y"])
         self.assertEqual(adapter.coord_sources, {"X": "file", "Y": "file", "E": "file"})
 
         captured = {}
@@ -472,7 +506,8 @@ class DataUiFixture(unittest.TestCase):
             captured["dialog"] = dialog
             self.assertEqual(dialog._default, self.data.default_drawing_ratio(source_id))
             self.assertEqual(dialog.ratio(), DrawingRatio())
-            dialog.ratio_spins["X"].setValue(2.0)
+            x, y, _ = dialog._default.lengths
+            dialog.slice_views["XY"].stretchRequested.emit(2 * x, y)
             self.app.processEvents()
             self.assertAlmostEqual(dialog.ratio().x, 2.0)
             dialog.accept()
@@ -535,8 +570,9 @@ class DataUiFixture(unittest.TestCase):
                 dialog._lengths[2], 0.5 * (dialog._lengths[0] + dialog._lengths[1])
             )
             for view in dialog.slice_views.values():
-                self.assertIsNotNone(view._diagonal)
-            dialog.ratio_spins["X"].setValue(2.0)
+                self.assertTrue(view.default_ratio)
+            x, y, _ = dialog._default.lengths
+            dialog.slice_views["XY"].stretchRequested.emit(2 * x, y)
             self.app.processEvents()
             expected = ratio_model.world_lengths(dialog.ratio(), dialog._default.lengths)
             self.assertEqual(dialog._lengths, expected)
@@ -544,32 +580,37 @@ class DataUiFixture(unittest.TestCase):
             for key, axis in (("XY", 2), ("XZ", 1), ("YZ", 0)):
                 view = dialog.slice_views[key]
                 wanted = ratio_model.slice_aspect(axis, dialog.core.coords, expected)
-                self.assertAlmostEqual(float(view.ax.get_aspect()), wanted, places=9)
-                self.assertIsNone(view._diagonal)
+                rect = view.plot_rect()
+                xspan, yspan = (ratio_model.axis_span(dialog.core.coords[ax])
+                                for ax in (view.horizontal, view.vertical))
+                self.assertAlmostEqual(rect.height() / rect.width() * xspan / yspan, wanted)
+                self.assertFalse(view.default_ratio)
 
             # 预览滑条只改预览，不改比例
             committed = []
             dialog.ratioCommitted.connect(committed.append)
-            dialog.sliders["XY"].setValue(1)
+            QTest.mouseClick(dialog.slice_views["XY"], Qt.LeftButton)
+            dialog.slice_slider.set_indices(1, 1)
             self.app.processEvents()
-            self.assertEqual(dialog.sliders["XY"].selected_indices(), (1, 1))
+            self.assertEqual(dialog.slice_slider.selected_indices(), (1, 1))
             self.assertEqual(committed, [])
             self.assertAlmostEqual(dialog.ratio().x, 2.0)
 
             # 扫描轴滑条只改预览帧
             self.assertIsNotNone(dialog.scan_slider)
-            dialog.scan_slider.setValue(2)
+            dialog.scan_slider.set_indices(2, 2)
             self.app.processEvents()
-            self.assertEqual(dialog._scan_index, 2)
+            self.assertEqual(dialog.scan_slider.selected_indices(), (2, 2))
+            np.testing.assert_array_equal(dialog._volume, dialog.core.raw_data[..., 2])
             self.assertAlmostEqual(dialog.ratio().x, 2.0)
 
-            # 恢复默认重新出现橙色对角虚线且接受只发一次
+            # 恢复默认比例时可再次提示橙色对角虚线，且确认只发一次
             dialog.reset_button.click()
             self.app.processEvents()
             self.assertTrue(dialog.ratio().is_default())
             for view in dialog.slice_views.values():
-                self.assertIsNotNone(view._diagonal)
-            dialog.accept()
+                self.assertTrue(view.default_ratio)
+            dialog.accept_button.click()
             self.assertEqual(len(committed), 1)
             self.assertTrue(committed[0].is_default())
         finally:
@@ -676,28 +717,33 @@ class DataUiFixture(unittest.TestCase):
         dialog.show()
         try:
             # 接近默认值的输入吸附回默认
-            dialog.ratio_spins["X"].setValue(1.005)
+            x, y, e = dialog._default.lengths
+            dialog.slice_views["XY"].stretchRequested.emit(x * 1.005, y)
             self.app.processEvents()
             self.assertTrue(dialog.ratio().is_default())
             # 拖拽拉伸请求只缩放被拖拽轴
-            dialog._on_stretch("X", 2.0)
+            dialog.slice_views["XY"].stretchRequested.emit(x * 2.0, y)
             self.assertAlmostEqual(dialog.ratio().x, 2.0)
             self.assertAlmostEqual(dialog.ratio().y, 1.0)
             self.assertAlmostEqual(dialog.ratio().e, 1.0)
             # 任意轴改动都同步到四视图
-            for axis in ratio_model.AXES:
+            for axis, key, width, height in (
+                ("X", "XY", 1.5 * x, y),
+                ("Y", "XY", 1.5 * x, 1.5 * y),
+                ("E", "XZ", 1.5 * x, 1.5 * e),
+            ):
                 with self.subTest(axis=axis):
-                    dialog.ratio_spins[axis].setValue(1.5)
+                    view = dialog.slice_views[key]
+                    QTest.mouseClick(view, Qt.LeftButton)
+                    view.stretchRequested.emit(width, height)
                     self.app.processEvents()
+                    self.assertAlmostEqual(getattr(dialog.ratio(), axis.lower()), 1.5)
                     expected = ratio_model.world_lengths(
                         dialog.ratio(), dialog._default.lengths
                     )
                     self.assertEqual(dialog.preview._lengths, expected)
-                    self.assertAlmostEqual(
-                        float(dialog.slice_views["XY"].ax.get_aspect()),
-                        ratio_model.slice_aspect(2, dialog.core.coords, expected),
-                        places=9,
-                    )
+                    rect = dialog.slice_views["XY"].plot_rect()
+                    self.assertAlmostEqual(rect.height() / rect.width(), expected[1] / expected[0])
         finally:
             dialog.close()
             dialog.deleteLater()

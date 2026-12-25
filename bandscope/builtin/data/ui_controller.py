@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import copy
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -24,7 +25,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import numpy as np
 
 from bandscope.contracts.data import SourceReceipt
-from bandscope.core.axis_interval import FourthAxisDragSettings
+from bandscope.core.axis_interval import AxisInterval, FourthAxisDragSettings
+from bandscope.core.display_style import new_display_style, resolved_display_style
 from bandscope.core.drawing_ratio import DrawingRatio, rotation_allowed
 
 #: 视图复现文件后缀（顶栏「打开数据」识别并转交 core.persistence 载入流程）。
@@ -98,6 +100,57 @@ class DrawingRatioSourceAdapter:
     coord_sources: Mapping[str, str] = field(default_factory=dict)
     coord_units: Mapping[str, Optional[str]] = field(default_factory=dict)
     default_ratio: Any = None
+    display_params: Dict[str, Any] = field(default_factory=dict)
+    scan_interval: Tuple[int, int] = (0, 0)
+    source_name: str = ""
+    has_scan: Optional[bool] = None
+    home_page_id: Optional[str] = None
+    data_generation: Optional[int] = None
+
+
+@dataclass
+class _RatioEditor:
+    dialog: Any
+    home_page_id: Optional[str]
+    generation: Optional[int]
+    axis_dialog: Any = None
+
+
+def _scan_interval(params: Mapping[str, Any], coords: Optional[np.ndarray]) -> Tuple[int, int]:
+    """沿用主页的单帧、闭区间、旧物理区间优先级。只在首次打开时取值。"""
+    if coords is None or coords.size < 2:
+        return (0, 0)
+    try:
+        frame = params.get("frame_index")
+        if frame is not None:
+            low = high = int(frame)
+        elif params.get("time_range") is not None:
+            low, high = (int(index) for index in params["time_range"])
+        else:
+            interval = AxisInterval.from_dict(params.get("time_interval"), default_axis_key="delay")
+            if interval is None or interval.axis_key != "delay":
+                return (0, 0)
+            return interval.to_indices(coords)
+    except (TypeError, ValueError, OverflowError):
+        return (0, 0)
+    low, high = sorted((low, high))
+    last = int(coords.size) - 1
+    return max(0, min(low, last)), max(0, min(high, last))
+
+
+def _axis_dialog_owner(parent: Any) -> Any:
+    """页面树命令只带数据源。两个对话框共用主窗口，隐藏轴分配时仍保留窗口层级。"""
+    if parent is not None:
+        return parent
+    from PyQt5.QtWidgets import QApplication
+
+    active = QApplication.activeWindow()
+    if active is not None and active.objectName() == "BandScopeShellWindow":
+        return active
+    return next((
+        window for window in QApplication.topLevelWidgets()
+        if window.objectName() == "BandScopeShellWindow" and window.isVisible()
+    ), None)
 
 
 def choose_open_path(parent: Any = None, *, file_filter: Optional[str] = None) -> str:
@@ -159,9 +212,10 @@ class DataUiController:
         self._pending_load: Optional[_PendingSourceLoad] = None
         #: source_id -> {"has_scan_axis": bool}：等待工作区登记后自动打开主页。
         self._pending_auto_open: Dict[str, Dict[str, Any]] = {}
+        self._ratio_editors: Dict[str, _RatioEditor] = {}
         self.notices: List[Tuple[str, str]] = []
         self.last_notice: Optional[Tuple[str, str]] = None
-        #: 交互入口的模态执行钩子：默认 ``dialog.exec_()``，测试可替换为非阻塞驱动。
+        #: 离屏测试可指定交互驱动。
         self.dialog_runner: Optional[Callable[[Any], int]] = None
 
     # ------------------------------------------------------------------ 生命周期
@@ -190,6 +244,8 @@ class DataUiController:
             pass
         self._fourth_axis_drag.clear()
         self._pending_auto_open.clear()
+        for sid in list(self._ratio_editors):
+            self._discard_ratio_editor(sid)
         self._data = None
         self._workspace_provider = None
         self._shell_provider = None
@@ -229,6 +285,9 @@ class DataUiController:
         if bool(payload.get("updated", False)):
             source_id = str(payload.get("source_id") or "").strip()
             if source_id:
+                editor = self._ratio_editors.get(source_id)
+                if editor is not None and payload.get("data_generation") != editor.generation:
+                    self._discard_ratio_editor(source_id)
                 self._sync_rotation_availability(source_id)
             return
         if not bool(payload.get("auto_open", False)):
@@ -251,6 +310,7 @@ class DataUiController:
             source_id = str(payload.get("source_id") or "").strip()
             if source_id:
                 self._pending_auto_open.pop(source_id, None)
+                self._discard_ratio_editor(source_id)
         self.notify_sources_changed()
 
     def _on_workspace_source_changed_event(self, payload: Any = None) -> None:
@@ -258,6 +318,7 @@ class DataUiController:
         if self._closed:
             return
         self._apply_fourth_axis_drag_to_timeline()
+        self._sync_rotation_availability()
         source_id = (
             str(payload.get("source_id") or "").strip()
             if isinstance(payload, Mapping)
@@ -486,8 +547,9 @@ class DataUiController:
 
     def _sync_rotation_availability(self, source_id: Optional[str] = None) -> None:
         """按 `rotation_allowed` 同步旋转工具禁用状态与 1.x 提示（G2-024）。"""
-        sid = str(source_id or self.active_source_id() or "")
-        if not sid or self._data is None:
+        # 非模态编辑器可以提交后台数据源；全局旋转工具只反映当前数据源。
+        sid = self.active_source_id()
+        if not sid or self._data is None or (source_id and source_id != sid):
             return
         allowed = True
         try:
@@ -1084,6 +1146,7 @@ class DataUiController:
             fourth_axis_drag = self._fourth_axis_drag.get(sid)
         from bandscope.builtin.data.axis_assignment_dialog import AxisAssignmentDialog
 
+        parent = _axis_dialog_owner(parent)
         as_new_source = self._source_has_analysis(sid)
         dialog = AxisAssignmentDialog(
             assignment,
@@ -1097,8 +1160,9 @@ class DataUiController:
             parent=parent,
         )
         dialog.source_id = sid
+        dialog.setWindowTitle(f"{dialog.windowTitle()} · {self._source_display_name(sid)}")
         dialog.drawing_ratio_requested.connect(
-            lambda s=sid, d=dialog: self.open_drawing_ratio_dialog(d, source_id=s)
+            lambda: self.open_drawing_ratio_dialog(parent, source_id=sid, axis_dialog=dialog)
         )
         return dialog
 
@@ -1195,23 +1259,44 @@ class DataUiController:
             )
         return receipt
 
-    def _run_dialog(self, dialog: Any) -> int:
-        runner = self.dialog_runner
-        if runner is not None:
-            return int(runner(dialog))
-        return int(dialog.exec_())
-
     def open_axis_dialog(self, parent: Any = None, source_id: Optional[str] = None) -> Any:
+        from PyQt5.QtCore import QEventLoop
         from PyQt5.QtWidgets import QDialog
 
-        dialog = self.build_axis_dialog(source_id, parent)
+        sid = str(source_id or self.active_source_id() or "")
+        if sid in self._ratio_editors:
+            self.open_drawing_ratio_dialog(parent, source_id=sid)
+            return None
+        dialog = self.build_axis_dialog(sid, parent)
         if dialog is None:
             return None
         try:
-            result = self._run_dialog(dialog)
-            if result == int(QDialog.Accepted):
-                return self.apply_axis_dialog(dialog, source_id=source_id)
-            return None
+            if self.dialog_runner is not None:
+                result = int(self.dialog_runner(dialog))
+                if result == int(QDialog.Accepted):
+                    return self.apply_axis_dialog(dialog, source_id=sid)
+                return None
+            # QDialog.exec_ 在临时隐藏时就会返回。只等真正的 finished，保留
+            # 同步命令回执。若用户已打开另一源的窗口，外层事件循环可能较晚
+            # 才返回，轴调整仍须在用户按确认的那一刻提交。
+            loop = QEventLoop()
+            receipt = None
+
+            def finish(result):
+                nonlocal receipt
+                try:
+                    if result == int(QDialog.Accepted):
+                        receipt = self.apply_axis_dialog(dialog, source_id=sid)
+                except Exception as exc:
+                    self.notify("error", f"无法应用轴分配：{exc}")
+                finally:
+                    loop.quit()
+
+            dialog.finished.connect(finish)
+            dialog.destroyed.connect(loop.quit)
+            dialog.show()
+            loop.exec_()
+            return receipt
         finally:
             try:
                 dialog.deleteLater()
@@ -1219,39 +1304,81 @@ class DataUiController:
                 pass
 
     # ------------------------------------------------------------------ 绘制比例
-    def _capture_source_raw(self, source_id: str) -> Any:
-        data = self._data
-        if data is None:
-            raise RuntimeError("数据服务已停用。")
-        page_id = None
+    def _source_display_name(self, source_id: str) -> str:
+        return next(
+            (item.display_name for item in self.list_source_items() if item.source_id == source_id),
+            source_id,
+        )
+
+    def _source_home(self, source_id: str) -> Any:
+        """原始主页不随视口、焦点、页面改名或同名副本移动。"""
         workspace = self._workspace()
-        if workspace is not None:
-            try:
-                pages = list(workspace.list_pages(source_id) or ())
-            except Exception:
-                pages = []
-            if pages:
-                page_id = getattr(pages[0], "page_id", None)
-        if page_id:
-            snapshot = data.capture_view_data(page_id=str(page_id), scope="source_raw")
-        else:
-            snapshot = data.capture_view_data(scope="source_raw")
-        if str(getattr(snapshot, "source_id", "")) != str(source_id):
-            raise ValueError("无法解析该数据源的原始数据体。")
-        return snapshot
+        if workspace is None:
+            return None
+        fallback = None
+        for page in workspace.list_pages(source_id):
+            if page.source_id != source_id or page.page_kind != "builtin:home" or page.parent_page_id:
+                continue
+            if page.provenance.get("root_page"):
+                return page
+            if fallback is None:
+                fallback = page
+        return fallback
+
+    @staticmethod
+    def _ratio_display_params(page: Any) -> Dict[str, Any]:
+        # 按主页合并后的参数取值，不能使用当前视口或显示卡片上的临时编辑目标。
+        from bandscope.rendering.color_mapping import DEFAULT_COLORMAP
+
+        raw = page.provenance.get("params") if page is not None else None
+        params = copy.deepcopy(dict(raw)) if isinstance(raw, Mapping) else {}
+        style = params.get("display_style")
+        params["display_style"] = (
+            resolved_display_style(dict(style)) if isinstance(style, Mapping) else new_display_style()
+        )
+        params["colormap"] = str(params.get("colormap") or DEFAULT_COLORMAP)
+        return params
+
+    def _on_ratio_page_updated(self, payload: Mapping[str, Any]) -> None:
+        editor = self._ratio_editors.get(str(payload.get("source_id") or ""))
+        if editor is None or not editor.home_page_id or payload.get("page_id") != editor.home_page_id:
+            return
+        changes = payload.get("params")
+        if isinstance(changes, Mapping) and not changes.keys() & {
+            "colormap", "colormap_snapshot", "display_style", "local_enhancement",
+            "display_smoothing", "e_flipped",
+        }:
+            return
+        page = payload.get("page")
+        if page is None:
+            workspace = self._workspace()
+            page = workspace.get_page(editor.home_page_id) if workspace is not None else None
+        if page is not None:
+            editor.dialog.set_display_style(self._ratio_display_params(page))
+
+    def _on_ratio_page_deleted(self, payload: Mapping[str, Any]) -> None:
+        sid = str(payload.get("source_id") or "")
+        editor = self._ratio_editors.get(sid)
+        if editor is not None and editor.home_page_id == payload.get("page_id"):
+            self._discard_ratio_editor(sid)
 
     def drawing_ratio_source(self, source_id: str) -> DrawingRatioSourceAdapter:
         data = self._data
         if data is None:
             raise RuntimeError("数据服务已停用。")
-        snapshot = self._capture_source_raw(source_id)
+        home = self._source_home(source_id)
+        page_id = home.page_id if home is not None else None
+        snapshot = data.capture_view_data(page_id=page_id, scope="source_raw")
+        if str(getattr(snapshot, "source_id", "")) != str(source_id):
+            raise ValueError("无法解析该数据源的原始数据体。")
+        params = self._ratio_display_params(home)
         axes = data.list_axes(source_id)
         assignment = data.get_assignment(source_id)
         coords: Dict[str, np.ndarray] = {}
         units: Dict[str, Optional[str]] = {}
         for axis in axes or ():
             role = str(getattr(axis, "role", "") or "").upper()
-            if role in ("X", "Y", "E"):
+            if role in ("X", "Y", "E", "T"):
                 coords[role] = np.asarray(getattr(axis, "values", ()), dtype=np.float64).reshape(-1)
                 units[role] = str(getattr(axis, "unit", "") or "")
         for role in ("X", "Y", "E"):
@@ -1268,6 +1395,12 @@ class DataUiController:
             coord_sources=sources,
             coord_units=units,
             default_ratio=default,
+            display_params=params,
+            scan_interval=_scan_interval(params, coords.get("T")),
+            source_name=self._source_display_name(source_id),
+            has_scan=bool(snapshot.metadata.get("has_scan_axis", "T" in coords)),
+            home_page_id=page_id,
+            data_generation=snapshot.data_generation,
         )
 
     def build_drawing_ratio_dialog(
@@ -1277,22 +1410,62 @@ class DataUiController:
         if not sid or self._data is None:
             self.notify("warning", "请先打开数据源，再设置绘制比例。")
             return None
+        existing = self._ratio_editors.get(sid)
+        if existing is not None:
+            return existing.dialog
         try:
             source = self.drawing_ratio_source(sid)
             ratio = self._data.drawing_ratio(sid)
         except Exception as exc:
             self.notify("error", f"无法打开绘制比例设置：{exc}")
             return None
+        from PyQt5 import sip
         from bandscope.builtin.data.drawing_ratio_dialog import DrawingRatioDialog
 
         try:
-            dialog = DrawingRatioDialog(source, ratio, parent=parent)
+            dialog = DrawingRatioDialog(source, ratio, parent=_axis_dialog_owner(parent))
         except Exception as exc:
             self.notify("error", f"无法打开绘制比例设置：{exc}")
             return None
         dialog.source_id = sid
-        dialog.ratioCommitted.connect(lambda value, s=sid: self.apply_drawing_ratio(s, value))
+        editor = _RatioEditor(dialog, source.home_page_id, source.data_generation)
+        self._ratio_editors[sid] = editor
+        reference = weakref.ref(editor)
+
+        def commit(value: DrawingRatio) -> None:
+            current = self._ratio_editors.get(sid)
+            if self._closed or current is None or current is not reference():
+                return
+            if not self._data.is_generation_current(current.generation):
+                self.notify("warning", "数据源已更新，请重新打开绘制比例。")
+                return
+            self.apply_drawing_ratio(sid, value)
+
+        def release(*_args: Any) -> None:
+            current = self._ratio_editors.get(sid)
+            if current is None or current is not reference():
+                return
+            self._ratio_editors.pop(sid)
+            # 主窗口销毁时，作为同级子窗口的轴分配可能已被 Qt 释放。
+            if current.axis_dialog is not None and not sip.isdeleted(current.axis_dialog):
+                current.axis_dialog.show()
+                current.axis_dialog.raise_()
+                current.axis_dialog.activateWindow()
+
+        dialog.ratioCommitted.connect(commit)
+        dialog.finished.connect(release)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.destroyed.connect(release)
         return dialog
+
+    def _discard_ratio_editor(self, sid: str) -> None:
+        """先撤销提交资格，再关窗。旧代次的轴分配草稿也不能重新显示。"""
+        editor = self._ratio_editors.pop(sid, None)
+        if editor is None:
+            return
+        editor.dialog.reject()
+        if editor.axis_dialog is not None:
+            editor.axis_dialog.reject()
 
     def apply_drawing_ratio(self, source_id: str, ratio: Any) -> SourceReceipt:
         if self._closed or self._data is None:
@@ -1354,16 +1527,26 @@ class DataUiController:
         return receipt
 
     def open_drawing_ratio_dialog(
-        self, parent: Any = None, source_id: Optional[str] = None
+        self, parent: Any = None, source_id: Optional[str] = None, *, axis_dialog: Any = None
     ) -> Any:
         dialog = self.build_drawing_ratio_dialog(source_id, parent)
         if dialog is None:
             return None
-        try:
-            self._run_dialog(dialog)
-            return dialog
-        finally:
+        editor = self._ratio_editors[dialog.source_id]
+        if axis_dialog is not None and axis_dialog.isVisible():
+            editor.axis_dialog = axis_dialog
+            axis_dialog.hide()
+        if self.dialog_runner is not None:
             try:
-                dialog.deleteLater()
-            except Exception:
-                pass
+                self.dialog_runner(dialog)
+            finally:
+                if self._ratio_editors.get(dialog.source_id) is editor:
+                    dialog.reject()
+        else:
+            if dialog.isMinimized():
+                dialog.showNormal()
+            else:
+                dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+        return dialog

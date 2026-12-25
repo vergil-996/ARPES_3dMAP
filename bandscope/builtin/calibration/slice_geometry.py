@@ -16,6 +16,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 import numpy as np
 
 from bandscope.contracts.data import DataKind, DataSnapshot
+from bandscope.core.result_1d import curve_mirror_offset
 from bandscope.processing.energy_calibration import (
     axis_direction,
     axis_value_at_index,
@@ -801,14 +802,12 @@ def curve_page_from_service(
         if x_arr.size == 0 or x_arr.size != y_arr.size:
             continue
         curve_id = str(item.get("curve_id") or f"curve-{index}")
-        x_display = _mirror_axis_values(x_arr) if e_flipped else np.array(x_arr, copy=True)
         curves.append(
             {
                 "curve_id": curve_id,
                 "is_base": bool(item.get("is_base", False)),
                 "label": str(item.get("label") or ""),
                 "x_data": x_arr,
-                "x_display": x_display,
                 "y_data": y_arr,
                 "source_id": str(item.get("source_id") or ""),
                 "recomputable": bool(item.get("recomputable", False)),
@@ -816,6 +815,10 @@ def curve_page_from_service(
         )
     if not curves:
         raise ValueError("曲线页没有可定标的曲线数据。")
+    mirror = curve_mirror_offset(c["x_data"] for c in curves) if e_flipped else None
+    for curve in curves:
+        x = curve["x_data"]
+        curve["x_display"] = mirror - x if mirror is not None else x.copy()
     base_id = str(payload.get("base_curve_id") or "")
     base = next((c for c in curves if c["is_base"]), None)
     if base is None and base_id:

@@ -2,7 +2,7 @@
 
 用法：.venv/Scripts/python.exe scripts/validation/verify_drawing_ratio.py [data.npz] [--dialog]
 默认读取 .local/data/WSe2_step.npz，输出 .local/outputs/drawing-ratio/。
---dialog 会打开绘制比例窗口供人工视觉复核；自动化回归不依赖本脚本。
+--dialog 打开交互窗口，--screenshots 保存两种主题下的真实数据预览。
 """
 from __future__ import annotations
 
@@ -19,12 +19,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "windows" if sys.platform == "win32" el
 _SANDBOX = tempfile.TemporaryDirectory(prefix="bandscope-drawing-ratio-")
 os.environ["BANDSCOPE_EXTENSION_ROOT"] = str(Path(_SANDBOX.name) / "extensions")
 
-from bandscope.app.qt_bootstrap import configure_qt_high_dpi, configure_qt_plugin_path
+from bandscope.kernel.bootstrap import configure_qt_high_dpi, configure_qt_plugin_path
 
 configure_qt_high_dpi()
 configure_qt_plugin_path()
 
-from PyQt5.QtCore import QSettings
+from PyQt5.QtCore import QSettings, Qt
 from PyQt5.QtWidgets import QApplication
 
 QSettings.setDefaultFormat(QSettings.IniFormat)
@@ -50,6 +50,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", nargs="?", default=str(DEFAULT_DATA))
     parser.add_argument("--dialog", action="store_true", help="打开绘制比例窗口供人工复核")
+    parser.add_argument("--screenshots", action="store_true", help="保存四维和三维预览截图")
     args = parser.parse_args()
 
     core = AnalyzerCore()
@@ -120,13 +121,48 @@ def main():
     )
     print(f"报告：{OUTPUT_DIR / 'report.json'}")
 
-    if args.dialog:
+    if args.dialog or args.screenshots:
         app = QApplication.instance() or QApplication([])
-        from bandscope.ui.drawing_ratio_dialog import DrawingRatioDialog
+        from PyQt5.QtTest import QTest
+        from bandscope.builtin.data.drawing_ratio_dialog import DrawingRatioDialog
+        from bandscope.builtin.data.ui_controller import DrawingRatioSourceAdapter
+        from bandscope.ui import theme
 
+        if args.screenshots:
+            for scan, mode, size in ((True, "light", (1024, 760)), (False, "dark", (740, 560))):
+                theme.set_theme(mode)
+                data = np.asarray(core.raw_data)
+                if data.ndim == 4 and not (scan and core.has_scan_axis):
+                    data = data[..., 0]
+                source = DrawingRatioSourceAdapter(
+                    raw_data=data, coords=core.coords, coord_units=core.coord_units,
+                    coord_sources=core.coord_sources, default_ratio=default,
+                    source_name=Path(args.data).name, display_params={"colormap": "magma"},
+                )
+                dialog = DrawingRatioDialog(source)
+                dialog.setAttribute(Qt.WA_DontShowOnScreen)
+                dialog.resize(*size)
+                dialog.show()
+                app.processEvents()
+                if dialog.scan_slider is not None:
+                    dialog.scan_slider.set_indices(3, 6)
+                if mode == "dark":
+                    dialog.set_display_style({"colormap": "viridis"})
+                    QTest.mouseClick(dialog.slice_views["XZ"], Qt.LeftButton)
+                middle = dialog.slice_slider.selected_indices()[0]
+                dialog.slice_slider.set_indices(middle - 4, middle + 4)
+                check((dialog.scan_slider is not None) == (data.ndim == 4), "扫描轴按数据维度显示")
+                QTest.qWait(150)
+                path = OUTPUT_DIR / f"preview-{mode}.png"
+                check(dialog.grab().save(str(path)), f"保存 {path}")
+                dialog.reject()
+                dialog.deleteLater()
+                app.processEvents()
+
+    if args.dialog:
         dialog = DrawingRatioDialog(core, ratio_model.DrawingRatio())
         dialog.show()
-        print("已打开绘制比例窗口：拖动切片边缘拉伸、拖动 3D 缩略图旋转；关闭即结束。")
+        print("已打开绘制比例窗口，点击切片后拖动右上角拉伸，拖动三维体旋转。")
         app.exec_()
 
 

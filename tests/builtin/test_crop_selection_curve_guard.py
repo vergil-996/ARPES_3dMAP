@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""裁剪 / 框选：1D 曲线页在工具栏、命令与 Agent 路径上一律拒绝。"""
+"""内置曲线只开放横轴裁剪，瀑布图与编号框选维持原有边界。"""
 from __future__ import annotations
 
 import os
@@ -47,17 +47,20 @@ class CropCurvePageGuardTests(unittest.TestCase):
         self.assertEqual(set(crop_model.CURVE_PAGE_KINDS), set(CURVE_PAGE_KINDS))
         self.assertFalse(hasattr(crop_model, "CROP_VISIBLE_VIEW_KINDS"))
 
-    def test_page_can_crop_rejects_curve_pages_and_keeps_2d_3d(self):
+    def test_only_builtin_curve_pages_can_crop_without_source(self):
         check = CropSelectionManager._page_can_crop
         for kind in CURVE_PAGE_KINDS:
-            self.assertFalse(check(SimpleNamespace(source_id="s1", page_kind=kind)), kind)
+            for source in ("s1", None):
+                page = SimpleNamespace(source_id=source, page_kind=kind)
+                self.assertEqual(check(page), kind != "edc_waterfall:waterfall", kind)
+                self.assertFalse(check(page, crop_model.SELECTION_TOOL_ID), kind)
         for kind in ("builtin:home", "builtin:path_slice", "builtin:second_derivative"):
             self.assertTrue(check(SimpleNamespace(source_id="s1", page_kind=kind)), kind)
         self.assertFalse(check(SimpleNamespace(source_id=None, page_kind="builtin:home")))
         self.assertFalse(check(SimpleNamespace(page_kind="builtin:home")))
         self.assertFalse(check(None))
 
-    def test_tool_provider_hides_tool_on_curve_page(self):
+    def test_tool_provider_only_exposes_crop_on_curve_page(self):
         manager = self._manager()
         original = manager._page_for_view
         original_active = manager.active_view_id
@@ -75,6 +78,11 @@ class CropCurvePageGuardTests(unittest.TestCase):
                 )
             ]
             self.assertEqual(len(providers), 2)
+            for provider in providers:
+                self.assertEqual(provider.tool is not None, provider.tool_id == crop_model.CROP_TOOL_ID)
+            manager._page_for_view = lambda view_id: SimpleNamespace(
+                source_id="s1", page_kind="edc_waterfall:waterfall"
+            )
             for provider in providers:
                 self.assertIsNone(provider.tool)
             # 有数据源的 2D / 3D 页照常给出工具。

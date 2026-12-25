@@ -172,7 +172,7 @@ def recompute_edc_context(
         curve_id=saved.get("curve_id") or "main",
     )
     context["curve_metadata"] = copy.deepcopy(result["curve_metadata"])
-    return contexts._replay_1d_context(context, params)
+    return context
 
 
 def recompute_generic_curve_context(
@@ -207,7 +207,7 @@ def recompute_generic_curve_context(
     context["curve_metadata"] = copy.deepcopy(result["curve_metadata"])
     if isinstance(params.get("plugin_analysis"), Mapping):
         context["plugin_analysis"] = copy.deepcopy(dict(params["plugin_analysis"]))
-    return contexts._replay_1d_context(context, params)
+    return context
 
 
 def recompute_energy_dos_context(
@@ -257,7 +257,7 @@ def recompute_energy_dos_context(
     metadata_items = params.get("curve_metadata")
     if isinstance(metadata_items, (list, tuple)):
         context["curve_metadata"] = copy.deepcopy(list(metadata_items))
-    return contexts._replay_1d_context(context, params)
+    return context
 
 
 def _second_derivative_threshold(params: Mapping[str, Any]) -> float:
@@ -414,6 +414,21 @@ def slice_source_params(page):
             if key in origin:
                 params[key] = origin[key]
     return params
+
+
+def apply_curve_denoise(ctx: Any, page: Any, payload: Any) -> Any:
+    """渲染、数据读取与导出都在重放裁剪后应用本页已提交的去噪。"""
+    pid = _page_id(page)
+    if ctx is None or not pid or payload is None:
+        return payload
+    try:
+        pipeline = ctx.get_service("builtin.denoise.pipeline", required=False)
+        fn = getattr(pipeline, "apply_page_transform", None)
+        if callable(fn):
+            return fn(pid, payload)
+    except Exception:
+        pass
+    return payload
 
 
 def apply_ancestor_denoise(ctx, page, ancestor_id, snapshot):

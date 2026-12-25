@@ -509,7 +509,12 @@ class Curve1DGeometryAndContextTests(unittest.TestCase):
         self.assertEqual([c["is_base"] for c in binding["curves"]], [False, True])
         ctx = build_curve_context(binding, src, view_id="v", page_id="p")
         self.assertEqual(ctx.h_range, (1, 6))
-        np.testing.assert_allclose(ctx.h_view_values, _mirror(base_x))
+        # 两条曲线的采样区间不同，横轴仍按同一组极值镜像。重叠能量须对齐。
+        mirror = min(base_x.min(), overlay_x.min()) + max(base_x.max(), overlay_x.max())
+        np.testing.assert_allclose(ctx.h_view_values, mirror - base_x)
+        np.testing.assert_allclose(binding["curves"][0]["x_display"], mirror - overlay_x)
+        np.testing.assert_allclose(binding["curves"][0]["x_display"][:-1], ctx.h_view_values[1:])
+        self.assertAlmostEqual(ctx.display_data_to_source_index(mirror - base_x[2], 1.0)[0], 3.0)
         ranges = {c["curve_id"]: c["matched_range"] for c in ctx.curve_page["curves"]}
         self.assertEqual(ranges["base"], (1, 6))
         self.assertEqual(ranges["overlay"], (2, 7))

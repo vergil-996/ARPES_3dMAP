@@ -23,6 +23,7 @@ from bandscope.contracts.canvas import (
     EventAction,
     Handle2D,
     Handle3D,
+    Line2D,
     OverlayStyle,
     PointerEvent2D,
     PointerEvent3D,
@@ -56,7 +57,9 @@ from bandscope.builtin.crop_selection.geometry import (
 from bandscope.builtin.crop_selection.selection_geometry import remap_selection
 from bandscope.builtin.crop_selection.model import (
     CROP_TOOL_ID,
+    CURVE_CROP_PAGE_KINDS,
     CURVE_PAGE_KINDS,
+    CURVE_VIEWS,
     CropActionResult,
     EVENT_APPLIED,
     EVENT_DRAFT_CHANGED,
@@ -72,6 +75,8 @@ from bandscope.builtin.crop_selection.model import (
     build_path_crop_context,
     canonical_region_selection,
     capture_geometry,
+    curve_crop_context,
+    curve_plot_x,
     default_box_selection,
     default_crop_selection,
     selection_for,
@@ -183,6 +188,7 @@ class CropSelectionManager:
         selection = SelectionBoxController()
         crop.selection_changed.connect(self._on_crop_selection_changed)
         crop.apply_requested.connect(self._on_crop_apply_requested)
+        crop.popup.cancel_requested.connect(lambda: self.handle_escape(self._crop_view_id()))
         selection.selection_changed.connect(self._on_selection_changed)
         selection.entries_changed.connect(self._on_selection_entries_changed)
         # 浮窗编辑直接写回控制器；路径页需在写回后重算 same-sample 逻辑锚。
@@ -266,6 +272,17 @@ class CropSelectionManager:
     def _capture_context_for_page(self, view_id: str, page: Any) -> Optional[Dict[str, Any]]:
         if page is None:
             return None
+        if getattr(page, "page_kind", "") in CURVE_CROP_PAGE_KINDS:
+            service = self._service("builtin.spectral_analysis.curve_pages")
+            try:
+                axes = _service_call(service, "read_curve_axes", page.page_id)
+                context = curve_crop_context(axes) if isinstance(axes, Mapping) else None
+            except Exception:
+                self.logger.exception("读取曲线裁剪范围失败（view_id=%s）", view_id)
+                return None
+            if context is not None:
+                self._set_curve_view_limits(context, view_id)
+            return context
         data = self._service(CORE_DATA)
         canvas = self._service(CORE_CANVAS)
         snapshot = None
@@ -744,8 +761,7 @@ class CropSelectionManager:
             self._sync_buttons()
             return False
         page = self._page_for_view(view_id)
-        if not self._page_can_crop(page):
-            # G4-005：路径页/无数据页不可激活，保持按钮未勾选且不产生叠加层/草稿。
+        if not self._page_can_crop(page, tool_id):
             self._sync_buttons()
             return False
         self._remembered_views.pop(view_id, None)
@@ -758,23 +774,61 @@ class CropSelectionManager:
             self._sync_buttons()
             return False
         if str(kind) == "crop":
+            state = self._views.get(view_id)
+            if state is None:
+                self._sync_buttons()
+                return False
+            # 用户主动重开时，已完全看不见的两条线重新放进当前视口。
+            visible = (state.context or {}).get("initial_x_range")
+            draft = self.crop_controller.selection
+            if visible and draft is not None and not any(visible[0] <= x <= visible[1] for x in draft.bounds):
+                self.crop_controller.set_selection(default_crop_selection(state.context))
             self.show_popup_for_view(view_id, anchor=anchor_widget)
         self._sync_buttons()
         return True
 
     # ------------------------------------------------------------------ 工具生命周期
     @staticmethod
-    def _page_can_crop(page: Any) -> bool:
-        """可用页：有数据源、且不是 1D 曲线页（含路径切片页）。
-
-        曲线页没有可裁剪的二维 / 三维数据：工具栏、命令与 Agent 路径都走这个判定，
-        因此直接经画布激活工具时也会被 ``tool_activated`` 拒绝并立即退出。
-        """
+    def _page_can_crop(page: Any, tool_id: str = CROP_TOOL_ID) -> bool:
+        """曲线快照不要求体数据源，且只支持横轴裁剪。"""
         if page is None:
             return False
-        if not bool(getattr(page, "source_id", None)):
+        kind = getattr(page, "page_kind", "")
+        if kind in CURVE_PAGE_KINDS:
+            return kind in CURVE_CROP_PAGE_KINDS and tool_id == CROP_TOOL_ID
+        return bool(getattr(page, "source_id", None))
+
+    def _set_curve_view_limits(self, context: Dict[str, Any], view_id: str) -> None:
+        """竖线始终覆盖原始视口，首次开启时让两条边界落在当前缩放窗口内。"""
+        try:
+            snapshot = _service_call(self._service(CORE_CANVAS), "viewport_snapshot", view_id)
+        except Exception:
+            return
+        limits = snapshot.get("limits") if isinstance(snapshot, Mapping) else None
+        if not isinstance(limits, Mapping):
+            return
+        if limits.get("ylim"):
+            extent = (*context["line_extent"], *limits["ylim"])
+            context["line_extent"] = min(extent), max(extent)
+        if limits.get("xlim"):
+            left, right = sorted(curve_plot_x(context, x) for x in limits["xlim"])
+            low, high = context["x_range"]
+            if context["single_x"] and left < right:
+                context["x_range"] = low, high = left, right
+            visible = max(low, left), min(high, right)
+            if visible[0] < visible[1]:
+                context["initial_x_range"] = visible
+
+    def handle_escape(self, view_id: Optional[str]) -> bool:
+        state = self._views.get(view_id)
+        if state is None or self._view_kind(state) not in CURVE_VIEWS:
             return False
-        return str(getattr(page, "page_kind", "") or "") not in CURVE_PAGE_KINDS
+        self._cancel_gesture(state.view_id, state)
+        canvas = self._service(CORE_CANVAS)
+        if canvas is None:
+            return False
+        canvas.deactivate_tool(state.view_id, reason="esc")
+        return True
 
     def tool_activated(self, tool_id: str, view_id: str) -> None:
         if self._disposed:
@@ -785,7 +839,7 @@ class CropSelectionManager:
             return
         canvas = self._service(CORE_CANVAS)
         page = self._page_for_view(view_id)
-        if not self._page_can_crop(page):
+        if not self._page_can_crop(page, tool_id):
             # 直接经画布激活也拒绝：立即退出工具，不登记状态、不建叠加层/草稿。
             if canvas is not None:
                 try:
@@ -821,6 +875,13 @@ class CropSelectionManager:
                 layer = None
         page = self._page_for_view(view_id)
         context = self._capture_context_for_page(view_id, page)
+        if context is None and getattr(page, "page_kind", "") in CURVE_CROP_PAGE_KINDS:
+            self._release_layer(layer)
+            self._toast("warning", "当前曲线没有可裁剪的数据。")
+            if canvas is not None:
+                canvas.deactivate_tool(view_id, reason="unsupported_page")
+            self._sync_buttons()
+            return
         state = _ViewToolState(
             view_id=view_id,
             tool_id=tool_id,
@@ -1011,7 +1072,18 @@ class CropSelectionManager:
         if not context or not state.page_id:
             return []
         view = str(context.get("view", ""))
-        if view not in ("3d", "2d", "1d"):
+        if view in CURVE_VIEWS:
+            draft = self._selection_for_state(state, None)
+            if draft is None or state.tool_id != CROP_TOOL_ID:
+                return []
+            y0, y1 = context["line_extent"]
+            xs = sorted(curve_plot_x(context, x) for x in draft.bounds)
+            style = replace(_ACTIVE_STYLE, color="#3B82F6", line_style="dashed", line_width=1.6)
+            return [
+                Line2D(self._handle_id(None, side), (x, y0), (x, y1), style)
+                for side, x in zip(("left", "right"), xs)
+            ]
+        if view not in ("3d", "2d"):
             return []
         boxes: List[Tuple[Optional[int], Any, str, bool]] = []
         if state.tool_id == CROP_TOOL_ID:
@@ -1152,7 +1224,7 @@ class CropSelectionManager:
                     self._sync_buttons()
 
     def on_workspace_page_updated(self, payload: Mapping[str, Any]) -> None:
-        """页面参数更新（含来源定标）：路径页重建裁剪上下文并按序号锚重推选中几何。"""
+        """路径页重推序号锚，曲线页同步时间区间和横轴翻转。"""
         if self._disposed or not isinstance(payload, Mapping):
             return
         page_id = str(payload.get("page_id") or "").strip()
@@ -1163,15 +1235,19 @@ class CropSelectionManager:
             if state.page_id != page_id:
                 continue
             page = self._page_for_view(view_id) or self._page_by_id(page_id)
-            if page is None or not self._is_path_slice_page(page):
+            if page is None or not (
+                self._is_path_slice_page(page) or getattr(page, "page_kind", "") in CURVE_CROP_PAGE_KINDS
+            ):
                 continue
             context = self._capture_context_for_page(view_id, page)
             if context is None:
+                if self._view_kind(state) in CURVE_VIEWS:
+                    _service_call(self._service(CORE_CANVAS), "deactivate_tool", view_id, reason="no_data")
                 continue
             state.page = page
             state.page_id = str(getattr(page, "page_id", "") or page_id)
             state.context = context
-            self._sync_controller_for_view(state, create_default=False)
+            self._sync_controller_for_view(state, create_default=context.get("view") in CURVE_VIEWS)
             self.refresh_overlay(view_id)
             handled = True
         if not handled:
@@ -1220,7 +1296,7 @@ class CropSelectionManager:
             current_page_id = str(getattr(page, "page_id", "") or page_id or "")
             if (
                 page is not None
-                and self._page_can_crop(page)
+                and self._page_can_crop(page, remembered.tool_id)
                 and (not remembered.page_id or current_page_id == remembered.page_id)
             ):
                 canvas = self._service(CORE_CANVAS)
@@ -1514,6 +1590,8 @@ class CropSelectionManager:
                 return EventAction.PASS_THROUGH
             if getattr(event, "data_xy", None) is not None:
                 data = tuple(float(v) for v in event.data_xy)
+            elif selection.view in CURVE_VIEWS:
+                return EventAction.PASS_THROUGH
             else:
                 layout = handle_layout(selection.bounds, "2d")
                 fallback = layout.get(handle_name) or layout.get("c")
@@ -1564,6 +1642,16 @@ class CropSelectionManager:
         hit_handle = getattr(event, "hit_handle_id", None)
         hit_overlay = getattr(event, "hit_overlay_id", None)
         parsed = self._parse_hit_ids(hit_overlay, hit_handle)
+        if self._view_kind(state) in CURVE_VIEWS:
+            # 两条线很近时选择离鼠标最近的一条，空白区域交给曲线画布平移。
+            draft = self._selection_for_state(state, None)
+            if draft is None or event.data_xy is None or not event.in_axes:
+                return None
+            xs = sorted(curve_plot_x(state.context, x) for x in draft.bounds)
+            distances = [abs(x - event.data_xy[0]) for x in xs]
+            if parsed in ((None, "left"), (None, "right")) or min(distances) <= abs(event.pixel_tolerance_data[0]) * 5:
+                return None, "left" if distances[0] <= distances[1] else "right"
+            return None
         if parsed is not None:
             return parsed
         # 测试/离屏面未预填命中信息时的本地退化命中判定。
@@ -1979,7 +2067,18 @@ class CropSelectionManager:
             return
         base = gesture.start_selection
         try:
-            if gesture.handle == "c":
+            if view_kind in CURVE_VIEWS:
+                context = state.context
+                side = int(gesture.handle == "right")
+                delta = data[0] - gesture.start_data[0]
+                if context.get("mirror_offset") is not None:
+                    side = 1 - side
+                    delta = -delta
+                low, high = context["x_range"]
+                x = base.bounds[side] + delta
+                updated_bounds = list(base.bounds)
+                updated_bounds[side] = max(low, min(high, x))
+            elif gesture.handle == "c":
                 if view_kind == "3d":
                     if len(data) < 3 or len(base.bounds) < 6:
                         return
@@ -2084,7 +2183,7 @@ class CropSelectionManager:
             return view_id, state, None, None, "当前视图没有绑定页面。"
         # 应用时重新抓取当前显示快照：旋转角度/翻转/时间帧可能在工具开启期间变化。
         context = self._capture_context_for_page(view_id, page)
-        if context is None and state is not None:
+        if context is None and state is not None and getattr(page, "page_kind", "") not in CURVE_PAGE_KINDS:
             context = state.context
         if context is None:
             return view_id, state, page, None, "当前页面没有可用的显示数据。"
@@ -2104,6 +2203,8 @@ class CropSelectionManager:
         *,
         source: str = "",
         selection: Any = None,
+        bounds: Any = None,
+        full_axes: Any = None,
     ) -> CropActionResult:
         if self._disposed:
             return CropActionResult(False, ErrorCode.STALE_INSTANCE.value, "插件实例已停用。")
@@ -2121,10 +2222,33 @@ class CropSelectionManager:
                 source_page_id=str(getattr(page, "page_id", "") or "") or None,
             )
         page_id = str(getattr(page, "page_id", "") or "")
+        if bounds is not None:
+            # 命令参数只作用于本次提交，不能借用另一个视图的浮窗写草稿。
+            try:
+                if context.get("view") in CURVE_VIEWS:
+                    if (full_axes or not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                            or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bounds)):
+                        raise ValueError("曲线裁剪只接受横轴下限和上限。")
+                    selection = replace(default_crop_selection(context), bounds=tuple(map(float, bounds)))
+                else:
+                    full = selection_for(context, e_flip=bool(context.get("e_flip")))
+                    selection = self._positioned_box(full, bounds, full_axes=full_axes)
+            except (ValueError, OverflowError, TypeError) as exc:
+                return CropActionResult(
+                    False, ErrorCode.INVALID_PARAMS.value, str(exc) or "裁剪边界无效。",
+                    operation=operation_value, source_page_id=page_id,
+                )
         if selection is None:
             selection = self._draft_selection_for(page_id, context)
         if selection is None:
             message = "当前没有可用的裁剪范围。"
+            self._report_error(state, message)
+            return CropActionResult(
+                False, ErrorCode.INVALID_PARAMS.value, message,
+                operation=operation_value, source_page_id=page_id,
+            )
+        if selection.view in CURVE_VIEWS and (operation_value != "crop" or len(selection.bounds) != 2):
+            message = "曲线页仅支持沿横轴裁剪。"
             self._report_error(state, message)
             return CropActionResult(
                 False, ErrorCode.INVALID_PARAMS.value, message,
@@ -2173,7 +2297,7 @@ class CropSelectionManager:
         provenance = getattr(page, "provenance", None)
         source_params = provenance.get("params") if isinstance(provenance, Mapping) else {}
         try:
-            params = build_child_params(source_params, region)
+            params = build_child_params(source_params, region, source_page_id=page_id)
         except Exception as exc:
             message = str(exc) or "无法生成裁剪参数。"
             self._report_error(state, message)
@@ -2342,45 +2466,19 @@ class CropSelectionManager:
                 pass
         return bool(removed)
 
-    def _apply_explicit_crop_bounds(self, view_id: Optional[str], bounds: Any, full_axes: Any = None) -> Optional[Dict[str, Any]]:
-        vid = str(view_id or self.active_view_id() or "")
-        page = self._page_for_view(vid) if vid else None
-        if not vid or page is None:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标视图或页面。"}
-        context = self._capture_context_for_page(vid, page)
-        full = selection_for(context, e_flip=bool((context or {}).get("e_flip")))
-        try:
-            box = self._positioned_box(full, bounds, full_axes=full_axes)
-        except (ValueError, OverflowError) as exc:
-            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc) or "裁剪边界无效。"}
-        self._ensure_controllers()
-        self._crop_controller.set_page_id(getattr(page, "page_id", None))
-        self._crop_controller.set_selection(box)
-        return None
-
     def command_apply_crop(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = kwargs.get("view_id")
-        if "bounds" in kwargs and kwargs["bounds"] is not None:
-            err = self._apply_explicit_crop_bounds(view_id, kwargs["bounds"], kwargs.get("full_axes"))
-            if err is not None:
-                return err
         result = self.execute_crop(
             str(view_id) if view_id else None,
             "erase" if bool(kwargs.get("erase")) else "crop",
             source="command",
+            bounds=kwargs.get("bounds"),
+            full_axes=kwargs.get("full_axes"),
         )
         return result.to_dict()
 
     def command_apply_erase(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = kwargs.get("view_id")
-        if "bounds" in kwargs and kwargs["bounds"] is not None:
-            err = self._apply_explicit_crop_bounds(view_id, kwargs["bounds"], kwargs.get("full_axes"))
-            if err is not None:
-                return err
-        result = self.execute_crop(
-            str(view_id) if view_id else None, "erase", source="command"
-        )
-        return result.to_dict()
+        return self.command_apply_crop(**dict(kwargs, erase=True))
 
     def command_list_selections(self, **kwargs: Any) -> Dict[str, Any]:
         view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
@@ -2609,7 +2707,8 @@ class CropSelectionManager:
 
     @staticmethod
     def _positioned_box(full, bounds, *, full_axes=None):
-        if full is None or len(getattr(full, "axes", ()) or ()) not in (2, 3):
+        if (full is None or full.view in CURVE_VIEWS
+                or len(getattr(full, "axes", ()) or ()) not in (2, 3)):
             raise ValueError("当前页面不支持框选。")
         if not isinstance(bounds, (tuple, list)) or any(
             isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(float(v))

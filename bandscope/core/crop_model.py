@@ -26,7 +26,12 @@ class CropSelection:
     def __post_init__(self):
         if self.operation not in {"crop", "erase"}:
             raise ValueError("未知的选区操作。")
-        count = 3 if self.view == "3d" else 2
+        # 旧曲线配方有 X/Y 四个边界，仍按矩形重放。新裁剪只记录横轴，
+        # 不能用当前强度极值补齐 Y，否则切换时间后会截断更高的峰。
+        interval = self.view in {"1d", "1d_comparison"} and len(self.axes) == 1
+        if interval and self.operation != "crop":
+            raise ValueError("曲线区间仅支持裁剪。")
+        count = 1 if interval else (3 if self.view == "3d" else 2)
         if self.view not in CROP_VIEWS or len(self.axes) != count or len(self.bounds) != count * 2:
             raise ValueError("裁剪范围与当前视图不匹配。")
         values = np.asarray(self.bounds, dtype=float)
@@ -35,7 +40,7 @@ class CropSelection:
         if np.any(values[::2] > values[1::2]):
             raise ValueError("下限不能大于上限。")
         equal = values[::2] == values[1::2]
-        if (count == 3 and np.count_nonzero(equal) > 1) or (count == 2 and np.any(equal)):
+        if (count == 3 and np.count_nonzero(equal) > 1) or (count < 3 and np.any(equal)):
             raise ValueError("请选择有宽度的范围；3D 仅允许一个轴的上下限相等。")
         if self.rotation_angle is not None:
             angle = float(self.rotation_angle)
@@ -561,8 +566,19 @@ def _crop_curve(curve, bounds):
     x, y = np.asarray(curve["x_data"], dtype=float), np.asarray(curve["y_data"], dtype=float)
     xmask = np.isfinite(x) & (x >= bounds[0]) & (x <= bounds[1])
     x, y = x[xmask], y[xmask]
+    if len(bounds) == 2:
+        return dict(curve, x_data=x, y_data=y), bool(np.isfinite(y).any())
     valid = np.isfinite(y) & (y >= bounds[2]) & (y <= bounds[3])
     return dict(curve, x_data=x, y_data=np.where(valid, y, np.nan)), bool(np.any(valid))
+
+
+def crop_curve_interval(context, bounds):
+    """按原始 X 坐标重放闭区间，保留各曲线自己的采样顺序、缺失点和身份。"""
+    view = context["view"]
+    if view not in {"1d", "1d_comparison"}:
+        raise ValueError("仅曲线页支持横轴区间裁剪。")
+    selection = CropSelection(view, ("X",), tuple(float(value) for value in bounds))
+    return apply_selection(context, selection)
 
 
 def _erase_selection(context, selection):

@@ -4,10 +4,14 @@ import unittest
 from unittest.mock import patch
 
 from PyQt5.QtCore import Qt, QItemSelectionModel
+from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.exporting.curve_presentation import load_presentation, save_presets
-from bandscope.builtin.export.publication_dialog import PublicationExportDialog
+from bandscope.builtin.export.publication_dialog import (
+    CARD_DPI, LARGE_DPI, PublicationExportDialog, _PreviewTask,
+)
+from bandscope.exporting.publication_models import OutputOptions, load_output_options, save_output_options
 from tests.support.publication import _make_1d_comparison_snapshot, _make_2d_snapshot, MemoryPublicationSettings
 
 
@@ -40,6 +44,127 @@ class CurveStyleUiTests(unittest.TestCase):
         model.clearSelection()
         for row in rows:
             model.select(self.editor.table.model().index(row, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+
+    def open_view(self):
+        self.snapshot.payload["curve_view"] = {
+            "xlim": [-0.125, 0.61], "ylim": [0.3, 0.92], "width_over_height": 1.8,
+            "x_reverse": True, "y_reverse": False,
+        }
+        self.dialog._adopt_snapshot(self.snapshot)
+        return self.dialog.combo_curve_range
+
+    def test_view_full_custom_and_back_do_not_modify_the_frozen_view(self):
+        mode = self.open_view()
+        frozen = copy.deepcopy(self.snapshot.payload["curve_view"])
+        x = self.editor.fields["figure", "xlim"][0]
+        self.assertEqual(mode.currentData(), "current")
+        self.assertTrue(x.isReadOnly())
+        self.assertTrue(self.editor.output_presentation().figure["x_reverse"])
+        current_key = self.dialog._preview_key("1d_open", LARGE_DPI)
+        mode.setCurrentIndex(mode.findData("full"))
+        self.assertNotIn("xlim", self.editor.output_presentation().figure)
+        self.assertNotIn("ylim", self.editor.output_presentation().figure)
+        self.assertNotEqual(self.dialog._preview_key("1d_open", LARGE_DPI), current_key)
+        mode.setCurrentIndex(mode.findData("custom"))
+        self.assertFalse(x.isReadOnly())
+        x.setText("0.05,0.4")
+        x.editingFinished.emit()
+        self.assertEqual(self.editor.output_presentation().figure["xlim"], [0.05, 0.4])
+        self.assertEqual(self.editor.output_presentation().figure["ylim"], frozen["ylim"])
+        mode.setCurrentIndex(mode.findData("current"))
+        self.assertEqual(self.dialog._preview_key("1d_open", LARGE_DPI), current_key)
+        self.assertEqual(self.snapshot.payload["curve_view"], frozen)
+        self.editor.undo()
+        self.assertEqual(mode.currentData(), "custom")
+        self.assertEqual(self.editor.output_presentation().figure["xlim"], [0.05, 0.4])
+        x.setText("2,1")
+        x.editingFinished.emit()
+        self.assertFalse(self.dialog._editor_valid)
+        mode.setCurrentIndex(mode.findData("current"))
+        self.assertTrue(self.dialog._editor_valid)
+        self.assertEqual(self.editor.output_presentation().figure["xlim"], frozen["xlim"])
+
+    def test_update_replaces_old_limits_without_discarding_styles(self):
+        mode = self.open_view()
+        mode.setCurrentIndex(mode.findData("custom"))
+        self.editor._field_changed("figure", "xlim", [0.01, 0.1])
+        self.editor._field_changed("figure", "title_size", 13)
+        new = copy.deepcopy(self.snapshot)
+        new.snapshot_id = "after-pan"
+        new.payload["curve_view"]["xlim"] = [0.2, 0.9]
+        with patch.object(self.dialog, "_capture_snapshot", return_value=new):
+            self.dialog._on_update_preview()
+        self.assertEqual(mode.currentData(), "current")
+        self.assertEqual(self.editor.output_presentation().figure["xlim"], [0.2, 0.9])
+        self.assertEqual(self.editor.output_presentation().figure["title_size"], 13)
+        self.assertFalse(self.editor.btn_undo.isEnabled())
+        mode.setCurrentIndex(mode.findData("custom"))
+        self.assertEqual(self.editor.output_presentation().figure["xlim"], [0.2, 0.9])
+        self.dialog._adopt_snapshot(_make_2d_snapshot())
+        self.assertTrue(self.editor.range_panel.isHidden())
+        self.assertFalse(self.dialog.settings_tabs.isTabVisible(1))
+        self.assertFalse(self.dialog.spin_height.isHidden())
+
+    def test_thumbnail_error_is_local_and_stale_errors_are_ignored(self):
+        self.open_view()
+        dialog = self.dialog
+        revision = dialog._preview_revision
+        main = dialog._preview_key("1d_open", LARGE_DPI)
+        dialog._set_big_preview(QPixmap(100, 80))
+        dialog._big_ready = True
+        dialog._sync_export_button()
+        dialog.status_label.setText("预览就绪")
+        for style in dialog.cards:
+            key = dialog._preview_key(style, CARD_DPI)
+            dialog._on_preview_failed(key, revision, "图例越界")
+            self.assertIn("图例越界", dialog.cards[style].toolTip())
+        dialog._on_preview_failed(main, revision - 1, "过期任务")
+        self.assertEqual(dialog.status_label.text(), "预览就绪")
+        self.assertTrue(dialog.btn_export.isEnabled())
+        self.assertIsNotNone(dialog._big_pixmap)
+        dialog._on_preview_failed(main, revision, "画布太小")
+        self.assertIn("画布太小", dialog.status_label.text())
+        self.assertFalse(dialog.btn_export.isEnabled())
+        dialog._refresh_big_preview()
+        self.assertIsNone(dialog._big_pixmap)
+        self.assertIn("无法预览", dialog.preview_label.text())
+        task = _PreviewTask(main, revision, self.snapshot, dialog._current_style(),
+                            dialog._draft_overrides, dialog._collect_output_options(), LARGE_DPI,
+                            self.editor.output_presentation())
+        task.signals.done.connect(dialog._on_preview_done)
+        task.run()
+        self.assertTrue(dialog.btn_export.isEnabled())
+        self.assertIn("预览就绪", dialog.status_label.text())
+
+    def test_rendered_height_and_frozen_ranges_reach_export_without_changing_global_height(self):
+        dialog = self.dialog
+        save_output_options(dialog.settings, OutputOptions(width_mm=183, height_mm=96))
+        self.open_view()
+        self.assertTrue(dialog.spin_height.isHidden())
+        dialog.combo_width.setCurrentIndex(0)
+        self.assertEqual(load_output_options(dialog.settings).height_mm, 96)
+        dialog._debounce.stop()
+        style = dialog._current_style()
+        key = dialog._preview_key(style.style_id, LARGE_DPI)
+        task = _PreviewTask(key, dialog._preview_revision, self.snapshot, style,
+                            dialog._draft_overrides, dialog._collect_output_options(), LARGE_DPI,
+                            self.editor.output_presentation())
+        task.signals.done.connect(dialog._on_preview_done)
+        task.signals.failed.connect(dialog._on_preview_failed)
+        task.run()
+        self.assertTrue(dialog.btn_export.isEnabled(), dialog.status_label.text())
+        self.assertIn("自动", dialog.auto_height_label.text())
+        self.assertNotEqual(dialog._curve_height_mm, 96)
+        self.assertEqual(key, dialog._preview_key(style.style_id, LARGE_DPI))
+        dialog.chk_view_recipe.setChecked(True)
+        with patch("bandscope.builtin.export.publication_dialog.QFileDialog.getSaveFileName",
+                   return_value=("output.png", "PNG (*.png)")), \
+             patch("bandscope.builtin.export.publication_dialog.export_pair") as pair:
+            dialog._on_export()
+        self.assertEqual(pair.call_args.args[3].height_mm, dialog._curve_height_mm)
+        self.assertEqual(pair.call_args.kwargs["presentation"].figure["xlim"], [-0.125, 0.61])
+        self.assertEqual(load_output_options(dialog.settings).height_mm, 96)
+        self.assertEqual(load_output_options(dialog.settings).width_mm, 89)
 
     def test_batch_edit_is_one_undo_and_only_changes_requested_field(self):
         self.select(0, 1)

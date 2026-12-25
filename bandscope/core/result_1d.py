@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -183,6 +183,16 @@ class Result1DModel:
 # ---------------------------------------------------------------------------
 # 唯一纯规则函数
 # ---------------------------------------------------------------------------
+
+
+def curve_mirror_offset(x_axes: Iterable[Any]) -> Optional[float]:
+    """同一绘图区内所有曲线共用的镜像变换 x′ = min + max − x 的常数项。"""
+    bounds = (_finite_range(axis) for axis in x_axes)
+    valid = [pair for pair in bounds if pair is not None]
+    if not valid:
+        return None
+    offset = min(low for low, _ in valid) + max(high for _, high in valid)
+    return offset if np.isfinite(offset) else None
 
 
 def ascending_xy(x, y) -> Tuple[np.ndarray, np.ndarray]:

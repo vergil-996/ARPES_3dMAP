@@ -1444,11 +1444,11 @@ class SpectralRuntime:
     def _single_curve_context(self, page: Any, *, apply_denoise: bool = True) -> Dict[str, Any]:
         kind = canonical_kind(getattr(page, "page_kind", ""))
         if kind == PAGE_KIND_EDC:
-            ctx_out = contexts.build_edc_context(page, self._data)
+            ctx_out = contexts.build_edc_context(page, self._data, ctx=self._ctx)
         elif kind == PAGE_KIND_SLICE_DOS:
-            ctx_out = contexts.build_slice_dos_context(page, self._data)
+            ctx_out = contexts.build_slice_dos_context(page, self._data, ctx=self._ctx)
         elif kind == PAGE_KIND_ENERGY_DOS:
-            ctx_out = contexts.build_energy_dos_context(page, self._data)
+            ctx_out = contexts.build_energy_dos_context(page, self._data, ctx=self._ctx)
         else:
             raise ValueError("当前页不是可比较的单条 1D 曲线结果页。")
         if apply_denoise:
@@ -1482,7 +1482,8 @@ class SpectralRuntime:
             comparison_kind = canonical_kind(params.get("comparison_kind"))
             if comparison_kind not in COMPARABLE_PAGE_KINDS:
                 raise ValueError("当前比较页缺少可比较的源曲线类型。")
-            context = contexts.build_curve_comparison_context(page, data=self._data)
+            context = contexts.build_curve_comparison_context(page, data=self._data, ctx=self._ctx)
+            context = self._apply_page_denoise(str(getattr(page, "page_id", "") or ""), context)
             curves = list(context.get("curves") or ())
             base_curve = normalize_curve_snapshot(curves[0] if curves else None)
             if base_curve is None:
@@ -1550,6 +1551,9 @@ class SpectralRuntime:
             return
         kind = canonical_kind(getattr(page, "page_kind", ""))
         params = page_params(page)
+        if params.get("curve_x_crops"):
+            # 裁剪页以同类型曲线为父页。重绘时逐级读取锁定节点，避免误把父曲线当作体数据来源。
+            return
         pipeline = self._denoise_pipeline()
         locked_by_pid: Dict[str, Any] = {}
         if pipeline is not None and hasattr(pipeline, "ancestor_chain"):
@@ -1591,11 +1595,11 @@ class SpectralRuntime:
                     p_ctx = self._apply_page_denoise(parent_id, p_ctx, override_nodes=p_nodes)
                     curves_raw = [p_ctx]
                 elif p_kind == PAGE_KIND_CURVE_COMPARISON:
-                    p_ctx = contexts.build_curve_comparison_context(parent, data=self._data)
+                    p_ctx = contexts.build_curve_comparison_context(parent, data=self._data, ctx=self._ctx)
                     p_ctx = self._apply_page_denoise(parent_id, p_ctx, override_nodes=p_nodes)
                     curves_raw = list(p_ctx.get("curves") or ())
                 elif p_kind == PAGE_KIND_GENERIC_CURVE:
-                    p_ctx = contexts.build_generic_curve_context(parent, self._data)
+                    p_ctx = contexts.build_generic_curve_context(parent, self._data, ctx=self._ctx)
                     p_ctx = self._apply_page_denoise(parent_id, p_ctx, override_nodes=p_nodes)
                     curves_raw = [p_ctx]
                 else:
@@ -1929,7 +1933,7 @@ class SpectralRuntime:
             elif kind == PAGE_KIND_CURVE_COMPARISON:
                 context = self._apply_page_denoise(
                     str(getattr(page, "page_id", "") or ""),
-                    contexts.build_curve_comparison_context(page, data=self._data),
+                    contexts.build_curve_comparison_context(page, data=self._data, ctx=self._ctx),
                 )
                 source_kind = canonical_kind(
                     context.get("comparison_kind") or params.get("comparison_kind")
@@ -1938,14 +1942,14 @@ class SpectralRuntime:
             elif kind == PAGE_KIND_GENERIC_CURVE:
                 context = self._apply_page_denoise(
                     str(getattr(page, "page_id", "") or ""),
-                    contexts.build_generic_curve_context(page, self._data),
+                    contexts.build_generic_curve_context(page, self._data, ctx=self._ctx),
                 )
                 source_kind = kind
                 curves_raw = [context]
             elif kind == PAGE_KIND_GENERIC_CURVES:
                 context = self._apply_page_denoise(
                     str(getattr(page, "page_id", "") or ""),
-                    contexts.build_generic_curves_context(page),
+                    contexts.build_generic_curves_context(page, ctx=self._ctx),
                 )
                 source_kind = canonical_kind(
                     params.get("comparison_kind")

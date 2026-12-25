@@ -22,6 +22,7 @@ from bandscope.exporting.curve_presentation import (
     load_presets, save_presets, ordered_curves, snapshot_curves,
 )
 from bandscope.exporting.curve_renderer import curve_style
+from bandscope.ui.ui_controls import ChevronComboBox
 import bandscope.ui.theme as theme
 
 
@@ -55,10 +56,6 @@ class CurveStyleEditor(QWidget):
         actions.addWidget(self.btn_redo)
         actions.addStretch()
         root.addLayout(actions)
-        for key, callback in (("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo)):
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-            shortcut.activated.connect(callback)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
         self.hint = QLabel("多选可批量设置；只覆盖修改的字段。重置曲线可恢复继承。")
@@ -67,6 +64,11 @@ class CurveStyleEditor(QWidget):
         self._build_curves()
         self._build_legend()
         self._build_axes()
+        for panel in (self, self.range_panel):
+            for key, callback in (("Ctrl+Z", self.undo), ("Ctrl+Y", self.redo)):
+                shortcut = QShortcut(QKeySequence(key), panel)
+                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(callback)
         self._build_layout()
         self._build_waterfall()
         self._build_annotations()
@@ -204,11 +206,21 @@ class CurveStyleEditor(QWidget):
         layout.addWidget(button)
 
     def _build_axes(self):
+        # 这组控件由出图面板放在输出尺寸上方，沿用编辑器的验证与撤销。
+        self.range_panel = QWidget()
+        ranges = QFormLayout(self.range_panel)
+        ranges.setContentsMargins(0, 0, 0, 0)
+        ranges.setVerticalSpacing(8)
+        self.range_mode = ChevronComboBox()
+        for title, mode in (("当前视图", "current"), ("完整曲线", "full"), ("自定义范围", "custom")):
+            self.range_mode.addItem(title, mode)
+        self.range_mode.currentIndexChanged.connect(self._range_changed)
+        ranges.addRow("导出范围", self.range_mode)
         layout = self._tab("坐标")
         form = QFormLayout()
         layout.addLayout(form)
         for axis, title in (("x", "横轴"), ("y", "纵轴")):
-            self._field(form, "figure", f"{axis}lim", f"{title}范围", None)
+            self._field(ranges, "figure", f"{axis}lim", f"{title}范围", None)
             self._field(form, "figure", f"{axis}_reverse", f"{title}反向", False)
             self._field(form, "figure", f"{axis}_ticks", f"{title}主刻度数量", 5)
             self._field(form, "figure", f"{axis}_minor", f"{title}次刻度", False)
@@ -302,13 +314,36 @@ class CurveStyleEditor(QWidget):
     def set_snapshot(self, snapshot, presentation, style):
         same_page = self.snapshot is not None and self.snapshot.source_page_id == snapshot.source_page_id
         self.snapshot, self.presentation, self.style = snapshot, presentation, style
+        view = snapshot.payload.get("curve_view")
+        # 没有已挂载的曲线视图时保留手填/自动取全图的旧入口。
+        self.range_mode.setEnabled(bool(view))
+        with QSignalBlocker(self.range_mode):
+            self.range_mode.setCurrentIndex(0 if view else 2)
+        self.range_mode.setToolTip(
+            "当前视图保留缩放和平移。更新预览可重新读取主页面。" if view else
+            "当前页面未提供视图范围，留空时显示完整曲线。"
+        )
+        if view:
+            for key in ("xlim", "ylim"):
+                presentation.figure.pop(key, None)
         self._last = self._state()
-        if not same_page:
+        if not same_page or view:
             self._undo.clear()
             self._redo.clear()
         self._errors.clear()
         self.refresh()
-        self.validityChanged.emit(True, "")
+        self._validate()
+
+    def output_presentation(self):
+        return self.presentation.for_range(self.snapshot.payload.get("curve_view"), self.range_mode.currentData())
+
+    def _range_changed(self):
+        if self._syncing or self.snapshot is None:
+            return
+        for axis in ("xlim", "ylim"):
+            self._errors.pop(("figure", axis), None)
+        self._emit_change()
+        self._validate()
 
     def refresh(self):
         if self.snapshot is None:
@@ -382,6 +417,8 @@ class CurveStyleEditor(QWidget):
         try:
             ids = set(self.selected_ids())
             curves = snapshot_curves(self.snapshot)
+            mode = self.range_mode.currentData()
+            limits = self.output_presentation().figure
             selected = [curve_style(c, self.presentation, self.style.params, self.snapshot.view == "waterfall",
                                     self.snapshot.payload.get("palette_span", len(curves))) for c in curves if c.curve_id in ids]
             for (target, key), (widget, default) in self.fields.items():
@@ -393,6 +430,15 @@ class CurveStyleEditor(QWidget):
                     values = [v[key] for v in selected]
                     value = values[0] if values and all(str(v) == str(values[0]) for v in values) else None
                     widget.setEnabled(bool(ids))
+                elif key in ("xlim", "ylim"):
+                    value = limits.get(key)
+                    widget.setReadOnly(mode != "custom")
+                    widget.setPlaceholderText("完整范围" if mode == "full" else "下限, 上限")
+                    widget.setToolTip("输入下限和上限，用逗号分隔。" if mode == "custom" else
+                                      "切换到自定义范围后可编辑上下限。")
+                elif key in ("x_reverse", "y_reverse"):
+                    value = limits.get(key, False)
+                    widget.setEnabled(mode != "current")
                 else:
                     value = self.presentation.figure.get(key, self.style.params.get(key, default))
                 if isinstance(widget, QComboBox):
@@ -404,7 +450,11 @@ class CurveStyleEditor(QWidget):
                     widget.setToolTip("多选值混合；修改后统一应用" if value is None else "")
                 elif isinstance(widget, QLineEdit):
                     if isinstance(value, (list, tuple)) and key.endswith("lim"):
-                        value = f"{value[0]:g}, {value[1]:g}"
+                        precision = 12 if mode == "custom" else 8
+                        lo, hi = (f"{number:.{precision}g}" for number in value)
+                        if lo == hi:
+                            lo, hi = map(str, value)
+                        value = f"{lo}, {hi}"
                     elif key == "color" and isinstance(value, (tuple, list)):
                         value = QColor.fromRgbF(*value).name()
                     elif not isinstance(value, (str, int, float)):
@@ -430,6 +480,8 @@ class CurveStyleEditor(QWidget):
         self._emit_change()
 
     def _text_changed(self, target, key, widget):
+        if widget.isReadOnly():
+            return
         text = widget.text().strip()
         if text == widget.property("syncedText") and (target, key) not in self._errors:
             return
@@ -441,6 +493,7 @@ class CurveStyleEditor(QWidget):
                 self._errors.pop((target, key), None)
                 widget.setStyleSheet("")
                 self._emit_change()
+                self._sync_fields()
                 self._validate()
                 return
             try:
@@ -481,6 +534,7 @@ class CurveStyleEditor(QWidget):
 
     def _state(self):
         return {"presentation": self.presentation.to_dict(),
+                "range_mode": self.range_mode.currentData(),
                 "overrides": copy.deepcopy(self.legacy_overrides()),
                 "style_id": self.style.style_id if self.style is not None else "1d_open"}
 
@@ -562,6 +616,8 @@ class CurveStyleEditor(QWidget):
     def reset_all(self):
         empty = Figure1DPresentation()
         self.presentation.__dict__.update(empty.to_dict())
+        with QSignalBlocker(self.range_mode):
+            self.range_mode.setCurrentIndex(0 if self.snapshot.payload.get("curve_view") else 2)
         self._errors.clear()
         self.resetAllRequested.emit()
         self._emit_change()
@@ -570,6 +626,8 @@ class CurveStyleEditor(QWidget):
     def _restore(self, state):
         from bandscope.exporting.publication_models import resolve_style
         self.presentation.__dict__.update(Figure1DPresentation.from_dict(state["presentation"]).to_dict())
+        with QSignalBlocker(self.range_mode):
+            self.range_mode.setCurrentIndex(self.range_mode.findData(state["range_mode"]))
         self.style = resolve_style("1d", state["style_id"])
         self.externalRestored.emit(self.style.style_id, state["overrides"])
         self._last = self._state()

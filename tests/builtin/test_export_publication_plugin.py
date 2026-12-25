@@ -13,6 +13,7 @@ from bandscope.builtin.export.publication_dialog import PublicationExportDialog
 from bandscope.builtin.export.service import ExportService
 from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
 from bandscope.contracts.services import (
+    CORE_CANVAS,
     CORE_DATA,
     CORE_PERSISTENCE,
     CORE_WORKSPACE,
@@ -205,6 +206,116 @@ class PublicationDialogBridgeTests(unittest.TestCase):
         self.assertTrue(dialog.open_for_current_view())
         self.assertEqual(calls, ["page-bridge"])
         self.assertIs(captured["snapshot"], snapshot)
+
+    def _curve_export(self, canvas, provider=None):
+        page = SimpleNamespace(
+            page_id="curve", page_kind="probe_page", title="E", source_id="probe-source",
+            provenance={"params": {"e_flipped": True}},
+        )
+        workspace = _FakeWorkspace(page)
+        workspace.list_views = lambda: (
+            SimpleNamespace(page_id="other", view_id="v1", is_focused=True),
+            SimpleNamespace(page_id=page.page_id, view_id="v2", is_focused=False),
+        )
+        return ExportService(_FakeCtx(
+            services={
+                CORE_WORKSPACE: workspace,
+                CORE_CANVAS: SimpleNamespace(map_2d_data_to_viewport=lambda *args: canvas.map_2d_data_to_viewport(*args)),
+                "builtin.canvas.state": SimpleNamespace(viewport_snapshot=lambda vid: canvas.viewport_snapshot(vid)),
+            },
+            provider=provider or _FakeProvider("1d"),
+        ))
+
+    def test_freeze_only_matching_curve_limits_and_axes_rectangle(self):
+        limits = {"xlim": [0.8, 0.2], "ylim": [1.5, 2.5]}
+        canvas = SimpleNamespace(
+            viewport_snapshot=lambda vid: {"view_id": vid, "page_id": "curve", "limits": limits},
+            map_2d_data_to_viewport=lambda vid, x, y: (35 + 500 * x, 275 - 120 * y) if vid == "v2" else None,
+        )
+        service = self._curve_export(canvas)
+        first = service.capture_publication_snapshot("curve")
+        frozen = first.payload["curve_view"]
+        self.assertAlmostEqual(frozen["width_over_height"], 2.5)
+        self.assertEqual(frozen["xlim"], [0.2, 0.8])
+        self.assertEqual(frozen["ylim"], [1.5, 2.5])
+        self.assertTrue(frozen["x_reverse"])
+        self.assertFalse(frozen["y_reverse"])
+        self.assertEqual(len(first.payload["curve"]["x"]), 4)
+        limits["xlim"][:] = [-0.6, -0.4]
+        limits["ylim"].reverse()
+        second = service.capture_publication_snapshot("curve").payload["curve_view"]
+        self.assertEqual(second["xlim"], [-0.6, -0.4])
+        self.assertTrue(second["y_reverse"])
+        self.assertEqual(frozen["xlim"], [0.2, 0.8])
+        self.assertFalse(frozen["y_reverse"])
+
+    def test_invalid_or_rebound_view_has_no_frozen_limits(self):
+        viewport = {"page_id": "curve", "view_id": "v2",
+                    "limits": {"xlim": [0.1, 0.7], "ylim": [1.1, 2.3]}}
+        canvas = SimpleNamespace(map_2d_data_to_viewport=lambda vid, x, y: (x, y))
+        service = self._curve_export(canvas)
+        for update in ({"page_id": "other"}, {"view_id": "v1"}, {"source_id": "other"},
+                       {"limits": None}, {"limits": {"xlim": [0, np.nan], "ylim": [1, 2]}},
+                       {"limits": {"xlim": [0, 1], "ylim": [2, 2]}}):
+            with self.subTest(update=update):
+                canvas.viewport_snapshot = lambda vid: {**viewport, **update}
+                self.assertNotIn("curve_view", service.capture_publication_snapshot("curve").payload)
+        canvas.viewport_snapshot = lambda vid: viewport
+        for mapped in (None, (0, 0), (1, np.inf)):
+            with self.subTest(mapped=mapped):
+                canvas.map_2d_data_to_viewport = lambda vid, x, y: mapped
+                self.assertNotIn("curve_view", service.capture_publication_snapshot("curve").payload)
+
+    def test_mirrored_energy_window_is_converted_to_physical_limits(self):
+        from bandscope.builtin.spectral_analysis.exporting import build_1d_publication_snapshot
+        from bandscope.builtin.spectral_analysis.providers import CurvesViewController
+        from bandscope.exporting.curve_presentation import Figure1DPresentation
+        from bandscope.exporting.publication_models import OutputOptions, resolve_style
+        from bandscope.exporting.publication_renderers import render_snapshot
+
+        base = {"x_data": [8, 6, 2, 0], "y_data": [3, 1, 2, 1], "label": "A"}
+        other = {"x_data": [6, 8, 10], "y_data": [1, 4, 1], "label": "B"}
+        context = {"view": "1d_comparison", "x_axis_key": "E", "curves": [base, other]}
+        provider = SimpleNamespace(
+            page_kind="probe_page",
+            publication_snapshot=lambda page, data: build_1d_publication_snapshot(page, context),
+        )
+        canvas = SimpleNamespace()
+        service = self._curve_export(canvas, provider)
+        page = service._workspace().active_page()
+        controller = CurvesViewController("v2", page, None, None, lambda *_: context)
+        self.addCleanup(controller.dispose)
+        axes = controller._axes
+        # 整个绘图区能量范围 0..10。两条曲线各自的 8 eV 峰都在屏幕坐标 2。
+        self.assertEqual([line.get_xdata()[np.argmax(line.get_ydata())] for line in axes.lines], [2, 2])
+        axes.set_xlim(1, 4)
+        axes.set_ylim(0, 5)
+        controller._canvas.draw()
+        canvas.viewport_snapshot = lambda vid: {
+            "page_id": "curve", "view_id": vid,
+            "limits": {"xlim": axes.get_xlim(), "ylim": axes.get_ylim()},
+        }
+        canvas.map_2d_data_to_viewport = lambda vid, x, y: controller.map_data_to_viewport(x, y)
+        snap = service.capture_publication_snapshot("curve")
+        view = snap.payload["curve_view"]
+        self.assertEqual(view["xlim"], [6, 9])
+        self.assertEqual(view["ylim"], [0, 5])
+        self.assertEqual(snap.payload["flip_axis"], "x")
+        self.assertFalse(view["x_reverse"])
+        self.assertAlmostEqual(view["width_over_height"], axes.bbox.width / axes.bbox.height)
+        for curve in snap.payload["curves"]:
+            self.assertEqual(curve["x"][np.argmax(curve["y"])], 8)
+        np.testing.assert_array_equal(snap.payload["curves"][0]["x"], [0, 2, 6, 8])
+        self.assertEqual(base["x_data"], [8, 6, 2, 0])
+        fig = render_snapshot(
+            snap, resolve_style("1d", "1d_open"), {}, OutputOptions(), dpi=100,
+            presentation=Figure1DPresentation().for_range(view, "current"),
+        )
+        self.addCleanup(fig.clear)
+        exported = fig.axes[0]
+        np.testing.assert_allclose(exported.get_xlim(), [9, 6])
+        np.testing.assert_allclose(exported.get_ylim(), [0, 5])
+        self.assertAlmostEqual(exported.bbox.width / exported.bbox.height, view["width_over_height"])
 
     def test_capture_publication_snapshot_builds_1d_2d_3d(self):
         from types import SimpleNamespace as _NS

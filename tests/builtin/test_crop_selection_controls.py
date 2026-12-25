@@ -21,7 +21,6 @@ from bandscope.core.page_selections import PageSelections
 from bandscope.builtin.crop_selection.crop_controls import (
     CropController,
     CropPopup,
-    _default_crop_selection,
 )
 from bandscope.builtin.crop_selection.selection_box_controls import (
     SelectionBoxController,
@@ -73,21 +72,27 @@ class CropControlTests(unittest.TestCase):
         self.parent.close()
         self.parent.deleteLater()
 
-    def test_six_fields_use_plot_labels_and_disable_unrelated_axis(self):
+    def test_curve_popup_exposes_only_two_x_fields_and_crop(self):
         popup = self.controller.popup
         self.controller.enabled = True
         self.controller.ensure_draft()
         self.assertEqual(len(popup.edits), 6)
         self.assertIn("Delay", popup.labels[0].text())
-        self.assertIn("Intensity", popup.labels[2].text())
-        self.assertTrue(all(edit.isEnabled() for edit in popup.edits[:4]))
-        self.assertFalse(any(edit.isEnabled() for edit in popup.edits[4:]))
+        self.assertTrue(all(edit.isEnabled() for edit in popup.edits[:2]))
+        self.assertTrue(all(edit.isHidden() and not edit.isEnabled() for edit in popup.edits[2:]))
+        self.assertTrue(popup.erase_button.isHidden())
+        self.assertFalse(popup.erase_button.isEnabled())
         self.assertEqual(popup.title_label.text(), "裁剪范围")
 
     def test_popup_offers_crop_and_erase_only(self):
         popup = self.controller.popup
         self.controller.enabled = True
         self.controller.ensure_draft()
+        self.controller.activate("image", map_context())
+        self.controller.ensure_draft()
+        self.assertFalse(popup.erase_button.isHidden())
+        self.assertTrue(all(edit.isEnabled() for edit in popup.edits[:4]))
+        self.assertFalse(any(edit.isEnabled() for edit in popup.edits[4:]))
         self.assertEqual(popup.crop_button.text(), "裁剪")
         self.assertEqual(popup.erase_button.text(), "置空")
         self.assertTrue(popup.crop_button.isEnabled())
@@ -116,7 +121,7 @@ class CropControlTests(unittest.TestCase):
         self.controller.popup.edits[1].setText("nan")
         self.controller.popup.crop_button.click()
         self.assertEqual(applications, [])
-        self.assertEqual(self.controller.selection.bounds[1], 4)
+        self.assertEqual(self.controller.selection.bounds[1], 3.6)
         self.assertTrue(self.controller.popup.error_label.text())
 
     def test_activate_only_restores_and_ensure_draft_creates_one_draft(self):
@@ -124,7 +129,7 @@ class CropControlTests(unittest.TestCase):
         draft = self.controller.ensure_draft()
         self.assertIsNotNone(draft)
         self.assertEqual(self.controller.selection, draft)
-        self.assertEqual(draft.bounds, (0, 4, 0, 4))
+        self.assertEqual(draft.bounds, (0.4, 3.6))
         self.assertEqual(self.controller.ensure_draft(), draft)
         self.controller.activate("b", self.context)
         self.assertIsNone(self.controller.selection)
@@ -133,12 +138,12 @@ class CropControlTests(unittest.TestCase):
 
     def test_drafts_are_per_page_while_mode_is_global(self):
         self.controller.enabled = True
-        original = replace(self.controller.ensure_draft(), bounds=(1, 3, 1, 3))
+        original = replace(self.controller.ensure_draft(), bounds=(1, 3))
         self.controller.set_selection(original)
         self.controller.activate("b", self.context)
         self.assertIsNone(self.controller.selection)
         other = self.controller.ensure_draft()
-        self.assertEqual(other.bounds, (0, 4, 0, 4))
+        self.assertEqual(other.bounds, (0.4, 3.6))
         self.controller.activate("a", self.context, e_flip=True)
         self.assertEqual(self.controller.selection.bounds, original.bounds)
         self.assertTrue(self.controller.selection.e_flip)
@@ -201,7 +206,7 @@ class CropControlTests(unittest.TestCase):
 
     def test_remove_page_and_clear_drop_drafts(self):
         self.controller.enabled = True
-        first = replace(self.controller.ensure_draft(), bounds=(1, 3, 1, 3))
+        first = replace(self.controller.ensure_draft(), bounds=(1, 3))
         self.controller.set_selection(first, notify=False)
         self.controller.activate("b", self.context)
         self.assertIsNotNone(self.controller.ensure_draft())
@@ -219,6 +224,7 @@ class CropControlTests(unittest.TestCase):
     def test_popup_clamps_to_screen_and_escape_preserves_draft(self):
         popup = self.controller.popup
         self.controller.enabled = True
+        self.controller.activate("image", map_context())
         self.controller.ensure_draft()
         screen = self.app.primaryScreen().availableGeometry()
         popup.show_at(screen.bottomRight())

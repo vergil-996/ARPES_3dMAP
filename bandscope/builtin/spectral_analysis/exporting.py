@@ -341,6 +341,10 @@ def build_1d_model(
             layout = LAYOUT_UNSUPPORTED
     else:
         layout = LAYOUT_SINGLE if view == "1d" else LAYOUT_UNSUPPORTED
+    if layout == LAYOUT_UNSUPPORTED and params.get("curve_x_crops") and curves:
+        # 非 EDC 比较页和对数曲线组也可导出裁剪数据。各线独立采样时不插值对齐。
+        shared = all(np.array_equal(curve.x_raw, curves[0].x_raw) for curve in curves[1:])
+        layout = LAYOUT_CURVES if shared else LAYOUT_INDEXED
 
     dialog_title, default_name = _dialog_title_and_name(page, kind, legacy_kind)
     flip_x = should_flip_1d_x(

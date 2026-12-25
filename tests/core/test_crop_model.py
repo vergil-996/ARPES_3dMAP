@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from bandscope.core.crop_model import (CropSelection, apply_crop_regions, apply_selection,
+from bandscope.core.crop_model import (CropSelection, apply_crop_regions, apply_selection, crop_curve_interval,
                         diff_samples_masks, export_cropped_context, missing_samples_mask,
                         retained_samples_mask, selection_for_context,
                         selections_union_mask)
@@ -18,6 +18,29 @@ class CropModelTests(unittest.TestCase):
     def select(self, view, bounds, axes=None, flip=False):
         axes = axes or (("X", "Y", "E") if view == "3d" else ("X", "E"))
         return CropSelection(view, axes, tuple(bounds), flip)
+
+    def test_curve_interval_keeps_peaks_gaps_order_and_inclusive_endpoints(self):
+        context = {"view": "1d", "x_data": [4, 3, 2, 1, 0], "y_data": [1, 100, np.nan, -12, 2]}
+        result = crop_curve_interval(context, (1, 3))
+        np.testing.assert_array_equal(result["x_data"], [3, 2, 1])
+        np.testing.assert_array_equal(result["y_data"], [100, np.nan, -12])
+        self.assertTrue(crop_curve_interval(result, (1.5, 2.5))["crop_empty"])
+        self.assertFalse(crop_curve_interval(result, (0.5, 1.5))["crop_empty"])
+        for invalid in [(1, 1), (2, 1), (1, np.inf), (0, 1, 0, 1)]:
+            with self.assertRaises(ValueError):
+                crop_curve_interval(context, invalid)
+
+    def test_curve_interval_keeps_empty_series_and_samples_independently(self):
+        context = {"view": "1d_comparison", "curves": [
+            {"curve_id": "first", "x_data": [1, 2], "y_data": [12, 13]},
+            {"curve_id": "second", "x_data": [2.5, 3, 4], "y_data": [0, -5, 7]},
+        ]}
+        result = crop_curve_interval(context, (2.5, 3.5))
+        self.assertFalse(result["crop_empty"])
+        self.assertEqual([c["curve_id"] for c in result["curves"]], ["first", "second"])
+        np.testing.assert_array_equal(result["curves"][0]["x_data"], [])
+        np.testing.assert_array_equal(result["curves"][1]["y_data"], [0, -5])
+        self.assertTrue(crop_curve_interval(context, (2.1, 2.4))["crop_empty"])
 
     def test_volume_crops_without_mutating_or_copying_source(self):
         result = apply_selection(self.context, self.select("3d", (1, 4, 2, 5, 3, 7)))

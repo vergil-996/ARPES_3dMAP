@@ -1165,6 +1165,9 @@ def _render_1d_axes_content(ax, snapshot, params):
 
 
 def render_1d(snapshot, style, overrides, options, dpi: int, *, presentation=None) -> Figure:
+    if presentation is None and snapshot.payload.get("curve_view"):
+        from bandscope.exporting.curve_presentation import Figure1DPresentation
+        presentation = Figure1DPresentation().for_range(snapshot.payload["curve_view"], "current")
     if presentation is not None:
         from bandscope.exporting.curve_renderer import render_presentation
         return render_presentation(snapshot, style, overrides, options, dpi, presentation)

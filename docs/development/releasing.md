@@ -4,34 +4,51 @@
 
 ## 发布前检查
 
+自 2026-12-25 起，按宿主版本和改动风险确定本机回归范围，取代 2026-12-18 所有版本均须本机全量回归的约定。以相对上一发布版的全部改动为准。
+
+| 宿主版本变更 | 本机回归范围 |
+| --- | --- |
+| 提升主版本号或次版本号 | 按目录分段跑完全量回归 |
+| 仅提升修订号，改动局部、影响范围明确且风险低 | 默认只跑受影响模块测试和相关集成测试 |
+| 仅提升修订号，但风险高或影响范围不明 | 按目录分段跑完全量回归 |
+
+高风险改动包括内核架构、公共契约、插件加载机制、工作区关键生命周期或全局状态管理、底层数据结构、公共数据加载与计算逻辑、Qt 对象生命周期、多线程、VTK 渲染链路、原生崩溃修复、公共依赖、构建配置及运行环境的变化。仅同步版本号等发布元数据不触发高风险判定。涉及图形渲染的修复仍须做针对性的真实窗口验收，见[开发与测试](testing.md)。
+
+**所有版本均须通过发布链路预检和严格模式架构守护。** 全量回归已覆盖的受影响模块测试和相关集成测试无需单独重跑。所有适用的本机检查通过后才能提交并推送标签。所有版本的标签 CI 均须通过完整回归和发布检查。
+
+### 所有版本的本机检查
+
+Windows 上用项目解释器 `.\.venv\Scripts\python.exe`。运行前按 [AGENTS.md](../../AGENTS.md#测试临时目录) 隔离临时目录，完整日志写入 `.local/logs/`。将示例标签 `v2.0.0` 换成待发布标签。
+
 ```powershell
+$env:QT_QPA_PLATFORM = 'offscreen'
 python scripts/release/check_release_version.py v2.0.0
 python -m compileall -q bandscope plugins scripts tests start.py
 python -m unittest tests.kernel.test_packaging_trust tests.kernel.test_plugin_manager tests.kernel.test_plugin_store tests.kernel.test_projects_trial tests.kernel.test_selftest_runner -v
 python -m unittest tests.builtin.test_updates_catalog tests.builtin.test_updates_official_download tests.builtin.test_updates_service tests.release.test_publish_matelab -v
 python scripts/release/sign_plugin.py --check-only
 python scripts/validation/verify_v2_plugin_release.py
-```
-
-发布前还必须在本机跑完一遍全量回归（严格架构守护 + 按目录分段），全部目录退出码为 0 才能提交并推送标签：
-
-```powershell
-$env:QT_QPA_PLATFORM = 'offscreen'
 $env:BANDSCOPE_INVARIANTS_STRICT = '1'
 python -m unittest tests.architecture.test_pluginization_invariants
+if ($LASTEXITCODE -ne 0) { throw "architecture invariants failed" }
+```
+
+### 按版本执行本机回归
+
+低风险修订版按[开发与测试](testing.md)运行受影响模块测试和相关集成测试，覆盖修复场景及其关联行为。主版本、次版本和高风险修订版继续执行下列命令，每个目录的退出码均须为 0。
+
+```powershell
 Get-ChildItem tests -Directory | Where-Object { $_.Name -ne '__pycache__' -and $_.Name -ne 'support' } | ForEach-Object {
   python -m unittest discover -s "tests/$($_.Name)" -t .
   if ($LASTEXITCODE -ne 0) { throw "regression failed in tests/$($_.Name)" }
 }
 ```
 
-Windows 上用 `.\.venv\Scripts\python.exe`；完整日志写入 `.local/logs/`。任一目录失败先修复再发，不要靠推标签让 CI 去发现。
+### 预检与版本核对说明
 
 新版预检在临时目录用测试密钥打包并验签全部四个官方插件，检查跨版本目录、MatElab 文件集、客户端模拟下载、插件双自测、生命周期与核心服务回退。预检不联网，不写正式产物。正式签名密钥核对见下文「插件签名密钥」第 4 步。`scripts/validation/verify_plugin_release_flow.py` 依赖已删除的 1.x 扩展模块，属于 1.x 历史遗留、已失效（未删除，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)），不再作为发布前检查。
 
 版本引用点（改版本号时逐一核对）：`bandscope/app_metadata.py` 的 `APP_VERSION` 是主版本号，标签校验与构建脚本都以它为准；`bandscope/kernel/compat.py` 的 `KERNEL_APP_VERSION` 是插件清单与打包默认核对的主程序版本；`bandscope/builtin/product_manifest.json` 的 `target_app_version` 与 `contracts_version` 声明 2.0 目标版本与契约版本；`packaging/windows/BandScope.iss` 的默认 `AppVersion` 同步到当前版本；`README.md` 顶部“当前源码版本”与更新段落同步更新。`bandscope/contracts/__init__.py` 的 `CONTRACTS_VERSION`（当前 `2.0-rc1`）只在契约发版时变更。`.github/workflows/release.yml` 动态读取 `APP_VERSION` 校验标签并传给安装器，不写死版本。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
-
-**发布前必须在本机跑完一遍全量回归**（2026-12-18 约定，取代 2026-12-14「发布准备阶段不在本机跑全量回归」）。按上文命令以严格模式跑架构不变量守护，再按 `tests/` 子目录逐个 `python -m unittest discover -s "tests/$d" -t .`（跳过 `support` 与 `__pycache__`），全部目录退出码为 0 才能提交并推送标签；任一目录失败先修复再发。
 
 **本机全绿不能替代 CI，标签 CI 仍会再跑一遍完整回归**：CI 按 `requirements.txt` 解析最新版依赖，本机可能落后（历史上 v1.23.0 的依赖版本断言、v1.24.0 的像素容差、v1.27.0 首次标签的 `test_stdio` 都是本机全绿而在标签上失败）；CI runner 没有可用 OpenGL，真实 VTK 渲染与迟到的 Qt 回调会以访问违例带走整个测试进程（v2.0.0 首发即如此，只能靠 `requires_opengl` 守卫与 `sip.isdeleted` 守卫）；本机高 DPI 也会让按屏幕像素取样的断言与 CI 的 100% 结果不同。本机全量回归的作用是把本机就能发现的问题挡在推标签之前，避免「推标签 → CI 失败 → 移标签重跑」的往返。测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
 

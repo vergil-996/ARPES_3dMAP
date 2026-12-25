@@ -37,6 +37,7 @@ from .intervals import (
     edc_recomputable,
     time_override_interval,
 )
+from .recompute import apply_curve_denoise
 
 #: 服务契约 ID 与版本（定标工具经内核服务代理调用）。
 CURVE_PAGES_SERVICE_ID = "builtin.spectral_analysis.curve_pages"
@@ -113,7 +114,9 @@ def _coerce_x_values(values: Any) -> Optional[List[float]]:
     return [float(value) for value in array]
 
 
-def _coerce_curve_axis(values: Any, *, allow_nan: bool) -> Optional[List[float]]:
+def _coerce_curve_axis(
+    values: Any, *, allow_nan: bool, allow_empty: bool = False
+) -> Optional[List[float]]:
     if values is None or isinstance(values, (str, bytes, Mapping)):
         return None
     if isinstance(values, (list, tuple)) and len(values) > MAX_POINTS:
@@ -122,7 +125,7 @@ def _coerce_curve_axis(values: Any, *, allow_nan: bool) -> Optional[List[float]]
         array = np.asarray(values, dtype=np.float64).ravel()
     except (TypeError, ValueError, OverflowError):
         return None
-    if array.size == 0 or array.size > MAX_POINTS:
+    if (not allow_empty and array.size == 0) or array.size > MAX_POINTS:
         return None
     if allow_nan:
         if not bool(np.all(np.isfinite(array) | np.isnan(array))):
@@ -268,19 +271,19 @@ class CurvePagesService:
                 return context if isinstance(context, Mapping) else None
         # 提供者尚未贡献时的等价回退（与提供者实现调用同一批 contexts 纯函数）。
         if kind == PAGE_KIND_EDC:
-            context = contexts.build_edc_context(page, data, None)
+            context = contexts.build_edc_context(page, data, ctx=self._ctx)
         elif kind == PAGE_KIND_SLICE_DOS:
-            context = contexts.build_slice_dos_context(page, data, None)
+            context = contexts.build_slice_dos_context(page, data, ctx=self._ctx)
         elif kind == PAGE_KIND_ENERGY_DOS:
-            context = contexts.build_energy_dos_context(page, data, None)
+            context = contexts.build_energy_dos_context(page, data, ctx=self._ctx)
         elif kind == PAGE_KIND_GENERIC_CURVE:
-            context = contexts.build_generic_curve_context(page, data)
+            context = contexts.build_generic_curve_context(page, data, ctx=self._ctx)
         elif kind == PAGE_KIND_CURVE_COMPARISON:
-            context = contexts.build_curve_comparison_context(page, None, data=data)
+            context = contexts.build_curve_comparison_context(page, data=data, ctx=self._ctx)
         elif kind == PAGE_KIND_LOG_CURVE:
-            context = contexts.build_log_curve_context(page, None, data=data)
+            context = contexts.build_log_curve_context(page, data=data, ctx=self._ctx)
         elif kind == PAGE_KIND_GENERIC_CURVES:
-            context = contexts.build_generic_curves_context(page)
+            context = contexts.build_generic_curves_context(page, ctx=self._ctx)
         else:
             return None
         return context if isinstance(context, Mapping) else None
@@ -669,6 +672,7 @@ class CurvePagesService:
             )
         try:
             context = self._build_context(page, kind, data)
+            context = apply_curve_denoise(self._ctx, page, context)
         except Exception as exc:
             return None, _failure(
                 "context_unavailable",
@@ -739,9 +743,11 @@ class CurvePagesService:
         slot_by_id = {slot["curve_id"]: slot for slot in slots}
         curves_out: List[Dict[str, Any]] = []
         curve_lengths: Dict[str, int] = {}
+        # 逐线采样的比较页裁剪后，部分曲线可能完全落在区间外，保留其 ID 和顺序。
+        allow_empty = view == "curves" and bool(params.get("curve_x_crops"))
         for index, curve in enumerate(context_curves):
-            x_values = _coerce_curve_axis(curve.get("x_data"), allow_nan=False)
-            y_values = _coerce_curve_axis(curve.get("y_data"), allow_nan=True)
+            x_values = _coerce_curve_axis(curve.get("x_data"), allow_nan=False, allow_empty=allow_empty)
+            y_values = _coerce_curve_axis(curve.get("y_data"), allow_nan=True, allow_empty=allow_empty)
             if (
                 x_values is None
                 or y_values is None

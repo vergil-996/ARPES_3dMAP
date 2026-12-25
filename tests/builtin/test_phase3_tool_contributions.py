@@ -563,16 +563,21 @@ class CropSelectionPhase3Tests(unittest.TestCase):
                 context = _context(view_kind=view_kind, page_kind="builtin:home", has_source=True)
                 self.assertTrue(item.when.matches(context))
                 self.assertTrue(item.enabled_when.matches(context))
-            # 1D 曲线页与自定义页：不再显示（曲线页没有可裁剪的二维 / 三维数据）
+            # 内置单曲线和多曲线有横轴裁剪，独立插件和编号框选保持关闭。
             for view_kind, page_kind in (
                 ("1d", "builtin:edc_curve"),
                 ("1d", "builtin:generic_curve"),
                 ("custom", "builtin:curve_comparison_1d"),
+                ("custom", "builtin:generic_curves"),
+                ("custom", "builtin:log_curve"),
                 ("custom", "edc_waterfall:waterfall"),
+                ("custom", "other:plot"),
             ):
-                context = _context(view_kind=view_kind, page_kind=page_kind, has_source=True)
-                self.assertFalse(item.when.matches(context), context)
-                self.assertFalse(item.enabled_when.matches(context), context)
+                expected = item is crop_item and page_kind.startswith("builtin:")
+                for has_source in (True, False):
+                    context = _context(view_kind=view_kind, page_kind=page_kind, has_source=has_source)
+                    self.assertEqual(item.when.matches(context), expected, context)
+                    self.assertEqual(item.enabled_when.matches(context), expected, context)
             # 路径页有数据源：与普通 2D 页一样可见且启用
             path_context = _context(view_kind="2d", page_kind="builtin:path_slice", has_source=True)
             self.assertTrue(item.when.matches(path_context))
@@ -594,7 +599,7 @@ class CropSelectionPhase3Tests(unittest.TestCase):
         self.addCleanup(selection_button.deleteLater)
         for button, name, object_name, icon_name, tooltip in (
             (crop_button, "裁剪", CROP_BUTTON_OBJECT_NAME, "ic_fluent_crop_regular",
-             "开启裁剪：在画布上拖动选区；浮窗里选「裁剪」或「置空」；Esc 退出裁剪模式"),
+             "拖动曲线的两条竖线或图中的选框，在浮窗中确认裁剪。按 Esc 取消。"),
             (selection_button, "框选范围", SELECTION_BUTTON_OBJECT_NAME, "ic_fluent_select_object_regular",
              "框选范围"),
         ):

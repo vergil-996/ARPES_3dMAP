@@ -1,736 +1,347 @@
-"""绘制比例设置对话框（由 ``builtin.data`` 界面层承接）。
-
-四图联动编辑器：3D 缩略图 + XY / XZ / YZ 切片共用唯一一份 :class:``DrawingRatio``。
-弹窗内的切片位置滑条与扫描轴滑条只作预览，不改动主界面当前页面的切片位置与扫描帧。
-"""
+"""绘制比例编辑器。三个切片共享轴倍率、独立记忆取样区间，确认只提交比例。"""
 from __future__ import annotations
 
-import math
-
 import numpy as np
-from matplotlib.figure import Figure
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
-    QDoubleSpinBox,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSlider,
-    QVBoxLayout,
-    QWidget,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy,
+    QToolButton, QVBoxLayout,
 )
 
-import bandscope.ui.theme as theme
+from bandscope.builtin.data.drawing_ratio_controls import (
+    PreviewSlider, focus_color, interval_icon,
+)
+from bandscope.builtin.data.drawing_ratio_preview import BoxPreview, RatioDisplay
+from bandscope.builtin.data.drawing_ratio_slice import SliceView
 from bandscope.core import drawing_ratio as ratio_model
-from bandscope.ui.mpl_canvas import BandScopeFigureCanvas as FigureCanvas
-
-#: 判定拖动命中边缘的像素容差。
-EDGE_HIT_PX = 9.0
-#: 拉伸后允许的最小画幅（像素），避免把图拖成零宽。
-MIN_BOX_PX = 40.0
-#: 橙色对角虚线：只在比例正好等于默认时出现。
-DIAGONAL_COLOR = "#FF9F1C"
+from bandscope.ui import theme, vector_icons
+from bandscope.ui.surface_style import FOCUS_RING_RADIUS, FOCUS_RING_WIDTH
 
 
-class SlicePreviewSlider(QWidget):
-    """绘制比例对话框内的切片位置预览滑条（单点定位，不改主界面状态）。"""
-
-    valueChanged = pyqtSignal(int)
-    intervalChanged = pyqtSignal()
-
-    def __init__(
-        self,
-        axis_key,
-        coordinates,
-        *,
-        label=None,
-        unit="",
-        source="file",
-        index=0,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self.axis_key = str(axis_key)
-        self.coordinates = np.asarray(coordinates, dtype=np.float64).reshape(-1)
-        if self.coordinates.size == 0:
-            self.coordinates = np.arange(1, dtype=np.float64)
-        self.label = str(label or axis_key)
-        self.unit = str(unit or "")
-        self.source = str(source or "file")
-        self._index = self._bounded_value(index)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        self.slider = QSlider(Qt.Horizontal, self)
-        self.slider.setRange(0, max(0, int(self.coordinates.size) - 1))
-        self.slider.setValue(self._index)
-        self.slider.setAccessibleName(f"{self.label} 切片预览")
-        layout.addWidget(self.slider, 1)
-        self.value_label = QLabel(self)
-        self.value_label.setMinimumWidth(74)
-        self.value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.value_label.setStyleSheet(f"color: {theme.TEXT_2};")
-        layout.addWidget(self.value_label)
-        self.slider.valueChanged.connect(self._on_slider_changed)
-        self._update_label()
-
-    def _bounded_value(self, value):
-        return max(0, min(int(value), max(0, int(self.coordinates.size) - 1)))
-
-    def minimum(self):
-        return 0
-
-    def maximum(self):
-        return max(0, int(self.coordinates.size) - 1)
-
-    def value(self):
-        return self._index
-
-    def selected_indices(self):
-        return int(self._index), int(self._index)
-
-    def setValue(self, value):
-        bounded = self._bounded_value(value)
-        if bounded == self._index and self.slider.value() == bounded:
-            return
-        self._index = bounded
-        self.slider.blockSignals(True)
-        self.slider.setValue(bounded)
-        self.slider.blockSignals(False)
-        self._update_label()
-        self.intervalChanged.emit()
-        self.valueChanged.emit(bounded)
-
-    def _on_slider_changed(self, value):
-        bounded = self._bounded_value(value)
-        if bounded == self._index:
-            return
-        self._index = bounded
-        self._update_label()
-        self.intervalChanged.emit()
-        self.valueChanged.emit(bounded)
-
-    def _update_label(self):
-        try:
-            coordinate = float(self.coordinates[self._index])
-        except Exception:
-            coordinate = float(self._index)
-        suffix = f" {self.unit}" if self.unit else ""
-        self.value_label.setText(f"{coordinate:.6g}{suffix}")
-
-
-class BoxPreview(QWidget):
-    """可拖动旋转的数据体缩略图：线框 + 三张切片位置 + 可选的迷你体渲染。"""
-
-    cameraCommitted = pyqtSignal(float, float)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumSize(240, 240)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.OpenHandCursor)
-        self._azimuth = 45.0
-        self._elevation = 35.264
-        self._lengths = (200.0, 200.0, 200.0)
-        self._planes = (0.5, 0.5, 0.5)
-        self._labels = ("X", "Y", "E")
-        self._image = None
-        self._projection = None
-        self._volume = None
-        self._full_shape = None
-        self._render_timer = QTimer(self)
-        self._render_timer.setSingleShot(True)
-        self._render_timer.setInterval(60)
-        self._render_timer.timeout.connect(self._render_volume)
-        self._drag_origin = None
-
-    # ------------------------------------------------------------------
-    # 场景
-    # ------------------------------------------------------------------
-    def set_scene(self, *, lengths, planes, labels, volume=None, full_shape=None):
-        self._lengths = tuple(float(value) for value in lengths)
-        self._planes = tuple(float(value) for value in planes)
-        self._labels = tuple(str(label) for label in labels)
-        if volume is not None:
-            self._volume = np.asarray(volume)
-            self._full_shape = tuple(int(size) for size in (full_shape or volume.shape)[:3])
-        self._render_timer.start()
-        self.update()
-
-    def set_angles(self, azimuth, elevation):
-        self._azimuth = float(azimuth)
-        self._elevation = float(elevation)
-        self._render_timer.start()
-        self.update()
-
-    def angles(self):
-        return self._azimuth, self._elevation
-
-    # ------------------------------------------------------------------
-    # 迷你体渲染（无 OpenGL 时自动降级为线框）
-    # ------------------------------------------------------------------
-    def _render_volume(self):
-        self._image = None
-        self._projection = None
-        if self._volume is None or self._volume.ndim != 3 or self._volume.size == 0:
-            self.update()
-            return
-        try:
-            from bandscope.rendering.slice_locator import (
-                LocatorFrame,
-                downsample_volume,
-                render_mini_volume,
-            )
-
-            small, strides = downsample_volume(self._volume, max_axis=48, mode="mean")
-            if small.size == 0:
-                self.update()
-                return
-            spacing = ratio_model.world_spacing(self._full_shape, self._lengths)
-            frame = LocatorFrame(
-                origin_index=(0, 0, 0),
-                spacing=spacing,
-                small_shape=tuple(int(size) for size in small.shape),
-                strides=tuple(int(stride) for stride in strides),
-                full_shape=self._full_shape,
-            )
-            size = (max(self.width(), 64), max(self.height(), 64))
-            result = render_mini_volume(
-                small,
-                frame,
-                levels_params=(0.0, 50.0, 100.0),
-                opacity_mode="linear",
-                cmap="magma",
-                size_px=size,
-                azimuth=self._azimuth,
-                elevation=self._elevation,
-            )
-        except Exception:
-            result = None
-        if result is not None:
-            self._image = result.rgba
-            self._projection = result.projection
-        self.update()
-
-    # ------------------------------------------------------------------
-    # 投影
-    # ------------------------------------------------------------------
-    def _project(self, points):
-        """世界坐标 → 控件像素；没有迷你渲染结果时用自带的平行投影。"""
-        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-        if self._projection is not None:
-            pixels = self._projection.project(points)
-            return np.asarray(pixels, dtype=np.float64)
-        azimuth = math.radians(self._azimuth)
-        elevation = math.radians(self._elevation)
-        direction = np.array(
-            [
-                math.cos(elevation) * math.cos(azimuth),
-                math.cos(elevation) * math.sin(azimuth),
-                math.sin(elevation),
-            ]
-        )
-        up = np.array([0.0, 0.0, 1.0])
-        right = np.cross(up, direction)
-        norm = float(np.linalg.norm(right))
-        right = right / norm if norm > 1e-9 else np.array([1.0, 0.0, 0.0])
-        true_up = np.cross(direction, right)
-        center = 0.5 * np.asarray(self._lengths, dtype=np.float64)
-        relative = points - center
-        x = relative @ right
-        y = relative @ true_up
-        radius = 0.5 * float(np.linalg.norm(self._lengths))
-        scale = 0.42 * min(self.width(), self.height()) / max(radius, 1e-9)
-        return np.stack(
-            [
-                self.width() * 0.5 + x * scale,
-                self.height() * 0.5 - y * scale,
-            ],
-            axis=1,
-        )
-
-    def _box_corners(self):
-        lengths = self._lengths
-        return np.array(
-            [
-                [x, y, z]
-                for x in (0.0, lengths[0])
-                for y in (0.0, lengths[1])
-                for z in (0.0, lengths[2])
-            ],
-            dtype=np.float64,
-        )
-
-    # ------------------------------------------------------------------
-    # 绘制
-    # ------------------------------------------------------------------
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor(theme.CANVAS_BG))
-        if self._image is not None:
-            try:
-                from PyQt5.QtGui import QImage
-
-                rgba = np.ascontiguousarray(self._image)
-                height, width = rgba.shape[0], rgba.shape[1]
-                image = QImage(
-                    rgba.data, width, height, 4 * width, QImage.Format_RGBA8888
-                ).copy()
-                painter.drawImage(0, 0, image)
-            except Exception:
-                pass
-
-        corners = self._box_corners()
-        pixels = self._project(corners)
-        pen = QPen(QColor(theme.TEXT_2))
-        pen.setWidthF(1.2)
-        painter.setPen(pen)
-        edges = [
-            (0, 1), (2, 3), (4, 5), (6, 7),
-            (0, 2), (1, 3), (4, 6), (5, 7),
-            (0, 4), (1, 5), (2, 6), (3, 7),
-        ]
-        for start, end in edges:
-            painter.drawLine(
-                int(pixels[start][0]), int(pixels[start][1]),
-                int(pixels[end][0]), int(pixels[end][1]),
-            )
-
-        lengths = self._lengths
-        planes = self._planes
-        accent = QPen(QColor(theme.ACCENT))
-        accent.setWidthF(1.6)
-        painter.setPen(accent)
-        for axis in range(3):
-            others = [index for index in range(3) if index != axis]
-            position = float(planes[axis]) * float(lengths[axis])
-            quad = []
-            for first in (0.0, 1.0):
-                for second in (0.0, 1.0):
-                    point = [0.0, 0.0, 0.0]
-                    point[axis] = position
-                    point[others[0]] = first * float(lengths[others[0]])
-                    point[others[1]] = second * float(lengths[others[1]])
-                    quad.append(point)
-            quad_pixels = self._project(np.asarray(quad, dtype=np.float64))
-            order = (0, 1, 3, 2, 0)
-            for index in range(4):
-                start, end = quad_pixels[order[index]], quad_pixels[order[index + 1]]
-                painter.drawLine(
-                    int(start[0]), int(start[1]), int(end[0]), int(end[1])
-                )
-
-        label_pen = QPen(QColor(theme.TEXT_1))
-        painter.setPen(label_pen)
-        for axis in range(3):
-            endpoint = [0.0, 0.0, 0.0]
-            endpoint[axis] = float(lengths[axis])
-            pixel = self._project(np.asarray([endpoint], dtype=np.float64))[0]
-            painter.drawText(int(pixel[0]) + 4, int(pixel[1]) - 4, self._labels[axis])
-
-    # ------------------------------------------------------------------
-    # 拖动旋转
-    # ------------------------------------------------------------------
-    def mousePressEvent(self, event):
-        if event.button() != Qt.LeftButton:
-            super().mousePressEvent(event)
-            return
-        self._drag_origin = (event.x(), event.y(), self._azimuth, self._elevation)
-        self.setCursor(Qt.ClosedHandCursor)
-
-    def mouseMoveEvent(self, event):
-        if self._drag_origin is None:
-            super().mouseMoveEvent(event)
-            return
-        origin_x, origin_y, azimuth, elevation = self._drag_origin
-        self._azimuth = azimuth + (event.x() - origin_x) * 0.6
-        self._elevation = max(-89.0, min(89.0, elevation + (event.y() - origin_y) * 0.6))
-        self._render_timer.start()
-        self.update()
-
-    def mouseReleaseEvent(self, event):
-        if self._drag_origin is None:
-            super().mouseReleaseEvent(event)
-            return
-        self._drag_origin = None
-        self.setCursor(Qt.OpenHandCursor)
-        self.cameraCommitted.emit(self._azimuth, self._elevation)
-
-
-class SliceView(QWidget):
-    """一张二维切片预览：按数值 aspect 绘制，可拖边拉伸。"""
-
-    stretchRequested = pyqtSignal(str, float)
-
-    def __init__(self, title, horizontal, vertical, parent=None):
-        super().__init__(parent)
-        self.horizontal = str(horizontal)
-        self.vertical = str(vertical)
-        self.figure = Figure(figsize=(3.2, 3.0), dpi=100)
-        self.figure.set_facecolor(theme.CANVAS_BG)
-        self.canvas = FigureCanvas(self.figure)
-        self.ax = self.figure.add_subplot(111)
-        self.ax.set_facecolor(theme.CANVAS_BG)
-        self._diagonal = None
-        self._drag = None
-        self.canvas.mpl_connect("button_press_event", self._on_press)
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
-        self.canvas.mpl_connect("button_release_event", self._on_release)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        label = QLabel(title, self)
-        self._title_label = label
-        label.setStyleSheet(theme.field_label_qss())
-        layout.addWidget(label)
-        layout.addWidget(self.canvas, 1)
-        self.setMinimumSize(200, 200)
-
-    def set_image(self, image, extent, aspect, *, diagonal):
-        ax = self.ax
-        ax.clear()
-        ax.set_facecolor(theme.CANVAS_BG)
-        ax.imshow(
-            np.asarray(image, dtype=np.float64).T,
-            cmap="magma", aspect="auto", origin="lower",
-            extent=[float(value) for value in extent],
-            interpolation="nearest", resample=False,
-        )
-        ax.set_xlim(float(extent[0]), float(extent[1]))
-        ax.set_ylim(float(extent[2]), float(extent[3]))
-        if aspect is not None:
-            ax.set_aspect(float(aspect), adjustable="box", anchor="C")
-        else:
-            ax.set_aspect("auto")
-        ax.tick_params(colors=theme.TEXT_2, labelsize=7)
-        for spine in ax.spines.values():
-            spine.set_color(theme.BORDER_HEX)
-        self._diagonal = None
-        if diagonal:
-            self._diagonal = ax.plot(
-                [float(extent[0]), float(extent[1])],
-                [float(extent[2]), float(extent[3])],
-                linestyle="--", linewidth=1.4, color=DIAGONAL_COLOR,
-            )
-        self.figure.tight_layout(pad=0.6)
-        self.canvas.draw_idle()
-
-    def apply_theme(self):
-        self._title_label.setStyleSheet(theme.field_label_qss())
-        self.figure.set_facecolor(theme.CANVAS_BG)
-        self.ax.set_facecolor(theme.CANVAS_BG)
-        self.ax.tick_params(colors=theme.TEXT_2, labelsize=7)
-        for spine in self.ax.spines.values():
-            spine.set_color(theme.BORDER_HEX)
-        self.canvas.draw_idle()
-
-    def _on_press(self, event):
-        if event.inaxes is not self.ax or event.x is None or event.y is None:
-            return
-        box = self.ax.bbox
-        if abs(event.x - box.x1) <= EDGE_HIT_PX:
-            self._drag = ("right", box, float(event.x))
-        elif abs(event.y - box.y1) <= EDGE_HIT_PX:
-            self._drag = ("top", box, float(event.y))
-
-    def _on_motion(self, event):
-        if self._drag is None or event.x is None or event.y is None:
-            return
-        mode, box, _origin = self._drag
-        if mode == "right":
-            width = max(MIN_BOX_PX, float(event.x) - float(box.x0))
-            factor = width / max(float(box.width), 1.0)
-            self.stretchRequested.emit(self.horizontal, factor)
-        else:
-            height = max(MIN_BOX_PX, float(box.y1) - float(event.y))
-            factor = height / max(float(box.height), 1.0)
-            self.stretchRequested.emit(self.vertical, factor)
-
-    def _on_release(self, _event):
-        self._drag = None
+# 键保持与三维定位面一致，标签及坐标按实际物理轴显示。
+_PLANES = {
+    "XY": ("X", "Y", "E"),
+    "XZ": ("X", "E", "Y"),
+    "YZ": ("Y", "E", "X"),
+}
+_INDEX = {axis: i for i, axis in enumerate(ratio_model.AXES)}
 
 
 class DrawingRatioDialog(QDialog):
-    """绘制比例设置：四个视图联动，状态只有一份。"""
-
     ratioCommitted = pyqtSignal(object)
 
     def __init__(self, source, ratio=None, *, parent=None):
         super().__init__(parent)
         self.core = source
-        self._default = getattr(source, "default_ratio", None) or ratio_model.source_default(source)
-        self._ratio = ratio if isinstance(ratio, ratio_model.DrawingRatio) else (
-            ratio_model.DrawingRatio.from_mapping(ratio)
-        )
-        self._raw = np.asarray(getattr(source, "raw_data", None))
-        if self._raw.ndim not in (3, 4) or self._raw.size == 0:
+        self._raw = np.asarray(source.raw_data)
+        if self._raw.ndim not in (3, 4) or not self._raw.size:
             raise ValueError("绘制比例设置需要非空的三维或四维数据体。")
-        self._has_scan = self._raw.ndim == 4 and self._raw.shape[3] > 1
-        self._scan_index = 0
+        self._default = getattr(source, "default_ratio", None) or ratio_model.source_default(source)
+        self._ratio = (
+            ratio if isinstance(ratio, ratio_model.DrawingRatio)
+            else ratio_model.DrawingRatio.from_mapping(ratio)
+        )
         self._lengths = ratio_model.world_lengths(self._ratio, self._default.lengths)
+        self._intervals = {
+            axis: ((self._raw.shape[i] - 1) // 2,) * 2 for axis, i in _INDEX.items()
+        }
+        self._display_params = getattr(source, "display_params", None) or {}
+        coords = getattr(source, "coords", None) or {}
+        units = getattr(source, "coord_units", None) or {}
+        self._coords = {}
+        self._units = {}
+        for axis, count in zip((*ratio_model.AXES, "T"), self._raw.shape):
+            key = "delay" if axis == "T" and "T" not in coords else axis
+            values = np.asarray(coords.get(key, ()), dtype=float).reshape(-1)
+            self._coords[axis] = values if values.size == count else np.arange(count)
+            self._units[axis] = units.get(key) or ""
 
-        self.setWindowTitle("绘制比例")
-        self.setModal(True)
-        self.resize(1080, 760)
+        name = getattr(source, "source_name", "")
+        self.setWindowTitle(f"绘制比例 · {name}" if name else "绘制比例")
+        self.setWindowIcon(vector_icons.drawing_ratio_icon())
+        self.setWindowFlags(
+            (self.windowFlags() & ~Qt.WindowContextHelpButtonHint) | Qt.WindowMaximizeButtonHint
+        )
+        self.setModal(False)
+        self.setMinimumSize(540, 440)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1060, int(screen.width() * 0.88)), min(790, int(screen.height() * 0.88)))
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
-
-        title = QLabel("绘制比例", self)
-        title.setStyleSheet(theme.card_title_qss())
-        root.addWidget(title)
-        self.basis_label = QLabel(self)
-        self.basis_label.setWordWrap(True)
-        self.basis_label.setStyleSheet(theme.field_label_qss())
-        root.addWidget(self.basis_label)
-
+        root.setContentsMargins(12, 12, 12, 9)
+        root.setSpacing(8)
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        self.preview = BoxPreview(self)
-        grid.addWidget(self.preview, 0, 0, 2, 1)
-        self.slice_views = {
-            "XY": SliceView("XY 切片（法向 E）", "X", "Y", self),
-            "XZ": SliceView("XZ 切片（法向 Y）", "X", "E", self),
-            "YZ": SliceView("YZ 切片（法向 X）", "Y", "E", self),
-        }
-        grid.addWidget(self.slice_views["XY"], 0, 1)
-        grid.addWidget(self.slice_views["XZ"], 0, 2)
-        grid.addWidget(self.slice_views["YZ"], 1, 1)
-        self.slider_column = QVBoxLayout()
-        self.slider_column.setSpacing(6)
-        grid.addLayout(self.slider_column, 1, 2)
+        grid.setSpacing(8)
+        for index in range(2):
+            grid.setColumnStretch(index, 1)
+            grid.setRowStretch(index, 1)
         root.addLayout(grid, 1)
 
-        self.sliders = {}
-        for key, normal in (("XY", "E"), ("XZ", "Y"), ("YZ", "X")):
-            slider = SlicePreviewSlider(
-                normal, self._coordinates(normal), index=self._midpoint(normal),
-                label=normal, unit=self._unit(normal),
-                source=self._source(normal), parent=self,
+        self.preview = BoxPreview(self)
+        self.preview.setAccessibleName("三维体预览")
+        self.slice_views = {}
+        for key, (horizontal, vertical, _) in _PLANES.items():
+            view = SliceView(horizontal, vertical, self)
+            view.set_reference_lengths(*self._pair(view, self._default.lengths))
+            view.stretchRequested.connect(
+                lambda width, height, v=view: self._on_stretch(v, width, height)
             )
-            slider.valueChanged.connect(lambda _value: self._refresh_slices())
-            slider.intervalChanged.connect(self._refresh_slices)
-            self.sliders[key] = slider
-            self.slider_column.addWidget(QLabel(f"{key} 切片位置（{normal} 轴）", self))
-            self.slider_column.addWidget(slider)
+            self.slice_views[key] = view
+
+        self._cells = {}
+        self._views = {"3D": self.preview, **self.slice_views}
+        self._view_keys = {}
+        for index, key in enumerate(("3D", "XY", "YZ", "XZ")):
+            view = self._views[key]
+            cell = QFrame(self)
+            cell.setObjectName("ratioCell")
+            cell.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            box = QVBoxLayout(cell)
+            box.addWidget(view)
+            grid.addWidget(cell, index // 2, index % 2)
+            self._cells[key] = cell
+            self._view_keys[view] = self._view_keys[cell] = key
+            view.setFocusPolicy(Qt.StrongFocus)
+            view.installEventFilter(self)
+            cell.installEventFilter(self)
+
+        self._active_key = self._slice_key = "XY"
+        bar = QHBoxLayout()
+        bar.setContentsMargins(4, 0, 2, 0)
+        bar.setSpacing(8)
+        tracks = QGridLayout()
+        tracks.setSpacing(4)
+        tracks.setColumnStretch(1, 1)
+        bar.addLayout(tracks, 1)
+        root.addLayout(bar)
+        self.slice_icon, self.slice_slider = self._add_slider(tracks, 0)
+        self._bind_slice()
+        self.slice_slider.intervalChanged.connect(self._on_interval)
 
         self.scan_slider = None
-        if self._has_scan:
-            self.scan_slider = QSlider(Qt.Horizontal, self)
-            self.scan_slider.setRange(0, int(self._raw.shape[3]) - 1)
-            self.scan_slider.setValue(0)
-            self.scan_slider.valueChanged.connect(self._on_scan_changed)
-            self.slider_column.addWidget(QLabel("扫描轴位置（预览）", self))
-            self.slider_column.addWidget(self.scan_slider)
-        self.slider_column.addStretch(1)
-
-        controls = QHBoxLayout()
-        self.ratio_spins = {}
-        for axis in ratio_model.AXES:
-            controls.addWidget(QLabel(f"{axis} 倍率", self))
-            spin = QDoubleSpinBox(self)
-            spin.setRange(ratio_model.RATIO_MIN, ratio_model.RATIO_MAX)
-            spin.setDecimals(4)
-            spin.setSingleStep(0.05)
-            spin.setValue(float(getattr(self._ratio, axis.lower())))
-            spin.valueChanged.connect(
-                lambda value, key=axis: self._on_spin_changed(key, value)
+        has_scan = getattr(source, "has_scan", None)
+        if has_scan is None:
+            has_scan = getattr(source, "has_scan_axis", True)
+        if self._raw.ndim == 4 and has_scan:
+            self.scan_icon, self.scan_slider = self._add_slider(tracks, 1)
+            self.scan_slider.bind(
+                "T", self._coords["T"], self._units["T"],
+                getattr(source, "scan_interval", None) or (0, 0),
             )
-            self.ratio_spins[axis] = spin
-            controls.addWidget(spin)
-        self.reset_button = QPushButton("恢复默认", self)
-        self.reset_button.clicked.connect(self._reset_to_default)
-        controls.addWidget(self.reset_button)
-        controls.addStretch(1)
-        self.buttons = QDialogButtonBox(
-            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=self
-        )
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        controls.addWidget(self.buttons)
-        root.addLayout(controls)
 
-        for view in self.slice_views.values():
-            view.stretchRequested.connect(self._on_stretch)
+        # 连续拖动仅消费最新的扫描范围，避免为每个鼠标事件重复投影整份四维数据。
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setSingleShot(True)
+        self._scan_timer.setInterval(36)
+        self._scan_timer.timeout.connect(self._refresh_volume)
+        if self.scan_slider is not None:
+            self.scan_slider.intervalChanged.connect(self._on_scan_changed)
+            self.scan_slider.interactionFinished.connect(self._flush_scan)
 
-        self._sync_spins()
-        self._update_basis_label()
-        self._refresh_all()
+        self.reset_button = self._add_button(bar, "恢复默认绘制比例", self._reset_to_default)
+        self.accept_button = self._add_button(bar, "确认绘制比例", self.accept)
+        self._update_geometry()
+        self._refresh_volume()
         self.apply_theme()
+        self._views[self._active_key].setFocus()
+        theme.changed.connect(self.apply_theme)
 
-    def apply_theme(self):
-        self.setStyleSheet(f"QDialog {{ background-color: {theme.BG_0}; }}")
-        self.basis_label.setStyleSheet(theme.field_label_qss())
-        for view in self.slice_views.values():
+    @staticmethod
+    def _pair(view, lengths):
+        return lengths[_INDEX[view.horizontal]], lengths[_INDEX[view.vertical]]
+
+    def _add_slider(self, layout, row):
+        icon = QLabel(self)
+        icon.setFixedSize(30, 30)
+        icon.setAlignment(Qt.AlignCenter)
+        slider = PreviewSlider(self)
+        layout.addWidget(icon, row, 0, Qt.AlignCenter)
+        layout.addWidget(slider, row, 1)
+        return icon, slider
+
+    def _add_button(self, layout, description, callback):
+        button = QToolButton(self)
+        button.setToolTip(description)
+        button.setAccessibleName(description)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFixedSize(40, 36)
+        button.setIconSize(QSize(21, 21))
+        button.clicked.connect(callback)
+        layout.addWidget(button, 0, Qt.AlignVCenter)
+        return button
+
+    def apply_theme(self, *_args):
+        self.setStyleSheet(f"QDialog {{ background: {theme.BG_0}; }}")
+        self.reset_button.setIcon(vector_icons.reset_arc_icon())
+        self.reset_button.setStyleSheet(theme.tool_button_qss("quiet"))
+        self.accept_button.setIcon(vector_icons.check_icon(theme.BG_3))
+        self.accept_button.setStyleSheet(
+            f"QToolButton {{ border: none; border-radius: 7px; background: {focus_color()}; }}"
+            f"QToolButton:hover {{ background: {theme.ACCENT_HOVER}; }}"
+            f"QToolButton:pressed {{ background: {theme.TEXT_2}; }}"
+        )
+        self._style_cells()
+        self._set_icon(self.slice_icon, self.slice_slider)
+        if self.scan_slider is not None:
+            self._set_icon(self.scan_icon, self.scan_slider)
+        for view in self._views.values():
             view.apply_theme()
-        self.preview.update()
 
-    # ------------------------------------------------------------------
-    # 数据与坐标
-    # ------------------------------------------------------------------
-    def _coordinates(self, axis):
-        values = (getattr(self.core, "coords", None) or {}).get(axis)
-        size = self._axis_size(axis)
-        if values is None:
-            return np.arange(size, dtype=np.float64)
-        array = np.asarray(values, dtype=np.float64).reshape(-1)
-        return array if array.size == size else np.arange(size, dtype=np.float64)
+    @staticmethod
+    def _set_icon(icon, slider):
+        icon.setPixmap(interval_icon(slider.axis_key).pixmap(26, 26))
+        icon.setToolTip(slider.accessibleName())
+        slider.update()
 
-    def _axis_size(self, axis):
-        index = ratio_model.AXES.index(axis)
-        return int(self._raw.shape[index])
+    def _style_cells(self):
+        for key, cell in self._cells.items():
+            active = key == self._active_key
+            color = focus_color() if active else theme.BORDER_HEX
+            width = FOCUS_RING_WIDTH if active else 1
+            # Qt 将边框计入内容边距，切换焦点后仍需保持四张图的绘制矩形不变。
+            inset = 5 - width
+            cell.layout().setContentsMargins(inset, inset, inset, inset)
+            cell.setStyleSheet(
+                f"QFrame#ratioCell {{ background: {theme.CANVAS_BG};"
+                f" border: {width}px solid {color}; border-radius: {FOCUS_RING_RADIUS}px; }}"
+            )
+            if key in self.slice_views:
+                self.slice_views[key].set_active(active)
 
-    def _unit(self, axis):
-        return str((getattr(self.core, "coord_units", None) or {}).get(axis) or "")
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            key = self._view_keys[watched]
+            was_active = key == self._active_key
+            self._focus_view(key)
+            # 不响应按下前还不可见的手柄，首次点击切片只切换焦点。
+            if not was_active and key in self.slice_views:
+                self.slice_views[key].setFocus(Qt.MouseFocusReason)
+                return True
+        elif (event.type() == QEvent.FocusIn
+              and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)):
+            self._focus_view(self._view_keys[watched])
+        return super().eventFilter(watched, event)
 
-    def _source(self, axis):
-        return str((getattr(self.core, "coord_sources", None) or {}).get(axis) or "index")
+    def _focus_view(self, key):
+        if key == self._active_key:
+            return
+        self._active_key = key
+        if key != "3D" and key != self._slice_key:
+            self._slice_key = key
+            self._bind_slice()
+            self._refresh_preview()
+        self._style_cells()
 
-    def _midpoint(self, axis):
-        return max(0, (self._axis_size(axis) - 1) // 2)
+    def _bind_slice(self):
+        axis = _PLANES[self._slice_key][2]
+        self.slice_slider.bind(axis, self._coords[axis], self._units[axis], self._intervals[axis])
+        self._set_icon(self.slice_icon, self.slice_slider)
 
-    def _volume(self):
-        if self._raw.ndim == 4:
-            return np.asarray(self._raw[..., int(self._scan_index)], dtype=np.float32)
-        return np.asarray(self._raw, dtype=np.float32)
-
-    # ------------------------------------------------------------------
-    # 状态
-    # ------------------------------------------------------------------
     def ratio(self):
         return self._ratio
 
-    def _set_ratio(self, updated):
-        if updated == self._ratio:
-            return
-        self._ratio = updated
-        self._lengths = ratio_model.world_lengths(self._ratio, self._default.lengths)
-        self._sync_spins()
-        self._update_basis_label()
-        self._refresh_all()
-
-    def _sync_spins(self):
-        for axis, spin in self.ratio_spins.items():
-            value = float(getattr(self._ratio, axis.lower()))
-            if abs(spin.value() - value) > 1e-12:
-                spin.blockSignals(True)
-                spin.setValue(value)
-                spin.blockSignals(False)
-
-    def _on_spin_changed(self, axis, value):
-        try:
-            updated = self._ratio.with_axis(axis, ratio_model.snapped_ratio(value))
-        except ValueError:
-            self._sync_spins()
-            return
-        self._set_ratio(updated)
-
-    def _on_stretch(self, axis, factor):
-        current = float(getattr(self._ratio, axis.lower()))
-        try:
-            target = ratio_model.snapped_ratio(current * float(factor))
-            updated = self._ratio.with_axis(axis, target)
-        except ValueError:
-            return
+    def _on_stretch(self, view, width, height):
+        updated = self._ratio
+        for axis, length in ((view.horizontal, width), (view.vertical, height)):
+            if length == self._lengths[_INDEX[axis]]:
+                continue
+            base = self._default.lengths[_INDEX[axis]]
+            value = max(ratio_model.RATIO_MIN, min(length / base, ratio_model.RATIO_MAX))
+            updated = updated.with_axis(axis, ratio_model.snapped_ratio(value))
         self._set_ratio(updated)
 
     def _reset_to_default(self):
         self._set_ratio(ratio_model.DrawingRatio())
 
-    def _on_scan_changed(self, value):
-        self._scan_index = int(value)
-        self._refresh_all()
+    def _set_ratio(self, updated):
+        if updated != self._ratio:
+            self._ratio = updated
+            self._lengths = ratio_model.world_lengths(updated, self._default.lengths)
+            self._update_geometry()
+            self._refresh_preview()
 
-    # ------------------------------------------------------------------
-    # 绘制
-    # ------------------------------------------------------------------
-    def _update_basis_label(self):
-        names = {
-            ratio_model.BRANCH_SAME_UNIT: "三轴同单位：按各自物理跨度比例",
-            ratio_model.BRANCH_PAIR_AVERAGE: "两轴同单位：这两轴按物理跨度比例，第三轴取两者平均",
-            ratio_model.BRANCH_EQUAL: "无单位或单位各不相同：三轴绘制长度相等",
-        }
-        parts = []
-        for item in self._default.axes:
-            unit = item.unit or "无单位"
-            basis = "物理坐标" if item.physical else "索引回退"
-            parts.append(
-                f"{item.axis}：{basis}，单位 {unit}，跨度 {item.span:.6g}，"
-                f"绘制长度 {item.length:.4g}"
+    def _update_geometry(self):
+        for view in self.slice_views.values():
+            view.set_lengths(*self._pair(view, self._lengths))
+            view.set_default_ratio(self._ratio.is_default())
+
+    def _on_interval(self, low, high):
+        axis = _PLANES[self._slice_key][2]
+        self._intervals[axis] = (low, high)
+        self._refresh_slice(self._slice_key)
+        self._refresh_preview()
+
+    def _on_scan_changed(self, _low, _high):
+        if self.scan_slider.is_dragging():
+            if not self._scan_timer.isActive():
+                self._scan_timer.start()
+        else:
+            self._refresh_volume()
+
+    def _flush_scan(self):
+        if self._scan_timer.isActive():
+            self._scan_timer.stop()
+            self._refresh_volume()
+
+    def _refresh_volume(self):
+        if self._raw.ndim == 3:
+            volume = self._raw
+        else:
+            low, high = self.scan_slider.selected_indices() if self.scan_slider else (0, 0)
+            volume = (
+                self._raw[..., low] if low == high
+                else self._raw[..., low:high + 1].sum(axis=3, dtype=np.float32)
             )
-        state = "当前正好是默认比例" if self._ratio.is_default() else "当前已手动拉伸"
-        self.basis_label.setText(
-            f"默认规则：{names.get(self._default.branch, self._default.branch)}。"
-            f"{'；'.join(parts)}。{state}。"
-        )
+        self._volume = np.ascontiguousarray(volume, dtype=np.float32)
+        self.set_display_style(self._display_params)
 
-    def _slice_interval(self, key):
-        slider = self.sliders[key]
-        try:
-            low, up = slider.selected_indices()
-        except Exception:
-            index = slider.value()
-            return int(index), int(index)
-        return int(low), int(up)
+    def set_display_style(self, params):
+        """只替换色彩映射。窗口内正在编辑的视角、取样范围和比例均独立保留。"""
+        self._display_params = params
+        self._display = RatioDisplay(self._volume, params)
+        self._preview_volume = self._volume[..., ::-1] if self._display.flip_e else self._volume
+        for key in self.slice_views:
+            self._refresh_slice(key)
+        self._refresh_preview()
 
     def _slice_image(self, key):
-        volume = self._volume()
-        low, up = self._slice_interval(key)
-        if key == "XY":
-            block = volume[:, :, low:up + 1]
-            return block.mean(axis=2), 2
-        if key == "XZ":
-            block = volume[:, low:up + 1, :]
-            return block.mean(axis=1), 1
-        block = volume[low:up + 1, :, :]
-        return block.mean(axis=0), 0
+        axis = _PLANES[key][2]
+        low, high = self._intervals[axis]
+        index = _INDEX[axis]
+        slices = [slice(None)] * 3
+        slices[index] = slice(low, high + 1)
+        return self._volume[tuple(slices)].mean(axis=index)
 
-    def _extent(self, horizontal, vertical):
-        first = self._coordinates(horizontal)
-        second = self._coordinates(vertical)
-        return [float(first[0]), float(first[-1]), float(second[0]), float(second[-1])]
-
-    def _refresh_slices(self):
-        coords = getattr(self.core, "coords", None)
-        for key, view in self.slice_views.items():
-            image, axis = self._slice_image(key)
-            aspect = ratio_model.slice_aspect(axis, coords, self._lengths)
-            view.set_image(
-                image,
-                self._extent(view.horizontal, view.vertical),
-                aspect,
-                diagonal=self._ratio.is_default(),
-            )
-        self._refresh_preview()
+    def _refresh_slice(self, key):
+        view = self.slice_views[key]
+        axes = _PLANES[key][:2]
+        extent = tuple(float(self._coords[k][i]) for k in axes for i in (0, -1))
+        units = tuple(self._units[k] for k in axes)
+        image = self._slice_image(key)
+        if self._display.flip_e and view.vertical == "E":
+            image = image[:, ::-1]
+            extent = (*extent[:2], extent[3], extent[2])
+        view.set_image(self._display.rgba(image), extent, units, smoothing=self._display.smoothing)
 
     def _refresh_preview(self):
         planes = []
-        for key, normal in (("XY", "E"), ("XZ", "Y"), ("YZ", "X")):
-            low, up = self._slice_interval(key)
-            size = max(self._axis_size(normal) - 1, 1)
-            planes.append(0.5 * (low + up) / size)
+        for axis in ratio_model.AXES:
+            span = self._raw.shape[_INDEX[axis]] - 1
+            bounds = self._intervals[axis]
+            if axis == "E" and self._display.flip_e:
+                bounds = (span - bounds[1], span - bounds[0])
+            planes.append(tuple(point / span if span else 0.5 for point in bounds))
         self.preview.set_scene(
-            lengths=self._lengths,
-            planes=tuple(planes),
-            labels=ratio_model.AXES,
-            volume=self._volume(),
-            full_shape=self._raw.shape[:3],
+            lengths=self._lengths, planes=tuple(planes), labels=ratio_model.AXES,
+            volume=self._preview_volume, full_shape=self._raw.shape[:3], display=self._display,
+            active_axis=_INDEX[_PLANES[self._slice_key][2]],
         )
 
-    def _refresh_all(self):
-        self._refresh_slices()
+    def done(self, result):
+        self._scan_timer.stop()
+        theme.changed.disconnect(self.apply_theme)
+        super().done(result)
 
-    # ------------------------------------------------------------------
-    # 确定
-    # ------------------------------------------------------------------
     def accept(self):
         self.ratioCommitted.emit(self._ratio)
         super().accept()

@@ -1,7 +1,9 @@
 """1D 出图外观的身份、科学数据隔离及实际绘制/保存行为。"""
 import copy
 import io
+import re
 import unittest
+import xml.etree.ElementTree as ET
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
@@ -193,6 +195,123 @@ class CurvePresentationTests(unittest.TestCase):
             render_and_save(snapshot, resolve_style("1d", "1d_open"), {}, OutputOptions(dpi=100, transparent=True), str(png), presentation=p)
             with Image.open(png) as image:
                 self.assertEqual(image.getpixel((0, 0))[3], 0)
+
+    def test_curve_view_fixes_axes_ratio_across_widths_dpi_and_styles(self):
+        snapshot = _make_1d_comparison_snapshot()
+        snapshot.payload.update(curve_view={"width_over_height": 2.3}, flip_axis="x")
+        p = Figure1DPresentation(figure={"xlim": [-0.25, 0.125], "ylim": [0.2, 0.95]})
+        for width, style in ((89, "1d_open"), (183, "1d_boxed"), (120.5, "1d_compact")):
+            reference = None
+            for dpi in (80, 150, 300, 600):
+                with self.subTest(width=width, dpi=dpi):
+                    fig = render_snapshot(snapshot, resolve_style("1d", style), {},
+                                          OutputOptions(width_mm=width, height_mm=123),
+                                          dpi=dpi, presentation=p)
+                    self.addCleanup(fig.clear)
+                    ax = fig.axes[0]
+                    self.assertEqual(fig.get_dpi(), dpi)
+                    self.assertEqual(ax.get_xlim(), (0.125, -0.25))
+                    self.assertEqual(ax.get_ylim(), (0.2, 0.95))
+                    self.assertAlmostEqual(ax.bbox.width / ax.bbox.height, 2.3)
+                    w, h = fig.get_size_inches() * 25.4
+                    self.assertAlmostEqual(w, width)
+                    self.assertNotAlmostEqual(h, 123)
+                    geometry = (h, *ax.get_position().bounds)
+                    if reference is None:
+                        reference = geometry
+                    np.testing.assert_allclose(geometry, reference, atol=1e-10)
+
+    def test_long_legend_wraps_below_plot_without_losing_text_or_shrinking_axes(self):
+        snapshot = _make_1d_comparison_snapshot()
+        snapshot.payload["curve_view"] = {"width_over_height": 1.7}
+        names = ["W" * 100, "M" * 85]
+        for curve, name in zip(snapshot.payload["curves"], names):
+            curve["label"] = name
+        p = Figure1DPresentation(figure={"legend_columns": 2, "legend_wrap": 100, "legend_size": 10})
+        original = p.to_dict()
+        fig = self.render(snapshot, p, width_mm=89)
+        ax = fig.axes[0]
+        legend = ax.get_legend()
+        self.assertEqual(["".join(label.get_text().split()) for label in legend.get_texts()],
+                         ["基准-" + names[0], names[1]])
+        self.assertAlmostEqual(ax.bbox.width / ax.bbox.height, 1.7)
+        self.assertEqual(p.to_dict(), original)
+        bare = self.render(snapshot, Figure1DPresentation(figure={"legend_position": "none"}))
+        self.assertAlmostEqual(ax.bbox.width, bare.axes[0].bbox.width)
+        self.assertGreater(fig.bbox.height, bare.bbox.height)
+        for dpi in (80, 100, 150, 300, 600):
+            fig.set_dpi(dpi)
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            box = legend.get_window_extent(renderer)
+            self.assertTrue(fig.bbox.contains(*box.min) and fig.bbox.contains(*box.max))
+            self.assertLess(box.y1, ax.xaxis.label.get_window_extent(renderer).y0)
+
+    def test_preview_matches_saved_auto_height_png_pdf_and_svg(self):
+        snapshot = _make_1d_comparison_snapshot()
+        snapshot.payload["curve_view"] = {"width_over_height": 1.5}
+        p = Figure1DPresentation(figure={"legend_position": "outside_bottom"})
+        style = resolve_style("1d", "1d_open")
+        preview = render_snapshot(snapshot, style, {}, OutputOptions(), dpi=150, presentation=p)
+        self.addCleanup(preview.clear)
+        expected_mm = preview.get_size_inches() * 25.4
+        with TemporaryDirectory() as directory:
+            for fmt in ("png", "pdf", "svg"):
+                path = Path(directory) / f"curve.{fmt}"
+                render_and_save(snapshot, style, {}, OutputOptions(dpi=300, fmt=fmt), str(path), presentation=p)
+                if fmt == "png":
+                    with Image.open(path) as image:
+                        np.testing.assert_allclose(image.size, expected_mm * 300 / 25.4, atol=1)
+                    continue
+                if fmt == "pdf":
+                    match = re.search(rb"/MediaBox\s*\[\s*0\s+0\s+([.\d]+)\s+([.\d]+)", path.read_bytes())
+                    self.assertIsNotNone(match)
+                    points = match.groups()
+                else:
+                    root = ET.parse(path).getroot()
+                    points = root.attrib["viewBox"].split()[2:]
+                    self.assertIsNotNone(root.find(".//{*}text"))
+                np.testing.assert_allclose(np.asarray(points, dtype=float) * 25.4 / 72, expected_mm, atol=0.01)
+
+    def test_impossible_sizes_report_actionable_reasons(self):
+        snapshot = make_single_curve_snapshot()
+        for ratio, reason in ((0.1, "超过 300 mm"), (20, "绘图区不足 10 mm")):
+            snapshot.payload["curve_view"] = {"width_over_height": ratio}
+            with self.assertRaisesRegex(RenderError, reason):
+                self.render(snapshot, Figure1DPresentation())
+        snapshot.payload["curve_view"] = {"width_over_height": 1.3}
+        snapshot.payload["curve"]["label"] = "W" * 400
+        with self.assertRaisesRegex(RenderError, "图例无法"):
+            self.render(snapshot, Figure1DPresentation(figure={"legend_size": 32}))
+
+    def test_explicit_legend_position_wraps_before_falling_back(self):
+        snapshot = make_single_curve_snapshot()
+        snapshot.payload["curve_view"] = {"width_over_height": 1.3}
+        snapshot.payload["curve"]["label"] = "W" * 50
+        for location in ("upper right", "outside_right"):
+            p = Figure1DPresentation(figure={"legend_position": location, "legend_wrap": 100})
+            fig = self.render(snapshot, p)
+            fig.canvas.draw()
+            ax = fig.axes[0]
+            legend = ax.get_legend()
+            box = legend.get_window_extent(fig.canvas.get_renderer())
+            self.assertIn("\n", legend.get_texts()[0].get_text())
+            if location == "upper right":
+                self.assertTrue(ax.bbox.contains(*box.min) and ax.bbox.contains(*box.max))
+            else:
+                self.assertGreater(box.x0, ax.bbox.x1)
+                self.assertLess(box.x1, fig.bbox.x1)
+            self.assertAlmostEqual(ax.bbox.width / ax.bbox.height, 1.3)
+
+    def test_annotation_outside_zoom_does_not_enlarge_margins(self):
+        snapshot = make_single_curve_snapshot()
+        snapshot.payload["curve_view"] = {"width_over_height": 1.5}
+        p = Figure1DPresentation(figure={"xlim": [-0.125, 0.125], "ylim": [0.8, 1]})
+        original = self.render(snapshot, p)
+        p.annotations = [{"kind": "text", "x": 1, "y": 0, "text": "Outside zoom"}]
+        zoom = self.render(snapshot, p)
+        np.testing.assert_allclose(zoom.get_size_inches(), original.get_size_inches())
+        self.assertFalse(zoom.axes[0].texts)
 
     def test_validation_and_presets_exclude_page_scientific_content(self):
         p = Figure1DPresentation.from_dict({"defaults": {"linewidth": float("nan"), "alpha": 2, "color": "bad", "marker": "o"},

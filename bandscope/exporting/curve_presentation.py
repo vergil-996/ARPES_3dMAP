@@ -138,6 +138,24 @@ class Figure1DPresentation:
     def clone(self):
         return self.from_dict(self.to_dict())
 
+    def for_range(self, view, mode):
+        """按冻结的视图生成出图副本，手填范围只属于自定义草稿。"""
+        result = self.clone()
+        if not view:
+            return result
+        for axis in ("x", "y"):
+            limit, reverse = f"{axis}lim", f"{axis}_reverse"
+            if mode == "full":
+                result.figure.pop(limit, None)
+            elif mode == "current":
+                result.figure[limit] = list(view[limit])
+                result.figure[reverse] = view.get(reverse, False)
+            elif mode == "custom":
+                result.figure.setdefault(limit, list(view[limit]))
+            else:
+                raise ValueError("未知的曲线导出范围")
+        return result
+
     def signature(self):
         return json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False)
 

@@ -1,6 +1,6 @@
 """裁剪工具的范围浮窗与控制器。
 
-裁剪工具每页最多一个无编号草稿，浮窗底部并排「裁剪」「置空」，点一下直接执行。
+裁剪工具每页最多一个无编号草稿。曲线页只提供横轴裁剪，2D 和 3D 页还可置空。
 浮窗基类 FloatingBoundsPopup 只管界面（标题行、六个数值输入、错误提示、拖动、
 让位与按视图记忆位置）；「框选工具」在 selection_box_controls 里复用它。
 """
@@ -11,15 +11,17 @@ from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QPushButton
 
 import bandscope.ui.theme as theme
-from bandscope.core.crop_model import reorient_volume_selection, selection_for_context
+from bandscope.builtin.crop_selection.model import CURVE_VIEWS, default_crop_selection
+from bandscope.core.crop_model import reorient_volume_selection
 from bandscope.ui.floating_bounds_popup import FloatingBoundsPopup, POPUP_MARGIN
 
 
 class CropPopup(FloatingBoundsPopup):
-    """裁剪工具的范围浮窗：标题固定「裁剪范围」，底部并排「裁剪」「置空」一键执行。"""
+    """根据当前页切换坐标输入项和可执行的操作。"""
 
     #: 发出 "crop" 或 "erase"：点了哪个按钮就执行哪个操作。
     apply_requested = pyqtSignal(str)
+    cancel_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -38,21 +40,20 @@ class CropPopup(FloatingBoundsPopup):
         self.set_selection(None)
 
     def set_selection(self, selection):
+        self._curve_mode = selection is not None and selection.view in CURVE_VIEWS
+        for widget in (*self.labels[2:], *self.edits[2:], self.erase_button):
+            widget.setVisible(not self._curve_mode)
+        self.set_title("裁剪范围（原始坐标）" if self._curve_mode and selection.e_flip else "裁剪范围")
         self.set_bounds(selection)
         self.crop_button.setEnabled(selection is not None)
-        self.erase_button.setEnabled(selection is not None)
+        self.erase_button.setEnabled(selection is not None and not self._curve_mode)
 
-
-def _default_crop_selection(context, e_flip):
-    """裁剪草稿的初始范围：三维取整幅，二维内缩一成（整幅选框贴在坐标轴上不好拖）。"""
-    default = selection_for_context(context, e_flip=e_flip)
-    if default is None or default.view != "2d":
-        return default
-    bounds = []
-    for low, high in zip(default.bounds[::2], default.bounds[1::2]):
-        inset = (high - low) * 0.1
-        bounds.extend((low + inset, high - inset))
-    return replace(default, bounds=tuple(bounds))
+    def keyPressEvent(self, event):
+        if self._curve_mode and event.key() == Qt.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class CropController(QObject):
@@ -117,7 +118,7 @@ class CropController(QObject):
             self._context = context
         self._e_flip = e_flip
         saved = self._drafts.get(page_id)
-        default = selection_for_context(context, e_flip=e_flip) if context is not None else None
+        default = default_crop_selection(context, e_flip=e_flip)
         if saved is not None and default is not None:
             if (saved.view, saved.axes) != (default.view, default.axes):
                 # 页面已经换成另一种视图 / 坐标轴：旧草稿不再适用。
@@ -131,7 +132,7 @@ class CropController(QObject):
         """保证当前页有草稿；没有就按页面上下文生成一个（只在工具开启时调用）。"""
         if self.selection is not None or self.page_id is None or self._context is None:
             return self.selection
-        selection = _default_crop_selection(self._context, self._e_flip)
+        selection = default_crop_selection(self._context, e_flip=self._e_flip)
         if selection is None:
             return None
         self._set_selection(selection)
@@ -147,7 +148,14 @@ class CropController(QObject):
         if self._syncing or self.selection is None:
             return False
         try:
-            selection = replace(self.selection, bounds=self.popup.read_bounds(len(self.selection.bounds)))
+            bounds = self.popup.read_bounds(len(self.selection.bounds))
+            if self.selection.view in CURVE_VIEWS:
+                # 未编辑的边界不经过浮窗的显示精度舍入，避免丢掉端点样本。
+                bounds = tuple(
+                    old if edit.text() == format(old, ".12g") else value
+                    for old, value, edit in zip(self.selection.bounds, bounds, self.popup.edits)
+                )
+            selection = replace(self.selection, bounds=bounds)
         except ValueError as exc:
             self.popup.set_error(str(exc))
             return False

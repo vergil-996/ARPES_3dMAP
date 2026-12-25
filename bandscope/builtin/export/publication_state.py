@@ -16,7 +16,8 @@ import numpy as np
 
 from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.contracts.errors import ContractError, ErrorCode
-from bandscope.contracts.services import EXT_VOLUME_DISPLAY_HOOKS
+from bandscope.contracts.services import CORE_CANVAS, EXT_VOLUME_DISPLAY_HOOKS
+from bandscope.core.result_1d import curve_mirror_offset
 
 DEFAULT_LEVELS = (10.0, 50.0, 90.0)
 _DEFAULT_FOCAL_POINT = (100.0, 100.0, 100.0)
@@ -155,6 +156,60 @@ def _page_view_id(workspace: Any, page_id: str) -> Optional[str]:
         return None
     focused = next((view for view in views if bool(getattr(view, "is_focused", False))), views[0])
     return str(getattr(focused, "view_id", "") or "") or None
+
+
+def curve_view_for_page(ctx: Any, workspace: Any, page: Any, snapshot: Any) -> Optional[Dict[str, Any]]:
+    """冻结曲线视限及坐标框宽高比。页面未挂载或映射尚未就绪时保留自动范围。"""
+    page_id = str(getattr(page, "page_id", "") or "")
+    view_id = _page_view_id(workspace, page_id)
+    if not view_id:
+        return None
+    canvas = _extension_service(ctx, CORE_CANVAS)
+    state = _extension_service(ctx, CANVAS_STATE_SERVICE)
+    if canvas is None or state is None:
+        return None
+    try:
+        viewport = state.viewport_snapshot(view_id)
+        if not isinstance(viewport, Mapping):
+            return None
+        if viewport.get("view_id", view_id) != view_id or viewport.get("page_id", page_id) != page_id:
+            return None
+        source_id = getattr(page, "source_id", None)
+        if source_id and viewport.get("source_id", source_id) != source_id:
+            return None
+        limits = viewport["limits"]
+        x0, x1 = map(float, limits["xlim"])
+        y0, y1 = map(float, limits["ylim"])
+        if x0 == x1 or y0 == y1 or not np.isfinite((x0, x1, y0, y1)).all():
+            return None
+        # 映射坐标框的两个对角，排除标题、刻度、留白和窗口缩放的影响。
+        left, bottom = map(float, canvas.map_2d_data_to_viewport(view_id, x0, y0))
+        right, top = map(float, canvas.map_2d_data_to_viewport(view_id, x1, y1))
+    except Exception:
+        # 可选画布服务可能已卸载，或在关闭视图时返回空映射。
+        return None
+    width, height = abs(right - left), abs(top - bottom)
+    ratio = _positive_float(width / height) if height > 0 else None
+    if ratio is None:
+        return None
+    x_reverse = x0 > x1
+    if snapshot.payload.get("flip_axis") == "x":
+        # 屏幕按显示坐标镜像，出版图保留物理横坐标并反转轴方向。
+        # 反算物理范围后仍由渲染器合成 flip_axis，只记录用户额外的反向。
+        curves = [snapshot.payload["curve"]] if snapshot.view == "1d" else snapshot.payload["curves"]
+        mirror = curve_mirror_offset(curve["x"] for curve in curves)
+        if mirror is None:
+            return None
+        x0, x1 = mirror - x0, mirror - x1
+        if x0 == x1 or not np.isfinite((x0, x1)).all():
+            return None
+    return {
+        "width_over_height": ratio,
+        "xlim": sorted((x0, x1)),
+        "ylim": sorted((y0, y1)),
+        "x_reverse": x_reverse,
+        "y_reverse": y0 > y1,
+    }
 
 
 def _axis_title_overrides(ctx: Any, page_id: str) -> Dict[str, Dict[str, str]]:
@@ -1266,6 +1321,7 @@ def _axis_label_text(axis: Any, fallback: str = "") -> str:
 __all__ = [
     "CANVAS_STATE_SERVICE",
     "DISPLAY_STATE_SERVICE",
+    "curve_view_for_page",
     "page_params",
     "publication_snapshot_from_data",
     "volume_opacity_multiplier",

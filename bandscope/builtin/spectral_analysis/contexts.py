@@ -689,12 +689,28 @@ def _curve_context_base(
     }
 
 
-def _replay_1d_context(context: Dict[str, Any], params: Mapping[str, Any]) -> Dict[str, Any]:
+def _replay_1d_context(
+    context: Dict[str, Any], params: Mapping[str, Any], *, page: Any, ctx: Any
+) -> Dict[str, Any]:
+    """按原操作顺序重放曲线处理，每次先用父页的完整采样去噪，再截取 X。"""
     result = common.apply_1d_crop_regions(context, params)
-    return dict(result)
+    crops = params.get("curve_x_crops")
+    if not crops:
+        return result
+    from bandscope.core.crop_model import crop_curve_interval
+    from .recompute import apply_ancestor_denoise
+
+    for step in crops:
+        if not isinstance(step, Mapping) or not step.get("source_page_id"):
+            raise ValueError("曲线裁剪缺少来源页信息。")
+        result = apply_ancestor_denoise(ctx, page, step["source_page_id"], result)
+        result = crop_curve_interval(result, step["bounds"])
+        if result.get("crop_empty"):
+            raise ValueError("裁剪范围内没有有效数据。")
+    return result
 
 
-def build_edc_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
+def build_edc_context(page: Any, data: Any, cancel: Any = None, *, ctx=None) -> Dict[str, Any]:
     params = page_params(page)
     if data is not None:
         from .intervals import time_override_interval
@@ -709,7 +725,7 @@ def build_edc_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any
             if recomputed is not None:
                 marked = dict(recomputed)
                 marked["_source_recomputed"] = True
-                return marked
+                return _replay_1d_context(marked, params, page=page, ctx=ctx)
     saved = normalize_curve_snapshot(params.get("base_curve"))
     if saved is not None:
         context = _curve_context_base(
@@ -726,8 +742,7 @@ def build_edc_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any
         metadata_items = params.get("curve_metadata")
         if isinstance(metadata_items, (list, tuple)):
             context["curve_metadata"] = copy.deepcopy(list(metadata_items))
-        context = _replay_1d_context(context, params)
-        return context
+        return _replay_1d_context(context, params, page=page, ctx=ctx)
     raise ValueError("EDC 页面缺少冻结的选区曲线快照（base_curve）。")
 
 
@@ -804,7 +819,7 @@ def recompute_slice_dos_frozen(
     return context
 
 
-def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
+def build_slice_dos_context(page: Any, data: Any, cancel: Any = None, *, ctx=None) -> Dict[str, Any]:
     params = page_params(page)
     slice_source = params.get("slice_source")
     if data is not None and isinstance(slice_source, Mapping):
@@ -815,7 +830,7 @@ def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[st
         if recomputed is not None:
             marked = dict(recomputed)
             marked["_source_recomputed"] = True
-            return _replay_1d_context(marked, params)
+            return _replay_1d_context(marked, params, page=page, ctx=ctx)
     measured = params.get("measured_scan")
     if isinstance(measured, Mapping) and measured.get("x") is not None and measured.get("y") is not None:
         context = _curve_context_base(
@@ -830,7 +845,7 @@ def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[st
         metadata_items = params.get("curve_metadata")
         if isinstance(metadata_items, (list, tuple)):
             context["curve_metadata"] = copy.deepcopy(list(metadata_items))
-        return _replay_1d_context(context, params)
+        return _replay_1d_context(context, params, page=page, ctx=ctx)
     source_page_id = params.get("source_page_id")
     if source_page_id and data is not None:
         source_page = None
@@ -849,11 +864,11 @@ def build_slice_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[st
             source_title=str(params.get("source_title") or ""),
         )
         context["_source_recomputed"] = True
-        return _replay_1d_context(context, params)
+        return _replay_1d_context(context, params, page=page, ctx=ctx)
     raise ValueError("Slice-DOS 页面缺少冻结曲线与来源页信息。")
 
 
-def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[str, Any]:
+def build_energy_dos_context(page: Any, data: Any, cancel: Any = None, *, ctx=None) -> Dict[str, Any]:
     params = page_params(page)
     if data is not None:
         from .intervals import time_override_interval
@@ -868,7 +883,7 @@ def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[s
             if recomputed is not None:
                 marked = dict(recomputed)
                 marked["_source_recomputed"] = True
-                return marked
+                return _replay_1d_context(marked, params, page=page, ctx=ctx)
     saved = normalize_curve_snapshot(params.get("base_curve"))
     if saved is not None:
         context = _curve_context_base(
@@ -885,7 +900,7 @@ def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[s
         metadata_items = params.get("curve_metadata")
         if isinstance(metadata_items, (list, tuple)):
             context["curve_metadata"] = copy.deepcopy(list(metadata_items))
-        return _replay_1d_context(context, params)
+        return _replay_1d_context(context, params, page=page, ctx=ctx)
     source_page_id = params.get("source_page_id")
     if source_page_id and data is not None:
         snapshot = data.capture_view_data(page_id=str(source_page_id), scope="displayed_current")
@@ -900,11 +915,11 @@ def build_energy_dos_context(page: Any, data: Any, cancel: Any = None) -> Dict[s
             source_title=str(params.get("source_title") or ""),
         )
         context["_source_recomputed"] = True
-        return _replay_1d_context(context, params)
+        return _replay_1d_context(context, params, page=page, ctx=ctx)
     raise ValueError("Energy-DOS 页面缺少冻结曲线与来源页信息。")
 
 
-def build_generic_curve_context(page: Any, data: Any = None) -> Dict[str, Any]:
+def build_generic_curve_context(page: Any, data: Any = None, *, ctx=None) -> Dict[str, Any]:
     params = page_params(page)
     if data is not None:
         from .intervals import edc_recomputable, time_override_interval
@@ -919,7 +934,7 @@ def build_generic_curve_context(page: Any, data: Any = None) -> Dict[str, Any]:
             if recomputed is not None:
                 marked = dict(recomputed)
                 marked["_source_recomputed"] = True
-                return marked
+                return _replay_1d_context(marked, params, page=page, ctx=ctx)
     snapshot = normalize_curve_snapshot(params.get("base_curve"))
     if snapshot is None:
         raise ValueError("通用曲线结果页缺少有效的曲线快照。")
@@ -936,10 +951,10 @@ def build_generic_curve_context(page: Any, data: Any = None) -> Dict[str, Any]:
     )
     if isinstance(params.get("plugin_analysis"), Mapping):
         context["plugin_analysis"] = copy.deepcopy(dict(params["plugin_analysis"]))
-    return _replay_1d_context(context, params)
+    return _replay_1d_context(context, params, page=page, ctx=ctx)
 
 
-def build_generic_curves_context(page: Any) -> Dict[str, Any]:
+def build_generic_curves_context(page: Any, *, ctx=None) -> Dict[str, Any]:
     params = page_params(page)
     snapshot = normalize_curves(params)
     if snapshot is None:
@@ -947,7 +962,7 @@ def build_generic_curves_context(page: Any) -> Dict[str, Any]:
     context = curves_context(str(getattr(page, "title", "") or ""), snapshot)
     if isinstance(params.get("plugin_analysis"), Mapping):
         context["plugin_analysis"] = copy.deepcopy(dict(params["plugin_analysis"]))
-    return _replay_1d_context(context, params)
+    return _replay_1d_context(context, params, page=page, ctx=ctx)
 
 
 def build_generic_map_context(page: Any) -> Dict[str, Any]:
@@ -975,7 +990,9 @@ def _comparison_kind_for_page(page: Any, params: Mapping[str, Any]) -> str:
     return kind
 
 
-def build_curve_comparison_context(page: Any, cancel: Any = None, *, data: Any = None) -> Dict[str, Any]:
+def build_curve_comparison_context(
+    page: Any, cancel: Any = None, *, data: Any = None, ctx=None
+) -> Dict[str, Any]:
     params = page_params(page)
     recomputed_used = False
     if data is not None:
@@ -1042,13 +1059,13 @@ def build_curve_comparison_context(page: Any, cancel: Any = None, *, data: Any =
     metadata_items = params.get("curve_metadata")
     if isinstance(metadata_items, (list, tuple)):
         context["curve_metadata"] = copy.deepcopy(list(metadata_items))
-    if params.get("crop_regions"):
-        context = common.apply_1d_crop_regions(context, params)
     context["_source_recomputed"] = bool(recomputed_used)
-    return context
+    return _replay_1d_context(context, params, page=page, ctx=ctx)
 
 
-def build_log_curve_context(page: Any, cancel: Any = None, *, data: Any = None) -> Dict[str, Any]:
+def build_log_curve_context(
+    page: Any, cancel: Any = None, *, data: Any = None, ctx=None
+) -> Dict[str, Any]:
     params = page_params(page)
     recomputed_used = False
     if data is not None:
@@ -1126,10 +1143,8 @@ def build_log_curve_context(page: Any, cancel: Any = None, *, data: Any = None) 
     metadata_items = params.get("curve_metadata")
     if isinstance(metadata_items, (list, tuple)):
         context["curve_metadata"] = copy.deepcopy(list(metadata_items))
-    if params.get("crop_regions"):
-        context = common.apply_1d_crop_regions(context, params)
     context["_source_recomputed"] = bool(recomputed_used)
-    return context
+    return _replay_1d_context(context, params, page=page, ctx=ctx)
 
 
 # ---------------------------------------------------------------------------

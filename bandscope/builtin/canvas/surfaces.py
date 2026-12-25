@@ -1459,7 +1459,12 @@ class BuiltinSurface2D:
         self._curve_line = None
         self.ax.clear()
         self.ax.set_facecolor(theme.CANVAS_BG)
-        self._curve_line = self.ax.plot(x_arr, y_arr, color=theme.ACCENT, linewidth=1.5)[0]
+        # 仅余一个有效采样时没有可连的线段，用圆点标出该采样的实际位置。
+        single_point = np.count_nonzero(np.isfinite(x_arr) & np.isfinite(y_arr)) == 1
+        self._curve_line = self.ax.plot(
+            x_arr, y_arr, color=theme.ACCENT, linewidth=1.5,
+            marker="o" if single_point else "None", markersize=4.0,
+        )[0]
         if x_label:
             self.ax.set_xlabel(x_label)
         if y_label:
