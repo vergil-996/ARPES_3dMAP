@@ -440,6 +440,7 @@ class DisplayControlsPlugin(BandScopePlugin):
         ctx.subscribe(EVENT_DATA_SOURCE_LOADED, self._on_data_source_loaded)
         ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, self._on_workspace_source_changed)
         ctx.subscribe(EVENT_WORKSPACE_FOCUS_CHANGED, self._on_focus_changed)
+        ctx.subscribe("workspace.view_mounting", state.on_view_mounting)
         ctx.subscribe(EVENT_WORKSPACE_PAGE_UPDATED, self._on_page_updated)
         ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, self._on_page_deleted)
         ctx.subscribe(EVENT_WORKSPACE_VIEW_CLOSED, self._on_view_closed)

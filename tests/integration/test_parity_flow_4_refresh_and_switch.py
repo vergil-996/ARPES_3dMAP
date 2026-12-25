@@ -230,6 +230,28 @@ class Flow4RefreshTests(unittest.TestCase):
         self.assertEqual(window.status_page_label.text(), home.title)
 
     # ------------------------------------------------------------------ 4b
+    def test_global_colormap_on_first_render_and_reopen(self):
+        _, _, workspace, _, canvas, _ = self.boot()
+        fixture = synthetic_4d(self.tmp_root / "colormap.npz")
+        load_source_via_command(self.runtime, fixture["path"], display_name="色带")
+        home = workspace.active_page()
+        wait_view_snapshot(canvas, home.page_id, app=self.app)
+        state = self.runtime.services.lookup("builtin.display_controls.state")
+        state.set_colormap_for_all_views("plasma", page_id=home.page_id)
+        slicing = self.runtime.active_instance("builtin.slicing").plugin.runtime
+        receipt = slicing.create_axis_slice((2,), source_page=home)[0]
+        self.assertTrue(receipt.ok, receipt.message)
+        snapshot, *_ = wait_view_snapshot(canvas, receipt.page_id, app=self.app)
+        self.assertEqual(snapshot.metadata["colormap"], "plasma")
+        self.assertEqual(state.colormap(receipt.page_id), "plasma")
+
+        self.assertTrue(workspace.close_view(page_view(workspace, home.page_id).view_id).ok)
+        state.set_colormap_for_all_views("viridis", page_id=receipt.page_id)
+        self.assertTrue(workspace.open_page_in_new_view(home.page_id, activate=False).ok)
+        self.assertEqual(workspace.get_page(home.page_id).provenance["params"]["colormap"], "viridis")
+        snapshot, *_ = wait_view_snapshot(canvas, home.page_id, app=self.app)
+        self.assertEqual(snapshot.metadata["colormap"], "viridis")
+
     def test_empty_single_2d_single_3d_multiview_refresh_paths_and_stale_gate(self):
         window, shell, workspace, data, canvas, export = self.boot()
         # empty window

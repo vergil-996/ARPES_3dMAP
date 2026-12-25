@@ -324,6 +324,7 @@ class DisplayControlsService:
         self._listeners: List[Listener] = []
         self._styles: Dict[str, Dict[str, Any]] = {}
         self._colormaps: Dict[str, str] = {}
+        self._selected_colormap: Optional[str] = None
         self._colormap_catalog = ColormapCatalog(ctx)
         self._style_revisions: Dict[str, int] = {}
         self._histograms: Dict[str, Dict[str, Any]] = {}
@@ -1012,6 +1013,7 @@ class DisplayControlsService:
         quality: str = "exact",
         cause: str = "display_style",
         display_only: bool = False,
+        refresh: bool = True,
     ) -> Dict[str, Any]:
         key = self._page_key(page_id)
         if not target.editable:
@@ -1031,6 +1033,7 @@ class DisplayControlsService:
             self._write_page_params(
                 key,
                 dict(params),
+                refresh=refresh,
                 quality=quality,
                 cause=cause,
                 display_only=display_only,
@@ -1395,6 +1398,20 @@ class DisplayControlsService:
                 page_ids.append(fallback_key)
         return page_ids
 
+    def on_view_mounting(self, payload: Mapping[str, Any]) -> None:
+        """仅继承用户全局选择，未选择时保留页面自身的色带。"""
+        value = self._selected_colormap
+        if self._closed or not value:
+            return
+        pid = payload.get("page_id")
+        page = self._workspace_page(pid)
+        if self._surface_kind_for_page(page) not in ("2d", "3d"):
+            return
+        params = page.provenance.get("params") or {}
+        if params.get("colormap") == value and self.colormap(pid) == value:
+            return
+        self.set_colormap(pid, value, refresh=False)
+
     def set_colormap_for_all_views(
         self,
         name: Any,
@@ -1404,9 +1421,10 @@ class DisplayControlsService:
         cause: str = "colormap",
         display_only: bool = True,
     ) -> str:
-        """将色带切换应用到当前所有使用色带的打开视图（按 ``page_id`` 去重）。"""
+        """应用到已打开的色带视图，并记住后续视图应继承的色带。"""
         self._guard()
         value = str(name or "").strip() or DEFAULT_COLORMAP
+        self._selected_colormap = value
         fallback_key = self._page_key(
             page_id if page_id is not None else self._active_page_id
         )
@@ -1439,6 +1457,7 @@ class DisplayControlsService:
         quality: str = "exact",
         cause: str = "colormap",
         display_only: bool = False,
+        refresh: bool = True,
     ) -> str:
         self._guard()
         key = self._page_key(page_id)
@@ -1463,6 +1482,7 @@ class DisplayControlsService:
             self._write_page_params(
                 key,
                 params_payload,
+                refresh=refresh,
                 quality=quality,
                 cause=cause,
                 display_only=display_only,
@@ -1480,6 +1500,7 @@ class DisplayControlsService:
                 key,
                 target,
                 params_payload,
+                refresh=refresh,
                 quality=quality,
                 cause=cause,
                 display_only=display_only,
@@ -1490,6 +1511,7 @@ class DisplayControlsService:
         self._write_page_params(
             key,
             params_payload,
+            refresh=refresh,
             quality=quality,
             cause=cause,
             display_only=display_only,

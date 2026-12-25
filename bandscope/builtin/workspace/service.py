@@ -77,6 +77,7 @@ CANVAS_VIEW_RENDERED_TOPIC = "builtin.canvas.view_rendered"
 PENDING_RENDER_FALLBACK_MS = 2500
 #: 工作区内部通知主题（未进入 contracts 冻结清单，见交接说明）。
 EVENT_WORKSPACE_VIEW_ZOOM_CHANGED = "workspace.view_zoom_changed"
+EVENT_WORKSPACE_VIEW_MOUNTING = "workspace.view_mounting"
 EVENT_WORKSPACE_VIEW_GEOMETRY_CHANGED = "workspace.view_geometry_changed"
 
 
@@ -2712,6 +2713,11 @@ class WorkspaceService:
                 if canvas is None or not hasattr(canvas, "attach_view"):
                     return None
                 parent_widget = self._view_grid if self._view_grid is not None else None
+                # 让显示控件在首帧前补齐页面参数，包括复用空视图和后台打开。
+                self._publish(EVENT_WORKSPACE_VIEW_MOUNTING, {"view_id": vid, "page_id": page.page_id})
+                if self._disposed or self._views.get(vid) is None or self._views[vid].page_id != page.page_id:
+                    return None
+                page = self._pages[page.page_id]
                 controller = canvas.attach_view(vid, page, parent_widget)
             except Exception as exc:
                 self._log_warning(f"attach_view 失败 {vid}: {exc}")
