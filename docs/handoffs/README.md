@@ -8,6 +8,7 @@
 
 | 事项与适用范围 | 需要继续确认的内容 | 状态主记录 |
 | --- | --- | --- |
+| v2.2.0 发布 | 目标机安装、路径与曲线交互、冻结包 CUDA 计算 | [v2.2.0 发布](v2.2.0-release.md) |
 | [v2.1.0 发布](v2.1.0-release.md)（2026-12-24 已发布 GitHub 与 MatElab） | 页面级多维去噪、三态显示平滑、色带全视图联动与路径切片出版已交付；签名仍为自签证书且未钉扎；真实模型复测、真实窗口人工视觉与交互、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.1.0 发布](v2.1.0-release.md) |
 | [v2.0.0 发布](v2.0.0-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | 两个安装器无 Windows 数字签名（证书 Secret 未配置，维护者裁定接受并如实记录）；干净环境断网启动两种安装版未执行；人工视觉复核、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.0 发布](v2.0.0-release.md) |
 | [v2.0.1 发布](v2.0.1-release.md)（2026-12-19 已发布 GitHub 与 MatElab） | 签名证书为**自签**证书，用户端需导入公开证书才显示可信发布者，彻底消除提示需换公共 CA 证书再发补丁版本；客户端 `TRUSTED_SIGNER_CERT_SHA256` 暂未钉扎；干净环境断网首启、人工视觉复核、真实 Blender / Illustrator、冻结包内 CUDA 计算未执行 | [v2.0.1 发布](v2.0.1-release.md) |
