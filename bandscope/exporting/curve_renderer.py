@@ -206,7 +206,16 @@ class _CurveLayout:
 def _legend_size(legend, renderers):
     # 不同分辨率的字体行高取整误差在多行图例中会累积。只用 1×1 的渲染器
     # 测各输出档的文字，不为高清导出重复分配整幅画布。
-    sizes = [legend.get_window_extent(r).size * (legend.figure.dpi / r.dpi) for r in renderers]
+    # Matplotlib 3.11 的多行文本还会读取 Figure 的 DPI。两者不一致时行距会重复缩放。
+    fig = legend.figure
+    dpi = fig.dpi
+    sizes = []
+    try:
+        for renderer in renderers:
+            fig.set_dpi(renderer.dpi)
+            sizes.append(legend.get_window_extent(renderer).size * (dpi / renderer.dpi))
+    finally:
+        fig.set_dpi(dpi)
     return np.max(sizes, axis=0)
 
 

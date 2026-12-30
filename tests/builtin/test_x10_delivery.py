@@ -30,7 +30,7 @@ class DeliveryTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         ctx = SimpleNamespace(data_dir=self.root / "lab", plugin_id="builtin.agent",
                               settings_store=lambda: None, contributions=lambda ext: (),
                               publish=lambda *a, **kw: None)

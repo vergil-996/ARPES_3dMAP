@@ -44,7 +44,7 @@ class AuthoringClosedLoopTests(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="bandscope-agent-e2e-")
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         data_root = self.tmp / "data"
         settings_dir = data_root / "settings"
         settings_dir.mkdir(parents=True, exist_ok=True)

@@ -101,7 +101,7 @@ class Parity2Case(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="bandscope-agent-parity2-")
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         self.data_root = self.tmp / "data"
         settings_dir = self.data_root / "settings"
         settings_dir.mkdir(parents=True, exist_ok=True)

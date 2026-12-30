@@ -22,7 +22,7 @@ class DeferredExportTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = Path(tmp.name).resolve()
         self.output = root / "exports"
         self.output.mkdir()
         self.path = self.output / "curve.csv"

@@ -80,7 +80,7 @@ class _RuntimeCase(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="bandscope-agent-")
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         self.data_root = self.tmp / "data"
         settings_dir = self.data_root / "settings"
         settings_dir.mkdir(parents=True, exist_ok=True)
